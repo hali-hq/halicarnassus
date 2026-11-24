@@ -95,10 +95,8 @@ struct Delivered {
 }
 
 fn deliver(dirty: HashSet<Key>, delivered: &mut HashMap<Key, Delivered>, cx: &mut App) {
-    let listeners: Vec<Rc<Listener>> = cx
-        .try_global::<Listeners>()
-        .map(|l| l.0.clone())
-        .unwrap_or_default();
+    let listeners: Vec<Rc<Listener>> =
+        cx.try_global::<Listeners>().map(|l| l.0.clone()).unwrap_or_default();
     let mut any = false;
     for key in dirty {
         // Read the state with no locks held while plugins run.
@@ -108,10 +106,7 @@ fn deliver(dirty: HashSet<Key>, delivered: &mut HashMap<Key, Delivered>, cx: &mu
         };
         let last = delivered.entry(key.clone()).or_default();
         if last.serial != now.serial {
-            *last = Delivered {
-                serial: now.serial,
-                ..Default::default()
-            };
+            *last = Delivered { serial: now.serial, ..Default::default() };
         }
         let (plugin, id) = (&key.0, &key.1);
         let mut events = Vec::new();
@@ -182,14 +177,15 @@ pub fn pid(host: &mut HostState, id: &str) -> Option<u32> {
     global().pid(&host.plugin_id, id).and_then(|pid| u32::try_from(pid).ok())
 }
 
-pub fn read(host: &mut HostState, id: &str, offset: u64, max_bytes: u32) -> Option<t::ProcessReadResult> {
+pub fn read(
+    host: &mut HostState,
+    id: &str,
+    offset: u64,
+    max_bytes: u32,
+) -> Option<t::ProcessReadResult> {
     gate(host, false).ok()?;
     let chunk = global().read(&host.plugin_id, id, offset, max_bytes as usize)?;
-    Some(t::ProcessReadResult {
-        data: chunk.data,
-        start: chunk.start,
-        end: chunk.end,
-    })
+    Some(t::ProcessReadResult { data: chunk.data, start: chunk.start, end: chunk.end })
 }
 
 pub fn write(host: &mut HostState, id: &str, data: Vec<u8>) -> Result<(), String> {
@@ -227,7 +223,9 @@ pub fn end(host: &mut HostState, pid: u32, force: bool) -> Result<(), String> {
         return Err(format!("Process {pid} isn't one of the app's."));
     }
     let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
-    if let Some(owned) = global().list_all().into_iter().find(|p| u32::try_from(p.pid).ok() == Some(pid)) {
+    if let Some(owned) =
+        global().list_all().into_iter().find(|p| u32::try_from(p.pid).ok() == Some(pid))
+    {
         global().kill(&owned.plugin, &owned.info.id, Some(signal));
         return Ok(());
     }
@@ -269,7 +267,13 @@ pub fn is_pty(plugin: &str, id: &str, _cx: &App) -> Option<bool> {
     global().is_pty(plugin, id)
 }
 
-pub fn read_native(plugin: &str, id: &str, offset: u64, max_bytes: usize, _cx: &App) -> Option<Chunk> {
+pub fn read_native(
+    plugin: &str,
+    id: &str,
+    offset: u64,
+    max_bytes: usize,
+    _cx: &App,
+) -> Option<Chunk> {
     global().read(plugin, id, offset, max_bytes)
 }
 

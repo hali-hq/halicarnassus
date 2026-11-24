@@ -32,10 +32,7 @@ pub fn cli_default() -> PathBuf {
 /// The folder used when none is chosen: the app's own `$CLAUDE_CONFIG_DIR`,
 /// else `~/.claude`.
 pub fn default_dir() -> PathBuf {
-    std::env::var_os(ENV)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(cli_default)
+    std::env::var_os(ENV).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(cli_default)
 }
 
 /// The folder chosen in settings, if any.
@@ -220,10 +217,7 @@ fn copy_session(source: &Path, transcript: &Path, session_id: &str, target: &Pat
     // Write the transcript last and atomically: it's what marks the session
     // as present, so a half-finished copy is retried next time.
     let extras = [
-        (
-            transcript.with_file_name(session_id),
-            target_project.join(session_id),
-        ),
+        (transcript.with_file_name(session_id), target_project.join(session_id)),
         (
             source.join("file-history").join(session_id),
             target.join("file-history").join(session_id),
@@ -236,8 +230,7 @@ fn copy_session(source: &Path, transcript: &Path, session_id: &str, target: &Pat
     }
     let to = target_project.join(format!("{session_id}.jsonl"));
     let tmp = to.with_extension("jsonl.hal-tmp");
-    std::fs::copy(transcript, &tmp)
-        .with_context(|| format!("copying {}", transcript.display()))?;
+    std::fs::copy(transcript, &tmp).with_context(|| format!("copying {}", transcript.display()))?;
     std::fs::rename(&tmp, &to)?;
     Ok(())
 }

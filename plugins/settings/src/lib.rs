@@ -121,16 +121,28 @@ impl Plugin for Settings {
             .window("settings", "Settings", WindowSize::Dialog)
             .settings("providers", "Providers", "bot")
             .settings("claude", "Claude", "sparkle")
-            .setting("config-dir", "Claude config folder", "account login profile CLAUDE_CONFIG_DIR")
+            .setting(
+                "config-dir",
+                "Claude config folder",
+                "account login profile CLAUDE_CONFIG_DIR",
+            )
             .setting("prompt-cache", "Prompt cache", "cost cache lifetime 1 hour 5 minutes ttl")
-            .setting("models", "Models in the picker", "hide show model list picker opus sonnet haiku fable")
+            .setting(
+                "models",
+                "Models in the picker",
+                "hide show model list picker opus sonnet haiku fable",
+            )
             // Drawn by hal.idle-compact's panel, mounted in this section.
             .setting(
                 "compact",
                 "Compact before the cache expires",
                 "prompt cache expire expiry idle compact summary cost tokens",
             )
-            .setting("idle-sessions", "End idle sessions", "process memory timeout quit stop agent codex")
+            .setting(
+                "idle-sessions",
+                "End idle sessions",
+                "process memory timeout quit stop agent codex",
+            )
             .settings("keybindings", "Keybindings", "command")
             .setting("shortcuts", "Keyboard shortcuts", "keys hotkeys keybindings bind chord")
             .command("open", "Settings…", Some("cmd-,"))
@@ -141,7 +153,10 @@ impl Plugin for Settings {
 
     fn init(&mut self, previous: Option<String>) {
         // The presets, and the custom stop before them.
-        host::sliders(&[(IDLE_SLIDER.to_owned(), u32::try_from(IDLE_STOPS.len() + 1).unwrap_or(u32::MAX))]);
+        host::sliders(&[(
+            IDLE_SLIDER.to_owned(),
+            u32::try_from(IDLE_STOPS.len() + 1).unwrap_or(u32::MAX),
+        )]);
         if let Some(saved) = util::restore(previous) {
             *self = saved;
         }
@@ -300,7 +315,9 @@ impl Settings {
         let tabs = sections.tabs(sections.top_of(shown));
         let Some(at) = tabs.iter().position(|t| t.panel == shown.panel) else { return };
         let len = tabs.len();
-        let Some(next) = tabs.get((if forward { at + 1 } else { at + len - 1 }) % len) else { return };
+        let Some(next) = tabs.get((if forward { at + 1 } else { at + len - 1 }) % len) else {
+            return;
+        };
         self.kb.cancel();
         self.section = next.panel.clone();
         self.highlight = None;
@@ -321,7 +338,10 @@ impl Settings {
         }
         let tab_keys = [host::keys_for(NEXT_TAB), host::keys_for(PREVIOUS_TAB)].concat();
         host::set_view_keys(&tab_keys);
-        let intercept: Vec<&str> = ["up", "down", "enter"].into_iter().chain(tab_keys.iter().map(String::as_str)).collect();
+        let intercept: Vec<&str> = ["up", "down", "enter"]
+            .into_iter()
+            .chain(tab_keys.iter().map(String::as_str))
+            .collect();
         let sections = Sections::load();
         // The section shown, the entry on the left it's under, and its tabs.
         let current = sections.shown(&self.section);
@@ -350,10 +370,13 @@ impl Settings {
         } else {
             let body = match current {
                 Some(s) => {
-                    let props = props(&[("setting", self.highlight.as_deref().unwrap_or_default())]);
+                    let props =
+                        props(&[("setting", self.highlight.as_deref().unwrap_or_default())]);
                     mount(Ref::panel(s.panel.clone()).as_string(), "section", props)
                 }
-                None => div().p(18.).child(text("No plugin adds settings.").text_sm().text_color("text-muted")),
+                None => div()
+                    .p(18.)
+                    .child(text("No plugin adds settings.").text_sm().text_color("text-muted")),
             };
             (top.map(|s| s.title.clone()).unwrap_or_default(), body)
         };
@@ -374,7 +397,11 @@ impl Settings {
                     .when(!on, |d| d.text_color("text-muted"))
                     .hover(|d| d.text_color("text"))
                     .on_click(action("section", &t.panel))
-                    .child(icon(&t.icon).size(13.).text_color(if on { "accent" } else { "text-faint" }))
+                    .child(icon(&t.icon).size(13.).text_color(if on {
+                        "accent"
+                    } else {
+                        "text-faint"
+                    }))
                     .child(text(if general { "General".to_owned() } else { t.title.clone() }))
             }))
         });
@@ -432,7 +459,9 @@ impl Settings {
                             .child(text(title).text_base().semibold())
                             .when_some(tab_strip, El::child),
                     )
-                    .child(div().flex_1().min_h_0().border_t(1.).border_color("border").child(body)),
+                    .child(
+                        div().flex_1().min_h_0().border_t(1.).border_color("border").child(body),
+                    ),
             )
     }
 
@@ -448,11 +477,26 @@ impl Settings {
                 Some(g) => (g.to_owned(), format!("{g} › {}", s.title)),
                 None => ("Section".to_owned(), s.title.clone()),
             };
-            if let Some(score) = match_score(query, &s.title, &format!("{} {}", s.plugin_name, group.unwrap_or_default())) {
-                hits.push((score + 1, Hit { panel: s.panel.clone(), setting: None, title: s.title.clone(), detail, icon: s.icon.clone() }));
+            if let Some(score) = match_score(
+                query,
+                &s.title,
+                &format!("{} {}", s.plugin_name, group.unwrap_or_default()),
+            ) {
+                hits.push((
+                    score + 1,
+                    Hit {
+                        panel: s.panel.clone(),
+                        setting: None,
+                        title: s.title.clone(),
+                        detail,
+                        icon: s.icon.clone(),
+                    },
+                ));
             }
             for item in &s.items {
-                if let Some(score) = match_score(query, &item.title, &format!("{} {path}", item.keywords)) {
+                if let Some(score) =
+                    match_score(query, &item.title, &format!("{} {path}", item.keywords))
+                {
                     hits.push((
                         score,
                         Hit {
@@ -471,14 +515,19 @@ impl Settings {
         if let Some(section) = keybindings {
             for b in host::keybindings() {
                 let keys: Vec<String> = b.keys.iter().map(|k| util::pretty_keys(k)).collect();
-                if let Some(score) = match_score(query, &b.title, &format!("{} shortcut", b.owner)) {
+                if let Some(score) = match_score(query, &b.title, &format!("{} shortcut", b.owner))
+                {
                     hits.push((
                         score - 2,
                         Hit {
                             panel: KEYBINDINGS.into(),
                             setting: Some(format!("kb:{}", b.id)),
                             title: b.title,
-                            detail: if keys.is_empty() { "No shortcut".into() } else { keys.join(", ") },
+                            detail: if keys.is_empty() {
+                                "No shortcut".into()
+                            } else {
+                                keys.join(", ")
+                            },
                             icon: section.icon.clone(),
                         },
                     ));
@@ -495,22 +544,28 @@ impl Settings {
         if hits.is_empty() {
             return div().p(18.).child(text("Nothing matches.").text_sm().text_color("text-muted"));
         }
-        div().size_full().scroll_y().p(8.).flex_col().gap(2.).children(hits.into_iter().enumerate().map(|(ix, hit)| {
-            let on = ix == self.selected;
-            div()
-                .flex_row()
-                .items_center()
-                .gap(10.)
-                .px(10.)
-                .py(7.)
-                .rounded(8.)
-                .when(on, |d| d.bg("accent-soft"))
-                .hover(|d| d.bg("surface-hover"))
-                .on_click(action("hit", ix))
-                .child(icon(&hit.icon).size(14.).text_color(if on { "accent" } else { "text-faint" }))
-                .child(text(hit.title).text_sm().text_color("text"))
-                .child(text(hit.detail).text_xs().text_color("text-faint"))
-        }))
+        div().size_full().scroll_y().p(8.).flex_col().gap(2.).children(
+            hits.into_iter().enumerate().map(|(ix, hit)| {
+                let on = ix == self.selected;
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(10.)
+                    .px(10.)
+                    .py(7.)
+                    .rounded(8.)
+                    .when(on, |d| d.bg("accent-soft"))
+                    .hover(|d| d.bg("surface-hover"))
+                    .on_click(action("hit", ix))
+                    .child(icon(&hit.icon).size(14.).text_color(if on {
+                        "accent"
+                    } else {
+                        "text-faint"
+                    }))
+                    .child(text(hit.title).text_sm().text_color("text"))
+                    .child(text(hit.detail).text_xs().text_color("text-faint"))
+            }),
+        )
     }
 
     /// Open the section a hit belongs to, at its setting.
@@ -550,7 +605,8 @@ impl Settings {
             // First, where a "new model" notification opens Settings (there's
             // no scrolling to a setting).
             .when(loaded(COMPOSER), |d| {
-                let props = props(&[("provider", "hal.claude"), ("setting", hl.unwrap_or_default())]);
+                let props =
+                    props(&[("provider", "hal.claude"), ("setting", hl.unwrap_or_default())]);
                 let panel = Ref::panel(format!("{COMPOSER}/models")).as_string();
                 d.child(mount(panel, "models", props).h_auto().flex_none()).child(div().h(6.))
             })
@@ -567,16 +623,21 @@ impl Settings {
                     .flex_row()
                     .items_center()
                     .gap(8.)
-                    .child(div().flex_1().min_w_0().child(field(
-                        text_input(CLAUDE_DIR_INPUT, "Another folder, e.g. ~/.claude-work").max_lines(1),
-                    )))
+                    .child(
+                        div().flex_1().min_w_0().child(field(
+                            text_input(CLAUDE_DIR_INPUT, "Another folder, e.g. ~/.claude-work")
+                                .max_lines(1),
+                        )),
+                    )
                     .child(
                         primary_button("Use")
                             .when(self.claude_dir.trim().is_empty(), |d| d.opacity(0.5))
                             .on_click("use-claude-dir"),
                     ),
             )
-            .when_some(self.claude_dir_error.clone(), |d, err| d.child(text(err).text_xs().text_color("danger")))
+            .when_some(self.claude_dir_error.clone(), |d, err| {
+                d.child(text(err).text_xs().text_color("danger"))
+            })
             .child(div().h(6.))
             .child(settings_heading("Prompt cache", hl == Some("prompt-cache")))
             .child(note(
@@ -589,12 +650,20 @@ impl Settings {
                 div()
                     .flex_row()
                     .gap(6.)
-                    .child(choice(one_hour, action("prompt-cache", "1h")).flex_1().child(text("1 hour").text_sm()))
                     .child(
-                        choice(!one_hour, action("prompt-cache", "5m")).flex_1().child(text("5 minutes").text_sm()),
+                        choice(one_hour, action("prompt-cache", "1h"))
+                            .flex_1()
+                            .child(text("1 hour").text_sm()),
+                    )
+                    .child(
+                        choice(!one_hour, action("prompt-cache", "5m"))
+                            .flex_1()
+                            .child(text("5 minutes").text_sm()),
                     ),
             )
-            .when_some(self.cache_error.clone(), |d, err| d.child(text(err).text_xs().text_color("danger")))
+            .when_some(self.cache_error.clone(), |d, err| {
+                d.child(text(err).text_xs().text_color("danger"))
+            })
             .when(loaded(IDLE_COMPACT), |d| {
                 let props = props(&[("setting", hl.unwrap_or_default())]);
                 let panel = Ref::panel(format!("{IDLE_COMPACT}/settings")).as_string();
@@ -615,11 +684,24 @@ impl Settings {
                     .flex_row()
                     .items_center()
                     .gap(12.)
-                    .child(div().flex_1().child(dimmed_when(slider(IDLE_SLIDER, idle_at), idle_at == IDLE_CUSTOM)))
-                    .child(text(idle_label(idle, self.idle_custom)).w(90.).flex_none().text_sm().text_color("text"))
+                    .child(
+                        div().flex_1().child(dimmed_when(
+                            slider(IDLE_SLIDER, idle_at),
+                            idle_at == IDLE_CUSTOM,
+                        )),
+                    )
+                    .child(
+                        text(idle_label(idle, self.idle_custom))
+                            .w(90.)
+                            .flex_none()
+                            .text_sm()
+                            .text_color("text"),
+                    )
                     .child(number_field(text_input(IDLE_INPUT, "never").max_lines(1), "minutes")),
             )
-            .when_some(self.idle_error.clone(), |d, err| d.child(text(err).text_xs().text_color("danger")))
+            .when_some(self.idle_error.clone(), |d, err| {
+                d.child(text(err).text_xs().text_color("danger"))
+            })
     }
 
     /// Save the idle-session timeout, and show it in its field.
@@ -640,7 +722,8 @@ impl Settings {
                 self.set_idle_minutes(minutes);
             }
             None => {
-                self.idle_error = Some("Type a number of minutes, or leave it empty for never.".into());
+                self.idle_error =
+                    Some("Type a number of minutes, or leave it empty for never.".into());
                 // Still unapplied: try again on Enter.
                 self.idle_typed = Some(typed);
             }
@@ -680,7 +763,10 @@ impl Sections {
     fn load() -> Self {
         let mut all = host::settings_sections();
         all.sort_by_key(|s| ORDER.iter().position(|p| *p == s.panel).unwrap_or(ORDER.len()));
-        let joined = all.iter().flat_map(|g| host::extensions(&g.panel).into_iter().map(|x| (g.panel.clone(), x))).collect();
+        let joined = all
+            .iter()
+            .flat_map(|g| host::extensions(&g.panel).into_iter().map(|x| (g.panel.clone(), x)))
+            .collect();
         Self::group(all, joined)
     }
 
@@ -731,8 +817,12 @@ impl Sections {
     /// A group's tabs: its own panel first ("General") if it declares
     /// settings of its own, then its subsections. Empty if it isn't a group.
     fn tabs<'a>(&'a self, group: &'a SettingsSection) -> Vec<&'a SettingsSection> {
-        let subs: Vec<&SettingsSection> =
-            self.subs.iter().filter(|(g, _)| *g == group.panel).filter_map(|(_, s)| self.get(s)).collect();
+        let subs: Vec<&SettingsSection> = self
+            .subs
+            .iter()
+            .filter(|(g, _)| *g == group.panel)
+            .filter_map(|(_, s)| self.get(s))
+            .collect();
         if subs.is_empty() || group.items.is_empty() {
             return subs;
         }
@@ -767,7 +857,13 @@ fn tab_step(key: &str) -> Option<bool> {
 /// or `more` (else appear inside one). Words found in the title count most.
 /// `None`: no match.
 fn match_score(query: &str, title: &str, more: &str) -> Option<i32> {
-    let words = |s: &str| s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    let words = |s: &str| {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
     let (title, more) = (words(title), words(more));
     let mut score = 0;
     for q in words(query) {
@@ -868,14 +964,24 @@ fn number_field(input: El, unit: &str) -> El {
 }
 
 fn field(input: El) -> El {
-    div().px(10.).py(8.).rounded(8.).bg("surface").border_1().border_color("border-strong").text_sm().child(input)
+    div()
+        .px(10.)
+        .py(8.)
+        .rounded(8.)
+        .bg("surface")
+        .border_1()
+        .border_color("border-strong")
+        .text_sm()
+        .child(input)
 }
 
 export_plugin!(Settings);
 
 #[cfg(test)]
 mod tests {
-    use super::{IDLE_CUSTOM, IDLE_STOPS, Sections, idle_label, idle_stop, match_score, parse_minutes};
+    use super::{
+        IDLE_CUSTOM, IDLE_STOPS, Sections, idle_label, idle_stop, match_score, parse_minutes,
+    };
 
     #[test]
     fn idle_timeouts_map_to_slider_stops() {
@@ -914,7 +1020,11 @@ mod tests {
             icon: "puzzle".into(),
             plugin_name: String::new(),
             items: (0..items)
-                .map(|i| SettingsItem { id: i.to_string(), title: String::new(), keywords: String::new() })
+                .map(|i| SettingsItem {
+                    id: i.to_string(),
+                    title: String::new(),
+                    keywords: String::new(),
+                })
                 .collect(),
         }
     }
@@ -938,8 +1048,12 @@ mod tests {
 
     #[test]
     fn subsections_leave_the_list_for_their_groups_tabs() {
-        let all = vec![section("p", 0), section("claude", 2), section("codex", 1), section("theme", 1)];
-        let s = Sections::group(all, vec![joined("p", "claude", "Claude"), joined("p", "codex", "Codex")]);
+        let all =
+            vec![section("p", 0), section("claude", 2), section("codex", 1), section("theme", 1)];
+        let s = Sections::group(
+            all,
+            vec![joined("p", "claude", "Claude"), joined("p", "codex", "Codex")],
+        );
         assert_eq!(panels(s.top().collect()), ["p", "theme"]);
         let p = s.get("p").unwrap();
         // No settings of its own: no General tab, and picking it shows the first.
@@ -954,7 +1068,10 @@ mod tests {
 
     #[test]
     fn a_group_with_settings_of_its_own_shows_them_first() {
-        let s = Sections::group(vec![section("p", 1), section("claude", 1)], vec![joined("p", "claude", "Claude")]);
+        let s = Sections::group(
+            vec![section("p", 1), section("claude", 1)],
+            vec![joined("p", "claude", "Claude")],
+        );
         assert_eq!(panels(s.tabs(s.get("p").unwrap())), ["p", "claude"]);
         assert_eq!(s.shown("p").unwrap().panel, "p");
     }

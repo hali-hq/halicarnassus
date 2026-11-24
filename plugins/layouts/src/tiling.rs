@@ -51,7 +51,12 @@ mod tests;
 mod tree;
 mod undo;
 
-pub use self::{focus::Dir, presets::Preset, render::title_of, resize::{DIVIDER_CLICK, focus_resize_field}};
+pub use self::{
+    focus::Dir,
+    presets::Preset,
+    render::title_of,
+    resize::{DIVIDER_CLICK, focus_resize_field},
+};
 use self::{focus::*, ghost::*, picker::*, render::*, resize::*, tabs::*, tree::*, undo::History};
 
 const SIDEBAR: &str = "panel:hal.sidebar/threads";
@@ -64,8 +69,12 @@ const FILES: &str = "panel:hal.files/files";
 const HEADER: &str = "hal.conversation/header";
 
 /// Panels that only make sense as part of a conversation pane.
-const CONVERSATION_PARTS: [&str; 4] =
-    ["hal.conversation/header", "hal.conversation/transcript", "hal.conversation/thread", "hal.composer/composer"];
+const CONVERSATION_PARTS: [&str; 4] = [
+    "hal.conversation/header",
+    "hal.conversation/transcript",
+    "hal.conversation/thread",
+    "hal.composer/composer",
+];
 
 /// Below this width (px) a pane's header drops its split buttons (⌘D and ⇧⌘D
 /// still split it).
@@ -179,7 +188,15 @@ pub struct Pane {
 
 impl Pane {
     fn new(id: u32, show: impl Into<String>) -> Self {
-        Pane { id, show: show.into(), back: Vec::new(), forward: Vec::new(), name: None, tabs: Vec::new(), at: 0 }
+        Pane {
+            id,
+            show: show.into(),
+            back: Vec::new(),
+            forward: Vec::new(),
+            name: None,
+            tabs: Vec::new(),
+            at: 0,
+        }
     }
 
     pub fn tab_count(&self) -> usize {
@@ -360,7 +377,11 @@ impl Pane {
     /// Step back (or forward) to the nearest place `alive` accepts, dropping
     /// the ones it doesn't. Returns whether it moved.
     fn step(&mut self, forward: bool, alive: impl Fn(&str) -> bool) -> bool {
-        let (from, to) = if forward { (&mut self.forward, &mut self.back) } else { (&mut self.back, &mut self.forward) };
+        let (from, to) = if forward {
+            (&mut self.forward, &mut self.back)
+        } else {
+            (&mut self.back, &mut self.forward)
+        };
         while let Some(next) = from.pop() {
             if next == self.show || !alive(&next) {
                 continue;
@@ -402,12 +423,7 @@ pub enum How {
 #[derive(Clone, Debug)]
 pub enum Tile {
     Pane(Pane),
-    Split {
-        id: u32,
-        axis: Axis,
-        sizes: Vec<f32>,
-        children: Vec<Tile>,
-    },
+    Split { id: u32, axis: Axis, sizes: Vec<f32>, children: Vec<Tile> },
 }
 
 pub struct Tiling {
@@ -505,7 +521,10 @@ impl Tiling {
                 id: base + 1,
                 axis: Axis::Horizontal,
                 sizes: vec![0.2, 0.8],
-                children: vec![Tile::Pane(Pane::new(base + 2, SIDEBAR)), Tile::Pane(Pane::new(base + 3, "thread:"))],
+                children: vec![
+                    Tile::Pane(Pane::new(base + 2, SIDEBAR)),
+                    Tile::Pane(Pane::new(base + 3, "thread:")),
+                ],
             },
             next_id: base + 4,
             base,
@@ -570,7 +589,8 @@ impl Tiling {
             self.next_id = self.next_id.clamp(self.root.max_id() + 1, base + span);
             return;
         }
-        let map: Vec<(u32, u32)> = ids.iter().enumerate().map(|(ix, old)| (*old, base + 1 + ix as u32)).collect();
+        let map: Vec<(u32, u32)> =
+            ids.iter().enumerate().map(|(ix, old)| (*old, base + 1 + ix as u32)).collect();
         let new = |old: u32| map.iter().find(|(o, _)| *o == old).map_or(old, |(_, n)| *n);
         self.root.renumber(&new);
         self.focused = new(self.focused);

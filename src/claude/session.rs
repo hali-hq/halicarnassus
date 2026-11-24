@@ -64,7 +64,8 @@ impl ChildHandle {
         loop {
             // SAFETY: plain syscall; `status` is a valid out-pointer.
             let rc = unsafe { libc::waitpid(self.pid, &mut status, 0) };
-            if rc == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            if rc == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
                 continue;
             }
             self.reaped.store(true, Ordering::Release);
@@ -201,9 +202,8 @@ impl ClaudeSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("failed to start {}", bin.display()))?;
+        let mut child =
+            cmd.spawn().with_context(|| format!("failed to start {}", bin.display()))?;
         let stdin = File::from(OwnedFd::from(child.stdin.take().context("no stdin")?));
         let stdout = File::from(OwnedFd::from(child.stdout.take().context("no stdout")?));
         let stderr = File::from(OwnedFd::from(child.stderr.take().context("no stderr")?));
@@ -228,9 +228,8 @@ impl ClaudeSession {
             set_cloexec(fd, true);
             file
         };
-        let partial = base64::engine::general_purpose::STANDARD
-            .decode(&handoff.partial)
-            .unwrap_or_default();
+        let partial =
+            base64::engine::general_purpose::STANDARD.decode(&handoff.partial).unwrap_or_default();
         let mut session = Self::start(
             handoff.pid,
             own(handoff.fds.stdin),
@@ -304,7 +303,8 @@ impl ClaudeSession {
     /// Paused and every event sent has been handled.
     pub fn is_quiet(&self) -> bool {
         self.reader.parked.load(Ordering::Acquire)
-            && self.reader.sent.load(Ordering::Acquire) == self.reader.handled.load(Ordering::Acquire)
+            && self.reader.sent.load(Ordering::Acquire)
+                == self.reader.handled.load(Ordering::Acquire)
     }
 
     /// Hand the session to the next build: keep its pipes open across `exec`
@@ -350,7 +350,9 @@ impl ClaudeSession {
                 CONTEXT_USAGE_REQUEST,
                 json!({ "subtype": "get_context_usage", "detail": "summary" }),
             ),
-            AgentCommand::Allow { request, input, remember } => self.allow(&request, input.as_ref(), remember),
+            AgentCommand::Allow { request, input, remember } => {
+                self.allow(&request, input.as_ref(), remember)
+            }
             AgentCommand::Deny { request } => self.write(&protocol::permission_deny(
                 &request.request_id,
                 "The user denied this action.",
@@ -360,7 +362,12 @@ impl ClaudeSession {
 
     /// Let a tool run, with `input` in place of what it asked (e.g. a
     /// question's answers), keeping the CLI's suggested rules if `remember`.
-    fn allow(&self, request: &PermissionRequest, input: Option<&serde_json::Value>, remember: bool) -> Result<()> {
+    fn allow(
+        &self,
+        request: &PermissionRequest,
+        input: Option<&serde_json::Value>,
+        remember: bool,
+    ) -> Result<()> {
         let perms = remember.then_some(request.suggestions.as_slice());
         let input = input.unwrap_or(&request.input);
         self.write(&protocol::permission_allow(&request.request_id, input, perms))
@@ -442,7 +449,11 @@ fn spawn_stdout_reader(
 
 /// Read stdout until EOF, sending each complete line's event. Between reads
 /// it honours `ctl.pause`. `Err` if the UI side went away.
-fn read_lines(mut stdout: File, tx: &UnboundedSender<AgentEvent>, ctl: &ReaderCtl) -> Result<(), ()> {
+fn read_lines(
+    mut stdout: File,
+    tx: &UnboundedSender<AgentEvent>,
+    ctl: &ReaderCtl,
+) -> Result<(), ()> {
     let fd = stdout.as_raw_fd();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -494,7 +505,9 @@ fn spawn_stderr_reader(stderr: File, tx: UnboundedSender<AgentEvent>) {
         .name("claude-stderr".into())
         .spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if !line.trim().is_empty() && tx.unbounded_send(AgentEvent::Stderr { line }).is_err() {
+                if !line.trim().is_empty()
+                    && tx.unbounded_send(AgentEvent::Stderr { line }).is_err()
+                {
                     return;
                 }
             }
@@ -693,9 +706,7 @@ pub fn find_claude_binary() -> Option<PathBuf> {
         return Some(PathBuf::from(path));
     }
     let on_path = std::env::var_os("PATH").into_iter().flat_map(|paths| {
-        std::env::split_paths(&paths)
-            .map(|dir| dir.join("claude"))
-            .collect::<Vec<_>>()
+        std::env::split_paths(&paths).map(|dir| dir.join("claude")).collect::<Vec<_>>()
     });
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let fallbacks = [
@@ -709,9 +720,7 @@ pub fn find_claude_binary() -> Option<PathBuf> {
 
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    path.metadata()
-        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
+    path.metadata().map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
 }
 
 /// When launched from Finder/Dock we inherit launchd's bare PATH, which means

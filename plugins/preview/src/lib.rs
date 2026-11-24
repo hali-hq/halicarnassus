@@ -43,9 +43,8 @@ const KEYS: [(&str, &str, &[&str]); 6] = [
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"];
 /// WebKit plays or shows these.
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "webm"];
-const AUDIO_EXTENSIONS: &[&str] = &[
-    "mp3", "m4a", "aac", "wav", "flac", "aiff", "aif", "ogg", "opus",
-];
+const AUDIO_EXTENSIONS: &[&str] =
+    &["mp3", "m4a", "aac", "wav", "flac", "aiff", "aif", "ogg", "opus"];
 const WEB_EXTENSIONS: &[&str] = &["pdf", "svg", "heic", "heif", "tif", "tiff", "avif"];
 
 const SKILL: &str = r#"The app can show the user a file full size, over the whole window: images, video, audio,
@@ -132,12 +131,7 @@ struct Preview {
 
 // The page is kept over a reload (so it can be closed or reused); the host
 // forgets where it was shown, so `shown` starts empty.
-persist!(Preview {
-    items,
-    index,
-    page,
-    seen_open
-});
+persist!(Preview { items, index, page, seen_open });
 
 impl Plugin for Preview {
     fn manifest(&self) -> Manifest {
@@ -153,9 +147,7 @@ impl Plugin for Preview {
                 SKILL,
             );
         KEYS.iter()
-            .fold(manifest, |m, (name, title, defaults)| {
-                m.key(name, title, defaults)
-            })
+            .fold(manifest, |m, (name, title, defaults)| m.key(name, title, defaults))
             .build()
     }
 
@@ -202,11 +194,8 @@ impl Plugin for Preview {
             _ if kind.in_page() => match (&self.page, &self.page_error) {
                 (Some(_), _) => {
                     // Not the whole stage for audio: its controls are a bar.
-                    let page = div()
-                        .id(PAGE_NODE)
-                        .rounded(8.)
-                        .overflow_hidden()
-                        .bg(rgba(0x000000ff));
+                    let page =
+                        div().id(PAGE_NODE).rounded(8.).overflow_hidden().bg(rgba(0x000000ff));
                     if kind == Kind::Audio {
                         page.w(480.).max_w(480.).h(64.)
                     } else {
@@ -396,10 +385,8 @@ impl Preview {
     /// a page read the folder of the first file it loaded, so navigating to
     /// one elsewhere loads nothing.
     fn open_page(&mut self, path: &str) {
-        let current = self
-            .page
-            .as_ref()
-            .is_some_and(|(p, h)| p == path && host::webview_state(*h).is_some());
+        let current =
+            self.page.as_ref().is_some_and(|(p, h)| p == path && host::webview_state(*h).is_some());
         if !current {
             self.close_page();
             match host::webview_open(&file_url(path), PAGE_CHANGED) {
@@ -468,12 +455,7 @@ impl Preview {
                                 )
                             }),
                     )
-                    .child(
-                        text(parent(path))
-                            .text_color(rgba(0xffffff77))
-                            .text_xs()
-                            .truncate(),
-                    ),
+                    .child(text(parent(path)).text_color(rgba(0xffffff77)).text_xs().truncate()),
             )
             .child(
                 div()
@@ -522,78 +504,58 @@ impl Preview {
 
     /// The files, small, when there's more than one.
     fn strip(&self) -> El {
-        div()
-            .flex_none()
-            .flex_row()
-            .justify_center()
-            .px(24.)
-            .pb(8.)
-            .child(
-                div()
-                    .flex_row()
-                    .gap(6.)
-                    .max_w(960.)
-                    .scroll_x()
-                    .py(4.)
-                    .children(self.items.iter().enumerate().map(|(ix, path)| {
-                        let current = ix == self.index;
-                        let kind = Kind::of(path);
-                        let thumb = div()
-                            .id(format!("thumb-{ix}"))
-                            .flex_none()
-                            .size(52.)
-                            .rounded(6.)
-                            .overflow_hidden()
-                            .border(2.)
-                            .border_color(if current {
-                                rgba(0xffffffee)
-                            } else {
-                                rgba(0xffffff00)
-                            })
-                            .bg(rgba(0xffffff14))
-                            .opacity(if current { 1. } else { 0.6 })
-                            .hover(|s| s.opacity(1.))
-                            .tooltip(file_name(path))
-                            .on_click(format!("go:{ix}"));
-                        if kind == Kind::Image {
-                            thumb.child(image(path).size_full().object_cover())
-                        } else {
-                            thumb
-                                .flex_row()
-                                .items_center()
-                                .justify_center()
-                                .text_color(rgba(0xffffffcc))
-                                .child(icon(kind.icon()).size(18.))
-                        }
-                    })),
-            )
+        div().flex_none().flex_row().justify_center().px(24.).pb(8.).child(
+            div().flex_row().gap(6.).max_w(960.).scroll_x().py(4.).children(
+                self.items.iter().enumerate().map(|(ix, path)| {
+                    let current = ix == self.index;
+                    let kind = Kind::of(path);
+                    let thumb = div()
+                        .id(format!("thumb-{ix}"))
+                        .flex_none()
+                        .size(52.)
+                        .rounded(6.)
+                        .overflow_hidden()
+                        .border(2.)
+                        .border_color(if current { rgba(0xffffffee) } else { rgba(0xffffff00) })
+                        .bg(rgba(0xffffff14))
+                        .opacity(if current { 1. } else { 0.6 })
+                        .hover(|s| s.opacity(1.))
+                        .tooltip(file_name(path))
+                        .on_click(format!("go:{ix}"));
+                    if kind == Kind::Image {
+                        thumb.child(image(path).size_full().object_cover())
+                    } else {
+                        thumb
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgba(0xffffffcc))
+                            .child(icon(kind.icon()).size(18.))
+                    }
+                }),
+            ),
+        )
     }
 
     /// The keys, faint, along the bottom.
     fn hints(&self) -> El {
         let key = |name: &str| {
-            self.keys_of(name)
-                .first()
-                .map(|k| util::pretty_keys(k))
-                .unwrap_or_default()
+            self.keys_of(name).first().map(|k| util::pretty_keys(k)).unwrap_or_default()
         };
         let mut parts = Vec::new();
         if self.items.len() > 1 {
-            parts.push(format!(
-                "{} {} step",
-                key("preview-prev"),
-                key("preview-next")
-            ));
+            parts.push(format!("{} {} step", key("preview-prev"), key("preview-next")));
         }
         parts.push(format!("{} or Esc close", key("preview-close")));
         parts.push(format!("{} open", key("preview-open")));
         parts.push(format!("{} Finder", key("preview-reveal")));
         parts.push(format!("{} copy path", key("preview-copy-path")));
-        div().flex_none().flex_row().justify_center().pb(12.).child(
-            text(parts.join("  ·  "))
-                .text_xs()
-                .text_color(rgba(0xffffff66)),
-        )
+        div()
+            .flex_none()
+            .flex_row()
+            .justify_center()
+            .pb(12.)
+            .child(text(parts.join("  ·  ")).text_xs().text_color(rgba(0xffffff66)))
     }
 
     fn tip(&self, title: &str, key: &str) -> String {
@@ -612,15 +574,10 @@ impl Preview {
 
     fn sync_keys(&mut self) {
         if self.keys.is_none() {
-            let keys: Vec<_> = KEYS
-                .iter()
-                .map(|(name, ..)| (*name, host::keys_for(name)))
-                .collect();
+            let keys: Vec<_> =
+                KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
             host::set_view_keys(
-                &keys
-                    .iter()
-                    .flat_map(|(_, k)| k.iter().cloned())
-                    .collect::<Vec<_>>(),
+                &keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>(),
             );
             self.keys = Some(keys);
         }
@@ -629,9 +586,7 @@ impl Preview {
 
 /// The preview is up, as of the last frame (and not another plugin's window).
 fn is_open() -> bool {
-    host::views()
-        .iter()
-        .any(|v| v.plugin == ID && v.surface == PANEL && v.slot == "modal")
+    host::views().iter().any(|v| v.plugin == ID && v.surface == PANEL && v.slot == "modal")
 }
 
 /// The preview's ground: nearly black whatever the theme, since pictures
@@ -654,25 +609,14 @@ fn in_pane(path: &str) -> El {
             .child(button("Preview").on_click(format!("show-one:{path}")))
     };
     backdrop().child(
-        div()
-            .flex_1()
-            .min_h_0()
-            .p(16.)
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .child(body),
+        div().flex_1().min_h_0().p(16.).flex_row().items_center().justify_center().child(body),
     )
 }
 
 /// What shows for a file nothing here can show, or a page that wouldn't open.
 fn no_preview(path: &str, error: Option<&str>) -> El {
     let ext = extension(path);
-    let what = if ext.is_empty() {
-        "this file".to_owned()
-    } else {
-        format!(".{ext} files")
-    };
+    let what = if ext.is_empty() { "this file".to_owned() } else { format!(".{ext} files") };
     div()
         .flex_col()
         .items_center()
@@ -681,16 +625,8 @@ fn no_preview(path: &str, error: Option<&str>) -> El {
         .rounded(12.)
         .bg(rgba(0xffffff0d))
         .on_click("noop")
-        .child(
-            icon(Kind::of(path).icon())
-                .size(32.)
-                .text_color(rgba(0xffffff99)),
-        )
-        .child(
-            text(file_name(path))
-                .text_color(rgba(0xffffffee))
-                .semibold(),
-        )
+        .child(icon(Kind::of(path).icon()).size(32.).text_color(rgba(0xffffff99)))
+        .child(text(file_name(path)).text_color(rgba(0xffffffee)).semibold())
         .child(
             text(error.map_or_else(
                 || format!("There's no preview for {what}."),
@@ -725,17 +661,8 @@ fn bar_button(icon_name: &str, action: &str, tooltip: &str) -> El {
 
 /// ← or → at the stage's side; faded when there's nothing that way.
 fn side_button(action: &str, glyph: &str, side: &str, enabled: bool) -> El {
-    let column = div()
-        .absolute()
-        .top(0.)
-        .bottom(0.)
-        .flex_col()
-        .justify_center();
-    let column = if side == "left" {
-        column.left(16.)
-    } else {
-        column.right(16.)
-    };
+    let column = div().absolute().top(0.).bottom(0.).flex_col().justify_center();
+    let column = if side == "left" { column.left(16.) } else { column.right(16.) };
     column.child(
         div()
             .flex_row()
@@ -758,19 +685,12 @@ fn absolute(path: &str, cwd: &str) -> String {
     if path.starts_with('/') || cwd.is_empty() {
         path.to_owned()
     } else {
-        format!(
-            "{}/{}",
-            cwd.trim_end_matches('/'),
-            path.trim_start_matches("./")
-        )
+        format!("{}/{}", cwd.trim_end_matches('/'), path.trim_start_matches("./"))
     }
 }
 
 fn file_name(path: &str) -> &str {
-    path.trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or(path)
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
 }
 
 fn parent(path: &str) -> &str {
@@ -782,10 +702,7 @@ fn parent(path: &str) -> &str {
 }
 
 fn extension(path: &str) -> String {
-    file_name(path)
-        .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase())
-        .unwrap_or_default()
+    file_name(path).rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default()
 }
 
 /// A `file://` URL for an absolute path, with everything but unreserved
@@ -820,10 +737,7 @@ mod tests {
 
     #[test]
     fn urls_are_encoded() {
-        assert_eq!(
-            file_url("/tmp/a b/ü#1.mp4"),
-            "file:///tmp/a%20b/%C3%BC%231.mp4"
-        );
+        assert_eq!(file_url("/tmp/a b/ü#1.mp4"), "file:///tmp/a%20b/%C3%BC%231.mp4");
     }
 
     #[test]

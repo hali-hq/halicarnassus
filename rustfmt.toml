@@ -1,0 +1,4 @@
+# One style for the host, the plugins workspace and project plugins (rustfmt looks up the tree).
+# "Max" keeps builder chains (GPUI elements, plugin nodes) on one line while they fit.
+max_width = 100
+use_small_heuristics = "Max"

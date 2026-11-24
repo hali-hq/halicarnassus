@@ -94,9 +94,12 @@ impl Layouts {
         if !self.loaded {
             self.loaded = true;
             let saved = |key: &str| host::kv_get(key).and_then(|s| Value::parse(&s));
-            if let Some(ws) = saved("workspaces").and_then(|v| workspaces::Workspaces::from_json(&v)) {
+            if let Some(ws) =
+                saved("workspaces").and_then(|v| workspaces::Workspaces::from_json(&v))
+            {
                 self.ws = ws;
-            } else if let Some(tiling) = saved("tiling").and_then(|v| tiling::Tiling::from_json(&v)) {
+            } else if let Some(tiling) = saved("tiling").and_then(|v| tiling::Tiling::from_json(&v))
+            {
                 // Saved before workspaces: it's the first one.
                 self.ws = workspaces::Workspaces::from_tiling(tiling);
             }
@@ -157,17 +160,21 @@ impl Layouts {
                         .child(text(detail.to_owned()).text_xs().text_color("text-muted")),
                 )
         };
-        div()
-            .flex_col()
-            .gap(10.)
-            .child(settings_heading("Panes", hl == Some("panes")))
-            .child(
-                div()
-                    .flex_row()
-                    .gap(8.)
-                    .child(option(tiling::Chrome::Flat, "Edge to edge", "Lines between panes; the most room"))
-                    .child(option(tiling::Chrome::Islands, "Islands", "Rounded panes with gaps between them")),
-            )
+        div().flex_col().gap(10.).child(settings_heading("Panes", hl == Some("panes"))).child(
+            div()
+                .flex_row()
+                .gap(8.)
+                .child(option(
+                    tiling::Chrome::Flat,
+                    "Edge to edge",
+                    "Lines between panes; the most room",
+                ))
+                .child(option(
+                    tiling::Chrome::Islands,
+                    "Islands",
+                    "Rounded panes with gaps between them",
+                )),
+        )
     }
 
     fn tiling(&mut self) -> &mut tiling::Tiling {
@@ -232,11 +239,21 @@ impl Layouts {
             return;
         }
         self.published_states = Some(now);
-        let state = |title: Option<&str>, on: bool| CommandState { title: title.map(str::to_owned), on: Some(on) };
-        let focus_title = if now.focus_mode { "Pane: Exit focus mode" } else { "Pane: Enter focus mode (only this pane, centred)" };
+        let state = |title: Option<&str>, on: bool| CommandState {
+            title: title.map(str::to_owned),
+            on: Some(on),
+        };
+        let focus_title = if now.focus_mode {
+            "Pane: Exit focus mode"
+        } else {
+            "Pane: Enter focus mode (only this pane, centred)"
+        };
         host::set_command_state("focus-mode", &state(Some(focus_title), now.focus_mode));
         host::set_command_state("toggle-sidebar", &state(None, now.sidebar));
-        host::set_command_state("panes-islands", &state(None, now.chrome == tiling::Chrome::Islands));
+        host::set_command_state(
+            "panes-islands",
+            &state(None, now.chrome == tiling::Chrome::Islands),
+        );
         host::set_command_state("panes-flat", &state(None, now.chrome == tiling::Chrome::Flat));
     }
 
@@ -346,11 +363,18 @@ struct OpenAt<'a> {
 
 impl<'a> OpenAt<'a> {
     fn parse(options: &'a [String]) -> Result<Self, String> {
-        let mut target = OpenAt { how: tiling::How::Auto, workspace: None, pane: None, focus: false, check: false };
+        let mut target = OpenAt {
+            how: tiling::How::Auto,
+            workspace: None,
+            pane: None,
+            focus: false,
+            check: false,
+        };
         let mut how = None;
         let mut it = options.iter();
         while let Some(option) = it.next() {
-            let mut value = || it.next().map(String::as_str).ok_or_else(|| format!("{option} needs a value."));
+            let mut value =
+                || it.next().map(String::as_str).ok_or_else(|| format!("{option} needs a value."));
             match option.as_str() {
                 "--beside" | "--replace" | "--tab" if how.is_some_and(|h| h != option.as_str()) => {
                     return Err("Give one of --beside, --replace and --tab.".into());
@@ -360,10 +384,9 @@ impl<'a> OpenAt<'a> {
                 "--pane" => {
                     let pane = value()?;
                     let id = pane.strip_prefix("pane-").unwrap_or(pane);
-                    target.pane = Some(
-                        id.parse()
-                            .map_err(|_| format!("“{pane}” isn't a pane: `hal views` names them pane-<id>."))?,
-                    );
+                    target.pane = Some(id.parse().map_err(|_| {
+                        format!("“{pane}” isn't a pane: `hal views` names them pane-<id>.")
+                    })?);
                 }
                 "--focus" => target.focus = true,
                 "--check" => target.check = true,
@@ -399,7 +422,11 @@ impl Plugin for Layouts {
             .command("new-thread-pane", "New thread in a new pane", Some("cmd-shift-n"))
             .command("close-pane", "Pane: Close (its tab, if it has several)", Some("cmd-w"))
             .command("undo-close", "Pane: Reopen the pane or tab just closed (undo)", Some("cmd-z"))
-            .command("redo-close", "Pane: Close again what was reopened (redo)", Some("cmd-shift-z"))
+            .command(
+                "redo-close",
+                "Pane: Close again what was reopened (redo)",
+                Some("cmd-shift-z"),
+            )
             .command("new-tab", "Pane: New tab", Some("cmd-t"))
             .command("next-tab", "Pane: Next tab", Some("ctrl-tab"))
             .command("previous-tab", "Pane: Previous tab", Some("ctrl-shift-tab"))
@@ -411,10 +438,26 @@ impl Plugin for Layouts {
             .command("focus-up", "Pane: Focus the one above", Some("cmd-alt-up"))
             .command("focus-down", "Pane: Focus the one below", Some("cmd-alt-down"))
             // Resize mode (see `tiling::resize`): the ids are older than it.
-            .command("boundary-left", "Pane: Resize from its left edge (then arrows move it)", Some("cmd-ctrl-left"))
-            .command("boundary-right", "Pane: Resize from its right edge (then arrows move it)", Some("cmd-ctrl-right"))
-            .command("boundary-up", "Pane: Resize from its top edge (then arrows move it)", Some("cmd-ctrl-up"))
-            .command("boundary-down", "Pane: Resize from its bottom edge (then arrows move it)", Some("cmd-ctrl-down"))
+            .command(
+                "boundary-left",
+                "Pane: Resize from its left edge (then arrows move it)",
+                Some("cmd-ctrl-left"),
+            )
+            .command(
+                "boundary-right",
+                "Pane: Resize from its right edge (then arrows move it)",
+                Some("cmd-ctrl-right"),
+            )
+            .command(
+                "boundary-up",
+                "Pane: Resize from its top edge (then arrows move it)",
+                Some("cmd-ctrl-up"),
+            )
+            .command(
+                "boundary-down",
+                "Pane: Resize from its bottom edge (then arrows move it)",
+                Some("cmd-ctrl-down"),
+            )
             .command("reset-tiling", "Layout: Reset panes", None)
             .command("equalize", "Layout: Equalize pane sizes", Some("cmd-ctrl-="))
             .command("flip-split", "Pane: Flip split (side by side ↔ stacked)", None)
@@ -424,32 +467,48 @@ impl Plugin for Layouts {
             .command("previous-workspace", "Workspace: Previous", Some("cmd-shift-["))
             .command("workspace-menu", "Workspace: Rename or set project…", None);
         let manifest = (1..=9).fold(manifest, |m, n| {
-            m.command(&format!("workspace-{n}"), &format!("Workspace: Go to {n}"), Some(&format!("cmd-{n}")))
+            m.command(
+                &format!("workspace-{n}"),
+                &format!("Workspace: Go to {n}"),
+                Some(&format!("cmd-{n}")),
+            )
         });
         // ⌃1…⌃9, then ⌃0 for the tenth: panes row by row, left to right.
         let manifest = (1..=tiling::PANE_NUMBERS).fold(manifest, |m, n| {
             let key = n % tiling::PANE_NUMBERS;
-            m.command(&format!("focus-pane-{n}"), &format!("Pane: Focus pane {n}"), Some(&format!("ctrl-{key}")))
+            m.command(
+                &format!("focus-pane-{n}"),
+                &format!("Pane: Focus pane {n}"),
+                Some(&format!("ctrl-{key}")),
+            )
         });
         tiling::Preset::ALL
             .iter()
-            .fold(manifest, |m, (_, name, title)| m.command(name, &format!("Layout: {title}"), None))
+            .fold(manifest, |m, (_, name, title)| {
+                m.command(name, &format!("Layout: {title}"), None)
+            })
             .build()
     }
 
     fn init(&mut self, previous: Option<String>) {
         // Tabs and workspaces reorder along their strips: a line shows where.
-        host::list_drops(&[("tab-drop".into(), Axis::Horizontal), ("ws-drop".into(), Axis::Horizontal)]);
+        host::list_drops(&[
+            ("tab-drop".into(), Axis::Horizontal),
+            ("ws-drop".into(), Axis::Horizontal),
+        ]);
         // A click on a divider selects it for the resize keys.
         host::divider_clicks(tiling::DIVIDER_CLICK);
         // State from a build before workspaces has none: load what's saved instead.
-        let has_workspaces = previous.as_deref().and_then(Value::parse).is_some_and(|v| v.get("ws").is_some());
+        let has_workspaces =
+            previous.as_deref().and_then(Value::parse).is_some_and(|v| v.get("ws").is_some());
         if has_workspaces && let Some(saved) = util::restore::<Layouts>(previous) {
             *self = saved;
             self.loaded = true;
             self.ws.publish();
         }
-        self.chrome = host::kv_get(PANE_STYLE_KEY).and_then(|s| tiling::Chrome::parse(&s)).unwrap_or_default();
+        self.chrome = host::kv_get(PANE_STYLE_KEY)
+            .and_then(|s| tiling::Chrome::parse(&s))
+            .unwrap_or_default();
         self.apply_chrome();
         host::watch_modifiers(Some(MODIFIERS_TIMER), NUMBERS_DELAY_MS);
         // Before anything draws: ⌘K may be what the user opens first.
@@ -469,7 +528,12 @@ impl Plugin for Layouts {
     /// (`hal open --workspace/--pane`, see [`OpenAt`]) and `workspaces`
     /// (`hal views`). `pane-style <flat|islands>`: how panes are drawn, as
     /// in Settings › Layout.
-    fn call(&mut self, method: &str, args: Vec<String>, _caller: &Caller) -> Result<String, String> {
+    fn call(
+        &mut self,
+        method: &str,
+        args: Vec<String>,
+        _caller: &Caller,
+    ) -> Result<String, String> {
         match (method, args.as_slice()) {
             ("pane-style", [style]) => {
                 let chrome = tiling::Chrome::parse(style).ok_or_else(|| format!("No pane style “{style}”: flat or islands."))?;
@@ -545,7 +609,9 @@ impl Plugin for Layouts {
             HostEvent::ActiveThreadChanged(Some(thread)) => {
                 self.active = Some(thread.clone());
                 let reference = Ref::thread(&thread).as_string();
-                if std::mem::take(&mut self.closed_active) && !self.ws.tiling().shows_thread(&thread) {
+                if std::mem::take(&mut self.closed_active)
+                    && !self.ws.tiling().shows_thread(&thread)
+                {
                     // The host's pick after the archive: activate what the
                     // focused pane shows instead (if it shows a thread).
                     if let Some(shown) = self.ws.tiling().command_thread() {
@@ -610,11 +676,14 @@ impl Plugin for Layouts {
         // With several workspaces, their tabs take the title bar (not in
         // focus mode: the pane's own tabs do).
         let layout = if self.ws.shows_bar() && !self.ws.tiling().in_focus_mode() {
-            div()
-                .size_full()
-                .flex_col()
-                .child(self.ws.render_bar(self.chrome))
-                .child(div().flex_1().min_h_0().child(self.ws.tiling().render(view.width, false, self.chrome, self.numbered)))
+            div().size_full().flex_col().child(self.ws.render_bar(self.chrome)).child(
+                div().flex_1().min_h_0().child(self.ws.tiling().render(
+                    view.width,
+                    false,
+                    self.chrome,
+                    self.numbered,
+                )),
+            )
         } else {
             self.ws.tiling().render(view.width, true, self.chrome, self.numbered)
         };
@@ -698,7 +767,10 @@ impl Plugin for Layouts {
                         w.tiling_mut().leave_focus_mode();
                         w.menu_for_active();
                     }),
-                    c if let Some(n) = c.strip_prefix("workspace-").and_then(|n| n.parse::<usize>().ok()?.checked_sub(1)) => {
+                    c if let Some(n) = c
+                        .strip_prefix("workspace-")
+                        .and_then(|n| n.parse::<usize>().ok()?.checked_sub(1)) =>
+                    {
                         self.ws_command(|w| {
                             w.switch(n);
                         });
@@ -707,7 +779,9 @@ impl Plugin for Layouts {
                         self.arrange(|t| t.apply_preset(preset));
                     }
                     // ⌃⌘ + arrow: select that edge for the arrows to move.
-                    c if let Some(dir) = c.strip_prefix("boundary-").and_then(tiling::Dir::from_key) => {
+                    c if let Some(dir) =
+                        c.strip_prefix("boundary-").and_then(tiling::Dir::from_key) =>
+                    {
                         self.arrange(|t| {
                             if t.select_edge(dir) {
                                 tiling::focus_resize_field();
@@ -726,7 +800,10 @@ impl Plugin for Layouts {
                     "focus-down" => self.command(|t| {
                         t.focus_dir(tiling::Dir::Down);
                     }),
-                    c if let Some(n) = c.strip_prefix("focus-pane-").and_then(|n| n.parse::<usize>().ok()?.checked_sub(1)) => {
+                    c if let Some(n) = c
+                        .strip_prefix("focus-pane-")
+                        .and_then(|n| n.parse::<usize>().ok()?.checked_sub(1)) =>
+                    {
                         self.command(|t| {
                             t.focus_number(n);
                         });
@@ -736,7 +813,10 @@ impl Plugin for Layouts {
                 self.publish_command_states();
                 return;
             }
-            UiEvent::Action(a) if let Some(chrome) = a.strip_prefix("pane-style:").and_then(tiling::Chrome::parse) => {
+            UiEvent::Action(a)
+                if let Some(chrome) =
+                    a.strip_prefix("pane-style:").and_then(tiling::Chrome::parse) =>
+            {
                 self.set_chrome(chrome);
                 self.publish_command_states();
                 return;
@@ -752,7 +832,9 @@ impl Plugin for Layouts {
                 return;
             }
             UiEvent::Timer(token) if token.starts_with(NOTICE_TIMER) => {
-                if token.strip_prefix(NOTICE_TIMER).and_then(|g| g.parse().ok()) == Some(self.notice_generation) {
+                if token.strip_prefix(NOTICE_TIMER).and_then(|g| g.parse().ok())
+                    == Some(self.notice_generation)
+                {
                     self.last_pane_notice = false;
                 }
                 false
@@ -830,8 +912,13 @@ mod tests {
         assert!(OpenAt::parse(&args(&["--check"])).unwrap().check);
         assert_eq!(OpenAt::parse(&args(&["--pane", "7"])).unwrap().pane, Some(7));
         assert_eq!(OpenAt::parse(&[]).unwrap().how, tiling::How::Auto);
-        assert_eq!(OpenAt::parse(&args(&["--beside", "--beside"])).unwrap().how, tiling::How::Beside);
-        for bad in [&["--beside", "--tab"][..], &["--pane", "sidebar"], &["--workspace"], &["--wat"]] {
+        assert_eq!(
+            OpenAt::parse(&args(&["--beside", "--beside"])).unwrap().how,
+            tiling::How::Beside
+        );
+        for bad in
+            [&["--beside", "--tab"][..], &["--pane", "sidebar"], &["--workspace"], &["--wat"]]
+        {
             assert!(OpenAt::parse(&args(bad)).is_err(), "{bad:?}");
         }
     }

@@ -55,9 +55,8 @@ use objc2_foundation::{
 use objc2_web_kit::{
     WKDownload, WKFindConfiguration, WKFindResult, WKFrameInfo, WKNavigation, WKNavigationAction,
     WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
-    WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters,
-    WKSnapshotConfiguration, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
-    WKWindowFeatures,
+    WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters, WKSnapshotConfiguration,
+    WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
 };
 
 pub mod downloads;
@@ -68,14 +67,8 @@ use crate::plugins::runtime::{
 };
 
 /// The key paths of `WKWebView` that change what `webview-state` says.
-const OBSERVED: [&str; 6] = [
-    "title",
-    "URL",
-    "loading",
-    "estimatedProgress",
-    "canGoBack",
-    "canGoForward",
-];
+const OBSERVED: [&str; 6] =
+    ["title", "URL", "loading", "estimatedProgress", "canGoBack", "canGoForward"];
 
 /// Something WebKit told us, for the app to act on (see [`init`]).
 enum Event {
@@ -96,11 +89,7 @@ enum Event {
     /// A snapshot for a covered page arrived.
     Snapshot(u32, Arc<RenderImage>),
     /// A page wants files (`<input type=file>`): ask which.
-    PickFiles {
-        multiple: bool,
-        directories: bool,
-        reply: FilesReply,
-    },
+    PickFiles { multiple: bool, directories: bool, reply: FilesReply },
 }
 
 /// WebKit's completion handler for an open panel. It's called exactly once:
@@ -366,14 +355,8 @@ impl Delegate {
         let Some(url) = action_url(action) else {
             return WKNavigationActionPolicy::Allow;
         };
-        let scheme = url
-            .split_once(':')
-            .map(|(s, _)| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        if !matches!(
-            scheme.as_str(),
-            "http" | "https" | "about" | "data" | "blob" | "file"
-        ) {
+        let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_default();
+        if !matches!(scheme.as_str(), "http" | "https" | "about" | "data" | "blob" | "file") {
             send(Event::External(url));
             return WKNavigationActionPolicy::Cancel;
         }
@@ -446,10 +429,7 @@ impl Delegate {
         let quiet = (domain == "NSURLErrorDomain" && code == -999)
             || (domain == "WebKitErrorDomain" && code == 102);
         if !quiet {
-            set_error(
-                self.ivars().handle,
-                Some(error.localizedDescription().to_string()),
-            );
+            set_error(self.ivars().handle, Some(error.localizedDescription().to_string()));
         }
         send(Event::Changed(self.ivars().handle));
     }
@@ -510,10 +490,7 @@ fn edit_action(event: &NSEvent) -> Option<Sel> {
     if flags - NSEventModifierFlags::Shift != NSEventModifierFlags::Command {
         return None;
     }
-    let key = event
-        .charactersIgnoringModifiers()?
-        .to_string()
-        .to_lowercase();
+    let key = event.charactersIgnoringModifiers()?.to_string().to_lowercase();
     Some(match (key.as_str(), shift) {
         ("c", false) => sel!(copy:),
         ("v", false) => sel!(paste:),
@@ -566,8 +543,7 @@ impl Drop for Page {
         // SAFETY: we added these observers in `open`, with this observer.
         unsafe {
             for key in OBSERVED {
-                self.web
-                    .removeObserver_forKeyPath(&self.delegate, &NSString::from_str(key));
+                self.web.removeObserver_forKeyPath(&self.delegate, &NSString::from_str(key));
             }
             self.web.setNavigationDelegate(None);
             self.web.setUIDelegate(None);
@@ -614,9 +590,7 @@ fn set_error(handle: u32, error: Option<String>) {
 
 fn action_url(action: &WKNavigationAction) -> Option<String> {
     // SAFETY: plain getters on live objects, on the main thread.
-    unsafe { action.request().URL() }
-        .and_then(|url| url.absoluteString())
-        .map(|s| s.to_string())
+    unsafe { action.request().URL() }.and_then(|url| url.absoluteString()).map(|s| s.to_string())
 }
 
 /// Start handling WebKit's events. Call once, at launch.
@@ -672,11 +646,9 @@ fn handle_events(batch: Vec<Event>, cx: &mut App) {
                 }
             }
             Event::External(url) => cx.open_url(&url),
-            Event::PickFiles {
-                multiple,
-                directories,
-                reply,
-            } => pick_files(multiple, directories, reply, cx),
+            Event::PickFiles { multiple, directories, reply } => {
+                pick_files(multiple, directories, reply, cx)
+            }
             Event::Snapshot(handle, image) => {
                 PAGES.with_borrow_mut(|pages| {
                     if let Some(page) = pages.get_mut(&handle) {
@@ -758,7 +730,9 @@ fn data_store(mtm: MainThreadMarker) -> Retained<WKWebsiteDataStore> {
 /// page. The version is the installed Safari's, so the agent matches it.
 fn safari_token() -> String {
     let version = NSBundle::bundleWithPath(&NSString::from_str("/Applications/Safari.app"))
-        .and_then(|b| b.objectForInfoDictionaryKey(&NSString::from_str("CFBundleShortVersionString")))
+        .and_then(|b| {
+            b.objectForInfoDictionaryKey(&NSString::from_str("CFBundleShortVersionString"))
+        })
         .and_then(|v| v.downcast::<NSString>().ok())
         .map(|v| v.to_string())
         .unwrap_or_else(|| "26.0".to_owned());
@@ -769,9 +743,7 @@ fn safari_token() -> String {
 /// version 8 ("custom") UUID so it's never all zeros.
 fn profile_uuid(data_dir: &str) -> String {
     let fnv = |seed: u64| {
-        data_dir
-            .bytes()
-            .fold(seed, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+        data_dir.bytes().fold(seed, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
     };
     let (hi, lo) = (fnv(0xcbf2_9ce4_8422_2325), fnv(0x6c62_272e_07bb_0142));
     let hi = (hi & !0xf000) | 0x8000; // version 8
@@ -881,9 +853,7 @@ fn load(web: &WKWebView, url: &str) {
         if ns_url.isFileURL() {
             // Let it read the folder the file is in (pages load their
             // stylesheets and scripts from beside them).
-            let folder = ns_url
-                .URLByDeletingLastPathComponent()
-                .unwrap_or_else(|| ns_url.clone());
+            let folder = ns_url.URLByDeletingLastPathComponent().unwrap_or_else(|| ns_url.clone());
             web.loadFileURL_allowingReadAccessToURL(&ns_url, &folder);
         } else {
             web.loadRequest(&NSURLRequest::requestWithURL(&ns_url));
@@ -905,10 +875,7 @@ fn set_error_now(web: &WKWebView, error: String) {
 /// back into this module while we use it).
 fn web_of(plugin: &str, handle: u32) -> Option<Retained<HalWebView>> {
     PAGES.with_borrow(|pages| {
-        pages
-            .get(&handle)
-            .filter(|p| p.plugin == plugin)
-            .map(|p| p.web.clone())
+        pages.get(&handle).filter(|p| p.plugin == plugin).map(|p| p.web.clone())
     })
 }
 
@@ -1004,10 +971,7 @@ pub fn close(plugin: &str, handle: u32) {
 /// Close every page `plugin` opened (it was disabled or removed).
 pub fn close_plugin(plugin: &str) {
     let pages: Vec<Page> = PAGES.with_borrow_mut(|pages| {
-        pages
-            .extract_if(.., |_, p| p.plugin == plugin)
-            .map(|(_, p)| p)
-            .collect()
+        pages.extract_if(.., |_, p| p.plugin == plugin).map(|(_, p)| p).collect()
     });
     for page in &pages {
         release_keyboard_from(Some(page));
@@ -1046,10 +1010,7 @@ pub fn dialog(plugin: &str, handle: u32) -> Option<WebviewDialogInfo> {
 /// `webview-answer-dialog`.
 pub fn answer_dialog(plugin: &str, handle: u32, ok: bool, text: &str) {
     let dialog = PAGES.with_borrow_mut(|pages| {
-        pages
-            .get_mut(&handle)
-            .filter(|p| p.plugin == plugin)
-            .and_then(|p| p.dialog.take())
+        pages.get_mut(&handle).filter(|p| p.plugin == plugin).and_then(|p| p.dialog.take())
     });
     // Answered outside the borrow: WebKit may call back meanwhile.
     if let Some(mut dialog) = dialog {
@@ -1064,10 +1025,7 @@ fn dismiss_dialog(handle: u32) {
     // Called from WebKit's callbacks too, which may come while the pages
     // are borrowed (a page being set up has no dialog).
     let dialog = PAGES.with(|pages| {
-        pages
-            .try_borrow_mut()
-            .ok()
-            .and_then(|mut pages| pages.get_mut(&handle)?.dialog.take())
+        pages.try_borrow_mut().ok().and_then(|mut pages| pages.get_mut(&handle)?.dialog.take())
     });
     if dialog.is_some() {
         drop(dialog);
@@ -1076,13 +1034,11 @@ fn dismiss_dialog(handle: u32) {
 }
 
 fn has_keyboard(web: &HalWebView) -> bool {
-    web.window()
-        .and_then(|w| w.firstResponder())
-        .is_some_and(|r| {
-            let r: &AnyObject = &r;
-            let web: &AnyObject = web;
-            std::ptr::eq(r, web)
-        })
+    web.window().and_then(|w| w.firstResponder()).is_some_and(|r| {
+        let r: &AnyObject = &r;
+        let web: &AnyObject = web;
+        std::ptr::eq(r, web)
+    })
 }
 
 /// `webview-state`.
@@ -1133,11 +1089,7 @@ pub fn place(
         let page = pages.get_mut(&handle)?;
         page.drawn = Some(Placed { bounds, visible });
         page.view = Some(view);
-        if page.covered {
-            page.snapshot.clone()
-        } else {
-            None
-        }
+        if page.covered { page.snapshot.clone() } else { None }
     })
 }
 
@@ -1183,7 +1135,8 @@ pub fn end_frame(window: &Window, cover: Cover, cx: &App) {
                 Cover::None => false,
                 Cover::All => true,
                 Cover::AllBut(view) => page.view != Some(view),
-            } || drawn.is_some_and(|p| obstructions.iter().any(|o| o.intersects(&p.visible)));
+            } || drawn
+                .is_some_and(|p| obstructions.iter().any(|o| o.intersects(&p.visible)));
             let was_covered = std::mem::replace(&mut page.covered, covered);
             let show = drawn
                 .filter(|p| {
@@ -1267,11 +1220,9 @@ pub fn end_frame(window: &Window, cover: Cover, cx: &App) {
 
 /// Whether GPUI's focus is on a view on screen other than `view`.
 fn focus_moved_off(view: Option<u64>, cx: &App) -> bool {
-    cx.try_global::<crate::plugins::screen::Screen>()
-        .is_some_and(|s| {
-            s.focused
-                .is_some_and(|f| Some(f) != view && s.views.iter().any(|v| v.id == f))
-        })
+    cx.try_global::<crate::plugins::screen::Screen>().is_some_and(|s| {
+        s.focused.is_some_and(|f| Some(f) != view && s.views.iter().any(|v| v.id == f))
+    })
 }
 
 /// A press somewhere GPUI draws: the keyboard goes back to GPUI's view, if a
@@ -1353,14 +1304,9 @@ fn render_image(image: &NSImage) -> Option<Arc<RenderImage>> {
 fn rgba(image: &NSImage) -> Option<image::RgbaImage> {
     let tiff = image.TIFFRepresentation()?;
     let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
-    let (w, h) = (
-        usize::try_from(rep.pixelsWide()).ok()?,
-        usize::try_from(rep.pixelsHigh()).ok()?,
-    );
-    let (samples, row) = (
-        usize::try_from(rep.samplesPerPixel()).ok()?,
-        usize::try_from(rep.bytesPerRow()).ok()?,
-    );
+    let (w, h) = (usize::try_from(rep.pixelsWide()).ok()?, usize::try_from(rep.pixelsHigh()).ok()?);
+    let (samples, row) =
+        (usize::try_from(rep.samplesPerPixel()).ok()?, usize::try_from(rep.bytesPerRow()).ok()?);
     let format = rep.bitmapFormat();
     let plain = rep.bitsPerSample() == 8
         && !rep.isPlanar()
@@ -1383,11 +1329,7 @@ fn rgba(image: &NSImage) -> Option<image::RgbaImage> {
         for (x, px) in line[..w * samples].chunks_exact(samples).enumerate() {
             let alpha = if samples == 4 { px[3] } else { 255 };
             // Coordinates are within `w` x `h`, which fit in u32 (checked above).
-            out.put_pixel(
-                x as u32,
-                y as u32,
-                image::Rgba([px[0], px[1], px[2], alpha]),
-            );
+            out.put_pixel(x as u32, y as u32, image::Rgba([px[0], px[1], px[2], alpha]));
         }
     }
     Some(out)
@@ -1436,14 +1378,7 @@ pub fn list() -> Vec<Listed> {
                     web.title().map(|s| s.to_string()).unwrap_or_default(),
                 )
             };
-            Listed {
-                handle,
-                plugin,
-                url,
-                title,
-                shown,
-                focused: has_keyboard(&web),
-            }
+            Listed { handle, plugin, url, title, shown, focused: has_keyboard(&web) }
         })
         .collect()
 }
@@ -1465,9 +1400,7 @@ pub fn default_page() -> Option<u32> {
 /// come back until someone answered it.
 fn web_for_hal(handle: u32) -> Result<Retained<HalWebView>, String> {
     PAGES.with_borrow(|pages| match pages.get(&handle) {
-        None => Err(format!(
-            "There's no page {handle}. `hal browser` lists them."
-        )),
+        None => Err(format!("There's no page {handle}. `hal browser` lists them.")),
         Some(page) if page.dialog.is_some() => Err(format!(
             "Page {handle} is waiting on a JavaScript dialog (alert, confirm or prompt): \
              answer it in its pane first."
@@ -1534,10 +1467,7 @@ fn js_value(value: &AnyObject) -> String {
             .flatten()
     };
     let unwrap = |s: String| {
-        s.strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .map(str::to_owned)
-            .unwrap_or(s)
+        s.strip_prefix('[').and_then(|s| s.strip_suffix(']')).map(str::to_owned).unwrap_or(s)
     };
     match json {
         Some(data) => unwrap(String::from_utf8_lossy(&data.to_vec()).into_owned()),
@@ -1591,11 +1521,8 @@ pub fn screenshot(handle: u32, path: std::path::PathBuf) -> oneshot::Receiver<Re
 /// A page waiting on a JavaScript dialog is left out: WebKit can't take its
 /// picture until the dialog's answered.
 #[allow(clippy::type_complexity, reason = "one use, spelled out in the doc")]
-pub fn capture_pages() -> Vec<(
-    Bounds<Pixels>,
-    Bounds<Pixels>,
-    oneshot::Receiver<Option<image::RgbaImage>>,
-)> {
+pub fn capture_pages()
+-> Vec<(Bounds<Pixels>, Bounds<Pixels>, oneshot::Receiver<Option<image::RgbaImage>>)> {
     let shown: Vec<(Placed, Retained<HalWebView>)> = PAGES.with_borrow(|pages| {
         pages
             .values()
@@ -1638,17 +1565,11 @@ pub fn paste_page(
     }
     let scale = window_image.width() as f32 / window_width;
     let to_px = |v: Pixels| (v.as_f32() * scale).round().max(0.) as u32;
-    let (w, h) = (
-        to_px(bounds.size.width).max(1),
-        to_px(bounds.size.height).max(1),
-    );
+    let (w, h) = (to_px(bounds.size.width).max(1), to_px(bounds.size.height).max(1));
     let page = image::imageops::resize(page, w, h, image::imageops::FilterType::Triangle);
     let (x0, y0) = (to_px(bounds.origin.x), to_px(bounds.origin.y));
     let (vx0, vy0) = (to_px(visible.origin.x), to_px(visible.origin.y));
-    let (vx1, vy1) = (
-        vx0 + to_px(visible.size.width),
-        vy0 + to_px(visible.size.height),
-    );
+    let (vx1, vy1) = (vx0 + to_px(visible.size.width), vy0 + to_px(visible.size.height));
     for y in vy0..vy1.min(window_image.height()) {
         for x in vx0..vx1.min(window_image.width()) {
             if let Some(pixel) = page.get_pixel_checked(x.wrapping_sub(x0), y.wrapping_sub(y0)) {
@@ -1665,17 +1586,10 @@ mod tests {
     #[test]
     fn profile_uuids_are_stable_and_well_formed() {
         let a = profile_uuid("/Users/x/Library/Application Support/Halicarnassus");
-        assert_eq!(
-            a,
-            profile_uuid("/Users/x/Library/Application Support/Halicarnassus")
-        );
+        assert_eq!(a, profile_uuid("/Users/x/Library/Application Support/Halicarnassus"));
         assert_ne!(a, profile_uuid("/tmp/hal-test"));
         assert_eq!(a.len(), 36);
         assert_eq!(&a[14..15], "8", "version 8");
-        assert!(
-            matches!(&a[19..20], "8" | "9" | "a" | "b"),
-            "RFC 4122 variant"
-        );
+        assert!(matches!(&a[19..20], "8" | "9" | "a" | "b"), "RFC 4122 variant");
     }
 }
-

@@ -81,10 +81,16 @@ mod tests {
     fn the_header_goes_on_text_messages_once() {
         let input = json!({ "to": "uds:/tmp/cc-socks/1.sock", "message": "hi", "summary": "s" });
         let headed = with_header(&input, "[From thread 1]").unwrap();
-        assert_eq!(headed, json!({ "to": "uds:/tmp/cc-socks/1.sock", "message": "[From thread 1]\n\nhi", "summary": "s" }));
+        assert_eq!(
+            headed,
+            json!({ "to": "uds:/tmp/cc-socks/1.sock", "message": "[From thread 1]\n\nhi", "summary": "s" })
+        );
         assert_eq!(with_header(&headed, "[From thread 1]"), None);
         // Structured messages (shutdown requests and such) are left alone.
-        assert_eq!(with_header(&json!({ "to": "x", "message": { "type": "shutdown_request" } }), "[h]"), None);
+        assert_eq!(
+            with_header(&json!({ "to": "x", "message": { "type": "shutdown_request" } }), "[h]"),
+            None
+        );
         assert_eq!(with_header(&input, ""), None);
     }
 

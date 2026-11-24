@@ -20,9 +20,9 @@ use hal_sdk::{
 
 use crate::git::{self, Mark, Worktree};
 use crate::{
-    CHANGES, Dir, FAST_TICK_MS, Job, LAYOUTS, MARKS_SECS, MAX_FILES, MAX_MATCHES, PANEL, REFRESH_SECS, ROW_H, Row, TICK_MS,
-    TREE_KEYS, empty_state, file_url, fingerprint, flatten, folder_gone, gone_state, list_dir, menu_box,
-    menu_heading, menu_item, menu_separator,
+    CHANGES, Dir, FAST_TICK_MS, Job, LAYOUTS, MARKS_SECS, MAX_FILES, MAX_MATCHES, PANEL,
+    REFRESH_SECS, ROW_H, Row, TICK_MS, TREE_KEYS, empty_state, file_url, fingerprint, flatten,
+    folder_gone, gone_state, list_dir, menu_box, menu_heading, menu_item, menu_separator,
 };
 
 /// Prefixes of a pane's filter field and list ids: the host keys inputs and
@@ -133,11 +133,14 @@ impl Shared {
         match self.cwds.get(id) {
             Some((cwd, at)) if now.saturating_sub(*at) < CWD_SECS => Some(cwd.clone()),
             _ => {
-                let cwd = host::thread(id).map(|t| t.cwd).filter(|cwd| !cwd.is_empty()).map(|home| {
-                    let location = host::thread_location(id);
-                    let at = location.as_ref().map(|l| (l.dir.as_str(), l.checkout.as_deref(), l.worktree));
-                    thread_folder(&home, at)
-                });
+                let cwd =
+                    host::thread(id).map(|t| t.cwd).filter(|cwd| !cwd.is_empty()).map(|home| {
+                        let location = host::thread_location(id);
+                        let at = location
+                            .as_ref()
+                            .map(|l| (l.dir.as_str(), l.checkout.as_deref(), l.worktree));
+                        thread_folder(&home, at)
+                    });
                 match &cwd {
                     Some(cwd) => self.cwds.insert(id.to_owned(), (cwd.clone(), now)),
                     None => self.cwds.remove(id),
@@ -187,7 +190,10 @@ fn thread_folder(home: &str, at: Option<(&str, Option<&str>, bool)>) -> String {
 /// until the view has been drawn once (`views` is as of the last frame).
 pub fn pane_key(views: &[ViewEntry], id: u64) -> Option<String> {
     let view = views.iter().find(|v| v.id == id)?;
-    let parent = view.parent.and_then(|p| views.iter().find(|v| v.id == p)).map_or("", |v| v.plugin.as_str());
+    let parent = view
+        .parent
+        .and_then(|p| views.iter().find(|v| v.id == p))
+        .map_or("", |v| v.plugin.as_str());
     Some(format!("{parent}/{}", view.slot))
 }
 
@@ -259,7 +265,8 @@ impl Pane {
     /// A new pane, on what the workspace is about (`here`): its thread, or
     /// pinned to its project.
     pub fn new(key: String, here: &Here, legacy: Option<Saved>) -> Pane {
-        let mut saved = Saved { thread: here.thread().map(str::to_owned), ..legacy.unwrap_or_default() };
+        let mut saved =
+            Saved { thread: here.thread().map(str::to_owned), ..legacy.unwrap_or_default() };
         if let Here::Project(project) = here
             && saved.pinned.is_none()
         {
@@ -469,7 +476,8 @@ impl Pane {
         if count == 0 {
             return;
         }
-        let current = self.root.as_deref().and_then(|r| self.worktrees.iter().position(|w| w.path == r));
+        let current =
+            self.root.as_deref().and_then(|r| self.worktrees.iter().position(|w| w.path == r));
         let next = match (current, forward) {
             (Some(ix), true) => (ix + 1) % count,
             (Some(ix), false) => (ix + count - 1) % count,
@@ -627,7 +635,8 @@ impl Pane {
         }
         let root = self.root.as_deref()?;
         let works_here = |id: &String| {
-            host::thread_location(id).is_some_and(|l| l.checkout.as_deref().unwrap_or(&l.dir) == root)
+            host::thread_location(id)
+                .is_some_and(|l| l.checkout.as_deref().unwrap_or(&l.dir) == root)
         };
         sh.thread_now()
             .into_iter()
@@ -736,7 +745,8 @@ impl Pane {
         if paths.is_empty() {
             return;
         }
-        let current = self.saved.selected.as_deref().and_then(|s| paths.iter().position(|p| *p == s));
+        let current =
+            self.saved.selected.as_deref().and_then(|s| paths.iter().position(|p| *p == s));
         let next = match current {
             Some(ix) => ix.saturating_add_signed(delta).min(paths.len() - 1),
             None if delta > 0 => 0,
@@ -753,7 +763,9 @@ impl Pane {
             self.rebuild_rows();
         }
         let Some(selected) = self.saved.selected.as_deref() else { return };
-        if let Some(ix) = self.rows.iter().position(|k| Row::parse(k).is_some_and(|r| r.path == selected)) {
+        if let Some(ix) =
+            self.rows.iter().position(|k| Row::parse(k).is_some_and(|r| r.path == selected))
+        {
             host::scroll_to_child(&self.list_id(), u32::try_from(ix).unwrap_or(u32::MAX));
         }
     }
@@ -764,8 +776,10 @@ impl Pane {
             self.mention_selected();
             return;
         }
-        let Some(name) =
-            TREE_KEYS.iter().map(|(name, ..)| *name).find(|name| sh.tree_keys_of(name).iter().any(|k| k == key))
+        let Some(name) = TREE_KEYS
+            .iter()
+            .map(|(name, ..)| *name)
+            .find(|name| sh.tree_keys_of(name).iter().any(|k| k == key))
         else {
             return;
         };
@@ -775,7 +789,11 @@ impl Pane {
         let selected = self.saved.selected.clone();
         // The selected row's (folder, unfolded, mark), as drawn.
         let row = selected.as_deref().and_then(|s| {
-            self.rows.iter().filter_map(|k| Row::parse(k)).find(|r| r.path == s).map(|r| (r.dir, r.expanded, r.mark))
+            self.rows
+                .iter()
+                .filter_map(|k| Row::parse(k))
+                .find(|r| r.path == s)
+                .map(|r| (r.dir, r.expanded, r.mark))
         });
         let (dir, unfolded, mark) = row.unwrap_or_default();
         match (name, selected) {
@@ -858,11 +876,8 @@ impl Pane {
             return;
         }
         let empty = BTreeSet::new();
-        let expanded = self
-            .root
-            .as_ref()
-            .and_then(|r| self.saved.expanded.get(r))
-            .unwrap_or(&empty);
+        let expanded =
+            self.root.as_ref().and_then(|r| self.saved.expanded.get(r)).unwrap_or(&empty);
         let mut rows = Vec::new();
         flatten(&self.tree, "", 0, expanded, &self.marks, selected, menu, &mut rows);
         self.rows = rows;
@@ -901,15 +916,29 @@ impl Pane {
 
         // A changed file: its diff is a click away.
         let diff = (!row.dir && row.mark != Mark::None).then(|| {
-            icon_button("pencil").size(20.).tooltip("Show diff").on_click(action("show-diff", row.path))
+            icon_button("pencil")
+                .size(20.)
+                .tooltip("Show diff")
+                .on_click(action("show-diff", row.path))
         });
         if row.flat {
             // A filter match: the file name, then its folder.
             let folder = row.path.rsplit_once('/').map_or("", |(dir, _)| dir);
             el = el
                 .child(icon("file").size(13.).text_color("text-faint"))
-                .child(crate::mark_color(div().flex_none().max_w(220.).truncate(), row.mark).child(name.to_owned()))
-                .child(div().flex_1().min_w_0().truncate().text_xs().text_color("text-faint").child(folder.to_owned()));
+                .child(
+                    crate::mark_color(div().flex_none().max_w(220.).truncate(), row.mark)
+                        .child(name.to_owned()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color("text-faint")
+                        .child(folder.to_owned()),
+                );
         } else {
             el = el
                 .child(if row.dir {
@@ -931,7 +960,8 @@ impl Pane {
                 .child(if row.dir {
                     div().flex_1().min_w_0().truncate().child(name.to_owned())
                 } else {
-                    crate::mark_color(div().flex_1().min_w_0().truncate(), row.mark).child(name.to_owned())
+                    crate::mark_color(div().flex_1().min_w_0().truncate(), row.mark)
+                        .child(name.to_owned())
                 })
                 .when_some(crate::mark_token(row.mark).filter(|_| row.dir), |d, color| {
                     d.child(div().flex_none().size(6.).rounded(3.).bg(color))
@@ -955,11 +985,11 @@ impl Pane {
             Some(_) if !self.saved.filter.is_empty() && self.matches.is_empty() => {
                 empty_state("No matching files.", false)
             }
-            Some(_) => div()
-                .flex_1()
-                .min_h_0()
-                .px(4.)
-                .child(list(self.list_id(), self.rows.clone(), false)),
+            Some(_) => div().flex_1().min_h_0().px(4.).child(list(
+                self.list_id(),
+                self.rows.clone(),
+                false,
+            )),
         };
 
         div()
@@ -982,7 +1012,9 @@ impl Pane {
                         .child(icon("search").size(12.).text_color("text-faint"))
                         .child(
                             div().flex_1().min_w_0().child(
-                                text_input(self.filter_id(), "Filter files").max_lines(1).intercept(&filter_keys),
+                                text_input(self.filter_id(), "Filter files")
+                                    .max_lines(1)
+                                    .intercept(&filter_keys),
                             ),
                         ),
                 ),
@@ -1051,20 +1083,24 @@ impl Pane {
             .px(6.)
             .py(6.)
             .child(div().flex_1().min_w_0().flex_row().child(title))
-            .child(
-                icon_button("rows")
-                    .tooltip("Collapse all folders")
-                    .on_click("collapse-all"),
-            )
+            .child(icon_button("rows").tooltip("Collapse all folders").on_click("collapse-all"))
             .child(icon_button("refresh").tooltip("Refresh").on_click("refresh"))
     }
 
     fn projects_menu(&self, sh: &Shared) -> El {
         let free = self.saved.pinned.is_none();
-        let on_yours = free && !self.saved.follow && self.saved.thread.is_some() && self.saved.thread == sh.thread_now();
-        let mut menu = menu_box(OverlayAnchor::BelowLeft, "close-projects-menu", "projects-menu-box")
-            .child(menu_item("The thread you're in", on_yours, "this-thread".into()))
-            .child(menu_item("Follow the thread you're in", free && self.saved.follow, "follow".into()));
+        let on_yours = free
+            && !self.saved.follow
+            && self.saved.thread.is_some()
+            && self.saved.thread == sh.thread_now();
+        let mut menu =
+            menu_box(OverlayAnchor::BelowLeft, "close-projects-menu", "projects-menu-box")
+                .child(menu_item("The thread you're in", on_yours, "this-thread".into()))
+                .child(menu_item(
+                    "Follow the thread you're in",
+                    free && self.saved.follow,
+                    "follow".into(),
+                ));
         let projects = host::projects();
         if !projects.is_empty() {
             menu = menu.child(menu_heading("Projects"));
@@ -1072,7 +1108,8 @@ impl Pane {
         for project in projects {
             let current = self.saved.pinned.as_deref() == Some(project.path.as_str());
             menu = menu.child(
-                menu_item(&project.name, current, action("pin", &project.path)).tooltip(project.path.clone()),
+                menu_item(&project.name, current, action("pin", &project.path))
+                    .tooltip(project.path.clone()),
             );
         }
         if !self.worktrees.is_empty() {
@@ -1084,10 +1121,11 @@ impl Pane {
                 Some(branch) => format!("{branch}\n{}", worktree.path),
                 None => format!("detached\n{}", worktree.path),
             };
-            menu = menu.child(menu_item(worktree.name(), current, action("pin", &worktree.path)).tooltip(tip));
+            menu = menu.child(
+                menu_item(worktree.name(), current, action("pin", &worktree.path)).tooltip(tip),
+            );
         }
-        menu.child(menu_separator())
-            .child(menu_item("Open folder…", false, "open-project".into()))
+        menu.child(menu_separator()).child(menu_item("Open folder…", false, "open-project".into()))
     }
 
     fn context_menu(&self, path: &str, dir: bool, mark: Mark) -> El {
@@ -1104,7 +1142,11 @@ impl Pane {
             menu = menu.child(menu_item("Show diff", false, action("show-diff", path)));
         }
         if !dir {
-            menu = menu.child(menu_item("Open containing folder", false, action("open-folder-of", path)));
+            menu = menu.child(menu_item(
+                "Open containing folder",
+                false,
+                action("open-folder-of", path),
+            ));
             menu = menu.child(menu_item("Open in a new pane", false, action("open-in-pane", path)));
             menu = menu.child(menu_item("Open in a new tab", false, action("open-in-tab", path)));
         }
@@ -1209,8 +1251,11 @@ pub fn panel_shown() -> bool {
 
 /// The tree's keys, as bound now, in a faint line.
 fn key_hints(sh: &Shared) -> El {
-    let key = |name: &str| sh.tree_keys_of(name).first().map(|k| util::pretty_keys(k)).unwrap_or_default();
-    let mention = sh.mention_keys.iter().flatten().next().map(|k| util::pretty_keys(k)).unwrap_or_default();
+    let key = |name: &str| {
+        sh.tree_keys_of(name).first().map(|k| util::pretty_keys(k)).unwrap_or_default()
+    };
+    let mention =
+        sh.mention_keys.iter().flatten().next().map(|k| util::pretty_keys(k)).unwrap_or_default();
     let hints = [
         format!("{}{} move", key("prev"), key("next")),
         format!("{} open", key("open")),
@@ -1327,8 +1372,10 @@ mod tests {
     #[test]
     fn the_first_pane_carries_on_with_the_old_panel_state() {
         // What the one panel saved before panes had their own.
-        let legacy = json::Value::parse(r#"{"pinned":"/w","expanded":{"/w":["src"]},"selected":"src/a.rs"}"#)
-            .and_then(|v| Saved::from_json(&v));
+        let legacy = json::Value::parse(
+            r#"{"pinned":"/w","expanded":{"/w":["src"]},"selected":"src/a.rs"}"#,
+        )
+        .and_then(|v| Saved::from_json(&v));
         let pane = Pane::new("k".into(), &Here::Thread("t".into()), legacy);
         assert_eq!(pane.saved.thread.as_deref(), Some("t"));
         assert_eq!(pane.saved.pinned.as_deref(), Some("/w"));
@@ -1359,7 +1406,10 @@ mod tests {
         };
         let lasting = saved.lasting();
         assert_eq!((lasting.selected, lasting.filter, lasting.opened), (None, String::new(), None));
-        assert_eq!((lasting.thread, lasting.pinned, lasting.expanded), (saved.thread, saved.pinned, saved.expanded));
+        assert_eq!(
+            (lasting.thread, lasting.pinned, lasting.expanded),
+            (saved.thread, saved.pinned, saved.expanded)
+        );
     }
 
     #[test]

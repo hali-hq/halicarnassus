@@ -136,7 +136,11 @@ impl Tiling {
             }
         }
         if width > 0. {
-            cx.widths = tree.rects().into_iter().map(|(id, [x0, _, x1, _])| (id, (x1 - x0) * width)).collect();
+            cx.widths = tree
+                .rects()
+                .into_iter()
+                .map(|(id, [x0, _, x1, _])| (id, (x1 - x0) * width))
+                .collect();
         }
         // Resize mode: not over the ghost's preview, whose splits aren't `root`'s.
         let resizing = if chosen.is_none() { self.resize_overlay(width, cx.islands) } else { None };
@@ -153,15 +157,17 @@ impl Tiling {
     pub(super) fn tile(&self, tile: &Tile, top: bool, left: bool, cx: &Ctx) -> El {
         match tile {
             Tile::Pane(pane) => self.pane(pane, top, left, cx),
-            Tile::Split { id, axis, sizes, children } => split(format!("tile-{id}"), *axis, sizes.clone())
-                .min_size(MIN_PANE)
-                .children(children.iter().enumerate().map(|(ix, child)| {
-                    let (top, left) = match axis {
-                        Axis::Horizontal => (top, left && ix == 0),
-                        Axis::Vertical => (top && ix == 0, left),
-                    };
-                    self.tile(child, top, left, cx)
-                })),
+            Tile::Split { id, axis, sizes, children } => {
+                split(format!("tile-{id}"), *axis, sizes.clone()).min_size(MIN_PANE).children(
+                    children.iter().enumerate().map(|(ix, child)| {
+                        let (top, left) = match axis {
+                            Axis::Horizontal => (top, left && ix == 0),
+                            Axis::Vertical => (top && ix == 0, left),
+                        };
+                        self.tile(child, top, left, cx)
+                    }),
+                )
+            }
         }
     }
 
@@ -175,12 +181,18 @@ impl Tiling {
         let sidebarish = pane.show == SIDEBAR;
         // Islands have no line under the header: the focused pane's frame
         // lights up instead.
-        let frame = if cx.panes > 1 && cx.focused == id { faded("accent", 0.6) } else { Color::from("border") };
+        let frame = if cx.panes > 1 && cx.focused == id {
+            faded("accent", 0.6)
+        } else {
+            Color::from("border")
+        };
         let el = div()
             .size_full()
             .flex_col()
             .relative()
-            .when(cx.islands, |d| d.rounded(ISLAND_RADIUS).border_1().border_color(frame).overflow_hidden())
+            .when(cx.islands, |d| {
+                d.rounded(ISLAND_RADIUS).border_1().border_color(frame).overflow_hidden()
+            })
             .when(sidebarish, |d| d.bg("sidebar-bg"))
             .drop_target(action("tile-drop", id))
             .reference_drop_target(action("tile-drop", id))
@@ -198,7 +210,9 @@ impl Tiling {
             })
             // The pane being moved, in its new place under the glass.
             .when(ghost, |d| d.child(div().absolute().inset(0.).child(Self::ghost().size_full())))
-            .when_some(cx.numbered.iter().position(|p| *p == id), |d, n| d.child(number_badge(n, cx.focused == id)));
+            .when_some(cx.numbered.iter().position(|p| *p == id), |d, n| {
+                d.child(number_badge(n, cx.focused == id))
+            });
         if cx.islands { div().size_full().p(ISLAND_GAP / 2.).child(el) } else { el }
     }
 
@@ -217,7 +231,9 @@ impl Tiling {
             .pl(if top && left { TRAFFIC_LIGHTS_W } else { 6. })
             .pr(6.)
             // Islands: no line under it, and no fill over the frame's corners.
-            .when(!cx.islands && !cx.bare, |d| d.bg("sidebar-bg").border_b(1.).border_color("border"))
+            .when(!cx.islands && !cx.bare, |d| {
+                d.bg("sidebar-bg").border_b(1.).border_color("border")
+            })
             .overflow_hidden()
             .when(top, |d| d.window_drag())
             .reference_drop_target(action("tab-strip", id));
@@ -231,7 +247,11 @@ impl Tiling {
                 None => (shown.clone(), shown.clone()),
             };
             // The shown tab too, so a tab doesn't change width as it's picked.
-            let status = cx.catalog.iter().find(|i| i.entry.reference == show).and_then(|i| i.entry.status.clone());
+            let status = cx
+                .catalog
+                .iter()
+                .find(|i| i.entry.reference == show)
+                .and_then(|i| i.entry.status.clone());
             strip = strip.child(
                 div()
                     .relative()
@@ -249,7 +269,9 @@ impl Tiling {
                     // Every tab has the border, so the current one's doesn't
                     // make it wider; only the current one shows it.
                     .border_1()
-                    .when(current, |d| d.bg("surface-raised").border_color("border").text_color("text"))
+                    .when(current, |d| {
+                        d.bg("surface-raised").border_color("border").text_color("text")
+                    })
                     .when(!current, |d| {
                         d.border_color(faded("border", 0.))
                             .text_color("text-muted")
@@ -262,7 +284,9 @@ impl Tiling {
                     .drop_target(format!("tab-drop:{id}:{ix}"))
                     .reference_drop_target(format!("tab-drop:{id}:{ix}"))
                     .when_some(status.filter(|s| s.kind != StatusKind::Info), |d, status| {
-                        d.child(div().text_color(status_color(status.kind)).child(status_mark(&status)))
+                        d.child(
+                            div().text_color(status_color(status.kind)).child(status_mark(&status)),
+                        )
                     })
                     .child(div().flex_1().min_w_0().truncate().child(title))
                     .child(
@@ -282,48 +306,44 @@ impl Tiling {
                     .when(menu == Some((id, ix)), |d| d.child(self.tab_menu(id, &shown))),
             );
         }
-        strip.child(
-            div()
-                .flex_none()
-                .size(22.)
-                .rounded(5.)
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .text_color("text-faint")
-                .hover(|s| s.bg("surface-hover").text_color("text"))
-                .tooltip("New tab  ⌘T")
-                .on_click(action("tab-new", id))
-                .child(icon("plus").size(12.)),
-        )
-        // Focus mode has no header, whose ✕ holds "Close this pane?".
-        .when(cx.bare && self.confirm_close == Some(id), |d| {
-            d.child(div().flex_1()).child(div().relative().flex_none().child(Self::confirm_card(pane, cx)))
-        })
+        strip
+            .child(
+                div()
+                    .flex_none()
+                    .size(22.)
+                    .rounded(5.)
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .text_color("text-faint")
+                    .hover(|s| s.bg("surface-hover").text_color("text"))
+                    .tooltip("New tab  ⌘T")
+                    .on_click(action("tab-new", id))
+                    .child(icon("plus").size(12.)),
+            )
+            // Focus mode has no header, whose ✕ holds "Close this pane?".
+            .when(cx.bare && self.confirm_close == Some(id), |d| {
+                d.child(div().flex_1())
+                    .child(div().relative().flex_none().child(Self::confirm_card(pane, cx)))
+            })
     }
 
     /// A pane that shows nothing yet: the picker, in place, as tall as the
     /// pane.
     pub(super) fn empty_pane(&self, pane: &Pane, cx: &Ctx) -> El {
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex_col()
-            .items_center()
-            .pt(28.)
-            .pb(12.)
-            .px(16.)
-            .child(
-                div()
-                    .w_full()
-                    .max_w(680.)
-                    .flex_1()
-                    .min_h_0()
-                    .flex_col()
-                    .gap(8.)
-                    .child(text("What should this pane show?").text_sm().medium().text_color("text-muted"))
-                    .child(self.picker(pane, cx, true)),
-            )
+        div().flex_1().min_h_0().flex_col().items_center().pt(28.).pb(12.).px(16.).child(
+            div()
+                .w_full()
+                .max_w(680.)
+                .flex_1()
+                .min_h_0()
+                .flex_col()
+                .gap(8.)
+                .child(
+                    text("What should this pane show?").text_sm().medium().text_color("text-muted"),
+                )
+                .child(self.picker(pane, cx, true)),
+        )
     }
 
     pub(super) fn header(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
@@ -360,15 +380,28 @@ impl Tiling {
                     let name = name().text_color("text").on_click(action("tile-focus-pane", id));
                     d.child(div().h(height).min_w_0().flex_row().items_center().child(name))
                 })
-                .child(div().flex_1().min_w_0().min_h(height).flex_row().items_center().overflow_hidden().child(mount(
-                    Ref::panel(HEADER),
-                    format!("pane-{id}/header"),
-                    if thread.is_empty() {
-                        "{}".to_owned()
-                    } else {
-                        props(&[("thread", thread), ("line", &height.to_string()), ("untitled", "1")])
-                    },
-                ))),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h(height)
+                        .flex_row()
+                        .items_center()
+                        .overflow_hidden()
+                        .child(mount(
+                            Ref::panel(HEADER),
+                            format!("pane-{id}/header"),
+                            if thread.is_empty() {
+                                "{}".to_owned()
+                            } else {
+                                props(&[
+                                    ("thread", thread),
+                                    ("line", &height.to_string()),
+                                    ("untitled", "1"),
+                                ])
+                            },
+                        )),
+                ),
             // The sidebar says what it is; a title would only repeat "Threads".
             None if pane.show == SIDEBAR => div().flex_1(),
             // Click the title to change what the pane shows.
@@ -392,7 +425,9 @@ impl Tiling {
         // Pane: Rename tab in a pane with one tab (no strip): its menu
         // hangs under the header's title.
         let title = match self.tab_menu_target() {
-            Some((menu, _)) if menu == id && pane.tab_count() < 2 => title.relative().child(self.tab_menu(id, &cx.title(&pane.show))),
+            Some((menu, _)) if menu == id && pane.tab_count() < 2 => {
+                title.relative().child(self.tab_menu(id, &cx.title(&pane.show)))
+            }
             _ => title,
         };
         // Everything sits on the first line, `height` tall (beside the
@@ -406,9 +441,17 @@ impl Tiling {
             .flex_row()
             .items_start()
             .gap(2.)
-            .pl(if top && left { TRAFFIC_LIGHTS_W } else if sliver { 2. } else { 10. })
+            .pl(if top && left {
+                TRAFFIC_LIGHTS_W
+            } else if sliver {
+                2.
+            } else {
+                10.
+            })
             .pr(if sliver { 2. } else { 8. })
-            .when(!cx.islands, |d| d.border_b(1.).border_color(if focused { "accent" } else { "border" }))
+            .when(!cx.islands, |d| {
+                d.border_b(1.).border_color(if focused { "accent" } else { "border" })
+            })
             .when(top, |d| d.window_drag())
             .child(title)
             // Always shown: appearing on hover squeezed the header, so
@@ -455,8 +498,14 @@ impl Tiling {
                     div()
                         .relative()
                         .flex_none()
-                        .child(icon_button("x").tooltip("Close pane (⌘W)").on_click(action("tile-close", id)))
-                        .when(self.confirm_close == Some(id), |d| d.child(Self::confirm_card(pane, cx))),
+                        .child(
+                            icon_button("x")
+                                .tooltip("Close pane (⌘W)")
+                                .on_click(action("tile-close", id)),
+                        )
+                        .when(self.confirm_close == Some(id), |d| {
+                            d.child(Self::confirm_card(pane, cx))
+                        }),
                 )
             })
     }
@@ -479,15 +528,27 @@ impl Tiling {
             .shadow()
             .flex_col()
             .gap(10.)
-            .child(text(if tab { "Close this tab?" } else { "Close this pane?" }).text_sm().medium().text_color("text"))
-            .child(text(confirm_text(&pane.show, &cx.title(&pane.show), tab)).text_xs().text_color("text-muted"))
+            .child(
+                text(if tab { "Close this tab?" } else { "Close this pane?" })
+                    .text_sm()
+                    .medium()
+                    .text_color("text"),
+            )
+            .child(
+                text(confirm_text(&pane.show, &cx.title(&pane.show), tab))
+                    .text_xs()
+                    .text_color("text-muted"),
+            )
             .child(
                 div()
                     .flex_row()
                     .justify_end()
                     .gap(6.)
                     .child(ghost_button("Cancel").on_click("tile-close-cancel"))
-                    .child(primary_button(if tab { "Close tab  ⌘W" } else { "Close pane  ⌘W" }).on_click(action("tile-close", id))),
+                    .child(
+                        primary_button(if tab { "Close tab  ⌘W" } else { "Close pane  ⌘W" })
+                            .on_click(action("tile-close", id)),
+                    ),
             )
     }
 
@@ -504,7 +565,12 @@ impl Tiling {
                 .text_sm()
                 .hover(|s| s.bg("surface-hover"))
                 .on_click(act)
-                .child(div().w(14.).flex_none().when(selected, |d| d.child(icon("check").size(12.).text_color("accent"))))
+                .child(
+                    div()
+                        .w(14.)
+                        .flex_none()
+                        .when(selected, |d| d.child(icon("check").size(12.).text_color("accent"))),
+                )
                 .child(div().flex_1().min_w_0().truncate().child(label))
         };
         // Under the title that opens it.
@@ -528,19 +594,22 @@ impl Tiling {
             .child(item("Split right".into(), false, action("tile-split-right", id)))
             .child(item("Split down".into(), false, action("tile-split-down", id)));
         if cx.panes > 1 {
-            menu = menu
-                .child(div().h(1.).my(4.).bg("border"))
-                .child(item("Close pane".into(), false, action("tile-close", id)));
+            menu = menu.child(div().h(1.).my(4.).bg("border")).child(item(
+                "Close pane".into(),
+                false,
+                action("tile-close", id),
+            ));
         }
         // The presets and Equalize, as in ⌘K.
-        menu = menu.child(div().h(1.).my(4.).bg("border")).child(
-            div().px(10.).pt(4.).pb(2.).text_xs().text_color("text-muted").child("Layout"),
-        );
+        menu = menu
+            .child(div().h(1.).my(4.).bg("border"))
+            .child(div().px(10.).pt(4.).pb(2.).text_xs().text_color("text-muted").child("Layout"));
         for (_, name, title) in Preset::ALL {
             menu = menu.child(item(title.into(), false, format!("tile-preset:{id}:{name}")));
         }
         if cx.panes > 1 {
-            menu = menu.child(item("Equalize pane sizes".into(), false, action("tile-equalize", id)));
+            menu =
+                menu.child(item("Equalize pane sizes".into(), false, action("tile-equalize", id)));
         }
         menu
     }
@@ -640,7 +709,9 @@ pub(super) const SIDEBAR_SLOT: &str = "sidebar";
 pub(super) fn confirm_text(reference: &str, title: &str, tab: bool) -> String {
     let what = match Ref::parse(reference).map(|r| r.kind) {
         Some(kind) if kind == Ref::THREAD => format!("Claude is still working in “{title}”."),
-        Some(kind) if kind == Ref::TERMINAL => format!("A program is still running in the terminal “{title}”."),
+        Some(kind) if kind == Ref::TERMINAL => {
+            format!("A program is still running in the terminal “{title}”.")
+        }
         _ => format!("“{title}” is still running."),
     };
     let closing = if tab { "the tab" } else { "the pane" };

@@ -190,21 +190,30 @@ impl Tasks {
     /// the shown repository: open ones first (by priority), then closed ones,
     /// most recently updated first. A mention sends Claude the issue.
     fn offer_mentions(&self) {
-        let mut issues: Vec<(&Issue, Status)> = self.issues.iter().map(|i| (i, self.status_of(i))).collect();
-        issues.sort_by_key(|(i, status)| (status.closed(), store::priority_rank(i.priority), std::cmp::Reverse(i.updated)));
+        let mut issues: Vec<(&Issue, Status)> =
+            self.issues.iter().map(|i| (i, self.status_of(i))).collect();
+        issues.sort_by_key(|(i, status)| {
+            (status.closed(), store::priority_rank(i.priority), std::cmp::Reverse(i.updated))
+        });
         let items = issues
             .into_iter()
             .map(|(issue, status)| Mentionable {
                 token: issue.id.clone(),
                 title: issue.title.clone(),
-                detail: format!("{} · {} · {}", issue.id, status.title(), store::priority_title(issue.priority)),
+                detail: format!(
+                    "{} · {} · {}",
+                    issue.id,
+                    status.title(),
+                    store::priority_title(issue.priority)
+                ),
                 label: chip_label(issue),
                 icon: status_icon(status).into(),
                 context: mention_context(issue, status),
             })
             .collect();
         // The checkout shown, and the one the active thread is in.
-        let mut folders: Vec<String> = self.place.iter().flat_map(|p| [p.main.clone(), p.checkout.clone()]).collect();
+        let mut folders: Vec<String> =
+            self.place.iter().flat_map(|p| [p.main.clone(), p.checkout.clone()]).collect();
         folders.dedup();
         host::set_mentionables(&MentionSource {
             plugin: String::new(),
@@ -220,8 +229,10 @@ impl Tasks {
     /// Focus the filter when a Tasks panel appears (opened, or its layout
     /// switched to), not when it was already there or came with the launch.
     fn note_views(&mut self) {
-        let now: Vec<u64> = host::views().into_iter().filter(|v| v.plugin == ID).map(|v| v.id).collect();
-        let appeared = self.views.as_ref().is_some_and(|before| now.iter().any(|v| !before.contains(v)));
+        let now: Vec<u64> =
+            host::views().into_iter().filter(|v| v.plugin == ID).map(|v| v.id).collect();
+        let appeared =
+            self.views.as_ref().is_some_and(|before| now.iter().any(|v| !before.contains(v)));
         self.views = Some(now);
         if appeared && self.open.is_none() {
             focus_filter_soon();
@@ -251,7 +262,9 @@ impl Tasks {
                     || i.labels.iter().any(|l| l.to_lowercase().contains(&q))
             })
             .collect();
-        rows.sort_by(|a, b| self.status_of(a).cmp(&self.status_of(b)).then_with(|| self.sort.compare(a, b)));
+        rows.sort_by(|a, b| {
+            self.status_of(a).cmp(&self.status_of(b)).then_with(|| self.sort.compare(a, b))
+        });
         rows
     }
 
@@ -327,7 +340,10 @@ impl Tasks {
              explains the tracker), and finish with `hal call tasks done`.",
             issue.id, issue.title, issue.id
         );
-        let options = ThreadOptions { title: Some(format!("{}: {}", issue.id, issue.title)), ..Default::default() };
+        let options = ThreadOptions {
+            title: Some(format!("{}: {}", issue.id, issue.title)),
+            ..Default::default()
+        };
         let thread = match host::start_thread_with(&place.main, &prompt, &options) {
             Ok(thread) => thread,
             Err(err) => return self.act(Err(err)),
@@ -374,12 +390,7 @@ impl Tasks {
             };
             body = body.child(text(hint).text_sm().text_color("text-faint").p(16.));
         }
-        div()
-            .flex_col()
-            .size_full()
-            .child(self.toolbar())
-            .child(body)
-            .child(self.footer())
+        div().flex_col().size_full().child(self.toolbar()).child(body).child(self.footer())
     }
 
     fn toolbar(&self) -> El {
@@ -393,7 +404,15 @@ impl Tasks {
             .child(
                 div().flex_1().min_w_0().child(
                     text_input(FILTER, "Filter, or type a title and ⌘⏎ to create")
-                        .intercept(&["up", "down", "pageup", "pagedown", "enter", "cmd-enter", "escape"])
+                        .intercept(&[
+                            "up",
+                            "down",
+                            "pageup",
+                            "pagedown",
+                            "enter",
+                            "cmd-enter",
+                            "escape",
+                        ])
                         .max_lines(1),
                 ),
             )
@@ -402,7 +421,11 @@ impl Tasks {
             .child(icon_button("plus").tooltip("New issue (⌘⏎)").on_click("create"))
             .child(
                 icon_button(if self.show_closed { "archive" } else { "unarchive" })
-                    .tooltip(if self.show_closed { "Hide done and canceled" } else { "Show done and canceled" })
+                    .tooltip(if self.show_closed {
+                        "Hide done and canceled"
+                    } else {
+                        "Show done and canceled"
+                    })
                     .on_click("toggle-closed"),
             )
     }
@@ -453,8 +476,18 @@ impl Tasks {
                         .cursor_pointer()
                         .hover(|h| h.bg("surface-hover"))
                         .on_click(format!("sort:{}", sort.key()))
-                        .child(text(if on { "✓" } else { "" }).text_xs().text_color("accent").w(12.).flex_none())
-                        .child(text(sort.title()).text_sm().text_color(if on { "text" } else { "text-muted" })),
+                        .child(
+                            text(if on { "✓" } else { "" })
+                                .text_xs()
+                                .text_color("accent")
+                                .w(12.)
+                                .flex_none(),
+                        )
+                        .child(text(sort.title()).text_sm().text_color(if on {
+                            "text"
+                        } else {
+                            "text-muted"
+                        })),
                 );
             }
             out = out.child(menu);
@@ -464,7 +497,8 @@ impl Tasks {
 
     /// "📁 halicarnassus ▾": the project shown, opening a menu to pick another.
     fn project_control(&self) -> El {
-        let name = self.place.as_ref().map_or_else(|| "No project".to_owned(), |p| project_name(&p.main));
+        let name =
+            self.place.as_ref().map_or_else(|| "No project".to_owned(), |p| project_name(&p.main));
         // An accent folder says it's pinned: it won't follow the workspace.
         let (tooltip, folder_color) = if self.pinned.is_some() {
             ("The project picked (it stays when you switch workspaces)", "accent")
@@ -542,7 +576,8 @@ impl Tasks {
                 let (label, detail) = match choice {
                     Choice::Follow => (
                         "Follow workspace".to_owned(),
-                        workspace_folder().map_or_else(|| "nothing here".to_owned(), |f| project_name(&f)),
+                        workspace_folder()
+                            .map_or_else(|| "nothing here".to_owned(), |f| project_name(&f)),
                     ),
                     Choice::Project(path, name) => (name.clone(), path.clone()),
                 };
@@ -559,9 +594,21 @@ impl Tasks {
                     .when(ix == highlighted, |d| d.bg("selection"))
                     .tooltip(detail.clone())
                     .on_click(choice.action())
-                    .child(text(if on { "✓" } else { "" }).text_xs().text_color("accent").w(12.).flex_none())
-                    .child(text(label).text_sm().flex_none().text_color(if on { "text" } else { "text-muted" }))
-                    .when(follow, |d| d.child(text(detail).text_xs().text_color("text-faint").truncate()))
+                    .child(
+                        text(if on { "✓" } else { "" })
+                            .text_xs()
+                            .text_color("accent")
+                            .w(12.)
+                            .flex_none(),
+                    )
+                    .child(text(label).text_sm().flex_none().text_color(if on {
+                        "text"
+                    } else {
+                        "text-muted"
+                    }))
+                    .when(follow, |d| {
+                        d.child(text(detail).text_xs().text_color("text-faint").truncate())
+                    })
             })
             .collect()
     }
@@ -649,7 +696,9 @@ impl Tasks {
                     .items_center()
                     .gap(2.)
                     .child(icon("message").text_color("text-faint"))
-                    .child(text(issue.comments.len().to_string()).text_xs().text_color("text-faint")),
+                    .child(
+                        text(issue.comments.len().to_string()).text_xs().text_color("text-faint"),
+                    ),
             );
         }
         row.when(selected, |r| r.bg("selection"))
@@ -657,13 +706,7 @@ impl Tasks {
 
     fn footer(&self) -> El {
         let place = self.place.as_ref();
-        let mut out = div()
-            .flex_col()
-            .gap(4.)
-            .px(12.)
-            .py(6.)
-            .border_t(1.)
-            .border_color("border");
+        let mut out = div().flex_col().gap(4.).px(12.).py(6.).border_t(1.).border_color("border");
         if let Some(notice) = &self.notice {
             out = out.child(text(notice.clone()).text_xs().text_color("danger"));
         }
@@ -691,7 +734,8 @@ impl Tasks {
 
     /// The list's keys, as bound now, in a faint line.
     fn list_hints(&self) -> El {
-        let first = |name: &str| self.keys_of(name).first().map_or_else(String::new, |k| key_label(k));
+        let first =
+            |name: &str| self.keys_of(name).first().map_or_else(String::new, |k| key_label(k));
         let mut hints = vec![format!("{}{} select", first("select-prev"), first("select-next"))];
         hints.extend(
             LIST_KEYS
@@ -735,8 +779,16 @@ impl Tasks {
         let mut body = div().flex_col().gap(12.);
         if self.editing {
             body = body
-                .child(text_input(EDIT_TITLE, "Title").max_lines(2).intercept(&["escape", "cmd-enter"]))
-                .child(text_input(EDIT_DESC, "Description (markdown)").max_lines(16).intercept(&["escape", "cmd-enter"]))
+                .child(
+                    text_input(EDIT_TITLE, "Title")
+                        .max_lines(2)
+                        .intercept(&["escape", "cmd-enter"]),
+                )
+                .child(
+                    text_input(EDIT_DESC, "Description (markdown)")
+                        .max_lines(16)
+                        .intercept(&["escape", "cmd-enter"]),
+                )
                 .child(
                     div()
                         .flex_row()
@@ -749,12 +801,13 @@ impl Tasks {
         }
 
         // Status, priority and size pickers.
-        let statuses = Status::ALL.map(|s| pick(s.title(), s == status, format!("status:{}", s.key())));
-        let priorities = [1u8, 2, 3, 4, 0].map(|p| {
-            pick(store::priority_title(p), p == issue.priority, format!("priority:{p}"))
-        });
+        let statuses =
+            Status::ALL.map(|s| pick(s.title(), s == status, format!("status:{}", s.key())));
+        let priorities = [1u8, 2, 3, 4, 0]
+            .map(|p| pick(store::priority_title(p), p == issue.priority, format!("priority:{p}")));
         let sizes = store::SIZES.into_iter().chain([0]).map(|z| {
-            pick(store::size_title(z), z == issue.size, format!("size:{z}")).tooltip(store::size_name(z))
+            pick(store::size_title(z), z == issue.size, format!("size:{z}"))
+                .tooltip(store::size_name(z))
         });
         body = body
             .child(field_row("Status", statuses))
@@ -766,9 +819,13 @@ impl Tasks {
             meta = meta.child(chip(label));
         }
         meta = meta.child(
-            text(format!("Created {} · updated {}", cli::date(issue.created), cli::date(issue.updated)))
-                .text_xs()
-                .text_color("text-faint"),
+            text(format!(
+                "Created {} · updated {}",
+                cli::date(issue.created),
+                cli::date(issue.updated)
+            ))
+            .text_xs()
+            .text_color("text-faint"),
         );
         body = body.child(meta);
         if let Some(claim) = self.claims.get(&issue.id).filter(|_| !issue.status.closed()) {
@@ -803,21 +860,33 @@ impl Tasks {
             body = body.child(comment_view(c, &tasks_dir));
         }
         let comment_box = div()
-                .flex_col()
-                .gap(6.)
-                .child(text_input(COMMENT, "Leave a comment… (⏎ to post, esc to leave)").intercept(&["escape"]))
-                .child(
-                    div()
-                        .flex_row()
-                        .gap(6.)
-                        .child(button("Comment").on_click(format!("comment:{}", issue.id)))
-                        .child(
-                            ghost_button("Comment with a screenshot")
-                                .tooltip("Attaches a picture of the app window as it is now")
-                                .on_click(format!("screenshot:{}", issue.id)),
-                        ),
-                );
-        let scroller = div().id(DETAIL).flex_col().gap(12.).p(14.).scroll_y().flex_1().min_h_0().child(body).child(comment_box);
+            .flex_col()
+            .gap(6.)
+            .child(
+                text_input(COMMENT, "Leave a comment… (⏎ to post, esc to leave)")
+                    .intercept(&["escape"]),
+            )
+            .child(
+                div()
+                    .flex_row()
+                    .gap(6.)
+                    .child(button("Comment").on_click(format!("comment:{}", issue.id)))
+                    .child(
+                        ghost_button("Comment with a screenshot")
+                            .tooltip("Attaches a picture of the app window as it is now")
+                            .on_click(format!("screenshot:{}", issue.id)),
+                    ),
+            );
+        let scroller = div()
+            .id(DETAIL)
+            .flex_col()
+            .gap(12.)
+            .p(14.)
+            .scroll_y()
+            .flex_1()
+            .min_h_0()
+            .child(body)
+            .child(comment_box);
         div()
             .flex_col()
             .size_full()
@@ -838,7 +907,8 @@ impl Tasks {
             .filter_map(|(name, _, _, hint)| {
                 let key = first(name)?;
                 // "s/⇧S status": the -next key with its -prev partner.
-                let back = name.strip_suffix("-next").and_then(|stem| first(&format!("{stem}-prev")));
+                let back =
+                    name.strip_suffix("-next").and_then(|stem| first(&format!("{stem}-prev")));
                 Some(match back {
                     Some(back) => format!("{key}/{back} {hint}"),
                     None => format!("{key} {hint}"),
@@ -927,7 +997,10 @@ impl Tasks {
         if !self.issues.iter().any(|i| i.id == id) {
             let picked = match (&self.pinned, &self.place) {
                 (Some(_), Some(place)) => {
-                    format!(" (Tasks shows {}, picked in its project menu)", project_name(&place.main))
+                    format!(
+                        " (Tasks shows {}, picked in its project menu)",
+                        project_name(&place.main)
+                    )
                 }
                 _ => String::new(),
             };
@@ -941,7 +1014,11 @@ impl Tasks {
     /// The issue `delta` rows away in the list (as filtered and sorted).
     fn step_issue(&mut self, delta: isize) {
         let rows = self.visible();
-        let here = self.open.as_ref().and_then(|id| rows.iter().position(|i| &i.id == id)).unwrap_or(self.selected);
+        let here = self
+            .open
+            .as_ref()
+            .and_then(|id| rows.iter().position(|i| &i.id == id))
+            .unwrap_or(self.selected);
         let Some(next) = here.checked_add_signed(delta).and_then(|ix| rows.get(ix)) else {
             return;
         };
@@ -1004,7 +1081,9 @@ impl Tasks {
             return self.menu_key(key);
         }
         let bound = |keys: &[(&'static str, &str, &[&str], &str)]| {
-            keys.iter().map(|(name, ..)| *name).find(|name| self.keys_of(name).iter().any(|k| k == key))
+            keys.iter()
+                .map(|(name, ..)| *name)
+                .find(|name| self.keys_of(name).iter().any(|k| k == key))
         };
         if self.open.is_none() {
             if let Some(name) = bound(&LIST_KEYS) {
@@ -1024,7 +1103,9 @@ impl Tasks {
         let action = match name.split_once('-').map_or(name, |(stem, _)| stem) {
             "next" => return self.step_issue(1),
             "prev" => return self.step_issue(-1),
-            "status" => format!("status:{}", cycle(&Status::ALL, self.status_of(issue), forward).key()),
+            "status" => {
+                format!("status:{}", cycle(&Status::ALL, self.status_of(issue), forward).key())
+            }
             "priority" => format!("priority:{}", cycle(&[1, 2, 3, 4, 0], issue.priority, forward)),
             "size" => {
                 let sizes: Vec<u8> = store::SIZES.into_iter().chain([0]).collect();
@@ -1104,12 +1185,16 @@ impl Tasks {
         let rows = self.choice_rows();
         let no_projects = rows.is_empty();
         let list = |heading: &str| {
-            let list = div().flex_col().max_w(360.).child(text(heading).text_xs().text_color("text-faint").py(4.));
+            let list = div()
+                .flex_col()
+                .max_w(360.)
+                .child(text(heading).text_xs().text_color("text-faint").py(4.));
             rows.into_iter().fold(list, El::child)
         };
         let Some(place) = &self.place else {
             if no_projects {
-                let hint = "Open a thread here, or tag this workspace with a project, to see its tasks.";
+                let hint =
+                    "Open a thread here, or tag this workspace with a project, to see its tasks.";
                 return out.child(text(hint).text_sm());
             }
             return out.child(list("No project here. Show the tasks of:"));
@@ -1122,7 +1207,9 @@ impl Tasks {
                     .text_color("text-faint"),
             )
             .child(primary_button("Start tracking tasks here").on_click("init"))
-            .when_some(self.notice.clone(), |el, n| el.child(text(n).text_xs().text_color("danger")));
+            .when_some(self.notice.clone(), |el, n| {
+                el.child(text(n).text_xs().text_color("danger"))
+            });
         out.child(list("Or show another project's tasks:").mt(8.))
     }
 }
@@ -1147,7 +1234,10 @@ fn workspace_folder() -> Option<String> {
 fn project_name(path: &str) -> String {
     host::projects()
         .into_iter()
-        .find(|p| path == p.path || path.strip_prefix(p.path.as_str()).is_some_and(|rest| rest.starts_with('/')))
+        .find(|p| {
+            path == p.path
+                || path.strip_prefix(p.path.as_str()).is_some_and(|rest| rest.starts_with('/'))
+        })
         .map_or_else(|| path.rsplit('/').next().unwrap_or(path).to_owned(), |p| p.name)
 }
 
@@ -1356,7 +1446,10 @@ fn chip_label(issue: &Issue) -> String {
 /// What Claude gets with a message that mentions `issue`: its fields and
 /// description; comments are left to `hal call tasks show`.
 fn mention_context(issue: &Issue, status: Status) -> String {
-    let mut fields = vec![format!("Status: {}", status.title()), format!("Priority: {}", store::priority_title(issue.priority))];
+    let mut fields = vec![
+        format!("Status: {}", status.title()),
+        format!("Priority: {}", store::priority_title(issue.priority)),
+    ];
     if issue.size != 0 {
         fields.push(format!("Size: {}", store::size_title(issue.size)));
     }
@@ -1479,13 +1572,17 @@ impl Plugin for Tasks {
             }
             // The view's own keys (it has the keyboard, not an input).
             UiEvent::InputKey((input, key)) if input.id.is_empty() => self.view_key(&key),
-            UiEvent::InputKey((input, key)) if input.id == COMMENT && key == "escape" => self.focus_view_itself(),
+            UiEvent::InputKey((input, key)) if input.id == COMMENT && key == "escape" => {
+                self.focus_view_itself()
+            }
             UiEvent::InputKey((input, key)) if input.id == EDIT_TITLE || input.id == EDIT_DESC => {
                 self.action(if key == "cmd-enter" { "save" } else { "cancel-edit" });
                 self.focus_view_itself();
             }
             // The menu opened by a click while the filter had the keyboard.
-            UiEvent::InputKey((input, key)) if input.id == FILTER && self.project_menu => self.menu_key(&key),
+            UiEvent::InputKey((input, key)) if input.id == FILTER && self.project_menu => {
+                self.menu_key(&key)
+            }
             UiEvent::InputKey((input, key)) if input.id == FILTER => match key.as_str() {
                 "up" => self.list_key("select-prev"),
                 "down" => self.list_key("select-next"),
@@ -1507,7 +1604,9 @@ impl Plugin for Tasks {
             },
             UiEvent::Action(a) => self.action(&a),
             UiEvent::Timer(t) if t == "sync" => self.sync_place(),
-            UiEvent::Timer(t) if t == "focus-filter" && self.open.is_none() => host::focus_input(FILTER),
+            UiEvent::Timer(t) if t == "focus-filter" && self.open.is_none() => {
+                host::focus_input(FILTER)
+            }
             UiEvent::Timer(t) if t == "fill-edit" && self.editing => self.fill_edit(),
             _ => {}
         }
@@ -1576,7 +1675,9 @@ impl Tasks {
                 // Keep the selected issue selected if it's still shown.
                 let selected = self.visible().get(self.selected).map(|i| i.id.clone());
                 self.show_closed = !self.show_closed;
-                self.selected = selected.and_then(|id| self.visible().iter().position(|i| i.id == id)).unwrap_or(0);
+                self.selected = selected
+                    .and_then(|id| self.visible().iter().position(|i| i.id == id))
+                    .unwrap_or(0);
             }
             "sort-menu" => {
                 self.sort_menu = !self.sort_menu;
@@ -1611,7 +1712,9 @@ impl Tasks {
                 focus_filter_soon();
             }
             "edit" => {
-                if let Some((title, desc)) = self.issue(&open).map(|i| (i.title.clone(), i.description.clone())) {
+                if let Some((title, desc)) =
+                    self.issue(&open).map(|i| (i.title.clone(), i.description.clone()))
+                {
                     self.edit_title = title;
                     self.edit_desc = desc;
                     self.editing = true;
@@ -1622,7 +1725,8 @@ impl Tasks {
             }
             "cancel-edit" => self.editing = false,
             "save" => {
-                let (title, desc) = (self.edit_title.trim().to_owned(), self.edit_desc.trim().to_owned());
+                let (title, desc) =
+                    (self.edit_title.trim().to_owned(), self.edit_desc.trim().to_owned());
                 self.editing = false;
                 self.update(&open, |i| {
                     if !title.is_empty() {

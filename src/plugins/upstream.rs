@@ -277,11 +277,7 @@ pub struct Merged {
 /// that side; files both changed are merged line by line, with diff3-style
 /// conflict markers where the changes overlap.
 pub fn merge_trees(base: &Files, ours: &Files, theirs: &Files) -> Merged {
-    let paths: BTreeSet<&PathBuf> = base
-        .keys()
-        .chain(ours.keys())
-        .chain(theirs.keys())
-        .collect();
+    let paths: BTreeSet<&PathBuf> = base.keys().chain(ours.keys()).chain(theirs.keys()).collect();
     let mut files = Files::new();
     let mut conflicts = Vec::new();
     for path in paths {
@@ -296,11 +292,7 @@ pub fn merge_trees(base: &Files, ours: &Files, theirs: &Files) -> Merged {
                 (Some(o), Some(t)) => {
                     let empty = Vec::new();
                     let b = b.unwrap_or(&empty);
-                    match (
-                        std::str::from_utf8(b),
-                        std::str::from_utf8(o),
-                        std::str::from_utf8(t),
-                    ) {
+                    match (std::str::from_utf8(b), std::str::from_utf8(o), std::str::from_utf8(t)) {
                         (Ok(b), Ok(o), Ok(t)) => match diffy::merge(b, o, t) {
                             Ok(merged) => Some(merged.into_bytes()),
                             Err(marked) => {
@@ -355,12 +347,7 @@ fn plan(key: &str, ours_dir: &Path, builtin_dir: &Path) -> Option<Plan> {
     let theirs = as_user_copy(theirs_raw.clone(), &sdk);
     let ours = read_files(ours_dir);
     let merged = merge_trees(&base, &ours, &theirs);
-    Some(Plan {
-        base,
-        ours,
-        theirs_raw,
-        merged,
-    })
+    Some(Plan { base, ours, theirs_raw, merged })
 }
 
 fn set_base(key: &str, files: &Files) -> std::io::Result<()> {
@@ -422,12 +409,7 @@ pub fn check(
                 if let Ok(lock) = std::fs::read(ours_dir.join("Cargo.lock")) {
                     let _ = std::fs::write(staging.join("Cargo.lock"), lock);
                 }
-                manager::run_cargo(
-                    toolchain,
-                    &staging.join("Cargo.toml"),
-                    &merge_target_dir(),
-                    &[],
-                )
+                manager::run_cargo(toolchain, &staging.join("Cargo.toml"), &merge_target_dir(), &[])
             });
         let _ = std::fs::remove_dir_all(&staging);
         if let Err(err) = built {
@@ -467,10 +449,7 @@ pub fn hand_off(key: &str, ours_dir: &Path, builtin_dir: &Path) -> anyhow::Resul
     write_files(&old, &plan.base)?;
     write_files(ours_dir, &plan.merged.files)?;
     set_base(key, &plan.theirs_raw)?;
-    Ok(Handoff {
-        conflicts: plan.merged.conflicts,
-        backup,
-    })
+    Ok(Handoff { conflicts: plan.merged.conflicts, backup })
 }
 
 /// Move the base recorded for `key` into the backups folder (it no longer
@@ -504,21 +483,14 @@ mod tests {
     use super::*;
 
     fn files(pairs: &[(&str, &str)]) -> Files {
-        pairs
-            .iter()
-            .map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec()))
-            .collect()
+        pairs.iter().map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec())).collect()
     }
 
     #[test]
     fn takes_whichever_side_changed() {
         let base = files(&[("a.rs", "1\n"), ("b.rs", "1\n"), ("gone.rs", "x\n")]);
-        let ours = files(&[
-            ("a.rs", "ours\n"),
-            ("b.rs", "1\n"),
-            ("gone.rs", "x\n"),
-            ("mine.rs", "m\n"),
-        ]);
+        let ours =
+            files(&[("a.rs", "ours\n"), ("b.rs", "1\n"), ("gone.rs", "x\n"), ("mine.rs", "m\n")]);
         let theirs = files(&[("a.rs", "1\n"), ("b.rs", "theirs\n"), ("new.rs", "n\n")]);
         let merged = merge_trees(&base, &ours, &theirs);
         assert!(merged.conflicts.is_empty());
@@ -540,10 +512,7 @@ mod tests {
         let theirs = files(&[("lib.rs", "a\nb\nc\nd\ne\nf\nG\n")]);
         let clean = merge_trees(&base, &ours, &theirs);
         assert!(clean.conflicts.is_empty());
-        assert_eq!(
-            clean.files[&PathBuf::from("lib.rs")],
-            b"A\nb\nc\nd\ne\nf\nG\n"
-        );
+        assert_eq!(clean.files[&PathBuf::from("lib.rs")], b"A\nb\nc\nd\ne\nf\nG\n");
 
         let theirs = files(&[("lib.rs", "Z\nb\nc\nd\ne\nf\ng\n")]);
         let conflicted = merge_trees(&base, &ours, &theirs);

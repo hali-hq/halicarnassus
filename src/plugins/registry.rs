@@ -107,7 +107,11 @@ impl PluginEntry {
     /// its manifest doesn't have is a mistake: logged, not kept.
     fn set_command_state(&mut self, name: &str, state: &t::CommandState) {
         if !self.manifest.as_ref().is_some_and(|m| m.commands.iter().any(|c| c.name == name)) {
-            plugin_log!(self.key, "[plugins] {}: set-command-state for “{name}”, which isn't one of its commands", self.key);
+            plugin_log!(
+                self.key,
+                "[plugins] {}: set-command-state for “{name}”, which isn't one of its commands",
+                self.key
+            );
             return;
         }
         match self.command_states.iter_mut().find(|(n, _)| n == name) {
@@ -125,7 +129,12 @@ impl PluginEntry {
         }
     }
 
-    pub fn new(key: String, origin: Origin, source_dir: Option<PathBuf>, wasm_path: PathBuf) -> Self {
+    pub fn new(
+        key: String,
+        origin: Origin,
+        source_dir: Option<PathBuf>,
+        wasm_path: PathBuf,
+    ) -> Self {
         PluginEntry {
             key,
             origin,
@@ -159,11 +168,10 @@ impl PluginEntry {
     /// What to toast about it: a crash always, and an error unless it went
     /// back to the `hal build` that asked for it (the editor fixes those).
     pub fn problem(&self) -> Option<String> {
-        let quiet = self.quiet_builds > 0 || (self.error.is_some() && self.error == self.quiet_error);
+        let quiet =
+            self.quiet_builds > 0 || (self.error.is_some() && self.error == self.quiet_error);
         let crash = || {
-            self.instance
-                .as_ref()
-                .and_then(|i| i.try_borrow().ok()?.poisoned().map(str::to_owned))
+            self.instance.as_ref().and_then(|i| i.try_borrow().ok()?.poisoned().map(str::to_owned))
         };
         self.error.clone().filter(|_| !quiet).or_else(crash)
     }
@@ -239,7 +247,8 @@ impl PluginEntry {
                 commit: g.commit.clone(),
                 uncommitted: g.uncommitted,
             }),
-            off_main: self.origin == Origin::Builtin && git.is_some_and(build_info::GitInfo::off_main),
+            off_main: self.origin == Origin::Builtin
+                && git.is_some_and(build_info::GitInfo::off_main),
         })
     }
 
@@ -297,7 +306,8 @@ impl PluginRegistry {
         if config.disabled.contains(id) {
             return None;
         }
-        let mut candidates = self.entries.iter().filter(|e| e.id() == Some(id) && e.instance.is_some());
+        let mut candidates =
+            self.entries.iter().filter(|e| e.id() == Some(id) && e.instance.is_some());
         let first = candidates.next()?;
         Some(
             std::iter::once(first)
@@ -349,10 +359,8 @@ impl PluginRegistry {
         if entry.origin != Origin::User {
             return None;
         }
-        let builtin = self
-            .entries
-            .iter()
-            .find(|b| b.origin == Origin::Builtin && b.key == entry.key)?;
+        let builtin =
+            self.entries.iter().find(|b| b.origin == Origin::Builtin && b.key == entry.key)?;
         let copy = match (entry.id(), builtin.id()) {
             (Some(ours), Some(theirs)) => ours == theirs,
             _ => super::upstream::base_dir(&entry.key).exists(),
@@ -384,12 +392,8 @@ impl PluginRegistry {
             Origin::User => 2,
             Origin::Project => 3,
         };
-        let found = (self
-            .entries
-            .iter()
-            .filter(|e| e.id() == Some(id))
-            .min_by_key(rank))
-        .or_else(|| self.entries.iter().filter(|e| e.key == id).min_by_key(rank))?;
+        let found = (self.entries.iter().filter(|e| e.id() == Some(id)).min_by_key(rank))
+            .or_else(|| self.entries.iter().filter(|e| e.key == id).min_by_key(rank))?;
         Some(self.copy_of(found).unwrap_or(found))
     }
 
@@ -414,7 +418,11 @@ impl PluginRegistry {
     /// it's a layout, and how a panel opens if it's a window. The same as
     /// finding it in `surfaces_with`, without building that list: views look
     /// surfaces up for every pane on every frame.
-    fn find_surface(&self, config: &UiConfig, qualified: &str) -> Option<(bool, Option<t::WindowSize>)> {
+    fn find_surface(
+        &self,
+        config: &UiConfig,
+        qualified: &str,
+    ) -> Option<(bool, Option<t::WindowSize>)> {
         self.active_entries(config)
             .filter(|e| self.in_scope(e))
             .find_map(|e| surface_in(e.manifest.as_ref()?, qualified))
@@ -451,7 +459,10 @@ impl PluginRegistry {
         for entry in self.active_entries(config) {
             let Some(m) = &entry.manifest else { continue };
             let Some(viewer) = m.viewers.iter().find(|v| v.kind == kind) else { continue };
-            if found.as_ref().is_none_or(|(f, _)| f.origin == Origin::Builtin && entry.origin == Origin::User) {
+            if found
+                .as_ref()
+                .is_none_or(|(f, _)| f.origin == Origin::Builtin && entry.origin == Origin::User)
+            {
                 found = Some((entry, format!("{}/{}", m.id, viewer.panel)));
             }
         }
@@ -502,7 +513,11 @@ impl PluginRegistry {
                     panel: format!("{}/{}", m.id, x.panel),
                     title: x.title.clone(),
                     icon: x.icon.clone(),
-                    summary: if x.summary.is_empty() { String::new() } else { format!("{}/{}", m.id, x.summary) },
+                    summary: if x.summary.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}/{}", m.id, x.summary)
+                    },
                     order: x.order,
                 })
             })
@@ -538,7 +553,11 @@ impl PluginRegistry {
         entry
             .list_drops
             .iter()
-            .find(|(prefix, _)| action.strip_prefix(prefix.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(':')))
+            .find(|(prefix, _)| {
+                action
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+            })
             .map(|(_, axis)| *axis)
     }
 
@@ -597,7 +616,13 @@ impl PluginRegistry {
 
     /// The `context` of what the active plugin `plugin` offers as
     /// `@<kind>:<token>`.
-    pub fn mention_context(&self, plugin: &str, kind: &str, token: &str, config: &UiConfig) -> Option<String> {
+    pub fn mention_context(
+        &self,
+        plugin: &str,
+        kind: &str,
+        token: &str,
+        config: &UiConfig,
+    ) -> Option<String> {
         self.active(plugin, config)?
             .mentions
             .iter()
@@ -645,10 +670,14 @@ impl PluginRegistry {
                 builtin: builtin.is_some(),
                 customized: builtin.is_some() && user.is_some(),
                 paused,
-                update: self.updates.get(&first.key).filter(|_| builtin.is_some() && user.is_some()).map(|u| t::PluginUpdate {
-                    conflicts: u.conflicts.clone(),
-                    build_error: u.build_error.clone(),
-                }),
+                update: self
+                    .updates
+                    .get(&first.key)
+                    .filter(|_| builtin.is_some() && user.is_some())
+                    .map(|u| t::PluginUpdate {
+                        conflicts: u.conflicts.clone(),
+                        build_error: u.build_error.clone(),
+                    }),
                 build: running.build(),
             });
         }
@@ -780,7 +809,11 @@ pub fn resolve_reference(reference: &str, cx: &App) -> Result<String, String> {
         return Err(format!("“{reference}” isn't a reference (kind:id)."));
     };
     if kind == "panel" {
-        return if has_surface(id, cx) { Ok(id.to_owned()) } else { Err(format!("No panel “{id}”.")) };
+        return if has_surface(id, cx) {
+            Ok(id.to_owned())
+        } else {
+            Err(format!("No panel “{id}”."))
+        };
     }
     cx.global::<PluginRegistry>()
         .viewer_for(kind, cx.global::<UiConfig>())
@@ -850,10 +883,7 @@ pub fn call_layout(method: &str, args: &[String], cx: &mut App) -> Result<String
 
 /// The host asking a plugin's `call` export, not a `hal call` from a thread.
 fn host_caller() -> t::Caller {
-    t::Caller {
-        thread: None,
-        cwd: String::new(),
-    }
+    t::Caller { thread: None, cwd: String::new() }
 }
 
 /// The `call` methods `open-choosing` and `open-in-tab` reach layouts by
@@ -873,9 +903,9 @@ pub fn open_link(reference: &str, cx: &mut App) {
         .is_some_and(|s| s.views.iter().any(|v| v.reference == reference));
     let web = |r: &str| r.starts_with("https:") || r.starts_with("http:");
     if web(reference) && !shown {
-        let browsing = cx
-            .try_global::<super::screen::Screen>()
-            .and_then(|s| s.views.iter().find(|v| web(&v.reference)).map(|v| v.reference.to_string()));
+        let browsing = cx.try_global::<super::screen::Screen>().and_then(|s| {
+            s.views.iter().find(|v| web(&v.reference)).map(|v| v.reference.to_string())
+        });
         match browsing {
             Some(old) => show_instead(old, reference.to_owned(), "hal", cx),
             None => open(reference.to_owned(), t::Placement::Beside, "hal", cx),
@@ -922,7 +952,15 @@ fn to_layout(event: t::UiEvent, cx: &mut App) -> bool {
         return false;
     };
     let drawn = cx.try_global::<super::screen::Screen>().and_then(|s| {
-        s.views.iter().find(|v| v.slot == "layout" && v.parent.is_none() && v.plugin == plugin && v.surface == surface).map(|v| v.id)
+        s.views
+            .iter()
+            .find(|v| {
+                v.slot == "layout"
+                    && v.parent.is_none()
+                    && v.plugin == plugin
+                    && v.surface == surface
+            })
+            .map(|v| v.id)
     });
     let info = t::ViewInfo {
         id: drawn.unwrap_or(0),
@@ -951,10 +989,7 @@ pub fn split_qualified(qualified: &str) -> Option<(&str, &str)> {
 
 pub fn instance(plugin_id: &str, cx: &App) -> Option<Rc<RefCell<Instance>>> {
     let registry = cx.try_global::<PluginRegistry>()?;
-    registry
-        .active(plugin_id, cx.global::<UiConfig>())?
-        .instance
-        .clone()
+    registry.active(plugin_id, cx.global::<UiConfig>())?.instance.clone()
 }
 
 /// The generation of the instance serving `plugin_id` (changes on reload).
@@ -1003,11 +1038,8 @@ pub fn resolve_id(name: &str, cx: &App) -> Result<String, String> {
     if ids.contains(&name) {
         return Ok(name.to_owned());
     }
-    let matches: Vec<&str> = ids
-        .iter()
-        .copied()
-        .filter(|id| id.rsplit('.').next() == Some(name))
-        .collect();
+    let matches: Vec<&str> =
+        ids.iter().copied().filter(|id| id.rsplit('.').next() == Some(name)).collect();
     match matches.as_slice() {
         [one] => Ok((*one).to_owned()),
         [] => Err(format!("There's no plugin “{name}”. `hal status` lists them.")),
@@ -1042,7 +1074,8 @@ pub fn call_method(
     cx: &mut App,
 ) -> Result<String, String> {
     let id = resolve_id(name, cx)?;
-    if let Some(entry) = cx.global::<PluginRegistry>().entries.iter().find(|e| e.id() == Some(id.as_str()))
+    if let Some(entry) =
+        cx.global::<PluginRegistry>().entries.iter().find(|e| e.id() == Some(id.as_str()))
         && !entry.serves(Path::new(&caller.cwd))
     {
         return Err(format!(
@@ -1067,10 +1100,7 @@ pub fn broadcast(event: t::HostEvent, cx: &mut App) {
     let ids: Vec<String> = {
         let registry = cx.global::<PluginRegistry>();
         let config = cx.global::<UiConfig>();
-        registry
-            .active_entries(config)
-            .filter_map(|e| e.id().map(str::to_owned))
-            .collect()
+        registry.active_entries(config).filter_map(|e| e.id().map(str::to_owned)).collect()
     };
     for id in ids {
         let _ = call(&id, cx, |p, s| p.call_on_host_event(s, &event));
@@ -1126,9 +1156,7 @@ pub fn intern(keys: &str) -> &'static str {
 pub fn rebind_keys(cx: &mut App) {
     cx.clear_key_bindings();
     super::bind_base_keys(cx);
-    let commands = cx
-        .global::<PluginRegistry>()
-        .commands_with(cx.global::<UiConfig>());
+    let commands = cx.global::<PluginRegistry>().commands_with(cx.global::<UiConfig>());
     let scoped = cx.global::<PluginRegistry>().scoped_commands();
     let mut bindings = Vec::new();
     for binding in super::keys::all(cx) {
@@ -1142,13 +1170,18 @@ pub fn rebind_keys(cx: &mut App) {
             // Global commands in the root's context; scoped ones in their
             // plugin's views', which is deeper, so they win there.
             let context = match split_qualified(&binding.id) {
-                Some((plugin, _)) if scoped.contains(&binding.id) => {
-                    intern(&format!("PluginView && plugin == {}", super::keys::plugin_context(plugin)))
-                }
+                Some((plugin, _)) if scoped.contains(&binding.id) => intern(&format!(
+                    "PluginView && plugin == {}",
+                    super::keys::plugin_context(plugin)
+                )),
                 _ => super::keys::ROOT_CONTEXT,
             };
             if keys.split_whitespace().all(|k| Keystroke::parse(k).is_ok()) {
-                bindings.push(KeyBinding::new(keys, RunPluginCommand { id: binding.id.clone() }, Some(context)));
+                bindings.push(KeyBinding::new(
+                    keys,
+                    RunPluginCommand { id: binding.id.clone() },
+                    Some(context),
+                ));
             } else {
                 log!("[plugins] ignoring invalid keybinding {keys:?} for {}", binding.id);
             }
@@ -1187,7 +1220,11 @@ fn set_mentionables(plugin_id: &str, mut source: t::MentionSource, cx: &mut App)
         return;
     }
     if source.open_method.contains(|c: char| c == ':' || c.is_whitespace()) {
-        plugin_log!(plugin_id, "[plugin {plugin_id}] set-mentionables: the open method {:?} has a colon or a space", source.open_method);
+        plugin_log!(
+            plugin_id,
+            "[plugin {plugin_id}] set-mentionables: the open method {:?} has a colon or a space",
+            source.open_method
+        );
         return;
     }
     source.plugin = plugin_id.to_owned();
@@ -1195,7 +1232,11 @@ fn set_mentionables(plugin_id: &str, mut source: t::MentionSource, cx: &mut App)
     let changed = cx.update_global::<PluginRegistry, _>(|registry, _| {
         let mut changed = false;
         for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
-            let before = entry.mentions.iter().position(|s| s.kind == source.kind).map(|ix| entry.mentions.remove(ix));
+            let before = entry
+                .mentions
+                .iter()
+                .position(|s| s.kind == source.kind)
+                .map(|ix| entry.mentions.remove(ix));
             changed |= match &before {
                 Some(before) => !looks_alike(before, &source),
                 None => !source.items.is_empty(),
@@ -1216,7 +1257,8 @@ fn set_mentionables(plugin_id: &str, mut source: t::MentionSource, cx: &mut App)
 /// context each item sends Claude.
 fn looks_alike(a: &t::MentionSource, b: &t::MentionSource) -> bool {
     let item = |a: &t::Mentionable, b: &t::Mentionable| {
-        (&a.token, &a.title, &a.detail, &a.label, &a.icon) == (&b.token, &b.title, &b.detail, &b.label, &b.icon)
+        (&a.token, &a.title, &a.detail, &a.label, &a.icon)
+            == (&b.token, &b.title, &b.detail, &b.label, &b.icon)
     };
     (&a.name, &a.icon, &a.folders, &a.open_method) == (&b.name, &b.icon, &b.folders, &b.open_method)
         && a.items.len() == b.items.len()
@@ -1226,7 +1268,8 @@ fn looks_alike(a: &t::MentionSource, b: &t::MentionSource) -> bool {
 /// A token the composer can find again in a message: no whitespace, and no
 /// punctuation at the end (where a mention stops, as in "see @task:T-k3f9.").
 fn mention_token_ok(token: &str) -> bool {
-    !token.contains(char::is_whitespace) && token.chars().next_back().is_some_and(|c| !",.;:!?)\"'".contains(c))
+    !token.contains(char::is_whitespace)
+        && token.chars().next_back().is_some_and(|c| !",.;:!?)\"'".contains(c))
 }
 
 /// A mention kind is lowercase letters, digits and dashes, starting with a
@@ -1266,9 +1309,7 @@ pub fn update_active_cwd(cx: &mut App) -> bool {
 
 /// Push plugin theme overrides into the native theme.
 pub fn apply_theme(cx: &mut App) {
-    let overrides = cx
-        .global::<PluginRegistry>()
-        .theme(cx.global::<UiConfig>());
+    let overrides = cx.global::<PluginRegistry>().theme(cx.global::<UiConfig>());
     crate::ui::theme::set_overrides(overrides);
 }
 
@@ -1328,7 +1369,9 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
         match effect {
             Effect::EnsureProject(path) => crate::project::ensure(&path, cx),
             Effect::SelectThread(id) => state.update(cx, |s, cx| s.select_thread(&id, cx)),
-            Effect::NewThread(cwd) => state.update(cx, |s, cx| s.new_thread(cwd.map(PathBuf::from), cx)),
+            Effect::NewThread(cwd) => {
+                state.update(cx, |s, cx| s.new_thread(cwd.map(PathBuf::from), cx))
+            }
             Effect::NewPaneThread(cwd) => {
                 // Never one another workspace shows either.
                 let on_screen = super::screen::shown_threads(cx);
@@ -1345,31 +1388,25 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                     plugin_log!(plugin_id, "[plugins] unarchive-thread: {err}");
                 }
             }
-            Effect::MoveProject(path, to) => state.update(cx, |s, cx| s.move_project(&path, to, cx)),
+            Effect::MoveProject(path, to) => {
+                state.update(cx, |s, cx| s.move_project(&path, to, cx))
+            }
             Effect::MoveThread(id, to) => state.update(cx, |s, cx| s.move_thread(&id, to, cx)),
             Effect::MoveThreadToFolder(id, folder) => {
-                if let Err(err) = state.update(cx, |s, cx| s.move_thread_to_folder(&id, &folder, cx)) {
+                if let Err(err) =
+                    state.update(cx, |s, cx| s.move_thread_to_folder(&id, &folder, cx))
+                {
                     plugin_log!(plugin_id, "[plugins] move-thread-to-folder: {err}");
                 }
             }
             Effect::OpenFolder => state.update(cx, |s, cx| s.open_folder(cx)),
-            Effect::Send {
-                thread,
-                text,
-                attachments,
-                envelope,
-            } => {
+            Effect::Send { thread, text, attachments, envelope } => {
                 let attachments = attachments.iter().map(from_wit_attachment).collect();
                 with_thread(&thread, cx, |t, cx| t.send_with(text, attachments, envelope, cx));
             }
             Effect::Interrupt(id) => with_thread(&id, cx, |t, cx| t.interrupt(cx)),
             Effect::StopTask(id, task) => with_thread(&id, cx, |t, cx| t.stop_task(&task, cx)),
-            Effect::QueueMessage {
-                thread,
-                text,
-                attachments,
-                envelope,
-            } => {
+            Effect::QueueMessage { thread, text, attachments, envelope } => {
                 let attachments = attachments.iter().map(from_wit_attachment).collect();
                 with_thread(&thread, cx, |t, cx| t.queue_with(text, attachments, envelope, cx));
             }
@@ -1386,26 +1423,23 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::SetModel(id, model) => with_thread(&id, cx, |t, cx| t.set_model(model, cx)),
             Effect::SetEffort(id, effort) => with_thread(&id, cx, |t, cx| t.set_effort(effort, cx)),
             Effect::RenameThread(id, title) => with_thread(&id, cx, |t, cx| t.rename(&title, cx)),
-            Effect::SetMode(id, mode) => with_thread(&id, cx, |t, cx| t.set_mode(from_wit_mode(mode), cx)),
-            Effect::AnswerPermission {
-                thread,
-                tool,
-                allow,
-                always,
-            } => with_thread(&thread, cx, |t, cx| {
-                if let Some(ix) = t.find_tool(&tool) {
-                    t.answer_permission(ix, allow, always, cx);
-                }
-            }),
-            Effect::AnswerQuestion {
-                thread,
-                tool,
-                answers,
-            } => with_thread(&thread, cx, |t, cx| {
-                if let Some(ix) = t.find_tool(&tool) {
-                    t.answer_question(ix, answers, cx);
-                }
-            }),
+            Effect::SetMode(id, mode) => {
+                with_thread(&id, cx, |t, cx| t.set_mode(from_wit_mode(mode), cx))
+            }
+            Effect::AnswerPermission { thread, tool, allow, always } => {
+                with_thread(&thread, cx, |t, cx| {
+                    if let Some(ix) = t.find_tool(&tool) {
+                        t.answer_permission(ix, allow, always, cx);
+                    }
+                })
+            }
+            Effect::AnswerQuestion { thread, tool, answers } => {
+                with_thread(&thread, cx, |t, cx| {
+                    if let Some(ix) = t.find_tool(&tool) {
+                        t.answer_question(ix, answers, cx);
+                    }
+                })
+            }
             Effect::ToggleExpanded(thread, item) => with_thread(&thread, cx, |t, cx| {
                 if let Some(ix) = t.item_index(item) {
                     t.toggle_expanded(ix, cx);
@@ -1416,7 +1450,11 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                     files: true,
                     directories: false,
                     multiple: true,
-                    prompt: Some(if images_only { "Attach images".into() } else { "Choose files".into() }),
+                    prompt: Some(if images_only {
+                        "Attach images".into()
+                    } else {
+                        "Choose files".into()
+                    }),
                 });
                 let id = plugin_id.to_owned();
                 cx.spawn(async move |cx| {
@@ -1428,7 +1466,9 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                             .collect(),
                         _ => Vec::new(),
                     };
-                    cx.update(|cx| dispatch(&id, None, t::UiEvent::FilesPicked((token, picked)), cx));
+                    cx.update(|cx| {
+                        dispatch(&id, None, t::UiEvent::FilesPicked((token, picked)), cx)
+                    });
                 })
                 .detach();
             }
@@ -1442,10 +1482,14 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 let id = plugin_id.to_owned();
                 cx.spawn(async move |cx| {
                     let picked: Vec<String> = match paths.await {
-                        Ok(Ok(Some(paths))) => paths.iter().map(|p| p.display().to_string()).collect(),
+                        Ok(Ok(Some(paths))) => {
+                            paths.iter().map(|p| p.display().to_string()).collect()
+                        }
                         _ => Vec::new(),
                     };
-                    cx.update(|cx| dispatch(&id, None, t::UiEvent::FilesPicked((token, picked)), cx));
+                    cx.update(|cx| {
+                        dispatch(&id, None, t::UiEvent::FilesPicked((token, picked)), cx)
+                    });
                 })
                 .detach();
             }
@@ -1453,9 +1497,13 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::RemoveToolchain => super::toolchain::uninstall(cx),
             Effect::FocusInput(id) => inputs::focus(plugin_id, &id, cx),
             Effect::SelectInput(id) => inputs::select(plugin_id, &id, cx),
-            Effect::FocusView(view) => inputs::with_window(cx, |window, cx| super::screen::focus_view(view, window, cx)),
+            Effect::FocusView(view) => {
+                inputs::with_window(cx, |window, cx| super::screen::focus_view(view, window, cx))
+            }
             Effect::FocusViewItself(view) => {
-                inputs::with_window(cx, |window, cx| super::screen::focus_view_itself(view, window, cx));
+                inputs::with_window(cx, |window, cx| {
+                    super::screen::focus_view_itself(view, window, cx)
+                });
             }
             Effect::SetMentionables(source) => set_mentionables(plugin_id, source, cx),
             Effect::Extend(extensions) => extend(plugin_id, extensions, cx),
@@ -1473,21 +1521,25 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 }
             }
             // ⌘K and `hal commands` read it when they list commands.
-            Effect::SetCommandState(name, state) => cx.update_global::<PluginRegistry, _>(|registry, _| {
-                for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
-                    entry.set_command_state(&name, &state);
-                }
-            }),
+            Effect::SetCommandState(name, state) => {
+                cx.update_global::<PluginRegistry, _>(|registry, _| {
+                    for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+                        entry.set_command_state(&name, &state);
+                    }
+                })
+            }
             Effect::ListDrops(targets) => cx.update_global::<PluginRegistry, _>(|registry, _| {
                 for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
                     entry.list_drops.clone_from(&targets);
                 }
             }),
-            Effect::DividerClicks(action) => cx.update_global::<PluginRegistry, _>(|registry, _| {
-                for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
-                    entry.divider_clicks.clone_from(&action);
-                }
-            }),
+            Effect::DividerClicks(action) => {
+                cx.update_global::<PluginRegistry, _>(|registry, _| {
+                    for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+                        entry.divider_clicks.clone_from(&action);
+                    }
+                })
+            }
             Effect::Sliders(sliders) => {
                 cx.update_global::<PluginRegistry, _>(|registry, _| {
                     for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
@@ -1513,9 +1565,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::SetTimer(ms, token) => {
                 let id = plugin_id.to_owned();
                 cx.spawn(async move |cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(ms as u64))
-                        .await;
+                    cx.background_executor().timer(Duration::from_millis(ms as u64)).await;
                     cx.update(|cx| dispatch(&id, None, t::UiEvent::Timer(token), cx));
                 })
                 .detach();
@@ -1523,16 +1573,30 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::OpenModal(panel, props) => super::root::open_modal(panel, props, cx),
             Effect::OpenFullscreen(panel, props) => super::root::open_fullscreen(panel, props, cx),
             Effect::CloseModal => super::root::close_modal(cx),
-            Effect::SetModifierHint(panel, delay_ms) => super::hint::set(plugin_id, panel, delay_ms, cx),
-            Effect::WatchModifiers(token, delay_ms) => super::hint::watch(plugin_id, token, delay_ms, cx),
-            Effect::Notify(id, name, spec) => super::notifications::notify(id, plugin_id, &name, spec, cx),
-            Effect::WithdrawNotification(key) => super::notifications::withdraw(plugin_id, &key, cx),
+            Effect::SetModifierHint(panel, delay_ms) => {
+                super::hint::set(plugin_id, panel, delay_ms, cx)
+            }
+            Effect::WatchModifiers(token, delay_ms) => {
+                super::hint::watch(plugin_id, token, delay_ms, cx)
+            }
+            Effect::Notify(id, name, spec) => {
+                super::notifications::notify(id, plugin_id, &name, spec, cx)
+            }
+            Effect::WithdrawNotification(key) => {
+                super::notifications::withdraw(plugin_id, &key, cx)
+            }
             Effect::DismissNotification(id) => super::notifications::dismiss(id, cx),
-            Effect::ActivateNotification(id, action) => super::notifications::activate(id, action, cx),
-            Effect::SetToastPanel(panel) => super::notifications::set_toast_panel(plugin_id, panel, cx),
+            Effect::ActivateNotification(id, action) => {
+                super::notifications::activate(id, action, cx)
+            }
+            Effect::SetToastPanel(panel) => {
+                super::notifications::set_toast_panel(plugin_id, panel, cx)
+            }
             Effect::SetLayout(layout) => config::update(cx, |c| c.layout = Some(layout)),
             Effect::RunCommand(id) => run_command(&id, cx),
-            Effect::CallPlugin(target, method, args) => call_from_plugin(plugin_id, &target, &method, &args, cx),
+            Effect::CallPlugin(target, method, args) => {
+                call_from_plugin(plugin_id, &target, &method, &args, cx)
+            }
             Effect::ReloadPlugin(id) => manager::reload_by_id(&id, cx),
             Effect::SetTheme(overrides) => {
                 cx.update_global::<PluginRegistry, _>(|registry, _| {
@@ -1576,7 +1640,9 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::ProvidersChanged | Effect::ImportsChanged => bump_epoch(cx),
             Effect::ImportRefresh => crate::import::refresh(cx),
             Effect::ImportLoad(plugin, id) => crate::import::load(&plugin, &id, cx),
-            Effect::ImportCreate(id, conversation) => crate::import::create(plugin_id, &id, *conversation, cx),
+            Effect::ImportCreate(id, conversation) => {
+                crate::import::create(plugin_id, &id, *conversation, cx)
+            }
             Effect::CustomizePlugin(id) => manager::customize(&id, cx),
             Effect::CreatePlugin(name, idea) => manager::create(&name, &idea, cx),
             Effect::MergePluginUpdate(id) => {
@@ -1594,9 +1660,13 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::FileViewScroll(handle, line) => {
                 crate::ui::file_view::scroll(plugin_id, handle, line, cx)
             }
-            Effect::FileViewReveal(handle, line) => crate::ui::file_view::reveal(plugin_id, handle, line, cx),
+            Effect::FileViewReveal(handle, line) => {
+                crate::ui::file_view::reveal(plugin_id, handle, line, cx)
+            }
             Effect::FileViewKeys(keys) => crate::ui::file_view::set_keys(plugin_id, keys, cx),
-            Effect::FileViewWrap(handle, wrap) => crate::ui::file_view::set_wrap(plugin_id, handle, wrap, cx),
+            Effect::FileViewWrap(handle, wrap) => {
+                crate::ui::file_view::set_wrap(plugin_id, handle, wrap, cx)
+            }
             Effect::FileViewLanguage(handle, language) => {
                 crate::ui::file_view::set_language(plugin_id, handle, language.as_deref(), cx);
             }
@@ -1619,15 +1689,21 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 crate::ui::webview::focus(plugin_id, handle);
                 let _ = handle;
             }
-            Effect::ScrollToChild(id, child) => super::view::scroll_to_child(plugin_id, id, child, cx),
+            Effect::ScrollToChild(id, child) => {
+                super::view::scroll_to_child(plugin_id, id, child, cx)
+            }
             Effect::ScrollToNode(id) => super::view::scroll_to_node(plugin_id, id, cx),
             Effect::Open(reference, placement) => open(reference, placement, plugin_id, cx),
             Effect::OpenChoosing(reference) => open_choosing(reference, plugin_id, cx),
             Effect::OpenInTab(reference) => open_in_tab(reference, plugin_id, cx),
             Effect::Close(reference) => close(reference, cx),
             Effect::PublishCatalog(entries) => super::screen::publish(plugin_id, entries, cx),
-            Effect::SetOffscreen(references) => super::screen::set_offscreen(plugin_id, references, cx),
-            Effect::SetWorkspaceContext(context) => super::screen::set_workspace_context(plugin_id, context, cx),
+            Effect::SetOffscreen(references) => {
+                super::screen::set_offscreen(plugin_id, references, cx)
+            }
+            Effect::SetWorkspaceContext(context) => {
+                super::screen::set_workspace_context(plugin_id, context, cx)
+            }
             Effect::Screenshot(path, max_width) => {
                 let Some(window) = cx.windows().first().copied() else {
                     plugin_log!(plugin_id, "[plugins] {plugin_id}: no window to capture");
@@ -1642,13 +1718,19 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                     let saved = match crate::dev::render_window(window, cx) {
                         Ok(image) => {
                             let target = path.clone();
-                            gpui::AppContext::background_spawn(cx, async move { crate::dev::save_png(image, &target, max_width) })
-                                .await
+                            gpui::AppContext::background_spawn(cx, async move {
+                                crate::dev::save_png(image, &target, max_width)
+                            })
+                            .await
                         }
                         Err(err) => Err(err),
                     };
                     if let Err(err) = saved {
-                        plugin_log!(plugin, "[plugins] {plugin}: screenshot {}: {err}", path.display());
+                        plugin_log!(
+                            plugin,
+                            "[plugins] {plugin}: screenshot {}: {err}",
+                            path.display()
+                        );
                     }
                 })
                 .detach();
@@ -1656,20 +1738,16 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::MoveToWorktree { thread, text } => {
                 let found = state.read(cx).thread(&thread, cx);
                 if let Some(thread) = found
-                    && let Err(err) = thread.update(cx, |t, cx| t.move_to_titled_worktree(&text, cx))
+                    && let Err(err) =
+                        thread.update(cx, |t, cx| t.move_to_titled_worktree(&text, cx))
                 {
                     plugin_log!(plugin_id, "[plugins] move-to-new-worktree: {err}");
                 }
             }
-            Effect::WorktreeThread {
-                id,
-                cwd,
-                name,
-                prompt,
-                sender,
-            } => {
+            Effect::WorktreeThread { id, cwd, name, prompt, sender } => {
                 let made = state.update(cx, |s, cx| {
-                    let thread = s.start_in_worktree(&cwd, &name, Some(id), Default::default(), cx)?;
+                    let thread =
+                        s.start_in_worktree(&cwd, &name, Some(id), Default::default(), cx)?;
                     s.activate(thread.clone(), cx);
                     Ok::<_, String>(thread)
                 });
@@ -1682,7 +1760,8 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 }
             }
             Effect::StartThread { id, cwd, prompt, sender, setup } => {
-                let thread = state.update(cx, |s, cx| s.start_thread_with(cwd, Some(id), *setup, cx));
+                let thread =
+                    state.update(cx, |s, cx| s.start_thread_with(cwd, Some(id), *setup, cx));
                 if !prompt.trim().is_empty() {
                     thread.update(cx, |t, cx| t.send_from(prompt, Vec::new(), sender, cx));
                 }
@@ -1713,7 +1792,8 @@ pub(crate) mod tests {
             PathBuf::from("/target/notes.wasm"),
         );
         entry.loaded = Some(LoadedBuild { wasm_mtime: at(built), fresh: true, from_cache: false });
-        entry.source_info = Some(build_info::SourceInfo { modified: Some(at(modified)), git: None });
+        entry.source_info =
+            Some(build_info::SourceInfo { modified: Some(at(modified)), git: None });
         entry
     }
 
@@ -1749,7 +1829,11 @@ pub(crate) mod tests {
         assert_eq!(entry.problem(), None, "once it has told its caller");
 
         entry.error = Some("Build failed: y".into());
-        assert_eq!(entry.problem().as_deref(), Some("Build failed: y"), "a different error is news");
+        assert_eq!(
+            entry.problem().as_deref(),
+            Some("Build failed: y"),
+            "a different error is news"
+        );
     }
 
     fn project_entry(app_wide: bool) -> PluginEntry {
@@ -1787,17 +1871,12 @@ pub(crate) mod tests {
         };
         let mut entry =
             PluginEntry::new(key.into(), origin, Some(PathBuf::from(dir)), PathBuf::new());
-        entry.manifest = project_entry(false)
-            .manifest
-            .map(|m| t::Manifest { id: id.into(), ..m });
+        entry.manifest = project_entry(false).manifest.map(|m| t::Manifest { id: id.into(), ..m });
         entry
     }
 
     pub(crate) fn registry(entries: Vec<PluginEntry>) -> PluginRegistry {
-        PluginRegistry {
-            entries,
-            ..Default::default()
-        }
+        PluginRegistry { entries, ..Default::default() }
     }
 
     #[test]
@@ -1827,7 +1906,8 @@ pub(crate) mod tests {
             entry("files", Origin::User, "hal.files"),
             entry("notes", Origin::User, "me.notes"),
         ]);
-        let holder = |id, origin, key| r.id_holder(id, origin, key).map(|e| (e.key.as_str(), e.origin));
+        let holder =
+            |id, origin, key| r.id_holder(id, origin, key).map(|e| (e.key.as_str(), e.origin));
         // The built-in and the user's copy of it share the id, and a reload
         // doesn't clash with itself.
         assert_eq!(holder("hal.files", Origin::User, "files"), None);
@@ -1851,14 +1931,8 @@ pub(crate) mod tests {
         ]);
         let [builtin_files, builtin_terminal, copy, own] = [0, 1, 2, 3].map(|i| &r.entries[i]);
         assert!(r.copies_builtin("hal.files", "files"));
-        assert!(
-            !r.copies_builtin("user.terminal", "terminal"),
-            "same crate name, another id"
-        );
-        assert!(
-            !r.copies_builtin("hal.files", "terminal"),
-            "same id, another crate"
-        );
+        assert!(!r.copies_builtin("user.terminal", "terminal"), "same crate name, another id");
+        assert!(!r.copies_builtin("hal.files", "terminal"), "same id, another crate");
         assert!(std::ptr::eq(r.builtin_of(copy).unwrap(), builtin_files));
         assert!(r.builtin_of(own).is_none());
         assert!(std::ptr::eq(r.copy_of(builtin_files).unwrap(), copy));
@@ -1868,9 +1942,17 @@ pub(crate) mod tests {
     #[test]
     fn a_commands_state_changes_what_it_says_until_it_says_otherwise() {
         let mut e = project_entry(false);
-        let c = t::CommandInfo { name: "focus".into(), title: "Enter or exit focus".into(), keys: None };
+        let c = t::CommandInfo {
+            name: "focus".into(),
+            title: "Enter or exit focus".into(),
+            keys: None,
+        };
         e.manifest.as_mut().expect("a manifest").commands = vec![c.clone()];
-        assert_eq!(e.command_now(&c), ("Enter or exit focus".into(), None), "nothing set: the manifest's");
+        assert_eq!(
+            e.command_now(&c),
+            ("Enter or exit focus".into(), None),
+            "nothing set: the manifest's"
+        );
         let state = |title: Option<&str>, on| t::CommandState { title: title.map(Into::into), on };
         e.set_command_state("focus", &state(Some("Exit focus"), Some(true)));
         e.set_command_state("other", &state(Some("Other"), Some(true)));
@@ -1905,11 +1987,7 @@ pub(crate) mod tests {
             Some(("files", Origin::User)),
             "the user's copy, not another crate's"
         );
-        assert_eq!(
-            named("evil"),
-            Some(("evil", Origin::Project)),
-            "a crate name works too"
-        );
+        assert_eq!(named("evil"), Some(("evil", Origin::Project)), "a crate name works too");
         assert_eq!(named("nope"), None);
     }
 
@@ -1926,10 +2004,8 @@ pub(crate) mod tests {
             cx.set_global(UiConfig::default());
             r.statuses(cx)
         });
-        let rows: Vec<(&str, bool, bool)> = rows
-            .iter()
-            .map(|p| (p.id.as_str(), p.builtin, p.customized))
-            .collect();
+        let rows: Vec<(&str, bool, bool)> =
+            rows.iter().map(|p| (p.id.as_str(), p.builtin, p.customized)).collect();
         assert_eq!(
             rows,
             [
@@ -1953,7 +2029,12 @@ pub(crate) mod tests {
 
     #[test]
     fn other_plugins_serve_everywhere() {
-        let user = PluginEntry::new("x".into(), Origin::User, Some(PathBuf::from("/data/plugins/x")), PathBuf::new());
+        let user = PluginEntry::new(
+            "x".into(),
+            Origin::User,
+            Some(PathBuf::from("/data/plugins/x")),
+            PathBuf::new(),
+        );
         assert!(!user.scoped());
         assert_eq!(user.project_root(), None);
         assert!(user.serves(Path::new("/anywhere")));

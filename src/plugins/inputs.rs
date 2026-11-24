@@ -11,11 +11,7 @@ use std::{
 use gpui::{App, AppContext as _, Entity, Focusable, Global, Subscription};
 
 use super::{
-    by_node::ByNode,
-    host_api::to_wit_attachment,
-    registry,
-    runtime::t,
-    screen::DrawnView,
+    by_node::ByNode, host_api::to_wit_attachment, registry, runtime::t, screen::DrawnView,
 };
 use crate::{
     attachments,
@@ -113,7 +109,8 @@ pub fn get_or_create(
         return entity;
     }
     let key = (plugin_id.to_owned(), spec.id.clone());
-    let handed_over = RESTORED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+    let handed_over =
+        RESTORED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
     let entity = cx.new(|cx| {
         let mut input = TextInput::new(spec.placeholder.clone(), cx);
         input.configure(&spec.placeholder, &spec.intercept, spec.max_lines, cx);
@@ -129,15 +126,14 @@ pub fn get_or_create(
         on_input_event(&plugin, &input_id, &entity, event, cx)
     });
     let inputs = cx.default_global::<Inputs>();
-    let focus_now = inputs.pending_focus.take_if(|(k, _)| *k == key).is_some_and(|(_, at)| at.elapsed() < PENDING_FOCUS);
+    let focus_now = inputs
+        .pending_focus
+        .take_if(|(k, _)| *k == key)
+        .is_some_and(|(_, at)| at.elapsed() < PENDING_FOCUS);
     inputs.map.insert(
         plugin_id,
         spec.id.clone(),
-        InputEntry {
-            entity: entity.clone(),
-            view: Some(view),
-            _subscription: subscription,
-        },
+        InputEntry { entity: entity.clone(), view: Some(view), _subscription: subscription },
     );
     // The window is being drawn: focus it once that's done.
     if focus_now {
@@ -169,7 +165,8 @@ fn on_input_event(
             let inputs = cx.default_global::<Inputs>();
             inputs.last_focused = Some((plugin.to_owned(), input_id.to_owned()));
             // Keyboard focus (⌘L, a click) moves view focus to the input's view.
-            let drew = inputs.map.get(plugin, input_id).and_then(|e| e.view.as_ref()).map(|v| v.record.id);
+            let drew =
+                inputs.map.get(plugin, input_id).and_then(|e| e.view.as_ref()).map(|v| v.record.id);
             let handle = entity.focus_handle(cx);
             cx.defer(move |cx| super::screen::focus_widget(&handle, drew, cx));
             t::UiEvent::InputFocus((input_id.to_owned(), true))
@@ -182,7 +179,9 @@ fn on_input_event(
                 return;
             };
             match attachments::store_bytes(image.bytes.clone(), media_type, "Pasted image".into()) {
-                Ok(a) => t::UiEvent::InputAttachments((input_id.to_owned(), vec![to_wit_attachment(&a)])),
+                Ok(a) => {
+                    t::UiEvent::InputAttachments((input_id.to_owned(), vec![to_wit_attachment(&a)]))
+                }
                 Err(err) => {
                     log!("[inputs] couldn't store pasted image: {err:#}");
                     return;
@@ -204,7 +203,12 @@ fn on_input_event(
                 .and_then(|e| e.view.as_ref().map(DrawnView::info));
             if !others.is_empty() {
                 let others = others.iter().map(|p| p.display().to_string()).collect();
-                registry::dispatch(plugin, view.as_ref(), t::UiEvent::InputPaths((input_id.to_owned(), others)), cx);
+                registry::dispatch(
+                    plugin,
+                    view.as_ref(),
+                    t::UiEvent::InputPaths((input_id.to_owned(), others)),
+                    cx,
+                );
             }
             if imported.is_empty() {
                 return;
@@ -237,10 +241,7 @@ pub fn intercept(key: &str, window: &mut gpui::Window, cx: &mut App) -> bool {
 }
 
 pub fn entity(plugin: &str, id: &str, cx: &mut App) -> Option<Entity<TextInput>> {
-    cx.default_global::<Inputs>()
-        .map
-        .get(plugin, id)
-        .map(|e| e.entity.clone())
+    cx.default_global::<Inputs>().map.get(plugin, id).map(|e| e.entity.clone())
 }
 
 pub fn with_window(cx: &mut App, f: impl FnOnce(&mut gpui::Window, &mut App)) {
@@ -271,7 +272,9 @@ pub fn focus(plugin: &str, id: &str, cx: &mut App) {
 pub fn select(plugin: &str, id: &str, cx: &mut App) {
     focus(plugin, id, cx);
     if let Some(input) = entity(plugin, id, cx) {
-        with_window(cx, |window, cx| input.update(cx, |input, cx| input.select_everything(window, cx)));
+        with_window(cx, |window, cx| {
+            input.update(cx, |input, cx| input.select_everything(window, cx))
+        });
     }
 }
 
@@ -281,7 +284,8 @@ pub fn last_is_drawn(cx: &mut App) -> bool {
     let Some((plugin, id)) = cx.default_global::<Inputs>().last_focused.clone() else {
         return false;
     };
-    entity(&plugin, &id, cx).is_some_and(|input| super::screen::is_drawn(&input.focus_handle(cx), cx))
+    entity(&plugin, &id, cx)
+        .is_some_and(|input| super::screen::is_drawn(&input.focus_handle(cx), cx))
 }
 
 pub fn focus_last(cx: &mut App) -> Option<Entity<TextInput>> {

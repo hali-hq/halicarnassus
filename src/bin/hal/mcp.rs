@@ -43,10 +43,7 @@ pub fn run() {
         let message = match serde_json::from_str::<Value>(&line) {
             Ok(message) => message,
             Err(err) => {
-                send(
-                    &out,
-                    &error(&Value::Null, -32700, &format!("Parse error: {err}")),
-                );
+                send(&out, &error(&Value::Null, -32700, &format!("Parse error: {err}")));
                 continue;
             }
         };
@@ -67,9 +64,7 @@ pub fn run() {
 /// Write one message, whole, on a line of its own.
 fn send(out: &Mutex<std::io::Stdout>, message: &Value) {
     // A poisoned lock only means another reply's write panicked; stdout is fine.
-    let mut out = out
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut out = out.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let written = writeln!(out, "{message}").and_then(|()| out.flush());
     drop(out);
     // The client has gone, most likely: stdin closes next and we exit.
@@ -83,9 +78,7 @@ fn send(out: &Mutex<std::io::Stdout>, message: &Value) {
 fn answer(id: &Value, method: &str, params: &Value) -> Value {
     match method {
         "initialize" => {
-            let version = params["protocolVersion"]
-                .as_str()
-                .unwrap_or(PROTOCOL_VERSION);
+            let version = params["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION);
             result(
                 id,
                 json!({
@@ -139,10 +132,7 @@ fn call(id: &Value, params: &Value) -> Value {
         },
         Err(message) => (false, message),
     };
-    result(
-        id,
-        json!({ "content": [{ "type": "text", "text": text }], "isError": !ok }),
-    )
+    result(id, json!({ "content": [{ "type": "text", "text": text }], "isError": !ok }))
 }
 
 /// The command's words from the tool's input: `{"args": ["thread", "list"]}`.
@@ -179,11 +169,7 @@ mod tests {
 
     #[test]
     fn initialize_echoes_the_clients_protocol_and_offers_tools() {
-        let reply = answer(
-            &json!(1),
-            "initialize",
-            &json!({ "protocolVersion": "2025-03-26" }),
-        );
+        let reply = answer(&json!(1), "initialize", &json!({ "protocolVersion": "2025-03-26" }));
         assert_eq!(reply["id"], 1);
         assert_eq!(reply["result"]["protocolVersion"], "2025-03-26");
         assert!(reply["result"]["capabilities"]["tools"].is_object());
@@ -219,25 +205,14 @@ mod tests {
 
     #[test]
     fn calls_to_another_tool_are_refused() {
-        let reply = call(
-            &json!(4),
-            &json!({ "name": "other", "arguments": { "args": [] } }),
-        );
+        let reply = call(&json!(4), &json!({ "name": "other", "arguments": { "args": [] } }));
         assert_eq!(reply["error"]["code"], -32602);
     }
 
     #[test]
     fn bad_input_is_a_tool_error_not_a_protocol_one() {
-        let reply = call(
-            &json!(5),
-            &json!({ "name": "hal", "arguments": { "args": 1 } }),
-        );
+        let reply = call(&json!(5), &json!({ "name": "hal", "arguments": { "args": 1 } }));
         assert_eq!(reply["result"]["isError"], true);
-        assert!(
-            reply["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("args")
-        );
+        assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("args"));
     }
 }

@@ -128,11 +128,7 @@ pub struct RateLimit(VecDeque<Instant>);
 impl RateLimit {
     /// Count a notification sent now, unless too many went out lately.
     pub fn admit(&mut self, now: Instant) -> Result<(), String> {
-        while self
-            .0
-            .front()
-            .is_some_and(|&at| now.duration_since(at) >= RATE_WINDOW)
-        {
+        while self.0.front().is_some_and(|&at| now.duration_since(at) >= RATE_WINDOW) {
             self.0.pop_front();
         }
         if self.0.len() >= RATE_LIMIT {
@@ -167,9 +163,7 @@ pub fn next_id() -> u64 {
 
 /// `hal notify`: like a plugin's `notify`, from the "hal" source.
 pub fn notify_from_hal(spec: t::NotificationSpec, cx: &mut App) -> Result<u64, String> {
-    cx.default_global::<HalRateLimit>()
-        .0
-        .admit(Instant::now())?;
+    cx.default_global::<HalRateLimit>().0.admit(Instant::now())?;
     let id = next_id();
     notify(id, HAL, HAL, spec, cx);
     Ok(id)
@@ -178,8 +172,7 @@ pub fn notify_from_hal(spec: t::NotificationSpec, cx: &mut App) -> Result<u64, S
 /// Add notification `id` (already rate-limited) and tell plugins.
 pub fn notify(id: u64, source: &str, source_name: &str, spec: t::NotificationSpec, cx: &mut App) {
     let quiet = spec.open.as_deref().is_some_and(|r| looking_at(r, cx));
-    cx.default_global::<Notifications>()
-        .add(id, source, source_name, spec, quiet);
+    cx.default_global::<Notifications>().add(id, source, source_name, spec, quiet);
     changed(cx);
 }
 
@@ -297,13 +290,7 @@ pub fn describe(cx: &App) -> String {
         .items
         .iter()
         .map(|n| {
-            let mut line = format!(
-                "{}  {}  {}  {}",
-                n.id,
-                level_name(n.level),
-                n.source,
-                n.title
-            );
+            let mut line = format!("{}  {}  {}  {}", n.id, level_name(n.level), n.source, n.title);
             if let Some(body) = &n.body {
                 let _ = write!(line, " — {body}");
             }
@@ -380,10 +367,7 @@ mod tests {
         n.add(3, "a", "A", spec("", "no key"), false);
         n.add(4, "a", "A", spec("", "no key again"), false);
         n.add(5, "a", "A", spec("k", "second"), false);
-        assert_eq!(
-            titles(&n),
-            ["other source", "no key", "no key again", "second"]
-        );
+        assert_eq!(titles(&n), ["other source", "no key", "no key again", "second"]);
         assert_eq!(n.items.last().map(|n| n.id), Some(5));
     }
 
@@ -412,10 +396,7 @@ mod tests {
         let mut n = Notifications::default();
         let mut long = spec("", &"é".repeat(MAX_TITLE + 10));
         long.actions = (0..9)
-            .map(|i| t::NotificationAction {
-                id: i.to_string(),
-                label: "x".into(),
-            })
+            .map(|i| t::NotificationAction { id: i.to_string(), label: "x".into() })
             .collect();
         n.add(1, "a", "A", long, false);
         assert_eq!(n.items[0].title.chars().count(), MAX_TITLE);

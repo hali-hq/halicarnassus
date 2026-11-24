@@ -63,7 +63,8 @@ impl Output {
             finished
         };
         let chunk: Vec<u8> = pending.bytes.drain(..end).collect();
-        let mut lines: Vec<String> = String::from_utf8_lossy(&chunk).lines().map(str::to_owned).collect();
+        let mut lines: Vec<String> =
+            String::from_utf8_lossy(&chunk).lines().map(str::to_owned).collect();
         if pending.dropped > 0 {
             lines.push(format!(
                 "[{} more bytes printed in one call weren't kept: over {} KB]",
@@ -108,7 +109,11 @@ impl Pollable for Output {
 }
 
 impl tokio::io::AsyncWrite for Output {
-    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
         self.push(buf);
         Poll::Ready(Ok(buf.len()))
     }

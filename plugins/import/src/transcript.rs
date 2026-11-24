@@ -125,21 +125,12 @@ impl Reader {
                     .unwrap_or_default(),
                 meta: flag("isMeta") || flag("isVisibleInTranscriptOnly"),
             },
-            Some("assistant") => v
-                .get("message")
-                .cloned()
-                .map_or(Body::Link, Body::Assistant),
+            Some("assistant") => v.get("message").cloned().map_or(Body::Link, Body::Assistant),
             _ => {
-                let auto = v
-                    .get("compactMetadata")
-                    .and_then(|m| m.get("trigger"))
-                    .and_then(Value::as_str)
-                    == Some("auto");
-                if auto {
-                    Body::AutoCompacted
-                } else {
-                    Body::Link
-                }
+                let auto =
+                    v.get("compactMetadata").and_then(|m| m.get("trigger")).and_then(Value::as_str)
+                        == Some("auto");
+                if auto { Body::AutoCompacted } else { Body::Link }
             }
         };
         self.records.push(Rec {
@@ -174,12 +165,8 @@ impl Reader {
     /// conversation went on from: the reply's other blocks, and their
     /// results, are beside it.
     fn chain(&self) -> HashSet<usize> {
-        let by_uuid: HashMap<&str, usize> = self
-            .records
-            .iter()
-            .enumerate()
-            .map(|(ix, r)| (r.uuid.as_str(), ix))
-            .collect();
+        let by_uuid: HashMap<&str, usize> =
+            self.records.iter().enumerate().map(|(ix, r)| (r.uuid.as_str(), ix)).collect();
         let mut chain = HashSet::new();
         let mut at = self.records.iter().rposition(|r| r.body.counts());
         while let Some(ix) = at {
@@ -193,10 +180,8 @@ impl Reader {
                 .or(rec.logical.as_deref())
                 .and_then(|p| by_uuid.get(p).copied());
         }
-        let replies: HashSet<&str> = chain
-            .iter()
-            .filter_map(|&ix| self.records[ix].body.message_id())
-            .collect();
+        let replies: HashSet<&str> =
+            chain.iter().filter_map(|&ix| self.records[ix].body.message_id()).collect();
         // In file order, so a call is in before its result is looked at.
         for (ix, rec) in self.records.iter().enumerate() {
             if chain.contains(&ix) {
@@ -350,10 +335,7 @@ impl Builder {
                 self.turn_last = at;
                 self.items.push(Item::User(prompt));
             }
-            Said::Output(output) => self.items.push(Item::Notice {
-                text: output,
-                error: false,
-            }),
+            Said::Output(output) => self.items.push(Item::Notice { text: output, error: false }),
             Said::Interrupted => {
                 self.interrupted = true;
                 self.turn_last = at.or(self.turn_last);
@@ -371,10 +353,7 @@ impl Builder {
         };
         if let Item::Tool(tool) = &mut self.items[ix] {
             tool.output = Some(clip(flatten(block.get("content"))));
-            tool.error = block
-                .get("is_error")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            tool.error = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
         }
         self.turn_last = at.or(self.turn_last);
     }
@@ -386,18 +365,11 @@ impl Builder {
         {
             self.model = Some(model.to_owned());
         }
-        let blocks = message
-            .get("content")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let blocks = message.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
         for block in &blocks {
             match block_type(block) {
                 Some("text") => {
-                    let text = block
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
+                    let text = block.get("text").and_then(Value::as_str).unwrap_or_default();
                     if text.trim().is_empty() {
                         continue;
                     }
@@ -414,26 +386,16 @@ impl Builder {
                     self.last_text_message.clone_from(&id);
                 }
                 Some("thinking") => {
-                    let text = block
-                        .get("thinking")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
+                    let text = block.get("thinking").and_then(Value::as_str).unwrap_or_default();
                     if !text.trim().is_empty() {
                         self.items.push(Item::Thinking(text.to_owned()));
                         self.last_text_message = None;
                     }
                 }
                 Some("tool_use") => {
-                    let id = block
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    let name = block
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Tool")
-                        .to_owned();
+                    let id = block.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+                    let name =
+                        block.get("name").and_then(Value::as_str).unwrap_or("Tool").to_owned();
                     self.tools.insert(id.clone(), self.items.len());
                     self.items.push(Item::Tool(Tool {
                         id,
@@ -453,15 +415,10 @@ impl Builder {
     /// Close the turn under way, if it did anything.
     fn end_turn(&mut self) {
         if self.turn_busy || self.interrupted {
-            let duration_ms = self
-                .turn_start
-                .zip(self.turn_last)
-                .map(|(a, b)| b.saturating_sub(a));
+            let duration_ms = self.turn_start.zip(self.turn_last).map(|(a, b)| b.saturating_sub(a));
             self.items.push(Item::TurnEnd(TurnEnd {
                 error: self.interrupted,
-                subtype: self
-                    .interrupted
-                    .then(|| "error_during_execution".to_owned()),
+                subtype: self.interrupted.then(|| "error_during_execution".to_owned()),
                 duration_ms,
                 ..TurnEnd::default()
             }));
@@ -473,10 +430,7 @@ impl Builder {
 
     fn finish(mut self) -> Read {
         self.end_turn();
-        Read {
-            items: self.items,
-            model: self.model,
-        }
+        Read { items: self.items, model: self.model }
     }
 }
 
@@ -499,11 +453,7 @@ fn classify(text: &str) -> Said {
     }
     if let Some(name) = between(trimmed, "<command-name>", "</command-name>") {
         let args = between(trimmed, "<command-args>", "</command-args>").unwrap_or_default();
-        let name = if name.starts_with('/') {
-            name.to_owned()
-        } else {
-            format!("/{name}")
-        };
+        let name = if name.starts_with('/') { name.to_owned() } else { format!("/{name}") };
         return Said::Prompt(if args.trim().is_empty() {
             name
         } else {
@@ -516,11 +466,7 @@ fn classify(text: &str) -> Said {
     for tag in ["local-command-stdout", "bash-stdout", "bash-stderr"] {
         if let Some(output) = between(trimmed, &format!("<{tag}>"), &format!("</{tag}>")) {
             let output = output.trim();
-            return if output.is_empty() {
-                Said::Nothing
-            } else {
-                Said::Output(output.to_owned())
-            };
+            return if output.is_empty() { Said::Nothing } else { Said::Output(output.to_owned()) };
         }
     }
     if trimmed.starts_with("<local-command-caveat>")
@@ -581,12 +527,9 @@ pub fn first_prompt(line: &str) -> Option<String> {
     let content = v.get("message")?.get("content")?;
     let text = match content {
         Value::String(s) => s.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .find(|b| block_type(b) == Some("text"))?
-            .get("text")?
-            .as_str()?
-            .to_owned(),
+        Value::Array(blocks) => {
+            blocks.iter().find(|b| block_type(b) == Some("text"))?.get("text")?.as_str()?.to_owned()
+        }
         _ => return None,
     };
     match classify(&text) {
@@ -626,13 +569,9 @@ mod tests {
         let items = read.items;
         assert_eq!(items[0], Item::User("Fix the bug".into()));
         assert_eq!(items[1], Item::Thinking("hmm".into()));
-        let Item::Tool(read_tool) = &items[2] else {
-            panic!()
-        };
+        let Item::Tool(read_tool) = &items[2] else { panic!() };
         assert_eq!(read_tool.output.as_deref(), Some("contents"));
-        let Item::Tool(bash) = &items[3] else {
-            panic!()
-        };
+        let Item::Tool(bash) = &items[3] else { panic!() };
         assert!(bash.error && bash.output.as_deref() == Some("x\ny"));
         assert_eq!(items[4], Item::Assistant("Fixed.\n\nAnything else?".into()));
         assert!(
@@ -655,11 +594,8 @@ mod tests {
             retyped,
             new_reply,
         ]);
-        let said: Vec<&Item> = read
-            .items
-            .iter()
-            .filter(|i| !matches!(i, Item::TurnEnd(_)))
-            .collect();
+        let said: Vec<&Item> =
+            read.items.iter().filter(|i| !matches!(i, Item::TurnEnd(_))).collect();
         assert_eq!(
             said,
             vec![
@@ -676,13 +612,8 @@ mod tests {
         let boundary = r#"{"parentUuid":null,"logicalParentUuid":"a4","type":"system","subtype":"compact_boundary","compactMetadata":{"trigger":"auto"},"uuid":"c1"}"#;
         let summary = r#"{"parentUuid":"c1","type":"user","isCompactSummary":true,"message":{"role":"user","content":"Summary of before"},"uuid":"s1"}"#;
         let next = r#"{"parentUuid":"s1","type":"user","message":{"role":"user","content":"Go on"},"uuid":"u4"}"#;
-        let read = read(&[
-            PROMPT,
-            REPLY.replace("\"h1\"", "\"u1\"").as_str(),
-            boundary,
-            summary,
-            next,
-        ]);
+        let read =
+            read(&[PROMPT, REPLY.replace("\"h1\"", "\"u1\"").as_str(), boundary, summary, next]);
         let texts: Vec<String> = read
             .items
             .iter()
@@ -715,22 +646,10 @@ mod tests {
             classify("<local-command-stdout>Done</local-command-stdout>"),
             Said::Output("Done".into())
         );
-        assert_eq!(
-            classify("<local-command-stdout></local-command-stdout>"),
-            Said::Nothing
-        );
-        assert_eq!(
-            classify("<system-reminder>x</system-reminder>"),
-            Said::Nothing
-        );
-        assert_eq!(
-            classify("[Request interrupted by user for tool use]"),
-            Said::Interrupted
-        );
-        assert_eq!(
-            classify("<bash-input>ls</bash-input>"),
-            Said::Prompt("!ls".into())
-        );
+        assert_eq!(classify("<local-command-stdout></local-command-stdout>"), Said::Nothing);
+        assert_eq!(classify("<system-reminder>x</system-reminder>"), Said::Nothing);
+        assert_eq!(classify("[Request interrupted by user for tool use]"), Said::Interrupted);
+        assert_eq!(classify("<bash-input>ls</bash-input>"), Said::Prompt("!ls".into()));
         let interrupted = r#"{"parentUuid":"a1","type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"uuid":"i1"}"#;
         let read = read(&[PROMPT, THINK, interrupted]);
         assert!(matches!(read.items.last(), Some(Item::TurnEnd(end)) if end.error));
@@ -764,19 +683,11 @@ mod tests {
                 count(|i| matches!(i, Item::TurnEnd(_))),
                 read.model,
             );
-            for item in read
-                .items
-                .iter()
-                .filter(|i| matches!(i, Item::User(_)))
-                .take(4)
-            {
+            for item in read.items.iter().filter(|i| matches!(i, Item::User(_))).take(4) {
                 if let Item::User(text) = item {
                     println!(
                         "    user: {}",
-                        text.chars()
-                            .take(100)
-                            .collect::<String>()
-                            .replace('\n', " ")
+                        text.chars().take(100).collect::<String>().replace('\n', " ")
                     );
                 }
             }

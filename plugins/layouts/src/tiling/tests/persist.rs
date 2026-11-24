@@ -23,7 +23,9 @@ fn history_round_trips_through_json() {
     p.navigate("thread:b");
     p.navigate("thread:c");
     p.step(false, |_| true);
-    let back = Tile::from_json(&Value::parse(&Tile::Pane(p.clone()).to_json().to_string()).unwrap()).unwrap();
+    let back =
+        Tile::from_json(&Value::parse(&Tile::Pane(p.clone()).to_json().to_string()).unwrap())
+            .unwrap();
     let Tile::Pane(q) = back else { panic!() };
     assert_eq!((q.show, q.back, q.forward), (p.show, p.back, p.forward));
 }
@@ -46,7 +48,8 @@ fn reads_tiles_saved_before_references() {
         {"pane":2,"panel":"hal.sidebar/threads"},{"pane":3,"conversation":null},{"pane":4,"conversation":"abc"}]},
         "focused":4}"#;
     let t = Tiling::from_json(&Value::parse(old).unwrap()).unwrap();
-    let shows: Vec<String> = ids(&t).iter().map(|id| t.root.pane(*id).unwrap().show.clone()).collect();
+    let shows: Vec<String> =
+        ids(&t).iter().map(|id| t.root.pane(*id).unwrap().show.clone()).collect();
     assert_eq!(shows, ["panel:hal.sidebar/threads", "thread:", "thread:abc"]);
     assert_eq!(t.recent, [4]);
 }

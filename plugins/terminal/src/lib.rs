@@ -99,10 +99,12 @@ impl Plugin for Terminal {
             *self = saved;
             // A reload: the panels on screen were seen before it, with or
             // without a shell; drawing them again doesn't start one.
-            self.panel_views = host::views().iter().filter(|v| v.reference == PANEL).map(|v| v.id).collect();
+            self.panel_views =
+                host::views().iter().filter(|v| v.reference == PANEL).map(|v| v.id).collect();
         }
         self.shell = host::kv_get(SHELL_KEY).unwrap_or_default();
-        self.font_size = host::kv_get(FONT_KEY).and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_FONT_SIZE);
+        self.font_size =
+            host::kv_get(FONT_KEY).and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_FONT_SIZE);
     }
 
     fn save_state(&self) -> Option<String> {
@@ -113,7 +115,9 @@ impl Plugin for Terminal {
         self.attach();
         match view.surface.as_str() {
             "single" => {
-                let id = Ref::of(view).and_then(|r| r.id_of(Ref::TERMINAL).map(str::to_owned)).unwrap_or_default();
+                let id = Ref::of(view)
+                    .and_then(|r| r.id_of(Ref::TERMINAL).map(str::to_owned))
+                    .unwrap_or_default();
                 let id = if id == "new" { self.launch(view.id) } else { id };
                 return self.single(&id);
             }
@@ -150,7 +154,10 @@ impl Terminal {
             UiEvent::Action(a) | UiEvent::Command(a) => a,
             UiEvent::InputChanged(state) if state.id == SHELL_INPUT => {
                 self.shell = state.text.trim().to_owned();
-                host::kv_set(SHELL_KEY, Some(&self.shell).filter(|s| !s.is_empty()).map(String::as_str));
+                host::kv_set(
+                    SHELL_KEY,
+                    Some(&self.shell).filter(|s| !s.is_empty()).map(String::as_str),
+                );
                 return;
             }
             _ => return,
@@ -169,7 +176,9 @@ impl Terminal {
                 let before = self.tabs.len();
                 self.new_tab();
                 match self.active.clone() {
-                    Some(id) if self.tabs.len() > before => host::open(&Ref::terminal(id).as_string(), Placement::Beside),
+                    Some(id) if self.tabs.len() > before => {
+                        host::open(&Ref::terminal(id).as_string(), Placement::Beside)
+                    }
                     // Waiting for permission, or it failed: the tabbed panel says so.
                     _ => host::open(PANEL, Placement::Beside),
                 }
@@ -236,7 +245,8 @@ impl Terminal {
                     host::set_input_text(SHELL_INPUT, &self.shell);
                 }
                 self.settings_open = settings_open;
-                let panels: Vec<u64> = host::views().iter().filter(|v| v.reference == PANEL).map(|v| v.id).collect();
+                let panels: Vec<u64> =
+                    host::views().iter().filter(|v| v.reference == PANEL).map(|v| v.id).collect();
                 self.panel_views.retain(|view| panels.contains(view));
                 for view in panels {
                     self.panel_mounted(view);
@@ -312,7 +322,9 @@ impl Terminal {
     /// too, so it's never drawn twice).
     fn in_own_pane(id: &str) -> bool {
         let reference = Ref::terminal(id).as_string();
-        host::views().iter().any(|v| v.plugin == ID && v.surface == "single" && v.reference == reference)
+        host::views()
+            .iter()
+            .any(|v| v.plugin == ID && v.surface == "single" && v.reference == reference)
             || host::offscreen().contains(&reference)
     }
 
@@ -342,12 +354,20 @@ impl Terminal {
         let id = match self.active.clone() {
             Some(id) if self.tabs.len() > before => id,
             _ => {
-                host::call_plugin("hal.layouts", "show-instead", &[LAUNCHER.to_owned(), PANEL.to_owned()]);
+                host::call_plugin(
+                    "hal.layouts",
+                    "show-instead",
+                    &[LAUNCHER.to_owned(), PANEL.to_owned()],
+                );
                 self.launched.insert(view, String::new());
                 return String::new();
             }
         };
-        host::call_plugin("hal.layouts", "show-instead", &[LAUNCHER.to_owned(), Ref::terminal(id.clone()).as_string()]);
+        host::call_plugin(
+            "hal.layouts",
+            "show-instead",
+            &[LAUNCHER.to_owned(), Ref::terminal(id.clone()).as_string()],
+        );
         self.launched.insert(view, id.clone());
         id
     }
@@ -402,12 +422,7 @@ impl Terminal {
             .collect();
         others.sort_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id)));
         for p in others {
-            self.tabs.push(Tab {
-                id: p.id.clone(),
-                title: None,
-                cwd: p.cwd.clone(),
-                exited: None,
-            });
+            self.tabs.push(Tab { id: p.id.clone(), title: None, cwd: p.cwd.clone(), exited: None });
         }
         for tab in &mut self.tabs {
             if let Some(p) = processes.iter().find(|p| p.id == tab.id) {
@@ -422,10 +437,8 @@ impl Terminal {
                 None => {}
             }
         }
-        let highest = processes
-            .iter()
-            .filter_map(|p| p.id.strip_prefix("term-")?.parse::<u64>().ok())
-            .max();
+        let highest =
+            processes.iter().filter_map(|p| p.id.strip_prefix("term-")?.parse::<u64>().ok()).max();
         if let Some(n) = highest {
             self.next = self.next.max(n + 1);
         }
@@ -488,12 +501,7 @@ impl Terminal {
 
     fn open_tab(&mut self, cwd: String) {
         if let Some(id) = self.spawn(&cwd) {
-            self.tabs.push(Tab {
-                id: id.clone(),
-                title: None,
-                cwd,
-                exited: None,
-            });
+            self.tabs.push(Tab { id: id.clone(), title: None, cwd, exited: None });
             self.active = Some(id);
             self.save_session();
         }
@@ -523,12 +531,7 @@ impl Terminal {
         let cwd = self.tabs[ix].cwd.clone();
         let Some(new_id) = self.spawn(&cwd) else { return };
         host::process_forget(id);
-        self.tabs[ix] = Tab {
-            id: new_id.clone(),
-            title: None,
-            cwd,
-            exited: None,
-        };
+        self.tabs[ix] = Tab { id: new_id.clone(), title: None, cwd, exited: None };
         self.active = Some(new_id);
         self.save_session();
     }
@@ -551,21 +554,16 @@ impl Terminal {
         for tab in &self.tabs {
             bar = bar.child(self.tab(tab));
         }
-        bar.child(
-            icon_button("plus")
-                .flex_none()
-                .tooltip("New terminal (ctrl-`)")
-                .on_click("new"),
-        )
-        .child(div().flex_1())
-        .when(self.active.is_some(), |d| {
-            d.child(
-                icon_button("columns")
-                    .flex_none()
-                    .tooltip("Open this terminal in its own pane")
-                    .on_click("pop-out"),
-            )
-        })
+        bar.child(icon_button("plus").flex_none().tooltip("New terminal (ctrl-`)").on_click("new"))
+            .child(div().flex_1())
+            .when(self.active.is_some(), |d| {
+                d.child(
+                    icon_button("columns")
+                        .flex_none()
+                        .tooltip("Open this terminal in its own pane")
+                        .on_click("pop-out"),
+                )
+            })
     }
 
     fn tab(&self, tab: &Tab) -> El {
@@ -589,12 +587,11 @@ impl Terminal {
             .tooltip(tab.cwd.clone())
             // Drag a tab onto a pane to show it there.
             .draggable_reference(Ref::terminal(tab.id.clone()))
-            .child(
-                icon("terminal")
-                    .size(12.)
-                    .flex_none()
-                    .text_color(if tab.exited.is_some() { "text-faint" } else { "accent" }),
-            )
+            .child(icon("terminal").size(12.).flex_none().text_color(if tab.exited.is_some() {
+                "text-faint"
+            } else {
+                "accent"
+            }))
             .child(
                 div()
                     .min_w_0()
@@ -666,7 +663,8 @@ impl Terminal {
     }
 
     fn body(&self) -> El {
-        let Some(tab) = self.active.as_ref().and_then(|a| self.tabs.iter().find(|t| &t.id == a)) else {
+        let Some(tab) = self.active.as_ref().and_then(|a| self.tabs.iter().find(|t| &t.id == a))
+        else {
             return div()
                 .flex_1()
                 .min_h_0()
@@ -735,7 +733,13 @@ impl Terminal {
                     .border_color("border-strong")
                     .text_sm()
                     .mono()
-                    .child(text_input(SHELL_INPUT, "Your login shell, or e.g. /opt/homebrew/bin/fish -l").max_lines(1)),
+                    .child(
+                        text_input(
+                            SHELL_INPUT,
+                            "Your login shell, or e.g. /opt/homebrew/bin/fish -l",
+                        )
+                        .max_lines(1),
+                    ),
             )
             .child(div().h(6.))
             .child(settings_heading("Font size", hl == Some("font-size")))
@@ -798,7 +802,11 @@ fn exited_bar(id: &str, code: Option<i32>) -> El {
         .bg("surface")
         .text_xs()
         .text_color("text-muted")
-        .child(icon("alert").size(13.).text_color(if code == Some(0) { "text-faint" } else { "warning" }))
+        .child(icon("alert").size(13.).text_color(if code == Some(0) {
+            "text-faint"
+        } else {
+            "warning"
+        }))
         .child(div().flex_1().min_w_0().truncate().child(message))
         .child(button("Restart").on_click(action("restart", id)))
         .child(ghost_button("Close").on_click(action("close", id)))

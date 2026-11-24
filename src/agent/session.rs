@@ -27,10 +27,7 @@ pub fn provider_or_default(provider: Option<&str>) -> &str {
 /// A model value as its provider knows it: without the `<provider>:` that
 /// qualifies other providers' models in the app (`hal.codex:gpt-5.5`).
 pub fn bare_model<'a>(provider: &str, value: &'a str) -> &'a str {
-    value
-        .strip_prefix(provider)
-        .and_then(|rest| rest.strip_prefix(':'))
-        .unwrap_or(value)
+    value.strip_prefix(provider).and_then(|rest| rest.strip_prefix(':')).unwrap_or(value)
 }
 
 /// What a provider needs to start (or resume) a thread's agent.
@@ -78,10 +75,7 @@ impl StartConfig {
         let skills = crate::plugins::skill::plugin_dir();
         StartRequest {
             cwd: self.cwd.display().to_string(),
-            model: self
-                .model
-                .as_deref()
-                .map(|m| bare_model(provider, m).to_owned()),
+            model: self.model.as_deref().map(|m| bare_model(provider, m).to_owned()),
             effort: self.effort.clone(),
             permission_mode: self.permission_mode,
             resume: self.resume.clone(),

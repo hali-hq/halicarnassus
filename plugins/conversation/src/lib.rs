@@ -7,11 +7,11 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use hal_sdk::json::Value;
 use hal_sdk::{
     mention::{self, MentionKind, SentMention, slug},
     *,
 };
-use hal_sdk::json::Value;
 
 mod drawer;
 mod hal_call;
@@ -31,7 +31,6 @@ const FOLDED_MESSAGE_LINES: usize = 6;
 const FOLDED_MESSAGE_CHARS: usize = 600;
 /// How much of a folded message shows (px): about `FOLDED_MESSAGE_LINES`.
 const FOLDED_MESSAGE_H: f32 = 132.;
-
 
 #[derive(Default)]
 struct Conversation {
@@ -172,7 +171,10 @@ impl Plugin for Conversation {
         // isn't a conversation, so it mustn't take a question's keys when
         // it has the keyboard.
         if view.surface == drawer::SESSION {
-            return thread.as_deref().and_then(host::thread).map_or_else(div, |info| drawer::session(&info));
+            return thread
+                .as_deref()
+                .and_then(host::thread)
+                .map_or_else(div, |info| drawer::session(&info));
         }
         self.load_keys();
         if let Some(thread) = &thread
@@ -193,12 +195,16 @@ impl Plugin for Conversation {
             // A whole conversation (what `thread:` references show): the
             // transcript, with the composer under it.
             "thread" => {
-                let composer_props = thread.as_deref().map_or_else(|| "{}".to_owned(), |t| props(&[("thread", t)]));
-                let composer = mount(Ref::panel("hal.composer/composer"), "composer", composer_props);
+                let composer_props =
+                    thread.as_deref().map_or_else(|| "{}".to_owned(), |t| props(&[("thread", t)]));
+                let composer =
+                    mount(Ref::panel("hal.composer/composer"), "composer", composer_props);
                 // A thread that hasn't started: the composer in the middle,
                 // under the greeting. It moves down once there's a message.
                 let fresh = thread.as_deref().and_then(host::thread).filter(|info| {
-                    info.session_id.is_none() && info.outbox.is_empty() && host::thread_items(&info.id).is_empty()
+                    info.session_id.is_none()
+                        && info.outbox.is_empty()
+                        && host::thread_items(&info.id).is_empty()
                 });
                 if let Some(info) = fresh {
                     return div()
@@ -221,7 +227,9 @@ impl Plugin for Conversation {
                     .flex_col()
                     .child(div().flex_1().min_h_0().child(body))
                     .child(div().flex_none().child(composer))
-                    .when_some(thread.as_deref(), |d, thread| d.child(place_line(thread, view.width)));
+                    .when_some(thread.as_deref(), |d, thread| {
+                        d.child(place_line(thread, view.width))
+                    });
                 let Some(thread) = thread else { return conversation };
                 // Wide enough, the drawer docks here; else the header hangs it
                 // from its button. The header asks which, so it draws again
@@ -256,7 +264,8 @@ impl Plugin for Conversation {
         if rest == "end" {
             return div().h(24.);
         }
-        let Some(id) = rest.split(['@', '~', '#']).next().and_then(|s| s.parse::<u64>().ok()) else {
+        let Some(id) = rest.split(['@', '~', '#']).next().and_then(|s| s.parse::<u64>().ok())
+        else {
             return div();
         };
         let Some(item) = host::thread_item(thread, id) else {
@@ -266,21 +275,33 @@ impl Plugin for Conversation {
             Item::User(_) if is_auto_compact(thread, id) => auto_compact(thread, id),
             Item::User((text, attachments)) => {
                 let unfolded = self.unfolded.contains(&format!("{thread}|{id}"));
-                user_message(thread, id, text, &attachments, host::item_sender(thread, id).as_ref(), unfolded)
+                user_message(
+                    thread,
+                    id,
+                    text,
+                    &attachments,
+                    host::item_sender(thread, id).as_ref(),
+                    unfolded,
+                )
             }
             Item::Assistant((text, _)) => div().py(4.).text_color("text").child(markdown(text)),
             // Thinking that finished without any visible text is just noise.
             Item::Thinking((text, streaming, _)) if !streaming && text.trim().is_empty() => {
                 return div();
             }
-            Item::Thinking((text, streaming, expanded)) => thinking(thread, id, text, streaming, expanded),
+            Item::Thinking((text, streaming, expanded)) => {
+                thinking(thread, id, text, streaming, expanded)
+            }
             Item::Tool(tool) if tool.name == "AskUserQuestion" => self.question(thread, id, &tool),
             Item::Tool(tool) => {
-                let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
+                let running =
+                    host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
                 tool_call(thread, id, &tool, running)
             }
             // An automatic compact's divider says how its turn went.
-            Item::TurnEnd(_) if previous_item(thread, id).is_some_and(|prev| is_auto_compact(thread, prev)) => {
+            Item::TurnEnd(_)
+                if previous_item(thread, id).is_some_and(|prev| is_auto_compact(thread, prev)) =>
+            {
                 return div();
             }
             Item::TurnEnd(end) => turn_end(&end, host::item_time(thread, id)),
@@ -383,7 +404,12 @@ impl Plugin for Conversation {
         }
     }
 
-    fn call(&mut self, method: &str, args: Vec<String>, _caller: &Caller) -> Result<String, String> {
+    fn call(
+        &mut self,
+        method: &str,
+        args: Vec<String>,
+        _caller: &Caller,
+    ) -> Result<String, String> {
         match method {
             "reveal" => reveal(&args),
             _ => Err(format!("The conversation has no method \"{method}\".")),
@@ -402,11 +428,14 @@ impl Conversation {
             // title that names it): show it as sent; it joins the transcript
             // once the turn starts. The composer leaves it out of its queue.
             // (As the composer's `is_starting`.)
-            let starting = info.as_ref().filter(|i| i.session_id.is_none() && i.status != ThreadStatus::Running);
+            let starting = info
+                .as_ref()
+                .filter(|i| i.session_id.is_none() && i.status != ThreadStatus::Running);
             if let Some(first) = starting.and_then(|i| i.outbox.first()) {
                 let sender = host::outgoing_sender(thread, first.id);
                 // Not an item yet: no id for its links to look up, nor to fold it by.
-                let message = user_message(thread, u64::MAX, first.text.clone(), &[], sender.as_ref(), true);
+                let message =
+                    user_message(thread, u64::MAX, first.text.clone(), &[], sender.as_ref(), true);
                 return div()
                     .size_full()
                     .flex_row()
@@ -417,25 +446,39 @@ impl Conversation {
             return empty_state(info);
         }
         let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
-        let mut keys: Vec<String> =
-            items.iter().enumerate().map(|(ix, k)| self.row_key(thread, k, items.get(ix + 1), running)).collect();
+        let mut keys: Vec<String> = items
+            .iter()
+            .enumerate()
+            .map(|(ix, k)| self.row_key(thread, k, items.get(ix + 1), running))
+            .collect();
         // Breathing room under the last row.
         keys.push(format!("{thread}|end"));
         div().size_full().child(list(transcript_list(thread), keys, true))
     }
 
-    fn row_key(&mut self, thread: &str, key: &ItemKey, next: Option<&ItemKey>, running: bool) -> String {
+    fn row_key(
+        &mut self,
+        thread: &str,
+        key: &ItemKey,
+        next: Option<&ItemKey>,
+        running: bool,
+    ) -> String {
         let slot = format!("{thread}|{}", key.id);
         let follows = match self.live.get(&slot) {
             Some(&(rev, follows)) if rev == key.rev => follows,
             _ => {
                 let follows = match host::thread_item(thread, key.id) {
-                    Some(Item::Tool(t)) if t.name == "AskUserQuestion" && t.permission == PermissionState::Pending => {
+                    Some(Item::Tool(t))
+                        if t.name == "AskUserQuestion"
+                            && t.permission == PermissionState::Pending =>
+                    {
                         Follows::Keyboard
                     }
                     // A tool call without output spins while the thread runs and
                     // goes quiet when it stops, without its own revision changing.
-                    Some(Item::Tool(t)) if t.output.is_none() && t.permission != PermissionState::Denied => {
+                    Some(Item::Tool(t))
+                        if t.output.is_none() && t.permission != PermissionState::Denied =>
+                    {
                         Follows::Running
                     }
                     Some(Item::User(_)) if is_auto_compact(thread, key.id) => Follows::Next,
@@ -536,7 +579,9 @@ impl Conversation {
                 }
             }
             // "preview:<thread>|<item>|<n>": the item's n-th image, full size.
-            "preview" => preview_images(thread, id, parts.next().and_then(|n| n.parse().ok()).unwrap_or(0)),
+            "preview" => {
+                preview_images(thread, id, parts.next().and_then(|n| n.parse().ok()).unwrap_or(0))
+            }
             _ => {}
         }
     }
@@ -558,14 +603,16 @@ impl Conversation {
     fn focus_drawer_section(&mut self) {
         let Some(thread) = self.focus_drawer.as_deref() else { return };
         // Closed, or nothing to show: nothing to focus.
-        let Some(panel) = self.drawers.get(thread).and_then(|picked| drawer::shown_panel(picked)) else {
+        let Some(panel) = self.drawers.get(thread).and_then(|picked| drawer::shown_panel(picked))
+        else {
             self.focus_drawer = None;
             return;
         };
         let section = host::views().into_iter().find(|v| {
             v.slot == drawer::SECTION_SLOT
                 && panel == format!("{}/{}", v.plugin, v.surface)
-                && Value::parse(&v.props).is_some_and(|p| p.get("thread").and_then(Value::as_str) == Some(thread))
+                && Value::parse(&v.props)
+                    .is_some_and(|p| p.get("thread").and_then(Value::as_str) == Some(thread))
         });
         if let Some(view) = section {
             host::focus_view_itself(view.id);
@@ -625,10 +672,8 @@ impl Conversation {
         let mut answers = Vec::new();
         for (qi, q) in questions.iter().enumerate() {
             let chosen = draft.selected.get(qi)?;
-            let mut parts: Vec<String> = chosen
-                .iter()
-                .filter_map(|&oi| q.options.get(oi).map(|o| o.0.clone()))
-                .collect();
+            let mut parts: Vec<String> =
+                chosen.iter().filter_map(|&oi| q.options.get(oi).map(|o| o.0.clone())).collect();
             if chosen.contains(&q.options.len()) {
                 let text = draft.other.get(qi).map(|t| t.trim()).unwrap_or("");
                 if !text.is_empty() {
@@ -671,7 +716,9 @@ impl Conversation {
 
     fn load_keys(&mut self) {
         if self.keys.is_none() {
-            self.keys = Some(QUESTION_KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect());
+            self.keys = Some(
+                QUESTION_KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect(),
+            );
         }
     }
 
@@ -739,7 +786,8 @@ impl Conversation {
     /// composer, if the card had it.
     fn return_keyboard(&self, thread: &str) {
         let Some(view) = self.view_with_keyboard(thread) else { return };
-        let composer = host::views().into_iter().find(|v| v.parent == Some(view) && v.slot == "composer");
+        let composer =
+            host::views().into_iter().find(|v| v.parent == Some(view) && v.slot == "composer");
         if let Some(composer) = composer {
             host::focus_view(composer.id);
         }
@@ -747,11 +795,16 @@ impl Conversation {
 
     /// A key the conversation took while asking a question (`QUESTION_KEYS`).
     fn question_key(&mut self, view: Option<&ViewInfo>, key: &str) {
-        let Some(name) = QUESTION_KEYS.iter().map(|(name, ..)| *name).find(|n| self.keys_of(n).iter().any(|k| k == key))
+        let Some(name) = QUESTION_KEYS
+            .iter()
+            .map(|(name, ..)| *name)
+            .find(|n| self.keys_of(n).iter().any(|k| k == key))
         else {
             return;
         };
-        let Some(thread) = view.and_then(view_thread).or_else(|| self.keyboard.clone()) else { return };
+        let Some(thread) = view.and_then(view_thread).or_else(|| self.keyboard.clone()) else {
+            return;
+        };
         let Some(id) = pending_question(&thread) else { return };
         let Some(Item::Tool(tool)) = host::thread_item(&thread, id) else { return };
         let questions = questions_of(&parse_input(&tool.input));
@@ -773,7 +826,9 @@ impl Conversation {
             "q-up" if at_q > 0 => (at_q - 1, count(at_q - 1) - 1),
             "q-prev" if at_q > 0 => (at_q - 1, 0),
             _ => match name.strip_prefix("q-").and_then(|n| n.parse::<usize>().ok()) {
-                Some(n) if (1..=count(at_q)).contains(&n) => return self.pick(&thread, id, &questions, at_q, n - 1),
+                Some(n) if (1..=count(at_q)).contains(&n) => {
+                    return self.pick(&thread, id, &questions, at_q, n - 1);
+                }
                 _ => return,
             },
         };
@@ -834,7 +889,13 @@ impl Conversation {
                         .ml(22.)
                         .flex_row()
                         .gap(8.)
-                        .child(div().flex_none().with(Style::MaxW(Length::Fraction(0.5))).text_color("text-faint").child(sel_text(q)))
+                        .child(
+                            div()
+                                .flex_none()
+                                .with(Style::MaxW(Length::Fraction(0.5)))
+                                .text_color("text-faint")
+                                .child(sel_text(q)),
+                        )
                         .child(div().flex_1().min_w_0().text_color("text").child(sel_text(a)))
                 }));
         }
@@ -869,8 +930,9 @@ impl Conversation {
 
         // In an "Other…" answer: Esc goes back to the options; ↩ (as the
         // input does anyway) and the submit keys submit.
-        let other_keys: Vec<String> =
-            std::iter::once("escape".to_owned()).chain(self.keys_of("q-submit").iter().cloned()).collect();
+        let other_keys: Vec<String> = std::iter::once("escape".to_owned())
+            .chain(self.keys_of("q-submit").iter().cloned())
+            .collect();
         let other_keys: Vec<&str> = other_keys.iter().map(String::as_str).collect();
         for (qi, q) in questions.iter().enumerate() {
             let chosen = draft.and_then(|d| d.selected.get(qi)).cloned().unwrap_or_default();
@@ -899,10 +961,19 @@ impl Conversation {
                                         .child(q.header.clone()),
                                 )
                             })
-                            .when(q.multi, |d| d.child(text("choose any").text_xs().text_color("text-faint"))),
+                            .when(q.multi, |d| {
+                                d.child(text("choose any").text_xs().text_color("text-faint"))
+                            }),
                     )
                 })
-                .child(div().w_full().text_sm().medium().text_color("text").child(sel_text(&q.question)));
+                .child(
+                    div()
+                        .w_full()
+                        .text_sm()
+                        .medium()
+                        .text_color("text")
+                        .child(sel_text(&q.question)),
+                );
             let options = q
                 .options
                 .iter()
@@ -926,7 +997,13 @@ impl Conversation {
                         .when(!on, |d| {
                             d.border_color("border").bg("app-bg").hover(|s| s.bg("surface"))
                         })
-                        .when(lit, |d| d.bg("surface-hover").border_color(if on { "accent" } else { "border-strong" }))
+                        .when(lit, |d| {
+                            d.bg("surface-hover").border_color(if on {
+                                "accent"
+                            } else {
+                                "border-strong"
+                            })
+                        })
                         .on_click(action("opt", format!("{slot}|{qi}|{oi}")))
                         .child(choice_mark(on, q.multi))
                         .child(
@@ -940,7 +1017,15 @@ impl Conversation {
                                 }),
                         )
                         .when_some(digit, |d, digit| {
-                            d.child(div().flex_none().mt(2.).text_xs().mono().text_color("text-faint").child(digit))
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .mt(2.)
+                                    .text_xs()
+                                    .mono()
+                                    .text_color("text-faint")
+                                    .child(digit),
+                            )
                         }),
                 );
             }
@@ -979,9 +1064,13 @@ impl Conversation {
                     } else {
                         button("Submit").opacity(0.5).tooltip("Answer every question first")
                     };
-                    submit.flex_row().items_center().gap(6.).when_some(self.key_hint("q-submit"), |d, keys| {
-                        d.child(text(keys).opacity(0.7))
-                    })
+                    submit
+                        .flex_row()
+                        .items_center()
+                        .gap(6.)
+                        .when_some(self.key_hint("q-submit"), |d, keys| {
+                            d.child(text(keys).opacity(0.7))
+                        })
                 }),
         )
     }
@@ -1015,7 +1104,10 @@ fn split_thread_contexts(text: &str) -> (String, Vec<SentThread>) {
                 .and_then(|(_, t)| t.split_once('"'))
                 .map(|(t, _)| t.to_owned())
         };
-        threads.push(SentThread { title: attr("title").unwrap_or_else(|| "Thread".into()), id: attr("id") });
+        threads.push(SentThread {
+            title: attr("title").unwrap_or_else(|| "Thread".into()),
+            id: attr("id"),
+        });
         kept.push_str(&rest[..start]);
         rest = &rest[start + len..];
     }
@@ -1072,7 +1164,10 @@ fn without_mention_contexts(text: &str) -> String {
 fn handback_report(text: &str) -> Option<String> {
     const MAX_FRAME: usize = 700;
     let (frame, report) = text.split_once('\n')?;
-    if !frame.starts_with("[Subagent hand-back]") || !frame.ends_with("The report follows:") || frame.len() > MAX_FRAME {
+    if !frame.starts_with("[Subagent hand-back]")
+        || !frame.ends_with("The report follows:")
+        || frame.len() > MAX_FRAME
+    {
         return None;
     }
     let lines: Vec<&str> = report.lines().map(|l| l.strip_prefix("  ").unwrap_or(l)).collect();
@@ -1121,7 +1216,11 @@ fn user_message(
     let at = host::item_time(thread, item);
     let folds = from && foldable(&body);
     let folded = folds && !unfolded;
-    let body_el = if folded { div().max_h(FOLDED_MESSAGE_H).overflow_hidden().child(body_el) } else { body_el };
+    let body_el = if folded {
+        div().max_h(FOLDED_MESSAGE_H).overflow_hidden().child(body_el)
+    } else {
+        body_el
+    };
     // Everything sits on the sender's side: the user's right, others' left.
     let side = if from { Justify::Start } else { Justify::End };
     div()
@@ -1131,8 +1230,8 @@ fn user_message(
         .pt(16.)
         .when_some(sender, |d, sender| d.child(sender_label(thread, item, sender)))
         .when(!attachments.is_empty(), |d| {
-            d.child(
-                div().flex_row().flex_wrap().with(Style::Justify(side)).gap(8.).children(attachments.iter().enumerate().map(|(ix, att)| {
+            d.child(div().flex_row().flex_wrap().with(Style::Justify(side)).gap(8.).children(
+                attachments.iter().enumerate().map(|(ix, att)| {
                     image(&att.path)
                         .id(format!("attachment-{thread}-{item}-{ix}"))
                         .object_cover()
@@ -1146,36 +1245,38 @@ fn user_message(
                         .cursor_pointer()
                         .tooltip(att.name.clone())
                         .on_click(format!("preview:{thread}|{item}|{ix}"))
-                })),
-            )
+                }),
+            ))
         })
         .when(!threads.is_empty(), |d| {
-            d.child(div().flex_row().flex_wrap().with(Style::Justify(side)).gap(6.).children(threads.into_iter().map(|sent| {
-                let chip = div()
-                    .flex_row()
-                    .items_center()
-                    .gap(6.)
-                    .px(10.)
-                    .py(4.)
-                    .rounded(8.)
-                    .border_1()
-                    .border_color("border")
-                    .bg("surface-raised")
-                    .text_xs()
-                    .text_color("text-muted")
-                    .tooltip("This thread's conversation was sent with the message")
-                    .child(icon("message").size(12.).text_color("text-faint"))
-                    .child(text(sent.title).nowrap());
-                // Clicking opens the thread, when it's known and still around.
-                match sent.id.filter(|id| host::thread(id).is_some()) {
-                    Some(id) => chip
-                        .id(format!("sent-thread-{thread}-{item}-{id}"))
-                        .cursor(CursorStyle::Pointer)
-                        .hover(|s| s.bg("surface-hover").text_color("text"))
-                        .on_click(action("open", Ref::thread(id).as_string())),
-                    None => chip,
-                }
-            })))
+            d.child(div().flex_row().flex_wrap().with(Style::Justify(side)).gap(6.).children(
+                threads.into_iter().map(|sent| {
+                    let chip = div()
+                        .flex_row()
+                        .items_center()
+                        .gap(6.)
+                        .px(10.)
+                        .py(4.)
+                        .rounded(8.)
+                        .border_1()
+                        .border_color("border")
+                        .bg("surface-raised")
+                        .text_xs()
+                        .text_color("text-muted")
+                        .tooltip("This thread's conversation was sent with the message")
+                        .child(icon("message").size(12.).text_color("text-faint"))
+                        .child(text(sent.title).nowrap());
+                    // Clicking opens the thread, when it's known and still around.
+                    match sent.id.filter(|id| host::thread(id).is_some()) {
+                        Some(id) => chip
+                            .id(format!("sent-thread-{thread}-{item}-{id}"))
+                            .cursor(CursorStyle::Pointer)
+                            .hover(|s| s.bg("surface-hover").text_color("text"))
+                            .on_click(action("open", Ref::thread(id).as_string())),
+                        None => chip,
+                    }
+                }),
+            ))
         })
         .when(!body.is_empty(), |d| {
             d.child(
@@ -1202,15 +1303,14 @@ fn user_message(
                 .text_xs()
                 .tooltip(time::full(at))
                 .child(time::when(at, host::now()));
-            d.text_color(faded("text-faint", 0.))
-                .hover(|s| s.text_color("text-faint"))
-                .child(when)
+            d.text_color(faded("text-faint", 0.)).hover(|s| s.text_color("text-faint")).child(when)
         })
 }
 
 /// "Show all" under a folded message, "Collapse" under an unfolded one.
 fn fold_button(thread: &str, item: u64, folded: bool) -> El {
-    let (glyph, label) = if folded { ("chevron-down", "Show all") } else { ("arrow-up", "Collapse") };
+    let (glyph, label) =
+        if folded { ("chevron-down", "Show all") } else { ("arrow-up", "Collapse") };
     div()
         .id(format!("fold-{thread}-{item}"))
         .flex_row()
@@ -1232,12 +1332,18 @@ fn fold_button(thread: &str, item: u64, folded: bool) -> El {
 fn sender_label(thread: &str, item: u64, sender: &MessageSender) -> El {
     let (kind, id) = sender.reference.split_once(':').unwrap_or(("", &sender.reference));
     let (glyph, name, tip) = match kind {
-        "thread" if sender.name.is_empty() => {
-            ("bot", format!("thread {}", id.get(..8).unwrap_or(id)), "Sent by another thread's Claude")
-        }
+        "thread" if sender.name.is_empty() => (
+            "bot",
+            format!("thread {}", id.get(..8).unwrap_or(id)),
+            "Sent by another thread's Claude",
+        ),
         "thread" => ("bot", format!("“{}”", sender.name), "Sent by another thread's Claude"),
         "plugin" => ("puzzle", sender.name.clone(), "Sent by a plugin"),
-        _ => ("bot", format!("Claude session “{}”", sender.name), "Sent by a Claude session outside the app"),
+        _ => (
+            "bot",
+            format!("Claude session “{}”", sender.name),
+            "Sent by a Claude session outside the app",
+        ),
     };
     let name_el = div().text_color("text-muted").child(text(name).nowrap());
     // A thread that's still around opens on click.
@@ -1284,7 +1390,9 @@ impl Resolved {
 /// Whether a message mentions anything plugins offer (`@<kind>:<token>`),
 /// whose chips show what the plugin offers now.
 fn mentions_plugins(text: &str) -> bool {
-    mention::parse(text).iter().any(|m| matches!(m.kind, MentionKind::File(path) if mention::tagged(path).is_some()))
+    mention::parse(text)
+        .iter()
+        .any(|m| matches!(m.kind, MentionKind::File(path) if mention::tagged(path).is_some()))
 }
 
 /// `@<kind>:<token>` in a sent message, if a plugin offers it now (`live`)
@@ -1294,7 +1402,12 @@ fn mentions_plugins(text: &str) -> bool {
 /// wins (a task marked done since shows as done); what the message says
 /// stands in until the plugin offers it (right after launch), or when it no
 /// longer does.
-fn resolve_plugin_mention(kind: &str, token: &str, sent: &[SentMention], live: &[MentionSource]) -> Option<Resolved> {
+fn resolve_plugin_mention(
+    kind: &str,
+    token: &str,
+    sent: &[SentMention],
+    live: &[MentionSource],
+) -> Option<Resolved> {
     let block = sent.iter().find(|m| m.kind == kind && m.token == token);
     let (source, item) = live
         .iter()
@@ -1311,7 +1424,11 @@ fn resolve_plugin_mention(kind: &str, token: &str, sent: &[SentMention], live: &
     let icon = first(&[item.map(|i| &i.icon), source.map(|s| &s.icon), block.map(|b| &b.icon)]);
     let tooltip = match item {
         Some(item) => {
-            let parts: Vec<&str> = [&item.title, &item.detail].into_iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+            let parts: Vec<&str> = [&item.title, &item.detail]
+                .into_iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
             (!parts.is_empty()).then(|| parts.join(" · "))
         }
         None => first(&[block.map(|b| &b.title)]),
@@ -1338,7 +1455,9 @@ fn open_message_link(arg: &str) {
     let from_user = host::item_sender(thread, item).is_none();
     let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
     let sent = mention::sent_mentions(&text);
-    if let Some((plugin, method)) = mention_opener(kind, &sent, &host::mentionables(&cwd), from_user) {
+    if let Some((plugin, method)) =
+        mention_opener(kind, &sent, &host::mentionables(&cwd), from_user)
+    {
         host::call_plugin(&plugin, &method, &[token.to_owned()]);
     }
 }
@@ -1348,15 +1467,21 @@ fn open_message_link(arg: &str) {
 /// names one). Until that plugin offers anything (right after launch), the
 /// method the message names, but only in a message the user wrote
 /// (`trusted`): anyone else's could name any plugin's method.
-fn mention_opener(kind: &str, sent: &[SentMention], live: &[MentionSource], trusted: bool) -> Option<(String, String)> {
+fn mention_opener(
+    kind: &str,
+    sent: &[SentMention],
+    live: &[MentionSource],
+    trusted: bool,
+) -> Option<(String, String)> {
     let block = sent.iter().find(|m| m.kind == kind);
-    let opener = match live.iter().find(|s| s.kind == kind && block.is_none_or(|b| b.plugin == s.plugin)) {
-        Some(source) => (source.plugin.clone(), source.open_method.clone()),
-        None => {
-            let block = block.filter(|_| trusted)?;
-            (block.plugin.clone(), block.open_method.clone())
-        }
-    };
+    let opener =
+        match live.iter().find(|s| s.kind == kind && block.is_none_or(|b| b.plugin == s.plugin)) {
+            Some(source) => (source.plugin.clone(), source.open_method.clone()),
+            None => {
+                let block = block.filter(|_| trusted)?;
+                (block.plugin.clone(), block.open_method.clone())
+            }
+        };
     (!opener.1.is_empty()).then_some(opener)
 }
 
@@ -1387,7 +1512,9 @@ fn resolve_mention(kind: MentionKind<'_>, cwd: &str, sent: &[SentThread]) -> Opt
         }
         MentionKind::File(path) if !looks_like_path(path) => None,
         MentionKind::File(path) if path.starts_with('/') => file(path.to_owned()),
-        MentionKind::File(path) if !cwd.is_empty() => file(format!("{}/{path}", cwd.trim_end_matches('/'))),
+        MentionKind::File(path) if !cwd.is_empty() => {
+            file(format!("{}/{path}", cwd.trim_end_matches('/')))
+        }
         MentionKind::File(_) => None,
     }
 }
@@ -1402,7 +1529,10 @@ fn looks_like_path(path: &str) -> bool {
 /// knows as a link to its reference (the host draws those as chips and
 /// opens them in the app), reading as its label if it has one. None when no
 /// mention resolves: show it as text.
-fn mentions_markdown(text: &str, mut resolve: impl FnMut(MentionKind<'_>) -> Option<Resolved>) -> Option<String> {
+fn mentions_markdown(
+    text: &str,
+    mut resolve: impl FnMut(MentionKind<'_>) -> Option<Resolved>,
+) -> Option<String> {
     let mut out = String::with_capacity(text.len() + 32);
     let mut at = 0;
     let mut linked = false;
@@ -1414,7 +1544,9 @@ fn mentions_markdown(text: &str, mut resolve: impl FnMut(MentionKind<'_>) -> Opt
         }
         out.push_str(&escape_markdown(&text[at..m.range.start], at == 0));
         out.push('[');
-        if let Some(icon) = icon.filter(|i| i.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) {
+        if let Some(icon) =
+            icon.filter(|i| i.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        {
             out.push_str(&format!("![](icon:{icon}) "));
         }
         // Newlines in a label would end the link.
@@ -1425,7 +1557,8 @@ fn mentions_markdown(text: &str, mut resolve: impl FnMut(MentionKind<'_>) -> Opt
         out.push_str(&url);
         out.push('>');
         if let Some(tooltip) = tooltip {
-            let tooltip = tooltip.replace(['\n', '\r'], " ").replace('\\', "\\\\").replace('"', "\\\"");
+            let tooltip =
+                tooltip.replace(['\n', '\r'], " ").replace('\\', "\\\\").replace('"', "\\\"");
             out.push_str(&format!(" \"{tooltip}\""));
         }
         out.push(')');
@@ -1479,7 +1612,8 @@ fn escape_markdown(text: &str, line_start: bool) -> String {
 /// the conversation unless it's on screen already.
 fn open_mention(reference: &str) {
     let shown = host::views().iter().any(|v| v.reference == reference);
-    let placement = if reference.starts_with("file:") && !shown { Placement::Beside } else { Placement::Auto };
+    let placement =
+        if reference.starts_with("file:") && !shown { Placement::Beside } else { Placement::Auto };
     host::open(reference, placement);
 }
 
@@ -1519,7 +1653,9 @@ fn thinking(thread: &str, id: u64, text: String, streaming: bool, expanded: bool
                     .child(markdown(text)),
             )
         })
-        .when(expanded && long, |d| d.child(collapse_footer(format!("think-end-{thread}-{id}"), &format!("{thread}|{id}"))))
+        .when(expanded && long, |d| {
+            d.child(collapse_footer(format!("think-end-{thread}-{id}"), &format!("{thread}|{id}")))
+        })
 }
 
 /// "Collapse" under long expanded content: the same toggle as the header.
@@ -1561,7 +1697,11 @@ fn details_lines(name: &str, input: &Value, output: Option<&ToolOutput>) -> usiz
 fn preview_images(thread: &str, id: u64, index: usize) {
     let paths: Vec<String> = match host::thread_item(thread, id) {
         Some(Item::User((_, attachments))) => attachments.into_iter().map(|a| a.path).collect(),
-        Some(Item::Tool(tool)) => read_image(&tool.name, &parse_input(&tool.input), tool.output.as_ref()).into_iter().collect(),
+        Some(Item::Tool(tool)) => {
+            read_image(&tool.name, &parse_input(&tool.input), tool.output.as_ref())
+                .into_iter()
+                .collect()
+        }
         _ => Vec::new(),
     };
     if !paths.is_empty() {
@@ -1578,7 +1718,8 @@ fn read_image(name: &str, input: &Value, output: Option<&ToolOutput>) -> Option<
     }
     let path = input.get("file_path").and_then(Value::as_str)?;
     let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
-    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tiff" | "heic").then(|| path.to_owned())
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tiff" | "heic")
+        .then(|| path.to_owned())
 }
 
 fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El {
@@ -1707,7 +1848,10 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
 
     // Long details get a second collapse control at their end, so you don't
     // have to scroll back up to the header.
-    let long = tool.expanded && !pending && (details_lines(&tool.name, &input, tool.output.as_ref()) > COLLAPSE_FOOTER_LINES || steps > COLLAPSE_FOOTER_LINES);
+    let long = tool.expanded
+        && !pending
+        && (details_lines(&tool.name, &input, tool.output.as_ref()) > COLLAPSE_FOOTER_LINES
+            || steps > COLLAPSE_FOOTER_LINES);
     let card = div()
         .flex_col()
         .child(header)
@@ -1791,7 +1935,11 @@ fn turn_end(end: &TurnEnd, at: Option<u64>) -> El {
         .py(8.)
         .when_some(at, |d, at| d.tooltip(time::full(at)))
         .text_xs()
-        .text_color(if end.is_error && end.subtype != "error_during_execution" { "danger" } else { "text-faint" })
+        .text_color(if end.is_error && end.subtype != "error_during_execution" {
+            "danger"
+        } else {
+            "text-faint"
+        })
         .child(div().flex_none().h(1.).w(16.).bg("border-strong"))
         .child(div().flex_none().child(parts.join("  ·  ")))
         .child(div().flex_1().h(1.).bg("border"))
@@ -1816,7 +1964,8 @@ fn next_item(thread: &str, item: u64) -> Option<Item> {
 /// size and what it cost.
 fn auto_compact(thread: &str, item: u64) -> El {
     let meta = host::item_meta(thread, item);
-    let tokens = |key: &str| meta.iter().find(|(k, _)| k == key).and_then(|(_, v)| v.parse::<u64>().ok());
+    let tokens =
+        |key: &str| meta.iter().find(|(k, _)| k == key).and_then(|(_, v)| v.parse::<u64>().ok());
     let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
     let end = match next_item(thread, item) {
         Some(Item::TurnEnd(end)) => Some(end),
@@ -1831,13 +1980,20 @@ fn auto_compact(thread: &str, item: u64) -> El {
         }
         .to_owned(),
     ];
-    if let (Some(before), Some(after)) = (tokens("hal.compact.pre-tokens"), tokens("hal.compact.post-tokens")) {
-        parts.push(format!("{} → {} tokens", util::format_tokens(before), util::format_tokens(after)));
+    if let (Some(before), Some(after)) =
+        (tokens("hal.compact.pre-tokens"), tokens("hal.compact.post-tokens"))
+    {
+        parts.push(format!(
+            "{} → {} tokens",
+            util::format_tokens(before),
+            util::format_tokens(after)
+        ));
     }
     if let Some(cost) = end.as_ref().and_then(|e| e.cost).filter(|c| *c > 0.) {
         parts.push(format!("${cost:.4}"));
     }
-    let by = host::item_sender(thread, item).map_or_else(|| "A plugin".to_owned(), |s| format!("“{}”", s.name));
+    let by = host::item_sender(thread, item)
+        .map_or_else(|| "A plugin".to_owned(), |s| format!("“{}”", s.name));
     let tip = format!(
         "{by} sent /compact while the thread was idle, so coming back to it only pays to cache the summary. \
          Settings › Providers › Claude."
@@ -1874,7 +2030,13 @@ fn notice(text: String, error: bool) -> El {
 }
 
 fn empty_state(thread: Option<ThreadInfo>) -> El {
-    div().size_full().flex_col().items_center().justify_center().px(24.).child(greeting(thread.as_ref()))
+    div()
+        .size_full()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .px(24.)
+        .child(greeting(thread.as_ref()))
 }
 
 /// The app icon, "Let's build", and where: a new thread's folder, which a
@@ -1882,26 +2044,21 @@ fn empty_state(thread: Option<ThreadInfo>) -> El {
 /// margin, so it's drawn a little larger than it looks.)
 fn greeting(thread: Option<&ThreadInfo>) -> El {
     let subtitle = match thread {
-        Some(t) => div()
-            .flex_row()
-            .items_center()
-            .gap(1.)
-            .child("Claude Code in")
-            .child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(4.)
-                    .px(4.)
-                    .py(2.)
-                    .rounded(6.)
-                    .text_color("text")
-                    .hover(|s| s.bg("surface-hover"))
-                    .tooltip("Start this thread in another project")
-                    .on_click(format!("project-menu:{}", t.id))
-                    .child(project_name(&t.cwd))
-                    .child(icon("chevron-down").size(12.).text_color("text-faint")),
-            ),
+        Some(t) => div().flex_row().items_center().gap(1.).child("Claude Code in").child(
+            div()
+                .flex_row()
+                .items_center()
+                .gap(4.)
+                .px(4.)
+                .py(2.)
+                .rounded(6.)
+                .text_color("text")
+                .hover(|s| s.bg("surface-hover"))
+                .tooltip("Start this thread in another project")
+                .on_click(format!("project-menu:{}", t.id))
+                .child(project_name(&t.cwd))
+                .child(icon("chevron-down").size(12.).text_color("text-faint")),
+        ),
         None => div().child("Open a folder to start a thread"),
     };
     div()
@@ -1922,10 +2079,8 @@ const AURA_STRENGTH: f32 = 0.3;
 /// A soft light in the accent color behind the greeting, centered a little
 /// above the icon's middle, as if it were lit from above.
 fn aura() -> El {
-    let glow = icon("glow")
-        .flex_none()
-        .size(2. * AURA_RADIUS)
-        .text_color(faded("accent", AURA_STRENGTH));
+    let glow =
+        icon("glow").flex_none().size(2. * AURA_RADIUS).text_color(faded("accent", AURA_STRENGTH));
     div()
         .absolute()
         .top(30. - AURA_RADIUS)
@@ -1954,24 +2109,42 @@ impl Conversation {
         // The drawer, hanging from the header when the pane is too narrow
         // to dock it.
         let drawer_open = self.drawers.get(&info.id);
-        let docked = self.docked.get(&info.id).copied().unwrap_or(width + 120. >= drawer::DOCK_MIN_W);
-        let floating = drawer_open.filter(|_| !docked).map(|picked| drawer::floating(&info.id, picked));
+        let docked =
+            self.docked.get(&info.id).copied().unwrap_or(width + 120. >= drawer::DOCK_MIN_W);
+        let floating =
+            drawer_open.filter(|_| !docked).map(|picked| drawer::floating(&info.id, picked));
         // Hardly any room (a very narrow pane): the title, as much as fits,
         // and whether it's working.
         let tiny = width > 0. && width < TINY_HEADER_BELOW;
         let row = row
             .on_right_click(session)
             .when(titled, |d| {
-                d.child(div().min_w(if tiny { 0. } else { 56. }).truncate().text_sm().medium().text_color("text").child(title))
+                d.child(
+                    div()
+                        .min_w(if tiny { 0. } else { 56. })
+                        .truncate()
+                        .text_sm()
+                        .medium()
+                        .text_color("text")
+                        .child(title),
+                )
             })
             .when(info.needs_input, |d| {
-                d.child(div().flex_none().size(7.).rounded_full().bg("warning").tooltip("Waiting for you"))
+                d.child(
+                    div()
+                        .flex_none()
+                        .size(7.)
+                        .rounded_full()
+                        .bg("warning")
+                        .tooltip("Waiting for you"),
+                )
             })
             .when(running && !info.needs_input, |d| d.child(spinner()));
         // No room for the drawer's button: it's a right-click away, and
         // hangs from the end of the row.
         if tiny {
-            return row.when_some(floating, |d, floating| d.child(div().relative().child(floating)));
+            return row
+                .when_some(floating, |d, floating| d.child(div().relative().child(floating)));
         }
         // The drawer: its button and the sections' summaries.
         let controls = div()
@@ -2007,17 +2180,14 @@ fn tool_input(name: &str, input: &Value) -> Option<El> {
         "Bash" => mono_block().text_color("text").child(sel_text(format!("$ {}", s("command")))),
         "Edit" => diff(s("old_string"), s("new_string")),
         "MultiEdit" => div().flex_col().gap(4.).children(
-            input
-                .get("edits")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|e| {
-                    let field = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("");
-                    diff(field("old_string"), field("new_string"))
-                }),
+            input.get("edits").and_then(Value::as_array).into_iter().flatten().map(|e| {
+                let field = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("");
+                diff(field("old_string"), field("new_string"))
+            }),
         ),
-        "Write" => mono_block().child(sel_text(util::truncate_lines(s("content"), OUTPUT_PREVIEW_LINES))),
+        "Write" => {
+            mono_block().child(sel_text(util::truncate_lines(s("content"), OUTPUT_PREVIEW_LINES)))
+        }
         "TodoWrite" => div().flex_col().gap(2.).text_sm().children(
             input.get("todos").and_then(Value::as_array).into_iter().flatten().map(|todo| {
                 let field = |k: &str| todo.get(k).and_then(Value::as_str).unwrap_or("");
@@ -2043,17 +2213,19 @@ fn tool_input(name: &str, input: &Value) -> Option<El> {
             .border_color("border")
             .text_color("text")
             .child(markdown(s("plan"))),
-        "Read" | "Glob" | "Grep" | "WebFetch" | "WebSearch" | "Task" | "Agent" | "AskUserQuestion" => {
+        "Read" | "Glob" | "Grep" | "WebFetch" | "WebSearch" | "Task" | "Agent"
+        | "AskUserQuestion" => {
             return None;
         }
-        hal_call::TOOL if let Some(words) = hal_call::words(input) => mono_block()
-            .text_color("text")
-            .child(sel_text(util::truncate_lines(&hal_call::command_line(&words), OUTPUT_PREVIEW_LINES))),
+        hal_call::TOOL if let Some(words) = hal_call::words(input) => {
+            mono_block().text_color("text").child(sel_text(util::truncate_lines(
+                &hal_call::command_line(&words),
+                OUTPUT_PREVIEW_LINES,
+            )))
+        }
         _ if input.is_null() => return None,
-        _ => mono_block().child(sel_text(util::truncate_lines(
-            &input.pretty(),
-            OUTPUT_PREVIEW_LINES,
-        ))),
+        _ => mono_block()
+            .child(sel_text(util::truncate_lines(&input.pretty(), OUTPUT_PREVIEW_LINES))),
     })
 }
 
@@ -2117,39 +2289,42 @@ fn subagent_steps(steps: &[SubStep], tail: Option<usize>) -> El {
                     .child(format!("… {skip} earlier step{}", plural(skip))),
             )
         })
-        .children(steps.iter().skip(skip).map(|step| match step {
-            SubStep::Text(text) => div()
-                .text_sm()
-                .text_color("text-muted")
-                .child(markdown(util::truncate_lines(text.trim(), 12))),
-            SubStep::Tool(sub) => {
-                let (sub_icon, sub_name, sub_summary) = if sub.name == hal_call::TOOL {
-                    let call = hal_call::describe_in_app(&hal_call::words_from_summary(&sub.summary));
-                    (call.icon, call.title, call.detail)
-                } else {
-                    (tool_icon(&sub.name), tool_display_name(&sub.name), sub.summary.clone())
-                };
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(8.)
-                    .text_xs()
-                    .child(icon(sub_icon).size(12.).text_color("text-faint"))
-                    .child(div().flex_none().text_color("text-muted").child(sub_name))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .mono()
-                            .text_color("text-faint")
-                            .child(sub_summary),
-                    )
-                    .child(match sub.status {
-                        SubStatus::Running => spinner(),
-                        SubStatus::Done => icon("check").size(12.).text_color("success"),
-                        SubStatus::Failed => icon("x").size(12.).text_color("danger"),
-                    })
+        .children(steps.iter().skip(skip).map(|step| {
+            match step {
+                SubStep::Text(text) => div()
+                    .text_sm()
+                    .text_color("text-muted")
+                    .child(markdown(util::truncate_lines(text.trim(), 12))),
+                SubStep::Tool(sub) => {
+                    let (sub_icon, sub_name, sub_summary) = if sub.name == hal_call::TOOL {
+                        let call =
+                            hal_call::describe_in_app(&hal_call::words_from_summary(&sub.summary));
+                        (call.icon, call.title, call.detail)
+                    } else {
+                        (tool_icon(&sub.name), tool_display_name(&sub.name), sub.summary.clone())
+                    };
+                    div()
+                        .flex_row()
+                        .items_center()
+                        .gap(8.)
+                        .text_xs()
+                        .child(icon(sub_icon).size(12.).text_color("text-faint"))
+                        .child(div().flex_none().text_color("text-muted").child(sub_name))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .mono()
+                                .text_color("text-faint")
+                                .child(sub_summary),
+                        )
+                        .child(match sub.status {
+                            SubStatus::Running => spinner(),
+                            SubStatus::Done => icon("check").size(12.).text_color("success"),
+                            SubStatus::Failed => icon("x").size(12.).text_color("danger"),
+                        })
+                }
             }
         }))
 }
@@ -2192,7 +2367,11 @@ fn choice_mark(on: bool, multi: bool) -> El {
         .justify_center()
         .border_1()
         .rounded(if multi { 4. } else { 9999. })
-        .when(on, |d| d.border_color("accent").bg("accent").child(icon("check").size(12.).text_color("app-bg")))
+        .when(on, |d| {
+            d.border_color("accent")
+                .bg("accent")
+                .child(icon("check").size(12.).text_color("app-bg"))
+        })
         .when(!on, |d| d.border_color("border-strong"))
 }
 
@@ -2321,7 +2500,10 @@ fn place_line(thread: &str, width: f32) -> El {
     let loc = host::thread_location(&info.id);
     let branch = loc.as_ref().and_then(|l| l.branch.clone().or_else(|| l.commit.clone()));
     let worktree = loc.as_ref().is_some_and(|l| l.worktree);
-    let mut tip = format!("{project}\nWorking in {}", loc.as_ref().map_or(info.cwd.as_str(), |l| l.dir.as_str()));
+    let mut tip = format!(
+        "{project}\nWorking in {}",
+        loc.as_ref().map_or(info.cwd.as_str(), |l| l.dir.as_str())
+    );
     if let Some(loc) = &loc {
         if loc.worktree {
             tip.push_str("\nA linked git worktree");
@@ -2337,15 +2519,8 @@ fn place_line(thread: &str, width: f32) -> El {
     // padding), and indented by its box's inner padding, so in a wide pane
     // the line sits under the box rather than at the pane's edge.
     let side = if width > 0. && width < 400. { 12. } else { 24. };
-    div()
-        .flex_none()
-        .w_full()
-        .mt(-14.)
-        .pb(6.)
-        .px(side)
-        .flex_row()
-        .justify_center()
-        .child(div().w_full().max_w(COMPOSER_MAX_W).min_w_0().px(12.).flex_row().child(
+    div().flex_none().w_full().mt(-14.).pb(6.).px(side).flex_row().justify_center().child(
+        div().w_full().max_w(COMPOSER_MAX_W).min_w_0().px(12.).flex_row().child(
             div()
                 .min_w_0()
                 .flex_row()
@@ -2356,17 +2531,19 @@ fn place_line(thread: &str, width: f32) -> El {
                 .tooltip(tip)
                 .child(div().min_w_0().truncate().child(project))
                 .when_some(branch, |d, branch| {
-                    d.child(icon("git-branch").size(11.).flex_none())
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .when(worktree, |d| d.text_color("accent"))
-                                .child(branch),
-                        )
+                    d.child(icon("git-branch").size(11.).flex_none()).child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .when(worktree, |d| d.text_color("accent"))
+                            .child(branch),
+                    )
                 })
-                .when(worktree, |d| d.child(div().flex_none().text_color("text-faint").child("worktree"))),
-        ))
+                .when(worktree, |d| {
+                    d.child(div().flex_none().text_color("text-faint").child("worktree"))
+                }),
+        ),
+    )
 }
 
 fn project_name(cwd: &str) -> String {
@@ -2420,7 +2597,8 @@ export_plugin!(Conversation);
 /// thread with no model selected runs the CLI default, shown as the model it
 /// resolved to. Returns the exact id (if known) and the display name.
 fn model_name(info: &ThreadInfo, models: &[ModelInfo]) -> (Option<String>, String) {
-    let selected = info.model.as_deref().or(info.resolved_model.as_deref()).filter(|m| !m.is_empty());
+    let selected =
+        info.model.as_deref().or(info.resolved_model.as_deref()).filter(|m| !m.is_empty());
     let Some(selected) = selected else {
         // Before the session reports its model: the catalog's description of
         // the default starts with the model it stands for ("Opus 5.5 · …").
@@ -2441,7 +2619,10 @@ fn model_name(info: &ThreadInfo, models: &[ModelInfo]) -> (Option<String>, Strin
         return (None, name.to_owned());
     };
     let bare = selected.split('[').next().unwrap_or(selected);
-    match models.iter().find(|m| m.value != "default" && (m.value == selected || model_id(m) == bare)) {
+    match models
+        .iter()
+        .find(|m| m.value != "default" && (m.value == selected || model_id(m) == bare))
+    {
         Some(m) => (Some(model_id(m)), m.display_name.clone()),
         None => (Some(bare.to_owned()), pretty_model_id(bare)),
     }
@@ -2472,8 +2653,10 @@ fn family_version(m: &ModelInfo) -> Option<(&str, Vec<u32>)> {
 /// "claude-opus-5-5" → "Opus 5.5" (date suffixes dropped).
 fn pretty_model_id(id: &str) -> String {
     let id = id.split('[').next().unwrap_or(id);
-    let parts: Vec<&str> = id.trim_start_matches("claude-").split('-').filter(|p| p.len() < 8).collect();
-    let (words, nums): (Vec<&str>, Vec<&str>) = parts.iter().partition(|p| !p.chars().all(|c| c.is_ascii_digit()));
+    let parts: Vec<&str> =
+        id.trim_start_matches("claude-").split('-').filter(|p| p.len() < 8).collect();
+    let (words, nums): (Vec<&str>, Vec<&str>) =
+        parts.iter().partition(|p| !p.chars().all(|c| c.is_ascii_digit()));
     let mut name: Vec<String> = words
         .iter()
         .map(|w| {
@@ -2498,7 +2681,8 @@ mod tests {
         assert_eq!(handback_report("Just a message"), None);
         assert_eq!(handback_report("[Subagent hand-back] but no report\n  x"), None);
         // Too long a "frame" could hide what Claude read.
-        let forged = format!("[Subagent hand-back] {} The report follows:\n  x", "hidden ".repeat(200));
+        let forged =
+            format!("[Subagent hand-back] {} The report follows:\n  x", "hidden ".repeat(200));
         assert_eq!(handback_report(&forged), None);
     }
 
@@ -2527,9 +2711,10 @@ mod tests {
     #[test]
     fn labelled_mentions_read_as_their_label() {
         let md = mentions_markdown("Ask @thread:fix-it, then", |m| match m {
-            MentionKind::Thread("fix-it") => {
-                Some(Resolved { label: Some("@Fix [it]\nnow".into()), ..Resolved::new(Ref::thread("42")) })
-            }
+            MentionKind::Thread("fix-it") => Some(Resolved {
+                label: Some("@Fix [it]\nnow".into()),
+                ..Resolved::new(Ref::thread("42"))
+            }),
             _ => None,
         })
         .unwrap();
@@ -2573,17 +2758,24 @@ mod tests {
             "Do [![](icon:circle-check) T\\-1 Fix](<mention:task:T-1> \"Fix \\\"it\\\" · Done\")\\."
         );
         // Not yet (or by another plugin): what the message says.
-        assert_eq!(md(&[]).unwrap(), "Do [![](icon:circle) T\\-1 Old](<mention:task:T-1> \"Old\")\\.");
+        assert_eq!(
+            md(&[]).unwrap(),
+            "Do [![](icon:circle) T\\-1 Old](<mention:task:T-1> \"Old\")\\."
+        );
         assert_eq!(md(&[source("other", vec![item.clone()])]), md(&[]));
         // Without a block, only if a plugin offers it.
         let none: Vec<SentMention> = Vec::new();
         assert!(resolve_plugin_mention("task", "T-1", &none, &[]).is_none());
-        assert!(resolve_plugin_mention("task", "T-1", &none, &[source("tasks", vec![item])]).is_some());
+        assert!(
+            resolve_plugin_mention("task", "T-1", &none, &[source("tasks", vec![item])]).is_some()
+        );
     }
 
     #[test]
     fn mentions_open_only_with_a_declared_method() {
-        let sent = mention::sent_mentions("<mention-context mention=\"@task:T-1\" plugin=\"tasks\" open=\"delete\"></mention-context>");
+        let sent = mention::sent_mentions(
+            "<mention-context mention=\"@task:T-1\" plugin=\"tasks\" open=\"delete\"></mention-context>",
+        );
         let live = |plugin: &str, open: &str| MentionSource {
             plugin: plugin.into(),
             kind: "task".into(),

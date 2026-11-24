@@ -305,7 +305,9 @@ fn parse_numstat(numstat: &str) -> Vec<(String, Option<u32>, Option<u32>)> {
     let mut parts = numstat.split('\0');
     while let Some(entry) = parts.next() {
         let mut fields = entry.trim_start_matches('\n').splitn(3, '\t');
-        let (Some(a), Some(r), Some(path)) = (fields.next(), fields.next(), fields.next()) else { continue };
+        let (Some(a), Some(r), Some(path)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
         let path = if path.is_empty() {
             parts.next();
             match parts.next() {
@@ -349,12 +351,22 @@ pub fn parse_diff(out: &str) -> Vec<DiffLine> {
         if let Some(rest) = line.strip_prefix("@@") {
             in_hunk = true;
             (old, new) = hunk_starts(rest).unwrap_or((1, 1));
-            lines.push(DiffLine { kind: LineKind::Hunk, old: None, new: None, text: line.to_owned() });
+            lines.push(DiffLine {
+                kind: LineKind::Hunk,
+                old: None,
+                new: None,
+                text: line.to_owned(),
+            });
             continue;
         }
         if !in_hunk {
             if line.starts_with("Binary files") {
-                lines.push(DiffLine { kind: LineKind::Note, old: None, new: None, text: "Binary file".into() });
+                lines.push(DiffLine {
+                    kind: LineKind::Note,
+                    old: None,
+                    new: None,
+                    text: "Binary file".into(),
+                });
             }
             continue;
         }
@@ -368,10 +380,20 @@ pub fn parse_diff(out: &str) -> Vec<DiffLine> {
                 lines.push(DiffLine { kind: LineKind::Removed, old: Some(old), new: None, text });
                 old += 1;
             }
-            Some('\\') => lines.push(DiffLine { kind: LineKind::Note, old: None, new: None, text: line.to_owned() }),
+            Some('\\') => lines.push(DiffLine {
+                kind: LineKind::Note,
+                old: None,
+                new: None,
+                text: line.to_owned(),
+            }),
             Some('d') if line.starts_with("diff --git") => in_hunk = false,
             _ => {
-                lines.push(DiffLine { kind: LineKind::Context, old: Some(old), new: Some(new), text });
+                lines.push(DiffLine {
+                    kind: LineKind::Context,
+                    old: Some(old),
+                    new: Some(new),
+                    text,
+                });
                 old += 1;
                 new += 1;
             }
@@ -401,9 +423,16 @@ mod tests {
         assert_eq!(log[0].parents, ["bbb", "ccc"]);
         assert_eq!(
             log[0].refs,
-            [RefName::Branch("main".into(), true), RefName::Remote("origin/main".into()), RefName::Tag("v1".into())]
+            [
+                RefName::Branch("main".into(), true),
+                RefName::Remote("origin/main".into()),
+                RefName::Tag("v1".into())
+            ]
         );
-        assert_eq!((log[0].time, log[0].date.as_str(), log[0].subject.as_str()), (1_700_000_000, "2023-11-14", "Merge it"));
+        assert_eq!(
+            (log[0].time, log[0].date.as_str(), log[0].subject.as_str()),
+            (1_700_000_000, "2023-11-14", "Merge it")
+        );
         assert!(log[1].parents.is_empty() && log[1].refs.is_empty());
         assert_eq!(log[1].subject, "First");
     }
@@ -422,9 +451,16 @@ mod tests {
     fn reads_a_commit_in_full() {
         let out = "aaa\x1fbbb\x1fAda\x1fada@x\x1f2023-11-14 10:00\x1fBo\x1fbo@x\x1f2023-11-15 09:00\x1frefs/heads/x\x1fSubject line\n\nThe body.\nMore.\n\n\x1eBASE bbb\n\x1eRAW\n:100644 100644 1 2 M\0src/a.rs\0:000000 100644 0 3 A\0img.png\0:100644 100644 4 5 R090\0old.rs\0new.rs\0\x1eNUMSTAT\n3\t1\tsrc/a.rs\0-\t-\timg.png\x002\t2\t\0old.rs\0new.rs\0";
         let d = parse_detail(out).unwrap();
-        assert_eq!((d.subject.as_str(), d.body.as_str(), d.base.as_str()), ("Subject line", "The body.\nMore.", "bbb"));
+        assert_eq!(
+            (d.subject.as_str(), d.body.as_str(), d.base.as_str()),
+            ("Subject line", "The body.\nMore.", "bbb")
+        );
         assert_eq!(d.refs, [RefName::Branch("x".into(), false)]);
-        let files: Vec<_> = d.files.iter().map(|f| (f.path.as_str(), f.from.as_deref(), f.status, f.added, f.removed)).collect();
+        let files: Vec<_> = d
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.from.as_deref(), f.status, f.added, f.removed))
+            .collect();
         assert_eq!(
             files,
             [
@@ -446,7 +482,10 @@ mod tests {
 
     #[test]
     fn says_why_git_failed() {
-        assert_eq!(failure("fatal: not a git repository (or any of the parent directories): .git\n"), "not a git repository (or any of the parent directories): .git");
+        assert_eq!(
+            failure("fatal: not a git repository (or any of the parent directories): .git\n"),
+            "not a git repository (or any of the parent directories): .git"
+        );
         assert_eq!(failure(""), "git failed without saying why.");
     }
 

@@ -104,11 +104,14 @@ fn follow_log(args: &[String]) -> ExitCode {
         match word.as_str() {
             "--follow" | "-f" => {}
             // How many to start with; after that, everything new.
-            "-n" | "--lines" => first.extend([word.clone(), words.next().cloned().unwrap_or_default()]),
+            "-n" | "--lines" => {
+                first.extend([word.clone(), words.next().cloned().unwrap_or_default()])
+            }
             _ => base.push(word.clone()),
         }
     }
-    let mut request: Vec<String> = base.iter().chain(&first).cloned().chain(["--cursor".to_owned()]).collect();
+    let mut request: Vec<String> =
+        base.iter().chain(&first).cloned().chain(["--cursor".to_owned()]).collect();
     let mut reached = false;
     let mut lost: Option<Instant> = None;
     let mut out = std::io::stdout();
@@ -121,7 +124,8 @@ fn follow_log(args: &[String]) -> ExitCode {
                     Some((lines, cursor)) => (lines.trim_end(), cursor.trim()),
                     None => (output.as_str(), "0"),
                 };
-                if !lines.is_empty() && writeln!(out, "{lines}").and_then(|()| out.flush()).is_err() {
+                if !lines.is_empty() && writeln!(out, "{lines}").and_then(|()| out.flush()).is_err()
+                {
                     // Whatever read it has gone (`| head`).
                     return ExitCode::SUCCESS;
                 }
@@ -166,7 +170,10 @@ fn ask_at(socket: &Path, args: &[String], tool: bool) -> Result<(bool, String), 
     loop {
         let why = match exchange(socket, &request, tool) {
             Exchange::Replied { ok, output } => {
-                let before = waiting.as_ref().filter(|_| request != args).map(|(_, _, before)| before.as_str());
+                let before = waiting
+                    .as_ref()
+                    .filter(|_| request != args)
+                    .map(|(_, _, before)| before.as_str());
                 return Ok(match before {
                     Some(before) if !before.is_empty() => (ok, format!("{before}\n{output}")),
                     _ => (ok, output),
@@ -200,18 +207,27 @@ fn ask_at(socket: &Path, args: &[String], tool: bool) -> Result<(bool, String), 
         std::thread::sleep(RECONNECT_EVERY);
         // What's left of the time limit; at least a second, so the wait
         // reports where the thread is rather than failing to parse.
-        let timeout = deadline.map_or(0, |d| d.saturating_duration_since(Instant::now()).as_secs().max(1));
-        request = ["thread", "wait", thread, "--timeout", &timeout.to_string()].map(str::to_owned).to_vec();
+        let timeout =
+            deadline.map_or(0, |d| d.saturating_duration_since(Instant::now()).as_secs().max(1));
+        request = ["thread", "wait", thread, "--timeout", &timeout.to_string()]
+            .map(str::to_owned)
+            .to_vec();
     }
 }
 
 /// How one request went.
 enum Exchange {
-    Replied { ok: bool, output: String },
+    Replied {
+        ok: bool,
+        output: String,
+    },
     /// Connected, but the app went away before replying (it said it's
     /// shutting down, or the connection closed). `waiting`: it had started
     /// waiting on this thread, with this time limit, having said this.
-    Dropped { waiting: Option<(String, Option<Duration>, String)>, why: String },
+    Dropped {
+        waiting: Option<(String, Option<Duration>, String)>,
+        why: String,
+    },
     /// Nothing is listening.
     Unreachable(String),
 }
@@ -231,7 +247,8 @@ fn exchange(socket: &Path, args: &[String], tool: bool) -> Exchange {
     // Set in each thread's Claude session, so plugins know who's calling.
     let thread = std::env::var("HAL_THREAD").ok();
     // `resume`: tell us when a wait starts, so we can pick it back up.
-    let mut request = serde_json::json!({ "args": args, "cwd": cwd, "thread": thread, "resume": true });
+    let mut request =
+        serde_json::json!({ "args": args, "cwd": cwd, "thread": thread, "resume": true });
     if tool {
         request["tool"] = true.into();
     }
@@ -242,7 +259,12 @@ fn exchange(socket: &Path, args: &[String], tool: bool) -> Exchange {
     for line in BufReader::new(stream).lines() {
         let line = match line {
             Ok(line) => line,
-            Err(err) => return Exchange::Dropped { waiting, why: format!("couldn't read its reply: {err}") },
+            Err(err) => {
+                return Exchange::Dropped {
+                    waiting,
+                    why: format!("couldn't read its reply: {err}"),
+                };
+            }
         };
         let Ok(reply) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
         if let Some(thread) = reply["waiting"].as_str() {
@@ -271,7 +293,8 @@ mod tests {
 
     /// A socket path of its own for each test.
     fn socket(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("hal-test-{}-{name}.sock", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("hal-test-{}-{name}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         path
     }
@@ -282,7 +305,12 @@ mod tests {
         let mut line = String::new();
         BufReader::new(&stream).read_line(&mut line).unwrap();
         let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-        let args = request["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_owned()).collect();
+        let args = request["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_owned())
+            .collect();
         (stream, args)
     }
 
@@ -325,7 +353,10 @@ mod tests {
         let server = std::thread::spawn(move || drop(accept(&listener)));
         let reply = ask_at(&path, &args(&["views"]), false);
         server.join().unwrap();
-        assert!(reply.as_ref().is_err_and(|e| e.starts_with("Halicarnassus went away before replying")), "{reply:?}");
+        assert!(
+            reply.as_ref().is_err_and(|e| e.starts_with("Halicarnassus went away before replying")),
+            "{reply:?}"
+        );
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -84,7 +84,9 @@ pub fn save_kv(plugin_id: &str, kv: &BTreeMap<String, String>) {
 fn kv_path(plugin_id: &str) -> std::path::PathBuf {
     let safe: String = plugin_id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+        .map(
+            |c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' },
+        )
         .collect();
     store::data_dir().join("plugin-data").join(format!("{safe}.json"))
 }

@@ -4,14 +4,17 @@ use super::*;
 
 impl Tiling {
     pub(super) fn drop_pane(&mut self, source: u32, target: u32, edge: DropEdge) {
-        if source == target || self.root.pane(source).is_none() || self.root.pane(target).is_none() {
+        if source == target || self.root.pane(source).is_none() || self.root.pane(target).is_none()
+        {
             return;
         }
         let (axis, before) = match edge {
             DropEdge::Center => {
                 // Swap what the two panes show (and the names the user gave it).
                 let shown = |p: &Pane| (p.show.clone(), p.name.clone());
-                let (Some(a), Some(b)) = (self.root.pane(source).map(shown), self.root.pane(target).map(shown)) else {
+                let (Some(a), Some(b)) =
+                    (self.root.pane(source).map(shown), self.root.pane(target).map(shown))
+                else {
                     return;
                 };
                 for (id, (show, name)) in [(source, b), (target, a)] {
@@ -64,14 +67,18 @@ impl Tiling {
                 if let Some((pane, ix)) = pane_and_tab(&drop.action, "tab-drop:") {
                     let after = matches!(drop.edge, DropEdge::Right | DropEdge::Bottom);
                     self.drop_tab(pane, &drop.payload, Some(ix + usize::from(after)))
-                } else if let Some(pane) = drop.action.strip_prefix("tab-strip:").and_then(|s| s.parse().ok()) {
+                } else if let Some(pane) =
+                    drop.action.strip_prefix("tab-strip:").and_then(|s| s.parse().ok())
+                {
                     self.drop_tab(pane, &drop.payload, None)
                 } else {
                     false
                 }
             }
             UiEvent::Dropped(drop) => {
-                let pane = |s: &str, prefix: &str| s.strip_prefix(prefix).and_then(|s| s.parse::<u32>().ok());
+                let pane = |s: &str, prefix: &str| {
+                    s.strip_prefix(prefix).and_then(|s| s.parse::<u32>().ok())
+                };
                 match (pane(&drop.payload, "pane:"), pane(&drop.action, "tile-drop:")) {
                     (Some(source), Some(target)) => {
                         self.drop_pane(source, target, drop.edge);
@@ -81,8 +88,10 @@ impl Tiling {
                 }
             }
             UiEvent::ReferenceDropped(drop) => {
-                let target = drop.action.strip_prefix("tile-drop:").and_then(|s| s.parse::<u32>().ok());
-                let changed = target.is_some_and(|target| self.drop_reference(&drop.payload, target, drop.edge));
+                let target =
+                    drop.action.strip_prefix("tile-drop:").and_then(|s| s.parse::<u32>().ok());
+                let changed = target
+                    .is_some_and(|target| self.drop_reference(&drop.payload, target, drop.edge));
                 if changed
                     && let Some(thread) = drop.payload.strip_prefix("thread:")
                     && host::active_thread().as_deref() != Some(thread)
@@ -113,7 +122,9 @@ impl Tiling {
             // fills now. The host can't tell, as the field is in our own
             // view, and something may have focused another pane since the
             // split (closing ⌘K hands the keyboard back to where it was).
-            UiEvent::InputFocus((id, true)) => picker_input(id).is_some_and(|pane| self.focus_picker(pane)),
+            UiEvent::InputFocus((id, true)) => {
+                picker_input(id).is_some_and(|pane| self.focus_picker(pane))
+            }
             // The keyboard went elsewhere (a click in a pane, ⌥⌘ + arrow):
             // resize mode is over, with the sizes as they are.
             UiEvent::InputFocus((id, false)) if id == RESIZE_INPUT => self.end_resize(true),
@@ -135,18 +146,26 @@ impl Tiling {
                     if self.resize.is_some() {
                         host::focus_input(RESIZE_INPUT);
                     }
-                } else if let Some(pane) = token.strip_prefix("tab-focus-name:").and_then(|s| s.parse::<u32>().ok()) {
+                } else if let Some(pane) =
+                    token.strip_prefix("tab-focus-name:").and_then(|s| s.parse::<u32>().ok())
+                {
                     if self.tab_menu.as_ref().is_some_and(|m| m.pane == pane) {
                         // Selected, so typing replaces the name.
                         host::select_input(&tab_name_input(pane));
                     }
                 } else if token.starts_with("tile-focus-ghost") && self.ghost.is_some() {
                     host::focus_input(GHOST_INPUT);
-                } else if let Some(id) = token.strip_prefix("tile-focus-view:").and_then(|s| s.split(':').next()?.parse::<u32>().ok()) {
+                } else if let Some(id) = token
+                    .strip_prefix("tile-focus-view:")
+                    .and_then(|s| s.split(':').next()?.parse::<u32>().ok())
+                {
                     if let Some(view) = self.pane_view(id) {
                         host::focus_view(view);
                     }
-                } else if let Some(id) = token.strip_prefix("tile-focus:").and_then(|s| s.split(':').next()?.parse::<u32>().ok()) {
+                } else if let Some(id) = token
+                    .strip_prefix("tile-focus:")
+                    .and_then(|s| s.split(':').next()?.parse::<u32>().ok())
+                {
                     host::focus_input(&filter_id(id));
                 }
                 false
@@ -185,7 +204,8 @@ impl Tiling {
     }
 
     pub(super) fn action(&mut self, action: &str) -> bool {
-        if let Some(dividers) = action.strip_prefix(DIVIDER_CLICK).and_then(|a| a.strip_prefix(':')) {
+        if let Some(dividers) = action.strip_prefix(DIVIDER_CLICK).and_then(|a| a.strip_prefix(':'))
+        {
             if self.select_clicked(dividers) {
                 focus_resize_field();
             }

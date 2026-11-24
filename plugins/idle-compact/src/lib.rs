@@ -200,7 +200,9 @@ impl IdleCompact {
             // Keep the size until a number is typed.
             self.custom = true;
             host::focus_input(INPUT);
-        } else if let Some(&min_tokens) = usize::try_from(stop).ok().and_then(|stop| STOPS.get(stop)) {
+        } else if let Some(&min_tokens) =
+            usize::try_from(stop).ok().and_then(|stop| STOPS.get(stop))
+        {
             self.custom = false;
             self.error = None;
             self.set_min_tokens(min_tokens);
@@ -433,10 +435,7 @@ mod tests {
 
     #[test]
     fn the_short_cache_gets_a_minute() {
-        let short = Watched {
-            ttl_secs: Some(300),
-            ..HOUR
-        };
+        let short = Watched { ttl_secs: Some(300), ..HOUR };
         assert_eq!(due(short, 9_939, 50_000), Due::At(9_940));
         assert_eq!(due(short, 9_940, 50_000), Due::Now);
     }
@@ -444,39 +443,9 @@ mod tests {
     #[test]
     fn leaves_small_busy_and_unknown_threads_alone() {
         assert_eq!(due(HOUR, 9_900, 100_000), Due::Never);
-        assert_eq!(
-            due(
-                Watched {
-                    idle: false,
-                    ..HOUR
-                },
-                9_900,
-                50_000
-            ),
-            Due::Never
-        );
-        assert_eq!(
-            due(
-                Watched {
-                    tokens: None,
-                    ..HOUR
-                },
-                9_900,
-                50_000
-            ),
-            Due::Never
-        );
-        assert_eq!(
-            due(
-                Watched {
-                    expires_at: None,
-                    ..HOUR
-                },
-                9_900,
-                50_000
-            ),
-            Due::Never
-        );
+        assert_eq!(due(Watched { idle: false, ..HOUR }, 9_900, 50_000), Due::Never);
+        assert_eq!(due(Watched { tokens: None, ..HOUR }, 9_900, 50_000), Due::Never);
+        assert_eq!(due(Watched { expires_at: None, ..HOUR }, 9_900, 50_000), Due::Never);
     }
 
     #[test]

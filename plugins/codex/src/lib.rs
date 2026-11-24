@@ -133,13 +133,8 @@ fn emit(session: &str, events: &[Event]) {
 }
 
 fn provide(available: bool, note: &str, models: Vec<agent::Model>) {
-    let info = ProviderInfo {
-        name: "Codex".into(),
-        available,
-        note: note.into(),
-        models,
-        echoes: false,
-    };
+    let info =
+        ProviderInfo { name: "Codex".into(), available, note: note.into(), models, echoes: false };
     if let Err(err) = agent::provide(&info) {
         host::log(&format!("[codex] {err}"));
     }
@@ -147,10 +142,7 @@ fn provide(available: bool, note: &str, models: Vec<agent::Model>) {
 
 /// A TOML value for `-c key=value` (JSON's strings and arrays are TOML too).
 fn toml_table(map: &BTreeMap<String, String>) -> String {
-    let pairs: Vec<String> = map
-        .iter()
-        .map(|(k, v)| format!("{k}={}", string(v)))
-        .collect();
+    let pairs: Vec<String> = map.iter().map(|(k, v)| format!("{k}={}", string(v))).collect();
     format!("{{{}}}", pairs.join(","))
 }
 
@@ -193,10 +185,7 @@ impl Codex {
         method: &str,
         params: Value,
     ) -> Result<String, String> {
-        let sess = self
-            .sessions
-            .get_mut(id)
-            .ok_or("There's no such session.")?;
+        let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
         sess.next_id += 1;
         let n = sess.next_id;
         sess.pending.insert(n.to_string(), purpose.to_owned());
@@ -241,11 +230,7 @@ impl Codex {
         let method = match &config.resume {
             Some(thread) => {
                 params.insert("threadId".into(), string(thread));
-                if config.fork_session {
-                    "thread/fork"
-                } else {
-                    "thread/resume"
-                }
+                if config.fork_session { "thread/fork" } else { "thread/resume" }
             }
             None => {
                 if let Some(prompt) = &config.append_system_prompt {
@@ -264,10 +249,7 @@ impl Codex {
 
     /// Start a turn with `input`, or join the running one.
     fn send(&mut self, id: &str, input: Value) -> Result<(), String> {
-        let sess = self
-            .sessions
-            .get_mut(id)
-            .ok_or("There's no such session.")?;
+        let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
         let Some(thread) = sess.thread.clone() else {
             sess.queued.push(input);
             return Ok(());
@@ -324,28 +306,18 @@ impl Codex {
             .flat_map(|q| q.as_array().cloned().unwrap_or_default())
             .collect();
         if let Err(err) = self.send(id, Value::Array(input)) {
-            emit(
-                id,
-                &[Event::CommandFailed {
-                    command: "send".into(),
-                    error: err,
-                }],
-            );
+            emit(id, &[Event::CommandFailed { command: "send".into(), error: err }]);
         }
     }
 
     fn command(&mut self, id: &str, command: Command) -> Result<(), String> {
-        let sess = self
-            .sessions
-            .get_mut(id)
-            .ok_or("There's no such session.")?;
+        let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
         match command {
             Command::Send { content } => return self.send(id, rpc::input(&content)),
             Command::Interrupt => {
-                if let (Some(thread), Some(turn)) = (
-                    sess.thread.clone(),
-                    sess.turn.clone().filter(|t| !t.is_empty()),
-                ) {
+                if let (Some(thread), Some(turn)) =
+                    (sess.thread.clone(), sess.turn.clone().filter(|t| !t.is_empty()))
+                {
                     let params = object([("threadId", string(&thread)), ("turnId", string(&turn))]);
                     self.request(id, "interrupt", "turn/interrupt", params)?;
                 }
@@ -361,9 +333,7 @@ impl Codex {
                 }
             }
             Command::StopTask { .. } => return Err("Codex doesn't run background tasks.".into()),
-            Command::Allow {
-                request, remember, ..
-            } => {
+            Command::Allow { request, remember, .. } => {
                 let (server, elicitation) = sess
                     .approvals
                     .remove(&request.request_id)
@@ -411,10 +381,8 @@ impl Codex {
             return;
         };
         let offset = sess.offset;
-        let lines = self
-            .lines
-            .entry(id.to_owned())
-            .or_insert_with(|| Lines::from_offset(id, offset));
+        let lines =
+            self.lines.entry(id.to_owned()).or_insert_with(|| Lines::from_offset(id, offset));
         let read = lines.read();
         let start = lines.start();
         let mut events = Vec::new();
@@ -472,10 +440,7 @@ impl Codex {
                 "thread" | "turn" => {
                     sess.turn = None;
                     vec![
-                        Event::CommandFailed {
-                            command: purpose,
-                            error: error.clone(),
-                        },
+                        Event::CommandFailed { command: purpose, error: error.clone() },
                         Event::Result(agent::TurnResult {
                             is_error: true,
                             subtype: "error".into(),
@@ -484,10 +449,7 @@ impl Codex {
                         }),
                     ]
                 }
-                _ => vec![Event::CommandFailed {
-                    command: purpose,
-                    error,
-                }],
+                _ => vec![Event::CommandFailed { command: purpose, error }],
             };
         }
         let result = message.get("result").cloned().unwrap_or(Value::Null);
@@ -533,10 +495,7 @@ impl Codex {
         let ours = format!("a{}", rpc::id_key(&rpc_id));
         let elicitation = method == "mcpServer/elicitation/request";
         let request = if elicitation {
-            let last = sess
-                .last_tool
-                .as_ref()
-                .and_then(|t| sess.tools.get_key_value(t));
+            let last = sess.last_tool.as_ref().and_then(|t| sess.tools.get_key_value(t));
             rpc::elicitation_request(&ours, params, last)
         } else {
             rpc::permission_request(&ours, method, params, &sess.tools)
@@ -589,9 +548,7 @@ impl Codex {
             "thread/tokenUsage/updated" => sess.usage = rpc::context_usage(params),
             "serverRequest/resolved" => {
                 // Answered by someone else, or withdrawn (an interrupt).
-                let key = params
-                    .get("requestId")
-                    .map(|r| format!("a{}", rpc::id_key(r)));
+                let key = params.get("requestId").map(|r| format!("a{}", rpc::id_key(r)));
                 if let Some(key) = key
                     && sess.approvals.remove(&key).is_some()
                 {
@@ -649,10 +606,7 @@ impl Codex {
     fn probe(&mut self) {
         let start = Spawn::new(["/usr/bin/env", "codex", "app-server"]).start(PROBE);
         if let Err(err) = start {
-            self.report(
-                Status::Unavailable(format!("Couldn't run Codex: {err}")),
-                Vec::new(),
-            );
+            self.report(Status::Unavailable(format!("Couldn't run Codex: {err}")), Vec::new());
             return;
         }
         self.probe = Some((Lines::from_offset(PROBE, 0), Vec::new()));
@@ -733,24 +687,14 @@ impl Plugin for Codex {
                 "Use Codex",
                 "codex openai gpt provider enable disable turn on off models",
             )
-            .setting(
-                "models",
-                "Models in the picker",
-                "codex gpt hide show model list picker",
-            )
+            .setting("models", "Models in the picker", "codex gpt hide show model list picker")
             .command(TOGGLE, "Codex: Turn on or off", None)
             .build()
     }
 
     fn init(&mut self, _previous: Option<String>) {
         self.sessions = session::load(SESSIONS).unwrap_or_default();
-        host::extend(&[settings_subsection(
-            SETTINGS_PROVIDERS,
-            SETTINGS,
-            "Codex",
-            "terminal",
-            1,
-        )]);
+        host::extend(&[settings_subsection(SETTINGS_PROVIDERS, SETTINGS, "Codex", "terminal", 1)]);
         self.enabled = host::kv_get(ENABLED_KEY).is_some_and(|v| v == "on");
         if self.enabled {
             self.look();
@@ -771,12 +715,7 @@ impl Plugin for Codex {
             }
             self.read(&info.id);
             if !info.running {
-                emit(
-                    &info.id,
-                    &[Event::Exited {
-                        code: info.exit_code,
-                    }],
-                );
+                emit(&info.id, &[Event::Exited { code: info.exit_code }]);
             }
         }
     }
@@ -871,16 +810,13 @@ impl Codex {
                             .child(text("On").text_sm()),
                     ),
             )
-            .when(self.enabled, |d| {
-                d.child(div().h(6.)).child(self.status_row())
-            })
+            .when(self.enabled, |d| d.child(div().h(6.)).child(self.status_row()))
             // Which models the picker lists: the composer's panel, which
             // keeps that choice for every provider.
             .when(matches!(self.status, Status::Ready(n) if n > 0), |d| {
                 let props = props(&[("provider", ID), ("setting", hl.unwrap_or_default())]);
                 let panel = Ref::panel(format!("{COMPOSER}/models")).as_string();
-                d.child(div().h(6.))
-                    .child(mount(panel, "models", props).h_auto().flex_none())
+                d.child(div().h(6.)).child(mount(panel, "models", props).h_auto().flex_none())
             })
     }
 
@@ -919,12 +855,7 @@ fn choice(on: bool, act: String) -> El {
         .when(on, |d| d.bg("accent-soft"))
         .hover(|s| s.bg("surface-hover"))
         .on_click(act)
-        .child(
-            icon("check")
-                .size(14.)
-                .text_color("accent")
-                .when(!on, |d| d.opacity(0.)),
-        )
+        .child(icon("check").size(14.).text_color("accent").when(!on, |d| d.opacity(0.)))
 }
 
 fn note(body: &str) -> El {

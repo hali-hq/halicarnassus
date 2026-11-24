@@ -57,10 +57,7 @@ struct Notifications {
 impl Notifications {
     /// The notifications that show as toasts now, oldest first.
     fn toasts(&self, all: &[Notification]) -> Vec<Notification> {
-        all.iter()
-            .filter(|n| !n.quiet && !self.faded.contains(&n.id))
-            .cloned()
-            .collect()
+        all.iter().filter(|n| !n.quiet && !self.faded.contains(&n.id)).cloned().collect()
     }
 
     /// Give each new toast that fades its timer; forget ids that are gone.
@@ -128,11 +125,7 @@ impl Notifications {
 
 /// Whether a notification's toast fades on its own.
 fn fades(n: &Notification) -> bool {
-    !n.sticky
-        && matches!(
-            n.level,
-            NotificationLevel::Info | NotificationLevel::Success
-        )
+    !n.sticky && matches!(n.level, NotificationLevel::Info | NotificationLevel::Success)
 }
 
 fn level_look(level: NotificationLevel) -> (&'static str, &'static str) {
@@ -174,12 +167,8 @@ fn toast(n: &Notification) -> El {
                 .flex_col()
                 .gap(2.)
                 .child(text(n.title.clone()).text_sm().semibold().truncate())
-                .when_some(body, |d, body| {
-                    d.child(text(body).text_xs().text_color("text-muted"))
-                })
-                .when_some(from, |d, from| {
-                    d.child(text(from).text_xs().text_color("text-faint"))
-                })
+                .when_some(body, |d, body| d.child(text(body).text_xs().text_color("text-muted")))
+                .when_some(from, |d, from| d.child(text(from).text_xs().text_color("text-faint")))
                 .when(!n.actions.is_empty(), |d| {
                     d.child(div().flex_row().flex_wrap().gap(6.).pt(6.).children(
                         n.actions.iter().map(|a| {
@@ -189,12 +178,7 @@ fn toast(n: &Notification) -> El {
                     ))
                 }),
         )
-        .child(
-            icon_button("x")
-                .flex_none()
-                .tooltip("Dismiss")
-                .on_click(action("dismiss", n.id)),
-        )
+        .child(icon_button("x").flex_none().tooltip("Dismiss").on_click(action("dismiss", n.id)))
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -300,11 +284,7 @@ fn finished(thread: &str) {
             format!("{title} stopped with an error"),
             end.message.clone().or(reply),
         ),
-        None => (
-            NotificationLevel::Success,
-            format!("{title} finished"),
-            reply,
-        ),
+        None => (NotificationLevel::Success, format!("{title} finished"), reply),
     };
     send(&NotificationSpec {
         key: finished_key(thread),
@@ -333,16 +313,8 @@ impl Plugin for Notifications {
             .panel(TOASTS, "Notifications")
             .panel(history::PANEL, "Notification history")
             .command("history", "Notification history", Some("cmd-shift-h"))
-            .command(
-                "open-newest",
-                "Open the newest notification",
-                Some("cmd-shift-j"),
-            )
-            .command(
-                "dismiss-all",
-                "Dismiss all notifications",
-                Some("cmd-shift-x"),
-            );
+            .command("open-newest", "Open the newest notification", Some("cmd-shift-j"))
+            .command("dismiss-all", "Dismiss all notifications", Some("cmd-shift-x"));
         for (name, title, defaults) in history::KEYS {
             m = m.key(name, title, defaults);
         }
@@ -353,18 +325,10 @@ impl Plugin for Notifications {
         host::set_toast_panel(Some(TOASTS));
         self.history = history::History::load();
         if let Some(previous) = previous {
-            self.faded = previous
-                .split(',')
-                .filter_map(|id| id.parse().ok())
-                .collect();
+            self.faded = previous.split(',').filter_map(|id| id.parse().ok()).collect();
             // Toasts timed before the reload fade now rather than never.
             self.timed = host::notifications().iter().map(|n| n.id).collect();
-            self.faded.extend(
-                host::notifications()
-                    .iter()
-                    .filter(|n| fades(n))
-                    .map(|n| n.id),
-            );
+            self.faded.extend(host::notifications().iter().filter(|n| fades(n)).map(|n| n.id));
         }
         // Prompts already waiting (the app restarted, or this loaded late).
         for thread in host::threads().iter().filter(|t| t.needs_input) {
@@ -388,24 +352,15 @@ impl Plugin for Notifications {
     }
 
     fn save_state(&self) -> Option<String> {
-        Some(
-            self.faded
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(","),
-        )
+        Some(self.faded.iter().map(u64::to_string).collect::<Vec<_>>().join(","))
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
         match view.surface.as_str() {
             TOASTS => self.render_toasts(),
             history::PANEL => {
-                let toasts: Vec<u64> = self
-                    .toasts(&host::notifications())
-                    .iter()
-                    .map(|n| n.id)
-                    .collect();
+                let toasts: Vec<u64> =
+                    self.toasts(&host::notifications()).iter().map(|n| n.id).collect();
                 self.history.render(view, &toasts)
             }
             _ => div(),
@@ -524,10 +479,7 @@ mod tests {
 
     #[test]
     fn first_paragraph_joins_its_lines() {
-        assert_eq!(
-            first_paragraph("Done.\nAll tests pass.\n\nDetails…"),
-            "Done. All tests pass."
-        );
+        assert_eq!(first_paragraph("Done.\nAll tests pass.\n\nDetails…"), "Done. All tests pass.");
     }
 
     #[test]

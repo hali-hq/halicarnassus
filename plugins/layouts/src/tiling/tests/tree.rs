@@ -17,7 +17,9 @@ fn split_other_axis_nests() {
     let mut next = t.next_id;
     assert!(t.root.insert(3, conv(10), Axis::Vertical, true, &mut next));
     let Tile::Split { children, .. } = &t.root else { panic!() };
-    assert!(matches!(&children[1], Tile::Split { axis: Axis::Vertical, children, .. } if children.len() == 2));
+    assert!(
+        matches!(&children[1], Tile::Split { axis: Axis::Vertical, children, .. } if children.len() == 2)
+    );
     assert_eq!(ids(&t), vec![2, 10, 3]);
 }
 

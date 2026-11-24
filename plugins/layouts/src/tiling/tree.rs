@@ -79,13 +79,15 @@ impl Tile {
     pub(super) fn extent(&self, pane: u32) -> Option<(f32, f32)> {
         match self {
             Tile::Pane(p) => (p.id == pane).then_some((1., 1.)),
-            Tile::Split { axis, sizes, children, .. } => children.iter().zip(sizes).find_map(|(child, share)| {
-                let (w, h) = child.extent(pane)?;
-                Some(match axis {
-                    Axis::Horizontal => (w * share, h),
-                    Axis::Vertical => (w, h * share),
+            Tile::Split { axis, sizes, children, .. } => {
+                children.iter().zip(sizes).find_map(|(child, share)| {
+                    let (w, h) = child.extent(pane)?;
+                    Some(match axis {
+                        Axis::Horizontal => (w * share, h),
+                        Axis::Vertical => (w, h * share),
+                    })
                 })
-            }),
+            }
         }
     }
 
@@ -103,7 +105,6 @@ impl Tile {
             }
         }
     }
-
 
     /// The splits along `axis` that hold `pane`, outermost first: each
     /// split's id, the index of the child holding the pane, and how many
@@ -216,7 +217,14 @@ impl Tile {
     }
 
     /// Put `pane` beside `target`, along `axis`, before or after it.
-    pub(super) fn insert(&mut self, target: u32, pane: Pane, axis: Axis, before: bool, next_id: &mut u32) -> bool {
+    pub(super) fn insert(
+        &mut self,
+        target: u32,
+        pane: Pane,
+        axis: Axis,
+        before: bool,
+        next_id: &mut u32,
+    ) -> bool {
         match self {
             Tile::Pane(p) if p.id == target => {
                 let old = std::mem::replace(self, Tile::Pane(Pane::new(0, "")));
@@ -225,8 +233,12 @@ impl Tile {
             }
             Tile::Pane(_) => false,
             Tile::Split { axis: a, sizes, children, .. } => {
-                let Some(ix) = children.iter().position(|c| matches!(c, Tile::Pane(p) if p.id == target)) else {
-                    return children.iter_mut().any(|c| c.insert(target, pane.clone(), axis, before, next_id));
+                let Some(ix) =
+                    children.iter().position(|c| matches!(c, Tile::Pane(p) if p.id == target))
+                else {
+                    return children
+                        .iter_mut()
+                        .any(|c| c.insert(target, pane.clone(), axis, before, next_id));
                 };
                 if *a == axis {
                     // Same direction: become a sibling, halving the target.
@@ -251,8 +263,12 @@ impl Tile {
     pub(super) fn across(&self, along: Axis) -> usize {
         match self {
             Tile::Pane(_) => 1,
-            Tile::Split { axis, children, .. } if *axis == along => children.iter().map(|c| c.across(along)).sum(),
-            Tile::Split { children, .. } => children.iter().map(|c| c.across(along)).max().unwrap_or(1),
+            Tile::Split { axis, children, .. } if *axis == along => {
+                children.iter().map(|c| c.across(along)).sum()
+            }
+            Tile::Split { children, .. } => {
+                children.iter().map(|c| c.across(along)).max().unwrap_or(1)
+            }
         }
     }
 
@@ -264,7 +280,8 @@ impl Tile {
             return false;
         };
         let fixed = |c: &Tile| matches!(c, Tile::Pane(p) if p.show == SIDEBAR);
-        let kept: f32 = children.iter().zip(sizes.iter()).filter(|(c, _)| fixed(c)).map(|(_, s)| s).sum();
+        let kept: f32 =
+            children.iter().zip(sizes.iter()).filter(|(c, _)| fixed(c)).map(|(_, s)| s).sum();
         let weight: usize = children.iter().filter(|c| !fixed(c)).map(|c| c.across(*axis)).sum();
         let mut changed = false;
         if weight > 0 {
@@ -295,7 +312,9 @@ impl Tile {
             Axis::Horizontal => Axis::Vertical,
             Axis::Vertical => Axis::Horizontal,
         };
-        let Some(sidebar) = children.iter().position(|c| matches!(c, Tile::Pane(p) if p.show == SIDEBAR)) else {
+        let Some(sidebar) =
+            children.iter().position(|c| matches!(c, Tile::Pane(p) if p.show == SIDEBAR))
+        else {
             *axis = other;
             return true;
         };
@@ -307,8 +326,17 @@ impl Tile {
         let bar_share = sizes.remove(sidebar);
         let id = *next_id;
         *next_id += 1;
-        let group = Tile::Split { id, axis: other, sizes: normalized(sizes), children: std::mem::take(children) };
-        let (s, c) = if sidebar == 0 { (vec![bar_share, 1. - bar_share], vec![bar, group]) } else { (vec![1. - bar_share, bar_share], vec![group, bar]) };
+        let group = Tile::Split {
+            id,
+            axis: other,
+            sizes: normalized(sizes),
+            children: std::mem::take(children),
+        };
+        let (s, c) = if sidebar == 0 {
+            (vec![bar_share, 1. - bar_share], vec![bar, group])
+        } else {
+            (vec![1. - bar_share, bar_share], vec![group, bar])
+        };
         *sizes = s;
         *children = c;
         true
@@ -338,7 +366,14 @@ pub(super) struct Along {
 /// Add a pane along one of the window's edges: the left or right one
 /// (`Horizontal`), or the top or bottom one (`Vertical`), taking `share`
 /// of the window's width or height.
-pub(super) fn dock(root: &mut Tile, pane: Pane, along: Axis, left: bool, share: f32, next_id: &mut u32) {
+pub(super) fn dock(
+    root: &mut Tile,
+    pane: Pane,
+    along: Axis,
+    left: bool,
+    share: f32,
+    next_id: &mut u32,
+) {
     match root {
         Tile::Split { axis, sizes, children, .. } if *axis == along => {
             for s in sizes.iter_mut() {
@@ -367,7 +402,8 @@ pub(super) fn dock(root: &mut Tile, pane: Pane, along: Axis, left: bool, share: 
 }
 
 pub(super) fn normalized(sizes: &[f32]) -> Vec<f32> {
-    let clean: Vec<f32> = sizes.iter().map(|s| if s.is_finite() && *s > 0. { *s } else { 0.01 }).collect();
+    let clean: Vec<f32> =
+        sizes.iter().map(|s| if s.is_finite() && *s > 0. { *s } else { 0.01 }).collect();
     let total: f32 = clean.iter().sum();
     if total <= 0. {
         return clean;

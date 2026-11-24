@@ -30,8 +30,8 @@ use alacritty_terminal::{
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Entity,
     EntityInputHandler, FocusHandle, Focusable, Global, InteractiveElement, IntoElement, Keystroke,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    ScrollEvent, SharedString, Styled, UTF16Selection, Window, div, point,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
+    Render, ScrollEvent, SharedString, Styled, UTF16Selection, Window, div, point,
 };
 
 use self::{
@@ -45,7 +45,12 @@ const DEFAULT_FONT_SIZE: f32 = 12.5;
 /// Output is pulled from the process in chunks of this size.
 const READ_CHUNK: usize = 1 << 20;
 
-pub fn element(plugin: &str, spec: &t::TerminalSpec, window: &mut Window, cx: &mut App) -> AnyElement {
+pub fn element(
+    plugin: &str,
+    spec: &t::TerminalSpec,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     init(cx);
     sweep(cx);
     let key = (plugin.to_owned(), spec.process.clone());
@@ -109,11 +114,7 @@ fn init(cx: &mut App) {
 
 /// The terminal that has keyboard focus, if any.
 fn focused(window: &Window, cx: &App) -> Option<Entity<TerminalView>> {
-    cx.try_global::<Store>()?
-        .views
-        .values()
-        .find(|v| v.read(cx).focus.is_focused(window))
-        .cloned()
+    cx.try_global::<Store>()?.views.values().find(|v| v.read(cx).focus.is_focused(window)).cloned()
 }
 
 /// Drop terminals whose processes were forgotten.
@@ -122,7 +123,9 @@ fn sweep(cx: &mut App) {
         .global::<Store>()
         .views
         .iter()
-        .filter(|((plugin, id), view)| !view.read(cx).detached && processes::is_pty(plugin, id, cx).is_none())
+        .filter(|((plugin, id), view)| {
+            !view.read(cx).detached && processes::is_pty(plugin, id, cx).is_none()
+        })
         .map(|(key, _)| key.clone())
         .collect();
     if !gone.is_empty() {
@@ -142,9 +145,7 @@ fn attach(plugin: &str, id: &str, cx: &mut App) -> Option<Entity<TerminalView>> 
     // Replay what's buffered. Answers to old queries in it are stale, so
     // they aren't sent.
     view.update(cx, |view, cx| view.pull(false, cx));
-    cx.global_mut::<Store>()
-        .views
-        .insert((plugin.to_owned(), id.to_owned()), view.clone());
+    cx.global_mut::<Store>().views.insert((plugin.to_owned(), id.to_owned()), view.clone());
     Some(view)
 }
 
@@ -159,9 +160,7 @@ fn demo(plugin: &str, id: &str, cx: &mut App) -> Option<Entity<TerminalView>> {
         view.state.feed(DEMO.as_bytes());
         view
     });
-    cx.global_mut::<Store>()
-        .views
-        .insert((plugin.to_owned(), id.to_owned()), view.clone());
+    cx.global_mut::<Store>().views.insert((plugin.to_owned(), id.to_owned()), view.clone());
     Some(view)
 }
 
@@ -218,10 +217,8 @@ impl TerminalView {
         // Replaying output a process already wrote (a view re-created, or a
         // restart in place) at the size it was written for keeps lines from
         // reflowing off the screen.
-        let (rows, cols) = (!detached)
-            .then(|| processes::pty_size(plugin, id, cx))
-            .flatten()
-            .unwrap_or((24, 80));
+        let (rows, cols) =
+            (!detached).then(|| processes::pty_size(plugin, id, cx)).flatten().unwrap_or((24, 80));
         let mut state = TermState::new(TermSize { rows, cols });
         if !pty {
             // Piped output has bare newlines: make LF also return the carriage.
@@ -251,7 +248,9 @@ impl TerminalView {
         }
         let mut reply = Vec::new();
         let mut restarted = false;
-        while let Some(chunk) = processes::read_native(&self.plugin, &self.id, self.state.offset, READ_CHUNK, cx) {
+        while let Some(chunk) =
+            processes::read_native(&self.plugin, &self.id, self.state.offset, READ_CHUNK, cx)
+        {
             if chunk.end < self.state.offset && !restarted {
                 // A new process under the same id: start over.
                 restarted = true;
@@ -292,7 +291,13 @@ impl TerminalView {
 
     pub(crate) fn set_size(&mut self, size: TermSize, cx: &mut Context<Self>) {
         if self.state.resize(size) && self.pty && !self.detached {
-            processes::resize_native(&self.plugin, &self.id, self.state.size.rows, self.state.size.cols, cx);
+            processes::resize_native(
+                &self.plugin,
+                &self.id,
+                self.state.size.rows,
+                self.state.size.cols,
+                cx,
+            );
         }
     }
 
@@ -357,10 +362,18 @@ impl TerminalView {
         self.state.term.mode().intersects(TermMode::MOUSE_MODE) && !shift
     }
 
-    fn mouse_report(&mut self, button: u8, pressed: bool, cell: (usize, usize), mods: gpui::Modifiers, cx: &mut Context<Self>) {
+    fn mouse_report(
+        &mut self,
+        button: u8,
+        pressed: bool,
+        cell: (usize, usize),
+        mods: gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
         let mode = *self.state.term.mode();
         if let Some(bytes) = mouse_report(button, pressed, cell, mods, mode) {
-            let _ = !self.detached && processes::write_native(&self.plugin, &self.id, &bytes, cx).is_ok();
+            let _ = !self.detached
+                && processes::write_native(&self.plugin, &self.id, &bytes, cx).is_ok();
         }
     }
 
@@ -388,7 +401,9 @@ impl TerminalView {
             _ => SelectionType::Simple,
         };
         match &mut self.state.term.selection {
-            Some(selection) if event.modifiers.shift && ty == SelectionType::Simple => selection.update(point, side),
+            Some(selection) if event.modifiers.shift && ty == SelectionType::Simple => {
+                selection.update(point, side)
+            }
             selection => *selection = Some(Selection::new(ty, point, side)),
         }
         self.selecting = true;
@@ -552,7 +567,11 @@ impl EntityInputHandler for TerminalView {
         Some(UTF16Selection { range: 0..0, reversed: false })
     }
 
-    fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
         self.marked.as_ref().map(|m| 0..m.encode_utf16().count())
     }
 
@@ -621,7 +640,13 @@ fn paste_bytes(text: &str, mode: TermMode) -> String {
 
 /// An xterm mouse report for `button` (0–2 buttons, +32 motion, 64/65
 /// wheel) at a viewport cell, SGR-encoded if the program enabled it.
-fn mouse_report(button: u8, pressed: bool, (row, col): (usize, usize), mods: gpui::Modifiers, mode: TermMode) -> Option<Vec<u8>> {
+fn mouse_report(
+    button: u8,
+    pressed: bool,
+    (row, col): (usize, usize),
+    mods: gpui::Modifiers,
+    mode: TermMode,
+) -> Option<Vec<u8>> {
     let mut code = button as u32;
     if mods.shift {
         code += 4;
@@ -676,8 +701,14 @@ mod tests {
             mouse_report(64, true, (0, 0), none, TermMode::SGR_MOUSE).unwrap(),
             b"\x1b[<64;1;1M"
         );
-        assert_eq!(mouse_report(0, true, (0, 0), none, TermMode::NONE).unwrap(), [0x1b, b'[', b'M', 32, 33, 33]);
-        assert_eq!(mouse_report(0, false, (0, 0), none, TermMode::NONE).unwrap(), [0x1b, b'[', b'M', 35, 33, 33]);
+        assert_eq!(
+            mouse_report(0, true, (0, 0), none, TermMode::NONE).unwrap(),
+            [0x1b, b'[', b'M', 32, 33, 33]
+        );
+        assert_eq!(
+            mouse_report(0, false, (0, 0), none, TermMode::NONE).unwrap(),
+            [0x1b, b'[', b'M', 35, 33, 33]
+        );
         assert_eq!(mouse_report(0, true, (0, 300), none, TermMode::NONE), None);
     }
 }

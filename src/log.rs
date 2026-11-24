@@ -162,12 +162,7 @@ pub fn set_disk(minutes: u32) -> Option<u64> {
     match &mut log.disk {
         Some(disk) => disk.until_ms = until_ms,
         None => {
-            log.disk = Some(Disk {
-                until_ms,
-                path: disk_path(),
-                file: None,
-                written: 0,
-            });
+            log.disk = Some(Disk { until_ms, path: disk_path(), file: None, written: 0 });
         }
     }
     let text = format!(
@@ -245,13 +240,7 @@ impl Log {
         self.expire(at_ms);
         self.last_seq += 1;
         let plugin = plugin.map(|p| self.aliases.get(p).cloned().unwrap_or_else(|| p.to_owned()));
-        let line = Line {
-            seq: self.last_seq,
-            at_ms,
-            plugin,
-            host,
-            text,
-        };
+        let line = Line { seq: self.last_seq, at_ms, plugin, host, text };
         let for_disk = self.disk.is_some().then(|| disk_text(&line));
         if let Some(id) = &line.plugin {
             let ring = self.plugins.entry(id.clone()).or_default();
@@ -536,7 +525,11 @@ mod tests {
         log.push(None, true, "first".into(), 1);
         std::fs::remove_file(&blocker).unwrap();
         assert!(log.disk.is_none());
-        assert_eq!(texts(log.lines(None, 0, 10))[0], "first", "the line itself is kept, before the failure");
+        assert_eq!(
+            texts(log.lines(None, 0, 10))[0],
+            "first",
+            "the line itself is kept, before the failure"
+        );
         let why = log.app.back().map(|l| l.text.clone()).unwrap_or_default();
         assert!(why.starts_with(DISK_FAILED) && why.contains("couldn't open"), "{why}");
     }

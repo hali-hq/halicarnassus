@@ -37,7 +37,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
         match arg {
             "-n" | "--lines" => {
                 let n = args.next().ok_or("-n needs a number of lines.")?;
-                parsed.lines = Some(n.parse().map_err(|_| format!("-n needs a number of lines, not “{n}”."))?);
+                parsed.lines =
+                    Some(n.parse().map_err(|_| format!("-n needs a number of lines, not “{n}”."))?);
             }
             "-f" | "--follow" => parsed.follow = true,
             "--disk" => {
@@ -63,10 +64,14 @@ fn parse(args: &[String]) -> Result<Args, String> {
             }
             "--after" => {
                 let seq = args.next().ok_or("--after needs a line number.")?;
-                parsed.after = seq.parse().map_err(|_| format!("--after needs a line number, not “{seq}”."))?;
+                parsed.after = seq
+                    .parse()
+                    .map_err(|_| format!("--after needs a line number, not “{seq}”."))?;
             }
             "--cursor" => parsed.cursor = true,
-            other if parsed.plugin.is_none() && !other.starts_with('-') => parsed.plugin = Some(other.to_owned()),
+            other if parsed.plugin.is_none() && !other.starts_with('-') => {
+                parsed.plugin = Some(other.to_owned())
+            }
             other => return Err(format!("`hal log` doesn't take “{other}”.")),
         }
     }

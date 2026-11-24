@@ -5,15 +5,10 @@ fn nested() -> Tiling {
     let mut t = Tiling::default();
     let mut next = t.next_id;
     t.root.insert(3, conv(4), Axis::Vertical, false, &mut next);
-    t.root
-        .insert(4, conv(5), Axis::Horizontal, false, &mut next);
+    t.root.insert(4, conv(5), Axis::Horizontal, false, &mut next);
     t.next_id = next;
     t.root.pane_mut(3).unwrap().navigate("file:/notes");
-    let splits: Vec<u32> = t
-        .ids()
-        .into_iter()
-        .filter(|id| t.root.pane(*id).is_none())
-        .collect();
+    let splits: Vec<u32> = t.ids().into_iter().filter(|id| t.root.pane(*id).is_none()).collect();
     for (ix, split) in splits.into_iter().enumerate() {
         let share = 0.3 + 0.1 * ix as f32;
         t.root.set_sizes(split, &[share, 1. - share]);
@@ -64,15 +59,7 @@ fn undo_keeps_what_the_other_panes_show_now() {
     assert!(t.close_undoably(3));
     t.root.pane_mut(4).unwrap().navigate("terminal:x");
     t.reopen();
-    assert_eq!(
-        shows(&t),
-        [
-            "panel:hal.sidebar/threads",
-            "file:/notes",
-            "terminal:x",
-            "thread:t5"
-        ]
-    );
+    assert_eq!(shows(&t), ["panel:hal.sidebar/threads", "file:/notes", "terminal:x", "thread:t5"]);
 }
 
 #[test]
@@ -81,8 +68,7 @@ fn after_the_panes_moved_it_goes_back_beside_its_neighbour() {
     assert!(t.close_undoably(5));
     // A new pane since: the tree can't go back as it was.
     let mut next = t.next_id;
-    t.root
-        .insert(3, conv(20), Axis::Horizontal, false, &mut next);
+    t.root.insert(3, conv(20), Axis::Horizontal, false, &mut next);
     t.next_id = next;
     assert_eq!(t.reopen(), Some(5));
     let pane = t.root.pane(5).expect("back");
@@ -147,8 +133,7 @@ fn history_stays_bounded() {
     for _ in 0..30 {
         let mut next = t.next_id;
         let id = next;
-        t.root
-            .insert(3, conv(id), Axis::Horizontal, false, &mut next);
+        t.root.insert(3, conv(id), Axis::Horizontal, false, &mut next);
         t.next_id = next;
         t.close_undoably(id);
     }

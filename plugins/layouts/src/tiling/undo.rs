@@ -25,19 +25,10 @@ pub(super) enum Closed {
     /// A pane, with the tree as it was just before and the arrangement it
     /// left: while the panes are still arranged so, ⌘Z puts the tree back
     /// as it was, sizes and all.
-    Pane {
-        pane: Pane,
-        before: Tile,
-        after: Arrangement,
-    },
+    Pane { pane: Pane, before: Tile, after: Arrangement },
     /// One of a pane's tabs, its place in the strip, and whether it was the
     /// one shown.
-    Tab {
-        pane: u32,
-        ix: usize,
-        shown: bool,
-        tab: Tab,
-    },
+    Tab { pane: u32, ix: usize, shown: bool, tab: Tab },
 }
 
 /// Something ⌘Z reopened, for ⌘⇧Z to close again.
@@ -78,11 +69,7 @@ impl Tiling {
         };
         let before = self.root.clone();
         self.close(pane);
-        self.history.push(Closed::Pane {
-            pane: closed,
-            before,
-            after: self.root.arrangement(),
-        });
+        self.history.push(Closed::Pane { pane: closed, before, after: self.root.arrangement() });
         true
     }
 
@@ -97,12 +84,7 @@ impl Tiling {
             return false;
         };
         p.close_tab(ix);
-        self.history.push(Closed::Tab {
-            pane,
-            ix,
-            shown,
-            tab,
-        });
+        self.history.push(Closed::Tab { pane, ix, shown, tab });
         true
     }
 
@@ -111,20 +93,11 @@ impl Tiling {
     pub(super) fn reopen(&mut self) -> Option<u32> {
         let closed = self.history.undo.pop()?;
         let (pane, reopened) = match closed {
-            Closed::Pane {
-                pane,
-                before,
-                after,
-            } => {
+            Closed::Pane { pane, before, after } => {
                 let id = self.put_back(pane, before, &after);
                 (id, Reopened::Pane(id))
             }
-            Closed::Tab {
-                pane,
-                ix,
-                shown,
-                tab,
-            } => match self.root.pane_mut(pane) {
+            Closed::Tab { pane, ix, shown, tab } => match self.root.pane_mut(pane) {
                 Some(p) => {
                     let show = tab.show.clone();
                     p.insert_tab(ix, tab, shown);
@@ -181,8 +154,7 @@ impl Tiling {
     fn put_beside_command_pane(&mut self, pane: Pane) -> Option<u32> {
         let target = self.command_pane();
         let id = pane.id;
-        self.add_beside(target, pane, self.longer_side(target), false)
-            .then_some(id)
+        self.add_beside(target, pane, self.longer_side(target), false).then_some(id)
     }
 
     /// ⌘⇧Z: close again what ⌘Z reopened last (skipping what's gone since).
@@ -223,11 +195,7 @@ impl Tiling {
         let Some(pane) = self.reopen() else {
             return false;
         };
-        let show = self
-            .root
-            .pane(pane)
-            .map(|p| p.show.clone())
-            .unwrap_or_default();
+        let show = self.root.pane(pane).map(|p| p.show.clone()).unwrap_or_default();
         self.after_tab_change(pane, &show);
         true
     }
@@ -239,11 +207,7 @@ impl Tiling {
             return false;
         };
         if shown {
-            let show = self
-                .root
-                .pane(pane)
-                .map(|p| p.show.clone())
-                .unwrap_or_default();
+            let show = self.root.pane(pane).map(|p| p.show.clone()).unwrap_or_default();
             self.after_tab_change(pane, &show);
         }
         true
@@ -274,9 +238,7 @@ impl Tile {
         let Tile::Split { axis, children, .. } = self else {
             return None;
         };
-        let Some(ix) = children
-            .iter()
-            .position(|c| matches!(c, Tile::Pane(p) if p.id == pane))
+        let Some(ix) = children.iter().position(|c| matches!(c, Tile::Pane(p) if p.id == pane))
         else {
             return children.iter().find_map(|c| c.neighbour(pane));
         };
@@ -303,9 +265,7 @@ impl Pane {
                 name: self.name.clone(),
             });
         }
-        self.tabs
-            .get(if ix < self.at { ix } else { ix - 1 })
-            .cloned()
+        self.tabs.get(if ix < self.at { ix } else { ix - 1 }).cloned()
     }
 
     /// Put `tab` at place `ix` in the strip (the end, if that's past it),

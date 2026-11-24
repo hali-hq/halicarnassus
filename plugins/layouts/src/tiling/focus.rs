@@ -81,7 +81,9 @@ impl Tiling {
     /// stays (a field focused late, on a timer, isn't the user going
     /// somewhere). Returns whether that changed anything.
     pub(super) fn focus_picker(&mut self, pane: u32) -> bool {
-        if self.root.pane(pane).is_none() || (self.focused == pane && self.recent.first() == Some(&pane)) {
+        if self.root.pane(pane).is_none()
+            || (self.focused == pane && self.recent.first() == Some(&pane))
+        {
             return false;
         }
         self.focus(pane);
@@ -92,7 +94,11 @@ impl Tiling {
     /// panel, else the first such pane.
     pub(super) fn target_pane(&self) -> Option<u32> {
         let usable = |id: &u32| self.root.pane(*id).is_some_and(|p| !p.is_fixed());
-        self.recent.iter().copied().find(usable).or_else(|| self.pane_ids().into_iter().find(usable))
+        self.recent
+            .iter()
+            .copied()
+            .find(usable)
+            .or_else(|| self.pane_ids().into_iter().find(usable))
     }
 
     /// The view mounted in pane `pane`'s slot, if it shows one (an empty
@@ -126,7 +132,10 @@ impl Tiling {
             {
                 let pane = match v.slot.as_str() {
                     SIDEBAR_SLOT => self.showing(SIDEBAR),
-                    slot => slot.strip_prefix("pane-").and_then(|s| s.split('/').next()).and_then(|s| s.parse().ok()),
+                    slot => slot
+                        .strip_prefix("pane-")
+                        .and_then(|s| s.split('/').next())
+                        .and_then(|s| s.parse().ok()),
                 };
                 let Some(id) = pane.filter(|id| self.root.pane(*id).is_some()) else {
                     return false;
@@ -137,7 +146,8 @@ impl Tiling {
                 self.focus(id);
                 // A click in a conversation's header lands outside its
                 // `thread:` view, so the host can't tell; say it here.
-                if let Some(thread) = self.root.pane(id).and_then(|p| p.show.strip_prefix("thread:"))
+                if let Some(thread) =
+                    self.root.pane(id).and_then(|p| p.show.strip_prefix("thread:"))
                     && !thread.is_empty()
                     && host::active_thread().as_deref() != Some(thread)
                 {
@@ -155,7 +165,8 @@ impl Tiling {
     /// tell from clicking in the sidebar.
     pub fn focused_panel(&self) -> Option<(u32, &str)> {
         let pane = self.root.pane(self.focused())?;
-        (pane.show.starts_with("panel:") && pane.show != SIDEBAR).then_some((pane.id, pane.show.as_str()))
+        (pane.show.starts_with("panel:") && pane.show != SIDEBAR)
+            .then_some((pane.id, pane.show.as_str()))
     }
 
     /// The pane ⌘D, ⇧⌘D and ⌘W act on, and the one the accent marks: the
@@ -186,7 +197,8 @@ impl Tiling {
         self.drop_ghost();
         let stop = |id: u32| self.root.pane(id).is_some_and(|p| p.show != SIDEBAR);
         let from = self.command_pane();
-        let rects: Vec<_> = self.root.rects().into_iter().filter(|(id, _)| *id == from || stop(*id)).collect();
+        let rects: Vec<_> =
+            self.root.rects().into_iter().filter(|(id, _)| *id == from || stop(*id)).collect();
         let Some(to) = neighbor(&rects, from, dir, &self.recent) else {
             return false;
         };
@@ -272,7 +284,14 @@ impl Tiling {
             .chain(self.recent.iter().copied())
             .chain(ids.iter().copied())
             .filter(|id| ids.contains(id))
-            .find_map(|id| self.root.pane(id)?.show.strip_prefix("thread:").filter(|t| !t.is_empty()).map(str::to_owned))
+            .find_map(|id| {
+                self.root
+                    .pane(id)?
+                    .show
+                    .strip_prefix("thread:")
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned)
+            })
     }
 
     /// The thread the pane commands act on shows, if it shows one.
@@ -329,7 +348,12 @@ pub(super) fn focus_soon(pane: u32) {
 /// right then left comes back), else the top one (the left one going up or
 /// down), not to whichever was used last some time ago: from the middle of
 /// `A C D / B C D`, ⌥⌘← lands on A unless we came from B.
-pub(super) fn neighbor(rects: &[(u32, [f32; 4])], from: u32, dir: Dir, recent: &[u32]) -> Option<u32> {
+pub(super) fn neighbor(
+    rects: &[(u32, [f32; 4])],
+    from: u32,
+    dir: Dir,
+    recent: &[u32],
+) -> Option<u32> {
     const EPS: f32 = 1e-3;
     let r = rects.iter().find(|(id, _)| *id == from)?.1;
     let came_from = match recent {
@@ -352,7 +376,8 @@ pub(super) fn neighbor(rects: &[(u32, [f32; 4])], from: u32, dir: Dir, recent: &
         .min_by(|a, b| {
             let close = |x: f32, y: f32| (x - y).abs() <= EPS;
             let gap = if close(a.1, b.1) { std::cmp::Ordering::Equal } else { a.1.total_cmp(&b.1) };
-            let overlap = if close(a.2, b.2) { std::cmp::Ordering::Equal } else { b.2.total_cmp(&a.2) };
+            let overlap =
+                if close(a.2, b.2) { std::cmp::Ordering::Equal } else { b.2.total_cmp(&a.2) };
             let back = (Some(b.0) == came_from).cmp(&(Some(a.0) == came_from));
             gap.then(overlap).then(back).then(a.3.total_cmp(&b.3))
         })

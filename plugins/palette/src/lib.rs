@@ -67,7 +67,10 @@ enum Target {
     /// A launcher (`<kind>:new`, "New terminal"): what a new pane can start.
     /// With its plugin's command of the same title, Enter runs that command
     /// (its keys show) and ⌘Enter places the launcher in a pane.
-    Launch { command: Option<String>, reference: String },
+    Launch {
+        command: Option<String>,
+        reference: String,
+    },
     Layout(String),
 }
 
@@ -79,7 +82,9 @@ impl Target {
         match self {
             Target::Command(id) => format!("command:{id}"),
             Target::Thread(id) => Ref::thread(id).as_string(),
-            Target::Open(reference) | Target::Launch { command: None, reference } => reference.clone(),
+            Target::Open(reference) | Target::Launch { command: None, reference } => {
+                reference.clone()
+            }
             Target::Launch { command: Some(id), .. } => format!("command:{id}"),
             Target::Layout(id) => format!("layout:{id}"),
         }
@@ -111,8 +116,12 @@ impl Target {
         match self {
             Target::Command(id) => key.strip_prefix("command:") == Some(id.as_str()),
             Target::Thread(id) => key.strip_prefix("thread:") == Some(id.as_str()),
-            Target::Open(reference) | Target::Launch { command: None, reference } => key == reference,
-            Target::Launch { command: Some(id), .. } => key.strip_prefix("command:") == Some(id.as_str()),
+            Target::Open(reference) | Target::Launch { command: None, reference } => {
+                key == reference
+            }
+            Target::Launch { command: Some(id), .. } => {
+                key.strip_prefix("command:") == Some(id.as_str())
+            }
             Target::Layout(id) => key.strip_prefix("layout:") == Some(id.as_str()),
         }
     }
@@ -136,7 +145,12 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(target: Target, title: String, detail: String, icon: impl Into<Cow<'static, str>>) -> Self {
+    fn new(
+        target: Target,
+        title: String,
+        detail: String,
+        icon: impl Into<Cow<'static, str>>,
+    ) -> Self {
         Entry {
             look: Look { title, detail, keys: None, icon: icon.into(), status: None, on: false },
             target,
@@ -158,11 +172,13 @@ impl Palette {
                 return None;
             }
             if let Some(r) = Ref::parse(&view.reference) {
-                if r.kind == Ref::PANEL && (r.id.starts_with("hal.conversation/") || r.id == "hal.composer/composer") {
+                if r.kind == Ref::PANEL
+                    && (r.id.starts_with("hal.conversation/") || r.id == "hal.composer/composer")
+                {
                     // The thread it belongs to, if it says.
-                    if let Some(thread) = json::Value::parse(&view.props)
-                        .and_then(|p| p.get("thread").and_then(json::Value::as_str).map(str::to_owned))
-                    {
+                    if let Some(thread) = json::Value::parse(&view.props).and_then(|p| {
+                        p.get("thread").and_then(json::Value::as_str).map(str::to_owned)
+                    }) {
                         return Some(Ref::thread(thread).as_string());
                     }
                 } else if r.kind == Ref::PANEL {
@@ -182,7 +198,12 @@ impl Palette {
             if command.id == "hal.palette/open" {
                 continue;
             }
-            let mut entry = Entry::new(Target::Command(command.id), command.title, command.plugin_name, "command");
+            let mut entry = Entry::new(
+                Target::Command(command.id),
+                command.title,
+                command.plugin_name,
+                "command",
+            );
             entry.look.keys = command.keys;
             entry.look.on = command.on == Some(true);
             all.push(entry);
@@ -214,7 +235,10 @@ impl Palette {
         let live = util::live_threads(&threads, host::now());
         for thread in threads {
             let project = thread.cwd.rsplit('/').next().unwrap_or_default().to_owned();
-            let status = statuses.iter().position(|(id, _)| *id == thread.id).map(|ix| statuses.swap_remove(ix).1);
+            let status = statuses
+                .iter()
+                .position(|(id, _)| *id == thread.id)
+                .map(|ix| statuses.swap_remove(ix).1);
             let title = thread.title.unwrap_or_else(|| "New thread".into());
             let mut entry = Entry::new(Target::Thread(thread.id), title, project, "message");
             entry.look.status = status;
@@ -224,7 +248,9 @@ impl Palette {
         // aren't worth opening on their own.
         for item in others {
             let Some(r) = Ref::parse(&item.entry.reference) else { continue };
-            if r.kind == Ref::PANEL && (r.id.starts_with("hal.conversation/") || r.id == "hal.composer/composer") {
+            if r.kind == Ref::PANEL
+                && (r.id.starts_with("hal.conversation/") || r.id == "hal.composer/composer")
+            {
                 continue;
             }
             let CatalogEntry { reference, title, icon, detail, status, .. } = item.entry;
@@ -234,7 +260,8 @@ impl Palette {
             if r.id == "new" {
                 let prefix = format!("{}/", item.plugin);
                 let command = all.iter_mut().find(|e| {
-                    matches!(&e.target, Target::Command(id) if id.starts_with(&prefix)) && e.look.title == title
+                    matches!(&e.target, Target::Command(id) if id.starts_with(&prefix))
+                        && e.look.title == title
                 });
                 match command {
                     Some(entry) => {
@@ -249,7 +276,12 @@ impl Palette {
                 }
                 continue;
             }
-            let mut entry = Entry::new(Target::Open(reference), format!("Open: {title}"), detail.unwrap_or_default(), icon);
+            let mut entry = Entry::new(
+                Target::Open(reference),
+                format!("Open: {title}"),
+                detail.unwrap_or_default(),
+                icon,
+            );
             entry.look.status = status;
             all.push(entry);
         }
@@ -260,12 +292,18 @@ impl Palette {
             && let Some(cwd) = host::active_thread().and_then(|t| host::thread(&t)).map(|t| t.cwd)
         {
             for path in host::search_files(&cwd, query, SHOWN_FILES) {
-                let reference = Ref::file(format!("{}/{path}", cwd.trim_end_matches('/'))).as_string();
+                let reference =
+                    Ref::file(format!("{}/{path}", cwd.trim_end_matches('/'))).as_string();
                 if all.iter().any(|e| e.target.is(&reference)) {
                     continue;
                 }
                 let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
-                all.push(Entry::new(Target::Open(reference), format!("Open: {name}"), dir.to_owned(), "file"));
+                all.push(Entry::new(
+                    Target::Open(reference),
+                    format!("Open: {name}"),
+                    dir.to_owned(),
+                    "file",
+                ));
             }
         }
         // Panels that open as windows. One with a "<Title>…" command
@@ -280,14 +318,22 @@ impl Palette {
             {
                 continue;
             }
-            let detail = if surface.description.is_empty() { "Window".into() } else { surface.description };
-            all.push(Entry::new(Target::Open(Ref::panel(surface.id).as_string()), surface.title, detail, "layout"));
+            let detail =
+                if surface.description.is_empty() { "Window".into() } else { surface.description };
+            all.push(Entry::new(
+                Target::Open(Ref::panel(surface.id).as_string()),
+                surface.title,
+                detail,
+                "layout",
+            ));
         }
         // How recently each entry was used: where you are is 0, then the
         // host's list in order (as the tiling layout's pane picker ranks).
         let recent = host::recent();
         let current = self.current.as_deref();
-        let visited = |e: &Entry| util::recency_by(current.is_some_and(|c| e.target.is(c)), &recent, |k| e.target.is(k));
+        let visited = |e: &Entry| {
+            util::recency_by(current.is_some_and(|c| e.target.is(c)), &recent, |k| e.target.is(k))
+        };
         let live_at = |e: &Entry| live.iter().position(|k| e.target.is(k));
         let query = self.query.trim();
         if query.is_empty() {
@@ -344,7 +390,8 @@ impl Palette {
     fn open(&mut self) {
         // Where you are: what has focus, or the active thread when focus is
         // in a panel such as the sidebar.
-        self.current = Self::focused_place().or_else(|| host::active_thread().map(|t| Ref::thread(t).as_string()));
+        self.current = Self::focused_place()
+            .or_else(|| host::active_thread().map(|t| Ref::thread(t).as_string()));
         self.query.clear();
         self.selected = 0;
         self.stale = true;
@@ -453,7 +500,15 @@ impl Plugin for Palette {
                     .child(
                         div().flex_1().text_base().child(
                             text_input(INPUT, "Run a command, open a thread, switch layout…")
-                                .intercept(&["up", "down", "enter", "cmd-enter", "escape", "ctrl-n", "ctrl-p"])
+                                .intercept(&[
+                                    "up",
+                                    "down",
+                                    "enter",
+                                    "cmd-enter",
+                                    "escape",
+                                    "ctrl-n",
+                                    "ctrl-p",
+                                ])
                                 .max_lines(1),
                         ),
                     ),
@@ -528,7 +583,11 @@ fn row(ix: usize, entry: Look, selected: bool, opens: bool) -> El {
         .hover(|s| s.bg("surface-hover"))
         .on_click(action("run", ix))
         .when(opens, |d| d.on_cmd_click(action("run-choosing", ix)))
-        .child(icon(&entry.icon).size(14.).text_color(if selected { "accent" } else { "text-faint" }))
+        .child(icon(&entry.icon).size(14.).text_color(if selected {
+            "accent"
+        } else {
+            "text-faint"
+        }))
         .child(div().flex_none().text_color("text").child(entry.title))
         .when(entry.on, |d| d.child(icon("check").size(12.).flex_none().text_color("accent")))
         .child(

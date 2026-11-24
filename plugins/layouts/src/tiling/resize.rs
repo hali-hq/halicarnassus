@@ -136,47 +136,20 @@ impl Tile {
     /// Placed as [`Tile::rects_in`] places panes, so a nested split's
     /// dividers end exactly on the ones around it.
     fn lines_in(&self, r: [f32; 4], out: &mut Vec<Line>) {
-        let Tile::Split {
-            id,
-            axis,
-            sizes,
-            children,
-        } = self
-        else {
+        let Tile::Split { id, axis, sizes, children } = self else {
             return;
         };
         let upright = *axis == Axis::Horizontal;
-        let (start, span) = if upright {
-            (r[0], r[2] - r[0])
-        } else {
-            (r[1], r[3] - r[1])
-        };
+        let (start, span) = if upright { (r[0], r[2] - r[0]) } else { (r[1], r[3] - r[1]) };
         let (from, to) = if upright { (r[1], r[3]) } else { (r[0], r[2]) };
         let mut at = 0.;
         for (ix, (child, share)) in children.iter().zip(sizes).enumerate() {
             let (a, b) = (start + at * span, start + (at + share) * span);
             if ix + 1 < children.len() {
-                let edge = Edge {
-                    split: *id,
-                    boundary: ix,
-                };
-                out.push(Line {
-                    edge,
-                    upright,
-                    at: b,
-                    from,
-                    to,
-                    span,
-                });
+                let edge = Edge { split: *id, boundary: ix };
+                out.push(Line { edge, upright, at: b, from, to, span });
             }
-            child.lines_in(
-                if upright {
-                    [a, r[1], b, r[3]]
-                } else {
-                    [r[0], a, r[2], b]
-                },
-                out,
-            );
+            child.lines_in(if upright { [a, r[1], b, r[3]] } else { [r[0], a, r[2], b] }, out);
             at += share;
         }
     }
@@ -185,12 +158,9 @@ impl Tile {
     fn split(&self, split: u32) -> Option<(Axis, &[f32], &[Tile])> {
         match self {
             Tile::Pane(_) => None,
-            Tile::Split {
-                id,
-                axis,
-                sizes,
-                children,
-            } if *id == split => Some((*axis, sizes, children)),
+            Tile::Split { id, axis, sizes, children } if *id == split => {
+                Some((*axis, sizes, children))
+            }
             Tile::Split { children, .. } => children.iter().find_map(|c| c.split(split)),
         }
     }
@@ -214,11 +184,7 @@ pub(super) fn junctions(lines: &[Line]) -> Vec<Junction> {
             let ix = match out.iter().position(|j| near(j.x, x) && near(j.y, y)) {
                 Some(ix) => ix,
                 None => {
-                    out.push(Junction {
-                        x,
-                        y,
-                        edges: Vec::new(),
-                    });
+                    out.push(Junction { x, y, edges: Vec::new() });
                     out.len() - 1
                 }
             };
@@ -261,12 +227,7 @@ impl Tiling {
     fn select(&mut self, selected: Selected) {
         match &mut self.resize {
             Some(resize) => resize.selected = selected,
-            None => {
-                self.resize = Some(Resize {
-                    selected,
-                    before: self.shape(),
-                })
-            }
+            None => self.resize = Some(Resize { selected, before: self.shape() }),
         }
         self.menu = None;
     }
@@ -281,10 +242,7 @@ impl Tiling {
             .map(|d| {
                 let (split, ix) = d.rsplit_once(':')?;
                 let split = split.strip_prefix("tile-")?.parse().ok()?;
-                Some(Edge {
-                    split,
-                    boundary: ix.parse().ok()?,
-                })
+                Some(Edge { split, boundary: ix.parse().ok()? })
             })
             .collect();
         let lines = self.root.lines();
@@ -297,10 +255,7 @@ impl Tiling {
         let selected = match edges.as_slice() {
             [edge] => {
                 let line = lines.iter().find(|l| l.edge == *edge).copied();
-                Selected::Edge {
-                    edge: *edge,
-                    near: line.map_or(0.5, |l| (l.from + l.to) / 2.),
-                }
+                Selected::Edge { edge: *edge, near: line.map_or(0.5, |l| (l.from + l.to) / 2.) }
             }
             _ => Selected::junction(edges),
         };
@@ -329,14 +284,10 @@ impl Tiling {
         let (axis, backward) = dir.axis();
         let mut splits = Vec::new();
         self.root.splits_along(pane, axis, &mut splits);
-        let along = splits
-            .iter()
-            .rev()
-            .find(|a| if backward { a.ix > 0 } else { a.ix + 1 < a.len })?;
-        let edge = Edge {
-            split: along.split,
-            boundary: if backward { along.ix - 1 } else { along.ix },
-        };
+        let along =
+            splits.iter().rev().find(|a| if backward { a.ix > 0 } else { a.ix + 1 < a.len })?;
+        let edge =
+            Edge { split: along.split, boundary: if backward { along.ix - 1 } else { along.ix } };
         let r = self.root.rects().into_iter().find(|(id, _)| *id == pane)?.1;
         let near = match axis {
             Axis::Horizontal => (r[1] + r[3]) / 2.,
@@ -415,19 +366,16 @@ impl Tiling {
                     return self.shift(&lines, &[edge], by);
                 }
                 let along = |j: &Junction| if line.upright { j.y } else { j.x };
-                let next = junctions(&lines)
-                    .into_iter()
-                    .filter(|j| j.edges.contains(&edge))
-                    // One right where it starts counts either way: the middle
-                    // of a pane's side is often where another divider meets.
-                    .filter(|j| {
-                        if backward {
-                            along(j) <= near + EPS
-                        } else {
-                            along(j) >= near - EPS
-                        }
-                    })
-                    .min_by(|a, b| (along(a) - near).abs().total_cmp(&(along(b) - near).abs()));
+                let next =
+                    junctions(&lines)
+                        .into_iter()
+                        .filter(|j| j.edges.contains(&edge))
+                        // One right where it starts counts either way: the middle
+                        // of a pane's side is often where another divider meets.
+                        .filter(|j| {
+                            if backward { along(j) <= near + EPS } else { along(j) >= near - EPS }
+                        })
+                        .min_by(|a, b| (along(a) - near).abs().total_cmp(&(along(b) - near).abs()));
                 if let (Some(j), Some(resize)) = (next, self.resize.as_mut()) {
                     resize.selected = Selected::Junction(j.edges);
                 }
@@ -448,17 +396,12 @@ impl Tiling {
     /// least room allows, so dividers that meet keep meeting. Returns
     /// whether anything moved.
     fn shift(&mut self, lines: &[Line], edges: &[Edge], by: f32) -> bool {
-        let found: Vec<Line> = edges
-            .iter()
-            .filter_map(|e| lines.iter().find(|l| l.edge == *e).copied())
-            .collect();
+        let found: Vec<Line> =
+            edges.iter().filter_map(|e| lines.iter().find(|l| l.edge == *e).copied()).collect();
         if found.is_empty() {
             return false;
         }
-        let room = found
-            .iter()
-            .map(|l| self.room(l, by > 0.))
-            .fold(f32::INFINITY, f32::min);
+        let room = found.iter().map(|l| self.room(l, by > 0.)).fold(f32::INFINITY, f32::min);
         let by = by.signum() * by.abs().min(room);
         if by.abs() < 1e-6 {
             return false;
@@ -480,11 +423,7 @@ impl Tiling {
         let Some((axis, sizes, children)) = self.root.split(line.edge.split) else {
             return 0.;
         };
-        let ix = if forward {
-            line.edge.boundary + 1
-        } else {
-            line.edge.boundary
-        };
+        let ix = if forward { line.edge.boundary + 1 } else { line.edge.boundary };
         let (Some(share), Some(child)) = (sizes.get(ix), children.get(ix)) else {
             return 0.;
         };
@@ -502,26 +441,17 @@ impl Tiling {
         }
         // Gone with a change to the panes (a split closed): nothing to move.
         let lines = self.root.lines();
-        if self.resize.as_ref().is_some_and(|r| {
-            !r.selected
-                .edges()
-                .iter()
-                .all(|e| lines.iter().any(|l| l.edge == *e))
-        }) {
+        if self
+            .resize
+            .as_ref()
+            .is_some_and(|r| !r.selected.edges().iter().all(|e| lines.iter().any(|l| l.edge == *e)))
+        {
             return self.end_resize(true);
         }
-        let (shift, key) = key
-            .strip_prefix("shift-")
-            .map_or((false, key), |k| (true, k));
+        let (shift, key) = key.strip_prefix("shift-").map_or((false, key), |k| (true, k));
         if let Some(dir) = Dir::from_key(key) {
-            return self.resize_arrow(
-                dir,
-                if shift {
-                    BIG_STEPS * RESIZE_STEP
-                } else {
-                    RESIZE_STEP
-                },
-            );
+            return self
+                .resize_arrow(dir, if shift { BIG_STEPS * RESIZE_STEP } else { RESIZE_STEP });
         }
         match key {
             "tab" => {
@@ -539,10 +469,8 @@ impl Tiling {
     pub(super) fn resize_overlay(&self, width: f32, islands: bool) -> Option<El> {
         let resize = self.resize.as_ref()?;
         let lines = self.root.lines();
-        let lit: Vec<&Line> = lines
-            .iter()
-            .filter(|l| resize.selected.edges().contains(&l.edge))
-            .collect();
+        let lit: Vec<&Line> =
+            lines.iter().filter(|l| resize.selected.edges().contains(&l.edge)).collect();
         // Islands: the panes are inset by half a gap.
         let inset = if islands { ISLAND_GAP / 2. } else { 0. };
         let mut layer = div().absolute().inset(inset);
@@ -599,16 +527,12 @@ impl Tiling {
                 ("Esc", "undo"),
             ],
         };
-        let field = div().size(0.).overflow_hidden().opacity(0.).child(
-            text_input(RESIZE_INPUT, "")
-                .max_lines(1)
-                .intercept(&RESIZE_KEYS),
-        );
-        Some(
-            layer
-                .child(legend(hints, (width - 2. * inset).max(0.)))
-                .child(field),
-        )
+        let field = div()
+            .size(0.)
+            .overflow_hidden()
+            .opacity(0.)
+            .child(text_input(RESIZE_INPUT, "").max_lines(1).intercept(&RESIZE_KEYS));
+        Some(layer.child(legend(hints, (width - 2. * inset).max(0.))).child(field))
     }
 }
 
@@ -624,36 +548,21 @@ pub fn focus_resize_field() {
 /// `el` in a box covering `r` ([x0, y0, x1, y1], shares of the parent):
 /// plugins can't place by fractions, but they can size by them.
 fn placed(r: [f32; 4], el: El) -> El {
-    div()
-        .absolute()
-        .inset(0.)
-        .flex_col()
-        .child(div().w_full().h_frac(r[1]).flex_none())
-        .child(
-            div()
-                .w_full()
-                .h_frac(r[3] - r[1])
-                .flex_none()
-                .flex_row()
-                .child(div().h_full().w_frac(r[0]).flex_none())
-                .child(
-                    div()
-                        .h_full()
-                        .w_frac(r[2] - r[0])
-                        .flex_none()
-                        .relative()
-                        .child(el),
-                ),
-        )
+    div().absolute().inset(0.).flex_col().child(div().w_full().h_frac(r[1]).flex_none()).child(
+        div()
+            .w_full()
+            .h_frac(r[3] - r[1])
+            .flex_none()
+            .flex_row()
+            .child(div().h_full().w_frac(r[0]).flex_none())
+            .child(div().h_full().w_frac(r[2] - r[0]).flex_none().relative().child(el)),
+    )
 }
 
 /// The keys and what they do, in a pill at the bottom centre.
 fn legend(hints: &[(&str, &str)], width: f32) -> El {
     // Plugins can't size to content and centre at once: estimate.
-    let chars: usize = hints
-        .iter()
-        .map(|(k, w)| k.chars().count() + w.chars().count() + 3)
-        .sum();
+    let chars: usize = hints.iter().map(|(k, w)| k.chars().count() + w.chars().count() + 3).sum();
     #[allow(clippy::cast_precision_loss, reason = "a short label")]
     let w = (chars as f32 * 6.6 + 40.).min(width);
     let row = hints.iter().fold(
@@ -668,23 +577,18 @@ fn legend(hints: &[(&str, &str)], width: f32) -> El {
             )
         },
     );
-    div()
-        .absolute()
-        .bottom(16.)
-        .left(((width - w) / 2.).max(0.))
-        .w(w)
-        .child(
-            div()
-                .w_full()
-                .px(14.)
-                .py(7.)
-                .rounded_full()
-                .bg("surface-raised")
-                .border_1()
-                .border_color("border-strong")
-                .shadow()
-                .text_sm()
-                .nowrap()
-                .child(row),
-        )
+    div().absolute().bottom(16.).left(((width - w) / 2.).max(0.)).w(w).child(
+        div()
+            .w_full()
+            .px(14.)
+            .py(7.)
+            .rounded_full()
+            .bg("surface-raised")
+            .border_1()
+            .border_color("border-strong")
+            .shadow()
+            .text_sm()
+            .nowrap()
+            .child(row),
+    )
 }

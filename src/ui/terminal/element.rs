@@ -11,7 +11,8 @@ use alacritty_terminal::{
 use gpui::{
     App, Bounds, ElementId, ElementInputHandler, Entity, Font, FontFeatures, FontStyle, FontWeight,
     GlobalElementId, Hsla, LayoutId, Pixels, Point, SharedString, Size, StrikethroughStyle, Style,
-    TextAlign, TextRun, UnderlineStyle, Window, fill, outline, point, prelude::*, px, relative, size,
+    TextAlign, TextRun, UnderlineStyle, Window, fill, outline, point, prelude::*, px, relative,
+    size,
 };
 
 use super::{
@@ -58,10 +59,8 @@ pub fn font() -> Font {
 pub fn cell_size(font_size: Pixels, window: &Window) -> (Pixels, Pixels) {
     let text_system = window.text_system();
     let font_id = text_system.resolve_font(&font());
-    let width = text_system
-        .advance(font_id, font_size, 'm')
-        .map(|s| s.width)
-        .unwrap_or(font_size * 0.6);
+    let width =
+        text_system.advance(font_id, font_size, 'm').map(|s| s.width).unwrap_or(font_size * 0.6);
     // Whole pixels, so rows don't drift.
     (width, (font_size * LINE_HEIGHT).round())
 }
@@ -117,7 +116,10 @@ fn push_rect(rects: &mut Vec<Rect>, row: usize, col: usize, cells: usize, color:
 }
 
 fn same_style(a: &TextRun, b: &TextRun) -> bool {
-    a.font == b.font && a.color == b.color && a.underline == b.underline && a.strikethrough == b.strikethrough
+    a.font == b.font
+        && a.color == b.color
+        && a.underline == b.underline
+        && a.strikethrough == b.strikethrough
 }
 
 fn cell_style(cell: &Cell, fg: Hsla, base: &Font) -> TextRun {
@@ -133,18 +135,11 @@ fn cell_style(cell: &Cell, fg: Hsla, base: &Font) -> TextRun {
         thickness: if cell.flags.contains(Flags::DOUBLE_UNDERLINE) { px(2.) } else { px(1.) },
         wavy: cell.flags.contains(Flags::UNDERCURL),
     });
-    let strikethrough = cell.flags.contains(Flags::STRIKEOUT).then(|| StrikethroughStyle {
-        color: Some(fg),
-        thickness: px(1.),
-    });
-    TextRun {
-        len: 0,
-        font,
-        color: fg,
-        background_color: None,
-        underline,
-        strikethrough,
-    }
+    let strikethrough = cell
+        .flags
+        .contains(Flags::STRIKEOUT)
+        .then(|| StrikethroughStyle { color: Some(fg), thickness: px(1.) });
+    TextRun { len: 0, font, color: fg, background_color: None, underline, strikethrough }
 }
 
 /// Lay out the visible screen.
@@ -172,17 +167,11 @@ pub fn layout_grid(term: &Term<Listener>, focused: bool) -> GridLayout {
             shape,
         }
     });
-    let block_at = cursor
-        .as_ref()
-        .filter(|c| matches!(c.shape, CursorPaint::Block))
-        .map(|c| (c.row, c.col));
+    let block_at =
+        cursor.as_ref().filter(|c| matches!(c.shape, CursorPaint::Block)).map(|c| (c.row, c.col));
 
-    let mut layout = GridLayout {
-        backgrounds: Vec::new(),
-        selections: Vec::new(),
-        runs: Vec::new(),
-        cursor,
-    };
+    let mut layout =
+        GridLayout { backgrounds: Vec::new(), selections: Vec::new(), runs: Vec::new(), cursor };
     let mut current: Option<Run> = None;
     let flush = |current: &mut Option<Run>, runs: &mut Vec<Run>| {
         if let Some(run) = current.take() {
@@ -201,7 +190,8 @@ pub fn layout_grid(term: &Term<Listener>, focused: bool) -> GridLayout {
         }
 
         let mut fg = colors::resolve(&cell.fg, overrides);
-        let mut bg = (!colors::is_default_bg(&cell.bg)).then(|| colors::resolve(&cell.bg, overrides));
+        let mut bg =
+            (!colors::is_default_bg(&cell.bg)).then(|| colors::resolve(&cell.bg, overrides));
         if cell.flags.contains(Flags::INVERSE) {
             let old_fg = fg;
             fg = bg.unwrap_or_else(colors::background);
@@ -236,22 +226,16 @@ pub fn layout_grid(term: &Term<Listener>, focused: bool) -> GridLayout {
         }
         let style = cell_style(cell, fg, &base_font);
 
-        let continues = current.as_ref().is_some_and(|r| {
-            r.col + r.cells == col && same_style(&r.style, &style) && width == 1
-        });
+        let continues = current
+            .as_ref()
+            .is_some_and(|r| r.col + r.cells == col && same_style(&r.style, &style) && width == 1);
         if !continues {
             if blank {
                 flush(&mut current, &mut layout.runs);
                 continue;
             }
             flush(&mut current, &mut layout.runs);
-            current = Some(Run {
-                row,
-                col,
-                cells: 0,
-                text: String::new(),
-                style,
-            });
+            current = Some(Run { row, col, cells: 0, text: String::new(), style });
         }
         let run = current.as_mut().unwrap();
         let c = if cell.c == '\t' { ' ' } else { cell.c };
@@ -344,7 +328,8 @@ impl Element for TerminalElement {
         let focused = self.view.read(cx).focus.is_focused(window);
         self.view.update(cx, |view, cx| {
             view.metrics = Some(metrics);
-            view.state.cell_px = (f32::from(cell_width).round() as u16, f32::from(line_height) as u16);
+            view.state.cell_px =
+                (f32::from(cell_width).round() as u16, f32::from(line_height) as u16);
             view.set_size(TermSize { rows, cols }, cx);
         });
         let view = self.view.read(cx);
@@ -392,7 +377,10 @@ impl Element for TerminalElement {
                 && matches!(cursor.shape, CursorPaint::Block)
                 && state.marked.is_none()
             {
-                window.paint_quad(fill(cell_bounds(cursor.row, cursor.col, cursor.cells), colors::cursor()));
+                window.paint_quad(fill(
+                    cell_bounds(cursor.row, cursor.col, cursor.cells),
+                    colors::cursor(),
+                ));
             }
 
             for run in &state.layout.runs {
@@ -402,7 +390,10 @@ impl Element for TerminalElement {
                     std::slice::from_ref(&run.style),
                     Some(cell_width),
                 );
-                let at = point(origin.x + cell_width * run.col as f32, origin.y + line_height * run.row as f32);
+                let at = point(
+                    origin.x + cell_width * run.col as f32,
+                    origin.y + line_height * run.row as f32,
+                );
                 let _ = line.paint(at, line_height, TextAlign::Left, None, window, cx);
             }
 
@@ -410,13 +401,18 @@ impl Element for TerminalElement {
                 let b = cell_bounds(cursor.row, cursor.col, cursor.cells);
                 match cursor.shape {
                     CursorPaint::Block => {}
-                    CursorPaint::Hollow => window.paint_quad(outline(b, colors::cursor(), gpui::BorderStyle::Solid)),
+                    CursorPaint::Hollow => {
+                        window.paint_quad(outline(b, colors::cursor(), gpui::BorderStyle::Solid))
+                    }
                     CursorPaint::Beam => window.paint_quad(fill(
                         Bounds::new(b.origin, size(px(2.), b.size.height)),
                         colors::cursor(),
                     )),
                     CursorPaint::Underline => window.paint_quad(fill(
-                        Bounds::new(point(b.origin.x, b.bottom() - px(2.)), size(b.size.width, px(2.))),
+                        Bounds::new(
+                            point(b.origin.x, b.bottom() - px(2.)),
+                            size(b.size.width, px(2.)),
+                        ),
                         colors::cursor(),
                     )),
                 }
@@ -474,7 +470,8 @@ mod tests {
     #[test]
     fn wide_chars_get_their_own_run() {
         let layout = grid("a漢b".as_bytes());
-        let texts: Vec<(&str, usize)> = layout.runs.iter().map(|r| (r.text.as_str(), r.col)).collect();
+        let texts: Vec<(&str, usize)> =
+            layout.runs.iter().map(|r| (r.text.as_str(), r.col)).collect();
         assert_eq!(texts, [("a", 0), ("漢", 1), ("b", 3)]);
     }
 

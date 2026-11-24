@@ -154,10 +154,7 @@ pub(super) fn response_policy(response: &WKNavigationResponse) -> WKNavigationRe
 
 /// A `Content-Disposition` that asks for the file to be saved.
 fn is_attachment(disposition: &str) -> bool {
-    disposition
-        .split(';')
-        .next()
-        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"))
+    disposition.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"))
 }
 
 /// Page `page` started `download`: keep it, and be its delegate.
@@ -165,10 +162,7 @@ pub(super) fn start(mtm: MainThreadMarker, page: u32, download: &WKDownload) {
     // WebKit's callbacks may come while the pages are borrowed (a page being
     // set up), but a page starts no download then.
     let plugin = PAGES.with(|pages| {
-        pages
-            .try_borrow()
-            .ok()
-            .and_then(|pages| pages.get(&page).map(|p| p.plugin.clone()))
+        pages.try_borrow().ok().and_then(|pages| pages.get(&page).map(|p| p.plugin.clone()))
     });
     let Some(plugin) = plugin else {
         // Nobody to show it to: don't save what nobody can see.
@@ -219,10 +213,7 @@ pub(super) fn start(mtm: MainThreadMarker, page: u32, download: &WKDownload) {
 /// The plugin whose page `page` started downloads, if it did.
 pub(super) fn plugin_of(page: u32) -> Option<String> {
     DOWNLOADS.with_borrow(|downloads| {
-        downloads
-            .values()
-            .find(|d| d.page == page)
-            .map(|d| d.plugin.clone())
+        downloads.values().find(|d| d.page == page).map(|d| d.plugin.clone())
     })
 }
 
@@ -232,10 +223,7 @@ fn folder() -> PathBuf {
     if let Some(dir) = std::env::var_os("HAL_DOWNLOADS_DIR") {
         return PathBuf::from(dir);
     }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join("Downloads")
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Downloads")
 }
 
 /// Where download `id` goes, named after `suggested`: a path nothing is at,
@@ -243,10 +231,7 @@ fn folder() -> PathBuf {
 fn destination(id: u32, suggested: &str) -> Option<PathBuf> {
     let folder = folder();
     if let Err(err) = std::fs::create_dir_all(&folder) {
-        log!(
-            "[webview] can't save downloads in {}: {err}",
-            folder.display()
-        );
+        log!("[webview] can't save downloads in {}: {err}", folder.display());
         fail(id, format!("Can't save to {}: {err}", folder.display()));
         return None;
     }
@@ -280,11 +265,7 @@ fn safe_name(suggested: &str) -> String {
         .map(|c| if c == ':' || c.is_control() { '-' } else { c })
         .collect();
     let name = name.trim().trim_start_matches('.').trim();
-    if name.is_empty() {
-        "download".to_owned()
-    } else {
-        name.to_owned()
-    }
+    if name.is_empty() { "download".to_owned() } else { name.to_owned() }
 }
 
 /// `name` in `folder`, or `name 2`, `name 3`… (before the extension), the
@@ -390,10 +371,7 @@ fn remove_partial(path: &Path) {
     if let Err(err) = std::fs::remove_file(path)
         && err.kind() != std::io::ErrorKind::NotFound
     {
-        log!(
-            "[webview] couldn't remove the partial download {}: {err}",
-            path.display()
-        );
+        log!("[webview] couldn't remove the partial download {}: {err}", path.display());
     }
 }
 
@@ -529,10 +507,7 @@ pub fn forget(plugin: &str, id: u32) {
 /// `webview-download-reveal`: select the file in Finder.
 pub fn reveal(plugin: &str, id: u32) {
     let path = DOWNLOADS.with_borrow(|downloads| {
-        downloads
-            .get(&id)
-            .filter(|d| d.plugin == plugin)
-            .and_then(|d| d.path.clone())
+        downloads.get(&id).filter(|d| d.plugin == plugin).and_then(|d| d.path.clone())
     });
     let Some(path) = path.filter(|p| p.exists()) else {
         return;
@@ -562,18 +537,9 @@ mod tests {
         let folder = Path::new("/d");
         let taken = ["/d/a.csv", "/d/a 2.csv", "/d/notes"];
         let is_taken = |p: &Path| taken.iter().any(|t| Path::new(t) == p);
-        assert_eq!(
-            unique_path(folder, "b.csv", is_taken),
-            Path::new("/d/b.csv")
-        );
-        assert_eq!(
-            unique_path(folder, "a.csv", is_taken),
-            Path::new("/d/a 3.csv")
-        );
-        assert_eq!(
-            unique_path(folder, "notes", is_taken),
-            Path::new("/d/notes 2")
-        );
+        assert_eq!(unique_path(folder, "b.csv", is_taken), Path::new("/d/b.csv"));
+        assert_eq!(unique_path(folder, "a.csv", is_taken), Path::new("/d/a 3.csv"));
+        assert_eq!(unique_path(folder, "notes", is_taken), Path::new("/d/notes 2"));
     }
 
     #[test]

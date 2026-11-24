@@ -123,19 +123,10 @@ impl Kind {
 /// `string`.
 const SCOPES: &[(&str, Kind)] = &[
     ("comment", Kind::Comment),
-    (
-        "string, markup.raw, markup.inline.raw, markup.inserted",
-        Kind::String,
-    ),
+    ("string, markup.raw, markup.inline.raw, markup.inserted", Kind::String),
     ("constant.numeric", Kind::Number),
-    (
-        "constant, support.constant, constant.character.escape",
-        Kind::Constant,
-    ),
-    (
-        "keyword, storage, variable.language, keyword.control, markup.heading",
-        Kind::Keyword,
-    ),
+    ("constant, support.constant, constant.character.escape", Kind::Constant),
+    ("keyword, storage, variable.language, keyword.control, markup.heading", Kind::Keyword),
     ("keyword.operator", Kind::Operator),
     (
         "entity.name.function, support.function, variable.function, meta.function-call entity.name, \
@@ -149,22 +140,17 @@ const SCOPES: &[(&str, Kind)] = &[
         Kind::Type,
     ),
     ("entity.name.tag, markup.deleted", Kind::Tag),
-    (
-        "entity.other.attribute-name, support.type.property-name, meta.attribute",
-        Kind::Attribute,
-    ),
+    ("entity.other.attribute-name, support.type.property-name, meta.attribute", Kind::Attribute),
     ("variable.parameter, variable.other.member", Kind::Variable),
 ];
 
 /// Load the grammars on a background thread, so the first code block or
 /// file view doesn't wait for them.
 pub fn warm_up() {
-    let spawned = std::thread::Builder::new()
-        .name("highlight-load".into())
-        .spawn(|| {
-            syntaxes();
-            highlighter();
-        });
+    let spawned = std::thread::Builder::new().name("highlight-load".into()).spawn(|| {
+        syntaxes();
+        highlighter();
+    });
     // Not fatal: they load on first use instead.
     if let Err(err) = spawned {
         log!("[highlight] couldn't load the grammars in the background: {err}");
@@ -188,12 +174,7 @@ fn highlighter() -> &'static Highlighter<'static> {
                 Some(ThemeItem {
                     scope: ScopeSelectors::from_str(selectors).ok()?,
                     style: StyleModifier {
-                        foreground: Some(Color {
-                            r: kind.code(),
-                            g: 0,
-                            b: 0,
-                            a: 255,
-                        }),
+                        foreground: Some(Color { r: kind.code(), g: 0, b: 0, a: 255 }),
                         background: None,
                         font_style: None,
                     },
@@ -218,14 +199,8 @@ impl Language {
     /// line (a `#!` or `<?xml`). Plain text gets none.
     pub fn detect(path: &Path, first_line: &str) -> Option<Language> {
         let set = syntaxes();
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or_default();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
         let found = set
             .find_syntax_by_extension(name)
             .or_else(|| set.find_syntax_by_extension(ext))
@@ -241,11 +216,9 @@ impl Language {
         if name.is_empty() {
             return None;
         }
-        let found = set.find_syntax_by_token(name).or_else(|| {
-            set.syntaxes()
-                .iter()
-                .find(|s| s.name.eq_ignore_ascii_case(name))
-        })?;
+        let found = set
+            .find_syntax_by_token(name)
+            .or_else(|| set.syntaxes().iter().find(|s| s.name.eq_ignore_ascii_case(name)))?;
         Language::useful(found)
     }
 
@@ -348,9 +321,7 @@ pub fn code(language: &str, text: &str) -> Option<Arc<Spans>> {
     let mut texts = TEXTS.lock().unwrap();
     let found = texts.iter().position(|t| {
         t.language == language.name()
-            && text
-                .get(..t.resume.0)
-                .is_some_and(|start| t.text.starts_with(start))
+            && text.get(..t.resume.0).is_some_and(|start| t.text.starts_with(start))
     });
     let mut entry = match found.and_then(|ix| texts.remove(ix)) {
         Some(entry) if entry.text == text => {
@@ -437,11 +408,7 @@ const MAX_STATES: usize = 2048;
 
 impl FileHighlights {
     pub fn new(language: Language, file: Arc<TextFile>) -> FileHighlights {
-        FileHighlights {
-            language,
-            file,
-            inner: Arc::default(),
-        }
+        FileHighlights { language, file, inner: Arc::default() }
     }
 
     pub fn language(&self) -> Language {
@@ -453,11 +420,7 @@ impl FileHighlights {
     pub fn block(&self, n: u64) -> Option<Arc<Vec<Spans>>> {
         let mut inner = self.inner.lock().unwrap();
         self.forget_stale(&mut inner);
-        let have = self
-            .file
-            .line_count()
-            .saturating_sub(n * STRIDE)
-            .min(STRIDE);
+        let have = self.file.line_count().saturating_sub(n * STRIDE).min(STRIDE);
         if let Some((lines, spans)) = inner.blocks.get(&n)
             && *lines as u64 == have
         {
@@ -527,11 +490,7 @@ fn work(language: Language, file: &TextFile, shared: &Mutex<Inner>) {
     loop {
         let (n, start, mut lines, epoch) = {
             let mut inner = shared.lock().unwrap();
-            let next = if inner.dropped {
-                None
-            } else {
-                inner.wanted.last().copied()
-            };
+            let next = if inner.dropped { None } else { inner.wanted.last().copied() };
             let Some(n) = next else {
                 inner.working = false;
                 return;
@@ -585,11 +544,7 @@ fn trim_states(states: &mut BTreeMap<u64, Lines>, near: u64) {
         else {
             return;
         };
-        let far = if near.abs_diff(first) >= near.abs_diff(last) {
-            first
-        } else {
-            last
-        };
+        let far = if near.abs_diff(first) >= near.abs_diff(last) { first } else { last };
         states.remove(&far);
     }
 }
@@ -597,11 +552,7 @@ fn trim_states(states: &mut BTreeMap<u64, Lines>, near: u64) {
 /// Tabs as 4 spaces, as the file view draws them (text runs don't lay out
 /// tab stops), so spans line up with what's drawn.
 pub fn expand_tabs(text: &str) -> String {
-    if text.contains('\t') {
-        text.replace('\t', "    ")
-    } else {
-        text.to_owned()
-    }
+    if text.contains('\t') { text.replace('\t', "    ") } else { text.to_owned() }
 }
 
 #[cfg(test)]
@@ -611,10 +562,7 @@ mod tests {
     use super::*;
 
     fn kinds(text: &str, spans: &Spans) -> Vec<(String, Kind)> {
-        spans
-            .iter()
-            .map(|(r, k)| (text[r.clone()].to_owned(), *k))
-            .collect()
+        spans.iter().map(|(r, k)| (text[r.clone()].to_owned(), *k)).collect()
     }
 
     #[test]
@@ -622,23 +570,12 @@ mod tests {
         let text = "// hi\nfn main() { let x = \"s\\n\"; 42 }";
         let spans = code("rust", text).unwrap();
         let found = kinds(text, &spans);
-        assert!(
-            found.contains(&("// hi".into(), Kind::Comment)),
-            "{found:?}"
-        );
+        assert!(found.contains(&("// hi".into(), Kind::Comment)), "{found:?}");
         assert!(found.contains(&("fn".into(), Kind::Keyword)), "{found:?}");
-        assert!(
-            found.contains(&("main".into(), Kind::Function)),
-            "{found:?}"
-        );
+        assert!(found.contains(&("main".into(), Kind::Function)), "{found:?}");
         assert!(found.contains(&("42".into(), Kind::Number)), "{found:?}");
         assert!(found.contains(&("\\n".into(), Kind::Constant)), "{found:?}");
-        assert!(
-            found
-                .iter()
-                .any(|(t, k)| t.starts_with('"') && *k == Kind::String),
-            "{found:?}"
-        );
+        assert!(found.iter().any(|(t, k)| t.starts_with('"') && *k == Kind::String), "{found:?}");
     }
 
     #[test]
@@ -650,24 +587,13 @@ mod tests {
         assert_eq!(code("python", more).unwrap(), b);
         assert_eq!(a[0], b[0]);
         let found = kinds(more, &b);
-        assert!(
-            found.contains(&("# note that".into(), Kind::Comment)),
-            "{found:?}"
-        );
-        assert!(
-            found
-                .iter()
-                .any(|(t, k)| t == "\"z\"" && *k == Kind::String),
-            "{found:?}"
-        );
+        assert!(found.contains(&("# note that".into(), Kind::Comment)), "{found:?}");
+        assert!(found.iter().any(|(t, k)| t == "\"z\"" && *k == Kind::String), "{found:?}");
     }
 
     #[test]
     fn finds_languages() {
-        assert_eq!(
-            Language::detect(Path::new("/a/b.rs"), "").map(Language::name),
-            Some("Rust")
-        );
+        assert_eq!(Language::detect(Path::new("/a/b.rs"), "").map(Language::name), Some("Rust"));
         assert_eq!(
             Language::detect(Path::new("/a/x.ts"), "").map(Language::name),
             Some("TypeScript")
@@ -714,11 +640,7 @@ mod tests {
     fn highlights_a_file_in_blocks() {
         let mut text = String::new();
         for i in 0..600 {
-            text.push_str(if i % 2 == 0 {
-                "// note\n"
-            } else {
-                "let x = 1;\n"
-            });
+            text.push_str(if i % 2 == 0 { "// note\n" } else { "let x = 1;\n" });
         }
         let file = TextFile::open(&temp("blocks.rs", &text)).unwrap();
         eventually("indexing", || file.is_indexed().then_some(()));
@@ -726,10 +648,7 @@ mod tests {
         let highlights = FileHighlights::new(language, file);
         let first = eventually("block 0", || highlights.block(0));
         assert_eq!(first.len(), STRIDE as usize);
-        assert_eq!(
-            kinds_of(&first[0], "// note"),
-            [("// note".to_owned(), Kind::Comment)]
-        );
+        assert_eq!(kinds_of(&first[0], "// note"), [("// note".to_owned(), Kind::Comment)]);
         assert!(kinds_of(&first[1], "let x = 1;").contains(&("let".to_owned(), Kind::Keyword)));
         // The last block: 600 - 512 lines.
         let last = eventually("block 2", || highlights.block(2));
@@ -752,9 +671,7 @@ mod tests {
             .unwrap()
             .write_all(b" ed */\nfn b() {}\n")
             .unwrap();
-        let after = eventually("the grown block", || {
-            highlights.block(0).filter(|b| b.len() == 3)
-        });
+        let after = eventually("the grown block", || highlights.block(0).filter(|b| b.len() == 3));
         assert_eq!(
             kinds_of(&after[1], "/* open ed */"),
             [("/* open ed */".to_owned(), Kind::Comment)]
@@ -769,9 +686,8 @@ mod tests {
     #[test]
     fn keeps_the_states_near_where_it_works() {
         let lines = Lines::new(Language::named("rust").unwrap());
-        let mut states: BTreeMap<u64, Lines> = (0..MAX_STATES as u64 + 10)
-            .map(|b| (b, lines.clone()))
-            .collect();
+        let mut states: BTreeMap<u64, Lines> =
+            (0..MAX_STATES as u64 + 10).map(|b| (b, lines.clone())).collect();
         trim_states(&mut states, 5);
         assert_eq!(states.len(), MAX_STATES);
         assert!(states.contains_key(&0) && !states.contains_key(&(MAX_STATES as u64 + 9)));

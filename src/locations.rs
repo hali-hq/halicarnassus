@@ -9,9 +9,7 @@ pub fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("HAL_DATA_DIR") {
         return PathBuf::from(dir);
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     home.join("Library/Application Support/Halicarnassus")
 }
 

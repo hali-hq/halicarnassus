@@ -125,7 +125,8 @@ impl Plugin for Changes {
 
     fn init(&mut self, previous: Option<String>) {
         // The files picked per thread: what the diff views show.
-        if let Some(picked) = previous.as_deref().and_then(json::Value::parse).and_then(|v| match v {
+        if let Some(picked) = previous.as_deref().and_then(json::Value::parse).and_then(|v| match v
+        {
             json::Value::Object(map) => Some(map),
             _ => None,
         }) {
@@ -152,7 +153,12 @@ impl Plugin for Changes {
         }
     }
 
-    fn call(&mut self, method: &str, args: Vec<String>, _caller: &Caller) -> Result<String, String> {
+    fn call(
+        &mut self,
+        method: &str,
+        args: Vec<String>,
+        _caller: &Caller,
+    ) -> Result<String, String> {
         match (method, args.as_slice()) {
             ("show-diff", [thread, path]) => self.show_diff(thread, path),
             ("show-diff", _) => Err("Usage: show-diff <thread> <file (absolute)>".into()),
@@ -281,7 +287,9 @@ impl Changes {
             .iter()
             .filter(|(_, d)| matches!(d, DiffState::Loading))
             .map(|(k, _)| k.clone())
-            .filter(|k| !self.jobs.values().any(|j| matches!(j, Job::Diff(t, p) if (t, p) == (&k.0, &k.1))))
+            .filter(|k| {
+                !self.jobs.values().any(|j| matches!(j, Job::Diff(t, p) if (t, p) == (&k.0, &k.1)))
+            })
             .collect();
         for (thread, path) in diffs {
             self.load_diff(&thread, &path);
@@ -298,7 +306,10 @@ impl Changes {
                 Ok(())
             }
             Err(err) => {
-                if matches!(host::capability("process"), CapabilityState::Waiting | CapabilityState::Unasked) {
+                if matches!(
+                    host::capability("process"),
+                    CapabilityState::Waiting | CapabilityState::Unasked
+                ) {
                     self.waiting = true;
                 }
                 Err(err)
@@ -314,7 +325,8 @@ impl Changes {
         };
         let Some(state) = self.threads.get_mut(thread) else { return };
         state.dirty = false;
-        let mut args = vec!["sh".to_owned(), "-c".to_owned(), git::SCAN.to_owned(), "sh".to_owned()];
+        let mut args =
+            vec!["sh".to_owned(), "-c".to_owned(), git::SCAN.to_owned(), "sh".to_owned()];
         args.extend(state.edited.iter().cloned());
         match self.spawn(args, &location.dir, Job::Scan(thread.to_owned())) {
             Ok(()) => {
@@ -364,7 +376,8 @@ impl Changes {
     }
 
     fn load_diff(&mut self, thread: &str, path: &str) {
-        let Some(Scanned::Ready(scan)) = self.threads.get(thread).and_then(|s| s.scan.as_ref()) else {
+        let Some(Scanned::Ready(scan)) = self.threads.get(thread).and_then(|s| s.scan.as_ref())
+        else {
             return;
         };
         let new = scan.files.iter().any(|f| f.path == path && f.untracked());
@@ -445,7 +458,9 @@ impl Changes {
 
     /// Ask for a file's diff (loaded on the next timer, if it isn't).
     fn want_diff(&mut self, thread: &str, path: &str) {
-        if let std::collections::hash_map::Entry::Vacant(entry) = self.diffs.entry((thread.to_owned(), path.to_owned())) {
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.diffs.entry((thread.to_owned(), path.to_owned()))
+        {
             entry.insert(DiffState::Loading);
             self.settle_in(0);
         }
@@ -549,7 +564,8 @@ impl Changes {
             state.selected = Some(path.clone());
         }
         let key = (thread.to_owned(), path.clone());
-        let loading = self.jobs.values().any(|j| matches!(j, Job::Diff(t, p) if (t, p) == (&key.0, &key.1)));
+        let loading =
+            self.jobs.values().any(|j| matches!(j, Job::Diff(t, p) if (t, p) == (&key.0, &key.1)));
         if !loading && !matches!(self.diffs.get(&key), Some(DiffState::Ready { .. })) {
             self.diffs.insert(key, DiffState::Loading);
             self.load_diff(thread, &path);
@@ -576,11 +592,16 @@ impl Changes {
     /// changes and show its diff. Before the first scan is in, the pick waits
     /// for it: the diff view shows the picked file once it's listed.
     fn show_diff(&mut self, thread: &str, path: &str) -> Result<String, String> {
-        let location = host::thread_location(thread).ok_or_else(|| format!("No thread {thread}."))?;
+        let location =
+            host::thread_location(thread).ok_or_else(|| format!("No thread {thread}."))?;
         let top = location.checkout.unwrap_or(location.dir);
-        let rel = relative_to(&top, path).ok_or_else(|| format!("{path} isn't in the thread's checkout ({top})."))?;
+        let rel = relative_to(&top, path)
+            .ok_or_else(|| format!("{path} isn't in the thread's checkout ({top})."))?;
         self.track(thread);
-        let scanned = matches!(self.threads.get(thread).and_then(|s| s.scan.as_ref()), Some(Scanned::Ready(_)));
+        let scanned = matches!(
+            self.threads.get(thread).and_then(|s| s.scan.as_ref()),
+            Some(Scanned::Ready(_))
+        );
         match self.files(thread).iter().position(|f| f.path == rel) {
             Some(ix) => self.select(thread, ix),
             None if scanned => return Err(format!("{rel} has no changes in this thread.")),
@@ -655,14 +676,19 @@ impl Changes {
 
     fn sync_keys(&mut self) {
         if self.keys.is_none() {
-            let keys: Vec<_> = KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-            host::set_view_keys(&keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>());
+            let keys: Vec<_> =
+                KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
+            host::set_view_keys(
+                &keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>(),
+            );
             self.keys = Some(keys);
         }
     }
 
     fn key(&mut self, key: &str) {
-        let Some((name, ..)) = KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key)) else {
+        let Some((name, ..)) =
+            KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key))
+        else {
             return;
         };
         let Some((_, surface, thread)) = self.view.clone() else { return };
@@ -694,7 +720,8 @@ impl Changes {
 impl Changes {
     /// For the conversation's header: how many files, and lines in and out.
     fn summary(&self, thread: &str) -> El {
-        let Some(Scanned::Ready(scan)) = self.threads.get(thread).and_then(|s| s.scan.as_ref()) else {
+        let Some(Scanned::Ready(scan)) = self.threads.get(thread).and_then(|s| s.scan.as_ref())
+        else {
             return div();
         };
         if scan.files.is_empty() {
@@ -726,15 +753,31 @@ impl Changes {
         let running = state.is_some_and(|s| s.running);
         // The scrolling box's rows, each its own child for `scroll_to_child`.
         let rows: Vec<El> = match state.and_then(|s| s.scan.as_ref()) {
-            _ if self.waiting => vec![message("Waiting for you to let Changes run git.", Some("The app asked; it reads the diff and changes nothing."))],
-            None => vec![div().p(16.).flex_row().gap(8.).items_center().child(spinner()).child(text("Asking git…").text_sm().text_color("text-muted"))],
-            Some(Scanned::NoGit) => vec![message("Not in a git checkout.", Some("Changes follows what git sees in the thread's folder."))],
+            _ if self.waiting => vec![message(
+                "Waiting for you to let Changes run git.",
+                Some("The app asked; it reads the diff and changes nothing."),
+            )],
+            None => vec![
+                div()
+                    .p(16.)
+                    .flex_row()
+                    .gap(8.)
+                    .items_center()
+                    .child(spinner())
+                    .child(text("Asking git…").text_sm().text_color("text-muted")),
+            ],
+            Some(Scanned::NoGit) => vec![message(
+                "Not in a git checkout.",
+                Some("Changes follows what git sees in the thread's folder."),
+            )],
             Some(Scanned::Failed(err)) => vec![message("git didn't answer.", Some(err))],
             Some(Scanned::Ready(scan)) if scan.files.is_empty() => vec![message(
                 "No changes yet.",
                 Some(match scan.mode {
                     Mode::Branch => "Files this branch changes show up here.",
-                    Mode::Edited => "Files this thread edits show up here, until they're committed.",
+                    Mode::Edited => {
+                        "Files this thread edits show up here, until they're committed."
+                    }
                 }),
             )],
             Some(Scanned::Ready(scan)) => {
@@ -751,7 +794,14 @@ impl Changes {
                         .child(text(format!("{} files", scan.files.len())).text_color("text-muted"))
                         .child(text(format!("+{}", scan.added())).text_color("success"))
                         .child(text(format!("−{}", scan.removed())).text_color("danger"))
-                        .child(div().flex_1().min_w_0().truncate().text_color("text-faint").child(what_it_is(scan))),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color("text-faint")
+                                .child(what_it_is(scan)),
+                        ),
                 ];
                 let mut per_folder: HashMap<&str, usize> = HashMap::new();
                 if self.grouped {
@@ -767,7 +817,10 @@ impl Changes {
                         if folder != Some(dir) {
                             folder = Some(dir);
                             let n = per_folder.get(dir).copied().unwrap_or_default();
-                            rows.push(folder_row(if dir.is_empty() { file_name(&scan.top) } else { dir }, n));
+                            rows.push(folder_row(
+                                if dir.is_empty() { file_name(&scan.top) } else { dir },
+                                n,
+                            ));
                         }
                     }
                     rows.push(file_row(thread, ix, file, Some(ix) == selected, self.grouped));
@@ -776,7 +829,11 @@ impl Changes {
             }
         };
         let hints = [
-            format!("{}{} select", key_label(self.keys_of("prev")), key_label(self.keys_of("next"))),
+            format!(
+                "{}{} select",
+                key_label(self.keys_of("prev")),
+                key_label(self.keys_of("next"))
+            ),
             format!("{} diff", key_label(self.keys_of("open"))),
             format!("{} refresh", key_label(self.keys_of("refresh"))),
         ];
@@ -785,16 +842,7 @@ impl Changes {
             .size_full()
             .flex_col()
             .on_click(action("focus", view.id))
-            .child(
-                div()
-                    .id(ROWS)
-                    .flex_1()
-                    .min_h_0()
-                    .scroll_y()
-                    .flex_col()
-                    .pb(6.)
-                    .children(rows),
-            )
+            .child(div().id(ROWS).flex_1().min_h_0().scroll_y().flex_col().pb(6.).children(rows))
             .child(
                 div()
                     .flex_none()
@@ -809,8 +857,16 @@ impl Changes {
                     .text_color("text-faint")
                     .child(div().flex_1().min_w_0().truncate().child(hints.join("  ·  ")))
                     .when(running, |d| d.child(spinner()))
-                    .child(tick("Folders", self.grouped).tooltip(group_tip).on_click(action("group", "")))
-                    .child(icon_button("refresh").tooltip("Ask git again").on_click(action("refresh", thread))),
+                    .child(
+                        tick("Folders", self.grouped)
+                            .tooltip(group_tip)
+                            .on_click(action("group", "")),
+                    )
+                    .child(
+                        icon_button("refresh")
+                            .tooltip("Ask git again")
+                            .on_click(action("refresh", thread)),
+                    ),
             )
     }
 
@@ -818,7 +874,10 @@ impl Changes {
         self.sync_keys();
         let files = self.files(thread);
         let Some(ix) = self.selected(thread) else {
-            return message("Nothing to show.", Some("Pick a file in the conversation's drawer, under Changes."));
+            return message(
+                "Nothing to show.",
+                Some("Pick a file in the conversation's drawer, under Changes."),
+            );
         };
         let file = files[ix].clone();
         let count = files.len();
@@ -847,14 +906,30 @@ impl Changes {
                     .items_baseline()
                     .gap(6.)
                     .child(text(name.to_owned()).text_sm().medium().text_color("text"))
-                    .child(div().min_w_0().truncate().text_xs().text_color("text-faint").child(dir.to_owned())),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color("text-faint")
+                            .child(dir.to_owned()),
+                    ),
             )
             .child(counts(&file))
             .child(text(format!("{} of {count}", at + 1)).text_xs().text_color("text-faint"))
-            .child(arrow_button("↑", "Previous file ([)").on_click(action("step", format!("{thread}|-1"))))
-            .child(arrow_button("↓", "Next file (])").on_click(action("step", format!("{thread}|1"))))
+            .child(
+                arrow_button("↑", "Previous file ([)")
+                    .on_click(action("step", format!("{thread}|-1"))),
+            )
+            .child(
+                arrow_button("↓", "Next file (])").on_click(action("step", format!("{thread}|1"))),
+            )
             .when(file.status != 'D' && !top.is_empty(), |d| {
-                d.child(icon_button("file").tooltip("Open the file").on_click(action("open-file", format!("{top}/{}", file.path))))
+                d.child(
+                    icon_button("file")
+                        .tooltip("Open the file")
+                        .on_click(action("open-file", format!("{top}/{}", file.path))),
+                )
             });
         let body = match self.diffs.get(&(thread.to_owned(), file.path.clone())) {
             Some(DiffState::Ready { lines, rev, cut }) if !lines.is_empty() => {
@@ -862,12 +937,21 @@ impl Changes {
                 div()
                     .size_full()
                     .flex_col()
-                    .child(div().flex_1().min_h_0().child(list(format!("diff:{thread}"), keys, false)))
+                    .child(div().flex_1().min_h_0().child(list(
+                        format!("diff:{thread}"),
+                        keys,
+                        false,
+                    )))
                     .when(*cut, |d| {
-                        d.child(message(&format!("Only the first {MAX_DIFF_LINES} lines are shown."), None))
+                        d.child(message(
+                            &format!("Only the first {MAX_DIFF_LINES} lines are shown."),
+                            None,
+                        ))
                     })
             }
-            Some(DiffState::Ready { .. }) => message("No differences.", Some("The file is as it was.")),
+            Some(DiffState::Ready { .. }) => {
+                message("No differences.", Some("The file is as it was."))
+            }
             Some(DiffState::Failed(err)) => message("git didn't answer.", Some(err)),
             _ => div().p(16.).child(spinner()),
         };
@@ -936,8 +1020,21 @@ fn file_row(thread: &str, ix: usize, file: &git::FileChange, selected: bool, gro
                 .flex_row()
                 .items_baseline()
                 .gap(6.)
-                .child(div().flex_none().text_sm().text_color(if file.status == 'D' { "text-faint" } else { "text" }).child(name.to_owned()))
-                .child(div().min_w_0().truncate().text_xs().text_color("text-faint").child(dir.to_owned())),
+                .child(
+                    div()
+                        .flex_none()
+                        .text_sm()
+                        .text_color(if file.status == 'D' { "text-faint" } else { "text" })
+                        .child(name.to_owned()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color("text-faint")
+                        .child(dir.to_owned()),
+                ),
         )
         .child(counts(file))
 }
@@ -981,14 +1078,22 @@ fn diff_row(line: &DiffLine) -> El {
         LineKind::Hunk => (Some("surface"), "", "text-faint"),
         LineKind::Note => (None, "", "text-faint"),
     };
-    let row = div().w_full().flex_row().items_start().text_xs().mono().when_some(bg, |d, bg| d.bg(bg));
+    let row =
+        div().w_full().flex_row().items_start().text_xs().mono().when_some(bg, |d, bg| d.bg(bg));
     match line.kind {
-        LineKind::Hunk | LineKind::Note => row.py(2.).child(div().px(12.).min_w_0().truncate().text_color(color).child(line.text.clone())),
-        _ => row
-            .child(number(line.old))
-            .child(number(line.new))
-            .child(div().flex_none().w(14.).text_color("text-faint").child(sign))
-            .child(div().flex_1().min_w_0().pr(12.).text_color(color).child(if line.text.is_empty() { " ".to_owned() } else { line.text.clone() })),
+        LineKind::Hunk | LineKind::Note => row
+            .py(2.)
+            .child(div().px(12.).min_w_0().truncate().text_color(color).child(line.text.clone())),
+        _ => {
+            row.child(number(line.old))
+                .child(number(line.new))
+                .child(div().flex_none().w(14.).text_color("text-faint").child(sign))
+                .child(
+                    div().flex_1().min_w_0().pr(12.).text_color(color).child(
+                        if line.text.is_empty() { " ".to_owned() } else { line.text.clone() },
+                    ),
+                )
+        }
     }
 }
 
@@ -1039,7 +1144,9 @@ fn message(title: &str, detail: Option<&str>) -> El {
         .flex_col()
         .gap(6.)
         .child(text(title.to_owned()).text_sm().text_color("text-muted"))
-        .when_some(detail, |d, detail| d.child(text(detail.to_owned()).text_xs().text_color("text-faint")))
+        .when_some(detail, |d, detail| {
+            d.child(text(detail.to_owned()).text_xs().text_color("text-faint"))
+        })
 }
 
 /// ("src/plugins", "view.rs").

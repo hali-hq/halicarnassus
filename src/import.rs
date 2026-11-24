@@ -204,61 +204,39 @@ pub fn items(values: Vec<Value>, cwd: &Path) -> Vec<ItemKind> {
                 sender: None,
                 meta: Default::default(),
             },
-            ImportItem::Assistant { text } => ItemKind::Assistant {
-                text,
-                streaming: false,
-            },
-            ImportItem::Thinking { text } => ItemKind::Thinking {
-                text,
-                streaming: false,
-                expanded: false,
-            },
-            ImportItem::Tool {
-                id,
-                name,
-                input,
-                output,
-                error,
-                subagent,
-                answers,
-            } => ItemKind::Tool(Box::new(ToolCall {
-                // Tool calls are found by id: give an unnamed one its own.
-                id: if id.is_empty() {
-                    format!("import-{ix}")
-                } else {
-                    id
-                },
-                name,
-                partial_input: String::new(),
-                input,
-                output: output.map(|content| ToolOutput {
-                    content,
-                    is_error: error,
-                }),
-                permission: None,
-                subagent: subagent.into_iter().filter_map(|v| step(v, cwd)).collect(),
-                answers,
-                expanded: false,
-            })),
+            ImportItem::Assistant { text } => ItemKind::Assistant { text, streaming: false },
+            ImportItem::Thinking { text } => {
+                ItemKind::Thinking { text, streaming: false, expanded: false }
+            }
+            ImportItem::Tool { id, name, input, output, error, subagent, answers } => {
+                ItemKind::Tool(Box::new(ToolCall {
+                    // Tool calls are found by id: give an unnamed one its own.
+                    id: if id.is_empty() { format!("import-{ix}") } else { id },
+                    name,
+                    partial_input: String::new(),
+                    input,
+                    output: output.map(|content| ToolOutput { content, is_error: error }),
+                    permission: None,
+                    subagent: subagent.into_iter().filter_map(|v| step(v, cwd)).collect(),
+                    answers,
+                    expanded: false,
+                }))
+            }
             ImportItem::Notice { text, error } => ItemKind::Notice { text, error },
-            ImportItem::TurnEnd {
-                error,
-                subtype,
-                duration_ms,
-                cost_usd,
-                output_tokens,
-            } => ItemKind::TurnEnd {
-                result: TurnResult {
-                    is_error: error,
-                    subtype: subtype
-                        .unwrap_or_else(|| if error { "error" } else { "success" }.into()),
-                    result: None,
-                    cost_usd,
-                    duration_ms,
-                    output_tokens,
-                },
-                turn_cost: cost_usd,
-            },
+            ImportItem::TurnEnd { error, subtype, duration_ms, cost_usd, output_tokens } => {
+                ItemKind::TurnEnd {
+                    result: TurnResult {
+                        is_error: error,
+                        subtype: subtype
+                            .unwrap_or_else(|| if error { "error" } else { "success" }.into()),
+                        result: None,
+                        cost_usd,
+                        duration_ms,
+                        output_tokens,
+                    },
+                    turn_cost: cost_usd,
+                }
+            }
         });
     }
     out
@@ -267,20 +245,11 @@ pub fn items(values: Vec<Value>, cwd: &Path) -> Vec<ItemKind> {
 fn step(value: Value, cwd: &Path) -> Option<SubStep> {
     Some(match serde_json::from_value::<ImportStep>(value).ok()? {
         ImportStep::Text { text } => SubStep::Text(text),
-        ImportStep::Tool {
-            id,
-            name,
-            input,
-            failed,
-        } => SubStep::Tool {
+        ImportStep::Tool { id, name, input, failed } => SubStep::Tool {
             summary: tool_summary(&name, &input, cwd),
             id,
             name,
-            status: if failed {
-                SubStatus::Failed
-            } else {
-                SubStatus::Done
-            },
+            status: if failed { SubStatus::Failed } else { SubStatus::Done },
         },
     })
 }
@@ -327,17 +296,14 @@ static OFFERED: LazyLock<Mutex<BTreeMap<String, Offered>>> = LazyLock::new(Defau
 static LOADS: LazyLock<Mutex<HashMap<(String, String), Load>>> = LazyLock::new(Default::default);
 
 fn lock<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The plugins that are importers now: (id, name).
 fn importers(cx: &App) -> Vec<(String, String)> {
-    let (Some(registry), Some(config)) = (
-        cx.try_global::<PluginRegistry>(),
-        cx.try_global::<UiConfig>(),
-    ) else {
+    let (Some(registry), Some(config)) =
+        (cx.try_global::<PluginRegistry>(), cx.try_global::<UiConfig>())
+    else {
         return Vec::new();
     };
     registry
@@ -360,7 +326,10 @@ pub fn offer(plugin: &str, offers: &str, complete: bool) -> Result<(), String> {
             Ok(offer) if !offer.id.is_empty() => Some(offer),
             Ok(_) => None,
             Err(err) => {
-                plugin_log!(plugin, "[import] {plugin} offered something the app doesn't understand: {err}");
+                plugin_log!(
+                    plugin,
+                    "[import] {plugin} offered something the app doesn't understand: {err}"
+                );
                 None
             }
         })
@@ -386,14 +355,10 @@ pub fn deliver(
     id: &str,
     conversation: Result<String, String>,
 ) -> Result<Option<Conversation>, String> {
-    let asked = matches!(
-        lock(&LOADS).get(&(plugin.to_owned(), id.to_owned())),
-        Some(Load::Importing)
-    );
+    let asked =
+        matches!(lock(&LOADS).get(&(plugin.to_owned(), id.to_owned())), Some(Load::Importing));
     if !asked {
-        return Err(format!(
-            "Nobody asked to import “{id}”: wait for `import.load`."
-        ));
+        return Err(format!("Nobody asked to import “{id}”: wait for `import.load`."));
     }
     let json = match conversation {
         Ok(json) => json,
@@ -408,18 +373,14 @@ pub fn deliver(
             // It names a file (`<session>.jsonl`) when the thread resumes.
             Some(s)
                 if s.is_empty()
-                    || !s
-                        .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || "-_.".contains(ch))
+                    || !s.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_.".contains(ch))
                     || s.contains("..") =>
             {
                 Err(format!("“{s}” isn't a session id."))
             }
             _ => Ok(c),
         });
-    conversation
-        .map(Some)
-        .inspect_err(|err| fail(plugin, id, err.clone()))
+    conversation.map(Some).inspect_err(|err| fail(plugin, id, err.clone()))
 }
 
 fn fail(plugin: &str, id: &str, error: String) {
@@ -480,15 +441,11 @@ pub fn importable(cx: &App) -> String {
                         // fork of an import) isn't anything to import.
                         .filter(|offer| {
                             by_origin.contains_key(&(plugin.as_str(), offer.id.as_str()))
-                                || offer
-                                    .session
-                                    .as_deref()
-                                    .is_none_or(|s| !sessions.contains(s))
+                                || offer.session.as_deref().is_none_or(|s| !sessions.contains(s))
                         })
                         .map(|offer| {
-                            let thread = by_origin
-                                .get(&(plugin.as_str(), offer.id.as_str()))
-                                .cloned();
+                            let thread =
+                                by_origin.get(&(plugin.as_str(), offer.id.as_str())).cloned();
                             let load = loads.get(&(plugin.clone(), offer.id.clone()));
                             Listed {
                                 offer,
@@ -569,9 +526,7 @@ pub fn create(plugin: &str, id: &str, conversation: Conversation, cx: &mut App) 
         session: conversation.session.clone(),
     };
     let state = app_state::get(cx);
-    match state.update(cx, |state, cx| {
-        state.import_thread(origin, conversation, cx)
-    }) {
+    match state.update(cx, |state, cx| state.import_thread(origin, conversation, cx)) {
         Ok(thread) => {
             plugin_log!(plugin, "[import] {plugin} {id} is thread {thread}");
             lock(&LOADS).remove(&(plugin.to_owned(), id.to_owned()));
@@ -612,18 +567,10 @@ mod tests {
         assert!(
             matches!(&items[2], ItemKind::Assistant { text, streaming: false } if text == "hello")
         );
-        let ItemKind::Tool(bash) = &items[3] else {
-            panic!("not a tool")
-        };
+        let ItemKind::Tool(bash) = &items[3] else { panic!("not a tool") };
         assert_eq!(bash.id, "t1");
-        assert!(
-            bash.output
-                .as_ref()
-                .is_some_and(|o| o.is_error && o.content == "a\nb")
-        );
-        let ItemKind::Tool(agent) = &items[4] else {
-            panic!("not a tool")
-        };
+        assert!(bash.output.as_ref().is_some_and(|o| o.is_error && o.content == "a\nb"));
+        let ItemKind::Tool(agent) = &items[4] else { panic!("not a tool") };
         assert_eq!(agent.id, "import-4");
         assert!(agent.output.is_none());
         assert_eq!(agent.subagent.len(), 2);
@@ -684,11 +631,7 @@ mod tests {
         assert!(failed("bad-session"));
         // One the importer couldn't read.
         ask("z");
-        assert!(
-            deliver("test.deliver", "z", Err("gone".into()))
-                .unwrap()
-                .is_none()
-        );
+        assert!(deliver("test.deliver", "z", Err("gone".into())).unwrap().is_none());
         assert!(failed("z"));
         ask("y");
         let conversation = deliver(

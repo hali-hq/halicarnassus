@@ -59,13 +59,8 @@ pub const WEB: &str = "web";
 
 /// The capabilities the user is asked about. Any other a manifest names
 /// (`importer`, `agent-provider`) says what the plugin is, not what it may do.
-pub const ASKED: [&str; 5] = [
-    CAPABILITY,
-    crate::textfiles::CAPABILITY,
-    crate::plugins::fs::WRITE,
-    THREADS,
-    WEB,
-];
+pub const ASKED: [&str; 5] =
+    [CAPABILITY, crate::textfiles::CAPABILITY, crate::plugins::fs::WRITE, THREADS, WEB];
 
 fn grant_all() -> bool {
     std::env::var("HAL_GRANT_ALL").is_ok_and(|v| v == "1")
@@ -125,14 +120,8 @@ pub fn grantee(id: &str, origin: Origin, key: &str, registry: &PluginRegistry) -
         Origin::User if registry.copies_builtin(id, key) => Some(Grantee::Builtin(key.to_owned())),
         Origin::User => Some(Grantee::User(key.to_owned())),
         Origin::Project => {
-            let entry = registry
-                .entries
-                .iter()
-                .find(|e| e.origin == origin && e.key == key)?;
-            Some(Grantee::Project(
-                entry.project_root()?.to_owned(),
-                key.to_owned(),
-            ))
+            let entry = registry.entries.iter().find(|e| e.origin == origin && e.key == key)?;
+            Some(Grantee::Project(entry.project_root()?.to_owned(), key.to_owned()))
         }
     }
 }
@@ -141,23 +130,13 @@ pub fn grantee(id: &str, origin: Origin, key: &str, registry: &PluginRegistry) -
 /// (so its id is unknown) can't be told to be a built-in's copy: it's
 /// taken for a plugin of its own.
 pub fn grantee_of(entry: &PluginEntry, registry: &PluginRegistry) -> Option<Grantee> {
-    grantee(
-        entry.id().unwrap_or_default(),
-        entry.origin,
-        &entry.key,
-        registry,
-    )
+    grantee(entry.id().unwrap_or_default(), entry.origin, &entry.key, registry)
 }
 
 /// [`grantee`] for the calling instance.
 fn grantee_of_host(host: &HostState) -> Option<Grantee> {
     let (origin, key) = host.source.as_ref()?;
-    grantee(
-        &host.plugin_id,
-        *origin,
-        key,
-        host.app().try_global::<PluginRegistry>()?,
-    )
+    grantee(&host.plugin_id, *origin, key, host.app().try_global::<PluginRegistry>()?)
 }
 
 /// The plugin `id` names for `hal grant`/`hal status` (see
@@ -187,7 +166,8 @@ enum Standing {
 fn builtins_have(capability: &str, declared: &[String]) -> bool {
     // Built-in agent providers run their agent CLI as the app runs Claude
     // Code: asking first would hold up every thread.
-    let provider = capability == CAPABILITY && declared.iter().any(|c| c == crate::agent::plugins::CAPABILITY);
+    let provider =
+        capability == CAPABILITY && declared.iter().any(|c| c == crate::agent::plugins::CAPABILITY);
     capability == THREADS || capability == WEB || provider
 }
 
@@ -257,8 +237,7 @@ pub fn gate(host: &mut HostState, capability: &str, doing: &str, ask: bool) -> R
         Standing::Unanswered(grantee) => {
             let name = name_for_hal(host, &grantee);
             if ask {
-                host.effects
-                    .push(Effect::RequestCapability(grantee, capability.into()));
+                host.effects.push(Effect::RequestCapability(grantee, capability.into()));
             }
             Err(format!(
                 "Waiting for the user to allow this plugin to {doing}. Try again after the next \
@@ -290,16 +269,15 @@ fn name_for_hal(host: &HostState, grantee: &Grantee) -> String {
 /// so copies customized before "threads" existed keep working.
 pub fn trusted_builtin(id: &str, origin: Origin, key: &str, cx: &App) -> bool {
     cx.try_global::<PluginRegistry>().is_some_and(|registry| {
-        matches!(
-            grantee(id, origin, key, registry),
-            Some(Grantee::Builtin(_))
-        )
+        matches!(grantee(id, origin, key, registry), Some(Grantee::Builtin(_)))
     })
 }
 
 /// [`trusted_builtin`] for the plugin serving `id` now (for `hal status`).
 pub fn active_is_trusted_builtin(id: &str, cx: &App) -> bool {
-    let (Some(registry), Some(config)) = (cx.try_global::<PluginRegistry>(), cx.try_global::<UiConfig>()) else {
+    let (Some(registry), Some(config)) =
+        (cx.try_global::<PluginRegistry>(), cx.try_global::<UiConfig>())
+    else {
         return false;
     };
     registry
@@ -330,10 +308,7 @@ pub enum Question {
     },
     /// May the project in `folder` load its plugins ([`TRUST`]), and have
     /// what they ask for?
-    Project {
-        folder: String,
-        plugins: ProjectPlugins,
-    },
+    Project { folder: String, plugins: ProjectPlugins },
     /// May the app write its log to disk for `minutes` (`hal log --disk`)?
     DiskLog { minutes: u32 },
 }
@@ -349,11 +324,7 @@ pub fn is_allowed(grantee: &Grantee, capability: &str, cx: &App) -> Option<bool>
     if grant_all() {
         return Some(true);
     }
-    cx.try_global::<UiConfig>()?
-        .grants
-        .get(&grantee.config_key())?
-        .get(capability)
-        .copied()
+    cx.try_global::<UiConfig>()?.grants.get(&grantee.config_key())?.get(capability).copied()
 }
 
 /// Whether the user is being asked about `grantee` right now.
@@ -371,10 +342,7 @@ fn entries_of<'a>(
     grantee: &'a Grantee,
     registry: &'a PluginRegistry,
 ) -> impl Iterator<Item = &'a PluginEntry> {
-    registry
-        .entries
-        .iter()
-        .filter(move |e| grantee_of(e, registry).as_ref() == Some(grantee))
+    registry.entries.iter().filter(move |e| grantee_of(e, registry).as_ref() == Some(grantee))
 }
 
 /// Record the user's answer (from the card or `hal`). Declining stops the
@@ -402,11 +370,7 @@ fn grant_each(grantee: &Grantee, capabilities: &[String], allow: bool, cx: &mut 
         // Processes and open files are kept by plugin id.
         let mut ids: Vec<String> = cx
             .try_global::<PluginRegistry>()
-            .map(|r| {
-                entries_of(grantee, r)
-                    .filter_map(|e| e.id().map(str::to_owned))
-                    .collect()
-            })
+            .map(|r| entries_of(grantee, r).filter_map(|e| e.id().map(str::to_owned)).collect())
             .unwrap_or_default();
         ids.sort();
         ids.dedup();
@@ -486,16 +450,7 @@ pub fn request_approval(grantee: Grantee, id: &str, capability: &str, cx: &mut A
         grantee.config_key(),
         capabilities.join("”, “")
     );
-    ask(
-        Question::Plugin {
-            id: id.to_owned(),
-            name,
-            grantee,
-            from,
-            capabilities,
-        },
-        cx,
-    );
+    ask(Question::Plugin { id: id.to_owned(), name, grantee, from, capabilities }, cx);
 }
 
 fn ask(question: Question, cx: &mut App) {
@@ -510,18 +465,13 @@ pub fn project_trust(folder: &str, cx: &App) -> Option<bool> {
     if grant_all() {
         return Some(true);
     }
-    cx.try_global::<UiConfig>()?
-        .capabilities
-        .get(folder)?
-        .get(TRUST)
-        .copied()
+    cx.try_global::<UiConfig>()?.capabilities.get(folder)?.get(TRUST).copied()
 }
 
 /// Whether the user is being asked to trust the project in `folder` right now.
 pub fn is_project_pending(folder: &str, cx: &App) -> bool {
     cx.try_global::<PendingApprovals>().is_some_and(|p| {
-        p.0.iter()
-            .any(|q| matches!(q, Question::Project { folder: f, .. } if f == folder))
+        p.0.iter().any(|q| matches!(q, Question::Project { folder: f, .. } if f == folder))
     })
 }
 
@@ -532,13 +482,7 @@ pub fn request_project_trust(folder: &str, plugins: ProjectPlugins, cx: &mut App
         return;
     }
     log!("[processes] asking the user whether to load {folder}'s plugins");
-    ask(
-        Question::Project {
-            folder: folder.to_owned(),
-            plugins,
-        },
-        cx,
-    );
+    ask(Question::Project { folder: folder.to_owned(), plugins }, cx);
 }
 
 /// Record whether the user trusts the project in `folder`. Trusting it
@@ -556,10 +500,7 @@ pub fn set_project_trust(folder: &str, allow: bool, cx: &mut App) {
         .unwrap_or_default();
     let root = PathBuf::from(folder);
     config::update(cx, |c| {
-        c.capabilities
-            .entry(folder.to_owned())
-            .or_default()
-            .insert(TRUST.to_owned(), allow);
+        c.capabilities.entry(folder.to_owned()).or_default().insert(TRUST.to_owned(), allow);
         if allow {
             for (key, capabilities) in &listed {
                 let grants = c
@@ -572,21 +513,16 @@ pub fn set_project_trust(folder: &str, allow: bool, cx: &mut App) {
             }
         }
     });
-    log!(
-        "[processes] {folder}: plugins {}",
-        if allow { "trusted" } else { "not trusted" }
-    );
+    log!("[processes] {folder}: plugins {}", if allow { "trusted" } else { "not trusted" });
     settle(cx);
 }
 
 /// Answer a question on the card.
 pub fn answer(question: &Question, allow: bool, cx: &mut App) {
     match question {
-        Question::Plugin {
-            grantee,
-            capabilities,
-            ..
-        } => grant_each(grantee, capabilities, allow, cx),
+        Question::Plugin { grantee, capabilities, .. } => {
+            grant_each(grantee, capabilities, allow, cx)
+        }
         Question::Project { folder, .. } => set_project_trust(folder, allow, cx),
         Question::DiskLog { minutes } => answer_disk_log(*minutes, allow, cx),
     }
@@ -612,9 +548,7 @@ pub fn is_disk_log_pending(cx: &App) -> bool {
 }
 
 fn answer_disk_log(minutes: u32, allow: bool, cx: &mut App) {
-    cx.default_global::<PendingApprovals>()
-        .0
-        .retain(|q| !matches!(q, Question::DiskLog { .. }));
+    cx.default_global::<PendingApprovals>().0.retain(|q| !matches!(q, Question::DiskLog { .. }));
     if allow {
         crate::log::set_disk(minutes);
     } else {
@@ -647,13 +581,8 @@ fn legacy_grantee(
     match grantee(id, origin, key, registry)? {
         builtin @ Grantee::Builtin(_) => Some(builtin),
         user @ Grantee::User(_) => {
-            let mut builtins = registry
-                .entries
-                .iter()
-                .filter(|e| e.origin == Origin::Builtin);
-            builtins
-                .all(|b| b.id().is_some_and(|theirs| theirs != id))
-                .then_some(user)
+            let mut builtins = registry.entries.iter().filter(|e| e.origin == Origin::Builtin);
+            builtins.all(|b| b.id().is_some_and(|theirs| theirs != id)).then_some(user)
         }
         Grantee::Project(..) => None,
     }
@@ -664,17 +593,11 @@ pub fn adopt_legacy(id: &str, origin: Origin, key: &str, cx: &mut App) {
     let Some(registry) = cx.try_global::<PluginRegistry>() else {
         return;
     };
-    let Some(old) = cx
-        .try_global::<UiConfig>()
-        .and_then(|c| c.capabilities.get(id))
-    else {
+    let Some(old) = cx.try_global::<UiConfig>().and_then(|c| c.capabilities.get(id)) else {
         return;
     };
-    let old: Vec<(String, bool)> = old
-        .iter()
-        .filter(|(c, _)| *c != TRUST)
-        .map(|(c, a)| (c.clone(), *a))
-        .collect();
+    let old: Vec<(String, bool)> =
+        old.iter().filter(|(c, _)| *c != TRUST).map(|(c, a)| (c.clone(), *a)).collect();
     if old.is_empty() {
         return;
     }
@@ -683,17 +606,13 @@ pub fn adopt_legacy(id: &str, origin: Origin, key: &str, cx: &mut App) {
     };
     let config_key = grantee.config_key();
     let have = cx.global::<UiConfig>().grants.get(&config_key);
-    let missing: Vec<(String, bool)> = old
-        .into_iter()
-        .filter(|(c, _)| have.is_none_or(|have| !have.contains_key(c)))
-        .collect();
+    let missing: Vec<(String, bool)> =
+        old.into_iter().filter(|(c, _)| have.is_none_or(|have| !have.contains_key(c))).collect();
     if missing.is_empty() {
         return;
     }
     log!("[processes] {config_key} takes over what {id} was allowed before");
-    config::update(cx, |c| {
-        c.grants.entry(config_key).or_default().extend(missing)
-    });
+    config::update(cx, |c| c.grants.entry(config_key).or_default().extend(missing));
 }
 
 /// Forget the old answers: every plugin that could take them over has loaded.
@@ -701,11 +620,7 @@ pub fn drop_legacy(cx: &mut App) {
     let Some(config) = cx.try_global::<UiConfig>() else {
         return;
     };
-    if !config
-        .capabilities
-        .values()
-        .any(|caps| caps.keys().any(|c| c != TRUST))
-    {
+    if !config.capabilities.values().any(|caps| caps.keys().any(|c| c != TRUST)) {
         return;
     }
     config::update(cx, |c| {
@@ -737,16 +652,8 @@ mod tests {
         let of = |i: usize| grantee_of(&r.entries[i], &r);
         let builtin = Some(Grantee::Builtin("files".into()));
         assert_eq!(of(0), builtin);
-        assert_eq!(
-            of(2),
-            builtin,
-            "the user's copy shares the built-in's grants"
-        );
-        assert_eq!(
-            of(3),
-            Some(Grantee::User("terminal".into())),
-            "a look-alike doesn't"
-        );
+        assert_eq!(of(2), builtin, "the user's copy shares the built-in's grants");
+        assert_eq!(of(3), Some(Grantee::User("terminal".into())), "a look-alike doesn't");
         assert_eq!(
             of(4),
             Some(Grantee::User("mine".into())),
@@ -792,8 +699,10 @@ mod tests {
         let app = gpui::TestAppContext::single();
         app.update(|cx| {
             cx.set_global(UiConfig::default());
-            let grantees: Vec<Grantee> = r.entries.iter().filter_map(|e| grantee_of(e, &r)).collect();
-            let ids: Vec<String> = r.entries.iter().filter_map(|e| e.id().map(str::to_owned)).collect();
+            let grantees: Vec<Grantee> =
+                r.entries.iter().filter_map(|e| grantee_of(e, &r)).collect();
+            let ids: Vec<String> =
+                r.entries.iter().filter_map(|e| e.id().map(str::to_owned)).collect();
             cx.set_global(r);
             for &(i, capability) in requests {
                 request_approval(grantees[i].clone(), &ids[i], capability, cx);
@@ -802,7 +711,9 @@ mod tests {
                 .0
                 .iter()
                 .map(|q| match q {
-                    Question::Plugin { grantee, capabilities, .. } => (grantee.config_key(), capabilities.clone()),
+                    Question::Plugin { grantee, capabilities, .. } => {
+                        (grantee.config_key(), capabilities.clone())
+                    }
                     Question::Project { folder, .. } => (folder.clone(), Vec::new()),
                     Question::DiskLog { .. } => ("disk log".into(), Vec::new()),
                 })
@@ -833,7 +744,10 @@ mod tests {
     fn built_ins_are_not_asked_about_what_they_have_anyway() {
         let questions = questions_after(
             vec![
-                (entry("browser", Origin::Builtin, "hal.browser"), &["web", "threads", "read-files"]),
+                (
+                    entry("browser", Origin::Builtin, "hal.browser"),
+                    &["web", "threads", "read-files"],
+                ),
                 (entry("files", Origin::Builtin, "hal.files"), &["read-files", "process"]),
             ],
             &[(0, "read-files"), (1, "process")],
@@ -842,10 +756,7 @@ mod tests {
             questions,
             [
                 ("builtin:browser".to_owned(), vec!["read-files".to_owned()]),
-                (
-                    "builtin:files".to_owned(),
-                    vec!["process".to_owned(), "read-files".to_owned()]
-                ),
+                ("builtin:files".to_owned(), vec!["process".to_owned(), "read-files".to_owned()]),
             ],
         );
     }
@@ -865,19 +776,12 @@ mod tests {
         let legacy = |id, origin, key| legacy_grantee(id, origin, key, &r);
         let builtin = Some(Grantee::Builtin("files".into()));
         assert_eq!(legacy("hal.files", Origin::Builtin, "files"), builtin);
-        assert_eq!(
-            legacy("hal.files", Origin::User, "files"),
-            builtin,
-            "the user's copy"
-        );
+        assert_eq!(legacy("hal.files", Origin::User, "files"), builtin, "the user's copy");
         assert_eq!(
             legacy("user.terminal", Origin::User, "terminal"),
             Some(Grantee::User("terminal".into()))
         );
-        assert_eq!(
-            legacy("me.todo", Origin::User, "todo"),
-            Some(Grantee::User("todo".into()))
-        );
+        assert_eq!(legacy("me.todo", Origin::User, "todo"), Some(Grantee::User("todo".into())));
         assert_eq!(
             legacy("hal.files", Origin::User, "mine"),
             None,
@@ -895,16 +799,8 @@ mod tests {
         r.entries[0].manifest = None;
         let legacy = |id, origin, key| legacy_grantee(id, origin, key, &r);
         assert_eq!(legacy("hal.files", Origin::User, "mine"), None);
-        assert_eq!(
-            legacy("hal.files", Origin::User, "files"),
-            None,
-            "can't tell it's the copy"
-        );
-        assert_eq!(
-            legacy("me.todo", Origin::User, "todo"),
-            None,
-            "asked again instead"
-        );
+        assert_eq!(legacy("hal.files", Origin::User, "files"), None, "can't tell it's the copy");
+        assert_eq!(legacy("me.todo", Origin::User, "todo"), None, "asked again instead");
         assert_eq!(
             legacy("hal.terminal", Origin::Builtin, "terminal"),
             Some(Grantee::Builtin("terminal".into())),

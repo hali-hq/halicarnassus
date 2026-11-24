@@ -12,9 +12,9 @@
 use std::{cell::RefCell, collections::BTreeMap, ops::Range, rc::Rc};
 
 use gpui::{
-    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId, IntoElement as _,
-    LayoutId, Pixels, Point, SharedString, StyledText, TextLayout, TransformationMatrix, Window, fill, point, px,
-    size,
+    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId,
+    IntoElement as _, LayoutId, Pixels, Point, SharedString, StyledText, TextLayout,
+    TransformationMatrix, Window, fill, point, px, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -39,11 +39,7 @@ pub struct Selection {
 
 impl Selection {
     pub fn ordered(&self) -> (SelPoint, SelPoint) {
-        if self.anchor <= self.head {
-            (self.anchor, self.head)
-        } else {
-            (self.head, self.anchor)
-        }
+        if self.anchor <= self.head { (self.anchor, self.head) } else { (self.head, self.anchor) }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -77,10 +73,7 @@ impl SelectionState {
     /// The block and offset exactly under `position`, if any.
     pub fn hit(&self, position: Point<Pixels>) -> Option<SelPoint> {
         let entry = self.frame.iter().find(|e| e.bounds.contains(&position))?;
-        Some(SelPoint {
-            key: entry.key,
-            offset: clamp_index(&entry.layout, position),
-        })
+        Some(SelPoint { key: entry.key, offset: clamp_index(&entry.layout, position) })
     }
 
     /// The closest text position to `position` (for drags that leave text).
@@ -201,11 +194,7 @@ impl SelCtx {
             let rest = tail.split_off(&(item + 1, 0));
             st.texts.extend(rest);
         }
-        SelCtx {
-            state,
-            item,
-            seq: 0,
-        }
+        SelCtx { state, item, seq: 0 }
     }
 
     /// Make plain text selectable (styled by the inherited text style).
@@ -222,7 +211,12 @@ impl SelCtx {
     }
 
     /// Wrap an element that renders `layout` (e.g. an `InteractiveText`).
-    pub fn wrap(&mut self, text: SharedString, layout: TextLayout, inner: AnyElement) -> Selectable {
+    pub fn wrap(
+        &mut self,
+        text: SharedString,
+        layout: TextLayout,
+        inner: AnyElement,
+    ) -> Selectable {
         let key = (self.item, self.seq);
         self.seq += 1;
         self.state.borrow_mut().texts.insert(key, text.clone());
@@ -336,13 +330,20 @@ impl Element for Selectable {
 
 /// A rounded pill behind `range`, one per line it wraps onto, as the
 /// composer's input draws its chips.
-fn paint_chip(layout: &TextLayout, text: &str, bounds: Bounds<Pixels>, range: &Range<usize>, window: &mut Window) {
+fn paint_chip(
+    layout: &TextLayout,
+    text: &str,
+    bounds: Bounds<Pixels>,
+    range: &Range<usize>,
+    window: &mut Window,
+) {
     let Some(chip_text) = text.get(range.clone()) else { return };
     let line_height = layout.line_height();
     // (top, left, right) per line, from where each character starts and
     // where the last one ends.
     let mut rows: Vec<(Pixels, Pixels, Pixels)> = Vec::new();
-    let offsets = chip_text.char_indices().map(|(i, _)| range.start + i).chain(std::iter::once(range.end));
+    let offsets =
+        chip_text.char_indices().map(|(i, _)| range.start + i).chain(std::iter::once(range.end));
     for offset in offsets {
         let Some(p) = layout.position_for_index(offset) else { continue };
         match rows.last_mut() {
@@ -379,26 +380,38 @@ fn paint_icons(layout: &TextLayout, icons: &[InlineIcon], window: &mut Window, c
         let side = (line_height * 0.7).min(room);
         let origin = point(start.x + (room - side) / 2., start.y + (line_height - side) / 2.);
         let bounds = Bounds::new(origin, size(side, side));
-        if let Err(err) =
-            window.paint_svg(bounds, icon.path.clone(), None, TransformationMatrix::unit(), icon.color, cx)
-        {
+        if let Err(err) = window.paint_svg(
+            bounds,
+            icon.path.clone(),
+            None,
+            TransformationMatrix::unit(),
+            icon.color,
+            cx,
+        ) {
             log!("[markdown] icon {}: {err}", icon.path);
         }
     }
 }
 
-fn paint_highlight(layout: &TextLayout, bounds: Bounds<Pixels>, range: Range<usize>, window: &mut Window) {
+fn paint_highlight(
+    layout: &TextLayout,
+    bounds: Bounds<Pixels>,
+    range: Range<usize>,
+    window: &mut Window,
+) {
     let line_height = layout.line_height();
-    let (Some(start), Some(end)) = (
-        layout.position_for_index(range.start),
-        layout.position_for_index(range.end),
-    ) else {
+    let (Some(start), Some(end)) =
+        (layout.position_for_index(range.start), layout.position_for_index(range.end))
+    else {
         return;
     };
     let color = theme::selection();
     let row = |top: Pixels, left: Pixels, right: Pixels| {
         fill(
-            Bounds::from_corners(point(left, top), point(right.max(left + px(3.)), top + line_height)),
+            Bounds::from_corners(
+                point(left, top),
+                point(right.max(left + px(3.)), top + line_height),
+            ),
             color,
         )
     };
@@ -429,7 +442,8 @@ mod tests {
 
     #[test]
     fn copies_across_blocks_in_document_order() {
-        let mut s = state_with(&[((0, 0), "hello world"), ((1, 0), "second"), ((1, 1), "third block")]);
+        let mut s =
+            state_with(&[((0, 0), "hello world"), ((1, 0), "second"), ((1, 1), "third block")]);
         s.selection = Some(Selection {
             anchor: SelPoint { key: (1, 1), offset: 5 },
             head: SelPoint { key: (0, 0), offset: 6 },

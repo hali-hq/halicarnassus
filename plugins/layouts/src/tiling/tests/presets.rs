@@ -22,9 +22,13 @@ fn presets_arrange_the_conversation_and_keep_the_sidebar() {
     t.arrange(Preset::SideBySide, Some("a"), &threads);
     // The second: the active thread, since no other pane shows one.
     assert_eq!(shows(&t), vec![SIDEBAR, "thread:c", "thread:a"]);
-    assert_eq!(arrangement_of(&t), Arrangement::Split(Axis::Horizontal, vec![
-        Arrangement::Pane(2), Arrangement::Pane(3), Arrangement::Pane(ids(&t)[2]),
-    ]));
+    assert_eq!(
+        arrangement_of(&t),
+        Arrangement::Split(
+            Axis::Horizontal,
+            vec![Arrangement::Pane(2), Arrangement::Pane(3), Arrangement::Pane(ids(&t)[2]),]
+        )
+    );
     assert!(near(t.root.extent(3).unwrap().0, 0.4));
 
     t.arrange(Preset::TerminalBelow, Some("a"), &threads);

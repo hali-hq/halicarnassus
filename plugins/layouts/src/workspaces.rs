@@ -43,12 +43,7 @@ pub struct Workspace {
 
 impl Workspace {
     fn new(id: u32, tiling: Tiling) -> Self {
-        let mut ws = Workspace {
-            id,
-            name: None,
-            project: None,
-            tiling,
-        };
+        let mut ws = Workspace { id, name: None, project: None, tiling };
         ws.tiling.rebase(id * SPAN, SPAN);
         ws
     }
@@ -170,11 +165,7 @@ impl Workspaces {
     /// The next (or previous) workspace, wrapping around.
     pub fn step(&mut self, forward: bool) -> bool {
         let n = self.list.len();
-        self.switch(if forward {
-            (self.active + 1) % n
-        } else {
-            (self.active + n - 1) % n
-        })
+        self.switch(if forward { (self.active + 1) % n } else { (self.active + n - 1) % n })
     }
 
     /// ⌘⇧T: a new workspace after this one, with one empty pane asking what
@@ -189,8 +180,7 @@ impl Workspaces {
     fn insert_new(&mut self) {
         let id = self.free_id();
         let tiling = Tiling::for_workspace(id * SPAN, self.tiling().sidebar_width());
-        self.list
-            .insert(self.active + 1, Workspace::new(id, tiling));
+        self.list.insert(self.active + 1, Workspace::new(id, tiling));
     }
 
     /// Close workspace `ix` (never the last one). What its panes showed goes
@@ -337,10 +327,18 @@ impl Workspaces {
     /// The workspace [`Workspaces::open_at`] would put something in, and
     /// whether it has pane `pane`: `None` for a new one (`new`), else its
     /// index. Changes nothing, so `hal thread new` can check first.
-    pub fn locate(&self, workspace: Option<&str>, pane: Option<u32>, projects: &[Project]) -> Result<Option<usize>, String> {
+    pub fn locate(
+        &self,
+        workspace: Option<&str>,
+        pane: Option<u32>,
+        projects: &[Project],
+    ) -> Result<Option<usize>, String> {
         let ix = match (workspace, pane) {
             (Some(w), Some(_)) if w.eq_ignore_ascii_case("new") => {
-                return Err("A new workspace has no panes yet: give --workspace new or --pane, not both.".into());
+                return Err(
+                    "A new workspace has no panes yet: give --workspace new or --pane, not both."
+                        .into(),
+                );
             }
             (Some(w), None) if w.eq_ignore_ascii_case("new") => return Ok(None),
             (Some(w), _) => self.find(w, projects)?,
@@ -363,10 +361,9 @@ impl Workspaces {
     /// project, whatever the case.
     fn find(&self, which: &str, projects: &[Project]) -> Result<usize, String> {
         if let Ok(n) = which.parse::<usize>() {
-            return n
-                .checked_sub(1)
-                .filter(|ix| *ix < self.list.len())
-                .ok_or_else(|| format!("There's no workspace {n}: they go from 1 to {}.", self.list.len()));
+            return n.checked_sub(1).filter(|ix| *ix < self.list.len()).ok_or_else(|| {
+                format!("There's no workspace {n}: they go from 1 to {}.", self.list.len())
+            });
         }
         let named: Vec<usize> = (0..self.list.len())
             .filter(|ix| self.label(*ix, projects).is_some_and(|l| l.eq_ignore_ascii_case(which)))
@@ -389,7 +386,8 @@ impl Workspaces {
     pub fn describe(&self) -> String {
         let catalog = host::catalog();
         let projects = host::projects();
-        let mut out = vec!["Workspaces (* on screen; → the pane `hal open` uses there):".to_owned()];
+        let mut out =
+            vec!["Workspaces (* on screen; → the pane `hal open` uses there):".to_owned()];
         for (ix, ws) in self.list.iter().enumerate() {
             let mark = if ix == self.active { '*' } else { ' ' };
             out.push(format!("{mark} {}  {}", ix + 1, self.title(ix, &catalog, &projects)));
@@ -397,8 +395,14 @@ impl Workspaces {
             for pane in ws.tiling.panes() {
                 let arrow = if target == Some(pane.id) { '→' } else { ' ' };
                 let slot = format!("pane-{}", pane.id);
-                for (t, (show, name)) in pane.tab_shows().into_iter().zip(pane.tab_names()).enumerate() {
-                    let lead = if t == 0 { format!("   {arrow} {slot}") } else { " ".repeat(5 + slot.len()) };
+                for (t, (show, name)) in
+                    pane.tab_shows().into_iter().zip(pane.tab_names()).enumerate()
+                {
+                    let lead = if t == 0 {
+                        format!("   {arrow} {slot}")
+                    } else {
+                        " ".repeat(5 + slot.len())
+                    };
                     let behind = if t == pane.current_tab() { "" } else { "  (a tab behind)" };
                     let named = name.map(|n| format!("  (tab named “{n}”)")).unwrap_or_default();
                     out.push(format!("{lead}  {}{named}{behind}", shown_as(&catalog, show)));
@@ -418,21 +422,14 @@ impl Workspaces {
             return;
         }
         self.menu = Some((id, None));
-        let name = self
-            .index_of(id)
-            .and_then(|ix| self.list[ix].name.clone())
-            .unwrap_or_default();
+        let name = self.index_of(id).and_then(|ix| self.list[ix].name.clone()).unwrap_or_default();
         host::set_input_text(NAME_INPUT, &name);
         host::set_timer(30, "ws-focus-name");
     }
 
     fn menu_rows(&self) -> Vec<MenuRow> {
         let mut rows = vec![MenuRow::Project(None, "No project".into())];
-        rows.extend(
-            host::projects()
-                .into_iter()
-                .map(|p| MenuRow::Project(Some(p.path), p.name)),
-        );
+        rows.extend(host::projects().into_iter().map(|p| MenuRow::Project(Some(p.path), p.name)));
         if self.has_tabs() {
             rows.push(MenuRow::Close);
         }
@@ -511,14 +508,8 @@ impl Workspaces {
                 })
             }
             UiEvent::Dropped(drop) => {
-                let from = drop
-                    .payload
-                    .strip_prefix("ws:")
-                    .and_then(|s| s.parse().ok())?;
-                let to = drop
-                    .action
-                    .strip_prefix("ws-drop:")
-                    .and_then(|s| s.parse().ok())?;
+                let from = drop.payload.strip_prefix("ws:").and_then(|s| s.parse().ok())?;
+                let to = drop.action.strip_prefix("ws-drop:").and_then(|s| s.parse().ok())?;
                 let after = matches!(drop.edge, DropEdge::Right | DropEdge::Bottom)
                     || (drop.edge == DropEdge::Center && self.index_of(from) < self.index_of(to));
                 Some(self.reorder(from, to, after))
@@ -574,8 +565,7 @@ impl Workspaces {
     /// What workspace `ix`'s tab says: its name, else its project's, else
     /// what its focused pane shows.
     fn title(&self, ix: usize, catalog: &[CatalogItem], projects: &[Project]) -> String {
-        self.label(ix, projects)
-            .unwrap_or_else(|| self.list[ix].tiling.command_title(catalog))
+        self.label(ix, projects).unwrap_or_else(|| self.list[ix].tiling.command_title(catalog))
     }
 
     /// Workspace `ix`'s name, else its project's: what `--workspace <name>`
@@ -587,11 +577,9 @@ impl Workspaces {
         }
         let path = ws.project.as_ref()?;
         Some(
-            projects
-                .iter()
-                .find(|p| &p.path == path)
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path).to_owned()),
+            projects.iter().find(|p| &p.path == path).map(|p| p.name.clone()).unwrap_or_else(
+                || path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path).to_owned(),
+            ),
         )
     }
 
@@ -619,12 +607,7 @@ impl Workspaces {
     pub fn render_bar(&self, chrome: Chrome) -> El {
         let catalog = host::catalog();
         let projects = host::projects();
-        let mut tabs = div()
-            .flex_row()
-            .items_center()
-            .gap(2.)
-            .min_w_0()
-            .overflow_hidden();
+        let mut tabs = div().flex_row().items_center().gap(2.).min_w_0().overflow_hidden();
         for ix in 0..self.list.len() {
             tabs = tabs.child(self.tab(ix, &catalog, &projects));
         }
@@ -696,11 +679,7 @@ impl Workspaces {
             .draggable(format!("ws:{}", ws.id))
             .drop_target(action("ws-drop", ws.id))
             .when_some(badge, |d, status| {
-                d.child(
-                    div()
-                        .text_color(status_color(status.kind))
-                        .child(status_mark(&status)),
-                )
+                d.child(div().text_color(status_color(status.kind)).child(status_mark(&status)))
             })
             .when(ws.project.is_some() && ws.name.is_none(), |d| {
                 d.child(icon("folder").size(12.).text_color("text-faint"))
@@ -720,9 +699,7 @@ impl Workspaces {
                     .on_click(action("ws-close", ws.id))
                     .child(icon("x").size(11.)),
             )
-            .when(self.menu.is_some_and(|(m, _)| m == ws.id), |d| {
-                d.child(self.menu(ws, &title))
-            })
+            .when(self.menu.is_some_and(|(m, _)| m == ws.id), |d| d.child(self.menu(ws, &title)))
     }
 
     /// A tab's menu: its name, its project, closing it.
@@ -753,15 +730,7 @@ impl Workspaces {
                             .intercept(&["up", "down", "enter", "escape"]),
                     ),
             )
-            .child(
-                div()
-                    .px(10.)
-                    .pt(8.)
-                    .pb(2.)
-                    .text_xs()
-                    .text_color("text-muted")
-                    .child("Project"),
-            );
+            .child(div().px(10.).pt(8.).pb(2.).text_xs().text_color("text-muted").child("Project"));
         for (row, item) in self.menu_rows().into_iter().enumerate() {
             let (label, selected) = match &item {
                 MenuRow::Project(path, name) => (name.clone(), ws.project == *path),
@@ -770,23 +739,24 @@ impl Workspaces {
                     ("Close workspace".to_owned(), false)
                 }
             };
-            menu = menu.child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(8.)
-                    .px(10.)
-                    .py(5.)
-                    .rounded(6.)
-                    .text_sm()
-                    .when(picked == Some(row), |d| d.bg("surface-hover"))
-                    .hover(|s| s.bg("surface-hover"))
-                    .on_click(format!("ws-pick:{}:{row}", ws.id))
-                    .child(div().w(14.).flex_none().when(selected, |d| {
-                        d.child(icon("check").size(12.).text_color("accent"))
-                    }))
-                    .child(div().flex_1().min_w_0().truncate().child(label)),
-            );
+            menu =
+                menu.child(
+                    div()
+                        .flex_row()
+                        .items_center()
+                        .gap(8.)
+                        .px(10.)
+                        .py(5.)
+                        .rounded(6.)
+                        .text_sm()
+                        .when(picked == Some(row), |d| d.bg("surface-hover"))
+                        .hover(|s| s.bg("surface-hover"))
+                        .on_click(format!("ws-pick:{}:{row}", ws.id))
+                        .child(div().w(14.).flex_none().when(selected, |d| {
+                            d.child(icon("check").size(12.).text_color("accent"))
+                        }))
+                        .child(div().flex_1().min_w_0().truncate().child(label)),
+                );
         }
         menu
     }
@@ -830,32 +800,17 @@ impl Persist for Workspaces {
                 id
             };
             let mut ws = Workspace::new(id, tiling);
-            ws.name = item
-                .get("name")
-                .and_then(Option::<String>::from_json)
-                .flatten();
-            ws.project = item
-                .get("project")
-                .and_then(Option::<String>::from_json)
-                .flatten();
+            ws.name = item.get("name").and_then(Option::<String>::from_json).flatten();
+            ws.project = item.get("project").and_then(Option::<String>::from_json).flatten();
             ws.tiling.project = ws.project.clone();
             list.push(ws);
         }
         if list.is_empty() {
             return None;
         }
-        let active = value
-            .get("active")
-            .and_then(usize::from_json)
-            .unwrap_or(0)
-            .min(list.len() - 1);
-        Some(Workspaces {
-            list,
-            active,
-            menu: None,
-            sent_offscreen: None,
-            sent_context: None,
-        })
+        let active =
+            value.get("active").and_then(usize::from_json).unwrap_or(0).min(list.len() - 1);
+        Some(Workspaces { list, active, menu: None, sent_offscreen: None, sent_context: None })
     }
 }
 
@@ -878,10 +833,8 @@ mod tests {
 
     fn three() -> Workspaces {
         let mut w = Workspaces::default();
-        w.list
-            .push(Workspace::new(1, Tiling::for_workspace(SPAN, None)));
-        w.list
-            .push(Workspace::new(2, Tiling::for_workspace(2 * SPAN, None)));
+        w.list.push(Workspace::new(1, Tiling::for_workspace(SPAN, None)));
+        w.list.push(Workspace::new(2, Tiling::for_workspace(2 * SPAN, None)));
         w
     }
 

@@ -274,7 +274,8 @@ impl Plugin for History {
         self.split = vec![0.45, 0.55];
         self.detail_split = vec![0.4, 0.6];
         // The commit picked per repository, kept over a reload.
-        if let Some(json::Value::Object(picked)) = previous.as_deref().and_then(json::Value::parse) {
+        if let Some(json::Value::Object(picked)) = previous.as_deref().and_then(json::Value::parse)
+        {
             for (dir, hash) in picked {
                 if let Some(hash) = hash.as_str() {
                     let mut repo = Repo::new(self.all);
@@ -366,15 +367,13 @@ impl Plugin for History {
                 self.timer = false;
                 self.run_pending();
             }
-            UiEvent::Command(command) if command == "open" => {
-                match active_repo() {
-                    Some(dir) => self.open(&dir, None),
-                    None => notify_info(
-                        "No thread to show the history of",
-                        "Git history shows the repository of the thread this workspace shows, or of its project.",
-                    ),
-                }
-            }
+            UiEvent::Command(command) if command == "open" => match active_repo() {
+                Some(dir) => self.open(&dir, None),
+                None => notify_info(
+                    "No thread to show the history of",
+                    "Git history shows the repository of the thread this workspace shows, or of its project.",
+                ),
+            },
             UiEvent::Action(action) => self.action(&action),
             UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),
             // In the search box: ↩ searches and hands the keyboard back,
@@ -434,11 +433,22 @@ impl Plugin for History {
     fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
         match method {
             "open" => {
-                let dir = args.first().filter(|a| !a.is_empty()).cloned().unwrap_or_else(|| caller.cwd.clone());
-                let dir = if dir.starts_with('/') { dir } else { format!("{}/{dir}", caller.cwd.trim_end_matches('/')) };
+                let dir = args
+                    .first()
+                    .filter(|a| !a.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| caller.cwd.clone());
+                let dir = if dir.starts_with('/') {
+                    dir
+                } else {
+                    format!("{}/{dir}", caller.cwd.trim_end_matches('/'))
+                };
                 let commit = args.get(1).cloned();
                 if commit.as_ref().is_some_and(|c| c.is_empty() || c.starts_with('-')) {
-                    return Err("The commit should be a hash (full or short) or a branch or tag name.".into());
+                    return Err(
+                        "The commit should be a hash (full or short) or a branch or tag name."
+                            .into(),
+                    );
                 }
                 self.open(&dir, commit.clone());
                 Ok(match commit {
@@ -446,7 +456,9 @@ impl Plugin for History {
                     None => format!("Showing the history of {dir}."),
                 })
             }
-            _ => Err(format!("Git history has no method \"{method}\"; it has open [folder] [commit].")),
+            _ => Err(format!(
+                "Git history has no method \"{method}\"; it has open [folder] [commit]."
+            )),
         }
     }
 }
@@ -524,7 +536,8 @@ impl History {
         let repo = self.repos.entry(dir.to_owned()).or_insert_with(|| Repo::new(all));
         if let Some(commit) = commit {
             // A short hash is made full once it's found in the list.
-            let found = repo.commits.iter().find(|c| c.hash.starts_with(&commit)).map(|c| c.hash.clone());
+            let found =
+                repo.commits.iter().find(|c| c.hash.starts_with(&commit)).map(|c| c.hash.clone());
             repo.selected = Some(found.unwrap_or(commit));
             if let Some(ix) = repo.selected_ix() {
                 host::scroll_to_child(&log_list(dir), ix as u32);
@@ -595,7 +608,13 @@ impl History {
         if !repo.details.contains_key(&hash) {
             repo.trim();
             repo.details.insert(hash.clone(), Loaded::Loading);
-            let args = vec!["sh".to_owned(), "-c".to_owned(), git::DETAIL.to_owned(), "sh".to_owned(), hash.clone()];
+            let args = vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                git::DETAIL.to_owned(),
+                "sh".to_owned(),
+                hash.clone(),
+            ];
             let job = Job::Detail { dir: dir.to_owned(), hash: hash.clone() };
             if let Err(err) = self.spawn(args, dir, job)
                 && let Some(repo) = self.repos.get_mut(dir)
@@ -648,7 +667,10 @@ impl History {
                 Ok(id)
             }
             Err(err) => {
-                if matches!(host::capability("process"), CapabilityState::Waiting | CapabilityState::Unasked) {
+                if matches!(
+                    host::capability("process"),
+                    CapabilityState::Waiting | CapabilityState::Unasked
+                ) {
                     self.waiting = true;
                 }
                 Err(err)
@@ -722,7 +744,11 @@ impl History {
                 if let Some(Loaded::Ready(old)) = repo.diffs.get(&key) {
                     self.revs.remove(&old.rev);
                 }
-                let state = if ok { Loaded::Ready(Diff { lines, rev, cut }) } else { Loaded::Failed(git::failure(&out)) };
+                let state = if ok {
+                    Loaded::Ready(Diff { lines, rev, cut })
+                } else {
+                    Loaded::Failed(git::failure(&out))
+                };
                 self.revs.insert(rev, (dir, key.0.clone(), key.1));
                 repo.diffs.insert(key, state);
             }
@@ -948,14 +974,19 @@ impl History {
 
     fn sync_keys(&mut self) {
         if self.keys.is_none() {
-            let keys: Vec<_> = KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-            host::set_view_keys(&keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>());
+            let keys: Vec<_> =
+                KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
+            host::set_view_keys(
+                &keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>(),
+            );
             self.keys = Some(keys);
         }
     }
 
     fn key(&mut self, key: &str) {
-        let Some((name, ..)) = KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key)) else {
+        let Some((name, ..)) =
+            KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key))
+        else {
             return;
         };
         let Some((_, dir)) = self.view.clone() else { return };
@@ -1011,7 +1042,10 @@ fn copy_hash(hash: &str) {
         return;
     }
     host::copy_to_clipboard(hash);
-    notify_info(&format!("Copied {}", git::short(hash)), "The commit's full hash is on the clipboard.");
+    notify_info(
+        &format!("Copied {}", git::short(hash)),
+        "The commit's full hash is on the clipboard.",
+    );
 }
 
 /// The commit list of a repository (one per repository, for `scroll_to_child`).
@@ -1034,8 +1068,16 @@ impl History {
             split("split", Axis::Vertical, self.split.clone()).child(log).child(detail)
         };
         let hints = [
-            format!("{}{} commits", key_label(self.keys_of("prev")), key_label(self.keys_of("next"))),
-            format!("{}{} files", key_label(self.keys_of("prev-file")), key_label(self.keys_of("next-file"))),
+            format!(
+                "{}{} commits",
+                key_label(self.keys_of("prev")),
+                key_label(self.keys_of("next"))
+            ),
+            format!(
+                "{}{} files",
+                key_label(self.keys_of("prev-file")),
+                key_label(self.keys_of("next-file"))
+            ),
             format!("{} parent", key_label(self.keys_of("parent"))),
             format!("{} search", key_label(self.keys_of("search"))),
             format!("{} copy hash", key_label(self.keys_of("copy"))),
@@ -1070,7 +1112,10 @@ impl History {
         } else {
             None
         };
-        let all_tip = format!("Every branch and tag, not just HEAD's history ({})", key_label(self.keys_of("all")));
+        let all_tip = format!(
+            "Every branch and tag, not just HEAD's history ({})",
+            key_label(self.keys_of("all"))
+        );
         div()
             .flex_none()
             .flex_row()
@@ -1124,12 +1169,24 @@ impl History {
 
     fn log_pane(&self, dir: &str, repo: &Repo) -> El {
         let body = if self.waiting {
-            message("Waiting for you to let Git history run git.", Some("The app asked; it only reads the repository."))
+            message(
+                "Waiting for you to let Git history run git.",
+                Some("The app asked; it only reads the repository."),
+            )
         } else if !repo.read {
-            div().p(16.).flex_row().gap(8.).items_center().child(spinner()).child(text("Reading the history…").text_sm().text_color("text-muted"))
+            div()
+                .p(16.)
+                .flex_row()
+                .gap(8.)
+                .items_center()
+                .child(spinner())
+                .child(text("Reading the history…").text_sm().text_color("text-muted"))
         } else if let (Some(err), true) = (&repo.error, repo.commits.is_empty()) {
             if err.contains("not a git repository") {
-                message("Not in a git checkout.", Some(&format!("{dir} isn't in a git repository.")))
+                message(
+                    "Not in a git checkout.",
+                    Some(&format!("{dir} isn't in a git repository.")),
+                )
             } else if err.contains("does not have any commits") {
                 message("No commits yet.", None)
             } else {
@@ -1137,14 +1194,21 @@ impl History {
             }
         } else if repo.commits.is_empty() {
             match repo.query.searching() {
-                true => message("No commits match.", Some("The search looks through commit messages; start with author: for authors.")),
+                true => message(
+                    "No commits match.",
+                    Some(
+                        "The search looks through commit messages; start with author: for authors.",
+                    ),
+                ),
                 false => message("No commits yet.", None),
             }
         } else {
             let selected = repo.selected_ix();
             let generation = repo.generation;
             let mut keys: Vec<String> = (0..repo.commits.len())
-                .map(|ix| format!("{generation}#{ix}{}", if Some(ix) == selected { "*" } else { "" }))
+                .map(|ix| {
+                    format!("{generation}#{ix}{}", if Some(ix) == selected { "*" } else { "" })
+                })
                 .collect();
             if !repo.done {
                 keys.push(format!("more#{generation}#{}", repo.loading.is_some()));
@@ -1177,16 +1241,21 @@ impl History {
                 .on_click(action("more", format!("{dir}|")));
         }
         let selected = key.ends_with('*');
-        let Some(ix) = key.trim_end_matches('*').split_once('#').and_then(|(_, ix)| ix.parse::<usize>().ok()) else {
+        let Some(ix) =
+            key.trim_end_matches('*').split_once('#').and_then(|(_, ix)| ix.parse::<usize>().ok())
+        else {
             return div();
         };
         // Drawing near the end: read the next page.
-        if ix + NEAR_END >= repo.commits.len() && !repo.done && repo.loading.is_none() && !repo.more {
+        if ix + NEAR_END >= repo.commits.len() && !repo.done && repo.loading.is_none() && !repo.more
+        {
             repo.more = true;
             self.kick(0);
         }
         let Some(repo) = self.repos.get(dir) else { return div() };
-        let (Some(commit), Some(row)) = (repo.commits.get(ix), repo.rows.get(ix)) else { return div() };
+        let (Some(commit), Some(row)) = (repo.commits.get(ix), repo.rows.get(ix)) else {
+            return div();
+        };
         let width = view.width * self.split.first().copied().unwrap_or(0.5);
         let roomy = view.width == 0. || width >= 560.;
         let age = host::now().saturating_sub(commit.time);
@@ -1211,9 +1280,19 @@ impl History {
                     .flex_row()
                     .items_center()
                     .gap(4.)
-                    .children(commit.refs.iter().take(3).map(|r| ref_chip(r).shrink(1.).min_w(24.).max_w(140.)))
+                    .children(
+                        commit
+                            .refs
+                            .iter()
+                            .take(3)
+                            .map(|r| ref_chip(r).shrink(1.).min_w(24.).max_w(140.)),
+                    )
                     .when(commit.refs.len() > 3, |d| {
-                        d.child(text(format!("+{}", commit.refs.len() - 3)).text_xs().text_color("text-faint"))
+                        d.child(
+                            text(format!("+{}", commit.refs.len() - 3))
+                                .text_xs()
+                                .text_color("text-faint"),
+                        )
                     })
                     .child(
                         div()
@@ -1226,10 +1305,37 @@ impl History {
                     ),
             )
             .when(roomy, |d| {
-                d.child(div().flex_none().w(110.).truncate().text_xs().text_color("text-muted").child(commit.author.clone()))
+                d.child(
+                    div()
+                        .flex_none()
+                        .w(110.)
+                        .truncate()
+                        .text_xs()
+                        .text_color("text-muted")
+                        .child(commit.author.clone()),
+                )
             })
-            .child(div().flex_none().w(64.).flex_row().justify_end().text_xs().text_color("text-faint").child(when))
-            .when(roomy, |d| d.child(div().flex_none().w(52.).text_xs().mono().text_color("text-faint").child(commit.short().to_owned())))
+            .child(
+                div()
+                    .flex_none()
+                    .w(64.)
+                    .flex_row()
+                    .justify_end()
+                    .text_xs()
+                    .text_color("text-faint")
+                    .child(when),
+            )
+            .when(roomy, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .w(52.)
+                        .text_xs()
+                        .mono()
+                        .text_color("text-faint")
+                        .child(commit.short().to_owned()),
+                )
+            })
     }
 
     fn detail_pane(&self, dir: &str, repo: &Repo) -> El {
@@ -1238,17 +1344,24 @@ impl History {
         };
         let detail = match repo.details.get(hash) {
             Some(Loaded::Ready(detail)) => detail,
-            Some(Loaded::Failed(err)) => return message(&format!("git couldn't show {}.", git::short(hash)), Some(err)),
+            Some(Loaded::Failed(err)) => {
+                return message(&format!("git couldn't show {}.", git::short(hash)), Some(err));
+            }
             _ => return div().p(16.).child(spinner()),
         };
         let picked = repo.picked_file().map(|(_, ix)| ix);
         let mut info = vec![commit_info(dir, detail)];
         info.push(files_heading(detail));
-        info.extend(detail.files.iter().enumerate().map(|(ix, f)| file_row(dir, ix, f, Some(ix) == picked)));
+        info.extend(
+            detail.files.iter().enumerate().map(|(ix, f)| file_row(dir, ix, f, Some(ix) == picked)),
+        );
         let info = div().id(INFO).size_full().scroll_y().flex_col().pb(8.).children(info);
         let diff = match picked {
             Some(ix) => diff_pane(dir, repo.diffs.get(&(hash.to_owned(), ix)), detail, ix),
-            None => message("No files changed.", Some("An empty commit, or a merge that took its first parent as it was.")),
+            None => message(
+                "No files changed.",
+                Some("An empty commit, or a merge that took its first parent as it was."),
+            ),
         };
         split("detail-split", Axis::Vertical, self.detail_split.clone()).child(info).child(diff)
     }
@@ -1276,11 +1389,25 @@ fn diff_pane(dir: &str, diff: Option<&Loaded<Diff>>, detail: &Detail, ix: usize)
                 .items_baseline()
                 .gap(6.)
                 .child(text(name.to_owned()).text_sm().medium().text_color("text"))
-                .child(div().min_w_0().truncate().text_xs().text_color("text-faint").child(folder.to_owned())),
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color("text-faint")
+                        .child(folder.to_owned()),
+                ),
         )
         .child(counts(file))
-        .child(text(format!("{} of {}", ix + 1, detail.files.len())).text_xs().text_color("text-faint"))
-        .child(arrow_button("↑", "Previous file ([)").on_click(action("step-file", format!("{dir}|-1"))))
+        .child(
+            text(format!("{} of {}", ix + 1, detail.files.len()))
+                .text_xs()
+                .text_color("text-faint"),
+        )
+        .child(
+            arrow_button("↑", "Previous file ([)")
+                .on_click(action("step-file", format!("{dir}|-1"))),
+        )
         .child(arrow_button("↓", "Next file (])").on_click(action("step-file", format!("{dir}|1"))))
         .when(file.status != 'D', |d| {
             d.child(
@@ -1291,14 +1418,23 @@ fn diff_pane(dir: &str, diff: Option<&Loaded<Diff>>, detail: &Detail, ix: usize)
         });
     let body = match diff {
         Some(Loaded::Ready(diff)) if !diff.lines.is_empty() => {
-            let keys: Vec<String> = (0..diff.lines.len()).map(|i| format!("{}#{i}", diff.rev)).collect();
+            let keys: Vec<String> =
+                (0..diff.lines.len()).map(|i| format!("{}#{i}", diff.rev)).collect();
             div()
                 .size_full()
                 .flex_col()
-                .child(div().flex_1().min_h_0().child(list(format!("diff:{}", diff.rev), keys, false)))
-                .when(diff.cut, |d| d.child(message("The diff is too long to show all of it.", None)))
+                .child(div().flex_1().min_h_0().child(list(
+                    format!("diff:{}", diff.rev),
+                    keys,
+                    false,
+                )))
+                .when(diff.cut, |d| {
+                    d.child(message("The diff is too long to show all of it.", None))
+                })
         }
-        Some(Loaded::Ready(_)) => message("No differences in the text.", Some("Only the file's mode or name changed.")),
+        Some(Loaded::Ready(_)) => {
+            message("No differences in the text.", Some("Only the file's mode or name changed."))
+        }
         Some(Loaded::Failed(err)) => message("git didn't answer.", Some(err)),
         _ => div().p(16.).child(spinner()),
     };
@@ -1307,14 +1443,8 @@ fn diff_pane(dir: &str, diff: Option<&Loaded<Diff>>, detail: &Detail, ix: usize)
 
 /// The commit's subject, names, author, hashes and message.
 fn commit_info(dir: &str, d: &Detail) -> El {
-    let hash = div()
-        .flex_row()
-        .items_center()
-        .gap(6.)
-        .text_xs()
-        .mono()
-        .text_color("text-faint")
-        .child(
+    let hash =
+        div().flex_row().items_center().gap(6.).text_xs().mono().text_color("text-faint").child(
             div()
                 .text_color("text-muted")
                 .hover(|s| s.text_color("text"))
@@ -1353,7 +1483,9 @@ fn commit_info(dir: &str, d: &Detail) -> El {
         .border_b(1.)
         .border_color("border")
         .child(sel_text(d.subject.clone()).text_base().semibold().text_color("text"))
-        .when(!d.refs.is_empty(), |el| el.child(div().flex_row().flex_wrap().gap(4.).children(d.refs.iter().map(ref_chip))))
+        .when(!d.refs.is_empty(), |el| {
+            el.child(div().flex_row().flex_wrap().gap(4.).children(d.refs.iter().map(ref_chip)))
+        })
         .child(
             div()
                 .flex_row()
@@ -1369,7 +1501,9 @@ fn commit_info(dir: &str, d: &Detail) -> El {
         .child(hash)
         .when_some(parents, El::child)
         .when(!d.body.is_empty(), |el| {
-            el.child(sel_text(d.body.clone()).pt(4.).text_sm().line_height(1.5).text_color("text-muted"))
+            el.child(
+                sel_text(d.body.clone()).pt(4.).text_sm().line_height(1.5).text_color("text-muted"),
+            )
         })
 }
 
@@ -1420,11 +1554,19 @@ fn file_row(dir: &str, ix: usize, file: &FileChange, selected: bool) -> El {
                 .flex_row()
                 .items_baseline()
                 .gap(6.)
-                .child(div().flex_none().text_sm().text_color(if file.status == 'D' { "text-faint" } else { "text" }).child(name.to_owned()))
-                .child(div().min_w_0().truncate().text_xs().text_color("text-faint").child(match &file.from {
-                    Some(from) => format!("{folder}  ← {from}"),
-                    None => folder.to_owned(),
-                })),
+                .child(
+                    div()
+                        .flex_none()
+                        .text_sm()
+                        .text_color(if file.status == 'D' { "text-faint" } else { "text" })
+                        .child(name.to_owned()),
+                )
+                .child(div().min_w_0().truncate().text_xs().text_color("text-faint").child(
+                    match &file.from {
+                        Some(from) => format!("{folder}  ← {from}"),
+                        None => folder.to_owned(),
+                    },
+                )),
         )
         .child(counts(file))
 }
@@ -1441,14 +1583,26 @@ fn graph_cell(row: &Row, widest: usize, merge: bool) -> El {
             continue;
         }
         let (from, to) = (other.min(row.lane), other.max(row.lane));
-        cell = cell.child(div().absolute().left(x(from)).top(mid - 1.).w(x(to) - x(from)).h(2.).bg(lane_color(other)));
+        cell = cell.child(
+            div()
+                .absolute()
+                .left(x(from))
+                .top(mid - 1.)
+                .w(x(to) - x(from))
+                .h(2.)
+                .bg(lane_color(other)),
+        );
     }
     for (lane, &(up, down)) in row.cells.iter().enumerate().take(MAX_LANES) {
         if up {
-            cell = cell.child(div().absolute().left(x(lane) - 1.).top(0.).w(2.).h(mid).bg(lane_color(lane)));
+            cell = cell.child(
+                div().absolute().left(x(lane) - 1.).top(0.).w(2.).h(mid).bg(lane_color(lane)),
+            );
         }
         if down {
-            cell = cell.child(div().absolute().left(x(lane) - 1.).top(mid).w(2.).h(mid).bg(lane_color(lane)));
+            cell = cell.child(
+                div().absolute().left(x(lane) - 1.).top(mid).w(2.).h(mid).bg(lane_color(lane)),
+            );
         }
     }
     if row.lane < MAX_LANES {
@@ -1467,9 +1621,13 @@ fn lane_color(lane: usize) -> String {
 
 fn ref_chip(r: &RefName) -> El {
     let (label, fg, bg, tip) = match r {
-        RefName::Branch(name, true) => (name.clone(), "accent", faded("accent", 0.2), "The branch HEAD is on"),
+        RefName::Branch(name, true) => {
+            (name.clone(), "accent", faded("accent", 0.2), "The branch HEAD is on")
+        }
         RefName::Branch(name, false) => (name.clone(), "accent", faded("accent", 0.1), "A branch"),
-        RefName::Remote(name) => (name.clone(), "text-muted", faded("text-muted", 0.12), "A remote's branch"),
+        RefName::Remote(name) => {
+            (name.clone(), "text-muted", faded("text-muted", 0.12), "A remote's branch")
+        }
         RefName::Tag(name) => (name.clone(), "warning", faded("warning", 0.15), "A tag"),
         RefName::Head => ("HEAD".into(), "accent", faded("accent", 0.2), "HEAD, detached"),
     };
@@ -1528,14 +1686,22 @@ fn diff_row(line: &DiffLine) -> El {
         LineKind::Hunk => (Some("surface"), "", "text-faint"),
         LineKind::Note => (None, "", "text-faint"),
     };
-    let row = div().w_full().flex_row().items_start().text_xs().mono().when_some(bg, |d, bg| d.bg(bg));
+    let row =
+        div().w_full().flex_row().items_start().text_xs().mono().when_some(bg, |d, bg| d.bg(bg));
     match line.kind {
-        LineKind::Hunk | LineKind::Note => row.py(2.).child(div().px(12.).min_w_0().truncate().text_color(color).child(line.text.clone())),
-        _ => row
-            .child(number(line.old))
-            .child(number(line.new))
-            .child(div().flex_none().w(14.).text_color("text-faint").child(sign))
-            .child(div().flex_1().min_w_0().pr(12.).text_color(color).child(if line.text.is_empty() { " ".to_owned() } else { line.text.clone() })),
+        LineKind::Hunk | LineKind::Note => row
+            .py(2.)
+            .child(div().px(12.).min_w_0().truncate().text_color(color).child(line.text.clone())),
+        _ => {
+            row.child(number(line.old))
+                .child(number(line.new))
+                .child(div().flex_none().w(14.).text_color("text-faint").child(sign))
+                .child(
+                    div().flex_1().min_w_0().pr(12.).text_color(color).child(
+                        if line.text.is_empty() { " ".to_owned() } else { line.text.clone() },
+                    ),
+                )
+        }
     }
 }
 
@@ -1588,7 +1754,9 @@ fn message(title: &str, detail: Option<&str>) -> El {
         .flex_col()
         .gap(6.)
         .child(text(title.to_owned()).text_sm().text_color("text-muted"))
-        .when_some(detail, |d, detail| d.child(text(detail.to_owned()).text_xs().text_color("text-faint")))
+        .when_some(detail, |d, detail| {
+            d.child(text(detail.to_owned()).text_xs().text_color("text-faint"))
+        })
 }
 
 /// ("src/plugins", "view.rs").

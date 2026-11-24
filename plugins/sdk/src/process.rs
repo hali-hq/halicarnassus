@@ -161,11 +161,7 @@ impl Output {
 
     /// Continue from `offset` (e.g. one saved before a hot reload).
     pub fn from_offset(id: &str, offset: u64) -> Self {
-        Output {
-            id: id.into(),
-            offset,
-            ..Default::default()
-        }
+        Output { id: id.into(), offset, ..Default::default() }
     }
 
     /// Every new byte since the last read.
@@ -212,10 +208,7 @@ const MAX_LINE: usize = 64 << 20;
 impl Lines {
     /// Continue from `offset`, the start of a line.
     pub fn from_offset(id: &str, offset: u64) -> Self {
-        Lines {
-            out: Output::from_offset(id, offset),
-            partial: Vec::new(),
-        }
+        Lines { out: Output::from_offset(id, offset), partial: Vec::new() }
     }
 
     /// Where the unfinished line starts (everything before it has been read).
@@ -241,10 +234,7 @@ impl Lines {
         };
         let rest = self.partial.split_off(end + 1);
         let done = std::mem::replace(&mut self.partial, rest);
-        String::from_utf8_lossy(&done)
-            .lines()
-            .map(str::to_owned)
-            .collect()
+        String::from_utf8_lossy(&done).lines().map(str::to_owned).collect()
     }
 }
 

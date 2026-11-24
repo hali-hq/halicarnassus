@@ -28,8 +28,7 @@ impl<V> ByNode<V> {
                 ids.insert(id, value);
             }
             None => {
-                self.0
-                    .insert(plugin.to_owned(), HashMap::from([(id, value)]));
+                self.0.insert(plugin.to_owned(), HashMap::from([(id, value)]));
             }
         }
     }
@@ -83,9 +82,7 @@ mod tests {
         assert!(kept.0.is_empty(), "a plugin with nothing kept is forgotten");
         kept.insert("hal.files", "a".into(), 1);
         assert_eq!(
-            kept.iter()
-                .map(|(p, id, v)| (p.as_str(), id.as_str(), *v))
-                .collect::<Vec<_>>(),
+            kept.iter().map(|(p, id, v)| (p.as_str(), id.as_str(), *v)).collect::<Vec<_>>(),
             [("hal.files", "a", 1)]
         );
     }

@@ -28,8 +28,15 @@ pub fn app_path() -> PathBuf {
 /// What goes into the app's binary and bundle, relative to the source tree: a
 /// change to any of these needs a rebuild and a restart to take effect. The
 /// built-in plugins aren't here: the app rebuilds and hot-swaps them itself.
-const HOST_PATHS: &[&str] =
-    &["src", "build.rs", "Cargo.toml", "Cargo.lock", "assets", "plugins/sdk/wit", "scripts/bundle.sh"];
+const HOST_PATHS: &[&str] = &[
+    "src",
+    "build.rs",
+    "Cargo.toml",
+    "Cargo.lock",
+    "assets",
+    "plugins/sdk/wit",
+    "scripts/bundle.sh",
+];
 
 /// The source tree this copy was built from and builds its plugins from, if any.
 fn source_repo() -> Option<PathBuf> {
@@ -64,7 +71,8 @@ pub async fn describe(cx: &mut AsyncApp) -> String {
         None => "not built from a source tree here (an app update replaces it)".to_owned(),
     };
     let app = app_path();
-    let plugins = manager::builtin_root().map_or("(none found)".into(), |p| p.display().to_string());
+    let plugins =
+        manager::builtin_root().map_or("(none found)".into(), |p| p.display().to_string());
     format!(
         "Halicarnassus {VERSION} ({})\n\
          app:       {}\n\
@@ -134,7 +142,9 @@ fn host_summary(commit: &str, dirty: bool, changed: &[&str]) -> String {
     } else {
         commit.to_owned()
     };
-    format!("behind its source tree ({count} changed since {since}: {files}): rebuild and restart to apply")
+    format!(
+        "behind its source tree ({count} changed since {since}: {files}): rebuild and restart to apply"
+    )
 }
 
 /// Appended to every thread's system prompt. Keep it short: every thread pays
@@ -185,12 +195,18 @@ mod tests {
     fn behind_lists_a_few_files() {
         let s = host_summary("abc", false, &["src/a.rs", "src/b.rs", "Cargo.lock", "build.rs"]);
         assert!(s.starts_with("behind its source tree"), "{s}");
-        assert!(s.contains("4 host files changed since abc: src/a.rs, src/b.rs, Cargo.lock and 1 more"), "{s}");
+        assert!(
+            s.contains("4 host files changed since abc: src/a.rs, src/b.rs, Cargo.lock and 1 more"),
+            "{s}"
+        );
     }
 
     #[test]
     fn dirty_build_is_hedged() {
         let s = host_summary("abc", true, &["src/a.rs"]);
-        assert!(s.contains("1 host file changed since abc (it was built with uncommitted changes"), "{s}");
+        assert!(
+            s.contains("1 host file changed since abc (it was built with uncommitted changes"),
+            "{s}"
+        );
     }
 }

@@ -75,10 +75,17 @@ fn write_plugin_skills(dir: &Path, cx: &App) {
                 .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
                 .collect();
             if name.is_empty() || name == "ui-plugins" || wanted.iter().any(|(n, _)| *n == name) {
-                plugin_log!(manifest.id, "[skill] {}: skipping skill {:?} (empty or taken)", manifest.id, skill.name);
+                plugin_log!(
+                    manifest.id,
+                    "[skill] {}: skipping skill {:?} (empty or taken)",
+                    manifest.id,
+                    skill.name
+                );
                 continue;
             }
-            let scope = root.as_ref().map_or_else(String::new, |root| format!("Only for work in {}. ", root.display()));
+            let scope = root
+                .as_ref()
+                .map_or_else(String::new, |root| format!("Only for work in {}. ", root.display()));
             let description = format!("{scope}{}", skill.description.trim()).replace('\n', " ");
             let markdown = format!(
                 "---\nname: {name}\ndescription: {}\n---\n\n<!-- From the {} plugin's manifest; the app \
@@ -201,9 +208,7 @@ pub fn mcp_config(thread: &str) -> String {
 
 fn quote(path: &Path) -> String {
     let s = path.display().to_string();
-    if s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || "/._-+=:".contains(c))
-    {
+    if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+=:".contains(c)) {
         s
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
@@ -234,7 +239,8 @@ fn skill_markdown(cx: &App) -> String {
         )
     };
     let socket = cli::socket_path().display().to_string();
-    let app = std::env::current_exe().map_or_else(|_| "<the app's binary>".into(), |exe| quote(&exe));
+    let app =
+        std::env::current_exe().map_or_else(|_| "<the app's binary>".into(), |exe| quote(&exe));
     format!(
         r#"---
 name: ui-plugins
@@ -749,7 +755,9 @@ mod tests {
         for command in ["restart", "build", "ui", "click", "keys", "status", "views"] {
             assert!(has(command), "{command} should be pre-approved");
         }
-        for command in ["grant", "revoke", "reset", "merge", "place", "layout", "new", "customize", "open"] {
+        for command in
+            ["grant", "revoke", "reset", "merge", "place", "layout", "new", "customize", "open"]
+        {
             assert!(!has(command), "{command} must still ask");
         }
         assert!(rules.iter().all(|r| r.starts_with("Bash(") && r.contains(&quote(&cli_path()))));
@@ -757,7 +765,8 @@ mod tests {
 
     #[test]
     fn sessions_get_the_tool_hook_and_rules_for_hal_commands_cover_the_cli() {
-        let rules = PermissionRules { deny: vec!["hal(thread send)".into()], ..PermissionRules::default() };
+        let rules =
+            PermissionRules { deny: vec!["hal(thread send)".into()], ..PermissionRules::default() };
         let settings: serde_json::Value = serde_json::from_str(&session_settings(&rules)).unwrap();
         let hooks = settings["hooks"]["PreToolUse"].as_array().unwrap();
         let tool = hooks.iter().find(|h| h["matcher"] == hal_rules::TOOL).unwrap();

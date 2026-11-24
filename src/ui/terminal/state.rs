@@ -61,10 +61,7 @@ pub struct TermState {
 impl TermState {
     pub fn new(size: TermSize) -> Self {
         let events = Listener::default();
-        let config = Config {
-            scrolling_history: 10_000,
-            ..Config::default()
-        };
+        let config = Config { scrolling_history: 10_000, ..Config::default() };
         TermState {
             term: Term::new(config, &size, events.clone()),
             parser: Processor::new(),
@@ -130,10 +127,7 @@ impl TermState {
 
     /// Resize the grid (reflowing lines). Returns whether the size changed.
     pub fn resize(&mut self, size: TermSize) -> bool {
-        let size = TermSize {
-            rows: size.rows.max(1),
-            cols: size.cols.max(2),
-        };
+        let size = TermSize { rows: size.rows.max(1), cols: size.cols.max(2) };
         if size == self.size {
             return false;
         }
@@ -153,9 +147,7 @@ impl TermState {
                 let mut row = String::new();
                 for col in 0..self.size.cols as usize {
                     let cell = &grid[Point::new(Line(line), Column(col))];
-                    if cell
-                        .flags
-                        .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER)
+                    if cell.flags.contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER)
                     {
                         continue;
                     }

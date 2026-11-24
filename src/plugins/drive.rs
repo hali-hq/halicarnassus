@@ -77,9 +77,7 @@ fn targets(trees: &[Rc<Tree>], with_text: bool) -> Vec<Target> {
 fn walk(nodes: &[t::Node], ix: usize, with_text: bool, out: &mut Vec<Target>) {
     let Some(node) = nodes.get(ix) else { return };
     match &node.kind {
-        t::NodeKind::TextInput(spec) => out.push(Target::Input {
-            id: spec.id.clone(),
-        }),
+        t::NodeKind::TextInput(spec) => out.push(Target::Input { id: spec.id.clone() }),
         t::NodeKind::Text(spec) if with_text => out.push(Target::Text(spec.content.clone())),
         t::NodeKind::Markdown(md) if with_text => out.push(Target::Text(md.clone())),
         t::NodeKind::FileView(spec) => out.push(Target::FileView(spec.file)),
@@ -88,13 +86,12 @@ fn walk(nodes: &[t::Node], ix: usize, with_text: bool, out: &mut Vec<Target>) {
     for handler in &node.on {
         match handler.event {
             // `hal click` fires the action itself, so a ⌘-click is one more target.
-            t::EventKind::Click | t::EventKind::CmdClick => out.push(Target::Click {
-                action: handler.action.clone(),
-                label: label(nodes, ix),
-            }),
-            t::EventKind::ClickOutside => out.push(Target::Outside {
-                action: handler.action.clone(),
-            }),
+            t::EventKind::Click | t::EventKind::CmdClick => {
+                out.push(Target::Click { action: handler.action.clone(), label: label(nodes, ix) })
+            }
+            t::EventKind::ClickOutside => {
+                out.push(Target::Outside { action: handler.action.clone() })
+            }
             _ => {}
         }
     }
@@ -231,7 +228,9 @@ fn file_view_lines(
         return vec![format!("  file   {handle}  (not drawn yet)")];
     };
     let focused = match (window, crate::ui::file_view::focus_handle(plugin, handle, cx)) {
-        (Some(window), Some(focus)) => window.update(cx, |_, window, _| focus.is_focused(window)).unwrap_or(false),
+        (Some(window), Some(focus)) => {
+            window.update(cx, |_, window, _| focus.is_focused(window)).unwrap_or(false)
+        }
         _ => false,
     };
     let mut lines = vec![format!(
@@ -271,10 +270,7 @@ pub fn click(action: &str, plugin: Option<&str>, cx: &mut App) -> Result<String,
             };
             if a == action {
                 exact.push((view.clone(), a, label));
-            } else if a
-                .strip_prefix(action)
-                .is_some_and(|rest| rest.starts_with(':'))
-            {
+            } else if a.strip_prefix(action).is_some_and(|rest| rest.starts_with(':')) {
                 prefix.push((view.clone(), a, label));
             } else if a.contains(action) {
                 partial.push((view.clone(), a, label));
@@ -283,10 +279,8 @@ pub fn click(action: &str, plugin: Option<&str>, cx: &mut App) -> Result<String,
     }
     // The same action can appear more than once (e.g. a row and its button); one
     // fire is what a click does.
-    let candidates = [exact, prefix, partial]
-        .into_iter()
-        .find(|c| !c.is_empty())
-        .unwrap_or_default();
+    let candidates =
+        [exact, prefix, partial].into_iter().find(|c| !c.is_empty()).unwrap_or_default();
     let mut distinct: Vec<&(Entity<PluginView>, String, String)> = Vec::new();
     for c in &candidates {
         if !distinct.iter().any(|d| d.0 == c.0 && d.1 == c.1) {
@@ -311,10 +305,7 @@ pub fn click(action: &str, plugin: Option<&str>, cx: &mut App) -> Result<String,
                 .iter()
                 .map(|(v, a, label)| format!("  {a:<36} {label}  ({})", view_name(v.read(cx))))
                 .collect();
-            Err(format!(
-                "`{action}` matches several actions; pick one:\n{}",
-                list.join("\n")
-            ))
+            Err(format!("`{action}` matches several actions; pick one:\n{}", list.join("\n")))
         }
     }
 }
@@ -335,10 +326,7 @@ pub fn keys(spec: &str, cx: &mut App) -> Result<String, String> {
             }
         })
         .map_err(|e| format!("The window is gone: {e}"))?;
-    Ok(format!(
-        "Sent {count} keystroke{}.",
-        if count == 1 { "" } else { "s" }
-    ))
+    Ok(format!("Sent {count} keystroke{}.", if count == 1 { "" } else { "s" }))
 }
 
 /// `hal modifiers <spec>`: hold modifier keys, as a real modifiers-changed
@@ -353,17 +341,24 @@ pub fn modifiers(spec: &str, cx: &mut App) -> Result<String, String> {
             "shift" => modifiers.shift = true,
             "cmd" | "command" | "platform" => modifiers.platform = true,
             "fn" | "function" => modifiers.function = true,
-            other => return Err(format!("`{other}` isn't a modifier (ctrl, alt, shift, cmd, fn).")),
+            other => {
+                return Err(format!("`{other}` isn't a modifier (ctrl, alt, shift, cmd, fn)."));
+            }
         }
     }
     let window = any_window(cx).ok_or("There's no window to send it to.")?;
-    let event = PlatformInput::ModifiersChanged(ModifiersChangedEvent { modifiers, ..Default::default() });
+    let event =
+        PlatformInput::ModifiersChanged(ModifiersChangedEvent { modifiers, ..Default::default() });
     window
         .update(cx, |_, window, cx| {
             window.dispatch_event(event, cx);
         })
         .map_err(|e| format!("The window is gone: {e}"))?;
-    Ok(if modifiers.modified() { format!("Holding {spec}.") } else { "Released the modifiers.".into() })
+    Ok(if modifiers.modified() {
+        format!("Holding {spec}.")
+    } else {
+        "Released the modifiers.".into()
+    })
 }
 
 /// `hal input <plugin> <input-id> <text>`: replace an input's text (the plugin
@@ -394,8 +389,19 @@ fn no_input(plugin: &str, id: &str) -> String {
 /// hit testing, so it exercises what a real mouse does: focus, clicks that
 /// need the press and release on the same element, drags and drops. Keys
 /// `hal modifiers` holds are held for it too.
-pub fn mouse(kind: &str, x: f32, y: f32, pressed: bool, cmd: bool, right: bool, cx: &mut App) -> Result<String, String> {
-    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px};
+pub fn mouse(
+    kind: &str,
+    x: f32,
+    y: f32,
+    pressed: bool,
+    cmd: bool,
+    right: bool,
+    cx: &mut App,
+) -> Result<String, String> {
+    use gpui::{
+        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point,
+        px,
+    };
     let window = any_window(cx).ok_or("There's no window to send it to.")?;
     let position = point(px(x), px(y));
     // What `hal modifiers` holds comes along, as with a real mouse.
@@ -410,7 +416,9 @@ pub fn mouse(kind: &str, x: f32, y: f32, pressed: bool, cmd: bool, right: bool, 
             click_count: 1,
             first_mouse: false,
         }),
-        "up" => PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 }),
+        "up" => {
+            PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 })
+        }
         "move" => PlatformInput::MouseMove(MouseMoveEvent {
             position,
             pressed_button: pressed.then_some(MouseButton::Left),

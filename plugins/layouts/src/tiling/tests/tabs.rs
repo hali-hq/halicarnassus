@@ -77,12 +77,20 @@ fn hidden_tabs_can_go_without_touching_the_shown_one() {
 #[test]
 fn closing_a_reference_closes_its_tabs_first() {
     let mut t = Tiling::default();
-    *t.root.pane_mut(3).unwrap() = { let mut p = tabbed(&["thread:a", "terminal:c"], 0); p.id = 3; p };
+    *t.root.pane_mut(3).unwrap() = {
+        let mut p = tabbed(&["thread:a", "terminal:c"], 0);
+        p.id = 3;
+        p
+    };
     // Only the sidebar and this pane: its tab goes, the pane stays.
     assert!(t.close_reference("terminal:c"));
     assert_eq!(t.root.pane(3).unwrap().tab_shows(), ["thread:a"]);
     // The shown tab goes too, quietly (no host calls), and the next one shows.
-    *t.root.pane_mut(3).unwrap() = { let mut p = tabbed(&["thread:a", "terminal:c", "file:/d"], 1); p.id = 3; p };
+    *t.root.pane_mut(3).unwrap() = {
+        let mut p = tabbed(&["thread:a", "terminal:c", "file:/d"], 1);
+        p.id = 3;
+        p
+    };
     assert!(t.close_reference("terminal:c"));
     let p = t.root.pane(3).unwrap();
     assert_eq!((p.tab_shows(), p.show.as_str()), (vec!["thread:a", "file:/d"], "file:/d"));
@@ -138,7 +146,11 @@ fn named_tabs_round_trip_and_reopen_with_their_names() {
 #[test]
 fn a_tab_menu_follows_its_tab_and_renames_it() {
     let mut t = Tiling::default();
-    *t.root.pane_mut(3).unwrap() = { let mut p = tabbed(&["a", "b", "c"], 0); p.id = 3; p };
+    *t.root.pane_mut(3).unwrap() = {
+        let mut p = tabbed(&["a", "b", "c"], 0);
+        p.id = 3;
+        p
+    };
     t.tab_menu = Some(TabMenu { pane: 3, ix: 1, show: "b".into(), picked: None });
     assert_eq!(t.tab_menu_target(), Some((3, 1)));
     // Its tab moved while the menu was open: the menu goes with it.

@@ -24,11 +24,12 @@ pub fn pretty_keys(keys: &str) -> String {
             };
             // In the order macOS shows them: ⌃⌥⇧⌘.
             let mods: Vec<&str> = mods.split('-').filter(|m| !m.is_empty()).collect();
-            let mut out: String = [("fn", "fn "), ("ctrl", "⌃"), ("alt", "⌥"), ("shift", "⇧"), ("cmd", "⌘")]
-                .iter()
-                .filter(|(name, _)| mods.contains(name))
-                .map(|(_, symbol)| *symbol)
-                .collect();
+            let mut out: String =
+                [("fn", "fn "), ("ctrl", "⌃"), ("alt", "⌥"), ("shift", "⇧"), ("cmd", "⌘")]
+                    .iter()
+                    .filter(|(name, _)| mods.contains(name))
+                    .map(|(_, symbol)| *symbol)
+                    .collect();
             out.push_str(&match key {
                 "escape" => "Esc".to_owned(),
                 "enter" => "↩".to_owned(),
@@ -247,6 +248,9 @@ mod tests {
             thread("asking", Idle, true, 3 * LIVE_FOR_SECS),
             thread("fresh", Idle, false, LIVE_FOR_SECS - 1),
         ];
-        assert_eq!(live_threads(&threads, now), ["thread:new", "thread:fresh", "thread:working", "thread:asking"]);
+        assert_eq!(
+            live_threads(&threads, now),
+            ["thread:new", "thread:fresh", "thread:working", "thread:asking"]
+        );
     }
 }

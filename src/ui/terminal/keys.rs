@@ -12,7 +12,11 @@ use gpui::Keystroke;
 
 /// The bytes for `keystroke`, or `None` if it isn't a terminal key (plain
 /// text, ⌘ shortcuts, unbound ctrl combinations like the app's ctrl-`).
-pub fn to_esc(keystroke: &Keystroke, mode: TermMode, option_as_meta: bool) -> Option<Cow<'static, str>> {
+pub fn to_esc(
+    keystroke: &Keystroke,
+    mode: TermMode,
+    option_as_meta: bool,
+) -> Option<Cow<'static, str>> {
     let m = &keystroke.modifiers;
     if m.platform {
         return None;
@@ -180,7 +184,8 @@ mod tests {
     use super::*;
 
     fn esc(keys: &str, mode: TermMode) -> Option<String> {
-        let ks = Keystroke::parse_with_os(keys, gpui::OperatingSystem::Mac).unwrap_or_else(|_| panic!("bad keystroke {keys}"));
+        let ks = Keystroke::parse_with_os(keys, gpui::OperatingSystem::Mac)
+            .unwrap_or_else(|_| panic!("bad keystroke {keys}"));
         to_esc(&ks, mode, true).map(|s| s.into_owned())
     }
 
@@ -221,14 +226,19 @@ mod tests {
 
     #[test]
     fn cursor_keys_follow_app_cursor_mode() {
-        for (key, letter) in [("up", 'A'), ("down", 'B'), ("right", 'C'), ("left", 'D'), ("home", 'H'), ("end", 'F')] {
+        for (key, letter) in
+            [("up", 'A'), ("down", 'B'), ("right", 'C'), ("left", 'D'), ("home", 'H'), ("end", 'F')]
+        {
             assert_eq!(n(key), Some(format!("\x1b[{letter}")));
             assert_eq!(esc(key, TermMode::APP_CURSOR), Some(format!("\x1bO{letter}")));
             assert_eq!(n(&format!("shift-{key}")), Some(format!("\x1b[1;2{letter}")));
             assert_eq!(n(&format!("alt-{key}")), Some(format!("\x1b[1;3{letter}")));
             assert_eq!(n(&format!("ctrl-{key}")), Some(format!("\x1b[1;5{letter}")));
             // Modified keys ignore app cursor mode.
-            assert_eq!(esc(&format!("ctrl-shift-{key}"), TermMode::APP_CURSOR), Some(format!("\x1b[1;6{letter}")));
+            assert_eq!(
+                esc(&format!("ctrl-shift-{key}"), TermMode::APP_CURSOR),
+                Some(format!("\x1b[1;6{letter}"))
+            );
         }
     }
 

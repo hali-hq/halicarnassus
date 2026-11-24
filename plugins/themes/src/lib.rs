@@ -41,28 +41,36 @@ const THEMES: &[Theme] = &[
         name: "Dark",
         description: "Neutral zinc surfaces with a sand accent",
         tokens: &[],
-        preview: [0x0e0e10ff, 0x131315ff, 0x18181bff, 0x26262bff, 0xe7e7eaff, 0xa1a1aaff, 0xd8bc8cff],
+        preview: [
+            0x0e0e10ff, 0x131315ff, 0x18181bff, 0x26262bff, 0xe7e7eaff, 0xa1a1aaff, 0xd8bc8cff,
+        ],
     },
     Theme {
         id: "light",
         name: "Light",
         description: "Warm parchment and cream, easy on the eyes, with darker accents",
         tokens: LIGHT,
-        preview: [0xf6f1e4ff, 0xede6d6ff, 0xebe4d3ff, 0xdbd2bdff, 0x2e2a22ff, 0x5f584bff, 0x8b6b3dff],
+        preview: [
+            0xf6f1e4ff, 0xede6d6ff, 0xebe4d3ff, 0xdbd2bdff, 0x2e2a22ff, 0x5f584bff, 0x8b6b3dff,
+        ],
     },
     Theme {
         id: "oled",
         name: "OLED Black",
         description: "Pure black backgrounds, so OLED screens switch pixels off",
         tokens: OLED,
-        preview: [0x000000ff, 0x000000ff, 0x0b0b0cff, 0x1f1f23ff, 0xe7e7eaff, 0xa1a1aaff, 0xd8bc8cff],
+        preview: [
+            0x000000ff, 0x000000ff, 0x0b0b0cff, 0x1f1f23ff, 0xe7e7eaff, 0xa1a1aaff, 0xd8bc8cff,
+        ],
     },
     Theme {
         id: "glass",
         name: "Glass",
         description: "See-through frosted panels over your blurred desktop",
         tokens: GLASS,
-        preview: [0x2a2d3aff, 0x23252fff, 0x343744ff, 0x4a4d5cff, 0xf2f2f5ff, 0xb4b6c2ff, 0xdfc69aff],
+        preview: [
+            0x2a2d3aff, 0x23252fff, 0x343744ff, 0x4a4d5cff, 0xf2f2f5ff, 0xb4b6c2ff, 0xdfc69aff,
+        ],
     },
 ];
 
@@ -188,15 +196,18 @@ impl Themes {
             level = GLASS_SEE_THROUGH;
         }
         let alpha = SEE_THROUGH[level].1 as u32;
-        let mut tokens: Vec<(String, u32)> = theme.tokens.iter().map(|&(t, rgba)| (t.to_owned(), rgba)).collect();
+        let mut tokens: Vec<(String, u32)> =
+            theme.tokens.iter().map(|&(t, rgba)| (t.to_owned(), rgba)).collect();
         if level > 0 {
             // The panes go see-through: the background at the level's opacity,
             // the sidebar a lighter tint over it (it's drawn on top). Glass's
             // sidebar is a tint already.
             let base = |token: &str| {
-                tokens.iter().find(|(t, _)| t == token).map(|(_, v)| *v).or_else(|| {
-                    DARK_PANES.iter().find(|(t, _)| *t == token).map(|(_, v)| *v)
-                })
+                tokens
+                    .iter()
+                    .find(|(t, _)| t == token)
+                    .map(|(_, v)| *v)
+                    .or_else(|| DARK_PANES.iter().find(|(t, _)| *t == token).map(|(_, v)| *v))
             };
             let mut set = vec![];
             if let Some(bg) = base("app-bg") {
@@ -236,8 +247,15 @@ impl Themes {
             .gap(10.)
             .child(div().w(84.).child(text(label.to_owned()).text_xs().text_color("text-muted")))
             .child(
-                div().flex_row().p(2.).gap(2.).rounded(8.).bg("surface").border(1.).border_color("border").children(
-                    names.iter().enumerate().map(|(ix, name)| {
+                div()
+                    .flex_row()
+                    .p(2.)
+                    .gap(2.)
+                    .rounded(8.)
+                    .bg("surface")
+                    .border(1.)
+                    .border_color("border")
+                    .children(names.iter().enumerate().map(|(ix, name)| {
                         let selected = ix == on;
                         div()
                             .px(10.)
@@ -250,8 +268,7 @@ impl Themes {
                             .when(!selected, |d| d.hover(|s| s.bg("surface-hover")))
                             .on_click(action(act, ix))
                             .child(name.to_string())
-                    }),
-                ),
+                    })),
             )
     }
 
@@ -288,25 +305,19 @@ impl Themes {
                     .child(line(10., muted.clone())),
             )
             .child(
-                div()
-                    .grow(1.)
-                    .p(6.)
-                    .gap(4.)
-                    .child(line(40., fg))
-                    .child(line(28., muted))
-                    .child(
-                        div()
-                            .flex_row()
-                            .items_center()
-                            .gap(4.)
-                            .p(3.)
-                            .rounded(3.)
-                            .bg(surface)
-                            .border(1.)
-                            .border_color(border)
-                            .child(div().grow(1.).h(3.))
-                            .child(div().size(6.).rounded_full().bg(accent)),
-                    ),
+                div().grow(1.).p(6.).gap(4.).child(line(40., fg)).child(line(28., muted)).child(
+                    div()
+                        .flex_row()
+                        .items_center()
+                        .gap(4.)
+                        .p(3.)
+                        .rounded(3.)
+                        .bg(surface)
+                        .border(1.)
+                        .border_color(border)
+                        .child(div().grow(1.).h(3.))
+                        .child(div().size(6.).rounded_full().bg(accent)),
+                ),
             );
         let on = self.current == theme.id;
         div()
@@ -353,7 +364,9 @@ impl Plugin for Themes {
     }
 
     fn init(&mut self, _previous: Option<String>) {
-        let saved = |key: &str, len: usize| host::kv_get(key).and_then(|s| s.parse().ok()).filter(|l: &usize| *l < len);
+        let saved = |key: &str, len: usize| {
+            host::kv_get(key).and_then(|s| s.parse().ok()).filter(|l: &usize| *l < len)
+        };
         self.see_through = saved(SEE_THROUGH_KEY, SEE_THROUGH.len()).unwrap_or(0);
         self.blur = saved(BLUR_KEY, BLUR.len()).unwrap_or(BLUR_DEFAULT);
         host::set_blur(BLUR[self.blur].1);
@@ -393,7 +406,9 @@ impl Plugin for Themes {
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         match event {
             UiEvent::Command(id) if id == "clearer" => self.set_see_through(self.see_through + 1),
-            UiEvent::Command(id) if id == "frostier" => self.set_see_through(self.see_through.saturating_sub(1)),
+            UiEvent::Command(id) if id == "frostier" => {
+                self.set_see_through(self.see_through.saturating_sub(1))
+            }
             UiEvent::Command(id) if id == "more-blur" => self.set_blur(self.blur + 1),
             UiEvent::Command(id) if id == "less-blur" => self.set_blur(self.blur.saturating_sub(1)),
             UiEvent::Command(id) if id == "settings" => open_settings(Some("hal.themes/themes")),
@@ -401,7 +416,9 @@ impl Plugin for Themes {
             UiEvent::Action(a) => {
                 if let Some(id) = a.strip_prefix("pick:") {
                     self.pick(id);
-                } else if let Some(level) = a.strip_prefix("see-through:").and_then(|l| l.parse().ok()) {
+                } else if let Some(level) =
+                    a.strip_prefix("see-through:").and_then(|l| l.parse().ok())
+                {
                     self.set_see_through(level);
                 } else if let Some(level) = a.strip_prefix("blur:").and_then(|l| l.parse().ok()) {
                     self.set_blur(level);

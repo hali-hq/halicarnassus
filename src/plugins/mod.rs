@@ -160,20 +160,19 @@ pub fn init(cx: &mut App) {
                 question: change.question,
                 pending: change.pending,
             }),
-            AppEvent::StatusChanged {
-                thread,
-                status,
-                needs_input,
-            } => H::ThreadStatusChanged(runtime::t::ThreadStatusEvent {
-                thread,
-                status: host_api::status(&status),
-                needs_input,
-            }),
+            AppEvent::StatusChanged { thread, status, needs_input } => {
+                H::ThreadStatusChanged(runtime::t::ThreadStatusEvent {
+                    thread,
+                    status: host_api::status(&status),
+                    needs_input,
+                })
+            }
             AppEvent::ItemsChanged(thread, count) => return items_changed(thread, count, cx),
         };
         // Threads are in the catalog, and the active thread's project
         // decides which project plugins are in scope.
-        let scope_changed = matches!(event, H::ActiveThreadChanged(_)) && registry::update_active_cwd(cx);
+        let scope_changed =
+            matches!(event, H::ActiveThreadChanged(_)) && registry::update_active_cwd(cx);
         let catalog = scope_changed || matches!(event, H::ThreadCreated(_) | H::ThreadDeleted(_));
         let visited = match &event {
             H::ActiveThreadChanged(Some(id)) => Some(format!("thread:{id}")),

@@ -149,7 +149,12 @@ pub fn parse_scan(out: &str) -> Result<Option<Scan>, String> {
             }
             "untracked" => {
                 if let Some((n, path)) = line.split_once('\t') {
-                    files.push(FileChange { path: path.to_owned(), status: 'N', added: n.parse().ok(), removed: Some(0) });
+                    files.push(FileChange {
+                        path: path.to_owned(),
+                        status: 'N',
+                        added: n.parse().ok(),
+                        removed: Some(0),
+                    });
                 }
             }
             _ => {}
@@ -200,12 +205,22 @@ pub fn parse_diff(out: &str) -> Vec<DiffLine> {
             in_hunk = true;
             let (o, n) = hunk_starts(rest).unwrap_or((1, 1));
             (old, new) = (o, n);
-            lines.push(DiffLine { kind: LineKind::Hunk, old: None, new: None, text: line.to_owned() });
+            lines.push(DiffLine {
+                kind: LineKind::Hunk,
+                old: None,
+                new: None,
+                text: line.to_owned(),
+            });
             continue;
         }
         if !in_hunk {
             if line.starts_with("Binary files") {
-                lines.push(DiffLine { kind: LineKind::Note, old: None, new: None, text: "Binary file".into() });
+                lines.push(DiffLine {
+                    kind: LineKind::Note,
+                    old: None,
+                    new: None,
+                    text: "Binary file".into(),
+                });
             }
             continue;
         }
@@ -219,10 +234,20 @@ pub fn parse_diff(out: &str) -> Vec<DiffLine> {
                 lines.push(DiffLine { kind: LineKind::Removed, old: Some(old), new: None, text });
                 old += 1;
             }
-            Some('\\') => lines.push(DiffLine { kind: LineKind::Note, old: None, new: None, text: line.to_owned() }),
+            Some('\\') => lines.push(DiffLine {
+                kind: LineKind::Note,
+                old: None,
+                new: None,
+                text: line.to_owned(),
+            }),
             Some('d') if line.starts_with("diff --git") => in_hunk = false,
             _ => {
-                lines.push(DiffLine { kind: LineKind::Context, old: Some(old), new: Some(new), text });
+                lines.push(DiffLine {
+                    kind: LineKind::Context,
+                    old: Some(old),
+                    new: Some(new),
+                    text,
+                });
                 old += 1;
                 new += 1;
             }
@@ -249,7 +274,10 @@ mod tests {
         let out = "MODE branch\nBASE abc123 main\nTOP /repo\n@@NUMSTAT\n3\t1\tsrc/a.rs\n-\t-\timg.png\n@@STATUS\nM\tsrc/a.rs\nA\timg.png\n@@UNTRACKED\n12\tnotes.md\n";
         let scan = parse_scan(out).unwrap().unwrap();
         assert_eq!(scan.mode, Mode::Branch);
-        assert_eq!((scan.base.as_str(), scan.base_name.as_str(), scan.top.as_str()), ("abc123", "main", "/repo"));
+        assert_eq!(
+            (scan.base.as_str(), scan.base_name.as_str(), scan.top.as_str()),
+            ("abc123", "main", "/repo")
+        );
         let paths: Vec<_> = scan.files.iter().map(|f| (f.path.as_str(), f.status)).collect();
         assert_eq!(paths, [("img.png", 'A'), ("notes.md", 'N'), ("src/a.rs", 'M')]);
         assert_eq!(scan.files[0].added, None);
