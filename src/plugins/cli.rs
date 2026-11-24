@@ -228,6 +228,12 @@ hal: drive the running Halicarnassus app.
                                     restart; plugin changes only `hal build`)
   hal restart                       restart in place on the current binary (e.g. a new build),
                                     keeping conversations, turns in progress and terminals running
+  hal update                        whether this copy updates itself from GitHub releases (release
+                                    builds only), its channel, and the newer release it found
+  hal update check                  look for a newer release now, and wait for the answer
+  hal update install                download the newer release, put it in place of this copy
+                                    and restart in place
+  hal update channel <production|off>  follow the latest release, or don't look
   hal thread …                      start Claude threads, message them, read them (`hal thread`)
   hal call <plugin> <method> [args…]  run a plugin's own command (e.g. `hal call tasks help`)
   hal status [id]                   plugins: state, source, which build (when, git commit, worktree), errors
@@ -398,6 +404,35 @@ async fn run(
             Ok(()) => ok("Restarting in place. Conversations and terminals keep running."),
             Err(err) => fail(err),
         }),
+        (Some("update"), None) => ok(cx.update(|cx| crate::updater::describe(cx))),
+        (Some("update"), Some("check")) => {
+            if !crate::updater::supported() {
+                return fail(cx.update(|cx| crate::updater::describe(cx)));
+            }
+            cx.update(crate::updater::check).await;
+            ok(cx.update(|cx| crate::updater::describe(cx)))
+        }
+        (Some("update"), Some("install")) => cx.update(|cx| match crate::updater::install(cx) {
+            Ok(()) => ok("Installing: the app restarts in place once the new build is in."),
+            Err(err) => fail(err),
+        }),
+        (Some("update"), Some("channel")) => {
+            let Some(name) = arg(2) else {
+                return fail("Usage: hal update channel <production|off>");
+            };
+            cx.update(|cx| {
+                match crate::updater::parse_channel(name)
+                    .and_then(|channel| crate::updater::set_channel(channel, cx))
+                {
+                    Ok(()) => ok(format!("Update channel: {name}")),
+                    Err(err) => fail(err),
+                }
+            })
+        }
+        (Some("update"), Some(other)) => fail(format!(
+            "No `hal update {other}`.\n\n{}",
+            usage(HELP, "hal update").unwrap_or_default()
+        )),
         (Some("status"), id) => cx.update(|cx| status(id, cx)),
         (Some("panels"), _) => cx.update(panels),
         (Some("new"), Some(name)) => {

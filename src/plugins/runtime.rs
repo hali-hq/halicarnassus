@@ -126,6 +126,8 @@ pub enum Effect {
     SetMenus(Vec<wit::hal::plugin::host::Menu>),
     /// Ask git again for `app-info`'s `host-changes`.
     RefreshHostChanges,
+    /// `check-for-updates`, `install-update`, `set-update-channel`.
+    Update(crate::updater::Request),
     SetInputText(String, String),
     ReplaceInputRange(String, u32, u32, String),
     /// `set-input-spans` (with empty labels) and `set-input-chips`.

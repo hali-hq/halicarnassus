@@ -34,6 +34,9 @@
 //! - `HAL_TRACE_EPOCH=1`               log each render epoch with the line that bumped it,
 //!   the plugin events and host events delivered, and the effects that asked for a
 //!   re-render: where work comes from while the app should be idle
+//! - `HAL_UPDATE_FEED=http://127.0.0.1:8000`  turn the updater on in any build and ask
+//!   `<feed>/releases/latest` (GitHub's JSON, no token) 3 seconds after start, so
+//!   checking and installing an update can be tried against a local server (`updater`)
 //! - `HAL_DATA_DIR=/tmp/x`             keep data somewhere other than the real store
 //! - `HAL_DOWNLOADS_DIR=/tmp/x/dl`      save web pages' downloads there, not in ~/Downloads
 //! - `HAL_KEYS="6:ls -la{enter},9:{ctrl-c}"` type into whatever has focus:

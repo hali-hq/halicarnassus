@@ -1,0 +1,32 @@
+name: Release notes
+
+# Keeps the "Next release" draft up to date on every push to main: the changes
+# since the last v* tag, each linked, under a summary that's kept as it is
+# (written by Claude after a push, see scripts/release-notes.sh and AGENTS.md).
+# A v* tag publishes the draft (release.yml).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release-notes
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  draft:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the notes need the last tag
+
+      - name: Update the "Next release" draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url=$(scripts/release-notes.sh refresh)
+          echo "Draft: $url" >> "$GITHUB_STEP_SUMMARY"

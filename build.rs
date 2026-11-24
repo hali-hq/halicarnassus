@@ -1,6 +1,12 @@
 //! Stamps the binary with the git commit it was built from (`HAL_BUILD_COMMIT`,
 //! with `-dirty` if tracked files had changes) and the build time
 //! (`HAL_BUILD_TIME`), so a thread can tell which build of the app it's in.
+//!
+//! A release build (`.github/workflows/release.yml`) sets `HAL_RELEASE_VERSION`
+//! to its tag without the "v": that becomes the app's version (`HAL_VERSION`,
+//! otherwise Cargo.toml's) and turns on updates from the GitHub releases of
+//! `HAL_RELEASE_REPO` (default: `GITHUB_REPOSITORY`, else CremboC/halicarnassus;
+//! see `src/updater.rs`).
 
 use std::process::Command;
 
@@ -22,6 +28,23 @@ fn main() {
         .unwrap_or_default();
     println!("cargo:rustc-env=HAL_BUILD_COMMIT={commit}");
     println!("cargo:rustc-env=HAL_BUILD_TIME={time}");
+
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let release = env("HAL_RELEASE_VERSION").unwrap_or_default();
+    let version = if release.is_empty() {
+        std::env::var("CARGO_PKG_VERSION").unwrap_or_default()
+    } else {
+        release.clone()
+    };
+    let repo = env("HAL_RELEASE_REPO")
+        .or_else(|| env("GITHUB_REPOSITORY"))
+        .unwrap_or_else(|| "CremboC/halicarnassus".into());
+    println!("cargo:rustc-env=HAL_VERSION={version}");
+    println!("cargo:rustc-env=HAL_RELEASE_VERSION={release}");
+    println!("cargo:rustc-env=HAL_RELEASE_REPO={repo}");
+    for name in ["HAL_RELEASE_VERSION", "HAL_RELEASE_REPO", "GITHUB_REPOSITORY"] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
 
     // Re-stamp on a new commit, a branch switch, or a source change (for -dirty).
     for (flag, file) in [("--git-dir", "HEAD"), ("--git-common-dir", "packed-refs")] {

@@ -61,6 +61,9 @@ pub const PREAPPROVED: &[&str] = &[
     "ui",
     "build",
     "restart",
+    // Reading or changing how this copy updates; installing one restarts in
+    // place, as `restart` does.
+    "update",
     "click",
     "keys",
     "input",

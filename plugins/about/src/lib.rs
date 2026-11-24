@@ -3,8 +3,12 @@
 //! and whether its source has moved on since. Shown as a card over the app
 //! (the menu bar's About, ⌘K) and as the last section of Settings. "Copy
 //! details" puts it all on the clipboard, for a bug report.
+//!
+//! A release build updates itself from GitHub releases (the host's updater):
+//! the card says whether a newer release is out and installs it, and Settings
+//! picks the channel. A copy built from source shows neither.
 
-use hal_sdk::host::AppDetails;
+use hal_sdk::host::{AppDetails, AppUpdates};
 use hal_sdk::*;
 
 /// The card over the app.
@@ -61,6 +65,93 @@ fn details_text(info: &AppDetails, claude: Option<&str>) -> String {
     lines.iter().map(|l| format!("{l}\n")).collect()
 }
 
+/// What the updater is up to, in words, and whether that's news (a newer
+/// release, or an error). None when this copy doesn't update itself.
+fn update_line(updates: &AppUpdates) -> Option<(String, bool)> {
+    if !updates.supported {
+        return None;
+    }
+    let newer = updates.newer.as_ref().map(|r| r.version.as_str());
+    Some(match (updates.phase.as_str(), newer) {
+        ("downloading", Some(v)) => (format!("Downloading {v}…"), false),
+        ("installed", Some(v)) => (format!("{v} is installed: restarting…"), false),
+        ("checking", _) => ("Checking for updates…".to_owned(), false),
+        (_, Some(v)) => (format!("Version {v} is available"), true),
+        _ => match (&updates.error, updates.checked, updates.channel.as_str()) {
+            (Some(err), _, _) => (format!("Couldn't check for updates: {err}"), true),
+            (None, Some(_), _) => ("Up to date".to_owned(), false),
+            (None, None, "off") => ("Updates are off".to_owned(), false),
+            (None, None, _) => ("Not checked for updates yet".to_owned(), false),
+        },
+    })
+}
+
+/// The updater's line and its buttons.
+fn update_row(updates: &AppUpdates) -> Option<El> {
+    let (line, news) = update_line(updates)?;
+    let busy = matches!(updates.phase.as_str(), "checking" | "downloading");
+    let buttons = div().flex_row().gap(8.).flex_none().when(!busy, |d| match &updates.newer {
+        Some(release) if updates.phase == "installed" => {
+            d.child(primary_button("Restart").on_click("install").tooltip(release.version.clone()))
+        }
+        Some(release) => d
+            .child(ghost_button("Release notes").on_click("notes"))
+            .child(primary_button(format!("Install {}", release.version)).on_click("install")),
+        None => d.child(button("Check for updates").on_click("check")),
+    });
+    Some(
+        div()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(12.)
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .min_w_0()
+                    .when(busy, |d| d.child(spinner()))
+                    .child(
+                        text(line)
+                            .text_sm()
+                            .text_color(if news { "accent" } else { "text-muted" })
+                            .min_w_0(),
+                    ),
+            )
+            .child(buttons),
+    )
+}
+
+/// Settings' channel picker: which releases to follow.
+fn channel_row(updates: &AppUpdates) -> Option<El> {
+    if !updates.supported {
+        return None;
+    }
+    let choice = |label: &str, channel: &str| {
+        let action = format!("channel:{channel}");
+        if updates.channel == channel {
+            primary_button(label).on_click(action)
+        } else {
+            button(label).on_click(action)
+        }
+    };
+    Some(
+        div()
+            .flex_row()
+            .items_center()
+            .gap(12.)
+            .child(text("Updates").text_sm().text_color("text-muted").w(96.).flex_none())
+            .child(
+                div()
+                    .flex_row()
+                    .gap(6.)
+                    .child(choice("Latest release", "production"))
+                    .child(choice("Off", "off")),
+            ),
+    )
+}
+
 /// `path` with the home folder written `~`.
 fn tilde(path: &str, home: &str) -> String {
     match path.strip_prefix(home) {
@@ -74,6 +165,7 @@ fn tilde(path: &str, home: &str) -> String {
 impl About {
     fn body(&self, in_settings: bool) -> El {
         let info = host::app_info();
+        let updates = host::update_status();
         let claude = host::cli_version();
         let home = host::home_dir();
         let header = div()
@@ -111,8 +203,17 @@ impl About {
             .when(in_settings, |d| d.size_full().scroll_y().p(18.))
             .when(!in_settings, |d| d.w_full().p(20.))
             .child(header)
+            .when_some(update_row(&updates), |d, row| d.child(row))
             .child(table)
+            .when(in_settings, |d| d.when_some(channel_row(&updates), |d, row| d.child(row)))
             .child(footer)
+    }
+}
+
+/// What came of asking the host's updater: why it wouldn't, on the log.
+fn logged(result: Result<(), String>) {
+    if let Err(err) = result {
+        host::log(&format!("[about] {err}"));
     }
 }
 
@@ -122,7 +223,10 @@ impl Plugin for About {
             .window(CARD, "About Halicarnassus", WindowSize::Compact)
             .settings(SETTINGS, "About", "info")
             .setting("version", "Version and build", "about version build commit update")
+            .setting("updates", "Updates", "update release channel install check")
             .command("open", "About Halicarnassus", None)
+            .command("check-updates", "Check for Updates", None)
+            .command("install-update", "Install Update", None)
             .build()
     }
 
@@ -143,6 +247,27 @@ impl Plugin for About {
                 self.copied = Some(token);
             }
             UiEvent::Timer(token) if self.copied.as_ref() == Some(&token) => self.copied = None,
+            // From the palette: the card says what came of it (or that this
+            // copy doesn't update itself).
+            UiEvent::Command(c) if c == "check-updates" || c == "install-update" => {
+                host::open_modal(&format!("hal.about/{CARD}"), "{}");
+                if c == "check-updates" {
+                    logged(host::check_for_updates());
+                } else if host::update_status().newer.is_some() {
+                    logged(host::install_update());
+                }
+            }
+            UiEvent::Action(a) if a == "check" => logged(host::check_for_updates()),
+            UiEvent::Action(a) if a == "install" => logged(host::install_update()),
+            UiEvent::Action(a) if a == "notes" => {
+                if let Some(release) = host::update_status().newer {
+                    host::open_url(&release.notes_url);
+                }
+            }
+            UiEvent::Action(a) if a.starts_with("channel:") => {
+                let channel = a.trim_start_matches("channel:");
+                logged(host::set_update_channel(channel));
+            }
             _ => {}
         }
     }
@@ -165,6 +290,41 @@ mod tests {
             source_tree: source.then(|| "/Users/me/git/halicarnassus".into()),
             host_changes: changes,
         }
+    }
+
+    fn updates(phase: &str, newer: Option<&str>) -> AppUpdates {
+        AppUpdates {
+            supported: true,
+            channel: "production".into(),
+            phase: phase.into(),
+            newer: newer.map(|v| host::AppRelease {
+                version: v.into(),
+                notes: String::new(),
+                notes_url: "https://example.com".into(),
+                published: String::new(),
+            }),
+            checked: Some(1),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn the_update_line_says_what_the_updater_is_doing() {
+        let line = update_line;
+        assert_eq!(line(&AppUpdates { supported: false, ..updates("idle", None) }), None);
+        assert_eq!(line(&updates("idle", None)), Some(("Up to date".into(), false)));
+        assert_eq!(
+            line(&updates("idle", Some("0.2.0"))),
+            Some(("Version 0.2.0 is available".into(), true))
+        );
+        assert_eq!(line(&updates("downloading", Some("0.2.0"))).unwrap().0, "Downloading 0.2.0…");
+        assert_eq!(line(&updates("checking", None)).unwrap().0, "Checking for updates…");
+        let failed = AppUpdates { error: Some("no network".into()), ..updates("idle", None) };
+        assert_eq!(line(&failed), Some(("Couldn't check for updates: no network".into(), true)));
+        let off = AppUpdates { channel: "off".into(), checked: None, ..updates("idle", None) };
+        assert_eq!(line(&off).unwrap().0, "Updates are off");
+        assert!(update_row(&AppUpdates { supported: false, ..updates("idle", None) }).is_none());
+        assert!(channel_row(&updates("idle", None)).is_some());
     }
 
     #[test]

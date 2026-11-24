@@ -38,6 +38,25 @@ pub struct Settings {
         deserialize_with = "crate::store::lenient"
     )]
     pub new_thread_mode: Option<crate::agent::PermissionMode>,
+    /// Where a release build looks for updates (see `updater`). `None`, or
+    /// one this build doesn't know: `Production`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::store::lenient"
+    )]
+    pub update_channel: Option<UpdateChannel>,
+}
+
+/// Which releases a release build follows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpdateChannel {
+    /// The latest published GitHub release.
+    #[default]
+    Production,
+    /// Don't check.
+    Off,
 }
 
 fn yes() -> bool {
@@ -57,6 +76,7 @@ impl Default for Settings {
             new_thread_model: None,
             new_thread_effort: None,
             new_thread_mode: None,
+            update_channel: None,
         }
     }
 }
