@@ -61,6 +61,10 @@ pub struct PluginEntry {
     /// Its drop targets that are list items: action prefixes and their
     /// list's axis (`list-drops`). Cleared when it reloads.
     pub list_drops: Vec<(String, t::Axis)>,
+    /// What a click on one of its splits' dividers sends, before the
+    /// dividers it names (`divider-clicks`); empty: nothing. Cleared when
+    /// it reloads.
+    pub divider_clicks: String,
     /// Its nodes drawn as sliders: click-action prefixes and their number
     /// of stops (`sliders`). Cleared when it reloads.
     pub sliders: Vec<(String, u32)>,
@@ -139,6 +143,7 @@ impl PluginEntry {
             scoped_commands: Vec::new(),
             command_states: Vec::new(),
             list_drops: Vec::new(),
+            divider_clicks: String::new(),
             sliders: Vec::new(),
             mentions: Vec::new(),
             extensions: Vec::new(),
@@ -535,6 +540,13 @@ impl PluginRegistry {
             .iter()
             .find(|(prefix, _)| action.strip_prefix(prefix.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(':')))
             .map(|(_, axis)| *axis)
+    }
+
+    /// The action a click on one of `plugin`'s dividers sends
+    /// (`divider-clicks`), if it asked for one.
+    pub fn divider_click(&self, plugin: &str) -> Option<&str> {
+        let entry = self.entries.iter().find(|e| e.instance.is_some() && e.id() == Some(plugin))?;
+        Some(entry.divider_clicks.as_str()).filter(|a| !a.is_empty())
     }
 
     /// The slider a node of `plugin` with click `action` is (`sliders`), if
@@ -1469,6 +1481,11 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::ListDrops(targets) => cx.update_global::<PluginRegistry, _>(|registry, _| {
                 for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
                     entry.list_drops.clone_from(&targets);
+                }
+            }),
+            Effect::DividerClicks(action) => cx.update_global::<PluginRegistry, _>(|registry, _| {
+                for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+                    entry.divider_clicks.clone_from(&action);
                 }
             }),
             Effect::Sliders(sliders) => {

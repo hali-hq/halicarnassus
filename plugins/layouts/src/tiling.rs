@@ -21,7 +21,7 @@
 //! Here: the types (panes, tabs, the tree) and what's in the tree. By concern:
 //! `tree` (inserting, taking, measuring), `focus` (which pane acts, the arrow
 //! keys), `focus_mode` (⇧⌘F: one pane alone), `open` (showing references, new threads, closing), `tabs`, `sizes`
-//! (resizing, the sidebar), `presets`, `ghost` (⌘P), `picker`, `events`
+//! (Equalize, Flip split, the sidebar), `resize` (moving dividers with the keys), `presets`, `ghost` (⌘P), `picker`, `events`
 //! (clicks, drags, the pane menu), `undo` (⌘Z reopens what was closed),
 //! `render`, `persist`. `tests/` follows suit.
 
@@ -43,6 +43,7 @@ mod persist;
 mod picker;
 mod presets;
 mod render;
+mod resize;
 mod sizes;
 mod tabs;
 #[cfg(test)]
@@ -50,8 +51,8 @@ mod tests;
 mod tree;
 mod undo;
 
-pub use self::{focus::Dir, presets::Preset, render::title_of, sizes::RESIZE_STEP};
-use self::{focus::*, ghost::*, picker::*, render::*, sizes::*, tabs::*, tree::*, undo::History};
+pub use self::{focus::Dir, presets::Preset, render::title_of, resize::{DIVIDER_CLICK, focus_resize_field}};
+use self::{focus::*, ghost::*, picker::*, render::*, resize::*, tabs::*, tree::*, undo::History};
 
 const SIDEBAR: &str = "panel:hal.sidebar/threads";
 
@@ -457,8 +458,8 @@ pub struct Tiling {
     /// closing it while the tree still looks like `after` (nothing resized,
     /// moved or added since) puts every split's sizes back as in `before`.
     added: Option<Added>,
-    /// The boundary a resize key just moved, lit for a moment.
-    flash: Option<Flash>,
+    /// Resize mode: the divider or junction the arrow keys move (see `resize`).
+    resize: Option<Resize>,
     /// What the other workspaces' panes show: open already, so a picker
     /// leaves it out of Active and Recent. Set by the workspaces before each
     /// render and event; not saved.
@@ -524,7 +525,7 @@ impl Tiling {
             sidebar_share: None,
             focus_mode: false,
             added: None,
-            flash: None,
+            resize: None,
             elsewhere: Vec::new(),
             history: History::default(),
         }
@@ -578,7 +579,7 @@ impl Tiling {
         }
         self.next_id = base + 1 + ids.len() as u32;
         self.added = None;
-        self.flash = None;
+        self.resize = None;
         self.history = History::default();
     }
 

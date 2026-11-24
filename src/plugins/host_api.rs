@@ -770,6 +770,10 @@ impl Host for HostState {
         self.effects.push(Effect::ListDrops(targets));
     }
 
+    fn divider_clicks(&mut self, action: String) {
+        self.effects.push(Effect::DividerClicks(action));
+    }
+
     fn sliders(&mut self, sliders: Vec<(String, u32)>) {
         self.effects.push(Effect::Sliders(sliders));
     }

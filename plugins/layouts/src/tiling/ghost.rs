@@ -51,6 +51,7 @@ impl Tiling {
             self.ghost = None;
         }
         self.ghost_shows = reference.to_owned();
+        self.resize = None;
         if self.ghost.is_none() {
             let target = self.command_pane();
             self.ghost = Some(Spot::Beside { target, axis: Axis::Horizontal, before: false });
@@ -83,6 +84,7 @@ impl Tiling {
         }
         self.ghost = Some(Spot::Beside { target: pane, axis: Axis::Horizontal, before: false });
         self.ghost_shows.clear();
+        self.resize = None;
         self.moving = Some(pane);
         self.stepped = None;
         self.menu = None;
@@ -374,10 +376,11 @@ impl Tiling {
         }
     }
 
-    /// Its workspace is being left: give up on a ghost being placed, and
-    /// close menus and pickers.
+    /// Its workspace is being left: give up on a ghost being placed and on
+    /// resize mode (keeping the sizes), and close menus and pickers.
     pub fn settle(&mut self) {
         self.drop_ghost();
+        self.resize = None;
         self.menu = None;
         self.query = None;
         self.confirm_close = None;

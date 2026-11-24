@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "at": 1795478899,
+      "by": "Paulius Imbrasas",
+      "text": "Resize mode in the layouts plugin (plugins/layouts/src/tiling/resize.rs): ⌃⌘ + arrow selects the focused pane's edge; arrows move it (⇧ further), arrows along it reach a junction that moves every way; Tab cycles the pane's edges and corners; Enter keeps, Esc undoes. A click on a divider or junction selects it (new additive host function divider-clicks; dragging unchanged). Branch worktree-pane-resize-junction-drag-ux, merged to main.",
+      "thread": "Pane resize junction-drag UX"
+    }
+  ],
+  "created": 1795477727,
+  "description": "The ⌃⌘arrow resize (T-i2d4) picks the boundary for you: a pane with neighbours on both sides can only grow, so shrinking it means focusing a neighbour. The user wants to choose the boundary first, then move it.\n\nDecided with the user (2026-11-23):\n- ⌃⌘arrow selects the focused pane's edge on that side (lit) and enters resize mode; it doesn't move it.\n- In the mode: arrows across the selected divider move it (⇧ for a bigger step); arrows along it walk the selection to the next junction on that line; at a junction all four arrows move every divider meeting there. Tab / ⇧Tab cycle the focused pane's edges and corners. Enter keeps, Esc puts the sizes back.\n- Clicking a divider or junction selects it too, without breaking dragging (needs an additive host function: the host owns the dividers).",
+  "id": "T-lfon",
+  "labels": [
+    "layout"
+  ],
+  "priority": 2,
+  "size": "m",
+  "status": "done",
+  "title": "Resize mode: select a divider or junction, then move it with the arrows",
+  "updated": 1795478899
+}

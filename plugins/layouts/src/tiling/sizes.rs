@@ -1,74 +1,9 @@
-//! Pane sizes: the resize keys, Equalize and Flip split, and the sidebar's column.
+//! Pane sizes: Equalize and Flip split, and the sidebar's column. The
+//! resize keys are in `resize`.
 
 use super::*;
 
-/// The boundary a resize key moved, flashed for a moment: between children
-/// `boundary` and `boundary + 1` of split `split`. `generation` matches the
-/// timer that ends it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Flash {
-    pub(super) split: u32,
-    pub(super) boundary: usize,
-    pub(super) generation: u32,
-}
-
-/// How long the moved boundary stays lit.
-pub(super) const FLASH_MS: u32 = 450;
-
-/// How much of the window a resize key moves a boundary by.
-pub const RESIZE_STEP: f32 = 0.04;
-
-/// The smallest share of the window a resize key leaves a tile.
-pub(super) const MIN_SHARE: f32 = 0.06;
-
 impl Tiling {
-    /// ⌃⌘ + arrow: move one of the focused pane's boundaries in the
-    /// arrow's direction by `step` of the window. The boundary on the
-    /// arrow's side if there's one (the pane grows that way), else the
-    /// opposite one (the window's edge is on the arrow's side, so the pane
-    /// shrinks). Either is the one in the innermost split along that axis
-    /// with a neighbour there: the boundary drawn next to the pane. Neither
-    /// tile beside it goes below `MIN_SHARE` of the window. Lights up the
-    /// boundary it moved (see [`Tiling::flash_timer`]); returns whether a
-    /// size changed.
-    pub fn move_boundary(&mut self, dir: Dir, step: f32) -> bool {
-        let (axis, backward) = dir.axis();
-        let pane = self.focused();
-        let mut splits = Vec::new();
-        self.root.splits_along(pane, axis, 1., &mut splits);
-        let on_side = |a: &Along, backward: bool| if backward { a.ix > 0 } else { a.ix + 1 < a.len };
-        // The boundary's index: between children `b` and `b + 1`.
-        let (along, b) = match splits.iter().rev().find(|a| on_side(a, backward)) {
-            Some(a) => (a, if backward { a.ix - 1 } else { a.ix }),
-            None => match splits.iter().rev().find(|a| on_side(a, !backward)) {
-                Some(a) => (a, if backward { a.ix } else { a.ix - 1 }),
-                None => return false,
-            },
-        };
-        let (split, span) = (along.split, along.span);
-        let Some(sizes) = self.root.sizes_mut(split).filter(|_| span > 0.) else {
-            return false;
-        };
-        let (by, min) = (if backward { -step } else { step } / span, MIN_SHARE / span);
-        let pair = sizes[b] + sizes[b + 1];
-        // Never past the minimum, nor further past it if it's there already.
-        let before = (sizes[b] + by).clamp(min.min(sizes[b]), (pair - min).max(sizes[b]));
-        if (before - sizes[b]).abs() < 1e-6 {
-            return false;
-        }
-        sizes[b] = before;
-        sizes[b + 1] = pair - before;
-        let generation = self.flash.map_or(0, |f| f.generation.wrapping_add(1));
-        self.flash = Some(Flash { split, boundary: b, generation });
-        true
-    }
-
-    /// The timer that puts out the lit boundary, to start after
-    /// [`Tiling::move_boundary`] moved one: how long, and its token.
-    pub fn flash_timer(&self) -> Option<(u32, String)> {
-        self.flash.map(|f| (FLASH_MS, format!("tile-flash:{}", f.generation)))
-    }
-
     /// Put back the sizes `before` had, if the tree has its shape again.
     pub(super) fn restore_sizes(&mut self, before: &[Node]) {
         let now = self.shape();
@@ -92,7 +27,6 @@ impl Tiling {
     /// two side by side gets twice the width of one holding one. The
     /// sidebar keeps its width. Returns whether a size changed.
     pub fn equalize(&mut self) -> bool {
-        self.flash = None;
         self.added = None;
         self.root.equalize()
     }
@@ -107,7 +41,7 @@ impl Tiling {
             return false;
         }
         self.root.simplify();
-        self.flash = None;
+        self.resize = None;
         self.added = None;
         true
     }

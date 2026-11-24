@@ -98,6 +98,8 @@ pub enum Effect {
     SetViewKeys(Vec<String>),
     /// `list-drops`: action prefixes and their list's axis.
     ListDrops(Vec<(String, t::Axis)>),
+    /// `divider-clicks`: the action a click on a divider sends ("" for none).
+    DividerClicks(String),
     /// `sliders`: click-action prefixes and their number of stops.
     Sliders(Vec<(String, u32)>),
     /// Bind these of the plugin's commands only in its views.
