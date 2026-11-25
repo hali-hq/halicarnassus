@@ -275,10 +275,11 @@ fn find_plugins(projects: &[PathBuf]) -> Vec<Found> {
 // checked into its repository. They load once the user trusts the project
 // (asked once per folder, the answer kept with capability approvals under
 // the project's path), and work only for threads inside that project
-// unless their manifest says `app-wide`. They build against the app's SDK
-// through `.halicarnassus/sdk`, a link the app makes (and gitignores), so
-// the crate's `Cargo.toml` can say `hal-sdk = { path = "../../sdk" }` on
-// every machine.
+// unless their manifest says `app-wide`. The crate's `Cargo.toml` says
+// `hal-sdk = { path = "../../sdk" }` on every machine. The app builds it
+// through a tree of its own ([`project_build_tree`]) where that path leads
+// to its SDK copy, and links `<project>/.halicarnassus/sdk` there too (and
+// gitignores it) for editors.
 
 /// What the user is asked to allow for a project's plugins.
 pub const TRUST: &str = "project-plugins";
@@ -291,33 +292,60 @@ pub fn project_plugin_dirs(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// A name for a project's folders in the data dir.
+fn project_key(root: &Path) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(root, &mut hasher);
+    format!("{:016x}", std::hash::Hasher::finish(&hasher))
+}
+
 /// Each project's plugins build into their own folder, so crates with the
 /// same name in different projects don't overwrite each other.
 fn project_target_dir(root: &Path) -> PathBuf {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(root, &mut hasher);
-    store::data_dir()
-        .join("project-plugin-target")
-        .join(format!("{:016x}", std::hash::Hasher::finish(&hasher)))
+    store::data_dir().join("project-plugin-target").join(project_key(root))
 }
 
-/// Point `<project>/.halicarnassus/sdk` at the app's SDK copy, and keep the
-/// link out of git.
+/// Where this instance builds a project's plugins from: a `.halicarnassus`
+/// holding `plugins`, a link to the project's, and `sdk`, a link to this
+/// instance's SDK copy. Cargo resolves `../../sdk` from the manifest's path
+/// as given, so a crate built from here gets this instance's SDK whatever
+/// the project's own `sdk` link says (another instance, say a test one with
+/// a newer WIT, may have made it).
+fn project_build_tree(root: &Path) -> PathBuf {
+    store::data_dir().join("project-plugin-tree").join(project_key(root))
+}
+
+/// Make [`project_build_tree`]'s links for `root`. In the app's own data dir
+/// (not a `HAL_DATA_DIR` test instance's), also point the project's
+/// `.halicarnassus/sdk` at the SDK copy, for editors, and keep it out of git.
 fn link_project_sdk(root: &Path) {
     let sdk = upstream::standalone_sdk_dir();
-    let dir = root.join(".halicarnassus");
-    let link = dir.join("sdk");
-    if std::fs::read_link(&link).is_ok_and(|target| target == sdk) {
+    let tree = project_build_tree(root).join(".halicarnassus");
+    if let Err(err) = std::fs::create_dir_all(&tree) {
+        log!("[plugins] couldn't make {}: {err}", tree.display());
+    }
+    relink(&tree.join("plugins"), &root.join(".halicarnassus/plugins"));
+    relink(&tree.join("sdk"), &sdk);
+    if std::env::var_os("HAL_DATA_DIR").is_some() {
         return;
     }
-    let _ = std::fs::remove_file(&link);
-    if let Err(err) = std::os::unix::fs::symlink(&sdk, &link) {
-        log!("[plugins] couldn't link {}: {err}", link.display());
-    }
+    let dir = root.join(".halicarnassus");
+    relink(&dir.join("sdk"), &sdk);
     let ignore = dir.join(".gitignore");
     if !ignore.exists() {
         let _ =
             std::fs::write(&ignore, "# Made by Halicarnassus: a link to its plugin SDK.\n/sdk\n");
+    }
+}
+
+/// Make `link` a symlink to `target`, unless it is one already.
+fn relink(link: &Path, target: &Path) {
+    if std::fs::read_link(link).is_ok_and(|t| t == target) {
+        return;
+    }
+    let _ = std::fs::remove_file(link);
+    if let Err(err) = std::os::unix::fs::symlink(target, link) {
+        log!("[plugins] couldn't link {}: {err}", link.display());
     }
 }
 
@@ -626,13 +654,16 @@ fn build_all(toolchain: &Toolchain, jobs: &[BuildJob]) -> Vec<BuildResult> {
         }
     }
     for job in jobs.iter().filter(|j| j.origin != Origin::Builtin) {
-        let target = match job.origin {
-            Origin::Project => {
-                job.dir.ancestors().nth(3).map_or_else(user_target_dir, project_target_dir)
-            }
-            _ => user_target_dir(),
+        let (dir, target) = match (job.origin, job.dir.ancestors().nth(3), job.dir.file_name()) {
+            // `<root>/.halicarnassus/plugins/<crate>`, built from this
+            // instance's tree for the project (`project_build_tree`).
+            (Origin::Project, Some(root), Some(name)) => (
+                project_build_tree(root).join(".halicarnassus/plugins").join(name),
+                project_target_dir(root),
+            ),
+            _ => (job.dir.clone(), user_target_dir()),
         };
-        let result = run_cargo(toolchain, &job.dir.join("Cargo.toml"), &target, &[]);
+        let result = run_cargo(toolchain, &dir.join("Cargo.toml"), &target, &[]);
         results.push((job.key.clone(), job.origin, result));
     }
     results
