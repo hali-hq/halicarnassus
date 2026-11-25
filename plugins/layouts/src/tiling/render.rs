@@ -27,6 +27,11 @@ pub(super) struct Ctx {
     /// Each pane's width in px, as the window is now (none before the
     /// layout knows its own width).
     pub(super) widths: Vec<(u32, f32)>,
+    /// Where each pane is in the layout, in px as [x0, y0, x1, y1]
+    /// ([`island`]; none before the layout knows its size).
+    pub(super) islands: Vec<(u32, [f32; 4])>,
+    /// Where the focused pane is, when it glows ([`focus_glow`]).
+    pub(super) glow: Option<[f32; 4]>,
     /// Focus mode: no pane header, so the tab strip asks "Close this pane?".
     pub(super) bare: bool,
     /// ⌃ is held: the panes ⌃-digit goes to, in order, each showing its
@@ -121,6 +126,8 @@ impl Tiling {
             focused: self.command_pane(),
             ghost: None,
             widths: Vec::new(),
+            islands: Vec::new(),
+            glow: None,
             bare: false,
             numbered: Vec::new(),
             dragging: None,
@@ -166,24 +173,28 @@ impl Tiling {
                 .map(|(id, [x0, _, x1, _])| (id, (x1 - x0) * width))
                 .collect();
         }
+        if width > 0. && height > 0. {
+            cx.islands =
+                tree.rects().into_iter().map(|(id, r)| (id, island(r, (width, height)))).collect();
+        }
+        // The focused pane glows: not while panes move about (a drag, or
+        // choosing where a pane goes).
+        if cx.panes > 1 && cx.ghost.is_none() && cx.dragging.is_none() {
+            cx.glow = cx.islands.iter().find(|(id, _)| *id == cx.focused).map(|(_, r)| *r);
+        }
         // Resize mode: not over the ghost's preview, whose splits aren't `root`'s.
         let resizing = if chosen.is_none() && cx.dragging.is_none() {
             self.resize_overlay(width)
         } else {
             None
         };
-        // The focused pane's glow, under the panes: not while panes move
-        // about (a drag, or choosing where a pane goes).
-        let glow = (cx.panes > 1 && cx.ghost.is_none() && cx.dragging.is_none())
-            .then(|| tree.rects().into_iter().find(|(id, _)| *id == cx.focused))
-            .flatten()
-            .and_then(|(_, r)| focus_glow(r, (width, height)));
-        // Half the gap around the layout, and half around each pane.
+        // Half the gap around the layout, and half around each pane. The
+        // glow goes first, under the panes.
         let el = div()
             .size_full()
             .relative()
             .p(ISLAND_GAP / 2.)
-            .when_some(glow, |d, glow| d.child(glow))
+            .when_some(cx.glow, |d, at| d.child(focus_glow(at)))
             .child(self.tile(tree, titlebar, true, &cx))
             .when_some(resizing, |d, overlay| d.child(overlay))
             .when_some(zones, |d, zones| {
@@ -264,7 +275,11 @@ impl Tiling {
             .when_some(cx.numbered.iter().position(|p| *p == id), |d, n| {
                 d.child(number_badge(n, cx.focused == id))
             })
-            .children(corners(frame, lit && cx.ghost.is_none() && cx.dragging.is_none()));
+            .children(corners(
+                frame,
+                cx.islands.iter().find(|(p, _)| *p == id).map(|(_, r)| *r),
+                cx.glow,
+            ));
         div()
             .id(format!("{GLIDE_PREFIX}{}-{id}", cx.workspace))
             .size_full()
@@ -780,30 +795,29 @@ impl Tiling {
     }
 }
 
-/// The focused pane's glow: a faint light in the accent color around it,
-/// fading out the way the `glow` icon behind the new-thread greeting does
-/// (a Gaussian-like falloff). It's drawn under the panes, so it shows only
-/// in the gaps around this one. It's nested rounded 1px rings, each fainter
-/// than the last, so it follows the corners.
-///
-/// `r` is the pane's place in the unit square (`Tile::rects`) and `size`
-/// the layout's: the pane sits half a gap in from its share of the layout,
-/// which sits half a gap in from the window. The host's split dividers
-/// take a pixel each, and flex shares land on fractions of one, which
-/// this leaves out: so the rings start a pixel inside the pane, under it,
-/// and no sliver of window shows between the pane and its light.
-/// None until the layout's size is known.
-fn focus_glow(r: [f32; 4], (width, height): (f32, f32)) -> Option<El> {
-    if width <= 0. || height <= 0. {
-        return None;
-    }
+/// Where the pane at `r` in the unit square (`Tile::rects`) is in a layout
+/// `size` px, as [x0, y0, x1, y1]: half a gap in from its share of the
+/// layout, which sits half a gap in from the window. The host's split
+/// dividers take a pixel each, and flex shares land on fractions of one,
+/// which this leaves out, so it can be a pixel off.
+fn island(r: [f32; 4], (width, height): (f32, f32)) -> [f32; 4] {
     let (w, h) = (width - ISLAND_GAP, height - ISLAND_GAP);
-    let (x0, y0) = (ISLAND_GAP + r[0] * w, ISLAND_GAP + r[1] * h);
-    let (x1, y1) = (r[2] * w, r[3] * h);
-    let glow = div().absolute().left(x0).top(y0).w(x1 - x0).h(y1 - y0);
-    Some((-1..=GLOW_REACH).fold(glow, |glow, out| {
+    [ISLAND_GAP + r[0] * w, ISLAND_GAP + r[1] * h, r[2] * w, r[3] * h]
+}
+
+/// The focused pane's glow, the pane at `at` ([`island`]): a faint light in
+/// the accent color around it, fading out the way the `glow` icon behind
+/// the new-thread greeting does (a Gaussian-like falloff). It's drawn under
+/// the panes, so it shows only in the gaps around this one. It's nested
+/// rounded 1px rings, each fainter than the last, so it follows the
+/// corners. As `at` can be a pixel off, the rings start a pixel inside the
+/// pane, under it, so no sliver of window shows between the pane and its
+/// light.
+fn focus_glow(at: [f32; 4]) -> El {
+    let glow = div().absolute().left(at[0]).top(at[1]).w(at[2] - at[0]).h(at[3] - at[1]);
+    (-1..=GLOW_REACH).fold(glow, |glow, out| {
         glow.child(glow_ring(out).inset(-(out as f32)).rounded(ISLAND_RADIUS + out as f32))
-    }))
+    })
 }
 
 /// How far the focused pane's light reaches, in px (one ring each): twice
@@ -822,13 +836,20 @@ fn glow_ring(out: i32) -> El {
 
 /// A pane's corners, over what it shows. The host clips a pane to its
 /// box, not its rounded corners, so a view that fills its pane with a
-/// color (the file viewer, a terminal) paints the bit of each corner
-/// outside the curve too: square corners against the window behind, and
-/// over the focused pane's glow, and over the frame's curve. Each corner's
-/// box gets that bit back: a band in the window's color just outside the
-/// curve, cut off by the box, the curve of the pane's `frame` again, and
-/// the glow's innermost rings over them when `glow`.
-fn corners(frame: Color, glow: bool) -> impl Iterator<Item = El> {
+/// color (the file viewer, a terminal, a themed conversation) paints the
+/// bit of each corner outside the curve too: square corners against the
+/// window behind, over the frame's curve, and over the focused pane's glow
+/// when it reaches there. Each corner's box gets that bit back: a band in
+/// the window's color just outside the curve, cut off by the box, the
+/// glow's rings that cross it, and the curve of the pane's `frame` again.
+///
+/// `here` is where this pane is and `glow` where the glowing one is
+/// ([`island`]), for placing the rings.
+fn corners(
+    frame: Color,
+    here: Option<[f32; 4]>,
+    glow: Option<[f32; 4]>,
+) -> impl Iterator<Item = El> {
     /// How far a corner's box reaches past the curve: its far corner is
     /// √2 radii from the curve's middle.
     const BAND: f32 = ISLAND_RADIUS * 0.42 + 1.;
@@ -842,6 +863,11 @@ fn corners(frame: Color, glow: bool) -> impl Iterator<Item = El> {
         let el = if top { el.top(-out - 1.) } else { el.bottom(-out - 1.) };
         if left { el.left(-out - 1.) } else { el.right(-out - 1.) }
     };
+    // Only near the glow do its rings cross a corner.
+    let reach = GLOW_REACH as f32 + ISLAND_RADIUS;
+    let glow = here.zip(glow).filter(|(h, g)| {
+        h[0] - reach < g[2] && g[0] < h[2] + reach && h[1] - reach < g[3] && g[1] < h[3] + reach
+    });
     [(true, true), (true, false), (false, true), (false, false)].into_iter().map(
         move |(top, left)| {
             let band = div().absolute().border(BAND).border_color("app-bg");
@@ -850,16 +876,26 @@ fn corners(frame: Color, glow: bool) -> impl Iterator<Item = El> {
                 .absolute()
                 .size(ISLAND_RADIUS)
                 .overflow_hidden()
-                .child(around(band, BAND, top, left))
-                .child(around(curve, 0., top, left));
+                .child(around(band, BAND, top, left));
             cap = if top { cap.top(0.) } else { cap.bottom(0.) };
             cap = if left { cap.left(0.) } else { cap.right(0.) };
-            if glow {
-                for out in 1..=BAND.ceil() as i32 {
-                    cap = cap.child(around(glow_ring(out), out as f32, top, left));
+            if let Some((h, g)) = glow {
+                // The corner's box, in the layout: inside the frame.
+                let x = if left { h[0] + 1. } else { h[2] - 1. - ISLAND_RADIUS };
+                let y = if top { h[1] + 1. } else { h[3] - 1. - ISLAND_RADIUS };
+                for out in 1..=GLOW_REACH {
+                    let o = out as f32;
+                    cap = cap.child(
+                        glow_ring(out)
+                            .left(g[0] - o - x)
+                            .top(g[1] - o - y)
+                            .w(g[2] - g[0] + 2. * o)
+                            .h(g[3] - g[1] + 2. * o)
+                            .rounded(ISLAND_RADIUS + o),
+                    );
                 }
             }
-            cap
+            cap.child(around(curve, 0., top, left))
         },
     )
 }

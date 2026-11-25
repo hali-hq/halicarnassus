@@ -137,6 +137,8 @@ fn header_nodes(t: &Tiling, pane: u32, top: bool) -> Vec<hal_sdk::Node> {
         focused: 3,
         ghost: None,
         widths: Vec::new(),
+        islands: Vec::new(),
+        glow: None,
         bare: false,
         numbered: Vec::new(),
         workspace: 0,

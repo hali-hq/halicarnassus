@@ -60,6 +60,8 @@ fn narrow_panes_are_cramped() {
         focused: 3,
         ghost: None,
         widths: vec![(2, 200.), (3, 900.)],
+        islands: Vec::new(),
+        glow: None,
         bare: false,
         numbered: Vec::new(),
         workspace: 0,

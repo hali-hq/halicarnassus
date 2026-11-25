@@ -220,6 +220,8 @@ fn while_something_is_dragged_the_panes_take_no_drops_of_their_own() {
         focused: 3,
         ghost: None,
         widths: Vec::new(),
+        islands: Vec::new(),
+        glow: None,
         bare: false,
         numbered: Vec::new(),
         workspace: 0,
