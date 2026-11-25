@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795582277,
+      "by": "Paulius Imbrasas",
+      "text": "Fixed in src/plugins/view.rs (reveal_row): GPUI's scroll_to_reveal_item leaves tail-following on, so the next layout snapped the list back to its end. reveal_row now pauses following first; it resumes if the row ends at the bottom. Unit test plus a test instance on a 1525-item thread: reveal 156 moves the transcript and it stays. Merged to main (1f5d203).",
+      "thread": "T-vpwx: Conversation reveal doesn't scroll the transcript"
+    }
+  ],
   "created": 1795488640,
   "description": "`hal call conversation reveal <thread> <item>` answers \"Scrolled to item N\" but the transcript doesn't move (tested on main's build, 2026-11-23, on a 470-item thread with the transcript following its end; item ids 5 and 156). The request goes through `scroll_to_child` -> `ScrollRequests` -> `reveal_row` in `src/plugins/view.rs`. Suspect the list's tail-following snaps it back to the end, or the request is taken before the rows have heights. Found while testing scroll positions across restarts.",
   "id": "T-vpwx",
@@ -7,7 +14,7 @@
     "host"
   ],
   "priority": 0,
-  "status": "todo",
+  "status": "done",
   "title": "Conversation reveal doesn't scroll the transcript",
-  "updated": 1795488640
+  "updated": 1795582277
 }
