@@ -590,6 +590,8 @@ pub fn settle(cx: &mut App) {
             .update(cx, |_, window, cx| {
                 window.refresh();
                 window.draw(cx).clear(cx);
+                #[cfg(feature = "window-capture")]
+                crate::dev::pump_frames(window, cx);
             })
             .ok();
     }

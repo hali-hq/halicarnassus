@@ -115,6 +115,8 @@ pub enum Effect {
     WatchDrags(super::registry::DragWatch),
     /// `drag-cards`: drags drawn as small windows.
     DragCards(Vec<t::DragCard>),
+    /// `glide-nodes`: id prefixes of nodes that glide when a drag moves them.
+    GlideNodes(Vec<String>),
     /// `divider-clicks`: the action a click on a divider sends ("" for none).
     DividerClicks(String),
     /// `sliders`: click-action prefixes and their number of stops.
@@ -204,6 +206,11 @@ pub enum Effect {
     BackdropBlur(String, Option<t::BackdropSpec>),
     /// `set-blur`: the blur radius.
     SetBlur(f32),
+    /// `set-motion`: whether windows and panes move.
+    SetMotion {
+        windows: bool,
+        panes: bool,
+    },
     /// `webview-show`: (node id, the page, or none to stop).
     WebviewShow(String, Option<u32>),
     /// `select-input`: focus an input with its text selected.

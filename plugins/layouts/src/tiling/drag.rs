@@ -30,6 +30,11 @@ pub const DRAG_PREFIXES: [&str; 2] = ["pane:", "tab:"];
 /// The glass over a dragged pane's new place.
 pub(super) const DRAG_GLASS: &str = "tile-drag-glass";
 
+/// What a pane's node id starts with: as a pane is dragged, the others glide
+/// to make room (`host::glide_nodes`). Then the workspace's id and the
+/// pane's, as pane ids are only a workspace's own.
+pub const GLIDE_PREFIX: &str = "tile-pane-";
+
 /// The zone over where a dragged pane was, or a dragged tab's strip (see
 /// the module docs).
 const HOME_DROP: &str = "tile-drop-home";

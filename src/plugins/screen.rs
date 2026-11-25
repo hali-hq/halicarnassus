@@ -451,15 +451,23 @@ pub fn focus_view(view: u64, window: &mut Window, cx: &mut App) {
 /// drawn in the last frame; else to view `view` (`focus_view`), the focused
 /// view then. Not if something drawn already has the keyboard: what the
 /// modal did moved it there. Either way, focus ends up on a view that's on
-/// screen (or none), not on the modal's.
+/// screen (or none), not on the modal's. `going`: the modal's view (its id
+/// and its own handle), when it's still drawn as it fades out: what's in it
+/// counts as gone.
 pub fn return_keyboard(
     handle: Option<&FocusHandle>,
     view: Option<u64>,
+    going: Option<(u64, &FocusHandle)>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    if !window.focused(cx).is_some_and(|f| f.is_rendered(window)) {
-        if let Some(handle) = handle.filter(|h| h.is_rendered(window)) {
+    let there = |h: &FocusHandle, window: &Window| {
+        h.is_rendered(window) && !going.is_some_and(|(_, g)| g.contains(h, window))
+    };
+    let handle = handle.filter(|h| there(h, window));
+    let view = view.filter(|v| going.is_none_or(|(id, _)| *v != id));
+    if !window.focused(cx).is_some_and(|f| there(&f, window)) {
+        if let Some(handle) = handle {
             window.focus(handle, cx);
             follow(handle, view, cx);
             return;

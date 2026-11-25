@@ -1025,6 +1025,7 @@ fn swap_in(
             entry.list_drops.clear();
             entry.watch_drags = None;
             entry.drag_cards.clear();
+            entry.glide_nodes.clear();
             entry.divider_clicks.clear();
             entry.sliders.clear();
             entry.mentions.clear();

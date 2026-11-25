@@ -78,7 +78,7 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "NSApplication", "NSImage", "NSResponder", "NSWindow", "NSView", "NSVisualEffectView",
     "NSAppearance", "NSColor", "NSGraphics", "NSStackView", "NSTextField", "NSControl", "NSFont", "NSFontDescriptor",
-    "NSLayoutConstraint", "NSUserInterfaceLayout", "NSText", "NSGlassEffectView", "NSAlert", "NSEvent", "NSImageRep", "NSBitmapImageRep", "NSGraphicsContext", "NSWorkspace", "NSImageView", "NSButton", "NSRunningApplication", "NSColorSpace", "objc2-quartz-core",
+    "NSLayoutConstraint", "NSUserInterfaceLayout", "NSText", "NSGlassEffectView", "NSAlert", "NSEvent", "NSImageRep", "NSBitmapImageRep", "NSGraphicsContext", "NSWorkspace", "NSAccessibility", "NSImageView", "NSButton", "NSRunningApplication", "NSColorSpace", "objc2-quartz-core",
     "objc2-core-graphics", "objc2-core-foundation",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSArray", "NSGeometry", "NSObject", "NSString", "NSURL", "NSURLRequest", "NSUUID", "NSError", "NSDictionary", "NSKeyValueObserving", "NSJSONSerialization", "NSValue", "NSBundle", "NSProgress", "NSURLResponse", "NSDate", "NSRunLoop"] }

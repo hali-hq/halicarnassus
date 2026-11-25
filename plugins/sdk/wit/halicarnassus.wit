@@ -2059,6 +2059,14 @@ interface host {
     /// title bar, a blank body), each matched by its whole `drag` action.
     /// Replaces what you set before: set it again when they change.
     drag-cards: func(cards: list<drag-card>);
+    /// Your nodes whose id starts with one of `prefixes` (`"tile-pane-"`)
+    /// glide to their new place, rather than jump there, when a render
+    /// moves them while a drag you follow (`watch-drags`) is under way or
+    /// has just ended: the panes making room as a pane is dragged over
+    /// them. Only their place glides; a new size applies at once. Not while
+    /// pane motion is off (`set-motion`). Replaces what you set before; set
+    /// it in `init` (it's forgotten when your plugin reloads).
+    glide-nodes: func(prefixes: list<string>);
     /// Make a click on one of your splits' dividers (pressed and let go
     /// without moving; dragging still resizes) send
     /// `ui-event::action("<action>:<split id>:<n>")`, divider 0 being the
@@ -2428,6 +2436,13 @@ interface host {
     /// a see-through window (a theme with a translucent `app-bg`), and
     /// `backdrop-blur` glass. For everyone; the Themes panel sets it.
     set-blur: func(radius: f32);
+    /// Which of the app's own motion is on: `windows`, a window (⌘K,
+    /// Settings, the mini-agent…) fading and settling in as it opens and
+    /// out as it closes; `panes`, nodes named with `glide-nodes` gliding to
+    /// where a drag moves them. Until a plugin says otherwise, windows move
+    /// and panes don't; neither moves while macOS's Reduce motion is on. For everyone;
+    /// the Themes panel sets it (Settings → Appearance → Motion).
+    set-motion: func(windows: bool, panes: bool);
     /// Close a file you're done with. Until then the host keeps watching
     /// it for growth (a thread per open file), so close what isn't shown.
     file-close: func(handle: u32);

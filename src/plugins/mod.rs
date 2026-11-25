@@ -34,6 +34,7 @@ pub mod config;
 mod dividers;
 pub mod drive;
 pub mod fs;
+mod glide;
 pub mod hal_rules;
 pub mod hint;
 mod host_api;

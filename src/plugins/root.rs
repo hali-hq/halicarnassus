@@ -6,8 +6,9 @@
 use std::collections::HashSet;
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FontWeight, Global, IntoElement,
-    ParentElement, Render, Styled, Subscription, Window, deferred, div, prelude::*, px,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, FontWeight,
+    Global, IntoElement, ParentElement, Render, Styled, Subscription, Window, deferred, div,
+    prelude::*, px,
 };
 
 use super::{
@@ -20,7 +21,7 @@ use super::{
 };
 use crate::{
     processes::grants::{PendingApprovals, Question},
-    ui::{spinner, theme},
+    ui::{motion, spinner, theme},
 };
 
 /// A panel shown over everything (`open-modal`, `open-fullscreen`).
@@ -28,6 +29,31 @@ use crate::{
 struct Modal(Option<Opened>);
 
 impl Global for Modal {}
+
+/// Give the keyboard back to what had it when a modal opened (see
+/// `screen::return_keyboard`; `going`: the modal's view, fading out). Not
+/// mid-draw: plugins hear about the focus change.
+fn give_back(
+    back: ReturnFocus,
+    going: Option<(u64, gpui::FocusHandle)>,
+    window: &Window,
+    cx: &mut App,
+) {
+    let handle = window.window_handle();
+    cx.defer(move |cx| {
+        handle
+            .update(cx, |_, window, cx| {
+                super::screen::return_keyboard(
+                    back.handle.as_ref(),
+                    back.view,
+                    going.as_ref().map(|(id, h)| (*id, h)),
+                    window,
+                    cx,
+                );
+            })
+            .ok();
+    });
+}
 
 /// What the modal layer shows.
 #[derive(Clone, PartialEq)]
@@ -66,6 +92,15 @@ pub fn modal_open(cx: &App) -> bool {
 pub struct Root {
     layout: Option<(String, Entity<PluginView>)>,
     modal: Option<(Opened, Entity<PluginView>)>,
+    /// Counts windows opened and closed, so each one's motion starts over
+    /// (see [`Motion`]).
+    shown: u64,
+    /// How the open window came in: decided as it opened, so turning
+    /// motion on in Settings (a window) doesn't bring Settings in again.
+    modal_motion: Motion,
+    /// The window just closed, fading out (`motion::windows`): drawn as it
+    /// last was, taking no clicks, until [`motion::WINDOW_CLOSE`] is up.
+    closing: Option<(Opened, Entity<PluginView>, u64)>,
     /// The modifier hint showing (`set-modifier-hint`): panel, props, view.
     hint: Option<(String, String, Entity<PluginView>)>,
     /// The panel drawing notifications' toasts (`set-toast-panel`), and its view.
@@ -155,9 +190,13 @@ impl Root {
                 cx.defer(move |cx| super::screen::focus_owner(&handle, cx));
             }
         });
+        motion::follow_system(cx);
         Root {
             layout: None,
             modal: None,
+            shown: 0,
+            modal_motion: Motion::Still,
+            closing: None,
             hint: None,
             toasts: None,
             focus: cx.focus_handle(),
@@ -176,7 +215,9 @@ impl Root {
                 cx.observe_global::<quit::QuitPrompt>(|_, cx| cx.notify()),
                 cx.observe_global::<Notifications>(|_, cx| cx.notify()),
                 cx.observe_window_activation(window, |_, window, cx| {
-                    if !window.is_window_active() {
+                    if window.is_window_active() {
+                        motion::follow_system(cx);
+                    } else {
                         hint::deactivated(cx);
                     }
                 }),
@@ -214,7 +255,10 @@ impl Root {
         }
     }
 
-    fn sync_views(&mut self, cx: &mut Context<Self>) {
+    /// Mount what the window shows now. Returns whether the window that
+    /// was open began fading out.
+    fn sync_views(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut faded = false;
         let wanted = registry::current_layout(cx);
         if self.layout.as_ref().map(|(name, _)| name) != wanted.as_ref() {
             self.layout = wanted.and_then(|name| {
@@ -236,6 +280,22 @@ impl Root {
             .clone()
             .filter(|opened| registry::has_surface(&opened.panel, cx));
         if self.modal.as_ref().map(|(opened, _)| opened) != modal.as_ref() {
+            self.shown += 1;
+            // One window replacing another doesn't fade the first out.
+            self.closing = None;
+            let before = self.modal.take();
+            // The same panel again (Settings opened at another section)
+            // doesn't come in again.
+            let same = before.as_ref().map(|(o, _)| &o.panel) == modal.as_ref().map(|o| &o.panel);
+            if modal.is_none()
+                && let Some((opened, view)) = before
+                && motion::windows(cx)
+            {
+                self.fade_out(opened, view, cx);
+                faded = true;
+            }
+            self.modal_motion =
+                if motion::windows(cx) && !same { Motion::In(self.shown) } else { Motion::Still };
             self.modal = modal.and_then(|opened| {
                 let (plugin, surface) = registry::split_qualified(&opened.panel)?;
                 let (plugin, surface, view_props) =
@@ -288,6 +348,26 @@ impl Root {
                 Some((panel, view))
             });
         }
+        faded
+    }
+
+    /// Keep the window that just closed on screen while it fades out, as it
+    /// last drew (its plugin may have moved on: a palette clears its query).
+    fn fade_out(&mut self, opened: Opened, view: Entity<PluginView>, cx: &mut Context<Self>) {
+        view.update(cx, |view, _| view.frozen = true);
+        let shown = self.shown;
+        self.closing = Some((opened, view, shown));
+        cx.spawn(async move |root, cx| {
+            cx.background_executor().timer(motion::WINDOW_CLOSE).await;
+            root.update(cx, |root, cx| {
+                if root.closing.as_ref().is_some_and(|(.., at)| *at == shown) {
+                    root.closing = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// When nothing on screen has the keyboard (nothing was focused, or
@@ -324,24 +404,25 @@ impl Root {
                 Some(ReturnFocus { closed: true, ..back })
             }
             (Some(back), false) => {
-                let handle = window.window_handle();
-                // Not mid-draw: plugins hear about the focus change.
-                cx.defer(move |cx| {
-                    handle
-                        .update(cx, |_, window, cx| {
-                            super::screen::return_keyboard(
-                                back.handle.as_ref(),
-                                back.view,
-                                window,
-                                cx,
-                            );
-                        })
-                        .ok();
-                });
+                give_back(back, None, window, cx);
                 None
             }
             (None, false) => None,
         };
+    }
+
+    /// A window began fading out (see [`Root::fade_out`]). It keeps
+    /// drawing, its focused input included, so the keyboard would seem to
+    /// be somewhere still on screen and stay there, typing into a closed
+    /// window: give it back now, counting what that window drew as gone.
+    fn faded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let going = self.closing.as_ref().map(|(_, view, _)| {
+            let view = view.read(cx);
+            (view.id(), gpui::Focusable::focus_handle(view, cx))
+        });
+        if let Some(back) = self.return_focus.take() {
+            give_back(back, going, window, cx);
+        }
     }
 
     fn render_splash(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -911,7 +992,9 @@ impl Render for Root {
         self.return_keyboard(window, cx);
         self.keep_keyboard(window, cx);
         hint::check(window, cx);
-        self.sync_views(cx);
+        if self.sync_views(cx) {
+            self.faded(window, cx);
+        }
         self.drawn_key = Some(RootKey::now(cx));
         let ready = cx.global::<PluginRegistry>().ready;
         let restarting = crate::handoff::restart_screen(ready);
@@ -982,9 +1065,12 @@ impl Render for Root {
                 hint_layer(view, viewport)
             }))
             .children(quit::notice(cx).map(quit_notice))
+            .children(self.closing.as_ref().map(|(opened, view, shown)| {
+                modal_layer(opened, view, viewport, Motion::Out(*shown), cx)
+            }))
             .children(self.modal.as_ref().map(|(opened, view)| {
                 super::screen::drew_top(view, cx);
-                modal_layer(opened, view, viewport, cx)
+                modal_layer(opened, view, viewport, self.modal_motion, cx)
             }))
             // Above the modal too: a broken plugin may be the reason it's open.
             .children(self.render_corner(cx).map(|p| deferred(p).priority(4)))
@@ -996,7 +1082,9 @@ impl Render for Root {
             )
             .children(crate::handoff::restart_pill_shown().then(restart_pill))
             .child(webview_sweep(
-                self.hint.is_some(),
+                // A window fading out covers the pages under it, and its
+                // own: a page can't fade with it.
+                self.hint.is_some() || self.closing.is_some(),
                 self.modal.as_ref().map(|(_, v)| v.read(cx).id()),
                 cx,
             ))
@@ -1006,12 +1094,13 @@ impl Render for Root {
 /// Painted after everything else: web pages go where their nodes were drawn
 /// this frame, or away (see `src/ui/webview.rs`). Something GPUI draws over
 /// the app covers them: a modal, an approval card, ⌘P's glass with its keys,
-/// the modifier hint (`hint`), something being dragged. A page the modal's
-/// own view (`modal`) shows is over the modal, so only the rest covers it.
-fn webview_sweep(hint: bool, modal: Option<u64>, cx: &App) -> AnyElement {
+/// the modifier hint or a window fading out (`over_all`), something being
+/// dragged. A page the modal's own view (`modal`) shows is over the modal,
+/// so only the rest covers it.
+fn webview_sweep(over_all: bool, modal: Option<u64>, cx: &App) -> AnyElement {
     #[cfg(target_os = "macos")]
     {
-        let over_all = hint
+        let over_all = over_all
             || cx.has_active_drag()
             || !cx.global::<PendingApprovals>().0.is_empty()
             || crate::ui::backdrop::legend_shown();
@@ -1036,7 +1125,7 @@ fn webview_sweep(hint: bool, modal: Option<u64>, cx: &App) -> AnyElement {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (hint, modal, cx);
+        let _ = (over_all, modal, cx);
         div().into_any_element()
     }
 }
@@ -1136,15 +1225,34 @@ fn restart_pill() -> AnyElement {
     .into_any_element()
 }
 
+/// How the modal layer moves (`motion::windows`). Each carries the count
+/// of windows shown when it started ([`Root::shown`]), which names its
+/// animation, so the next window's starts over.
+#[derive(Clone, Copy)]
+enum Motion {
+    /// Not at all: motion is off.
+    Still,
+    /// Coming in: the dimming deepens, the window fades in and rises a
+    /// little into place.
+    In(u64),
+    /// Going: the dimming lifts and the window fades out, taking no clicks.
+    Out(u64),
+}
+
 /// The modal layer: the app dimmed, and the open panel over it. A panel
 /// declared as a window gets a frame for its size; any other draws its own
 /// card in a 640 px column. A click outside closes it. Opened fullscreen, the
 /// panel fills the window over the app dimmed nearly to black, with no frame
 /// (so there's no outside: the panel handles clicks on its background).
+///
+/// Its motion is an element animation: it builds the root again on each
+/// frame, but only while it runs (a sixth of a second), and the panes,
+/// cached, are reused.
 fn modal_layer(
     opened: &Opened,
     view: &Entity<PluginView>,
     viewport: gpui::Size<gpui::Pixels>,
+    motion: Motion,
     cx: &App,
 ) -> AnyElement {
     let surface = cx
@@ -1217,26 +1325,70 @@ fn modal_layer(
             (frame, ((viewport.height - height) * 0.4).max(px(0.)))
         }
     };
-    deferred(
-        div()
-            .id("modal-layer")
-            .absolute()
-            .top_0()
-            .left_0()
-            .w(viewport.width)
-            .h(viewport.height)
+    let dim = gpui::black().opacity(if opened.fullscreen { 0.88 } else { 0.4 });
+    let layer = div()
+        .id("modal-layer")
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(viewport.width)
+        .h(viewport.height)
+        .flex()
+        .justify_center()
+        // Not stretched to the layer's height: a compact window fits its content.
+        .items_start()
+        .pt(top);
+    // A fullscreen panel fades without moving: it has no frame to move.
+    let rise = if opened.fullscreen { 0. } else { motion::WINDOW_RISE };
+    let layer = moving(layer, frame, motion, dim, rise);
+    deferred(layer).priority(3).into_any_element()
+}
+
+/// The modal layer (`layer`, dimmed `dim`) with its window (`frame`), as
+/// `motion` moves them: the window rising `rise` px as it comes in.
+fn moving(
+    layer: gpui::Stateful<gpui::Div>,
+    frame: gpui::Stateful<gpui::Div>,
+    motion: Motion,
+    dim: gpui::Hsla,
+    rise: f32,
+) -> AnyElement {
+    match motion {
+        Motion::Still => layer
             .occlude()
-            .bg(gpui::rgba(if opened.fullscreen { 0x000000e0 } else { 0x00000066 }))
-            .flex()
-            .justify_center()
-            // Not stretched to the layer's height: a compact window fits its content.
-            .items_start()
-            .pt(top)
+            .bg(dim)
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| close_modal(cx))
-            .child(frame),
-    )
-    .priority(3)
-    .into_any_element()
+            .child(frame)
+            .into_any_element(),
+        Motion::In(shown) => layer
+            .occlude()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| close_modal(cx))
+            .child(frame.with_animation(
+                ("window-in", shown),
+                Animation::new(motion::WINDOW_OPEN).with_easing(motion::ease_out),
+                move |frame, t| frame.opacity(t).mt(px(rise * (1. - t))),
+            ))
+            .with_animation(
+                ("dim-in", shown),
+                Animation::new(motion::WINDOW_OPEN).with_easing(motion::ease_out),
+                move |layer, t| layer.bg(dim.opacity(t)),
+            )
+            .into_any_element(),
+        // Clicks go through to the app, but not into the window going:
+        // a cover over it takes them.
+        Motion::Out(shown) => layer
+            .child(frame.relative().child(div().absolute().inset_0().occlude()).with_animation(
+                ("window-out", shown),
+                Animation::new(motion::WINDOW_CLOSE).with_easing(motion::ease_in),
+                move |frame, t| frame.opacity(1. - t).mt(px(-rise * 0.4 * t)),
+            ))
+            .with_animation(
+                ("dim-out", shown),
+                Animation::new(motion::WINDOW_CLOSE).with_easing(motion::ease_in),
+                move |layer, t| layer.bg(dim.opacity(1. - t)),
+            )
+            .into_any_element(),
+    }
 }
 
 /// Bring the window up to date with what plugins draw now, rather than at

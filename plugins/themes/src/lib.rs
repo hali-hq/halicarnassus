@@ -11,6 +11,7 @@ use hal_sdk::*;
 const THEME_KEY: &str = "theme";
 const SEE_THROUGH_KEY: &str = "see-through";
 const BLUR_KEY: &str = "blur";
+const MOTION_KEY: &str = "motion";
 
 /// The app icons (the host's `app-icon` names) and what the picker calls them.
 const APP_ICONS: [(&str, &str); 3] =
@@ -25,6 +26,17 @@ const GLASS_SEE_THROUGH: usize = 2;
 /// How strongly what shows through is blurred (and ⌘P's glass): (name, radius).
 const BLUR: [(&str, f32); 4] = [("Off", 0.), ("Soft", 12.), ("Medium", 30.), ("Strong", 60.)];
 const BLUR_DEFAULT: usize = 2;
+/// What moves (`host::set_motion`): (name, the command's, windows, panes).
+/// Windows fade and settle in and out as they open and close (⌘K, the
+/// mini-agent, Settings); panes glide to make room as one is dragged.
+const MOTION: [(&str, &str, bool, bool); 3] = [
+    ("Off", "off", false, false),
+    ("Windows", "windows only", true, false),
+    ("Windows and panes", "windows and panes", true, true),
+];
+/// Windows only: panes gliding costs a frame of several ms per refresh while they move
+/// (see the 2026-11-24 history), so it waits to be asked for.
+const MOTION_DEFAULT: usize = 1;
 /// Dark's own panes (it overrides nothing), for making them see-through.
 const DARK_PANES: [(&str, u32); 2] = [("app-bg", 0x0e0e10ff), ("sidebar-bg", 0x131315ff)];
 
@@ -186,9 +198,16 @@ fn find(id: &str) -> Option<&'static Theme> {
 #[derive(Default)]
 struct Themes {
     current: String,
-    /// Indexes into `SEE_THROUGH` and `BLUR`.
+    /// Indexes into `SEE_THROUGH`, `BLUR` and `MOTION`.
     see_through: usize,
     blur: usize,
+    motion: usize,
+}
+
+/// Tell the host what moves at `level` of `MOTION`.
+fn apply_motion(level: usize) {
+    let (_, _, windows, panes) = MOTION[level.min(MOTION.len() - 1)];
+    host::set_motion(windows, panes);
 }
 
 impl Themes {
@@ -241,6 +260,12 @@ impl Themes {
         self.blur = level.min(BLUR.len() - 1);
         host::kv_set(BLUR_KEY, Some(&self.blur.to_string()));
         host::set_blur(BLUR[self.blur].1);
+    }
+
+    fn set_motion(&mut self, level: usize) {
+        self.motion = level.min(MOTION.len() - 1);
+        host::kv_set(MOTION_KEY, Some(&self.motion.to_string()));
+        apply_motion(self.motion);
     }
 
     /// The app icon picker: each icon as a tile, the one in use marked.
@@ -379,10 +404,14 @@ impl Plugin for Themes {
             .setting("theme", "Theme", "dark light oled black glass colors")
             .setting("see-through", "See-through", "transparent translucent opacity window desktop")
             .setting("blur", "Blur", "frosted glass backdrop")
+            .setting("motion", "Motion", "animation animate transitions fade glide reduce motion")
             .setting("app-icon", "App icon", "icon dock logo blueprint blue original")
             .command("settings", "Appearance…", None);
         for theme in THEMES {
             m = m.command(theme.id, &format!("Theme: {}", theme.name), None);
+        }
+        for (ix, (_, label, ..)) in MOTION.iter().enumerate() {
+            m = m.command(&format!("motion-{ix}"), &format!("Motion: {label}"), None);
         }
         for (name, label) in APP_ICONS {
             m = m.command(&format!("app-icon-{name}"), &format!("App icon: {label}"), None);
@@ -403,6 +432,8 @@ impl Plugin for Themes {
         self.see_through = saved(SEE_THROUGH_KEY, SEE_THROUGH.len()).unwrap_or(0);
         self.blur = saved(BLUR_KEY, BLUR.len()).unwrap_or(BLUR_DEFAULT);
         host::set_blur(BLUR[self.blur].1);
+        self.motion = saved(MOTION_KEY, MOTION.len()).unwrap_or(MOTION_DEFAULT);
+        apply_motion(self.motion);
         let mut saved = host::kv_get(THEME_KEY).unwrap_or_default();
         // OLED Islands was briefly a theme; its gaps are a layout setting now.
         if saved == "oled-islands" {
@@ -434,6 +465,17 @@ impl Plugin for Themes {
                     .text_xs()
                     .text_color("text-faint"),
             )
+            .child(div().pt(8.).child(settings_heading("Motion", hl == Some("motion"))))
+            .child(Self::levels("Motion", &MOTION.map(|(name, ..)| name), self.motion, "motion"))
+            .child(
+                text(
+                    "Windows (⌘K, the mini-agent, Settings) fade in and out as they open and close. \
+                     With panes, they glide to make room as you drag one, which costs a little \
+                     smoothness on a big window. Nothing moves while macOS's Reduce motion is on.",
+                )
+                .text_xs()
+                .text_color("text-faint"),
+            )
             .child(div().pt(8.).child(settings_heading("App icon", hl == Some("app-icon"))))
             .child(Self::app_icons())
             .child(
@@ -452,6 +494,11 @@ impl Plugin for Themes {
             UiEvent::Command(id) if id == "more-blur" => self.set_blur(self.blur + 1),
             UiEvent::Command(id) if id == "less-blur" => self.set_blur(self.blur.saturating_sub(1)),
             UiEvent::Command(id) if id == "settings" => open_settings(Some("hal.themes/themes")),
+            UiEvent::Command(id) if id.starts_with("motion-") => {
+                if let Ok(level) = id.trim_start_matches("motion-").parse() {
+                    self.set_motion(level);
+                }
+            }
             UiEvent::Command(id) if id.starts_with("app-icon-") => {
                 set_app_icon(id.trim_start_matches("app-icon-"));
             }
@@ -467,6 +514,8 @@ impl Plugin for Themes {
                     self.set_see_through(level);
                 } else if let Some(level) = a.strip_prefix("blur:").and_then(|l| l.parse().ok()) {
                     self.set_blur(level);
+                } else if let Some(level) = a.strip_prefix("motion:").and_then(|l| l.parse().ok()) {
+                    self.set_motion(level);
                 }
             }
             _ => {}

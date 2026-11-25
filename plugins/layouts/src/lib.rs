@@ -486,6 +486,8 @@ impl Plugin for Layouts {
             &tiling::DRAG_DRAWN.map(str::to_owned),
             tiling::DRAG_WATCH,
         );
+        // …gliding there, while pane motion is on.
+        host::glide_nodes(&[tiling::GLIDE_PREFIX.to_owned()]);
         // State from a build before workspaces has none: load what's saved instead.
         let has_workspaces =
             previous.as_deref().and_then(Value::parse).is_some_and(|v| v.get("ws").is_some());
@@ -661,7 +663,8 @@ impl Plugin for Layouts {
         // height, which a drag card, scaled down, doesn't show.
         let size = (view.width, view.height);
         let (layout, cards) = if self.ws.shows_bar() && !self.ws.tiling().in_focus_mode() {
-            let (panes, cards) = self.ws.tiling().render(size, false, self.numbered);
+            let (panes, cards) =
+                self.ws.tiling().render(size, false, self.numbered, self.ws.active_id());
             let layout = div()
                 .size_full()
                 .flex_col()
@@ -669,7 +672,7 @@ impl Plugin for Layouts {
                 .child(div().flex_1().min_h_0().child(panes));
             (layout, cards)
         } else {
-            self.ws.tiling().render(size, true, self.numbered)
+            self.ws.tiling().render(size, true, self.numbered, self.ws.active_id())
         };
         self.publish_drag_cards(&cards);
         if self.ws.tiling().shows_picker() {

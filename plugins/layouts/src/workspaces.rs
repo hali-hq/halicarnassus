@@ -112,6 +112,11 @@ impl Workspaces {
         &self.list[self.active].tiling
     }
 
+    /// The workspace shown's id.
+    pub fn active_id(&self) -> u32 {
+        self.list[self.active].id
+    }
+
     pub fn tiling_mut(&mut self) -> &mut Tiling {
         &mut self.list[self.active].tiling
     }

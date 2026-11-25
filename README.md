@@ -73,7 +73,7 @@ and watch the window update while you keep working.
 - **Layouts are plugins too.** The built-in one, *tiling*, splits panes any way you like (⌘D
   right, ⇧⌘D down, or the pane's buttons). ⌘P adds a ghost pane that the arrow keys move
   about, like a tiling window manager; Enter puts it there and opens its picker, Esc cancels.
-  Drag a pane by its header, like a window, onto another pane's edge to move it, or its center to swap: a small window follows the pointer, and the panes make room as you go, with the pane under glass where it would land (back where it started, nothing moves). Drag a tab out the same way to give it a pane of its own, onto a pane's center or another strip to move it there. Drag dividers to resize, or resize from the keyboard: ⌃⌘ + arrow (or a click on a divider) selects an edge of the focused pane, then the arrows move it, ↑/↓ along it reach a corner that moves every way, Tab goes round the pane's edges and corners, Enter keeps and Esc undoes; ⌘B hides and brings back the sidebar.
+  Drag a pane by its header, like a window, onto another pane's edge to move it, or its center to swap: a small window follows the pointer, and the panes glide to make room as you go, with the pane under glass where it would land (back where it started, nothing moves). Drag a tab out the same way to give it a pane of its own, onto a pane's center or another strip to move it there. Drag dividers to resize, or resize from the keyboard: ⌃⌘ + arrow (or a click on a divider) selects an edge of the focused pane, then the arrows move it, ↑/↓ along it reach a corner that moves every way, Tab goes round the pane's edges and corners, Enter keeps and Esc undoes; ⌘B hides and brings back the sidebar.
   Each pane remembers what it showed, like a browser tab: ⌘[ goes back, ⌘] forward.
   Closed a pane or tab by mistake? ⌘Z reopens it where it was, showing what it did (⇧⌘Z
   closes it again); in a text field, ⌘Z undoes typing first.
@@ -99,7 +99,8 @@ and watch the window update while you keep working.
   Plugins get the same pieces: `split()` nodes with draggable dividers (and, with
   `host::divider_clicks`, an action when one is clicked), and
   `draggable()`/`drop_target()` for moving things around (`host::watch_drags` follows a drag
-  as it moves, to preview where it lands; `host::drag_cards` draws one as a small window).
+  as it moves, to preview where it lands; `host::drag_cards` draws one as a small window;
+  `host::glide_nodes` makes nodes glide to where it moves them rather than jump).
 - **Publish, then hot reload**: saving a plugin's source changes nothing that runs, so
   half-done edits neither load nor pop up errors. Publishing does: `hal build <id>` (what Claude
   runs after a round of edits; compiler errors go back to it), or **Load changes** on the
@@ -126,7 +127,8 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
 - **Settings** (⌘, or the sidebar footer) has a section list that plugins add to: a manifest's
   `.settings(panel, title, icon)` puts that panel in Settings, and `.setting(id, title,
   keywords)` lists what's in it for Settings' search box. Built in: **Appearance** (themes,
-  see-through, blur), **Providers › Claude** (config folder, prompt cache, and compacting an idle
+  see-through, blur, motion: windows like ⌘K fading in and out, panes gliding as you drag
+  one; off while macOS's Reduce motion is on), **Providers › Claude** (config folder, prompt cache, and compacting an idle
   Claude thread just before its cache expires, off by default), **Providers › Codex** (off by
   default: turning it on adds Codex's models to the picker, and it says whether Codex was
   found), **Providers › Local models** (a model server on this Mac at any OpenAI-compatible
