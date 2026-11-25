@@ -1004,6 +1004,9 @@ impl Composer {
                     let model = (!arg.is_empty() && arg != "default").then_some(arg);
                     host::set_model(&thread, model);
                     pin_effort(&thread);
+                    if let Some(info) = host::thread(&thread) {
+                        notify_model(&info, model);
+                    }
                 }
             }
             "effort" => {
@@ -1016,6 +1019,9 @@ impl Composer {
                     && let Some((mode, _, _)) = arg.parse::<usize>().ok().and_then(|i| MODES.get(i))
                 {
                     host::set_mode(&thread, *mode);
+                    if let Some(info) = host::thread(&thread) {
+                        notify_mode(&info, *mode);
+                    }
                 }
             }
             "pick" => {
@@ -1067,8 +1073,16 @@ impl Composer {
 
     /// A switching key: the next model, effort level or permission mode,
     /// or the worktree tick (only where it shows).
+    ///
+    /// The model and effort keys only work on a new thread, where the
+    /// choice shows beside the prompt. On a running one a stray ⌥P once
+    /// moved a long thread to a costlier model unnoticed; its menus still
+    /// switch it.
     fn switch(&mut self, thread: &str, switch: Switch) {
         let Some(info) = host::thread(thread) else { return };
+        if matches!(switch, Switch::Model | Switch::Effort) && !is_fresh(&info) {
+            return;
+        }
         let models = all_models();
         match switch {
             Switch::Model => {
@@ -1107,7 +1121,9 @@ impl Composer {
                     .filter(|m| *m != PermissionMode::FullAccess)
                     .collect();
                 let at = cycle.iter().position(|m| *m == info.mode);
-                host::set_mode(thread, cycle[at.map_or(0, |i| (i + 1) % cycle.len())]);
+                let next = cycle[at.map_or(0, |i| (i + 1) % cycle.len())];
+                host::set_mode(thread, next);
+                notify_mode(&info, next);
             }
             Switch::Project => self.toggle_project_menu(thread),
             Switch::Worktree => {
@@ -3351,6 +3367,43 @@ fn save_known(known: &Known) {
     };
     let saved = json::Value::Object(known.iter().map(|(p, i)| (p.clone(), ids(i))).collect());
     host::kv_set(KNOWN_MODELS_KEY, Some(&saved.to_string()));
+}
+
+/// A running thread's model changed: say so, since a stray change can go
+/// unnoticed for a long time. A new thread shows its choice by the prompt.
+fn notify_model(info: &ThreadInfo, model: Option<&str>) {
+    if info.model.as_deref() == model {
+        return;
+    }
+    let name = PROVIDERS.with(|p| models::selected_model_name(model, &all_models(), &p.borrow()).1);
+    notify_switch(info, format!("Model: {name}"));
+}
+
+/// A running thread's permission mode changed (see [`notify_model`]).
+fn notify_mode(info: &ThreadInfo, mode: PermissionMode) {
+    if info.mode == mode {
+        return;
+    }
+    let Some((_, label, _)) = MODES.iter().find(|(m, _, _)| *m == mode) else { return };
+    notify_switch(info, format!("Mode: {label}"));
+}
+
+/// One notice per thread, each change replacing the last.
+fn notify_switch(info: &ThreadInfo, title: String) {
+    if is_fresh(info) {
+        return;
+    }
+    let spec = NotificationSpec {
+        key: format!("composer.switch:{}", info.id),
+        kind: "composer.switch".into(),
+        title,
+        body: info.title.clone(),
+        open: Some(format!("thread:{}", info.id)),
+        ..Default::default()
+    };
+    if let Err(err) = host::notify(&spec) {
+        host::log(&format!("couldn't announce a switch: {err}"));
+    }
 }
 
 fn notify_new_model(provider: &str, m: &ModelInfo, id: &str) {
