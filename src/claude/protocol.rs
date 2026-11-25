@@ -315,12 +315,15 @@ pub fn parse_events(line: &str) -> Vec<AgentEvent> {
 /// session's transcript keeps under its `uuid`: where a later resume can
 /// cut it (`--resume-session-at`).
 fn parse_checkpoint(msg: &Value) -> Option<AgentEvent> {
-    let kept = matches!(msg.get("type")?.as_str()?, "user" | "assistant");
-    let own = msg.get("parent_tool_use_id").is_none_or(Value::is_null);
-    if !(kept && own) {
+    let user = match msg.get("type")?.as_str()? {
+        "user" => true,
+        "assistant" => false,
+        _ => return None,
+    };
+    if !msg.get("parent_tool_use_id").is_none_or(Value::is_null) {
         return None;
     }
-    Some(AgentEvent::Checkpoint { id: str_field(msg, "uuid")? })
+    Some(AgentEvent::Checkpoint { id: str_field(msg, "uuid")?, user })
 }
 
 fn parse_message(msg: &Value) -> Option<AgentEvent> {
@@ -797,7 +800,7 @@ mod tests {
             parse_events(line)
                 .into_iter()
                 .filter_map(|e| match e {
-                    AgentEvent::Checkpoint { id } => Some(id),
+                    AgentEvent::Checkpoint { id, .. } => Some(id),
                     _ => None,
                 })
                 .collect()
@@ -806,7 +809,7 @@ mod tests {
         let echo = r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"},"parent_tool_use_id":null}"#;
         let events = parse_events(echo);
         assert!(
-            matches!(&events[..], [AgentEvent::UserEcho { .. }, AgentEvent::Checkpoint { id }] if id == "u1")
+            matches!(&events[..], [AgentEvent::UserEcho { .. }, AgentEvent::Checkpoint { id, user: true }] if id == "u1")
         );
         let reply = r#"{"type":"assistant","uuid":"a1","message":{"id":"m","content":[{"type":"text","text":"x"}]},"parent_tool_use_id":null}"#;
         assert_eq!(checkpoints(reply), ["a1"]);

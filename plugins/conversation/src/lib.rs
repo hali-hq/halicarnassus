@@ -320,7 +320,7 @@ impl Plugin for Conversation {
                     unfolded,
                 )
             }
-            Item::Assistant((text, _)) => div().py(4.).text_color("text").child(markdown(text)),
+            Item::Assistant((text, _)) => reply(thread, id, text),
             // Thinking that finished without any visible text is just noise.
             Item::Thinking((text, streaming, _)) if !streaming && text.trim().is_empty() => {
                 return div();
@@ -1564,6 +1564,26 @@ fn user_message(
         })
 }
 
+/// One of Claude's replies. Once it can be forked from, a fork button shows
+/// beside it while it's hovered, in the margin so the text doesn't move.
+fn reply(thread: &str, item: u64, text: String) -> El {
+    let body = div().py(4.).text_color("text").child(markdown(text));
+    if !host::item_forkable(thread, item) {
+        return body;
+    }
+    // See-through until the reply is hovered; the text sets its own color.
+    div()
+        .relative()
+        .text_color(faded("text-faint", 0.))
+        .hover(|s| s.text_color("text-faint"))
+        .child(body)
+        .child(div().absolute().top(4.).right(-24.).child(fork_button(
+            thread,
+            item,
+            "Fork from here: a new thread up to this reply",
+        )))
+}
+
 /// The small fork icon under a message or at a turn's end, in its parent's
 /// text color (see-through until the pointer is over it).
 fn fork_button(thread: &str, item: u64, tip: &str) -> El {
@@ -2297,6 +2317,13 @@ fn turn_end(thread: &str, item: u64, end: &TurnEnd, at: Option<u64>, forkable: b
     if let Some(at) = at {
         parts.push(time::when(at, host::now()));
     }
+    let color = if end.is_error && end.subtype != "error_during_execution" {
+        "danger"
+    } else {
+        "text-faint"
+    };
+    // The line's own color is see-through until it's hovered, and the label
+    // sets its own: the fork button at its end shows only then.
     div()
         .flex_row()
         .items_center()
@@ -2304,28 +2331,17 @@ fn turn_end(thread: &str, item: u64, end: &TurnEnd, at: Option<u64>, forkable: b
         .py(8.)
         .when_some(at, |d, at| d.tooltip(time::full(at)))
         .text_xs()
-        .text_color(if end.is_error && end.subtype != "error_during_execution" {
-            "danger"
-        } else {
-            "text-faint"
-        })
+        .text_color(faded("text-faint", 0.))
+        .hover(|s| s.text_color("text-faint"))
         .child(div().flex_none().h(1.).w(16.).bg("border-strong"))
-        .child(div().flex_none().child(parts.join("  ·  ")))
+        .child(div().flex_none().text_color(color).child(parts.join("  ·  ")))
         .child(div().flex_1().h(1.).bg("border"))
-        // Forking from here, at the line's end while it's hovered (see-through
-        // until then).
         .when(forkable, |d| {
-            d.child(
-                div()
-                    .flex_none()
-                    .text_color(faded("text-faint", 0.))
-                    .hover(|s| s.text_color("text-faint"))
-                    .child(fork_button(
-                        thread,
-                        item,
-                        "Fork from here: a new thread up to this turn's end",
-                    )),
-            )
+            d.child(div().flex_none().child(fork_button(
+                thread,
+                item,
+                "Fork from here: a new thread up to this turn's end",
+            )))
         })
 }
 

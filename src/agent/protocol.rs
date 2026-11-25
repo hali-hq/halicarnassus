@@ -240,8 +240,14 @@ pub enum AgentEvent {
     /// comes after it ([`StartRequest::resume_at`]): the agent's id for the
     /// message it just took in or wrote. Only an agent that can resume that
     /// way sends these; the thread's own messages only, not subagents'.
+    /// Each also names that message in the thread's transcript (its
+    /// `user` side or the agent's), so it can be found again later.
     Checkpoint {
         id: String,
+        /// The user's side of the conversation (a message, tools' results),
+        /// not the agent's.
+        #[serde(default)]
+        user: bool,
     },
     /// The agent read one of our user messages: its text.
     UserEcho {
@@ -853,7 +859,7 @@ mod tests {
                 cache: Some(CacheUsage { read: 1, written_5m: 2, written_1h: 3 }),
             },
             AgentEvent::UserEcho { text: "hello".into() },
-            AgentEvent::Checkpoint { id: "u".into() },
+            AgentEvent::Checkpoint { id: "u".into(), user: true },
             AgentEvent::PeerMessage(PeerMessage {
                 pid: Some(7),
                 from: "uds:x".into(),

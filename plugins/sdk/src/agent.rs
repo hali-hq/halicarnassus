@@ -407,10 +407,14 @@ pub enum Event {
     /// comes after it ([`StartRequest::resume_at`]): your id for the message
     /// the agent just took in or wrote. Send these only if you can resume
     /// that way (a thread offers to fork from them), and only for the
-    /// thread's own messages, not subagents'.
+    /// thread's own messages, not subagents'. The thread also notes the id
+    /// on the message, so it can find it again later.
     Checkpoint {
         /// The message's id.
         id: String,
+        /// The user's side of the conversation (a message, tools' results),
+        /// not the agent's.
+        user: bool,
     },
     /// The agent read one of the user's messages: its text.
     UserEcho {
@@ -543,7 +547,9 @@ impl Event {
                 ]),
             ),
             Event::UserEcho { text } => ("user_echo", object([("text", text.to_json())])),
-            Event::Checkpoint { id } => ("checkpoint", object([("id", id.to_json())])),
+            Event::Checkpoint { id, user } => {
+                ("checkpoint", object([("id", id.to_json()), ("user", user.to_json())]))
+            }
             Event::PeerMessage(peer) => ("peer_message", peer.to_json()),
             Event::ToolResults { parent_tool_use_id, results } => (
                 "tool_results",
@@ -1036,7 +1042,7 @@ mod tests {
                 cache: Some(CacheUsage { read: 1, written_5m: 2, written_1h: 3 }),
             },
             Event::UserEcho { text: "hello".into() },
-            Event::Checkpoint { id: "u".into() },
+            Event::Checkpoint { id: "u".into(), user: true },
             Event::PeerMessage(PeerMessage {
                 pid: Some(7),
                 from: "uds:x".into(),

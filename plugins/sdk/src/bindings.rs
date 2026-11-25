@@ -16840,9 +16840,10 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// Whether `fork-thread-at` can fork from this item: a `user` message or
-            /// a `turn-end` whose place in the conversation the app recorded (not
-            /// those from before it did, nor every provider's).
+            /// Whether `fork-thread-at` can fork from this item: a `user` message,
+            /// an `assistant` reply or a `turn-end` whose place in the conversation
+            /// the app recorded (not those from before it did, nor every
+            /// provider's).
             #[allow(async_fn_in_trait)]
             pub fn item_forkable(thread: &str, item: u64) -> bool {
                 unsafe {
@@ -16869,8 +16870,8 @@ pub mod hal {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// Start a new thread from this one's conversation up to `item` (see
-            /// `item-forkable`): through a `turn-end`, or up to just before a `user`
-            /// message, which the caller may put in the new thread's composer to
+            /// `item-forkable`): through a `turn-end` or an `assistant` reply, or up
+            /// to just before a `user` message, which the caller may put in the new thread's composer to
             /// edit and send again (`call-plugin("hal.composer", "draft", …)`). The
             /// thread may be running. Switches to the new thread, nested under this
             /// one, and returns its id.

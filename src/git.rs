@@ -1,7 +1,7 @@
 //! Just enough git to say where a thread works: which checkout a folder is
 //! in, its branch, and whether it's a linked worktree. Read from the `.git`
 //! files (no `git` process), so it's cheap enough to do after every tool call.
-//! Making a worktree does run `git`.
+//! Making a worktree, and [`snapshot`], do run `git`.
 
 use std::{
     path::{Path, PathBuf},
@@ -27,6 +27,32 @@ impl Checkout {
     pub fn is_linked(&self) -> bool {
         self.main.as_deref() != Some(self.root.as_path())
     }
+}
+
+/// A checkout's state at one moment: its commit, and whether files differed
+/// from it. Enough to see later what a turn changed.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Snapshot {
+    /// The checkout's top folder.
+    pub root: PathBuf,
+    /// HEAD's full commit id.
+    pub commit: String,
+    /// Files differed from it (untracked ones included).
+    pub dirty: bool,
+}
+
+/// The state of the checkout `dir` is in; `None` outside one, or before its
+/// first commit. Runs `git` twice, so not on the main thread. It takes no
+/// locks, so it can't get in the way of git commands running meanwhile.
+pub fn snapshot(dir: &Path) -> Option<Snapshot> {
+    let root = checkout(dir)?.root;
+    let run = |args: &[&str]| {
+        let out = git_in(&root).arg("--no-optional-locks").args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let commit = run(&["rev-parse", "--verify", "HEAD"])?;
+    let dirty = !run(&["status", "--porcelain"])?.is_empty();
+    Some(Snapshot { root, commit, dirty })
 }
 
 /// The checkout `dir` is in, if any.
@@ -301,6 +327,25 @@ mod tests {
             ],
         );
         (tmp, main)
+    }
+
+    #[test]
+    fn a_snapshot_has_the_commit_and_whether_files_changed() {
+        let (tmp, main) = repo();
+        std::fs::create_dir_all(main.join("sub")).unwrap();
+        let clean = snapshot(&main.join("sub")).unwrap();
+        assert_eq!((clean.root.as_path(), clean.dirty), (main.as_path(), false));
+        assert_eq!(clean.commit.len(), 40, "{}", clean.commit);
+        // A new file counts, untracked as it is.
+        std::fs::write(main.join("new.txt"), "x").unwrap();
+        let dirty = snapshot(&main).unwrap();
+        assert_eq!((dirty.commit, dirty.dirty), (clean.commit, true));
+        // Outside a checkout, or before its first commit: nothing.
+        assert_eq!(snapshot(&tmp.0), None);
+        let empty = tmp.0.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        git(&empty, &["init", "-q"]);
+        assert_eq!(snapshot(&empty), None);
     }
 
     #[test]

@@ -824,7 +824,8 @@ impl AppState {
     }
 
     /// A new thread from `id`'s conversation up to its item `item`: through
-    /// a turn's end, or up to just before a message (see `Item::fork_from`).
+    /// a turn's end or a reply, or up to just before a message (see
+    /// `Item::fork_from`).
     /// It may be running: what's forked has happened already. The fork gets
     /// the id `fork_id` (a new one if `None`), and goes right below the
     /// original, nested under it.
@@ -1651,14 +1652,14 @@ fn as_fork(snapshot: &mut store::ThreadSnapshot, title: &str, now: u64) {
 }
 
 /// Cut a fork's saved state ([`as_fork`]) down to what a fork from item
-/// `item` keeps (see `Item::fork_from`): through a turn's end, or everything
-/// before a message. Whatever was under way after it (a running turn, its
+/// `item` keeps (see `Item::fork_from`): through a turn's end or a reply, or
+/// everything before a message. Whatever was under way after it (a running turn, its
 /// prompt cache) stays with the original.
 fn cut_at(snapshot: &mut store::ThreadSnapshot, item: u64) -> Result<(), String> {
     let ix = snapshot.items.iter().position(|i| i.id == item).ok_or("No such item.")?;
     let point = snapshot.items[ix].fork_from.clone().ok_or("There's no forking from there.")?;
     let keep = match &snapshot.items[ix].kind {
-        ItemKind::TurnEnd { .. } => ix + 1,
+        ItemKind::TurnEnd { .. } | ItemKind::Assistant { .. } => ix + 1,
         ItemKind::User { .. } => ix,
         _ => return Err("There's no forking from there.".into()),
     };
@@ -1730,10 +1731,11 @@ mod tests {
             (end(), at("a1")),
             (user("two"), at("a1")),
             (ItemKind::Notice { text: "n".into(), error: false }, None),
+            (ItemKind::Assistant { text: "r".into(), streaming: false }, at("r2")),
             (end(), at("a2")),
         ];
         for (id, (kind, fork_from)) in (0..).zip(items) {
-            original.items.push(Item { id, kind, at: None, fork_from });
+            original.items.push(Item { id, kind, at: None, fork_from, message: None, git: None });
         }
         let fork = |item: u64| {
             let bytes = store::encode_thread(&original.snapshot()).unwrap();
@@ -1754,6 +1756,9 @@ mod tests {
         let fresh = fork(0).unwrap();
         assert!(fresh.items.is_empty());
         assert_eq!((fresh.session_id, fresh.fork_pending, fresh.checkpoint), (None, false, None));
+        // Through a reply, in the middle of its turn.
+        let reply = fork(4).unwrap();
+        assert_eq!((reply.items.len(), reply.resume_at.as_deref()), (5, Some("r2")));
         // Not from just anywhere.
         assert!(fork(3).is_err());
         assert!(fork(9).is_err());
