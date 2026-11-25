@@ -879,9 +879,11 @@ fn glow_ring(out: i32) -> El {
 /// color (the file viewer, a terminal, a themed conversation) paints the
 /// bit of each corner outside the curve too: square corners against the
 /// window behind, over the frame's curve, and over the focused pane's glow
-/// when it reaches there. Each corner's box gets that bit back: a band in
-/// the window's color just outside the curve, cut off by the box, the
-/// glow's rings that cross it, and the curve of the pane's `frame` again.
+/// when it reaches there. Each corner's box, cut off at the box, gets the
+/// glow's rings that cross it back (they cover that bit), and the curve of
+/// the pane's `frame` again. Nothing stands in for the window there: with a
+/// see-through theme no color can, so away from the glow the corner stays
+/// as the view paints it.
 ///
 /// `here` is where this pane is and `glow` where the glowing one is
 /// ([`island`]), for placing the rings.
@@ -890,9 +892,6 @@ fn corners(
     here: Option<[f32; 4]>,
     glow: Option<[f32; 4]>,
 ) -> impl Iterator<Item = El> {
-    /// How far a corner's box reaches past the curve: its far corner is
-    /// √2 radii from the curve's middle.
-    const BAND: f32 = ISLAND_RADIUS * 0.42 + 1.;
     // A rounded box this far out from the pane: its corner shares the
     // pane's curve's middle, and is big enough that only that corner
     // reaches into the corner's box. Placed from inside the pane's 1px
@@ -910,13 +909,8 @@ fn corners(
     });
     [(true, true), (true, false), (false, true), (false, false)].into_iter().map(
         move |(top, left)| {
-            let band = div().absolute().border(BAND).border_color("app-bg");
             let curve = div().absolute().border_1().border_color(frame.clone());
-            let mut cap = div()
-                .absolute()
-                .size(ISLAND_RADIUS)
-                .overflow_hidden()
-                .child(around(band, BAND, top, left));
+            let mut cap = div().absolute().size(ISLAND_RADIUS).overflow_hidden();
             cap = if top { cap.top(0.) } else { cap.bottom(0.) };
             cap = if left { cap.left(0.) } else { cap.right(0.) };
             if let Some((h, g)) = glow {
