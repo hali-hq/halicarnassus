@@ -28657,6 +28657,8 @@ pub mod hal {
             /// takes to show its `child`-th child (0-based), when it next draws. For
             /// lists navigated with the keyboard: call it when the highlight moves.
             /// Also takes a `list` (by its `list-spec.id`): `child` is then a row.
+            /// A row past the last one goes to the list's end, and a `follow-tail`
+            /// list follows it again (after the user sends a message, say).
             #[allow(async_fn_in_trait)]
             pub fn scroll_to_child(id: &str, child: u32) -> () {
                 unsafe {

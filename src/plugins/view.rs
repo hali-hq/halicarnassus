@@ -1020,9 +1020,21 @@ impl PluginView {
                         )
                     });
                 let (state, spliced_from) = self.sync_list(spec);
-                if let Some((row, known)) = request {
+                match request {
+                    // Past the last row: the end, following it again if the
+                    // list follows its tail (a message just sent).
+                    Some((row, _)) if row >= spec.items.len() => {
+                        if spec.follow_tail {
+                            state.set_follow_mode(FollowMode::Tail);
+                        } else {
+                            state.scroll_to_end();
+                        }
+                    }
                     // Rows spliced in have no heights yet.
-                    reveal_row(&state, row, known && spliced_from.is_none_or(|from| from > row));
+                    Some((row, known)) => {
+                        reveal_row(&state, row, known && spliced_from.is_none_or(|from| from > row))
+                    }
+                    None => {}
                 }
                 let list_id = spec.id.clone();
                 el = el.child(

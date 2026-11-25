@@ -975,6 +975,7 @@ impl Composer {
                 // Sent as is, still from whoever wrote it.
                 if then == "send" {
                     host::send_queued(thread, id);
+                    host::call_plugin("hal.conversation", "follow", &[thread.to_owned()]);
                     return;
                 }
                 let Some((text, attachments)) = host::unqueue_message(thread, id) else { return };
@@ -1193,6 +1194,9 @@ impl Composer {
             host::queue_message(thread, &text, &attachments);
         } else {
             host::send(thread, &text, &attachments);
+            // Scrolled up, the transcript would stay put: bring it down to
+            // what was just sent, and follow the reply.
+            host::call_plugin("hal.conversation", "follow", &[thread.to_owned()]);
         }
         host::set_input_text(&input_id(thread), "");
     }
