@@ -237,23 +237,6 @@ fn a_divider_gone_ends_resize_mode() {
 }
 
 #[test]
-fn a_click_on_a_divider_or_where_they_meet_selects_it() {
-    let mut t = cross(3);
-    // What the host's action carries after `tile-divider:` (`handle` would
-    // also give the mode the keyboard, which needs the host).
-    assert!(t.select_clicked("tile-2:0"));
-    assert_eq!(selected_edge(&t), Some(edge(2, 0)));
-    assert!(t.select_clicked("tile-5:0;tile-1:0;tile-2:0"));
-    assert_eq!(selected_junction(&t), Some(vec![edge(1, 0), edge(2, 0), edge(5, 0)]));
-    // Not ours, or not there: nothing.
-    let mut t = cross(3);
-    for bad in ["tile-9:0", "tile-2:1", "ws-1:0", ""] {
-        assert!(!t.select_clicked(bad), "{bad}");
-        assert!(!t.resizing(), "{bad}");
-    }
-}
-
-#[test]
 fn junctions_are_where_dividers_end_on_others() {
     let t = cross(3);
     let js = junctions(&t.root.lines());

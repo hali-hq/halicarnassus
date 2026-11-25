@@ -63,7 +63,7 @@ pub use self::{
     focus::Dir,
     presets::Preset,
     render::title_of,
-    resize::{DIVIDER_CLICK, focus_resize_field},
+    resize::focus_resize_field,
 };
 
 const SIDEBAR: &str = "panel:hal.sidebar/threads";

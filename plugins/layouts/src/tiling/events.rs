@@ -203,13 +203,6 @@ impl Tiling {
     }
 
     pub(super) fn action(&mut self, action: &str) -> bool {
-        if let Some(dividers) = action.strip_prefix(DIVIDER_CLICK).and_then(|a| a.strip_prefix(':'))
-        {
-            if self.select_clicked(dividers) {
-                focus_resize_field();
-            }
-            return false;
-        }
         // A pane dragged by its header went somewhere else, or let go.
         if action == DRAG_WATCH {
             self.follow_drag(host::current_drag());

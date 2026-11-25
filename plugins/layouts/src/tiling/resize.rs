@@ -1,9 +1,8 @@
 //! Resize mode: pick a divider, or a junction where dividers meet, and move
 //! it with the arrow keys.
 //!
-//! ⌃⌘ + arrow selects the focused pane's edge on that side, and a click on a
-//! divider or junction selects that one (`host::divider_clicks`); the
-//! selection is lit. Then the arrows across a divider move it (⇧: further),
+//! ⌃⌘ + arrow selects the focused pane's edge on that side; the selection is
+//! lit. Then the arrows across a divider move it (⇧: further),
 //! the arrows along it go to the next junction on it that way, and a
 //! junction moves all four ways, taking every divider that meets there
 //! along. Tab and ⇧Tab go round the focused pane's edges and corners. Enter
@@ -34,12 +33,6 @@ pub(super) enum Selected {
 }
 
 impl Selected {
-    fn junction(mut edges: Vec<Edge>) -> Self {
-        edges.sort_unstable();
-        edges.dedup();
-        Selected::Junction(edges)
-    }
-
     /// The same divider or junction, wherever along a divider it starts from.
     fn same(&self, other: &Selected) -> bool {
         match (self, other) {
@@ -104,10 +97,6 @@ pub(super) const MIN_SHARE: f32 = 0.06;
 
 /// The field nobody sees that takes the keys in resize mode.
 pub(super) const RESIZE_INPUT: &str = "tile-resize";
-
-/// The start of the action the host sends when a divider is clicked
-/// (`host::divider_clicks`).
-pub const DIVIDER_CLICK: &str = "tile-divider";
 
 /// The keys resize mode takes from its field.
 const RESIZE_KEYS: [&str; 12] = [
@@ -230,37 +219,6 @@ impl Tiling {
             None => self.resize = Some(Resize { selected, before: self.shape() }),
         }
         self.menu = None;
-    }
-
-    /// The host's `divider-clicks` action, `tile-divider:<split>:<ix>`, with
-    /// `;` and another `<split>:<ix>` for each divider meeting there: select
-    /// that divider (from its middle) or junction, like
-    /// [`Tiling::select_edge`]. Returns whether it named one of ours.
-    pub(super) fn select_clicked(&mut self, dividers: &str) -> bool {
-        let edges: Option<Vec<Edge>> = dividers
-            .split(';')
-            .map(|d| {
-                let (split, ix) = d.rsplit_once(':')?;
-                let split = split.strip_prefix("tile-")?.parse().ok()?;
-                Some(Edge { split, boundary: ix.parse().ok()? })
-            })
-            .collect();
-        let lines = self.root.lines();
-        let Some(edges) =
-            edges.filter(|e| !e.is_empty() && e.iter().all(|e| lines.iter().any(|l| l.edge == *e)))
-        else {
-            return false;
-        };
-        self.drop_ghost();
-        let selected = match edges.as_slice() {
-            [edge] => {
-                let line = lines.iter().find(|l| l.edge == *edge).copied();
-                Selected::Edge { edge: *edge, near: line.map_or(0.5, |l| (l.from + l.to) / 2.) }
-            }
-            _ => Selected::junction(edges),
-        };
-        self.select(selected);
-        true
     }
 
     /// Leave resize mode. `keep`: with the sizes as they are now; else as

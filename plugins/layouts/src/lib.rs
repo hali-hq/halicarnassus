@@ -478,8 +478,6 @@ impl Plugin for Layouts {
             ("tab-drop".into(), Axis::Horizontal),
             ("ws-drop".into(), Axis::Horizontal),
         ]);
-        // A click on a divider selects it for the resize keys.
-        host::divider_clicks(tiling::DIVIDER_CLICK);
         // A pane dragged by its header: the panes make room where it would land.
         host::watch_drags(
             &tiling::DRAG_PREFIXES.map(str::to_owned),
