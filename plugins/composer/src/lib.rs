@@ -20,6 +20,7 @@ use hal_sdk::{
     *,
 };
 
+mod model_menu;
 mod project;
 
 const ID: &str = "hal.composer";
@@ -119,6 +120,10 @@ struct Composer {
     project_query: String,
     /// The highlighted row of that menu.
     project_picked: usize,
+    /// What's typed in the open model menu's filter (see `model_menu`).
+    model_query: String,
+    /// The highlighted model in that menu.
+    model_picked: usize,
     /// The id of the next `import-attachments` call (see [`Imports`]).
     next_import: u64,
 }
@@ -133,16 +138,16 @@ struct Keys {
     send: Vec<String>,
     queue: Vec<String>,
     newline: Vec<String>,
-    /// Switch the model, effort and permission mode in turn, and the
-    /// new-thread worktree tick: `Switch` names them.
+    /// Switch the permission mode, open the model and project menus, and
+    /// the new-thread worktree tick: `Switch` names them.
     switches: Vec<(Switch, Vec<String>)>,
 }
 
 /// What the composer's switching keys change (see [`Keys::switches`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Switch {
+    /// Opens the model menu (model and effort), filter focused.
     Model,
-    Effort,
     Mode,
     /// Opens the project menu rather than switching: there are too many
     /// projects to step through.
@@ -151,14 +156,12 @@ enum Switch {
 }
 
 impl Switch {
-    const ALL: [Switch; 5] =
-        [Switch::Mode, Switch::Model, Switch::Effort, Switch::Project, Switch::Worktree];
+    const ALL: [Switch; 4] = [Switch::Mode, Switch::Model, Switch::Project, Switch::Worktree];
 
     /// Its key's id in the manifest.
     fn key(self) -> &'static str {
         match self {
-            Switch::Model => "next-model",
-            Switch::Effort => "next-effort",
+            Switch::Model => "model-menu",
             Switch::Mode => "next-mode",
             Switch::Project => "project",
             Switch::Worktree => "worktree",
@@ -169,7 +172,6 @@ impl Switch {
     fn hint(self) -> &'static str {
         match self {
             Switch::Model => "model",
-            Switch::Effort => "effort",
             Switch::Mode => "mode",
             Switch::Project => "project",
             Switch::Worktree => "worktree",
@@ -434,8 +436,7 @@ impl Plugin for Composer {
             .key("queue", "Queue until Claude is done", &["cmd-enter"])
             .key("newline", "New line", &["shift-enter", "alt-enter"])
             .key("next-mode", "Next permission mode", &["shift-tab"])
-            .key("next-model", "Next model", &["alt-p"])
-            .key("next-effort", "Next effort level", &["alt-t"])
+            .key("model-menu", "Choose model and effort…", &["alt-p"])
             .key("project", "New thread: start in another project…", &["alt-o"])
             .key("worktree", "New thread: start in a new git worktree (on or off)", &["alt-w"])
             // Sends, queues and switches modes. Built-ins have it without
@@ -767,6 +768,14 @@ impl Composer {
                 ]);
                 host::open_modal(SETTINGS, &props);
             }
+            UiEvent::InputChanged(state) if state.id.starts_with("composer-model:") => {
+                self.model_filter(state.text);
+            }
+            UiEvent::InputKey((state, key)) if state.id.starts_with("composer-model:") => {
+                if let Some(thread) = state.id.strip_prefix("composer-model:") {
+                    self.model_key(thread, &key);
+                }
+            }
             UiEvent::InputKey((state, key)) if state.id.starts_with("composer-project:") => {
                 if let Some(thread) = state.id.strip_prefix("composer-project:") {
                     self.project_key(thread, &key);
@@ -897,6 +906,8 @@ impl Composer {
                         self.insert_at_cursor(thread, &text);
                     }
                     host::focus_input(&input_id(thread));
+                } else if let Some(thread) = token.strip_prefix("model-focus:") {
+                    host::focus_input(&model_menu::filter_id(thread));
                 } else if let Some(thread) = token.strip_prefix("project-focus:") {
                     host::focus_input(&project::filter_id(thread));
                 } else if let Some(thread) = token.strip_prefix("spans:") {
@@ -986,9 +997,10 @@ impl Composer {
                 // "menu:<which>:<thread>"
                 let Some((which, thread)) = arg.split_once(':') else { return };
                 let Some(menu) = Menu::parse(which) else { return };
-                if menu == Menu::Project {
-                    self.toggle_project_menu(thread);
-                    return;
+                match menu {
+                    Menu::Project => return self.toggle_project_menu(thread),
+                    Menu::Model => return self.toggle_model_menu(thread),
+                    _ => {}
                 }
                 let same = self.menu.as_ref().is_some_and(|(t, m)| t == thread && *m == menu);
                 self.menu = if same { None } else { Some((thread.to_owned(), menu)) };
@@ -1000,18 +1012,18 @@ impl Composer {
                 host::focus_input(&input_id(arg));
             }
             "model" => {
-                if let Some((thread, _)) = self.menu.take() {
-                    let model = (!arg.is_empty() && arg != "default").then_some(arg);
-                    host::set_model(&thread, model);
-                    pin_effort(&thread);
-                    if let Some(info) = host::thread(&thread) {
-                        notify_model(&info, model);
-                    }
+                if let Some((thread, _)) = self.menu.clone()
+                    && let Some(info) = host::thread(&thread)
+                    && !arg.is_empty()
+                {
+                    self.pick_model(&thread, &info, arg);
                 }
             }
+            // The menu stays open: the model may be picked next.
             "effort" => {
-                if let Some((thread, _)) = self.menu.take() {
-                    host::set_effort(&thread, (!arg.is_empty()).then_some(arg));
+                if let Some((thread, _)) = &self.menu {
+                    host::set_effort(thread, (!arg.is_empty()).then_some(arg));
+                    host::focus_input(&model_menu::filter_id(thread));
                 }
             }
             "mode" => {
@@ -1071,47 +1083,16 @@ impl Composer {
         }
     }
 
-    /// A switching key: the next model, effort level or permission mode,
-    /// or the worktree tick (only where it shows).
+    /// A switching key: the next permission mode, the model or project
+    /// menu, or the worktree tick (only where it shows).
     ///
-    /// The model and effort keys only work on a new thread, where the
-    /// choice shows beside the prompt. On a running one a stray ⌥P once
-    /// moved a long thread to a costlier model unnoticed; its menus still
-    /// switch it.
+    /// The model key opens a menu rather than stepping through models: on
+    /// a running thread a stray ⌥P once moved a long thread to a costlier
+    /// model unnoticed.
     fn switch(&mut self, thread: &str, switch: Switch) {
         let Some(info) = host::thread(thread) else { return };
-        if matches!(switch, Switch::Model | Switch::Effort) && !is_fresh(&info) {
-            return;
-        }
-        let models = all_models();
         match switch {
-            Switch::Model => {
-                let (current, label) = model_name(&info, &models);
-                let offered = offered_models(&info, &models);
-                let list =
-                    shown_models(latest_models(&offered, current.as_deref()), current.as_deref());
-                // Nothing picked yet: the default, known only by name ("Opus 5.5").
-                let family =
-                    |m: &ModelInfo| m.display_name.split(' ').next().unwrap_or_default().to_owned();
-                let at = match &current {
-                    Some(id) => list.iter().position(|m| model_id(m) == *id),
-                    None => list
-                        .iter()
-                        .position(|m| !family(m).is_empty() && label.starts_with(&family(m))),
-                };
-                if let Some(next) = list.get(at.map_or(0, |i| (i + 1) % list.len())) {
-                    host::set_model(thread, Some(&model_id(next)));
-                    pin_effort(thread);
-                }
-            }
-            Switch::Effort => {
-                let levels = effort_levels(&info, &models);
-                let current = pinned_effort(&info, &models);
-                let at = levels.iter().position(|l| current.as_deref() == Some(l.as_str()));
-                if let Some(next) = levels.get(at.map_or(0, |i| (i + 1) % levels.len())) {
-                    host::set_effort(thread, Some(next));
-                }
-            }
+            Switch::Model => self.toggle_model_menu(thread),
             // Full access isn't in the cycle (as in Claude Code): it's picked
             // from the menu on purpose, never landed on by pressing again.
             Switch::Mode => {
@@ -1912,9 +1893,11 @@ impl Composer {
 
         let models = all_models();
         let (_, model_label) = model_name(info, &models);
-        let model = match &pinned_effort(info, &models) {
-            Some(effort) => format!("{model_label} · {}", effort_label(effort)),
-            None => model_label,
+        // Shown whole however narrow the pane: the model's name gives way.
+        let effort = pinned_effort(info, &models).map(|e| effort_label(&e));
+        let model = match &effort {
+            Some(effort) => format!("{model_label} · {effort}"),
+            None => model_label.clone(),
         };
         let (_, mode_label, _) =
             MODES.iter().find(|(m, _, _)| *m == info.mode).unwrap_or(&MODES[0]);
@@ -1993,11 +1976,16 @@ impl Composer {
                     Menu::Model,
                     open,
                     "sparkle",
-                    if icons_only { String::new() } else { model.clone() },
+                    if icons_only { String::new() } else { model_label },
+                    effort.map(|e| if icons_only { e } else { format!("· {e}") }),
                     "text-muted",
-                    self.model_menu(info),
+                    if open == Some(Menu::Model) { self.model_menu(thread, info) } else { div() },
                 )
-                .when(icons_only, |d| d.tooltip(model.clone()).flex_none())
+                .tooltip(match self.keys.label(Switch::Model) {
+                    Some(key) => format!("{model} ({key})"),
+                    None => model,
+                })
+                .when(icons_only, |d| d.flex_none())
                 .when(!icons_only, |d| d.min_w(84.)),
             )
             .child(
@@ -2007,6 +1995,7 @@ impl Composer {
                     open,
                     "shield",
                     if tight { String::new() } else { (*mode_label).to_owned() },
+                    None,
                     mode_color,
                     mode_menu(info),
                 )
@@ -2085,7 +2074,7 @@ impl Composer {
             .when(fresh, |d| d.child(self.key_hints(worktree_ok)))
     }
 
-    /// "↩ send · ⇧⇥ mode · ⌥P model · ⌥T effort · ⌥W worktree", as bound.
+    /// "↩ send · ⇧⇥ mode · ⌥P model · ⌥O project · ⌥W worktree", as bound.
     fn key_hints(&self, worktree: bool) -> El {
         let mut hints: Vec<String> = Vec::new();
         if let Some(send) = self.keys.send.first() {
@@ -2111,107 +2100,6 @@ impl Composer {
             .text_color("text-faint")
             .children(hints.into_iter().map(|h| div().flex_none().child(h)))
     }
-
-    fn model_menu(&self, info: &ThreadInfo) -> El {
-        let models = all_models();
-        // Models are always named and pinned to an exact id: an unselected
-        // thread highlights the model the CLI default resolved to, "Default"
-        // isn't offered, and only the latest of each family is listed (plus
-        // the thread's own model, if older).
-        let (current, _) = model_name(info, &models);
-        let current = current.as_deref();
-        let offered = offered_models(info, &models);
-        // With more than one provider, each one's models under its name.
-        let latest = shown_models(latest_models(&offered, current), current);
-        let provider = |m: &ModelInfo| plugin_provider(&m.value).map(|(_, name)| name);
-        let grouped =
-            latest.iter().any(|m| provider(m) != latest.first().and_then(|f| provider(f)));
-        let mut rows: Vec<El> = Vec::new();
-        let mut group: Option<Option<String>> = None;
-        for m in &latest {
-            let name = provider(m);
-            if grouped && group.as_ref() != Some(&name) {
-                let title = name.clone().unwrap_or_else(|| "Claude Code".to_owned());
-                rows.push(
-                    div().px(8.).pt(8.).pb(4.).text_xs().text_color("text-faint").child(title),
-                );
-                group = Some(name);
-            }
-            let id = model_id(m);
-            rows.push(menu_item(
-                m.display_name.clone(),
-                m.description.clone(),
-                current == Some(id.as_str()),
-                action("model", &id),
-            ));
-        }
-
-        let levels = effort_levels(info, &models);
-        let effort = pinned_effort(info, &models);
-
-        let effort_body = if levels.is_empty() {
-            div()
-                .px(8.)
-                .pb(6.)
-                .text_xs()
-                .text_color("text-muted")
-                .child("This model doesn't support effort levels")
-        } else {
-            div().flex_row().flex_wrap().gap(4.).px(6.).pb(6.).children(levels.iter().map(
-                |level| {
-                    let selected = effort.as_deref() == Some(level.as_str());
-                    let label = effort_label(level);
-                    div()
-                        .px(8.)
-                        .py(4.)
-                        .rounded(6.)
-                        .text_xs()
-                        .border_1()
-                        .when(selected, |d| {
-                            d.bg("accent-soft").border_color("accent").text_color("text")
-                        })
-                        .when(!selected, |d| {
-                            d.border_color("border")
-                                .text_color("text-muted")
-                                .hover(|s| s.bg("surface-hover"))
-                        })
-                        .on_click(action("effort", level))
-                        .child(label)
-                },
-            ))
-        };
-
-        let loading = rows.is_empty();
-        menu_panel("model-menu")
-            .when(loading, |d| {
-                d.child(
-                    div()
-                        .px(8.)
-                        .py(6.)
-                        .text_xs()
-                        .text_color("text-muted")
-                        .child("Models load once Claude Code starts"),
-                )
-            })
-            .children(rows)
-            .child(
-                div()
-                    .mt(4.)
-                    .border_t(1.)
-                    .border_color("border")
-                    .flex_col()
-                    .child(
-                        div()
-                            .px(8.)
-                            .pt(8.)
-                            .pb(4.)
-                            .text_xs()
-                            .text_color("text-faint")
-                            .child("Effort"),
-                    )
-                    .child(effort_body),
-            )
-    }
 }
 
 fn mode_menu(info: &ThreadInfo) -> El {
@@ -2221,13 +2109,15 @@ fn mode_menu(info: &ThreadInfo) -> El {
 }
 
 fn menu_panel(id: &str) -> El {
+    menu_frame(id).w(360.).max_h(420.).scroll_y()
+}
+
+/// A toolbar menu's card, above its button: no width or scrolling yet.
+fn menu_frame(id: &str) -> El {
     overlay(OverlayAnchor::AboveLeft)
         .on_click_outside("close-menu")
         .id(id)
         .mb(6.)
-        .w(360.)
-        .max_h(420.)
-        .scroll_y()
         .flex_col()
         .p(4.)
         .rounded(12.)
@@ -2272,6 +2162,8 @@ fn menu_trigger(
     open: Option<Menu>,
     icon_name: &str,
     label: String,
+    // After the label, never truncated (the model chip's effort).
+    suffix: Option<String>,
     color: &str,
     panel: El,
 ) -> El {
@@ -2297,6 +2189,7 @@ fn menu_trigger(
         .on_click(format!("menu:{which}:{thread}"))
         .child(icon(icon_name).size(14.).text_color(color).flex_none())
         .when(!label.is_empty(), |d| d.child(text(label).nowrap().truncate().min_w_0()))
+        .when_some(suffix, |d, s| d.child(text(s).nowrap().flex_none()))
         .child(icon("chevron-down").size(12.).text_color("text-faint").flex_none())
         .when(is_open, |d| d.child(panel))
 }

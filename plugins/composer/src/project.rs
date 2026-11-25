@@ -153,6 +153,7 @@ impl Composer {
             open,
             "folder",
             if tight { String::new() } else { name.clone() },
+            None,
             "text-muted",
             panel,
         )
