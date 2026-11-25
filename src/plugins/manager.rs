@@ -317,18 +317,18 @@ fn project_target_dir(root: &Path) -> PathBuf {
 /// instance's SDK whatever the project's own `sdk` link says (another
 /// instance, say a test one with a newer WIT, may have made it). Made just
 /// before each build, so a tree deleted since discovery doesn't fail it.
-fn project_build_tree(root: &Path) -> PathBuf {
+/// The error says what couldn't be made, for the build's result.
+fn project_build_tree(root: &Path) -> Result<PathBuf, String> {
     let tree = store::data_dir()
         .join("project-plugin-tree")
         .join(project_key(root))
         .join(".halicarnassus");
-    if let Err(err) = std::fs::create_dir_all(&tree) {
-        log!("[plugins] couldn't make {}: {err}", tree.display());
-    }
+    std::fs::create_dir_all(&tree)
+        .map_err(|err| format!("Couldn't make {}: {err}", tree.display()))?;
     let plugins = tree.join("plugins");
-    relink(&plugins, &root.join(".halicarnassus/plugins"));
-    relink(&tree.join("sdk"), &upstream::standalone_sdk_dir());
-    plugins
+    relink(&plugins, &root.join(".halicarnassus/plugins"))?;
+    relink(&tree.join("sdk"), &upstream::standalone_sdk_dir())?;
+    Ok(plugins)
 }
 
 /// Point `<project>/.halicarnassus/sdk` at the SDK copy, for editors
@@ -340,7 +340,9 @@ fn link_project_sdk_for_editors(root: &Path) {
         return;
     }
     let dir = root.join(".halicarnassus");
-    relink(&dir.join("sdk"), &upstream::standalone_sdk_dir());
+    if let Err(err) = relink(&dir.join("sdk"), &upstream::standalone_sdk_dir()) {
+        log!("[plugins] {err}");
+    }
     let ignore = dir.join(".gitignore");
     if !ignore.exists() {
         let _ =
@@ -349,14 +351,13 @@ fn link_project_sdk_for_editors(root: &Path) {
 }
 
 /// Make `link` a symlink to `target`, unless it is one already.
-fn relink(link: &Path, target: &Path) {
+fn relink(link: &Path, target: &Path) -> Result<(), String> {
     if std::fs::read_link(link).is_ok_and(|t| t == target) {
-        return;
+        return Ok(());
     }
     let _ = std::fs::remove_file(link);
-    if let Err(err) = std::os::unix::fs::symlink(target, link) {
-        log!("[plugins] couldn't link {}: {err}", link.display());
-    }
+    std::os::unix::fs::symlink(target, link)
+        .map_err(|err| format!("Couldn't link {}: {err}", link.display()))
 }
 
 /// Projects the user has trusted to load plugins, and those that have
@@ -664,15 +665,15 @@ fn build_all(toolchain: &Toolchain, jobs: &[BuildJob]) -> Vec<BuildResult> {
         }
     }
     for job in jobs.iter().filter(|j| j.origin != Origin::Builtin) {
-        let (dir, target) = match (job.origin, job.dir.ancestors().nth(3), job.dir.file_name()) {
+        let built = match (job.origin, job.dir.ancestors().nth(3), job.dir.file_name()) {
             // `<root>/.halicarnassus/plugins/<crate>`, built from this
             // instance's tree for the project, made now (`project_build_tree`).
-            (Origin::Project, Some(root), Some(name)) => {
-                (project_build_tree(root).join(name), project_target_dir(root))
-            }
-            _ => (job.dir.clone(), user_target_dir()),
+            (Origin::Project, Some(root), Some(name)) => project_build_tree(root)
+                .map(|plugins| (plugins.join(name), project_target_dir(root))),
+            _ => Ok((job.dir.clone(), user_target_dir())),
         };
-        let result = run_cargo(toolchain, &dir.join("Cargo.toml"), &target, &[]);
+        let result = built
+            .and_then(|(dir, target)| run_cargo(toolchain, &dir.join("Cargo.toml"), &target, &[]));
         results.push((job.key.clone(), job.origin, result));
     }
     results
