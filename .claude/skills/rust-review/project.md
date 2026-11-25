@@ -51,7 +51,12 @@ Layout (details in `README.md`):
   - **Host API functions** (`src/plugins/host_api.rs`) run synchronously during a plugin call.
     They must be quick and must not block.
   - **Plugin code must not loop unboundedly** in `render` or event handlers. Long work goes in
-    timers or host-owned processes.
+    a worker (`hal_sdk::worker`, `src/plugins/worker.rs`): a second instance of the plugin
+    on its own thread, which may read files and process output but not app state. A
+    worker pays when the main thread would wait on I/O, or when its answer is much smaller
+    than the work. It doesn't pay when the answer is the same data reshaped: decoding a
+    parsed 3 MB diff on the main thread costs about half of parsing it (JSON costs more
+    than the parse). Programs the plugin runs go in host-owned processes.
 - **Errors from plugins are expected.** Plugin input is untrusted: ids, sizes, JSON and
   actions. The host validates it and returns errors; it never panics on it. A plugin panic or
   timeout shows an error box for that panel only, and the host must keep that isolation.

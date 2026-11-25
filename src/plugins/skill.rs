@@ -543,6 +543,14 @@ page's Web Worker. `{sdk}/src/worker.rs` has the details and an example.
 - Workers stop when the plugin is reloaded, disabled or removed (`worker::stop(name)` stops
   one), so a new build starts its own: post again from `init` if you need it running.
   What they print goes to the plugin's log, marked `[worker <name>]`.
+- When a worker pays: when the main thread would wait on I/O (reading many files, listing big
+  folders), or when the answer is much smaller than the work (a count, the matches of a
+  search, an index, one page of results). Not when the answer is the same data in another
+  shape: the plugin has to decode it again. Measured on a 3 MB diff (20,000 lines kept):
+  parsing it costs 2.7 ms on the main thread; with a worker, decoding its answer still costs
+  1.3–2.6 ms in a compact line format, and 6 ms as JSON, worse than no worker at all. At
+  350 KB it's no gain at all. Send compact text, not JSON, when the answer is big. Measure
+  with `HAL_SLOW_CALLS=<ms>` on a release build before and after.
 
 ## Web pages
 
@@ -707,6 +715,11 @@ Rules:
   scripts or derive/proc macros, serde included. `hal_sdk::json` and `persist!` cover JSON.
 - `render()` runs whenever app state changes, so keep it cheap. Keep state in the plugin
   struct and change it in `handle()`; the host re-renders.
+- Every call into the plugin runs on the app's main thread, between frames (8 ms each at
+  120 Hz). Work that can take more than a few ms in one call, or that reads more than a few
+  files, goes in a worker (`hal_sdk::worker`): reading many files, listing big folders,
+  indexing, searching large data. Read files only when they changed (cache by size and
+  modified time). See "Workers" above for when a worker pays and when it doesn't.
 - Say what you care about with `hal_sdk::interests::subscribe(&[Interest::all(Topic::Threads),
   …])`, in `init`, or at the top of `render` when it follows what your views show (a thread
   per view: `Interest::threads(Topic::ThreadItems, [id])`; repeats cost nothing). Then your

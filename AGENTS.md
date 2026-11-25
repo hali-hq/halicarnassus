@@ -127,7 +127,10 @@ So waste turns into lag, not just into heat.
 - **Keep render cheap and slow work off the main thread** (see the review skill's
   `project.md`). That includes file reads and writes on every event or plugin call:
   after the Mac wakes, its security checks can make each one slow, and the window froze
-  for a minute that way once.
+  for a minute that way once. In a plugin, slow work goes in a worker (`hal_sdk::worker`).
+  Use one when the main thread would wait on I/O, or when the answer is much smaller than
+  the work, not to reshape data the plugin must decode again. Measure with
+  `HAL_SLOW_CALLS=<ms>` on a release build first.
 - **Don't poll for what the app can hear about.** A thread waking on a tick, a view checking
   every half second or a plugin timer re-reading state all wake the app while nothing
   changes. Files and folders: the app's watcher (`src/watcher.rs`). Another thread's work: a

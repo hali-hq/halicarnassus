@@ -146,7 +146,13 @@ on every display refresh (see `docs/history/2026-11-24.md`).
   - **Plugin storage (`kv-set`) is saved by `plugins::kv_writer`** on its own thread,
     batched per plugin. Don't add a synchronous save back on a call path.
   - **A plugin that reads files from an event handler reads only what changed.** Cache by
-    size and modified time, as Tasks' `store::load_all` does.
+    size and modified time, as Tasks' `store::load_all` does. One that lists folders or
+    reads many files per event does it in a worker (`hal_sdk::worker`), as Tasks' `scan.rs`
+    does: there it cut each refresh from 6–9 ms to 1–2 ms of main-thread time.
+  - **should fix:** a plugin call that does I/O over many files, or compute measured over a
+    few ms on a release build, on the main thread where a worker would cut it. Check that
+    decoding the worker's answer doesn't cost as much as the work (see `project.md`, The
+    plugin runtime).
   - **must fix:** new host code that reads or writes files on the main thread per event,
     per render or per plugin call.
 
