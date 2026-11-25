@@ -8,6 +8,12 @@
       "by": "Paulius Imbrasas",
       "text": "The base (T-8nk0) leaves a stub at plugins/diagrams/src/mermaid/sequence.rs: `draw(source, &mut dyn Measure) -> Drawn`. Build a `contain` VectorScene where one unit is a px at actual size; share look and colors through crate::diagram (look::*, css_color, faded, token). See flowchart.rs for the pattern (measure labels in one batched call, lay out, emit shapes, hotspots last).",
       "thread": "Visualization tool for providers"
+    },
+    {
+      "at": 1795622776,
+      "by": "Paulius Imbrasas",
+      "text": "Merged as 8accd59 from worktree-diagrams-sequence (9527cc6, 15ec0f2, 9741a4b, 005b205): plugins/diagrams/src/mermaid/sequence{.rs,/parse.rs,/layout.rs}. Participants/actors (aliases, database/collections), boxes, every arrow, activations, notes, nested loop/alt/opt/par/critical/break/rect, autonumber, title. Bounded (64 participants, 1500 events). Reviewed independently; seen on a release test instance with Haiku-written diagrams. Not drawn: create/destroy, link menus.",
+      "thread": "Visualization tool for providers"
     }
   ],
   "created": 1795617747,
@@ -18,7 +24,7 @@
   ],
   "priority": 3,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Diagrams: Mermaid sequence diagrams",
-  "updated": 1795620133
+  "updated": 1795622776
 }
