@@ -127,6 +127,7 @@ pub fn ensure(path: &Path, cx: &mut App) {
                     canonical: Some(canonical),
                     walked: true,
                     relevant: false,
+                    git: false,
                 },
             )
         });
@@ -281,6 +282,8 @@ struct Outcome {
     /// Something plugins see changed besides the list: a listed file was
     /// written, the repository's state moved, or events were lost.
     relevant: bool,
+    /// The repository's state moved, or events were lost so it may have.
+    git: bool,
 }
 
 /// Apply `change` to the index off the main thread.
@@ -324,8 +327,11 @@ fn indexed(root: &Path, outcome: Outcome, cx: &mut App) {
         pending = info.pending.take();
     });
     if announce {
-        let event = t::HostEvent::FilesChanged(root.to_string_lossy().into_owned());
-        registry::broadcast(event, cx);
+        let root = root.to_string_lossy().into_owned();
+        registry::broadcast(t::HostEvent::FilesChanged(root.clone()), cx);
+        if outcome.git {
+            registry::broadcast(t::HostEvent::GitChanged(root), cx);
+        }
     }
     if let Some(change) = pending {
         changed(root, Ok(change), cx);
@@ -346,8 +352,9 @@ fn apply(root: &Path, files: &[String], capped: bool, change: &Change) -> Outcom
         change.paths.iter().any(|p| rel_of(p).is_some_and(|rel| files.binary_search(&rel).is_ok()));
     // Lost events may have hidden writes (or `info/exclude` changed, which
     // git's marks read): tell plugins even if the list comes out the same.
-    let relevant = change.git || change.rescan || written;
-    let outcome = |files, walked| Outcome { files, canonical: None, walked, relevant };
+    let git = change.git || change.rescan;
+    let relevant = git || written;
+    let outcome = |files, walked| Outcome { files, canonical: None, walked, relevant, git };
     if change.rescan || (capped && change.names) || change.paths.iter().any(|p| root.starts_with(p))
     {
         let fresh = index_files(root);
@@ -509,7 +516,11 @@ mod tests {
 
         // Written: nothing came or went, but plugins hear about it.
         let written = apply(&root, &files, false, &change(&[root.join("src/main.rs")]));
-        assert!(written.files.is_none() && written.relevant);
+        assert!(written.files.is_none() && written.relevant && !written.git);
+
+        // The repository's state moved: plugins hear it's git.
+        let committed = apply(&root, &files, false, &Change { git: true, ..Change::default() });
+        assert!(committed.files.is_none() && committed.relevant && committed.git);
 
         // A file added, a file removed, a folder moved, an ignored folder made.
         std::fs::write(root.join("src/new.rs"), "x").unwrap();

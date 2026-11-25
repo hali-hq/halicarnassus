@@ -65,11 +65,6 @@ const ROWS: &str = "rows";
 const EDITORS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 /// How long after a change a scan waits, so a burst of edits costs one.
 const SETTLE_MS: u32 = 1200;
-/// A checkout on screen in a pane is asked again once its scan is this old
-/// (seconds): changes made outside any thread show up too.
-const STALE_SECS: u64 = 10;
-/// The timer that draws a pane again when its scan goes stale.
-const STALE_TIMER: &str = "stale";
 /// Lines of one diff shown at most.
 const MAX_DIFF_LINES: usize = 20_000;
 /// Where the group-by-folder choice is kept (set when on).
@@ -114,8 +109,6 @@ struct Subject {
     running: bool,
     /// Something changed since the running (or last) scan started.
     dirty: bool,
-    /// When the last scan started (Unix seconds).
-    scanned_at: u64,
     /// Files a thread's edit tools wrote (absolute), and the items already read.
     edited: BTreeSet<String>,
     read: HashSet<u64>,
@@ -172,8 +165,9 @@ struct Changes {
     next: u64,
     /// A settle timer is pending.
     timer: bool,
-    /// The pending [`STALE_TIMER`], by token, while a pane is drawn.
-    stale_timer: Option<String>,
+    /// Checkouts in panes the host indexes for us (`search_files`), so it
+    /// says `files-changed` for them.
+    indexed: HashSet<String>,
     /// Spawning waits for the user to allow running programs.
     waiting: bool,
     keys: Option<Vec<(&'static str, Vec<String>)>>,
@@ -297,14 +291,6 @@ impl Plugin for Changes {
             }
         }
         match event {
-            // Rendering after this asks again about a stale checkout and
-            // sets the next one, while a pane is drawn. One set before a
-            // reload is left to lapse.
-            UiEvent::Timer(t) if t.starts_with(STALE_TIMER) => {
-                if self.stale_timer.as_ref() == Some(&t) {
-                    self.stale_timer = None;
-                }
-            }
             UiEvent::Timer(_) => {
                 self.timer = false;
                 self.run_pending();
@@ -337,6 +323,16 @@ impl Plugin for Changes {
                     changed = true;
                 }
                 if changed {
+                    self.settle();
+                }
+            }
+            // Files in a checkout a pane shows changed (outside any thread
+            // too), or its repository's state moved: scan it again.
+            HostEvent::FilesChanged(folder) => {
+                if let Some(state) = self.subjects.get_mut(&folder)
+                    && is_checkout(&folder)
+                {
+                    state.dirty = true;
                     self.settle();
                 }
             }
@@ -392,6 +388,10 @@ impl Changes {
             // The user letting us run git (`PluginsChanged`, while `waiting`).
             Interest::all(Topic::Plugins),
         ];
+        // Files changing in the checkouts panes show (`FilesChanged`).
+        if !self.indexed.is_empty() {
+            wanted.push(Interest::all(Topic::Files));
+        }
         // A tool run or a turn's end in a thread we follow scans it again.
         // While a pane is open, any thread may work in its checkout, and the
         // pane reads the workspace, the project list and threads' folders:
@@ -505,7 +505,6 @@ impl Changes {
         };
         let Some(state) = self.subjects.get_mut(subject) else { return };
         state.dirty = false;
-        state.scanned_at = host::now();
         args.extend(state.edited.iter().cloned());
         match self.spawn(args, &cwd, Job::Scan(subject.to_owned())) {
             Ok(()) => {
@@ -648,6 +647,7 @@ impl Changes {
         let shown: HashSet<String> =
             pane::shown_sources().iter().filter_map(|s| s.folder().ok()).collect();
         self.subjects.retain(|subject, _| !is_checkout(subject) || shown.contains(subject));
+        self.indexed.retain(|folder| shown.contains(folder));
         let subjects = &self.subjects;
         self.diffs.retain(|(subject, _), _| subjects.contains_key(subject));
         self.revs.retain(|_, (subject, _)| subjects.contains_key(subject));

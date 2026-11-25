@@ -11,7 +11,10 @@
 //! list; the graph's lanes are worked out as they arrive (see [`graph`]).
 //! Everything has a key (`KEYS`, rebindable); `/` searches messages
 //! (`author:` for authors), `a` shows every branch or just HEAD's history.
-//! The list is read again a moment after any thread's turn ends.
+//! The list is read again when the host says the repository's state moved
+//! (`git-changed`: a commit, checkout, rebase or branch moving, by a thread
+//! or anyone); the host says that for folders it indexes, so a history has
+//! it index its folder.
 
 use std::{
     cell::RefCell,
@@ -68,8 +71,6 @@ const MAX_LANES: usize = 12;
 const PAGE_ROWS: usize = 20;
 /// The commit's details load once the pick rests this long (holding j).
 const DETAIL_MS: u32 = 120;
-/// How long after a turn ends the shown histories are read again.
-const REFRESH_MS: u32 = 1500;
 /// Set while every branch is shown.
 const ALL_KEY: &str = "all-branches";
 /// Cached commits' details and diffs at most, before the rest are dropped.
@@ -150,6 +151,9 @@ struct Repo {
     loading: Option<String>,
     /// Read from the start again (picked up by the timer).
     stale: bool,
+    /// Asked the host to index its folder (`search_files`), so it says
+    /// `git-changed` when the repository's state moves.
+    indexed: bool,
     /// Wants the next page.
     more: bool,
     /// The pick was in the list before a refresh: page on until it is again
@@ -300,9 +304,8 @@ struct History {
     next: u64,
     /// A diff's rev → (repo, commit, file).
     revs: HashMap<u64, (String, String, usize)>,
-    /// The work timer, and the after-a-turn refresh timer, are pending.
+    /// The work timer is pending.
     timer: bool,
-    refresh_timer: bool,
     /// Spawning waits for the user to allow running programs.
     waiting: bool,
     /// Every branch, not just HEAD's history (for every repository).
@@ -369,17 +372,7 @@ impl Plugin for History {
         }
         // The launcher, listed before any history is open.
         self.publish();
-        interests::subscribe(&[
-            // A turn ending in any thread may have committed (`TurnFinished`);
-            // a launcher shows the repository of the thread you're in.
-            Interest::all(Topic::Threads),
-            // Histories closed (`ViewsChanged`), and the workspace you're in.
-            Interest::all(Topic::Views),
-            // The user letting us run git (`PluginsChanged`, while `waiting`).
-            Interest::all(Topic::Plugins),
-            // Rebound keys (`KeybindingsChanged`).
-            Interest::all(Topic::Keybindings),
-        ]);
+        self.declare();
     }
 
     fn save_state(&self) -> Option<String> {
@@ -421,8 +414,14 @@ impl Plugin for History {
         }
         if let Some(repo) = self.repos.get_mut(&dir) {
             repo.drawn = true;
+            let index = !std::mem::replace(&mut repo.indexed, true);
             if repo.stale && repo.loading.is_none() {
                 self.kick(0);
+            }
+            // The list isn't wanted, only `git-changed` for the folder.
+            if index {
+                host::search_files(&dir, "", 1);
+                self.declare();
             }
         }
         self.history(view, &dir)
@@ -449,15 +448,6 @@ impl Plugin for History {
             self.view = Some((view.id, dir));
         }
         match event {
-            UiEvent::Timer(name) if name == "refresh" => {
-                self.refresh_timer = false;
-                for (dir, repo) in &mut self.repos {
-                    if shown(&Ref::new(ID, dir.clone()).as_string()) {
-                        repo.restart();
-                    }
-                }
-                self.kick(0);
-            }
             UiEvent::Timer(_) => {
                 self.timer = false;
                 self.run_pending();
@@ -503,10 +493,16 @@ impl Plugin for History {
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
             HostEvent::ProcessExited((id, code)) => self.finished(&id, code),
-            // A commit, checkout or rebase may have happened.
-            HostEvent::TurnFinished(_) if !self.refresh_timer && !self.repos.is_empty() => {
-                self.refresh_timer = true;
-                host::set_timer(REFRESH_MS, "refresh");
+            // A commit, checkout, rebase or branch moving, by a thread or
+            // anyone: read it again, now if it's on screen, else once it's
+            // drawn.
+            HostEvent::GitChanged(dir) => {
+                if let Some(repo) = self.repos.get_mut(&dir) {
+                    repo.restart();
+                    if shown(&Ref::new(ID, dir).as_string()) {
+                        self.kick(0);
+                    }
+                }
             }
             // The user answered whether we may run programs.
             HostEvent::PluginsChanged if self.waiting => {
@@ -882,7 +878,28 @@ impl History {
         });
         if self.repos.len() != before {
             self.publish();
+            self.declare();
         }
+    }
+
+    /// Say what we care about (`subscribe`); cheap when it's the same as
+    /// last time.
+    fn declare(&self) {
+        let mut wanted = vec![
+            // A launcher shows the repository of the thread you're in.
+            Interest::all(Topic::Threads),
+            // Histories closed (`ViewsChanged`), and the workspace you're in.
+            Interest::all(Topic::Views),
+            // The user letting us run git (`PluginsChanged`, while `waiting`).
+            Interest::all(Topic::Plugins),
+            // Rebound keys (`KeybindingsChanged`).
+            Interest::all(Topic::Keybindings),
+        ];
+        // The repositories shown moving (`GitChanged`).
+        if self.repos.values().any(|r| r.indexed) {
+            wanted.push(Interest::all(Topic::Files));
+        }
+        interests::subscribe(&wanted);
     }
 
     /// Name the open histories in the catalog (their panes' titles).

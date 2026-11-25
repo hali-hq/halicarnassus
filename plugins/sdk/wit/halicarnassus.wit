@@ -762,6 +762,14 @@ interface types {
         /// results are up to date by now. What git ignores doesn't count.
         /// A burst of changes arrives as one, about 150 ms after it settles.
         files-changed(string),
+        /// The repository state of a project folder the host indexes (one
+        /// passed to `search-files`) moved: a commit, a checkout, staging, a
+        /// branch moving, a worktree added or removed; or events were lost,
+        /// so it may have. Carries the folder, as passed to `search-files`.
+        /// Comes right after the `files-changed` that says the same: listen
+        /// to this one to skip plain file edits. A folder the host can't
+        /// watch (the home folder, `/`) never says it.
+        git-changed(string),
     }
 
     /// See `host-event::thread-input`.

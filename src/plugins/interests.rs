@@ -332,7 +332,7 @@ pub fn event_change(event: &t::HostEvent) -> Change {
         H::KeybindingsChanged => Change::topic(Topic::Keybindings),
         H::NotificationsChanged => Change::topic(Topic::Notifications),
         H::MentionablesChanged => Change::topic(Topic::Mentionables),
-        H::FilesChanged(_) => Change::topic(Topic::Files),
+        H::FilesChanged(_) | H::GitChanged(_) => Change::topic(Topic::Files),
         // Only ever sent to the plugin they're about, never broadcast.
         H::ProcessOutput(_) | H::ProcessExited(_) | H::ProcessTitle(_) | H::PathChanged(_) => {
             Change::everything()
