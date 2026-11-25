@@ -77,6 +77,9 @@ pub struct SelectionState {
     pub tables: HashMap<BlockKey, (u64, TableSort)>,
     /// The view drawing this text, to draw again when a table's sort changes.
     pub owner: Option<EntityId>,
+    /// The table (by its key in `tables`) whose copy button is hovered, so
+    /// it shows its choices.
+    pub copy_open: Option<BlockKey>,
 }
 
 pub type SharedSelection = Rc<RefCell<SelectionState>>;

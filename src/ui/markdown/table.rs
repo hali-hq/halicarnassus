@@ -7,7 +7,7 @@
 //! transcript keeps what the model wrote.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     cmp::Ordering,
     rc::Rc,
     sync::{Arc, LazyLock},
@@ -15,8 +15,8 @@ use std::{
 
 use gpui::{
     AbsoluteLength, AnyElement, App, Bounds, ClickEvent, ClipboardItem, Div, ElementId, Font,
-    FontFeatures, FontWeight, GlobalElementId, InspectorElementId, LayoutId, Pixels, Position,
-    Style, Transformation, Window, div, point, prelude::*, px, radians, rems,
+    FontFeatures, FontWeight, GlobalElementId, InspectorElementId, LayoutId, MouseButton, Pixels,
+    Position, Style, Transformation, Window, div, point, prelude::*, px, radians, rems,
 };
 use pulldown_cmark::Alignment;
 
@@ -38,7 +38,7 @@ const CELL_PAD_X: Pixels = px(12.);
 /// the gap before it.
 const ARROW_ROOM: Pixels = px(16.);
 
-/// What the last header cell leaves beside its text for the copy button.
+/// What the last column leaves on its right for the header's copy button.
 const COPY_ROOM: Pixels = px(24.);
 
 /// The size of a table's text (`text_sm`).
@@ -46,9 +46,6 @@ const TEXT_SIZE: AbsoluteLength = AbsoluteLength::Rems(rems(0.875));
 
 /// The hover group of a table and its copy button.
 const GROUP: &str = "md-table";
-
-/// The hover group of a table's copy button and the choices it shows.
-const COPY_GROUP: &str = "md-table-copy";
 
 /// Tabular (fixed-width) figures, so numbers in a column line up digit for digit.
 static TABULAR: LazyLock<FontFeatures> =
@@ -226,16 +223,19 @@ impl Table {
         let widths: Rc<[Width]> = (0..self.columns())
             .map(|column| {
                 let (line, word) = measure(&self.header[column], column, true);
-                let room =
-                    ARROW_ROOM + if column + 1 == self.columns() { COPY_ROOM } else { px(0.) };
+                // A centered header balances its arrow with a space as wide.
+                let arrows = if self.align(column) == Align::Center { 2. } else { 1. };
+                let room = ARROW_ROOM * arrows;
                 let (mut widest, mut longest_word) = (line + room, word + room);
                 for row in &self.rows {
                     let (line, word) = measure(&row[column], column, false);
                     widest = widest.max(line);
                     longest_word = longest_word.max(word);
                 }
-                let want = padded(widest);
-                Width { want, floor: padded(longest_word).min(want) }
+                // The last column keeps room for the copy button (see `cell`).
+                let copy = if column + 1 == self.columns() { COPY_ROOM } else { px(0.) };
+                let want = padded(widest) + copy;
+                Width { want, floor: (padded(longest_word) + copy).min(want) }
             })
             .collect();
         *self.widths.borrow_mut() = Some((size, widths.clone()));
@@ -519,9 +519,12 @@ pub(super) fn render(table: &Rc<Table>, ctx: &mut Ctx<'_>) -> AnyElement {
         .bg(theme::surface_raised())
         .border_b_1()
         .border_color(theme::border_strong())
-        .children((0..columns).map(|column| header_cell(table, &widths, column, sort, key, ctx)));
+        .children((0..columns).map(|column| {
+            let last = column + 1 == columns;
+            let copy = last.then(|| copy_button(table, order.as_ref(), key, ctx));
+            header_cell(table, &widths, column, sort, key, copy, ctx)
+        }));
     let pinned = Pinned::default();
-    let shift = Rc::new(Cell::new(px(0.)));
     let mut rows = Vec::with_capacity(table.rows.len() + 2);
     rows.push(
         HeaderSlot { header: Some(header.into_any_element()), pinned: pinned.clone() }
@@ -540,10 +543,7 @@ pub(super) fn render(table: &Rc<Table>, ctx: &mut Ctx<'_>) -> AnyElement {
         rows.push(row.into_any_element());
     }
     // Last, so the header is drawn over the rows it passes while it's pinned.
-    rows.push(
-        HeaderPainter { pinned, selection: ctx.sel.state.clone(), shift: shift.clone() }
-            .into_any_element(),
-    );
+    rows.push(HeaderPainter { pinned, selection: ctx.sel.state.clone() }.into_any_element());
     // As wide as its columns want, or the message, whichever is less: the
     // columns shrink to fit (see `cell`), down to their floors, past which
     // the box scrolls sideways. Saying the widths, rather than leaving them
@@ -563,18 +563,7 @@ pub(super) fn render(table: &Rc<Table>, ctx: &mut Ctx<'_>) -> AnyElement {
         .rounded_md()
         .text_size(TEXT_SIZE)
         .child(body);
-    // The copy button sits in the header's top right corner, in the room
-    // the last header cell leaves for it, and moves down with the header
-    // when that's pinned.
-    let toolbar = toolbar(table, order.as_ref(), ctx).absolute().top(px(5.)).right(px(5.));
-    div()
-        .group(GROUP)
-        .relative()
-        .w(width + px(2.))
-        .max_w_full()
-        .child(scroller)
-        .child(Follows { child: toolbar.into_any_element(), shift })
-        .into_any_element()
+    div().group(GROUP).w(width + px(2.)).max_w_full().child(scroller).into_any_element()
 }
 
 /// A cell's box, its content lined up as its column is. Its column's width,
@@ -585,13 +574,17 @@ pub(super) fn render(table: &Rc<Table>, ctx: &mut Ctx<'_>) -> AnyElement {
 /// cell: the fewest nodes to lay out, which counts with thousands of cells.)
 fn cell(table: &Table, widths: &[Width], column: usize) -> Div {
     let Width { want, floor } = widths[column];
-    let mut cell = div().flex_basis(want).flex_grow_0().min_w(floor).px(CELL_PAD_X).py_1p5();
+    // The last column, in every row, keeps the room the header's copy
+    // button sits in, so its cells line up with its header.
+    let right = CELL_PAD_X + if column + 1 == table.columns() { COPY_ROOM } else { px(0.) };
+    let mut cell =
+        div().flex_basis(want).flex_grow_0().min_w(floor).pl(CELL_PAD_X).pr(right).py_1p5();
     // Flex shrink is weighed by the basis inside the padding: this makes
     // what each column gives up proportional to the square of its slack,
     // `want - floor`, so long text gives up nearly all of it before a short
     // header has to wrap.
     let slack = f32::from(want - floor);
-    let inner = f32::from(want - CELL_PAD_X * 2.).max(1.);
+    let inner = f32::from(want - CELL_PAD_X - right).max(1.);
     cell.style().flex_shrink = Some(slack * slack / inner);
     cell.map(|d| match table.align(column) {
         Align::Left => d,
@@ -618,6 +611,7 @@ fn header_cell(
     column: usize,
     sort: Option<TableSort>,
     key: BlockKey,
+    copy: Option<AnyElement>,
     ctx: &mut Ctx<'_>,
 ) -> AnyElement {
     // Always there, hidden while the table isn't sorted by this column, so
@@ -648,18 +642,18 @@ fn header_cell(
     let text = div().min_w_0().child(cell_text(table, column, true, &table.header[column], ctx));
     let state = ctx.sel.state.clone();
     let fingerprint = table.fingerprint;
-    let last = column + 1 == table.columns();
     cell(table, widths, column)
         .id(ctx.next_id())
+        .relative()
         .flex()
         .items_center()
         .gap_1()
-        .when(last, |d| d.pr(CELL_PAD_X + COPY_ROOM))
         .cursor_pointer()
         .hover(|s| s.bg(theme::surface_hover()))
         .children(before)
         .child(text)
         .children(after)
+        .children(copy)
         .on_click(move |event, window, cx| {
             // Selecting the header's text isn't sorting: the end of a drag,
             // a double or triple click (a word, the cell), a shift-click
@@ -691,42 +685,55 @@ fn header_cell(
         .into_any_element()
 }
 
-/// A table's copy button: shown while the table is hovered, in the room
-/// its last header cell leaves for it (`COPY_ROOM`), and offering TSV, CSV
-/// and markdown while it's hovered itself.
-fn toolbar(table: &Rc<Table>, order: Option<&Rc<[usize]>>, ctx: &mut Ctx<'_>) -> Div {
+/// A table's copy button, in the room its last header cell leaves for it
+/// (`COPY_ROOM`): shown while the table is hovered, and offering TSV, CSV
+/// and markdown while it's hovered itself. Being in the header, it scrolls
+/// and pins with it.
+fn copy_button(
+    table: &Rc<Table>,
+    order: Option<&Rc<[usize]>>,
+    key: BlockKey,
+    ctx: &mut Ctx<'_>,
+) -> AnyElement {
+    // Whether the choices show is state, set on hover, so they're laid out
+    // when they're drawn (a hover style can't add them: it's only known at
+    // paint, after layout).
+    let state = ctx.sel.state.clone();
+    let open = state.borrow().copy_open == Some(key);
     let formats = [
         (CopyAs::Tsv, "TSV", "Copy as tab-separated values, which spreadsheets paste as cells"),
         (CopyAs::Csv, "CSV", "Copy as comma-separated values"),
         (CopyAs::Markdown, "MD", "Copy as markdown"),
     ];
-    let choices = div()
-        .hidden()
-        .group_hover(COPY_GROUP, |s| s.flex())
-        .gap_0p5()
-        .p_0p5()
-        .rounded_md()
-        .border_1()
-        .border_color(theme::border())
-        .bg(theme::surface_raised())
-        .children(formats.map(|(format, label, tip)| {
-            let (table, order) = (table.clone(), order.cloned());
-            div()
-                .id(ctx.next_id())
-                .px_1p5()
-                .py_0p5()
-                .rounded_sm()
-                .cursor_pointer()
-                .text_xs()
-                .text_color(theme::text_muted())
-                .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
-                .child(label)
-                .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.into())).into())
-                .on_click(move |_, _, cx| {
-                    let text = table.copy(order.as_deref(), format);
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                })
-        }));
+    let choices = open.then(|| {
+        div()
+            .flex()
+            .gap_0p5()
+            .p_0p5()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::surface_raised())
+            .children(formats.map(|(format, label, tip)| {
+                let (table, order) = (table.clone(), order.cloned());
+                div()
+                    .id(ctx.next_id())
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(theme::text_muted())
+                    .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
+                    .child(label)
+                    .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.into())).into())
+                    .on_click(move |_, _, cx| {
+                        let text = table.copy(order.as_deref(), format);
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    })
+            }))
+    });
     let icon = div()
         .flex_none()
         .size(COPY_ROOM - px(4.))
@@ -734,74 +741,37 @@ fn toolbar(table: &Rc<Table>, order: Option<&Rc<[usize]>>, ctx: &mut Ctx<'_>) ->
         .items_center()
         .justify_center()
         .rounded_sm()
-        .group_hover(COPY_GROUP, |s| s.bg(theme::surface_hover()))
+        .when(open, |d| d.bg(theme::surface_hover()))
         .child(Icon::Copy.svg().size_3().text_color(theme::text_muted()));
-    // Grows to the left as the choices show, over the header.
     div()
-        .group(COPY_GROUP)
+        .id(ctx.next_id())
+        .absolute()
+        .top(px(5.))
+        .right(px(5.))
+        // Grows to the left as the choices show, over the header.
         .flex()
         .items_center()
         .gap_0p5()
-        .invisible()
-        .group_hover(GROUP, |s| s.visible())
-        .child(choices)
+        .cursor_default()
+        .when(!open, |d| d.invisible().group_hover(GROUP, |s| s.visible()))
+        // A press here is the button's: it doesn't sort the column under
+        // it or start selecting the header's text.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_hover(move |hovered, window, cx| {
+            let mut state = state.borrow_mut();
+            let open = state.copy_open == Some(key);
+            if *hovered == open {
+                return;
+            }
+            state.copy_open = hovered.then_some(key);
+            match state.owner {
+                Some(owner) => cx.notify(owner),
+                None => window.refresh(),
+            }
+        })
+        .children(choices)
         .child(icon)
-}
-
-/// Moves its child down as far as its table's header was pinned (`shift`,
-/// which the table's `HeaderPainter` sets when it's drawn, before this).
-struct Follows {
-    child: AnyElement,
-    shift: Rc<Cell<Pixels>>,
-}
-
-impl Element for Follows {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        (self.child.request_layout(window, cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let shift = self.shift.get();
-        window.with_element_offset(point(px(0.), shift), |window| self.child.prepaint(window, cx));
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.child.paint(window, cx);
-    }
+        .into_any_element()
 }
 
 /// How far down something laid out at `bounds` moves to stay in view: to
@@ -881,8 +851,6 @@ struct HeaderPainter {
     /// Told where the header covers the rows, so a press there can't
     /// select text hidden under it.
     selection: SharedSelection,
-    /// Set to how far the header was moved down, for what `Follows` it.
-    shift: Rc<Cell<Pixels>>,
 }
 
 impl Element for HeaderPainter {
@@ -921,7 +889,6 @@ impl Element for HeaderPainter {
         let (mut header, layout) = self.pinned.borrow_mut().take()?;
         let laid_out = window.layout_bounds(layout);
         let shift = pin(laid_out, window);
-        self.shift.set(shift);
         let drawn = Bounds { origin: laid_out.origin + point(px(0.), shift), ..laid_out };
         self.selection.borrow_mut().cover(drawn.intersect(&window.content_mask().bounds));
         window.with_element_offset(point(px(0.), shift), |window| header.prepaint(window, cx));
@@ -1095,6 +1062,77 @@ mod tests {
         assert!(rows[1][5].1.right() > px(300.));
         let narrowest = rows[1..].iter().map(|row| row[5].1.size.width).fold(px(1e6), Pixels::min);
         assert!(narrowest > px(60.), "the notes were squeezed past their words: {narrowest:?}");
+    }
+
+    /// A centered header that's its column's widest cell keeps to one line
+    /// (it holds two arrows' room), and a right-aligned last column lines up
+    /// with its header (both keep the copy button's room).
+    #[test]
+    fn headers_keep_their_room() {
+        let markdown = "| Status | Item | Cost |\n|:-:|---|--:|\n| ok | apples | $3 |\n| no | kiwis | $1,250 |\n";
+        let (cells, _) = draw_in(px(600.), markdown, 0., None);
+        let rows: Vec<&[(String, Bounds<Pixels>)]> = cells.chunks(3).collect();
+        let line = rows[1][1].1.size.height;
+        assert_eq!(rows[0][0].1.size.height, line, "the centered header wraps");
+        for row in &rows[1..] {
+            assert!((row[0].1.center().x - rows[0][0].1.center().x).abs() <= px(1.));
+            assert_eq!(row[2].1.right(), rows[0][2].1.right());
+        }
+    }
+
+    /// Hovering a table's copy button shows its choices, and a click on one
+    /// copies, without sorting the column under it or selecting text.
+    #[test]
+    fn the_copy_button_copies_without_sorting() {
+        use gpui::{Modifiers, point as at};
+        let markdown = "Intro\n\n| name | n |\n|---|---|\n| b | 2 |\n| a | 1 |\n";
+        let mut app = gpui::TestAppContext::single();
+        let state = Rc::new(RefCell::new(SelectionState::default()));
+        let harness = Harness {
+            doc: super::super::Document::parse(markdown, false),
+            state: state.clone(),
+            scrolled: px(0.),
+        };
+        let (_, cx) = app.add_window_view(|_, _| harness);
+        let frame = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+        };
+        frame(cx);
+        // The last header's text; the button is to its right, in the header.
+        let header = {
+            let state = state.borrow();
+            let drawn = state.drawn();
+            drawn.iter().find(|(key, _)| *key == (1, 2)).unwrap().1
+        };
+        let y = header.center().y;
+        // Hover along the header until the button opens.
+        let mut icon = None;
+        for x in (0..400).map(|x| header.right() + px(x as f32)) {
+            cx.simulate_mouse_move(at(x, y), None, Modifiers::default());
+            if state.borrow().copy_open.is_some() {
+                icon = Some(x);
+                break;
+            }
+        }
+        let icon = icon.expect("the copy button never opened");
+        assert_eq!(state.borrow().copy_open, Some((1, 1)));
+        frame(cx);
+        // MD is the choice beside the button.
+        cx.simulate_mouse_move(at(icon - px(12.), y), None, Modifiers::default());
+        cx.simulate_click(at(icon - px(12.), y), Modifiers::default());
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("| name | n |\n| --- | --- |\n| b | 2 |\n| a | 1 |"));
+        assert!(state.borrow().tables.is_empty(), "the click sorted the table");
+        // A click on the button itself doesn't sort either.
+        cx.simulate_click(at(icon + px(4.), y), Modifiers::default());
+        assert!(state.borrow().tables.is_empty(), "the click sorted the table");
+        // Leaving closes it.
+        cx.simulate_mouse_move(at(px(1.), px(1.)), None, Modifiers::default());
+        assert_eq!(state.borrow().copy_open, None);
+        frame(cx);
     }
 
     /// A column of inline icons keeps room for them.
