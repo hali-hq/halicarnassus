@@ -268,6 +268,8 @@ pub enum Effect {
     Visit(String),
     /// `subscribe`: what the plugin cares about from now on.
     Subscribe(Vec<wit::hal::plugin::host::Interest>),
+    /// `subscribe-view`: what one of its views cares about from now on.
+    SubscribeView(u64, Vec<wit::hal::plugin::host::Interest>),
     /// A host call changed these (a setting, say) for every plugin.
     Changed(super::interests::Topics),
     /// `set-log-to-disk` did.
@@ -314,6 +316,11 @@ pub struct HostState {
     /// What it declared last (debug builds): the registry has it only once
     /// the call that declared it returns, and a list's rows render before.
     pub last_declared: Option<std::sync::Arc<super::interests::Declared>>,
+    /// The same for each view that declared for itself (`subscribe-view`).
+    pub last_declared_views:
+        std::collections::HashMap<u64, std::sync::Arc<super::interests::Declared>>,
+    /// The view rendering now, while `render_check` is set.
+    pub render_view: Option<u64>,
     /// The reads it was told about already (see `HostState::reads`).
     pub warned_reads: std::collections::HashSet<&'static str>,
     /// Its vector scenes (`set-vector-scene`), drawn by `image("vector:…")`.
@@ -510,6 +517,8 @@ impl Runtime {
                 notify_limit: Default::default(),
                 render_check: None,
                 last_declared: None,
+                last_declared_views: Default::default(),
+                render_view: None,
                 warned_reads: Default::default(),
                 vector_scenes: Default::default(),
             },

@@ -509,6 +509,8 @@ impl PluginView {
             registry.next_view_id += 1;
             registry.next_view_id
         };
+        // What it declared for itself (`subscribe-view`) goes with it.
+        cx.on_release(move |_, cx| interests::forget_view(view_id, cx)).detach();
         let record = ViewRecord {
             id: view_id,
             plugin: plugin.clone().into(),
@@ -617,14 +619,14 @@ impl PluginView {
         if let Some((at, g, size)) = self.rendered
             && g == generation
             && size == self.size
-            && !interests::changed_since(&self.plugin, at, cx)
+            && !interests::changed_since(&self.plugin, self.view_id, at, cx)
         {
             return false;
         }
         if trace_views() {
             eprintln!(
-                "[view] {}/{} render epoch={epoch} gen={generation}",
-                self.plugin, self.surface
+                "[view] {}/{} render view={} epoch={epoch} gen={generation}",
+                self.plugin, self.surface, self.view_id
             );
         }
         let rebuilt = self.rendered.is_some_and(|(_, g, _)| g != generation);
@@ -639,9 +641,9 @@ impl PluginView {
         }
         self.rendered = Some((epoch, generation, self.size));
         let info = self.info();
-        let check = interests::render_check(&self.plugin, cx);
+        let check = interests::render_check(&self.plugin, self.view_id, cx);
         let nodes = match registry::call(&self.plugin, cx, |p, s| {
-            with_read_check(s, check, |s| p.call_render(s, &info))
+            with_read_check(s, check, info.id, |s| p.call_render(s, &info))
         }) {
             Ok(nodes) => nodes,
             Err(err) => {
@@ -2248,9 +2250,11 @@ impl PluginView {
                 let key = key.clone();
                 let info = self.info();
                 let list = list_id.to_owned();
-                let check = interests::render_check(&self.plugin, cx);
+                let check = interests::render_check(&self.plugin, self.view_id, cx);
                 let result = registry::call(&self.plugin, cx, |p, s| {
-                    with_read_check(s, check, |s| p.call_render_item(s, &info, &list, &key))
+                    with_read_check(s, check, info.id, |s| {
+                        p.call_render_item(s, &info, &list, &key)
+                    })
                 });
                 match result {
                     Ok(nodes) => {
@@ -2612,21 +2616,29 @@ fn trace_views() -> bool {
     *ON.get_or_init(|| std::env::var_os("HAL_TRACE_VIEWS").is_some())
 }
 
-/// Run a render with what its plugin declared at hand, so its reads can be
-/// checked against it (debug builds; see `HostState::reads`).
+/// Run `view`'s render with what it goes by at hand (its own declaration, or
+/// its plugin's), so its reads can be checked against it (debug builds; see
+/// `HostState::reads`).
 fn with_read_check<R>(
     store: &mut wasmtime::Store<HostState>,
-    check: Option<std::sync::Arc<interests::Declared>>,
+    check: Option<(std::sync::Arc<interests::Declared>, bool)>,
+    view: u64,
     render: impl FnOnce(&mut wasmtime::Store<HostState>) -> R,
 ) -> R {
-    if check.is_none() {
-        return render(store);
-    }
-    // What it declared last, which the registry may not have yet.
     let data = store.data_mut();
-    data.render_check = data.last_declared.clone().or(check);
+    // What it declared last, which the registry may not have yet.
+    let declared = match (data.last_declared_views.get(&view), check) {
+        (Some(own), _) => own.clone(),
+        (None, Some((own, true))) => own,
+        (None, Some((plugin, false))) => data.last_declared.clone().unwrap_or(plugin),
+        (None, None) => return render(store),
+    };
+    data.render_check = Some(declared);
+    data.render_view = Some(view);
     let result = render(store);
-    store.data_mut().render_check = None;
+    let data = store.data_mut();
+    data.render_check = None;
+    data.render_view = None;
     result
 }
 

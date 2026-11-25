@@ -709,6 +709,17 @@ impl Host for HostState {
         }
         self.effects.push(Effect::Subscribe(interests));
     }
+    fn subscribe_view(&mut self, view: u64, interests: Vec<h::Interest>) {
+        // As `subscribe`, for that view's renders (and its rows').
+        if cfg!(debug_assertions) {
+            let declared = std::sync::Arc::new(Declared::new(&interests));
+            if self.render_check.is_some() && self.render_view == Some(view) {
+                self.render_check = Some(declared.clone());
+            }
+            self.last_declared_views.insert(view, declared);
+        }
+        self.effects.push(Effect::SubscribeView(view, interests));
+    }
     fn set_timer(&mut self, ms: u32, token: String) {
         self.effects.push(Effect::SetTimer(ms, token));
     }

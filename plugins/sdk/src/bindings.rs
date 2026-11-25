@@ -29907,6 +29907,95 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
+            /// Say what one of your views cares about (`view-info.id`), replacing
+            /// what you said for it before.
+            ///
+            /// That view then renders again only when something listed here
+            /// changed, or after you handled something yourself; what you
+            /// `subscribe`d to for the whole plugin no longer counts for it. So
+            /// list everything its `render` reads, not just the thread it shows:
+            /// a conversation lists its own thread's items, not every thread on
+            /// screen, and stops rendering while another one streams. Views you
+            /// never declared for go by `subscribe`, as before.
+            ///
+            /// You hear the host events of what you `subscribe`d to and of what
+            /// any of your views listed. Call it from that view's `render`: cheap
+            /// when it's the same as last time. What a view declared goes when it
+            /// does.
+            #[allow(async_fn_in_trait)]
+            pub fn subscribe_view(view: u64, interests: &[Interest]) -> () {
+                unsafe {
+                    let mut cleanup_list = _rt::Vec::new();
+                    let vec3 = interests;
+                    let len3 = vec3.len();
+                    let layout3 = _rt::alloc::Layout::from_size_align(
+                            vec3.len() * (4 * ::core::mem::size_of::<*const u8>()),
+                            ::core::mem::size_of::<*const u8>(),
+                        )
+                        .unwrap();
+                    let (result3, _cleanup3) = crate::rt::Cleanup::new(layout3);
+                    for (i, e) in vec3.into_iter().enumerate() {
+                        let base = result3
+                            .add(i * (4 * ::core::mem::size_of::<*const u8>()));
+                        {
+                            let Interest { topic: topic0, threads: threads0 } = e;
+                            *base.add(0).cast::<u8>() = (topic0.clone() as i32) as u8;
+                            match threads0 {
+                                Some(e) => {
+                                    *base
+                                        .add(::core::mem::size_of::<*const u8>())
+                                        .cast::<u8>() = (1i32) as u8;
+                                    let vec2 = e;
+                                    let len2 = vec2.len();
+                                    let layout2 = _rt::alloc::Layout::from_size_align(
+                                            vec2.len() * (2 * ::core::mem::size_of::<*const u8>()),
+                                            ::core::mem::size_of::<*const u8>(),
+                                        )
+                                        .unwrap();
+                                    let (result2, _cleanup2) = crate::rt::Cleanup::new(layout2);
+                                    cleanup_list.extend(_cleanup2);
+                                    for (i, e) in vec2.into_iter().enumerate() {
+                                        let base = result2
+                                            .add(i * (2 * ::core::mem::size_of::<*const u8>()));
+                                        {
+                                            let vec1 = e;
+                                            let ptr1 = vec1.as_ptr().cast::<u8>();
+                                            let len1 = vec1.len();
+                                            *base
+                                                .add(::core::mem::size_of::<*const u8>())
+                                                .cast::<usize>() = len1;
+                                            *base.add(0).cast::<*mut u8>() = ptr1.cast_mut();
+                                        }
+                                    }
+                                    *base
+                                        .add(3 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<usize>() = len2;
+                                    *base
+                                        .add(2 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<*mut u8>() = result2;
+                                }
+                                None => {
+                                    *base
+                                        .add(::core::mem::size_of::<*const u8>())
+                                        .cast::<u8>() = (0i32) as u8;
+                                }
+                            };
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "subscribe-view"]
+                        fn wit_import4(_: i64, _: *mut u8, _: usize);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import4(_: i64, _: *mut u8, _: usize) {
+                        unreachable!()
+                    }
+                    wit_import4(_rt::as_i64(&view), result3, len3);
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
             /// The updater's state. Your views are drawn again when it changes.
             #[allow(async_fn_in_trait)]
             pub fn update_status() -> AppUpdates {
@@ -30422,9 +30511,9 @@ macro_rules! __export_plugin_impl {
         "wasm32")] #[unsafe (link_section =
         "component-type:wit-bindgen:0.63.0:hal:plugin@0.1.0:plugin:imports and exports")]
         #[doc(hidden)] #[allow(clippy::octal_escapes)] pub static
-        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 21242] = *
+        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 21285] = *
         b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xfc\xa4\x01\x01A\x02\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xa7\xa5\x01\x01A\x02\
 \x01A_\x01B\xc9\x02\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\
 \x01s\0\x04rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01r\x05\x05a\
 nglev\x05start\x04\x08start-atv\x03end\x04\x06end-atv\x04\0\x0flinear-gradient\x03\
@@ -30647,7 +30736,7 @@ catalog-entry\x02\x03\0\0\x0ccatalog-item\x02\x03\0\0\x0dbackdrop-spec\x02\x03\0
 f\x02\x03\0\0\x04axis\x02\x03\0\0\x0adrag-state\x02\x03\0\0\x09drag-card\x02\x03\
 \0\0\x11notification-spec\x02\x03\0\0\x0cnotification\x02\x03\0\0\x12thread-toke\
 n-usage\x02\x03\0\0\x0cvector-scene\x02\x03\0\0\x10capability-state\x02\x03\0\0\x0c\
-usage-sample\x01B\x8d\x05\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\
+usage-sample\x01B\x8f\x05\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\
 \x02\x01\x02\x04\0\x07project\x03\0\x02\x02\x03\x02\x01\x03\x04\0\x0ethread-summ\
 ary\x03\0\x04\x02\x03\x02\x01\x04\x04\0\x0farchived-thread\x03\0\x06\x02\x03\x02\
 \x01\x05\x04\0\x0bthread-info\x03\0\x08\x02\x03\x02\x01\x06\x04\0\x08item-key\x03\
@@ -30889,10 +30978,11 @@ set-menus\x01\x90\x03\x01@\0\0\x90\x01\x04\0\x08app-info\x01\x91\x03\x04\0\x08ap
 p-name\x01\xa2\x02\x04\0\x08app-icon\x01\xa2\x02\x01@\x01\x04names\0\xc7\x01\x04\
 \0\x0cset-app-icon\x01\x92\x03\x01@\0\0\x92\x01\x04\0\x0cdata-folders\x01\x93\x03\
 \x01@\x01\x06choices\0\xc7\x01\x04\0\x0fset-data-folder\x01\x94\x03\x01p\x98\x01\
-\x01@\x01\x09interests\x95\x03\x01\0\x04\0\x09subscribe\x01\x96\x03\x01@\0\0\x9e\
-\x01\x04\0\x0dupdate-status\x01\x97\x03\x01@\0\0\xc7\x01\x04\0\x11check-for-upda\
-tes\x01\x98\x03\x04\0\x0einstall-update\x01\x98\x03\x01@\x01\x07channels\0\xc7\x01\
-\x04\0\x12set-update-channel\x01\x99\x03\x03\0\x15hal:plugin/host@0.1.0\x05;\x02\
+\x01@\x01\x09interests\x95\x03\x01\0\x04\0\x09subscribe\x01\x96\x03\x01@\x02\x04\
+vieww\x09interests\x95\x03\x01\0\x04\0\x0esubscribe-view\x01\x97\x03\x01@\0\0\x9e\
+\x01\x04\0\x0dupdate-status\x01\x98\x03\x01@\0\0\xc7\x01\x04\0\x11check-for-upda\
+tes\x01\x99\x03\x04\0\x0einstall-update\x01\x99\x03\x01@\x01\x07channels\0\xc7\x01\
+\x04\0\x12set-update-channel\x01\x9a\x03\x03\0\x15hal:plugin/host@0.1.0\x05;\x02\
 \x03\0\0\x08manifest\x03\0\x08manifest\x03\0<\x02\x03\0\0\x04node\x03\0\x04node\x03\
 \0>\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\0@\x02\x03\0\0\x08ui-event\x03\
 \0\x08ui-event\x03\0B\x02\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\0D\x02\x03\
@@ -30917,8 +31007,8 @@ pub use __export_plugin_impl as __export_plugin_world;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 21058] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xa4\xa3\x01\x01A\x02\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 21101] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xcf\xa3\x01\x01A\x02\
 \x01AJ\x01B\xc9\x02\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\
 \x01s\0\x04rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01r\x05\x05a\
 nglev\x05start\x04\x08start-atv\x03end\x04\x06end-atv\x04\0\x0flinear-gradient\x03\
@@ -31141,7 +31231,7 @@ catalog-entry\x02\x03\0\0\x0ccatalog-item\x02\x03\0\0\x0dbackdrop-spec\x02\x03\0
 f\x02\x03\0\0\x04axis\x02\x03\0\0\x0adrag-state\x02\x03\0\0\x09drag-card\x02\x03\
 \0\0\x11notification-spec\x02\x03\0\0\x0cnotification\x02\x03\0\0\x12thread-toke\
 n-usage\x02\x03\0\0\x0cvector-scene\x02\x03\0\0\x10capability-state\x02\x03\0\0\x0c\
-usage-sample\x01B\x8d\x05\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\
+usage-sample\x01B\x8f\x05\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\
 \x02\x01\x02\x04\0\x07project\x03\0\x02\x02\x03\x02\x01\x03\x04\0\x0ethread-summ\
 ary\x03\0\x04\x02\x03\x02\x01\x04\x04\0\x0farchived-thread\x03\0\x06\x02\x03\x02\
 \x01\x05\x04\0\x0bthread-info\x03\0\x08\x02\x03\x02\x01\x06\x04\0\x08item-key\x03\
@@ -31383,10 +31473,11 @@ set-menus\x01\x90\x03\x01@\0\0\x90\x01\x04\0\x08app-info\x01\x91\x03\x04\0\x08ap
 p-name\x01\xa2\x02\x04\0\x08app-icon\x01\xa2\x02\x01@\x01\x04names\0\xc7\x01\x04\
 \0\x0cset-app-icon\x01\x92\x03\x01@\0\0\x92\x01\x04\0\x0cdata-folders\x01\x93\x03\
 \x01@\x01\x06choices\0\xc7\x01\x04\0\x0fset-data-folder\x01\x94\x03\x01p\x98\x01\
-\x01@\x01\x09interests\x95\x03\x01\0\x04\0\x09subscribe\x01\x96\x03\x01@\0\0\x9e\
-\x01\x04\0\x0dupdate-status\x01\x97\x03\x01@\0\0\xc7\x01\x04\0\x11check-for-upda\
-tes\x01\x98\x03\x04\0\x0einstall-update\x01\x98\x03\x01@\x01\x07channels\0\xc7\x01\
-\x04\0\x12set-update-channel\x01\x99\x03\x03\0\x15hal:plugin/host@0.1.0\x05;\x02\
+\x01@\x01\x09interests\x95\x03\x01\0\x04\0\x09subscribe\x01\x96\x03\x01@\x02\x04\
+vieww\x09interests\x95\x03\x01\0\x04\0\x0esubscribe-view\x01\x97\x03\x01@\0\0\x9e\
+\x01\x04\0\x0dupdate-status\x01\x98\x03\x01@\0\0\xc7\x01\x04\0\x11check-for-upda\
+tes\x01\x99\x03\x04\0\x0einstall-update\x01\x99\x03\x01@\x01\x07channels\0\xc7\x01\
+\x04\0\x12set-update-channel\x01\x9a\x03\x03\0\x15hal:plugin/host@0.1.0\x05;\x02\
 \x03\0\0\x08manifest\x03\0\x08manifest\x03\0<\x02\x03\0\0\x04node\x03\0\x04node\x03\
 \0>\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\0@\x02\x03\0\0\x08ui-event\x03\
 \0\x08ui-event\x03\0B\x02\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\0D\x02\x03\

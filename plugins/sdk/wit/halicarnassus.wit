@@ -3044,6 +3044,23 @@ interface host {
     /// (or a thread) you didn't list.
     subscribe: func(interests: list<interest>);
 
+    /// Say what one of your views cares about (`view-info.id`), replacing
+    /// what you said for it before.
+    ///
+    /// That view then renders again only when something listed here
+    /// changed, or after you handled something yourself; what you
+    /// `subscribe`d to for the whole plugin no longer counts for it. So
+    /// list everything its `render` reads, not just the thread it shows:
+    /// a conversation lists its own thread's items, not every thread on
+    /// screen, and stops rendering while another one streams. Views you
+    /// never declared for go by `subscribe`, as before.
+    ///
+    /// You hear the host events of what you `subscribe`d to and of what
+    /// any of your views listed. Call it from that view's `render`: cheap
+    /// when it's the same as last time. What a view declared goes when it
+    /// does.
+    subscribe-view: func(view: u64, interests: list<interest>);
+
     // ---- Updates ---------------------------------------------------------------
 
     /// A release of the app on GitHub (see `app-updates`).
