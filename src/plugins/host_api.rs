@@ -467,6 +467,9 @@ impl Host for HostState {
     fn move_project(&mut self, path: String, to: u32) {
         self.effects.push(Effect::MoveProject(PathBuf::from(path), to as usize));
     }
+    fn remove_project(&mut self, path: String) {
+        self.effects.push(Effect::RemoveProject(PathBuf::from(path)));
+    }
     fn move_thread(&mut self, id: String, to: u32) {
         self.effects.push(Effect::MoveThread(id, to as usize));
     }

@@ -56,6 +56,8 @@ pub enum Effect {
     UnarchiveThread(String),
     /// `move-project`: path, position.
     MoveProject(PathBuf, usize),
+    /// `remove-project`: path.
+    RemoveProject(PathBuf),
     /// `move-thread`: id, position.
     MoveThread(String, usize),
     /// `move-thread-to-folder`: id, folder.

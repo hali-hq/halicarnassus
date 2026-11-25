@@ -1064,6 +1064,48 @@ impl AppState {
         }
     }
 
+    /// Take the project at `path` out of the list, archiving its threads
+    /// ([`Self::archive_thread`]: running turns stop, untouched threads are
+    /// dropped). Restoring one of them brings the project back. If it held
+    /// the active thread, the first thread of the next project left becomes
+    /// active (none if no project is left). Errors, leaving the project in
+    /// the list with the threads not archived yet, if one can't be archived.
+    /// Threads whose files couldn't be read leave the list with it (their
+    /// files stay).
+    pub fn remove_project(&mut self, path: &Path, cx: &mut Context<Self>) -> Result<(), String> {
+        let pix = self
+            .projects
+            .iter()
+            .position(|p| p.path == path)
+            .ok_or_else(|| format!("No project {}.", path.display()))?;
+        let threads = self.projects[pix].threads.clone();
+        // Cleared first so archiving its last thread doesn't start a new one there.
+        let was_active = self.active.as_ref().is_some_and(|a| threads.contains(a));
+        if was_active {
+            self.active = None;
+        }
+        let ids: Vec<String> = threads.iter().map(|t| t.read(cx).id.clone()).collect();
+        let archived = ids.iter().try_for_each(|id| self.archive_thread(id, cx));
+        // Still at `pix`: archiving only takes threads out of projects.
+        if archived.is_ok() {
+            self.projects.remove(pix);
+            self.schedule_save(cx);
+            self.list_changed(cx);
+        }
+        if was_active {
+            let next = self.projects.iter().find_map(|p| p.threads.first().cloned());
+            match next {
+                Some(next) => self.activate(next, cx),
+                None => {
+                    cx.emit(AppEvent::ActiveThreadChanged(None));
+                    self.schedule_save(cx);
+                    self.list_changed(cx);
+                }
+            }
+        }
+        archived
+    }
+
     /// Move a thread to position `to` in its project's list (past the end:
     /// last). Threads stay in their project here: it's their folder (see
     /// [`AppState::move_thread_to_folder`]).

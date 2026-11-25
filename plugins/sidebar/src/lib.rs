@@ -41,7 +41,7 @@ const KEYS: [(&str, &str, &[&str]); 12] = [
     ("rename", "Sidebar: Rename the thread", &["r"]),
     ("fork", "Sidebar: Fork the thread", &["f"]),
     ("move", "Sidebar: Move the thread to another project", &["m"]),
-    ("archive", "Sidebar: Archive the thread", &["backspace", "delete"]),
+    ("archive", "Sidebar: Archive the thread (on a project: remove it)", &["backspace", "delete"]),
     ("leave", "Sidebar: Back to the active thread", &["escape"]),
 ];
 
@@ -70,6 +70,8 @@ struct Sidebar {
     expanded: Vec<String>,
     /// The thread whose right-click menu is open.
     menu: Option<String>,
+    /// The project whose right-click menu is open.
+    project_menu: Option<ProjectMenu>,
     /// Choosing a project to move a thread to.
     moving: Option<Moving>,
     /// The thread whose title is being edited.
@@ -86,6 +88,14 @@ struct Sidebar {
     entries: Vec<(Entry, usize)>,
     /// What `KEYS` are bound to (read on first render, again once rebound).
     keys: Option<Vec<(&'static str, Vec<String>)>>,
+}
+
+/// A project header's right-click menu.
+struct ProjectMenu {
+    path: String,
+    /// "Remove from sidebar" was chosen: it asks before archiving the
+    /// project's threads.
+    confirm: bool,
 }
 
 /// The "Move to project" chooser, open on a thread's row.
@@ -257,6 +267,7 @@ impl Plugin for Sidebar {
                         .hover(|s| s.text_color("text-muted"))
                         .when(header_on, |d| d.bg("selection").text_color("text"))
                         .on_click(action("toggle-project", &project.path))
+                        .on_right_click(action("project-menu", &project.path))
                         .tooltip(project.path.clone())
                         // Drag onto another project to reorder; a thread dropped
                         // here goes to the top of its project.
@@ -269,6 +280,10 @@ impl Plugin for Sidebar {
                                 .size(18.)
                                 .tooltip("New thread in this project")
                                 .on_click(action("new-in", &project.path)),
+                        )
+                        .when_some(
+                            self.project_menu.as_ref().filter(|m| m.path == project.path),
+                            |d, m| d.child(project_menu(project, m.confirm, &threads)),
                         ),
                 );
             if !collapsed {
@@ -567,6 +582,35 @@ impl Plugin for Sidebar {
             }
             "close-move" => self.moving = None,
             "close-menu" => self.menu = None,
+            "project-menu" => {
+                self.menu = None;
+                self.moving = None;
+                let open = self.project_menu.take().is_some_and(|m| m.path == arg);
+                if !open {
+                    self.project_menu = Some(ProjectMenu { path: arg.to_owned(), confirm: false });
+                }
+            }
+            "close-project-menu" => self.project_menu = None,
+            // From the menu or the key: an empty project goes at once, one
+            // with threads asks first (they're archived).
+            "remove-project" => {
+                let empty = host::projects()
+                    .into_iter()
+                    .find(|p| p.path == arg)
+                    .is_none_or(|p| p.threads.is_empty());
+                if empty {
+                    self.project_menu = None;
+                    host::remove_project(arg);
+                } else {
+                    self.menu = None;
+                    self.moving = None;
+                    self.project_menu = Some(ProjectMenu { path: arg.to_owned(), confirm: true });
+                }
+            }
+            "remove-project-confirmed" => {
+                self.project_menu = None;
+                host::remove_project(arg);
+            }
             "archive" => {
                 self.menu = None;
                 host::archive_thread(arg);
@@ -738,8 +782,19 @@ impl Sidebar {
         };
         if name == "leave" {
             // View keys come before Esc closing a popup: close ours first.
-            if self.menu.take().is_none() && self.moving.take().is_none() {
+            if self.menu.take().is_none()
+                && self.moving.take().is_none()
+                && self.project_menu.take().is_none()
+            {
                 leave();
+            }
+            return;
+        }
+        // A project's menu asking to remove it: the open key confirms.
+        if let Some(menu) = self.project_menu.as_ref().filter(|m| m.confirm) {
+            if name == "open" {
+                let act = action("remove-project-confirmed", &menu.path);
+                self.handle(None, UiEvent::Action(act));
             }
             return;
         }
@@ -793,6 +848,7 @@ impl Sidebar {
             ("rename", Entry::Thread(id)) => action("rename", id),
             ("fork", Entry::Thread(id)) => action("fork", id),
             ("move", Entry::Thread(id)) => action("move-menu", id),
+            ("archive", Entry::Project(path)) => action("remove-project", path),
             ("archive", Entry::Thread(id)) => {
                 // Stay on the list: the row after it, else the one before.
                 let next =
@@ -1400,21 +1456,7 @@ fn nest<'a>(rows: &[&'a ThreadSummary]) -> Vec<(&'a ThreadSummary, usize)> {
 
 /// Right-click on a thread: where to open it, and what else to do with it.
 fn row_menu(thread: &ThreadSummary) -> El {
-    let item = |label: &str, hint: &str, act: String| {
-        div()
-            .flex_row()
-            .items_center()
-            .gap(8.)
-            .px(10.)
-            .py(5.)
-            .rounded(6.)
-            .text_sm()
-            .text_color("text")
-            .hover(|s| s.bg("surface-hover"))
-            .on_click(act)
-            .child(div().flex_1().child(label.to_owned()))
-            .child(text(hint.to_owned()).text_xs().text_color("text-faint"))
-    };
+    let item = menu_item;
     let id = &thread.id;
     overlay(OverlayAnchor::BelowLeft)
         .on_click_outside("close-menu")
@@ -1440,6 +1482,79 @@ fn row_menu(thread: &ThreadSummary) -> El {
         .when(thread.title.is_some(), |d| d.child(item("Fork", "", action("fork", id))))
         .child(item("Move to project…", "", action("move-menu", id)))
         .child(item("Archive", "", action("archive", id)))
+}
+
+/// Right-click on a project's header: a new thread there, or take it out
+/// of the sidebar. `confirm`: removing was chosen, so it says what that
+/// does (its threads are archived, running ones stop) and asks.
+fn project_menu(project: &Project, confirm: bool, threads: &[ThreadSummary]) -> El {
+    let path = &project.path;
+    let menu = overlay(OverlayAnchor::BelowLeft)
+        .on_click_outside("close-project-menu")
+        .id(format!("project-menu-{path}"))
+        .mt(2.)
+        .w(240.)
+        .p(4.)
+        .rounded(10.)
+        .bg("surface-raised")
+        .border_1()
+        .border_color("border-strong")
+        .shadow()
+        .flex_col();
+    if !confirm {
+        return menu
+            .child(menu_item("New thread", "", action("new-in", path)))
+            .child(div().h(1.).my(4.).bg("border"))
+            .child(menu_item("Remove from sidebar", "", action("remove-project", path)));
+    }
+    let count = project.threads.len();
+    let running = threads
+        .iter()
+        .filter(|t| t.status == ThreadStatus::Running && project.threads.contains(&t.id))
+        .count();
+    let note = format!(
+        "Its {} be archived; restoring one brings the project back.{}",
+        if count == 1 { "thread will".to_owned() } else { format!("{count} threads will") },
+        if running > 0 { format!(" {running} running will stop.") } else { String::new() }
+    );
+    menu.child(
+        div()
+            .flex_col()
+            .gap(6.)
+            .px(10.)
+            .py(6.)
+            .child(div().text_sm().text_color("text").child(format!("Remove {}?", project.name)))
+            .child(div().text_xs().text_color("text-muted").child(note))
+            .child(
+                div()
+                    .flex_row()
+                    .gap(6.)
+                    .justify_end()
+                    .child(small_button("Cancel", "text-muted", "close-project-menu".to_owned()))
+                    .child(small_button(
+                        "Remove",
+                        "danger",
+                        action("remove-project-confirmed", path),
+                    )),
+            ),
+    )
+}
+
+/// An entry of a right-click menu: its label, and a faint hint (its keys).
+fn menu_item(label: &str, hint: &str, act: String) -> El {
+    div()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .px(10.)
+        .py(5.)
+        .rounded(6.)
+        .text_sm()
+        .text_color("text")
+        .hover(|s| s.bg("surface-hover"))
+        .on_click(act)
+        .child(div().flex_1().child(label.to_owned()))
+        .child(text(hint.to_owned()).text_xs().text_color("text-faint"))
 }
 
 /// Where the "Move to project" chooser can move a thread to.
