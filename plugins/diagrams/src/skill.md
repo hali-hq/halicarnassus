@@ -35,17 +35,23 @@ below.
 
 ## Vega-Lite charts (```vega-lite, JSON)
 
-- Inline `data.values` only (no URLs).
-- Marks: `bar`, `line`, `area`, `point`, `circle`, `square`, `tick`, `rule`, `text`, `arc`
-  (pie, donut with `innerRadius`), with `layer`.
-- Encodings `x`, `y`, `x2`/`y2`, `color`, `theta`, `size`, `opacity`, `text`, `tooltip`,
-  `xOffset` (grouped bars); types quantitative, nominal, ordinal, temporal; `aggregate`
-  (sum, mean, count, min, max, median…), `bin`, `timeUnit`, `sort`, `stack`; scales linear, log,
-  time; `title`, axis and legend titles and formats.
-- Transforms: `filter` with simple comparisons, `aggregate`, `fold`, `bin`, `timeUnit`.
-- Not drawn: facet/repeat/concat, maps, `calculate`/`window`/`lookup`/`regression`, boxplot and
-  errorbar, independent scales (two y axes).
-- Leave colors to the chart (it uses the theme's series colors) unless a color means something.
+- Data: inline `data.values` (or named `datasets`), at most 5,000 rows. No URLs.
+- Marks: `bar`, `line`, `trail`, `area`, `point`, `circle`, `square`, `tick`, `rule`, `text`,
+  `rect` (heatmaps, Gantt bars), `arc` (pie; a donut with `innerRadius`); `layer` them.
+- Encodings: `x`, `y`, `x2`, `y2`, `color`, `theta`, `size`, `text`, `xOffset`/`yOffset`
+  (grouped bars), `detail`, `order`, `href` (a web link per mark), `tooltip`; types quantitative,
+  nominal, ordinal, temporal. In an encoding: `aggregate` (count, sum, mean, median, min, max,
+  distinct, stdev, …), `bin`, `timeUnit`, `sort`, `stack` (incl. `normalize`), `scale` (linear,
+  log, sqrt, pow, time; `domain`, `zero`, `reverse`), `axis`/`legend` titles and formats,
+  `condition` with a `test`.
+- Transforms: `filter` (field predicates, and/or/not, simple `datum.x > 3` tests), `fold`,
+  `aggregate`, `timeUnit`.
+- Not drawn (the source shows instead): facet/row/column, repeat, concat, maps, other transforms
+  (`calculate`, `window`, `bin` as a transform, `lookup`, `regression`, …), boxplot/errorbar,
+  independent scales (two y axes), `argmax`/`argmin`.
+- Ignored: `config`, params and selections, `scheme` (the theme's series colors are used),
+  label angles (text isn't rotated: keep category labels short). All times are UTC.
+- Leave colors to the chart unless a color means something; every mark gets a tooltip anyway.
 
 ## Tips
 
