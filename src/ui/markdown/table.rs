@@ -997,6 +997,24 @@ mod tests {
         (cells, state)
     }
 
+    /// Text a box clips can't be pressed: past the clip, a press goes to
+    /// what's drawn there (a folded message's hidden lines took presses
+    /// meant for the reply below it).
+    #[test]
+    fn clipped_text_is_not_hit() {
+        let long = "word ".repeat(2000);
+        let (drawn, state) = draw(&long, 0., None);
+        let (_, bounds) = &drawn[0];
+        assert!(bounds.bottom() > px(400.), "the paragraph runs past the clip: {bounds:?}");
+        let state = state.borrow();
+        let x = bounds.left() + px(20.);
+        assert!(state.hit(point(x, px(100.))).is_some(), "shown text is hit");
+        assert_eq!(state.hit(point(x, px(300.))), None, "clipped text isn't");
+        // A drag past the clip ends at the last shown text, not at the hidden end.
+        let nearest = state.nearest(point(x, px(300.))).unwrap();
+        assert!(nearest.offset < long.len());
+    }
+
     /// A table wider than its message shrinks its long-text columns to fit
     /// rather than cutting them off: every cell's text stays inside its own
     /// column and inside the box, the columns still line up, and only the

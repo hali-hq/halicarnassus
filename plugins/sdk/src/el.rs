@@ -285,12 +285,15 @@ pub fn div() -> El {
     El::new(NodeKind::Container)
 }
 
-/// Plain text, styled by inherited text styles.
+/// Plain text, styled by inherited text styles. The user can select and
+/// copy it, unless it's inside something pressed or dragged (a `click`,
+/// `right-click`, `drag`… handler): a button's label isn't selectable.
 pub fn text(content: impl Into<String>) -> El {
     El::new(NodeKind::Text(TextSpec { content: content.into(), selectable: false }))
 }
 
-/// Text the user can select and copy.
+/// Text the user can select and copy, even inside a button or a row that
+/// takes clicks (plain [`text`] is selectable everywhere else).
 pub fn sel_text(content: impl Into<String>) -> El {
     El::new(NodeKind::Text(TextSpec { content: content.into(), selectable: true }))
 }

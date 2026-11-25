@@ -350,6 +350,18 @@ impl NodeAt {
 }
 
 /// Where the node's first handler for `event` is in its `on`.
+/// Whether pressing or dragging `node` does something (a button, a row),
+/// so the text in it isn't for selecting.
+fn is_pressable(node: &t::Node) -> bool {
+    use t::EventKind as E;
+    node.on.iter().any(|h| {
+        matches!(
+            h.event,
+            E::Click | E::RightClick | E::CmdClick | E::MiddleClick | E::Drag | E::DragReference
+        )
+    })
+}
+
 fn handler_of(node: &t::Node, event: t::EventKind) -> Option<usize> {
     node.on.iter().position(|h| h.event == event)
 }
@@ -489,6 +501,9 @@ struct Slot {
 struct Inherited {
     color: Option<Hsla>,
     hover: Option<(SharedString, Hsla)>,
+    /// Inside something pressed or dragged (a button, a row): its text
+    /// isn't selectable, so a press there is the control's, not a selection's.
+    pressable: bool,
     /// The box the node is in, as far as its size goes (see [`sized_in`]).
     around: Around,
 }
@@ -859,6 +874,7 @@ impl PluginView {
         }) {
             inherited.color = Some(color);
         }
+        inherited.pressable |= is_pressable(node);
         // A slot fills the box it's in: whether that box's size is set by
         // the layout decides whether the view in it can be cached.
         let slot_sized = inherited.around.sized && !matches!(node.kind, t::NodeKind::Overlay(_));
@@ -915,7 +931,9 @@ impl PluginView {
                     Content::Text(text) => text.clone(),
                     _ => spec.content.clone().into(),
                 };
-                el = if spec.selectable { el.child(sel.text(text)) } else { el.child(text) };
+                // All text selects, but in a control (`sel_text` asks for it there too).
+                let selectable = spec.selectable || !inherited.pressable;
+                el = if selectable { el.child(sel.text(text)) } else { el.child(text) };
             }
             t::NodeKind::Markdown(source) => {
                 let on_link = handler_of(node, t::EventKind::Link).map(|h| {
