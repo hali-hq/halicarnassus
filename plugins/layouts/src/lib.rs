@@ -317,13 +317,16 @@ fn close_workspace_keys() -> Option<String> {
 /// them: `--beside`, `--replace` or `--tab` (else reveal or show it in the
 /// pane), `--workspace <n|name|new>`, `--pane <pane>` (`pane-<id>`, as
 /// `hal views` lists them, or just the id) and `--focus` (go there).
-/// `--check` only says whether that workspace and pane are there, changing
-/// nothing (the reference is ignored).
+/// `--near <reference>` (instead of a workspace or pane): for a thread's
+/// request, the workspace showing that reference (see
+/// [`workspaces::Workspaces::open_near`]). `--check` only says whether that
+/// workspace and pane are there, changing nothing (the reference is ignored).
 #[derive(Debug, PartialEq)]
 struct OpenAt<'a> {
     how: tiling::How,
     workspace: Option<&'a str>,
     pane: Option<u32>,
+    near: Option<&'a str>,
     focus: bool,
     check: bool,
 }
@@ -334,6 +337,7 @@ impl<'a> OpenAt<'a> {
             how: tiling::How::Auto,
             workspace: None,
             pane: None,
+            near: None,
             focus: false,
             check: false,
         };
@@ -355,6 +359,7 @@ impl<'a> OpenAt<'a> {
                         format!("“{pane}” isn't a pane: `hal views` names them pane-<id>.")
                     })?);
                 }
+                "--near" => target.near = Some(value()?),
                 "--focus" => target.focus = true,
                 "--check" => target.check = true,
                 other => return Err(format!("open-at has no option “{other}”.")),
@@ -366,6 +371,9 @@ impl<'a> OpenAt<'a> {
             Some("--tab") => tiling::How::Tab,
             _ => tiling::How::Auto,
         };
+        if target.near.is_some() && (target.workspace.is_some() || target.pane.is_some()) {
+            return Err("Give --near, or --workspace and --pane, not both.".into());
+        }
         Ok(target)
     }
 }
@@ -554,7 +562,10 @@ impl Plugin for Layouts {
                     self.ws.locate(target.workspace, target.pane, &projects)?;
                     return Ok(String::new());
                 }
-                let landed = self.ws.open_at(reference, target.how, target.workspace, target.pane, target.focus, &projects)?;
+                let landed = match target.near {
+                    Some(near) => self.ws.open_near(reference, target.how, near, target.focus, &projects)?,
+                    None => self.ws.open_at(reference, target.how, target.workspace, target.pane, target.focus, &projects)?,
+                };
                 self.save();
                 if target.focus {
                     self.note_visit();
@@ -571,7 +582,7 @@ impl Plugin for Layouts {
                 Err("The tiling layout isn't shown.".into())
             }
             ("open-at", []) => Err(
-                "open-at takes a reference, then [--beside|--replace|--tab] [--workspace <n|name|new>] [--pane <pane>] [--focus] [--check]."
+                "open-at takes a reference, then [--beside|--replace|--tab] [--workspace <n|name|new>] [--pane <pane>] [--near <reference>] [--focus] [--check]."
                     .into(),
             ),
             ("workspaces", _) => Err("workspaces takes nothing.".into()),
@@ -857,10 +868,12 @@ mod tests {
                 how: tiling::How::Tab,
                 workspace: Some("Workers"),
                 pane: Some(1_048_577),
+                near: None,
                 focus: true,
                 check: false
             })
         );
+        assert_eq!(OpenAt::parse(&args(&["--near", "thread:a"])).unwrap().near, Some("thread:a"));
         assert!(OpenAt::parse(&args(&["--check"])).unwrap().check);
         assert_eq!(OpenAt::parse(&args(&["--pane", "7"])).unwrap().pane, Some(7));
         assert_eq!(OpenAt::parse(&[]).unwrap().how, tiling::How::Auto);
@@ -868,9 +881,13 @@ mod tests {
             OpenAt::parse(&args(&["--beside", "--beside"])).unwrap().how,
             tiling::How::Beside
         );
-        for bad in
-            [&["--beside", "--tab"][..], &["--pane", "sidebar"], &["--workspace"], &["--wat"]]
-        {
+        for bad in [
+            &["--beside", "--tab"][..],
+            &["--pane", "sidebar"],
+            &["--workspace"],
+            &["--wat"],
+            &["--near", "thread:a", "--pane", "7"],
+        ] {
             assert!(OpenAt::parse(&args(bad)).is_err(), "{bad:?}");
         }
     }

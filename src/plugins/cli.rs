@@ -242,9 +242,12 @@ hal: drive the running Halicarnassus app.
   hal customize <id>                the folder to edit for a plugin (copies a built-in if needed)
   hal build <id>                    publish: build, load and wait; prints compiler errors, fails if it fails
   hal layout <layout>               switch layout
-  hal open <ref> [--beside|--replace|--tab]  show thread:<id>, file:<path>, panel:<plugin>/<panel>,
-                                    a web page (https://…)… (the layout picks the pane: the one
-                                    used last; a web page goes in a pane showing one, else beside)
+  hal open <ref> [--beside|--replace|--tab] [--focus]  show thread:<id>, file:<path>,
+                                    panel:<plugin>/<panel>, a web page (https://…)… Run by a
+                                    thread, it goes in that thread's workspace, beside it (a web
+                                    page in a pane showing one), without going there or taking
+                                    the focus, unless --focus; so do panes a plugin it calls
+                                    opens. Run elsewhere, the layout picks: the pane used last
   hal open <ref> --workspace <n|name|new> | --pane <pane> [--beside|--replace|--tab] [--focus]
                                     put it in that workspace (its number, name or project; new:
                                     a new one) or pane (as `hal views` lists them) without going
@@ -438,7 +441,17 @@ async fn run(
         (Some("status"), id) => cx.update(|cx| status(id, cx)),
         (Some("panels"), _) => cx.update(panels),
         (Some("new"), Some(name)) => {
-            let created = cx.update(|cx| manager::create_files(name, &rest(2), true, cx));
+            // Run by a thread: its panel opens in that thread's workspace.
+            let created = cx.update(|cx| {
+                let created = manager::create_files(name, &rest(2), thread.is_none(), cx);
+                if let (Ok((id, _)), Some(thread)) = (&created, thread.as_deref()) {
+                    let panel = format!("panel:{id}/main");
+                    if registry::open_near(&panel, None, thread, false, cx).is_err() {
+                        registry::open(panel, t::Placement::Beside, "hal", cx);
+                    }
+                }
+                created
+            });
             match created {
                 Ok((id, dir)) => {
                     let key = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -482,7 +495,7 @@ async fn run(
                     return fail(format!("{why}\n\n{usage}"));
                 }
             };
-            let reply = cx.update(|cx| open(&opts, cx));
+            let reply = cx.update(|cx| open(&opts, thread.as_deref(), cx));
             settled(reply, cx).await
         }
         (Some("views"), _) => {
@@ -885,10 +898,12 @@ impl OpenArgs {
 }
 
 /// `hal open` (and `hal thread new --workspace/--pane`): show a reference.
-/// Left to the layout, it goes where `host::open` puts things; aimed at a
-/// workspace or pane, the layout's `open-at` puts it there, without taking
-/// the user anywhere unless `--focus`. Returns what to say.
-pub(super) fn open(opts: &OpenArgs, cx: &mut App) -> Result<String, String> {
+/// Aimed at a workspace or pane, the layout's `open-at` puts it there,
+/// without taking the user anywhere unless `--focus`. Run by a thread
+/// (`thread`), it goes to that thread's workspace, just as quietly (see
+/// [`registry::open_near`]). Otherwise it goes where `host::open` puts
+/// things. Returns what to say.
+pub(super) fn open(opts: &OpenArgs, thread: Option<&str>, cx: &mut App) -> Result<String, String> {
     let reference = &opts.reference;
     let panel = registry::resolve_reference(reference, cx)?;
     if registry::window_of(&panel, cx).is_some() {
@@ -902,6 +917,12 @@ pub(super) fn open(opts: &OpenArgs, cx: &mut App) -> Result<String, String> {
     if opts.targeted() {
         let landed = registry::call_layout("open-at", &opts.layout_args(), cx)?;
         registry::bump_epoch(cx);
+        return Ok(format!("Opened {reference} in {landed}."));
+    }
+    if let Some(thread) = thread
+        && let Ok(landed) =
+            registry::open_near(reference, opts.how.map(How::flag), thread, opts.focus, cx)
+    {
         return Ok(format!("Opened {reference} in {landed}."));
     }
     let web = reference.starts_with("https:") || reference.starts_with("http:");

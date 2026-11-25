@@ -367,6 +367,44 @@ impl Workspaces {
         Ok(format!("workspace {}{label}, pane-{landed}", ix + 1))
     }
 
+    /// Show `reference` for whoever `near` is, a thread asking (`hal open`
+    /// from it, or a plugin it called): in the workspace showing `near`
+    /// (the one on screen if it does, else the first), else the one on
+    /// screen. Quietly, as [`Workspaces::open_at`] does: the window, the
+    /// focus and the active thread stay as they were, unless `focus`. Left
+    /// to the layout (`how` is [`How::Auto`]), it's revealed where it's
+    /// shown there already, else it goes beside `near`'s pane (see
+    /// [`Tiling::spot_near`]), never in place of the pane the user is in.
+    pub fn open_near(
+        &mut self,
+        reference: &str,
+        how: How,
+        near: &str,
+        focus: bool,
+        projects: &[Project],
+    ) -> Result<String, String> {
+        let ix = self.workspace_showing(near).unwrap_or(self.active);
+        let tiling = &mut self.list[ix].tiling;
+        let (how, pane) =
+            if how == How::Auto { tiling.spot_near(reference, near) } else { (how, None) };
+        let landed = tiling.put(reference, how, pane)?;
+        if focus {
+            self.go(ix);
+            self.tiling_mut().focus_on(landed);
+        }
+        let label = self.label(ix, projects).map(|l| format!(" ({l})")).unwrap_or_default();
+        Ok(format!("workspace {}{label}, pane-{landed}", ix + 1))
+    }
+
+    /// The workspace showing `reference` (in front or in a tab behind): the
+    /// one on screen if it does, else the first.
+    fn workspace_showing(&self, reference: &str) -> Option<usize> {
+        if self.list.get(self.active).is_some_and(|ws| ws.tiling.shows(reference)) {
+            return Some(self.active);
+        }
+        self.list.iter().position(|ws| ws.tiling.shows(reference))
+    }
+
     /// The workspace [`Workspaces::open_at`] would put something in, and
     /// whether it has pane `pane`: `None` for a new one (`new`), else its
     /// index. Changes nothing, so `hal thread new` can check first.
@@ -1344,6 +1382,35 @@ mod tests {
 
     fn panes_of(w: &Workspaces, ix: usize) -> Vec<String> {
         w.list[ix].tiling.panes().iter().map(|p| p.show.clone()).collect()
+    }
+
+    #[test]
+    fn a_threads_open_lands_beside_it_in_its_workspace_quietly() {
+        let (mut w, _) = three_showing();
+        let focus = |w: &Workspaces, ix: usize| w.list[ix].tiling.focused_panel().map(|(p, _)| p);
+        let before = (focus(&w, 0), focus(&w, 1));
+        let here = panes_of(&w, 0);
+        // Thread c is in workspace 2: the file goes beside it, not here.
+        let landed = w.open_near("file:/x", How::Auto, "thread:c", false, &[]).unwrap();
+        assert!(landed.starts_with("workspace 2,"), "{landed}");
+        assert_eq!(w.active, 0);
+        assert_eq!(panes_of(&w, 1), ["thread:c", "file:/x"]);
+        assert_eq!(panes_of(&w, 0), here);
+        // Shown already: no second pane.
+        assert!(w.open_near("file:/x", How::Auto, "thread:c", false, &[]).is_ok());
+        assert_eq!(panes_of(&w, 1), ["thread:c", "file:/x"]);
+        // A page goes where a page is.
+        assert!(w.open_near("https://a.test/", How::Auto, "thread:c", false, &[]).is_ok());
+        assert!(w.open_near("https://b.test/", How::Auto, "thread:c", false, &[]).is_ok());
+        assert_eq!(panes_of(&w, 1), ["thread:c", "https://b.test/", "file:/x"]);
+        // Nobody's focus moved.
+        assert_eq!((focus(&w, 0), focus(&w, 1)), before);
+        // A thread no workspace shows: the one on screen, beside, replacing nothing.
+        assert!(w.open_near("file:/y", How::Auto, "thread:gone", false, &[]).is_ok());
+        let mut now = panes_of(&w, 0);
+        now.retain(|p| p != "file:/y");
+        assert_eq!(now, here);
+        assert_eq!(focus(&w, 0), before.0);
     }
 
     #[test]
