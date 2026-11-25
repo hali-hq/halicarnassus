@@ -1130,6 +1130,17 @@ impl PluginView {
                         }),
                     )
                 }
+                // Pressed and released on the node, as browsers close a tab
+                // (`aux-click`: GPUI's click for the other buttons).
+                t::EventKind::MiddleClick => {
+                    let at = at();
+                    el.on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        if event.is_middle_click() {
+                            cx.stop_propagation();
+                            this.fire(t::UiEvent::Action(at.action(h).to_owned()), cx)
+                        }
+                    }))
+                }
                 t::EventKind::ClickOutside => {
                     let at = at();
                     el.on_mouse_down_out(cx.listener(move |this, _: &MouseDownEvent, _, cx| {

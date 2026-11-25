@@ -654,6 +654,7 @@ impl Terminal {
             .when(!active, |d| d.text_color("text-muted"))
             .hover(|s| s.bg("surface-hover").text_color("text"))
             .on_click(action("select", &tab.id))
+            .on_middle_click(action("close", &tab.id))
             .tooltip(tab.cwd.clone())
             // Drag a tab onto a pane to show it there.
             .draggable_reference(Ref::terminal(tab.id.clone()))
