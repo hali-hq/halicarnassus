@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795568153,
+      "by": "Paulius Imbrasas",
+      "text": "Done, merged 2faf627 (branch worktree-watch-plugin-folders-via-file-watcher). manager::watch (src/plugins/manager.rs) now runs a pass when src/watcher.rs reports a change in the built-in plugins folder (Scope::Project, so builds into plugins/target wake nothing), the user plugin folder, the SDK copy, each project's .halicarnassus/plugins (trusted or not asked yet), or the .wasm of a live-reload or prebuilt plugin; and when projects, project trust or live reload change (observers on AppState and UiConfig). It looks again after 700 ms only while something settles (a plugin found gone, a .wasm under 400 ms old, a build). probe_sources (unpublished changes, git info) follows the same changes instead of every 2 s, with a 60 s backstop for git state no watch covers. Git-only changes wake just the probe. Tested on a test instance: a source edit shows as unpublished, live reload rebuilds and loads once, a dropped/removed .wasm is listed/removed, a plugin added to an untrusted project asks, `hal grant <folder> project-plugins` builds and loads it. Idle CPU (debug build): 0.90 s -> 0.05 s per minute.",
+      "thread": "Watch plugin folders via file watcher"
+    }
+  ],
   "created": 1795542268,
   "description": "`manager::watch` (`src/plugins/manager.rs`, `WATCH_EVERY` 700 ms) rescans the plugin folders on a timer for new or edited plugins (live reload, unpublished changes). Move it onto the app's file watcher (`src/watcher.rs`, `Scope::Path` or a scope that skips `target/`), as T-kzmu planned for later. Keep what the rescan decides (new plugin, edited source, live reload) and measure idle CPU before and after.",
   "id": "T-n1kp",
@@ -8,7 +15,7 @@
   ],
   "priority": 4,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Plugin folders: watch with the file watcher, not a 700 ms rescan",
-  "updated": 1795542268
+  "updated": 1795568153
 }
