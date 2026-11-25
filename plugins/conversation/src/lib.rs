@@ -53,8 +53,8 @@ struct Conversation {
     /// Threads whose drawer is open → the section picked there (a
     /// qualified panel; empty: the first).
     drawers: HashMap<String, String>,
-    /// Per thread: whether its conversation view was wide enough to dock
-    /// the drawer, when it last drew (the header hangs it otherwise).
+    /// Per [`dock_key`]: whether the conversation view was wide enough to
+    /// dock the drawer, when it last drew (the header hangs it otherwise).
     docked: HashMap<String, bool>,
     /// Bumped whenever plugins offer different things to `@`-mention, so
     /// the chips for them in sent messages draw again.
@@ -212,7 +212,8 @@ impl Plugin for Conversation {
                 // `untitled`: the layout draws the title itself (so the
                 // pane can be dragged by it).
                 let titled = prop(view, "untitled").is_none();
-                self.header(thread.as_deref(), view.width, line, titled)
+                let docked = thread.as_deref().and_then(|t| self.docked.get(&dock_key(view, t)));
+                self.header(thread.as_deref(), view.width, line, titled, docked.copied())
             }
             // A whole conversation (what `thread:` references show): the
             // transcript, with the composer under it.
@@ -254,10 +255,12 @@ impl Plugin for Conversation {
                     });
                 let Some(thread) = thread else { return conversation };
                 // Wide enough, the drawer docks here; else the header hangs it
-                // from its button. The header asks which, so it draws again
-                // when that changes.
+                // from its button. The header of the same pane asks which, so
+                // it draws again when that changes.
                 let docked = view.width >= drawer::DOCK_MIN_W;
-                if view.width > 0. && self.docked.insert(thread.clone(), docked) != Some(docked) {
+                if view.width > 0.
+                    && self.docked.insert(dock_key(view, &thread), docked) != Some(docked)
+                {
                     host::request_render();
                 }
                 // The tiling layout mounts island panes with
@@ -2382,12 +2385,33 @@ fn aura() -> El {
 
 // ---- Header -----------------------------------------------------------------------
 
+/// Where a conversation's answer to "is the drawer docked?" is kept for its
+/// header: per pane (the tiling layout tells both which), as one thread can
+/// show in two panes of different widths. Per thread, those two would take
+/// turns overwriting it, each asking for a render: one a frame. A view not
+/// in a pane keeps its own, which no header reads (it goes by its width).
+fn dock_key(view: &ViewInfo, thread: &str) -> String {
+    match prop(view, "pane") {
+        Some(pane) => format!("pane:{pane}|{thread}"),
+        None => format!("view:{}", view.id),
+    }
+}
+
 impl Conversation {
     /// Title and status. The model, session and cost are the drawer's
     /// Session section: a right-click on the header opens it there. Where
     /// the thread works is under the composer (`place_line`). Without
     /// `titled`, everything but the title (the layout around it shows that).
-    fn header(&self, thread: Option<&str>, width: f32, line: f32, titled: bool) -> El {
+    /// `docked`: whether the conversation under it docks the drawer, if it
+    /// has drawn.
+    fn header(
+        &self,
+        thread: Option<&str>,
+        width: f32,
+        line: f32,
+        titled: bool,
+        docked: Option<bool>,
+    ) -> El {
         let row = div().h_full().w_full().flex_row().items_center().gap(12.);
         let Some(info) = thread.and_then(host::thread) else {
             return row;
@@ -2398,8 +2422,7 @@ impl Conversation {
         // The drawer, hanging from the header when the pane is too narrow
         // to dock it.
         let drawer_open = self.drawers.get(&info.id);
-        let docked =
-            self.docked.get(&info.id).copied().unwrap_or(width + 120. >= drawer::DOCK_MIN_W);
+        let docked = docked.unwrap_or(width + 120. >= drawer::DOCK_MIN_W);
         let floating =
             drawer_open.filter(|_| !docked).map(|picked| drawer::floating(&info.id, picked));
         // Hardly any room beside the title (a very narrow pane): the title,
@@ -2954,6 +2977,28 @@ export_plugin!(Conversation);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pane_and_its_header_share_a_dock_answer_and_two_panes_dont() {
+        let view = |id: u64, surface: &str, props: &str| ViewInfo {
+            id,
+            surface: surface.into(),
+            props: props.into(),
+            reference: Default::default(),
+            width: 0.,
+            height: 0.,
+        };
+        let conversation = view(1, "thread", r#"{"chrome":"islands","pane":"3"}"#);
+        let header = view(2, "header", r#"{"thread":"t","pane":"3"}"#);
+        let other_pane = view(4, "thread", r#"{"chrome":"islands","pane":"4"}"#);
+        assert_eq!(dock_key(&conversation, "t"), dock_key(&header, "t"));
+        assert_ne!(dock_key(&conversation, "t"), dock_key(&other_pane, "t"));
+        // Outside a pane, two views of one thread don't share one either.
+        assert_ne!(
+            dock_key(&view(5, "thread", "{}"), "t"),
+            dock_key(&view(6, "thread", "{}"), "t")
+        );
+    }
 
     #[test]
     fn handbacks_show_only_their_report() {

@@ -243,6 +243,7 @@ fn find_plugins(projects: &[PathBuf]) -> Vec<Found> {
         }
     }
     for root in projects {
+        let mut found = false;
         for dir in project_plugin_dirs(root) {
             let Some(crate_name) = crate_name(&dir.join("Cargo.toml")) else { continue };
             // Plugins are keyed by crate name, and a built-in's name means a
@@ -261,9 +262,12 @@ fn find_plugins(projects: &[PathBuf]) -> Vec<Found> {
                 }
                 continue;
             }
-            link_project_sdk(root);
+            found = true;
             let wasm = wasm_path(&project_target_dir(root), &crate_name);
             entries.push((crate_name, Origin::Project, Some(dir), wasm));
+        }
+        if found {
+            link_project_sdk_for_editors(root);
         }
     }
     entries
@@ -305,32 +309,38 @@ fn project_target_dir(root: &Path) -> PathBuf {
     store::data_dir().join("project-plugin-target").join(project_key(root))
 }
 
-/// Where this instance builds a project's plugins from: a `.halicarnassus`
-/// holding `plugins`, a link to the project's, and `sdk`, a link to this
-/// instance's SDK copy. Cargo resolves `../../sdk` from the manifest's path
-/// as given, so a crate built from here gets this instance's SDK whatever
-/// the project's own `sdk` link says (another instance, say a test one with
-/// a newer WIT, may have made it).
+/// Make (or mend) the tree this instance builds a project's plugins from,
+/// and return its `plugins` folder: `<data>/project-plugin-tree/<key>/
+/// .halicarnassus` holding `plugins`, a link to the project's, and `sdk`, a
+/// link to this instance's SDK copy. Cargo resolves `../../sdk` from the
+/// manifest's path as given, so a crate built from here gets this
+/// instance's SDK whatever the project's own `sdk` link says (another
+/// instance, say a test one with a newer WIT, may have made it). Made just
+/// before each build, so a tree deleted since discovery doesn't fail it.
 fn project_build_tree(root: &Path) -> PathBuf {
-    store::data_dir().join("project-plugin-tree").join(project_key(root))
-}
-
-/// Make [`project_build_tree`]'s links for `root`. In the app's own data dir
-/// (not a `HAL_DATA_DIR` test instance's), also point the project's
-/// `.halicarnassus/sdk` at the SDK copy, for editors, and keep it out of git.
-fn link_project_sdk(root: &Path) {
-    let sdk = upstream::standalone_sdk_dir();
-    let tree = project_build_tree(root).join(".halicarnassus");
+    let tree = store::data_dir()
+        .join("project-plugin-tree")
+        .join(project_key(root))
+        .join(".halicarnassus");
     if let Err(err) = std::fs::create_dir_all(&tree) {
         log!("[plugins] couldn't make {}: {err}", tree.display());
     }
-    relink(&tree.join("plugins"), &root.join(".halicarnassus/plugins"));
-    relink(&tree.join("sdk"), &sdk);
+    let plugins = tree.join("plugins");
+    relink(&plugins, &root.join(".halicarnassus/plugins"));
+    relink(&tree.join("sdk"), &upstream::standalone_sdk_dir());
+    plugins
+}
+
+/// Point `<project>/.halicarnassus/sdk` at the SDK copy, for editors
+/// (rust-analyzer resolving `../../sdk`), and keep it out of git. Builds
+/// don't use it ([`project_build_tree`]). Only in the app's own data dir: a
+/// `HAL_DATA_DIR` test instance would point it at its own copy.
+fn link_project_sdk_for_editors(root: &Path) {
     if std::env::var_os("HAL_DATA_DIR").is_some() {
         return;
     }
     let dir = root.join(".halicarnassus");
-    relink(&dir.join("sdk"), &sdk);
+    relink(&dir.join("sdk"), &upstream::standalone_sdk_dir());
     let ignore = dir.join(".gitignore");
     if !ignore.exists() {
         let _ =
@@ -656,11 +666,10 @@ fn build_all(toolchain: &Toolchain, jobs: &[BuildJob]) -> Vec<BuildResult> {
     for job in jobs.iter().filter(|j| j.origin != Origin::Builtin) {
         let (dir, target) = match (job.origin, job.dir.ancestors().nth(3), job.dir.file_name()) {
             // `<root>/.halicarnassus/plugins/<crate>`, built from this
-            // instance's tree for the project (`project_build_tree`).
-            (Origin::Project, Some(root), Some(name)) => (
-                project_build_tree(root).join(".halicarnassus/plugins").join(name),
-                project_target_dir(root),
-            ),
+            // instance's tree for the project, made now (`project_build_tree`).
+            (Origin::Project, Some(root), Some(name)) => {
+                (project_build_tree(root).join(name), project_target_dir(root))
+            }
             _ => (job.dir.clone(), user_target_dir()),
         };
         let result = run_cargo(toolchain, &dir.join("Cargo.toml"), &target, &[]);

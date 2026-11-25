@@ -238,11 +238,12 @@ impl Tiling {
                 self.empty_pane(pane, cx)
             } else {
                 // Tell what it shows that it's in an island, so it can
-                // frame its insides to match (the conversation's drawer, a card).
+                // frame its insides to match (the conversation's drawer, a
+                // card), and which pane it's in, as its header is told.
                 div().flex_1().min_h_0().child(mount(
                     pane.show.as_str(),
                     slot_of(pane),
-                    ISLAND_PROPS,
+                    props(&[("chrome", "islands"), ("pane", &pane.id.to_string())]),
                 ))
             })
             // The pane being moved (or carried in, or dragged), in its new
@@ -475,6 +476,9 @@ impl Tiling {
                                     ("thread", thread),
                                     ("line", &height.to_string()),
                                     ("untitled", "1"),
+                                    // Which pane's: the conversation in it is
+                                    // told too, so they pair up.
+                                    ("pane", &id.to_string()),
                                 ])
                             },
                         )),

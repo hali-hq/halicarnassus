@@ -107,8 +107,6 @@ const MAX_TAB_W: f32 = 180.;
 /// The focused one's frame is lit.
 const ISLAND_GAP: f32 = 8.;
 const ISLAND_RADIUS: f32 = 10.;
-/// The props a pane mounts what it shows with.
-const ISLAND_PROPS: &str = r#"{"chrome":"islands"}"#;
 
 const MIN_PANE: f32 = 160.;
 
