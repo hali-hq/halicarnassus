@@ -774,6 +774,22 @@ impl Conversation {
                 }
                 return;
             }
+            // A section's summary in the header, "drawer-summary:<thread>|<section
+            // panel>": opens the drawer at it, or closes the drawer if it shows it.
+            "drawer-summary" => {
+                if let Some((thread, section)) = arg.split_once('|') {
+                    let showing = self.drawers.get(thread).is_some_and(|picked| {
+                        drawer::shown_panel(picked).as_deref() == Some(section)
+                    });
+                    if showing {
+                        self.drawers.remove(thread);
+                    } else {
+                        self.drawers.insert(thread.to_owned(), section.to_owned());
+                        self.want_drawer_focus(thread);
+                    }
+                }
+                return;
+            }
             // A mention in a sent message: "open:<reference>".
             "open" => {
                 open_mention(arg);

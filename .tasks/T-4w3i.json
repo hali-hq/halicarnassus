@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795639120,
+      "by": "Paulius Imbrasas",
+      "text": "Duplicate of T-vhqd, done there: clicking the header's \"N agents\" summary while the drawer shows Agents closes it.",
+      "thread": "T-vhqd: Toggle the N agent button in the conversation header"
+    }
+  ],
   "created": 1795637650,
   "description": "The \"N agent(s)\" button in a conversation's header opens the agents view, but clicking it again while that's open doesn't close it. It should toggle: a click when it's closed opens it, a click when it's open closes it.\n\nFiled from the mini-agent (user's request, 2026-11-25).",
   "id": "T-4w3i",
@@ -9,7 +16,7 @@
   ],
   "priority": 0,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Conversation header: clicking the \"N agents\" button again closes what it opened",
-  "updated": 1795637650
+  "updated": 1795639120
 }

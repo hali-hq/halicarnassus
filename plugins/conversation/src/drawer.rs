@@ -64,7 +64,7 @@ fn thread_props(thread: &str) -> String {
 }
 
 /// The header's part: each section's summary (a click opens the drawer at
-/// it; left out without `summaries`, when there's little room), then the
+/// it, or closes the drawer when it's showing it already; left out without `summaries`, when there's little room), then the
 /// button that opens and closes the drawer.
 pub fn header_controls(thread: &str, open: bool, line: f32, summaries: bool) -> El {
     let sections = if summaries { host::extensions(POINT) } else { Vec::new() };
@@ -74,7 +74,7 @@ pub fn header_controls(thread: &str, open: bool, line: f32, summaries: bool) -> 
             .w_auto()
             .flex_none()
             .cursor_pointer()
-            .on_click(action("drawer-open", format!("{thread}|{}", s.panel)))
+            .on_click(action("drawer-summary", format!("{thread}|{}", s.panel)))
             .child(
                 mount(
                     Ref::panel(s.summary.clone()),
