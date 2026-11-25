@@ -2,7 +2,14 @@
   "blocked-by": [
     "T-8nk0"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795620136,
+      "by": "Paulius Imbrasas",
+      "text": "The base (T-8nk0) leaves a stub at plugins/diagrams/src/vegalite.rs: `draw(source, &mut dyn Measure) -> Drawn`; parse with hal_sdk::json::Value. Draw into a `contain` VectorScene (one unit = a px at actual size); `stretch` scenes are for sparklines, not here, since text must keep its shape. Hotspots carry tooltips (shown by the host on hover); a hotspot's action can be empty for tooltip-only marks. Theme has series-1…series-N tokens for categorical colors.",
+      "thread": "Visualization tool for providers"
+    }
+  ],
   "created": 1795617752,
   "description": "In `hal.diagrams` (see T-8nk0), draw ```vega-lite blocks (JSON) natively. The user chose Vega-Lite over Mermaid's thin `xychart`/`pie` because models write it fluently.\n\n- **Subset:**\n  - Inline `data.values`.\n  - Marks: `bar`, `line`, `area`, `point`, `circle`, `arc` (pie/donut), `rule`, `text`, `tick`.\n  - Encodings: `x`, `y`, `color`, `theta`, `size`, `tooltip`, `xOffset`, with field types quantitative, nominal, ordinal and temporal.\n  - Aggregates: `sum`, `mean`, `count`, `min`, `max`, `median`.\n  - Stacking, sort, `timeUnit`, axis titles and formats, `title`, and `layer`.\n  - Anything outside the subset falls back to the source plus a note naming what's unsupported.\n- **Look:** axes, gridlines and legends in theme colors, with a categorical palette that reads in Dark, Light and OLED. Load the `dataviz` skill and follow it. Tooltips on marks use the scene links' tooltips.\n- Sizing: `width`/`height` from the spec, or fit the pane's width.\n- Add unit tests for scales, ticks, aggregation and stacking.",
   "id": "T-xmkb",
@@ -13,5 +20,5 @@
   "size": "l",
   "status": "todo",
   "title": "Diagrams: Vega-Lite chart subset",
-  "updated": 1795617752
+  "updated": 1795620136
 }

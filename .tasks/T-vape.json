@@ -2,7 +2,14 @@
   "blocked-by": [
     "T-8nk0"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795620133,
+      "by": "Paulius Imbrasas",
+      "text": "The base (T-8nk0) leaves a stub at plugins/diagrams/src/mermaid/sequence.rs: `draw(source, &mut dyn Measure) -> Drawn`. Build a `contain` VectorScene where one unit is a px at actual size; share look and colors through crate::diagram (look::*, css_color, faded, token). See flowchart.rs for the pattern (measure labels in one batched call, lay out, emit shapes, hotspots last).",
+      "thread": "Visualization tool for providers"
+    }
+  ],
   "created": 1795617747,
   "description": "In `hal.diagrams` (see T-8nk0), parse and draw Mermaid `sequenceDiagram` blocks natively.\n\n- **Syntax:**\n  - `participant` / `actor` with aliases, `autonumber`.\n  - Messages: `->>`, `-->>`, `-x`, `--x`, `-)`, `->`, `-->`.\n  - Activations: `+`/`-` and `activate`/`deactivate`.\n  - `Note left of/right of/over A,B`.\n  - Boxes: `loop`, `alt`/`else`, `opt`, `par`/`and`, `critical`, `break`, `rect`.\n  - `box` groups of participants, and comments.\n- **Layout:** participant columns spaced by their label widths and the messages between them (`measure-text`), lifelines, self-messages as loops, and fragment frames with their titles.\n- **Look:** the same quiet, theme-tinted style as flowcharts. Honor `rect rgb(…)` colors.\n- Unparseable input falls back to source plus a note. Add unit tests for parsing and layout.",
   "id": "T-vape",
@@ -13,5 +20,5 @@
   "size": "m",
   "status": "todo",
   "title": "Diagrams: Mermaid sequence diagrams",
-  "updated": 1795617747
+  "updated": 1795620133
 }

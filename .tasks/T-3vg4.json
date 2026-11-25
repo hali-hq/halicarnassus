@@ -2,7 +2,14 @@
   "blocked-by": [
     "T-8nk0"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795620132,
+      "by": "Paulius Imbrasas",
+      "text": "The base (T-8nk0) ships a first flowchart in plugins/diagrams/src/mermaid/flowchart.rs: shapes, edge kinds, chains/&, subgraphs, classDef/class/style, click → hotspots, a layered layout (longest-path ranks, barycentre ordering with groups kept together, neighbour pull). Extend it rather than starting over. Known gaps seen on a real diagram: edges that skip ranks cut through nodes (no dummy nodes yet); edges entering a group run through its title; several edges leave a node from one point; nested-group `direction` is ignored; inline text gets small on tall TD diagrams (the plugin caps inline height at 800). Test with `cargo test -p diagrams` (an `Estimate` measure stands in for the host) and on a test instance.",
+      "thread": "Visualization tool for providers"
+    }
+  ],
   "created": 1795617743,
   "description": "In `hal.diagrams` (see T-8nk0), parse and draw Mermaid `flowchart` / `graph` blocks natively. This covers the architecture diagrams that came out as ASCII art in a code review.\n\n- **Syntax:**\n  - Directions TB/TD/BT/LR/RL.\n  - Node shapes: rect, round, stadium, subroutine, cylinder, circle, rhombus, hexagon, parallelogram.\n  - Edge kinds `-->`, `---`, `-.->`, `==>`, with `|labels|` and `-- text -->`, plus chains (`A --> B --> C`) and `&`.\n  - `subgraph … end`, nested, each with its own `direction`.\n  - `classDef`, `class`, `:::`, `style`, `linkStyle`.\n  - `click X href \"…\"` and `click X call …`: links that open `file:` / `thread:` references in the app and URLs in the browser.\n  - Markdown-ish labels in quotes, `<br>`, and comments (`%%`).\n- **Layout:** layered (Sugiyama): rank assignment, crossing reduction, coordinate assignment. Edges are routed as smooth curves with arrowheads, and their labels sit on a background. Subgraphs are laid out as nested clusters with a title. Labels are sized with `measure-text`.\n- **Look:** quiet and theme-tinted by default. Rounded boxes in surface colors with hairline borders, groups as soft tinted containers, thin edges, the accent kept for highlights. Explicit colors from `style`/`classDef` win.\n- Anything it can't parse falls back to source plus a note (the skeleton's fallback). Never panic on bad input.\n- Test against real model output, for example a Mermaid version of a real architecture diagram, plus the parse and layout unit tests.",
   "id": "T-3vg4",
@@ -13,5 +20,5 @@
   "size": "l",
   "status": "todo",
   "title": "Diagrams: Mermaid flowcharts (layered layout, subgraphs, classDef/style, click links)",
-  "updated": 1795617743
+  "updated": 1795620132
 }
