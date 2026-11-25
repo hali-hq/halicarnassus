@@ -15,11 +15,16 @@
 //!
 //! The figures come from `host::token_usage` and the transcript (user
 //! messages, `turn-end` costs, `/compact` notes); [`model`] works them out.
-//! They're worked out again only when the thread's transcript grows or a
-//! turn starts or ends, so a streaming thread draws the same nodes, and the
-//! host draws nothing, until a request lands.
+//! They're worked out again only when an item is added, a turn starts or
+//! ends, or the token log's revision moves; not while a reply streams into
+//! its item. Panes keep their chart until that or the view changes, so a
+//! streaming thread renders the same nodes, and the host draws nothing,
+//! until a request lands. `hal call hal.usage stats` counts both.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+};
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
@@ -100,13 +105,15 @@ struct ThreadData {
 }
 
 /// What a thread's usage was worked out from, in brief: the transcript's
-/// length and its last item (and its revision, for in-place updates),
-/// whether a turn runs, the token log's revision (usage lands with no item
-/// changing), and whether the fixture is on.
+/// length and its last item, whether a turn runs, the token log's revision
+/// (usage lands with no item changing), and whether the fixture is on.
+/// Not the last item's revision: it moves on every flush of a streaming
+/// reply, and nothing read here changes in place (items are read once, by
+/// id; a `/compact`'s note is read again on every rebuild).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     items: usize,
-    last_item: (u64, u64),
+    last_item: u64,
     running: bool,
     revision: u64,
     fixture: bool,
@@ -139,7 +146,20 @@ struct UsagePlugin {
     /// Made-up usage for threads the host has none for (`fixture on`): a
     /// dev switch, kept in memory only, so a reload turns it off.
     fixture: bool,
+    /// Whether the menu's keys are claimed now (`MENU_ONLY`).
+    claimed_menu: Option<bool>,
 }
+
+/// How often the costly steps ran (`stats`), to check that streaming
+/// doesn't redo them.
+pub(crate) struct Stats {
+    pub builds: AtomicU64,
+    pub charts: AtomicU64,
+    pub renders: AtomicU64,
+}
+
+pub(crate) static STATS: Stats =
+    Stats { builds: AtomicU64::new(0), charts: AtomicU64::new(0), renders: AtomicU64::new(0) };
 
 impl Plugin for UsagePlugin {
     fn manifest(&self) -> Manifest {
@@ -189,11 +209,19 @@ impl Plugin for UsagePlugin {
             ("fixture", _) => Err("Usage: fixture on|off".into()),
             ("turns", [thread]) => Ok(self.turns_report(thread)),
             ("turns", _) => Err("Usage: turns <thread>".into()),
+            // How often renders, model builds and chart builds ran so far.
+            ("stats", []) => Ok(format!(
+                "renders {} · model builds {} · charts built {}",
+                STATS.renders.load(Relaxed),
+                STATS.builds.load(Relaxed),
+                STATS.charts.load(Relaxed),
+            )),
             _ => Err(format!("This plugin has no method \"{method}\".")),
         }
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
+        STATS.renders.fetch_add(1, Relaxed);
         self.declare(Some(view));
         match view.surface.as_str() {
             PANE => self.pane(view),
@@ -259,8 +287,9 @@ impl UsagePlugin {
         ]);
     }
 
-    /// Drop the threads no view shows any more.
-    fn forget_threads(&mut self) {
+    /// Drop the threads no view shows any more (also when a following pane
+    /// moves to another thread).
+    pub(crate) fn forget_threads(&mut self) {
         let shown: Vec<String> = host::views()
             .into_iter()
             .filter(|v| v.plugin == ID)
@@ -290,7 +319,7 @@ impl UsagePlugin {
         let fixture_on = self.fixture;
         let stamp = Stamp {
             items: keys.len(),
-            last_item: keys.last().map_or((0, 0), |k| (k.id, k.rev)),
+            last_item: keys.last().map_or(0, |k| k.id),
             running,
             revision: host::token_usage_revision(thread),
             fixture: fixture_on,
@@ -353,6 +382,7 @@ impl UsagePlugin {
         }
         let input = input_from(&recorded, &ends, users);
         data.usage = model::build(&input);
+        STATS.builds.fetch_add(1, Relaxed);
         data.version = next_version();
         data.axis = (!data.usage.is_empty()).then(|| Axis::new(&data.usage, GAP_PX));
         data
@@ -549,10 +579,12 @@ impl UsagePlugin {
             .map_or(&[], |(_, k)| k.as_slice())
     }
 
-    /// Read our keys and claim them (the menu's only while a menu is open).
+    /// Read our keys and claim them (the menu's only while a menu is open,
+    /// however it opened or closed: they're claimed for every pane at once).
     fn sync_keys(&mut self) {
-        if self.keys.is_none() {
-            let menu = self.panes.values().any(|p| p.menu);
+        let menu = self.panes.values().any(|p| p.menu);
+        if self.keys.is_none() || self.claimed_menu != Some(menu) {
+            self.claimed_menu = Some(menu);
             let keys: Vec<_> =
                 KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
             host::set_view_keys(

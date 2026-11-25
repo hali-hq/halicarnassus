@@ -24,7 +24,7 @@ use hal_sdk::{
 
 use crate::{
     KIND, LAYOUTS, PANE_TITLE, UsagePlugin, key_label,
-    model::{self, Axis, Bar, BarId, MarkerKind, Tokens, Usage},
+    model::{self, Axis, Bar, BarId, MarkerKind, Scale, Tokens, Usage},
     signed_cost, sub_tokens,
 };
 
@@ -143,8 +143,9 @@ pub struct PaneView {
 }
 
 /// What a pane's chart depends on: the data's version, dollars or tokens,
-/// width, zoom, scroll, selection and what's expanded.
-type ChartKey = (u64, bool, u64, Option<u64>, u64, Option<BarId>, Option<usize>, u64);
+/// width, zoom, scroll, selection, the picked marker, what's expanded and
+/// the time zone (its labels).
+type ChartKey = (u64, bool, u64, Option<u64>, u64, Option<BarId>, Option<usize>, u64, i32);
 
 /// The vector scene of pane `view`'s lines.
 pub fn scene_name(view: u64) -> String {
@@ -161,8 +162,9 @@ struct MenuEntry {
 }
 
 impl PaneView {
-    fn pps(&self, axis: &Axis) -> f64 {
-        self.pps.unwrap_or_else(|| axis.fit(self.width - 2. * PAD))
+    /// The scale drawn at: zoomed, or fitting the whole thread.
+    fn scale(&self, axis: &Axis) -> Scale {
+        self.pps.map_or_else(|| axis.fit(self.width - 2. * PAD), |pps| axis.at(pps))
     }
 
     /// Keep the scroll inside the axis.
@@ -171,7 +173,7 @@ impl PaneView {
             self.offset = 0.;
             return;
         }
-        let max = (axis.width(self.pps(axis)) + 2. * PAD - self.width).max(0.);
+        let max = (axis.width(self.scale(axis)) + 2. * PAD - self.width).max(0.);
         self.offset = self.offset.clamp(0., max);
     }
 
@@ -190,7 +192,9 @@ impl PaneView {
         let from = self.marker.or_else(|| {
             let bar = self.selected.and_then(|s| bars.iter().find(|b| b.id == s))?;
             let after = usage.markers.partition_point(|m| m.at_ms <= bar.to_ms);
-            Some(if forward { after.saturating_sub(1) } else { after })
+            // Forward from the last marker at or before it (none: the first);
+            // back from the first after it.
+            if forward { after.checked_sub(1) } else { Some(after) }
         });
         self.marker = Some(match (from, forward) {
             (None, true) => 0,
@@ -204,23 +208,23 @@ impl PaneView {
     /// Zoom by `factor`, keeping the selection (else the middle) where it
     /// is on screen; out no further than fitting, in no closer than [`MAX_PPS`].
     fn zoom(&mut self, axis: &Axis, bars: &[Bar], factor: f64) {
-        let pps = self.pps(axis);
+        let scale = self.scale(axis);
         let anchor = self
             .selected
             .and_then(|s| bars.iter().find(|b| b.id == s))
-            .map_or_else(|| axis.ms_at(self.offset + self.width / 2. - PAD, pps), |b| b.to_ms);
-        let screen = axis.x(anchor, pps) + PAD - self.offset;
-        let fit = axis.fit(self.width - 2. * PAD);
-        let next = (pps * factor).clamp(fit, MAX_PPS.max(fit));
+            .map_or_else(|| axis.ms_at(self.offset + self.width / 2. - PAD, scale), |b| b.to_ms);
+        let screen = axis.x(anchor, scale) + PAD - self.offset;
+        let fit = axis.fit(self.width - 2. * PAD).pps;
+        let next = (scale.pps * factor).clamp(fit, MAX_PPS.max(fit));
         self.pps = if next <= fit * 1.0001 { None } else { Some(next) };
-        self.offset = axis.x(anchor, self.pps(axis)) + PAD - screen;
+        self.offset = axis.x(anchor, self.scale(axis)) + PAD - screen;
         self.clamp(axis);
     }
 
     /// Scroll so the picked marker is in view.
     fn reveal_marker(&mut self, usage: &Usage, axis: &Axis) {
         let Some(marker) = self.marker.and_then(|m| usage.markers.get(m)) else { return };
-        let x = axis.x(marker.at_ms, self.pps(axis)) + PAD;
+        let x = axis.x(marker.at_ms, self.scale(axis)) + PAD;
         if x < self.offset + 20. || x > self.offset + self.width - 20. {
             self.offset = x - self.width / 2.;
         }
@@ -231,8 +235,8 @@ impl PaneView {
     fn reveal(&mut self, usage: &Usage, axis: &Axis) {
         let Some(sel) = self.selected else { return };
         let Some(bar) = self.bars(usage).into_iter().find(|b| b.id == sel) else { return };
-        let pps = self.pps(axis);
-        let (x0, x1) = (axis.x(bar.from_ms, pps) + PAD, axis.x(bar.to_ms, pps) + PAD);
+        let scale = self.scale(axis);
+        let (x0, x1) = (axis.x(bar.from_ms, scale) + PAD, axis.x(bar.to_ms, scale) + PAD);
         if x1 - x0 > self.width || x0 < self.offset {
             self.offset = x0 - 20.;
         } else if x1 > self.offset + self.width {
@@ -260,6 +264,9 @@ impl UsagePlugin {
         let reference = view.reference.clone();
         let pane = self.panes.entry(view.id).or_default();
         if pane.reference != reference {
+            if pane.chart.is_some() {
+                host::clear_vector_scene(&scene_name(view.id));
+            }
             *pane = PaneView { reference: reference.clone(), ..PaneView::default() };
         }
         let mut source = Source::of(view);
@@ -284,6 +291,7 @@ impl UsagePlugin {
         let labels = self.labels();
         let thread = source.thread();
         let header = self.header(view.id, &source, thread.as_deref(), menu, &labels);
+        let moved = self.panes.get(&view.id).is_some_and(|p| p.thread != thread);
         let body = match thread {
             None => message(
                 "No thread to show.",
@@ -294,6 +302,11 @@ impl UsagePlugin {
                 self.body(view, &thread, &labels)
             }
         };
+        // A following pane moved on: drop the thread it showed, unless
+        // something else shows it.
+        if moved {
+            self.forget_threads();
+        }
         div()
             .size_full()
             .flex_col()
@@ -437,6 +450,9 @@ impl UsagePlugin {
         let Some(data) = self.threads.get(thread) else { return div() };
         let Some(pane) = self.panes.get_mut(&view.id) else { return div() };
         if pane.thread.as_deref() != Some(thread) {
+            if pane.chart.is_some() {
+                host::clear_vector_scene(&scene_name(view.id));
+            }
             let reference = std::mem::take(&mut pane.reference);
             *pane = PaneView {
                 reference,
@@ -478,10 +494,12 @@ impl UsagePlugin {
             pane.selected,
             pane.marker,
             pane.expanded_rev,
+            host::utc_offset(),
         );
         let chart = match &pane.chart {
             Some((built, chart)) if *built == key => chart.clone(),
             _ => {
+                crate::STATS.charts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let chart = chart(usage, axis, pane, self.tokens, &scene_name(view.id));
                 pane.chart = Some((key, chart.clone()));
                 chart
@@ -649,10 +667,8 @@ impl UsagePlugin {
         let entries = menu_entries(&source, thread.as_deref(), &self.labels());
         let Some(pane) = self.panes.get_mut(&view) else { return false };
         match name {
-            "menu-down" | "next" => {
-                pane.menu_at = (pane.menu_at + 1).min(entries.len().saturating_sub(1))
-            }
-            "menu-up" | "prev" => pane.menu_at = pane.menu_at.saturating_sub(1),
+            "menu-down" => pane.menu_at = (pane.menu_at + 1).min(entries.len().saturating_sub(1)),
+            "menu-up" => pane.menu_at = pane.menu_at.saturating_sub(1),
             "expand" => {
                 if let Some(entry) = entries.get(pane.menu_at) {
                     let to = entry.to.clone();
@@ -660,7 +676,8 @@ impl UsagePlugin {
                 }
             }
             "close-menu" => pane.menu = false,
-            _ => return false,
+            // The chart's keys would act on it behind the menu.
+            _ => return true,
         }
         self.keys = None;
         host::request_render();
@@ -918,7 +935,7 @@ struct Window<'a> {
     axis: &'a Axis,
     pane: &'a PaneView,
     tokens: bool,
-    pps: f64,
+    scale: Scale,
     /// Where the window starts on the axis (px).
     lo: f64,
 }
@@ -926,7 +943,7 @@ struct Window<'a> {
 impl Window<'_> {
     /// Screen x of a time.
     fn sx(&self, ms: u64) -> f64 {
-        self.axis.x(ms, self.pps) + PAD - self.lo
+        self.axis.x(ms, self.scale) + PAD - self.lo
     }
 
     /// Whether screen span `x0..x1` is (partly) in the window.
@@ -945,12 +962,12 @@ impl Window<'_> {
     fn gaps(&self, h: f32) -> impl Iterator<Item = El> + '_ {
         self.usage.gaps.iter().filter_map(move |gap| {
             let x = self.sx(gap.from_ms);
-            if !self.visible(x, x + self.axis.gap_px) {
+            if !self.visible(x, x + self.scale.gap) {
                 return None;
             }
             let color = if gap.expired { faded("warning", 0.12) } else { faded("text-faint", 0.1) };
             Some(
-                place(x, 0., self.axis.gap_px, h)
+                place(x, 0., self.scale.gap, h)
                     .bg(color)
                     .tooltip(gap.label())
                     .flex_col()
@@ -970,28 +987,20 @@ impl Window<'_> {
             .fold(0., f64::max)
             .max(f64::MIN_POSITIVE);
         // Bars that would overlap (zoomed out on a long thread) are thinned
-        // to the tallest of each run, or the selected one: nobody sees the
-        // others, and a long thread at fit would draw thousands.
-        let mut shown: Vec<(&Bar, f64, f64, f64)> = Vec::new();
-        for bar in &bars {
-            let (left, w) = self.span(bar.from_ms, bar.to_ms);
-            if !self.visible(left, left + w) {
-                continue;
-            }
-            let total: f64 = parts(self.usage, bar.id, self.tokens).iter().sum();
-            let selected = self.pane.selected == Some(bar.id);
-            match shown.last_mut() {
-                Some(last) if left < last.1 + last.2 - 0.5 => {
-                    let last_selected = self.pane.selected == Some(last.0.id);
-                    if selected || (!last_selected && total > last.3) {
-                        *last = (bar, left, w, total);
-                    }
-                }
-                _ => shown.push((bar, left, w, total)),
-            }
-        }
+        // (see `thin_runs`): nobody sees the others, and a long thread at
+        // fit would draw thousands.
+        let visible: Vec<(&Bar, Span)> = bars
+            .iter()
+            .filter_map(|bar| {
+                let (left, w) = self.span(bar.from_ms, bar.to_ms);
+                let total: f64 = parts(self.usage, bar.id, self.tokens).iter().sum();
+                let selected = self.pane.selected == Some(bar.id);
+                self.visible(left, left + w).then_some((bar, Span { left, w, h: total, selected }))
+            })
+            .collect();
+        let spans: Vec<Span> = visible.iter().map(|(_, s)| *s).collect();
         let mut out = Vec::new();
-        for (bar, left, w, _) in shown {
+        for (bar, Span { left, w, .. }) in thin_runs(&spans).into_iter().map(|i| visible[i]) {
             let p = parts(self.usage, bar.id, self.tokens);
             let selected = self.pane.selected == Some(bar.id);
             let request = bar.id.request.map_or_else(|| "-".to_owned(), |r| r.to_string());
@@ -1117,6 +1126,9 @@ impl Window<'_> {
             .map(|t| value(&t.sub.tokens, t.sub.cost))
             .fold(0., f64::max)
             .max(f64::MIN_POSITIVE);
+        // A bar per collapsed turn, a tick per request of an expanded one,
+        // then thinned like the main bars.
+        let mut marks: Vec<(Span, String)> = Vec::new();
         for (ti, turn) in self.usage.turns.iter().enumerate() {
             let v = value(&turn.sub.tokens, turn.sub.cost);
             if v <= 0. {
@@ -1124,37 +1136,42 @@ impl Window<'_> {
             }
             if !self.pane.expanded.contains(&ti) {
                 let (left, w) = self.span(turn.start_ms, turn.end_ms);
-                if !self.visible(left, left + w) {
-                    continue;
+                if self.visible(left, left + w) {
+                    let tip = format!(
+                        "Subagents: {} · {}",
+                        turn.sub.cost.map_or_else(|| "—".into(), format_cost),
+                        format_tokens(sub_tokens(&turn.sub.tokens))
+                    );
+                    marks.push((Span { left, w, h: v, selected: false }, tip));
                 }
-                let h = ((v / max) * f64::from(LANE_H)).max(2.) as f32;
-                let tip = format!(
-                    "Subagents: {} · {}",
-                    turn.sub.cost.map_or_else(|| "—".into(), format_cost),
-                    format_tokens(sub_tokens(&turn.sub.tokens))
-                );
-                out.push(place(left, y + LANE_H - h, w, h).rounded(1.).bg(SUB_COLOR).tooltip(tip));
                 continue;
             }
             for r in turn.requests.iter().filter(|r| !r.is_main()) {
                 let x = self.sx(r.at_ms);
-                if !self.visible(x - 2., x + 2.) {
-                    continue;
+                if self.visible(x - 2., x + 2.) {
+                    let h = value(&r.tokens, r.cost());
+                    let span = Span { left: x - 1., w: 2., h, selected: false };
+                    marks.push((span, format!("Subagent: {}", req_tip(r))));
                 }
-                let h = ((value(&r.tokens, r.cost()) / max) * f64::from(LANE_H)).max(3.) as f32;
-                out.push(
-                    place(x - 1., y + LANE_H - h, 2., h)
-                        .bg(SUB_COLOR)
-                        .tooltip(format!("Subagent: {}", req_tip(r))),
-                );
             }
+        }
+        let spans: Vec<Span> = marks.iter().map(|(s, _)| *s).collect();
+        for i in thin_runs(&spans) {
+            let (span, tip) = &marks[i];
+            let h = ((span.h / max) * f64::from(LANE_H)).max(2.) as f32;
+            out.push(
+                place(span.left, y + LANE_H - h, span.w, h)
+                    .rounded(1.)
+                    .bg(SUB_COLOR)
+                    .tooltip(tip.clone()),
+            );
         }
         out
     }
 
     /// Context and cumulative cost, drawn as the vector scene `scene`, at `y`.
     fn lines(&self, scene: &str, y: f32) -> [El; 2] {
-        let (shapes, legend) = lines(self.usage, self.axis, self.pps, self.lo, self.pane.width);
+        let (shapes, legend) = lines(self.usage, self.axis, self.scale, self.lo, self.pane.width);
         let drawn = VectorScene::new(self.pane.width as f32, LINES_H).shapes(shapes);
         [
             place(0., y + LEGEND_H, self.pane.width, LINES_H)
@@ -1181,7 +1198,7 @@ impl Window<'_> {
             if x > self.pane.width {
                 break;
             }
-            let ms = self.axis.ms_at(x + self.lo - PAD, self.pps);
+            let ms = self.axis.ms_at(x + self.lo - PAD, self.scale);
             let near_gap = self.usage.gaps.iter().any(|g| {
                 let gx = self.sx(g.from_ms);
                 x > gx - 50. && x < gx + 170.
@@ -1224,7 +1241,7 @@ impl Window<'_> {
 /// The chart: markers, bars, cache band, subagents, lines and the axis,
 /// for what's in the window only.
 fn chart(usage: &Usage, axis: &Axis, pane: &PaneView, tokens: bool, scene: &str) -> El {
-    let win = Window { usage, axis, pane, tokens, pps: pane.pps(axis), lo: pane.offset };
+    let win = Window { usage, axis, pane, tokens, scale: pane.scale(axis), lo: pane.offset };
     let has_sub = !usage.sub.tokens.is_empty() || usage.sub.cost.is_some_and(|c| c > 0.);
     let band_y = MARK_H + BARS_H + 2.;
     let lane_y = band_y + if usage.has_cache { BAND_H + 2. } else { 0. };
@@ -1250,13 +1267,13 @@ fn chart(usage: &Usage, axis: &Axis, pane: &PaneView, tokens: bool, scene: &str)
 fn lines(
     usage: &Usage,
     axis: &Axis,
-    pps: f64,
+    scale: Scale,
     lo: f64,
     width: f64,
 ) -> (Vec<VectorShape>, (String, String)) {
     let h = f64::from(LINES_H);
     let y = |v: f64, max: f64| (h - 3. - v / max.max(f64::MIN_POSITIVE) * (h - 8.)) as f32;
-    let sx = |ms: u64| (axis.x(ms, pps) + PAD - lo) as f32;
+    let sx = |ms: u64| (axis.x(ms, scale) + PAD - lo) as f32;
     let main: Vec<&model::Request> =
         usage.turns.iter().flat_map(|t| t.requests.iter()).filter(|r| r.is_main()).collect();
     let ctx_max_tokens = main.iter().map(|r| r.tokens.context()).max().unwrap_or(0);
@@ -1292,6 +1309,34 @@ fn lines(
         if sum > 0. { format!("cost so far, {}", format_cost(sum)) } else { String::new() },
     );
     (shapes, legend)
+}
+
+/// A bar to draw: where it is (screen px), how tall (any unit), and
+/// whether it's selected.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Span {
+    left: f64,
+    w: f64,
+    h: f64,
+    selected: bool,
+}
+
+/// Which of `spans` (in order) to draw: of each run that would overlap,
+/// the selected one, else the tallest.
+fn thin_runs(spans: &[Span]) -> Vec<usize> {
+    let mut kept: Vec<usize> = Vec::new();
+    for (i, span) in spans.iter().enumerate() {
+        match kept.last_mut() {
+            Some(last) if span.left < spans[*last].left + spans[*last].w - 0.5 => {
+                let prev = spans[*last];
+                if span.selected || (!prev.selected && span.h > prev.h) {
+                    *last = i;
+                }
+            }
+            _ => kept.push(i),
+        }
+    }
+    kept
 }
 
 /// One point per pixel column (the last in it), and always the first: a
@@ -1468,6 +1513,36 @@ mod tests {
         let pts = [(-50., 0.), (-10., 0.), (10., 0.), (90., 0.), (130., 0.), (200., 0.)];
         assert_eq!(clip(&pts, 100.), pts[1..5].to_vec());
         assert!(clip(&[(-5., 0.)], 100.).is_empty());
+    }
+
+    fn span(left: f64, w: f64, h: f64, selected: bool) -> Span {
+        Span { left, w, h, selected }
+    }
+
+    #[test]
+    fn overlapping_bars_keep_the_tallest_or_the_selected() {
+        // Three overlapping, then one apart.
+        let spans = [
+            span(0., 3., 5., false),
+            span(1., 3., 9., false),
+            span(2., 3., 7., false),
+            span(10., 3., 1., false),
+        ];
+        assert_eq!(thin_runs(&spans), vec![1, 3]);
+        // The selected one wins against a taller neighbour, either side.
+        let spans = [span(0., 3., 2., true), span(1., 3., 9., false)];
+        assert_eq!(thin_runs(&spans), vec![0]);
+        let spans = [span(0., 3., 9., false), span(1., 3., 2., true)];
+        assert_eq!(thin_runs(&spans), vec![1]);
+        // Bars that just touch both stay.
+        let spans = [span(0., 3., 2., false), span(3., 3., 1., false)];
+        assert_eq!(thin_runs(&spans), vec![0, 1]);
+    }
+
+    #[test]
+    fn lines_keep_the_first_point_and_the_last_per_column() {
+        let pts = vec![(0.1, 1.), (0.5, 2.), (0.9, 3.), (1.2, 4.), (1.8, 5.), (3.0, 6.)];
+        assert_eq!(thin(pts), vec![(0.1, 1.), (0.9, 3.), (1.8, 5.), (3.0, 6.)]);
     }
 
     #[test]

@@ -367,7 +367,7 @@ pub fn build(input: &Input) -> Usage {
         }
         let from_sub = si;
         if let Some(end_ms) = end.at_ms {
-            while si < subs.len() && subs[si].at_ms <= end_ms + 999 {
+            while si < subs.len() && subs[si].at_ms <= end_ms.saturating_add(999) {
                 si += 1;
             }
         }
@@ -695,6 +695,17 @@ fn markers(turns: &[Turn], users: &[&UserIn]) -> Vec<Marker> {
 
 // ---- The axis ---------------------------------------------------------------------
 
+/// The most of a fitted chart's width its idle gaps may take.
+const GAPS_SHARE: f64 = 0.4;
+
+/// How the axis is drawn: pixels per active second, and each squeezed
+/// gap's width (narrower than usual when fitting a thread with many).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scale {
+    pub pps: f64,
+    pub gap: f64,
+}
+
 /// Real time, with each idle gap squeezed to `gap_px` pixels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Axis {
@@ -749,30 +760,37 @@ impl Axis {
         (ms.saturating_sub(self.start_ms).saturating_sub(skipped) as f64 / 1000., gaps)
     }
 
-    /// The x of a time at `pps` pixels per active second.
-    pub fn x(&self, ms: u64, pps: f64) -> f64 {
+    /// The x of a time at a scale.
+    pub fn x(&self, ms: u64, scale: Scale) -> f64 {
         let (secs, gaps) = self.secs_at(ms);
-        secs * pps + gaps * self.gap_px
+        secs * scale.pps + gaps * scale.gap
     }
 
-    /// How wide the whole axis is at `pps`.
-    pub fn width(&self, pps: f64) -> f64 {
-        self.x(self.end_ms, pps)
+    /// How wide the whole axis is at a scale.
+    pub fn width(&self, scale: Scale) -> f64 {
+        self.x(self.end_ms, scale)
     }
 
-    /// The `pps` that fits the axis in `width` px.
-    pub fn fit(&self, width: f64) -> f64 {
-        let room = (width - self.gaps.len() as f64 * self.gap_px).max(width * 0.3);
-        let secs = self.active_secs().max(1.);
-        room / secs
+    /// `pps` pixels per active second, each gap its usual width.
+    pub fn at(&self, pps: f64) -> Scale {
+        Scale { pps, gap: self.gap_px }
+    }
+
+    /// The scale that fits the axis in `width` px. Gaps keep their width
+    /// while they take at most [`GAPS_SHARE`] of it, and shrink to it after.
+    pub fn fit(&self, width: f64) -> Scale {
+        let n = self.gaps.len() as f64;
+        let gap = if n > 0. { self.gap_px.min(width * GAPS_SHARE / n) } else { self.gap_px };
+        let room = (width - n * gap).max(0.);
+        Scale { pps: room / self.active_secs().max(1.), gap }
     }
 
     /// The time at `x` (the inverse of [`Axis::x`]).
-    pub fn ms_at(&self, x: f64, pps: f64) -> u64 {
+    pub fn ms_at(&self, x: f64, scale: Scale) -> u64 {
         let (mut lo, mut hi) = (self.start_ms, self.end_ms.max(self.start_ms));
         while hi - lo > 500 {
             let mid = lo + (hi - lo) / 2;
-            if self.x(mid, pps) < x {
+            if self.x(mid, scale) < x {
                 lo = mid;
             } else {
                 hi = mid;
@@ -994,8 +1012,8 @@ mod tests {
         assert_eq!(usage.turns[0].user, Some(2));
         assert!(usage.gaps.is_empty());
         let axis = Axis::new(&usage, 40.);
-        assert!(close(axis.x(0, 1.), 0.));
-        assert!(close(axis.width(1.), 2.));
+        assert!(close(axis.x(0, axis.at(1.)), 0.));
+        assert!(close(axis.width(axis.at(1.)), 2.));
     }
 
     #[test]
@@ -1147,13 +1165,14 @@ mod tests {
         let axis = Axis::new(&usage, 40.);
         // 3 min before the gap, 1 min after: 4 active minutes, one gap.
         assert!(close(axis.active_secs(), 240.));
-        assert!(close(axis.x(2 * h + 4 * MIN, 1.), 240. + 40.));
-        assert!(close(axis.x(3 * MIN, 1.), 180.));
+        assert!(close(axis.x(2 * h + 4 * MIN, axis.at(1.)), 240. + 40.));
+        assert!(close(axis.x(3 * MIN, axis.at(1.)), 180.));
         // Halfway through the gap is halfway across its squeezed width.
-        assert!(close(axis.x(3 * MIN + (2 * h) / 2, 1.), 200.));
-        assert!(axis.ms_at(100., 1.).abs_diff(100_000) <= 500);
+        assert!(close(axis.x(3 * MIN + (2 * h) / 2, axis.at(1.)), 200.));
+        assert!(axis.ms_at(100., axis.at(1.)).abs_diff(100_000) <= 500);
         let fit = axis.fit(520.);
         assert!(close(axis.width(fit), 520.));
+        assert!(close(fit.gap, 40.));
     }
 
     #[test]
@@ -1166,12 +1185,16 @@ mod tests {
             skipped_before: vec![0, 20_000],
         };
         // Before, inside, between and after the gaps.
-        assert!(close(axis.x(5_000, 1.), 5.));
-        assert!(close(axis.x(20_000, 1.), 10. + 5.));
-        assert!(close(axis.x(35_000, 1.), 15. + 10.));
-        assert!(close(axis.x(65_000, 1.), 20. + 15.));
-        assert!(close(axis.x(100_000, 1.), 30. + 20.));
+        assert!(close(axis.x(5_000, axis.at(1.)), 5.));
+        assert!(close(axis.x(20_000, axis.at(1.)), 10. + 5.));
+        assert!(close(axis.x(35_000, axis.at(1.)), 15. + 10.));
+        assert!(close(axis.x(65_000, axis.at(1.)), 20. + 15.));
+        assert!(close(axis.x(100_000, axis.at(1.)), 30. + 20.));
         assert!(close(axis.active_secs(), 30.));
+        // Too narrow for two 10 px gaps at their share: they shrink to fit.
+        let fit = axis.fit(40.);
+        assert!(close(fit.gap, 8.));
+        assert!(close(axis.width(fit), 40.));
     }
 
     #[test]
