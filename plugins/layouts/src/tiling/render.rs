@@ -27,11 +27,9 @@ pub(super) struct Ctx {
     /// Each pane's width in px, as the window is now (none before the
     /// layout knows its own width).
     pub(super) widths: Vec<(u32, f32)>,
-    /// Where each pane is in the layout, in px as [x0, y0, x1, y1]
-    /// ([`island`]; none before the layout knows its size).
-    pub(super) islands: Vec<(u32, [f32; 4])>,
-    /// Where the focused pane is, when it glows ([`focus_glow`]).
-    pub(super) glow: Option<[f32; 4]>,
+    /// Where each pane is in px ([`island`]) and the focused one, while it
+    /// glows: for the glow's rings in the corners of opaque views.
+    pub(super) glow: Option<(Vec<(u32, [f32; 4])>, [f32; 4])>,
     /// Focus mode: no pane header, so the tab strip asks "Close this pane?".
     pub(super) bare: bool,
     /// ⌃ is held: the panes ⌃-digit goes to, in order, each showing its
@@ -126,7 +124,6 @@ impl Tiling {
             focused: self.command_pane(),
             ghost: None,
             widths: Vec::new(),
-            islands: Vec::new(),
             glow: None,
             bare: false,
             numbered: Vec::new(),
@@ -173,14 +170,14 @@ impl Tiling {
                 .map(|(id, [x0, _, x1, _])| (id, (x1 - x0) * width))
                 .collect();
         }
-        if width > 0. && height > 0. {
-            cx.islands =
-                tree.rects().into_iter().map(|(id, r)| (id, island(r, (width, height)))).collect();
-        }
         // The focused pane glows: not while panes move about (a drag, or
-        // choosing where a pane goes).
-        if cx.panes > 1 && cx.ghost.is_none() && cx.dragging.is_none() {
-            cx.glow = cx.islands.iter().find(|(id, _)| *id == cx.focused).map(|(_, r)| *r);
+        // choosing where a pane goes), nor before the layout knows its size.
+        if cx.panes > 1 && cx.ghost.is_none() && cx.dragging.is_none() && width > 0. && height > 0.
+        {
+            let islands: Vec<_> =
+                tree.rects().into_iter().map(|(id, r)| (id, island(r, (width, height)))).collect();
+            let focused = islands.iter().find(|(id, _)| *id == cx.focused).map(|(_, r)| *r);
+            cx.glow = focused.map(|at| (islands, at));
         }
         // Resize mode: not over the ghost's preview, whose splits aren't `root`'s.
         let resizing = if chosen.is_none() && cx.dragging.is_none() {
@@ -194,7 +191,7 @@ impl Tiling {
             .size_full()
             .relative()
             .p(ISLAND_GAP / 2.)
-            .when_some(cx.glow, |d, at| d.child(focus_glow(at)))
+            .when_some(cx.glow.as_ref(), |d, (_, at)| d.child(focus_glow(*at)))
             .child(self.tile(tree, titlebar, true, &cx))
             .when_some(resizing, |d, overlay| d.child(overlay))
             .when_some(zones, |d, zones| {
@@ -275,11 +272,7 @@ impl Tiling {
             .when_some(cx.numbered.iter().position(|p| *p == id), |d, n| {
                 d.child(number_badge(n, cx.focused == id))
             })
-            .children(corners(
-                frame,
-                cx.islands.iter().find(|(p, _)| *p == id).map(|(_, r)| *r),
-                cx.glow,
-            ));
+            .children(corners(frame, fills(&pane.show).then(|| glow_near(id, cx)).flatten()));
         div()
             .id(format!("{GLIDE_PREFIX}{}-{id}", cx.workspace))
             .size_full()
@@ -874,46 +867,42 @@ fn glow_ring(out: i32) -> El {
     div().absolute().border_1().border_color(faded("accent", GLOW_PEAK * (-t * t).exp()))
 }
 
+/// Whether what `show` names fills its pane with a color of its own,
+/// whatever the theme: the file viewer and terminals (`code-bg`, which
+/// see-through themes leave opaque). Through the rest, what's under the
+/// pane shows, the focused pane's glow included.
+fn fills(show: &str) -> bool {
+    Ref::parse(show).is_some_and(|r| r.kind == Ref::FILE || r.kind == Ref::TERMINAL)
+}
+
+/// Where pane `id` is and where the glowing pane is, when the glow comes
+/// near enough to cross its corners.
+fn glow_near(id: u32, cx: &Ctx) -> Option<([f32; 4], [f32; 4])> {
+    let (islands, g) = cx.glow.as_ref()?;
+    let h = islands.iter().find(|(p, _)| *p == id)?.1;
+    let reach = ISLAND_GAP + ISLAND_RADIUS;
+    (h[0] - reach < g[2] && g[0] < h[2] + reach && h[1] - reach < g[3] && g[1] < h[3] + reach)
+        .then_some((h, *g))
+}
+
 /// A pane's corners, over what it shows. The host clips a pane to its
 /// box, not its rounded corners, so a view that fills its pane with a
-/// color (the file viewer, a terminal, a themed conversation) paints the
-/// bit of each corner outside the curve too: square corners against the
-/// window behind, over the frame's curve, and over the focused pane's glow
-/// when it reaches there. Each corner's box, cut off at the box, gets the
-/// glow's rings that cross it back (they cover that bit), and the curve of
-/// the pane's `frame` again. Nothing stands in for the window there: with a
-/// see-through theme no color can, so away from the glow the corner stays
-/// as the view paints it.
-///
-/// `here` is where this pane is and `glow` where the glowing one is
-/// ([`island`]), for placing the rings.
-fn corners(
-    frame: Color,
-    here: Option<[f32; 4]>,
-    glow: Option<[f32; 4]>,
-) -> impl Iterator<Item = El> {
-    // A rounded box this far out from the pane: its corner shares the
-    // pane's curve's middle, and is big enough that only that corner
-    // reaches into the corner's box. Placed from inside the pane's 1px
-    // frame, as absolute boxes are, so one more px out.
-    let around = |el: El, out: f32, top: bool, left: bool| {
-        let span = 2. * (ISLAND_RADIUS + out) + 1.;
-        let el = el.w(span).h(span).rounded(ISLAND_RADIUS + out);
-        let el = if top { el.top(-out - 1.) } else { el.bottom(-out - 1.) };
-        if left { el.left(-out - 1.) } else { el.right(-out - 1.) }
-    };
-    // Only near the glow do its rings cross a corner.
-    let reach = ISLAND_GAP + ISLAND_RADIUS;
-    let glow = here.zip(glow).filter(|(h, g)| {
-        h[0] - reach < g[2] && g[0] < h[2] + reach && h[1] - reach < g[3] && g[1] < h[3] + reach
-    });
+/// color (the file viewer, a terminal) paints the bit of each corner
+/// outside the curve, and over the frame's curve. Each corner gets the
+/// curve of the pane's `frame` back and, for such a view near the focused
+/// pane, the glow's rings that cross that bit at the bottom (`glow`: where
+/// this pane and the glowing one are). Only for those: through other views the glow
+/// already shows, and drawing it again doubled it. Nothing stands in for
+/// the window outside the curve: with a see-through theme no color can.
+fn corners(frame: Color, glow: Option<([f32; 4], [f32; 4])>) -> impl Iterator<Item = El> {
     [(true, true), (true, false), (false, true), (false, false)].into_iter().map(
         move |(top, left)| {
-            let curve = div().absolute().border_1().border_color(frame.clone());
             let mut cap = div().absolute().size(ISLAND_RADIUS).overflow_hidden();
             cap = if top { cap.top(0.) } else { cap.bottom(0.) };
             cap = if left { cap.left(0.) } else { cap.right(0.) };
-            if let Some((h, g)) = glow {
+            // The top corners are the pane's header's, which shows what's
+            // under it.
+            if let Some((h, g)) = glow.filter(|_| !top) {
                 // The corner's box, in the layout: inside the frame.
                 let x = if left { h[0] + 1. } else { h[2] - 1. - ISLAND_RADIUS };
                 let y = if top { h[1] + 1. } else { h[3] - 1. - ISLAND_RADIUS };
@@ -929,7 +918,20 @@ fn corners(
                     );
                 }
             }
-            cap.child(around(curve, 0., top, left))
+            // A rounded box the size of the pane's curve, so only its corner
+            // reaches into the corner's box. Placed from inside the pane's
+            // 1px frame, as absolute boxes are, so a px out.
+            let span = 2. * ISLAND_RADIUS + 1.;
+            let curve = div()
+                .absolute()
+                .w(span)
+                .h(span)
+                .rounded(ISLAND_RADIUS)
+                .border_1()
+                .border_color(frame.clone());
+            let curve = if top { curve.top(-1.) } else { curve.bottom(-1.) };
+            let curve = if left { curve.left(-1.) } else { curve.right(-1.) };
+            cap.child(curve)
         },
     )
 }
