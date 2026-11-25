@@ -88,6 +88,7 @@ pub trait Worker: Default + 'static {
 pub struct NoWorker;
 
 impl Worker for NoWorker {
+    #[allow(clippy::panic, reason = "the trap is how the plugin hears of it (`WorkerError`)")]
     fn message(&mut self, name: &str, _message: String) {
         panic!(
             "worker \"{name}\" got a message, but this plugin has no worker: export one with \
