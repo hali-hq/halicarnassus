@@ -15,20 +15,25 @@
 //!   post ([`super::super::processes::grants::worker_capabilities`]) and
 //!   travels with the message. A worker never asks the user.
 //! - **Lifetime.** The plugin's instance owns its workers ([`Workers`], in
-//!   its `HostState`): a reload, unload or quit drops it, which stops them.
-//!   Stopping sets a flag the epoch callback checks every tick, so a long
-//!   message is cut short within about 10 ms. Events from a worker carry
-//!   its owner's [`HostState::serial`], so those of a replaced instance are
-//!   dropped rather than delivered to the new build.
+//!   its `HostState`): a reload, unload or quit drops it, and disabling the
+//!   plugin empties it ([`stop_all`]), which stops them. Stopping sets a
+//!   flag the epoch callback checks every tick, so a long message is cut
+//!   short within about 10 ms. Each worker started has an id of its own,
+//!   which its events carry: those of a worker that's gone (stopped, or its
+//!   instance replaced) are dropped, never delivered as a newer one's.
 //! - **Failure.** A worker that traps (a crash, a call it can't make, over
-//!   [`BUDGET`]) is dropped with the messages queued for it; the plugin
-//!   hears `worker-error`, and the next post starts a fresh instance.
+//!   [`BUDGET`]) loses its instance; the plugin hears `worker-error`, and
+//!   the next message starts a fresh one.
+//! - **Flow.** Events reach the main thread through one channel, delivered
+//!   for at most [`TURN_BUDGET`] a frame. A worker that emits faster than
+//!   that waits in `worker-emit` once [`MAX_PENDING`] of its events are
+//!   undelivered, so neither the main thread nor the queue is swamped.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -60,6 +65,14 @@ pub const BUDGET: Duration = Duration::from_secs(60);
 /// About one frame: the most often workers' events are delivered.
 const FRAME: Duration = Duration::from_millis(16);
 
+/// The most main-thread time one frame's deliveries take; the rest wait
+/// for the next frame.
+const TURN_BUDGET: Duration = Duration::from_millis(4);
+
+/// Events one worker may have on their way to its plugin before
+/// `worker-emit` waits for some to be delivered.
+const MAX_PENDING: usize = 256;
+
 /// The host functions a worker may call: none of them reads app state.
 /// Defined for workers in [`define_allowed`]; every other import traps.
 const ALLOWED: [&str; 11] = [
@@ -82,6 +95,11 @@ const ALLOWED: [&str; 11] = [
 pub struct Workers(HashMap<String, Handle>);
 
 impl Workers {
+    /// Whether the worker with this [`Handle::id`] is one of them.
+    pub fn runs(&self, id: u64) -> bool {
+        self.0.values().any(|handle| handle.id == id)
+    }
+
     /// What the running workers have cost, summed.
     pub fn usage(&self) -> Usage {
         let mut sum = Usage::default();
@@ -98,8 +116,10 @@ impl Workers {
 /// What a worker's own `HostState` knows about being one.
 pub struct WorkerSide {
     pub name: String,
-    /// The owning plugin instance's [`HostState::serial`].
-    owner: u64,
+    /// Its [`Handle::id`].
+    id: u64,
+    /// Its events not delivered yet (see [`MAX_PENDING`]).
+    pending: Arc<AtomicUsize>,
     /// The capabilities its plugin had when the message it's handling was
     /// posted: the only ones its calls may use.
     pub allowed: Vec<&'static str>,
@@ -126,6 +146,8 @@ impl WorkerSide {
 
 /// The plugin's end of a worker.
 struct Handle {
+    /// Unique among every worker started; its events carry it.
+    id: u64,
     jobs: mpsc::Sender<Job>,
     stop: Arc<AtomicBool>,
     usage: Arc<Mutex<Usage>>,
@@ -150,7 +172,6 @@ struct Owner {
     plugin_name: String,
     capabilities: Vec<String>,
     source: Option<(registry::Origin, String)>,
-    serial: u64,
 }
 
 /// `worker-post`: hand `message` to the plugin's worker `name`, starting it
@@ -162,7 +183,7 @@ pub fn post(
     allowed: Vec<&'static str>,
 ) -> Result<(), String> {
     let job = Job { message, allowed };
-    // A worker whose thread is gone (it couldn't start one) is started again.
+    // A worker whose thread is gone (it panicked) is started again.
     let job = match host.workers.0.get(&name) {
         Some(handle) => match handle.jobs.send(job) {
             Ok(()) => return Ok(()),
@@ -184,10 +205,10 @@ pub fn post(
         plugin_name: host.plugin_name.clone(),
         capabilities: host.capabilities.clone(),
         source: host.source.clone(),
-        serial: host.serial,
     };
     let handle = spawn(owner, name.clone(), component).map_err(|err| format!("{err:#}"))?;
-    handle.jobs.send(job).map_err(|_| "The worker stopped before it started.".to_owned())?;
+    // Its thread holds the receiver until it's stopped: this can't fail.
+    handle.jobs.send(job).map_err(|mpsc::SendError(_)| "The worker stopped at once.".to_owned())?;
     host.workers.0.insert(name, handle);
     Ok(())
 }
@@ -197,33 +218,49 @@ pub fn stop(host: &mut HostState, name: &str) {
     host.workers.0.remove(name);
 }
 
-/// `worker-emit`: in a worker, send `message` to its plugin.
+/// Stop every worker of the plugin (it was disabled).
+pub fn stop_all(host: &mut HostState) {
+    host.workers.0.clear();
+}
+
+/// `worker-emit`: in a worker, send `message` to its plugin. Waits while
+/// [`MAX_PENDING`] of its events are undelivered; dropped once it's stopped.
 pub fn emit(host: &HostState, message: String) {
-    if let Some(worker) = &host.worker {
-        send(
-            &host.plugin_id,
-            worker.owner,
-            t::HostEvent::WorkerMessage((worker.name.clone(), message)),
-        );
+    let Some(worker) = &host.worker else { return };
+    while worker.pending.load(Ordering::Acquire) >= MAX_PENDING {
+        if worker.stop.load(Ordering::Acquire) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
+    if worker.stop.load(Ordering::Acquire) {
+        return;
+    }
+    worker.pending.fetch_add(1, Ordering::AcqRel);
+    let event = t::HostEvent::WorkerMessage((worker.name.clone(), message));
+    send(&host.plugin_id, worker.id, event, Some(worker.pending.clone()));
 }
 
 fn spawn(owner: Owner, name: String, component: Component) -> Result<Handle> {
+    static IDS: AtomicU64 = AtomicU64::new(1);
+    let id = IDS.fetch_add(1, Ordering::Relaxed);
     let (jobs, queue) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let usage = Arc::new(Mutex::new(Usage::default()));
-    let thread = Thread { owner, name, component, stop: stop.clone(), usage: usage.clone() };
+    let thread = Thread { owner, name, id, component, stop: stop.clone(), usage: usage.clone() };
     std::thread::Builder::new()
         .name(format!("plugin-worker {}/{}", thread.owner.plugin_id, thread.name))
         .spawn(move || thread.run(&queue))
         .context("couldn't start a thread for the worker")?;
-    Ok(Handle { jobs, stop, usage })
+    Ok(Handle { id, jobs, stop, usage })
 }
 
 /// A worker's thread.
 struct Thread {
     owner: Owner,
     name: String,
+    /// Its [`Handle::id`].
+    id: u64,
     component: Component,
     stop: Arc<AtomicBool>,
     usage: Arc<Mutex<Usage>>,
@@ -247,7 +284,7 @@ impl Thread {
                 None => match self.start() {
                     Ok(instance) => live.insert(instance),
                     Err(err) => {
-                        self.fail(&format!("The worker couldn't start: {err:#}"), queue);
+                        self.fail(&format!("The worker couldn't start: {err:#}"));
                         continue;
                     }
                 },
@@ -258,7 +295,7 @@ impl Thread {
             }
             if let Err(error) = result {
                 live = None;
-                self.fail(&error, queue);
+                self.fail(&error);
             }
         }
     }
@@ -267,12 +304,11 @@ impl Thread {
         self.stop.load(Ordering::Acquire)
     }
 
-    /// Tell the plugin, and drop what's queued (the next post starts over).
-    fn fail(&self, error: &str, queue: &mpsc::Receiver<Job>) {
+    /// Tell the plugin. The next message starts a fresh instance.
+    fn fail(&self, error: &str) {
         plugin_log!(self.owner.plugin_id, "[plugins] worker \"{}\": {error}", self.name);
-        while queue.try_recv().is_ok() {}
         let event = t::HostEvent::WorkerError((self.name.clone(), error.to_owned()));
-        send(&self.owner.plugin_id, self.owner.serial, event);
+        send(&self.owner.plugin_id, self.id, event, None);
     }
 
     fn start(&self) -> Result<Live> {
@@ -285,7 +321,8 @@ impl Thread {
         state.source.clone_from(&self.owner.source);
         state.worker = Some(WorkerSide {
             name: self.name.clone(),
-            owner: self.owner.serial,
+            id: self.id,
+            pending: Arc::default(),
             allowed: Vec::new(),
             started: Instant::now(),
             stop: self.stop.clone(),
@@ -432,7 +469,7 @@ fn define_allowed(functions: &mut LinkerInstance<'_, HostState>, name: &str) -> 
 /// `capability` in a worker: allowed if its plugin was when it posted;
 /// otherwise as good as declined, since a worker can't ask.
 fn capability(host: &HostState, name: &str) -> t::CapabilityState {
-    let allowed = host.worker.as_ref().is_some_and(|w| w.allowed.iter().any(|c| *c == name));
+    let allowed = host.worker.as_ref().is_some_and(|w| w.allowed.contains(&name));
     if allowed { t::CapabilityState::Allowed } else { t::CapabilityState::Declined }
 }
 
@@ -440,17 +477,31 @@ fn capability(host: &HostState, name: &str) -> t::CapabilityState {
 
 struct Delivery {
     plugin: String,
-    /// The owning instance's [`HostState::serial`].
-    serial: u64,
+    /// The [`Handle::id`] of the worker it's from.
+    worker: u64,
     event: t::HostEvent,
+    /// Its worker's undelivered events, counted down when this one is
+    /// delivered or dropped.
+    pending: Option<Arc<AtomicUsize>>,
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        if let Some(pending) = &self.pending {
+            pending.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 static PUMP: Mutex<Option<async_mpsc::UnboundedSender<Delivery>>> = Mutex::new(None);
 
-fn send(plugin: &str, serial: u64, event: t::HostEvent) {
+fn send(plugin: &str, worker: u64, event: t::HostEvent, pending: Option<Arc<AtomicUsize>>) {
     let pump = PUMP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let delivery = Delivery { plugin: plugin.to_owned(), worker, event, pending };
     if let Some(tx) = pump.as_ref() {
-        let _ = tx.unbounded_send(Delivery { plugin: plugin.to_owned(), serial, event });
+        // Fails only once the app is quitting (the pump is gone): nobody
+        // to tell then. The delivery is dropped either way, counted down.
+        let _unheard = tx.unbounded_send(delivery);
     }
 }
 
@@ -459,33 +510,44 @@ pub fn init(cx: &mut App) {
     let (tx, mut rx) = async_mpsc::unbounded::<Delivery>();
     *PUMP.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
     cx.spawn(async move |cx| {
-        while let Some(first) = rx.next().await {
-            let mut batch = vec![first];
-            while let Ok(next) = rx.try_recv() {
-                batch.push(next);
+        let mut queue = VecDeque::new();
+        loop {
+            if queue.is_empty() {
+                let Some(first) = rx.next().await else { return };
+                queue.push_back(first);
             }
-            cx.update(|cx| deliver(batch, cx));
+            while let Ok(next) = rx.try_recv() {
+                queue.push_back(next);
+            }
+            cx.update(|cx| deliver(&mut queue, cx));
             cx.background_executor().timer(FRAME).await;
         }
     })
     .detach();
 }
 
-/// Hand a batch of events to their plugins, if the instance that started
-/// the worker is still the one running; then let their views draw once.
-fn deliver(batch: Vec<Delivery>, cx: &mut App) {
+/// Hand queued events to their plugins, for at most [`TURN_BUDGET`], if the
+/// worker each is from still runs; then let their views draw once.
+fn deliver(queue: &mut VecDeque<Delivery>, cx: &mut App) {
+    let started = Instant::now();
     let mut told: Vec<String> = Vec::new();
-    for Delivery { plugin, serial, event } in batch {
-        let current = registry::instance(&plugin, cx)
-            .and_then(|instance| instance.try_borrow().ok().map(|i| i.serial()));
-        if current != Some(serial) {
-            continue;
+    while let Some(delivery) = queue.pop_front() {
+        let current = registry::instance(&delivery.plugin, cx).and_then(|instance| {
+            let instance = instance.try_borrow().ok()?;
+            Some(instance.runs_worker(delivery.worker))
+        });
+        if current == Some(true) {
+            let plugin = &delivery.plugin;
+            if let Err(err) = registry::deliver(plugin, &delivery.event, cx) {
+                plugin_log!(plugin, "[plugins] {plugin} failed handling a worker's message: {err}");
+            }
+            if !told.contains(plugin) {
+                told.push(plugin.clone());
+            }
         }
-        if let Err(err) = registry::deliver(&plugin, &event, cx) {
-            plugin_log!(plugin, "[plugins] {plugin} failed handling a worker's message: {err}");
-        }
-        if !told.contains(&plugin) {
-            told.push(plugin);
+        drop(delivery);
+        if started.elapsed() >= TURN_BUDGET {
+            break;
         }
     }
     for plugin in told {
@@ -510,10 +572,26 @@ mod tests {
     }
 
     #[test]
+    fn a_delivery_counts_its_worker_down_however_it_ends() {
+        let pending = Arc::new(AtomicUsize::new(2));
+        let delivery = |pending: &Arc<AtomicUsize>| Delivery {
+            plugin: "p".into(),
+            worker: 1,
+            event: t::HostEvent::WorkerMessage(("w".into(), "m".into())),
+            pending: Some(pending.clone()),
+        };
+        drop(delivery(&pending));
+        let mut queue = VecDeque::from([delivery(&pending)]);
+        queue.clear();
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn a_worker_may_do_only_what_its_plugin_could_when_it_posted() {
         let side = WorkerSide {
             name: "scan".into(),
-            owner: 1,
+            id: 1,
+            pending: Arc::default(),
             allowed: vec![crate::textfiles::CAPABILITY],
             started: Instant::now(),
             stop: Arc::default(),

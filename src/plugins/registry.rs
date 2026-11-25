@@ -1925,6 +1925,13 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::SetPluginEnabled(id, enabled) => {
                 if !enabled {
                     super::screen::forget_plugin(&id, cx);
+                    // Its instance stays (and so would its workers): before
+                    // it's marked disabled, which hides it from `instance`.
+                    if let Some(instance) = instance(&id, cx)
+                        && let Ok(mut instance) = instance.try_borrow_mut()
+                    {
+                        super::worker::stop_all(instance.state());
+                    }
                     crate::processes::kill_plugin(&id);
                     crate::http::close_plugin(&id);
                     crate::textfiles::close_plugin(&id);

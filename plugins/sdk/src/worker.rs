@@ -21,7 +21,13 @@
 //! ("read-files"), [`host::process`] and [`host::process_read`] ("process").
 //! Anything else stops it with a `WorkerError`. It can't ask the user for a
 //! capability: make one call that needs it from your plugin first, which
-//! asks. A message may take up to a minute.
+//! asks. A message may take up to a minute. Don't sleep in a worker (it
+//! can't be stopped while it sleeps): post it again from a timer instead.
+//!
+//! A failed worker's state is gone: the next message (one queued already,
+//! or your next post) starts it from scratch. Its messages reach you a
+//! frame's worth at a time; a worker emitting faster than that waits in
+//! [`emit`].
 //!
 //! Workers stop when your plugin is reloaded (a new build starts its own),
 //! disabled or removed, and when the app quits.
@@ -75,34 +81,37 @@ pub trait Worker: Default + 'static {
     fn message(&mut self, name: &str, message: String);
 }
 
-/// The worker of a plugin that has none: messages to it are logged and
-/// dropped.
+/// The worker of a plugin that has none: a message to it fails, so the
+/// plugin hears a [`HostEvent::WorkerError`](crate::HostEvent::WorkerError)
+/// saying so.
 #[derive(Default)]
 pub struct NoWorker;
 
 impl Worker for NoWorker {
     fn message(&mut self, name: &str, _message: String) {
-        host::log(&format!(
+        panic!(
             "worker \"{name}\" got a message, but this plugin has no worker: export one with \
              `export_plugin!(MyPlugin, worker: MyWorker)`"
-        ));
+        );
     }
 }
 
 /// Send `message` to your worker `name`, starting it if it isn't running.
-/// Fails only when 8 others are running.
+/// Fails when 8 others are running, or the app couldn't start a thread.
 pub fn post(name: &str, message: &str) -> Result<(), String> {
     host::worker_post(name, message)
 }
 
-/// Stop your worker `name`: the message it's handling is cut short and the
-/// queued ones are dropped. The next [`post`] starts it again, from scratch.
+/// Stop your worker `name`: the message it's handling is cut short, the
+/// queued ones are dropped, and nothing more it emitted reaches you. The
+/// next [`post`] starts it again, from scratch.
 pub fn stop(name: &str) {
     host::worker_stop(name);
 }
 
 /// In a worker: send `message` to your plugin, as a
-/// [`HostEvent::WorkerMessage`](crate::HostEvent::WorkerMessage). Does
+/// [`HostEvent::WorkerMessage`](crate::HostEvent::WorkerMessage). Waits
+/// while 256 of the worker's messages haven't reached the plugin yet. Does
 /// nothing in the plugin itself.
 pub fn emit(message: &str) {
     host::worker_emit(message);

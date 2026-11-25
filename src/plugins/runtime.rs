@@ -5,10 +5,7 @@ use std::{
     collections::BTreeMap,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::{
-        OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -323,9 +320,6 @@ pub struct HostState {
     pub warned_reads: std::collections::HashSet<&'static str>,
     /// Its vector scenes (`set-vector-scene`), drawn by `image("vector:…")`.
     pub vector_scenes: super::vector::Scenes,
-    /// Tells this instance from every other (a worker's events say which
-    /// instance started it).
-    pub serial: u64,
     /// What it was instantiated from, to start its workers from.
     pub component: Option<Component>,
     /// Its workers (`worker-post`); dropping them stops them.
@@ -396,7 +390,6 @@ impl HostState {
         app: *mut App,
         component: Option<Component>,
     ) -> Self {
-        static SERIAL: AtomicU64 = AtomicU64::new(1);
         let output = Output::default();
         let wasi = WasiCtxBuilder::new().stdout(output.clone()).stderr(output.clone()).build();
         HostState {
@@ -418,7 +411,6 @@ impl HostState {
             last_declared: None,
             warned_reads: Default::default(),
             vector_scenes: Default::default(),
-            serial: SERIAL.fetch_add(1, Ordering::Relaxed),
             component,
             workers: Default::default(),
             worker: None,
@@ -601,9 +593,9 @@ impl Instance {
         self.store.data().total_usage()
     }
 
-    /// Its [`HostState::serial`].
-    pub fn serial(&self) -> u64 {
-        self.store.data().serial
+    /// Whether one of its workers has this id (see `worker`).
+    pub fn runs_worker(&self, id: u64) -> bool {
+        self.store.data().workers.runs(id)
     }
 
     /// Scripted tests (`HAL_CRASH`): act as if the plugin had trapped.

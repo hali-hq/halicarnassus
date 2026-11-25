@@ -529,9 +529,11 @@ page's Web Worker. `{sdk}/src/worker.rs` has the details and an example.
   type of its own and export it with `export_plugin!(MyPlugin, worker: MyWorker)`.
 - The plugin sends it strings with `worker::post(name, message)`; it handles them one at a
   time, in order, and answers with `worker::emit(text)` as often as it likes. Answers arrive as
-  `HostEvent::WorkerMessage((name, text))`, failures (a crash, over a minute on one message,
-  a call it can't make) as `HostEvent::WorkerError((name, error))`; the next post starts it
-  again from scratch. Use `json` for structured messages. Up to 8 named workers per plugin.
+  `HostEvent::WorkerMessage((name, text))` (a frame's worth at a time), failures (a crash,
+  over a minute on one message, a call it can't make) as `HostEvent::WorkerError((name,
+  error))`; its next message starts it again from scratch. Use `json` for structured
+  messages. Up to 8 named workers per plugin. Don't sleep in a worker: it can't be stopped
+  while it sleeps.
 - A worker can't see the app. It may call `log`, `now`, `utc_offset`, `home_dir`,
   `worker::emit`, and, if the plugin had the capability when it posted, `read_file`,
   `read_file_range`, `read_folder` ("read-files") and `process`, `process_read` ("process").

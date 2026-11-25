@@ -9579,12 +9579,14 @@ pub mod hal {
                 /// watch (the home folder, `/`) never says it.
                 GitChanged(_rt::String),
                 /// One of your workers said something (`worker-emit`): (worker,
-                /// message). Only you hear it. See `host.worker-post`.
+                /// message). Only you hear it, a frame's worth at a time (the rest
+                /// come next frame). See `host.worker-post`.
                 WorkerMessage((_rt::String, _rt::String)),
                 /// One of your workers failed: (worker, what went wrong). It
                 /// couldn't start, it crashed, it took too long, or it called
-                /// something workers can't. Messages still queued for it are
-                /// dropped; the next `worker-post` starts it again, from scratch.
+                /// something workers can't. Its state is gone: the next message
+                /// (one queued already, or your next `worker-post`) starts it
+                /// again, from scratch.
                 WorkerError((_rt::String, _rt::String)),
             }
             impl ::core::fmt::Debug for HostEvent {
@@ -11297,7 +11299,8 @@ pub mod hal {
                 /// Its WebAssembly memory, as big as it ever grew (it can't shrink).
                 /// An upper bound: pages it never touched cost nothing.
                 pub memory: u64,
-                /// Time spent in calls into it (rendering, events, host functions).
+                /// Time spent in calls into it (rendering, events, host functions),
+                /// its workers' included.
                 pub busy_ns: u64,
                 /// How many calls into it.
                 pub calls: u64,
@@ -25042,10 +25045,14 @@ pub mod hal {
             /// `read-folder` ("read-files"), `process`, `process-read` ("process").
             /// Anything else stops it with a `worker-error`. It can't ask the user for
             /// a capability: ask from your plugin (try the call there) first.
-            /// A message may take up to a minute. Workers stop when your plugin is
-            /// reloaded, disabled or removed, and when the app quits.
+            /// A message may take up to a minute. Don't sleep in a worker (it can't be
+            /// stopped while it sleeps): post it again from a timer instead. Workers
+            /// stop when your plugin is reloaded, disabled or removed, and when the
+            /// app quits. A worker that emits faster than you take its messages in
+            /// waits in `worker-emit`.
             /// Send `message` to your worker `worker` (any name you like; at most 8
-            /// at once), starting it if it isn't running. Fails only for a ninth.
+            /// at once), starting it if it isn't running. Fails for a ninth, or if
+            /// the app couldn't start a thread for it.
             #[allow(async_fn_in_trait)]
             pub fn worker_post(
                 worker: &str,
@@ -25123,8 +25130,9 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// Stop a worker: the message it's handling is cut short and those
-            /// queued are dropped. A later `worker-post` starts it again.
+            /// Stop a worker: the message it's handling is cut short, those queued
+            /// are dropped, and nothing more it emitted reaches you. A later
+            /// `worker-post` starts it again.
             #[allow(async_fn_in_trait)]
             pub fn worker_stop(worker: &str) -> () {
                 unsafe {
