@@ -601,7 +601,12 @@ impl Plugin for Composer {
                     self.focus_loaded = true;
                 }
             }
-            HostEvent::ThreadCreated(id) => {
+            // A thread the user made (it's the active one by now): take the
+            // keyboard once it's drawn. Not one started in the background
+            // (`hal thread new`, a plugin's `start-thread`): shown in a pane
+            // with `--pane`, it mustn't pull the keyboard from where the
+            // user is (`--focus` goes there through the layout instead).
+            HostEvent::ThreadCreated(id) if host::active_thread().as_ref() == Some(&id) => {
                 self.threads.entry(id).or_default().focus_pending = true
             }
             HostEvent::ViewsChanged => self.note_views(),
