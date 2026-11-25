@@ -2021,6 +2021,11 @@ interface host {
     /// Move the project at `path` to position `to` in `projects` (past the
     /// end: last). The order is saved; new projects go first.
     move-project: func(path: string, to: u32);
+    /// Take the project at `path` out of `projects`, archiving its threads
+    /// (their turns stop; see `archive-thread`). Restoring one of them puts
+    /// the project back. If it held the active thread, the next project's
+    /// first thread becomes active.
+    remove-project: func(path: string);
     /// Move a thread to position `to` in its project's `threads` (past the
     /// end: last). The order is saved.
     move-thread: func(id: string, to: u32);
