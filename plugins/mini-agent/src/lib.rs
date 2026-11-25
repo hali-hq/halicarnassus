@@ -193,6 +193,8 @@ struct Handoff {
     cursor: usize,
     /// What it would send, as the picker opened (its first line shows).
     text: String,
+    /// `text` is the last exchange, not what's typed and attached.
+    last: bool,
 }
 
 /// A permission prompt the user decides: its thread, its tool id, and what
@@ -806,8 +808,8 @@ impl MiniAgent {
         let forwarded = self.day(&key).forwarded;
         // Most changes (a local answer streaming) have nothing to forward:
         // the hand-over model is looked up only when one does.
-        let waiting = recent.iter().flat_map(|e| &e.escalations);
-        if !waiting.into_iter().any(|(tool, _)| !forwarded.contains(tool)) {
+        let mut waiting = recent.iter().flat_map(|e| &e.escalations);
+        if !waiting.any(|(tool, _)| !forwarded.contains(tool)) {
             return;
         }
         let (model, effort) = handover_model();
@@ -989,7 +991,8 @@ answers about the user's threads.{earlier}",
         // Start on the project of the thread you were in.
         let here = self.focused.as_deref().and_then(host::thread).map(|t| t.cwd);
         let cursor = handoff_projects().iter().position(|p| Some(&p.path) == here.as_ref());
-        self.handoff = Some(Handoff { cursor: cursor.unwrap_or(0), text });
+        let last = self.draft.trim().is_empty() && self.files.is_empty();
+        self.handoff = Some(Handoff { cursor: cursor.unwrap_or(0), text, last });
     }
 
     /// What a hand-off sends: what's typed and attached, else the last
@@ -1025,8 +1028,14 @@ answers about the user's threads.{earlier}",
         let Some(project) = handoff_projects().into_iter().nth(at) else { return };
         // A thread of the user's own (not one this plugin starts, which the
         // sidebar would file under the mini-agent): sent once it's active.
-        // Built again: files may have come since the picker opened.
-        self.pending_send = Some(self.handoff_text().unwrap_or(handoff.text));
+        // Files may have come since the picker opened: they go too, after
+        // the last exchange it showed, or with what's typed.
+        let text = if handoff.last {
+            with_files(&handoff.text, &self.files)
+        } else {
+            self.handoff_text().unwrap_or(handoff.text)
+        };
+        self.pending_send = Some(text);
         self.draft.clear();
         session::remove(DRAFT_KEY);
         self.files.clear();
@@ -1197,14 +1206,16 @@ answers about the user's threads.{earlier}",
         self.sync_keys();
         let (exchanges, earlier) = self.window_exchanges(self.shown);
         self.earlier = earlier;
-        // Enter allows it, unless files wait to be sent: then it asks.
-        let has_card = exchanges.iter().any(|e| e.card.is_some()) && self.files.is_empty();
+        // Esc skips a card. Enter allows it, unless files wait to be sent:
+        // then it asks.
+        let has_card = exchanges.iter().any(|e| e.card.is_some());
+        let enter_allows = has_card && self.files.is_empty();
 
         let models = host::models();
         let providers = models::Providers::load();
         let model = self.next_model.clone().or_else(|| setting_model(&choices_of(&models)));
         let (_, model_name) = models::selected_model_name(model.as_deref(), &models, &providers);
-        let placeholder = if has_card {
+        let placeholder = if enter_allows {
             "↵ allow · esc skip · or type a reply"
         } else if self.files.is_empty() {
             "Ask about Hal or your threads… (drop or paste files)"
@@ -1275,10 +1286,10 @@ answers about the user's threads.{earlier}",
             .child(input_row)
             .when(!self.files.is_empty(), |d| d.child(render_files(&self.files)))
             .child(body)
-            .child(self.hints(has_card))
+            .child(self.hints(has_card, enter_allows))
     }
 
-    fn hints(&self, has_card: bool) -> El {
+    fn hints(&self, has_card: bool, enter_allows: bool) -> El {
         let hint = |keys: &str, what: &str| {
             div()
                 .flex_row()
@@ -1302,11 +1313,9 @@ answers about the user's threads.{earlier}",
                 .child(hint("↵", "start"))
                 .child(hint("esc", "back"));
         }
-        row = if has_card {
-            row.child(hint("↵", "allow")).child(hint("esc", "skip"))
-        } else {
-            row.child(hint("↵", "ask")).child(hint("esc", "close"))
-        };
+        row = row
+            .child(hint("↵", if enter_allows { "allow" } else { "ask" }))
+            .child(hint("esc", if has_card { "skip" } else { "close" }));
         if !self.files.is_empty() && self.draft.is_empty() {
             row = row.child(hint(&pretty(self.keys_of("unattach")), "remove file"));
         }

@@ -637,7 +637,8 @@ impl Sess {
     /// `hal` rules' `verdict` on the command. Attaching copies each file
     /// into the project, so it's a read too: the `Read` rules and the
     /// folders apply (a deny refuses, outside a folder asks), and no allow
-    /// rule runs it unasked (the card shows which files).
+    /// rule runs it unasked (the card shows which files; an earlier "always"
+    /// for `create_task` still does, for files inside the folders).
     fn attach_verdict(
         &self,
         env: &dyn Env,
