@@ -3,6 +3,9 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-11-24](2026-11-24.md): Views redraw only on change, declared interests, file events
+  over polling, plugin workers, wake freezes; local models and the mini-agent, Usage pane,
+  v0.1.0 and Halicarnassium; pane drags, motion, fork from any message.
 - [2026-11-23](2026-11-23.md): rustfmt everywhere and dependency upgrades; a whole-repo code
   review fixed by worker threads (crashes, saves, restart, `hal` permissions, terminals);
   islands, drawer tabs, Git history, Changes and preview panes, conversation import, plugin logs.
