@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-jujm"
+  ],
+  "comments": [],
+  "created": 1795640503,
+  "description": "Step 2 of the GitHub PR plugin.\n\n- **Review bar,** only when the PR's author isn't the `gh api user`: Approve / Request changes / Comment, each with a body.\n- **Comment box** at the top of the Timeline, on every PR (your own too).\n- **Merge** (merge / squash / rebase) when you have the rights and the PR isn't a draft. Always asks to confirm first, with the method picked there.\n- **Resolve conflicts:** sends \"merge the base and resolve conflicts\" to the linked thread's agent; with no linked thread, offers to start one.\n- Not in v1: inline line comments, editing reviewers/labels, agent-drafted reviews.",
+  "id": "T-atnf",
+  "labels": [
+    "github"
+  ],
+  "priority": 2,
+  "size": "m",
+  "status": "todo",
+  "title": "GitHub PRs: review, comment and merge from the PR pane",
+  "updated": 1795640517
+}

@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795640510,
+  "description": "Some plugins need something outside the app: the GitHub PR plugin needs the `gh` CLI installed and logged in. Today a plugin just fails. Wanted: an onboarding flow per plugin that explains what it needs, checks for it (is `gh` on PATH? `gh auth status`?), says how to install or log in, and checks again. Decide whether it's a shared host/SDK piece (a manifest declaration of requirements plus a common screen, maybe tied to `hal.onboarding`) or each plugin's own empty state. Raised by the user on 2026-11-25.",
+  "id": "T-ns00",
+  "labels": [
+    "plugins"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Plugin onboarding: explain and check what a plugin needs (e.g. the gh CLI)",
+  "updated": 1795640510
+}
