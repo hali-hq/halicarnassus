@@ -15,6 +15,8 @@ use crate::diagram::css_color;
 
 /// Layers drawn together, at most.
 const MAX_LAYERS: usize = 16;
+/// Views read (layers with or without marks), at most.
+const MAX_NODES: usize = 64;
 
 /// The whole chart.
 #[derive(Debug)]
@@ -215,9 +217,12 @@ impl Def {
     }
 
     pub fn title(&self) -> Option<String> {
-        match (&self.title, &self.axis.title) {
-            (_, Title::Text(t)) | (Title::Text(t), _) => Some(t.clone()),
-            (Title::Off, _) | (_, Title::Off) => None,
+        // The axis's own title first: `axis.title: null` hides the field's.
+        match (&self.axis.title, &self.title) {
+            (Title::Text(t), _) => Some(t.clone()),
+            (Title::Off, _) => None,
+            (_, Title::Text(t)) => Some(t.clone()),
+            (_, Title::Off) => None,
             _ => Some(self.default_title()),
         }
     }
@@ -400,7 +405,7 @@ impl Mark {
         if let Some(name) = v.as_str() {
             return MarkKind::parse(name).map(Mark::new);
         }
-        let name = v.get("type").and_then(Value::as_str).ok_or("a mark without a type")?;
+        let name = v.get("type").and_then(Value::as_str).ok_or("A mark has no `type`.")?;
         let mut m = Mark::new(MarkKind::parse(name)?);
         let num =
             |k: &str| v.get(k).and_then(Value::as_f64).filter(|n| n.is_finite()).map(|n| n as f32);
@@ -530,9 +535,9 @@ fn dash_of(v: Option<&Value>) -> Option<(f32, f32)> {
 
 /// The chart a spec describes, or what of it isn't drawn.
 pub fn parse(source: &str) -> Result<Chart, String> {
-    let spec = Value::parse(source).ok_or("the spec isn't valid JSON")?;
+    let spec = Value::parse(source).ok_or("The spec isn't valid JSON.")?;
     if spec.as_object().is_none() {
-        return Err("the spec isn't a JSON object".into());
+        return Err("The spec isn't a JSON object.".into());
     }
     for (key, what) in [
         ("facet", "small multiples (`facet`)"),
@@ -577,10 +582,10 @@ pub fn parse(source: &str) -> Result<Chart, String> {
     };
     let datasets = spec.get("datasets").and_then(Value::as_object);
     let mut layers = Vec::new();
-    let mut ctx = Ctx { datasets, layers: &mut layers };
+    let mut ctx = Ctx { datasets, layers: &mut layers, nodes: 0 };
     ctx.unit(&spec, &[], &Encoding::default(), 0)?;
     if layers.is_empty() {
-        return Err("there's no mark to draw".into());
+        return Err("There's no mark to draw.".into());
     }
     Ok(Chart { title, subtitle, width: size("width"), height: size("height"), layers })
 }
@@ -588,6 +593,8 @@ pub fn parse(source: &str) -> Result<Chart, String> {
 struct Ctx<'a> {
     datasets: Option<&'a BTreeMap<String, Value>>,
     layers: &'a mut Vec<Layer>,
+    /// Views and layers read so far, marks or not: each copies its rows.
+    nodes: usize,
 }
 
 impl Ctx<'_> {
@@ -600,7 +607,11 @@ impl Ctx<'_> {
         depth: usize,
     ) -> Result<(), String> {
         if depth > 4 {
-            return Err("layers nested too deep".into());
+            return Err("Layers are nested too deep.".into());
+        }
+        self.nodes += 1;
+        if self.nodes > MAX_NODES {
+            return Err(format!("The spec has more than {MAX_NODES} views and layers."));
         }
         if let Some(resolve) = v.get("resolve").and_then(|r| r.get("scale")) {
             for ch in ["x", "y"] {
@@ -630,15 +641,15 @@ impl Ctx<'_> {
             None => enc.clone(),
         };
         if let Some(layer) = v.get("layer") {
-            let list = layer.as_array().ok_or("`layer` isn't a list")?;
+            let list = layer.as_array().ok_or("`layer` isn't a list.")?;
             for child in list {
                 self.unit(child, rows, &enc, depth + 1)?;
             }
             return Ok(());
         }
-        let mark = Mark::parse(v.get("mark").ok_or("a view without a `mark` or `layer`")?)?;
+        let mark = Mark::parse(v.get("mark").ok_or("A view has no `mark` or `layer`.")?)?;
         if self.layers.len() >= MAX_LAYERS {
-            return Err(format!("more than {MAX_LAYERS} layers"));
+            return Err(format!("The chart has more than {MAX_LAYERS} layers."));
         }
         let mut enc = enc;
         infer_types(&mut enc, rows);
@@ -651,7 +662,7 @@ impl Ctx<'_> {
             return match values {
                 Value::Array(list) => data::rows_of(list),
                 Value::String(_) => Err("inline data as text (`values` with a `format`)".into()),
-                _ => Err("`data.values` isn't a list".into()),
+                _ => Err("`data.values` isn't a list.".into()),
             };
         }
         if let Some(name) = data.get("name").and_then(Value::as_str) {
@@ -659,7 +670,7 @@ impl Ctx<'_> {
                 .datasets
                 .and_then(|d| d.get(name))
                 .and_then(Value::as_array)
-                .ok_or_else(|| format!("the dataset `{name}`, which isn't inline"))?;
+                .ok_or_else(|| format!("The dataset `{name}` isn't inline in `datasets`."))?;
             return data::rows_of(values);
         }
         if data.get("url").is_some() {
@@ -668,7 +679,7 @@ impl Ctx<'_> {
         if data.get("sequence").is_some() {
             return Err("generated data (`sequence`)".into());
         }
-        Err("data that isn't inline `values`".into())
+        Err("The data isn't inline `values`.".into())
     }
 }
 
@@ -688,7 +699,7 @@ fn merge(parent: &Encoding, child: &Encoding) -> Encoding {
 }
 
 fn parse_encoding(v: &Value) -> Result<Encoding, String> {
-    let obj = v.as_object().ok_or("`encoding` isn't an object")?;
+    let obj = v.as_object().ok_or("`encoding` isn't an object.")?;
     let mut enc = Encoding::default();
     for (key, def) in obj {
         let ch = match key.as_str() {
@@ -780,7 +791,7 @@ fn parse_def(v: &Value) -> Result<Def, String> {
         condition: None,
     };
     let Some(obj) = v.as_object() else {
-        return Err("an encoding that isn't an object".into());
+        return Err("An encoding isn't an object.".into());
     };
     let mut typed = false;
     def.field = match obj.get("field") {
@@ -791,7 +802,7 @@ fn parse_def(v: &Value) -> Result<Def, String> {
         _ => None,
     };
     if let Some(agg) = obj.get("aggregate") {
-        let name = agg.as_str().ok_or("an aggregate it can't read (`argmax`/`argmin`)")?;
+        let name = agg.as_str().ok_or("`argmax`/`argmin` aggregates")?;
         def.aggregate = Some(Op::parse(name)?);
     }
     if let Some(unit) = obj.get("timeUnit") {

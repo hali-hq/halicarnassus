@@ -102,6 +102,8 @@ impl ColorScale {
             ColorScale::Sequential { lo, hi, ends } => {
                 let n = d.num()?;
                 let t = if hi > lo { ((n - lo) / (hi - lo)).clamp(0., 1.) as f32 } else { 1. };
+                // Spans past f64's range (±1e308) make NaN: the ramp's middle.
+                let t = if t.is_finite() { t } else { 0.5 };
                 Some(sequential(t, *ends))
             }
         }
@@ -187,8 +189,13 @@ pub struct Out {
 }
 
 impl Out {
+    /// Add a shape, unless a coordinate is NaN or infinite (values past
+    /// f64's range can make them): the host would drop it anyway.
     pub fn push(&mut self, shape: impl Into<VectorShape>) {
-        self.shapes.push(shape.into());
+        let shape = shape.into();
+        if finite(&shape) {
+            self.shapes.push(shape);
+        }
     }
 
     /// A tooltip-only hotspot, while there's room for more.
@@ -202,13 +209,32 @@ impl Out {
     /// tooltip when that's empty.
     pub fn link(&mut self, r: Rect, radius: f32, tip: String, action: String) {
         const MAX_HOTSPOTS: usize = 3000;
-        if self.hotspots >= MAX_HOTSPOTS || !(r.w > 0. && r.h > 0.) {
+        let placed = [r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite());
+        if self.hotspots >= MAX_HOTSPOTS || !placed || !(r.w > 0. && r.h > 0.) {
             return;
         }
         self.hotspots += 1;
         let spot =
             hal_sdk::VectorHotspot::new(r.x, r.y, r.w, r.h, action).radius(radius).tooltip(tip);
         self.shapes.push(spot.into());
+    }
+}
+
+pub fn finite(shape: &VectorShape) -> bool {
+    use hal_sdk::VectorSegment;
+    let ok = |p: (f32, f32)| p.0.is_finite() && p.1.is_finite();
+    match shape {
+        VectorShape::Rect(r) => [r.x, r.y, r.w, r.h, r.radius].iter().all(|v| v.is_finite()),
+        VectorShape::Circle(c) => [c.x, c.y, c.radius].iter().all(|v| v.is_finite()),
+        VectorShape::Text(t) => ok((t.x, t.y)) && t.size.is_finite(),
+        VectorShape::Hotspot(h) => [h.x, h.y, h.w, h.h].iter().all(|v| v.is_finite()),
+        VectorShape::Path(p) => {
+            ok(p.start)
+                && p.segments.iter().all(|s| match s {
+                    VectorSegment::LineTo(a) => ok(*a),
+                    VectorSegment::CubicTo((a, b, c)) => ok(*a) && ok(*b) && ok(*c),
+                })
+        }
     }
 }
 
@@ -220,7 +246,9 @@ pub fn draw(chart: &Chart, m: &mut dyn super::Measure) -> Result<(VectorScene, S
         let enc = encode::encode(layer);
         total += enc.recs.len();
         if total > MAX_RECORDS {
-            return Err(format!("more than {MAX_RECORDS} marks"));
+            return Err(format!(
+                "The chart makes more than {MAX_RECORDS} marks, too many to draw."
+            ));
         }
         layers.push(Prepared {
             layer,
@@ -547,8 +575,8 @@ fn stack_layer(p: &mut Prepared, colors: &[Datum]) {
             Stack::Center => -(pos + neg) / 2.,
             _ => 0.,
         };
-        let top = placed.iter().filter(|s| s.3).map(|s| s.0).last();
-        let bottom = placed.iter().filter(|s| !s.3).map(|s| s.0).last();
+        let top = placed.iter().rev().find(|s| s.3).map(|s| s.0);
+        let bottom = placed.iter().rev().find(|s| !s.3).map(|s| s.0);
         for (i, lo, hi, _) in placed {
             let (lo, hi) = if mode == Stack::Normalize && total > 0. {
                 (lo / total, hi / total)
@@ -632,6 +660,12 @@ fn continuous_domain(
         if zero && lo < 0. && hi > 0. && hi + lo > 0. {
             lo = 0.;
         }
+    }
+    if kind == Kind::Log && lo <= 0. {
+        // Zero (asked for, or in the given domain) has no place on a log
+        // scale: start three decades below the top.
+        lo = if hi > 0. { hi / 1000. } else { 1. };
+        hi = hi.max(lo * 10.);
     }
     let nice = def.scale.nice.unwrap_or(kind != Kind::Time);
     match kind {
@@ -887,13 +921,13 @@ fn draw_xy(
     };
     let plot_w = match (chart.width, &x_domain) {
         (Size::Px(w), _) => w,
-        (Size::Step(s), Some(d)) => s * d.len().max(1) as f32,
+        (Size::Step(s), Some(d)) => (s * d.len().max(1) as f32).min(MAX_PLOT),
         (_, Some(d)) => (d.len() as f32 * bar_step(x_offset.len())).clamp(PLOT_W, MAX_PLOT),
         _ => PLOT_W,
     };
     let plot_h = match (chart.height, &y_domain) {
         (Size::Px(h), _) => h,
-        (Size::Step(s), Some(d)) => s * d.len().max(1) as f32,
+        (Size::Step(s), Some(d)) => (s * d.len().max(1) as f32).min(MAX_PLOT),
         (_, Some(d)) => (d.len() as f32 * bar_step(y_offset.len()).min(34.)).clamp(60., MAX_PLOT),
         _ if y_def.is_none() => 60.,
         _ => PLOT_H,
@@ -991,7 +1025,7 @@ fn draw_xy(
         .as_ref()
         .filter(|d| !d.legend.off)
         .map(|def| Legend::new(def, &color, swatch_of(layers), total_w - 2. * PAD, m))
-        .filter(|l| !l.items.is_empty() || l.gradient.is_some());
+        .filter(|l| !l.items.is_empty() || l.ramp != Ramp::None);
 
     let mut top = PAD;
     let header_h = header.height();
@@ -1254,11 +1288,19 @@ struct Legend {
     /// (color, label, label's width), and where each sits (x, row).
     items: Vec<(Color, String, f32, f32, usize)>,
     swatch: Swatch,
-    /// A quantitative color's ramp instead of items: its colors' ends (or
-    /// the theme's), and the labels at its ends with their widths.
-    gradient: Option<Option<(u32, u32)>>,
+    /// A quantitative color's ramp instead of items, and the labels at its
+    /// ends with the first one's width.
+    ramp: Ramp,
     ends: (String, f32, String),
     height: f32,
+}
+
+/// Whether a legend is a ramp (a quantitative color) and its ends: the
+/// spec's two colors, or the theme's (`None`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ramp {
+    None,
+    Colors(Option<(u32, u32)>),
 }
 
 const SWATCH: f32 = 10.;
@@ -1281,7 +1323,7 @@ impl Legend {
         .filter(|t| !t.trim().is_empty());
         let mut texts: Vec<String> = Vec::new();
         texts.extend(title.iter().cloned());
-        let (entries, gradient, ends) =
+        let (entries, ramp, ends) =
             match color {
                 ColorScale::Categorical { domain, colors } => {
                     let mut entries: Vec<(Color, String)> = domain
@@ -1304,16 +1346,16 @@ impl Legend {
                     if entries.len() < 2 {
                         entries.clear();
                     }
-                    (entries, None, (String::new(), String::new()))
+                    (entries, Ramp::None, (String::new(), String::new()))
                 }
                 ColorScale::Sequential { lo, hi, ends } => {
                     let labels = (
                         encode::text_of(def, &Datum::Num(*lo)),
                         encode::text_of(def, &Datum::Num(*hi)),
                     );
-                    (Vec::new(), Some(*ends), labels)
+                    (Vec::new(), Ramp::Colors(*ends), labels)
                 }
-                ColorScale::None => (Vec::new(), None, (String::new(), String::new())),
+                ColorScale::None => (Vec::new(), Ramp::None, (String::new(), String::new())),
             };
         texts.extend(entries.iter().map(|(_, t)| t.clone()));
         texts.push(ends.0.clone());
@@ -1341,7 +1383,7 @@ impl Legend {
             title,
             items,
             swatch,
-            gradient,
+            ramp,
             ends: (ends.0, lo_w, ends.1),
             height: (row + 1) as f32 * ROW,
         }
@@ -1357,7 +1399,7 @@ impl Legend {
             out.push(text(x, mid, t).weight(Weight::Medium));
             x += w + 12.;
         }
-        if let Some(colors) = self.gradient {
+        if let Ramp::Colors(colors) = self.ramp {
             const STEPS: usize = 24;
             const GRADIENT_W: f32 = 120.;
             out.push(text(x, mid, &self.ends.0));
@@ -1449,6 +1491,10 @@ fn draw_polar(
             });
         }
         let total: f64 = order.iter().filter_map(|i| recs[*i].num(Ch::Theta)).sum();
+        if !total.is_finite() {
+            // Past f64's range: no slice has a size to draw.
+            order.clear();
+        }
         let mut segs = vec![None; recs.len()];
         let mut at = 0.;
         for i in order {
@@ -1470,7 +1516,7 @@ fn draw_polar(
         .map(|def| {
             Legend::new(def, &color, Swatch::Square, (side + 2. * PAD).max(360.) - 2. * PAD, m)
         })
-        .filter(|l| !l.items.is_empty() || l.gradient.is_some());
+        .filter(|l| !l.items.is_empty() || l.ramp != Ramp::None);
     let mut top = PAD;
     let header_y = top;
     if header.height() > 0. {

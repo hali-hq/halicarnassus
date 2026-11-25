@@ -27,19 +27,14 @@ pub fn draw(source: &str, m: &mut dyn Measure) -> Drawn {
     Ok(Diagram { kind, scene })
 }
 
-/// Why a spec isn't drawn, as a sentence.
+/// Why a spec isn't drawn, as a sentence. Errors are either sentences
+/// (ending in `.`: "The spec isn't valid JSON.") or name what isn't read
+/// ("small multiples (`facet`)").
 fn not_drawn(what: String) -> String {
-    let mut chars = what.chars();
-    let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
-    let what = format!("{first}{}", chars.as_str());
-    if what.ends_with('.')
-        || what.contains(" isn't")
-        || what.contains(" is more")
-        || what.contains("there's")
-    {
-        format!("{}.", what.trim_end_matches('.'))
+    if what.ends_with('.') {
+        what
     } else {
-        format!("{what} isn't drawn yet.")
+        format!("The chart uses {what}, which isn't drawn yet.")
     }
 }
 

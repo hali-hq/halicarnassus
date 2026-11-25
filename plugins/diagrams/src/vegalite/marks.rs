@@ -5,6 +5,8 @@
 use std::collections::BTreeMap;
 use std::f32::consts::{FRAC_PI_2, TAU};
 
+#[cfg(test)]
+use hal_sdk::VectorSegment;
 use hal_sdk::{Color, VectorCircle, VectorPath, VectorRect, VectorText, Weight};
 
 use super::data::Datum;
@@ -257,7 +259,7 @@ fn bars(p: &Prepared, f: &Frame, out: &mut Out) {
             (_, Pos::None) => (Some(plot_m0), Some(plot_m1), true),
         };
         let (Some(mut m0), Some(mut m1)) = (base, end) else { continue };
-        if ranged && m0 > m1 && vertical || ranged && m0 > m1 && !vertical {
+        if ranged && m0 > m1 {
             std::mem::swap(&mut m0, &mut m1);
         }
         if !outer {
@@ -359,8 +361,10 @@ fn curve(mut path: VectorPath, pts: &[(f32, f32)], interp: Interp, swap: bool) -
             }
         }
         Interp::Monotone => {
+            // An area's base runs backwards: the same curve, walked back.
+            let decreasing = pts.windows(2).all(|w| w[1].0 < w[0].0);
             let increasing = pts.windows(2).all(|w| w[1].0 > w[0].0);
-            if !increasing {
+            if !increasing && !decreasing {
                 return curve(
                     path,
                     &pts.iter().copied().map(sw).collect::<Vec<_>>(),
@@ -368,13 +372,29 @@ fn curve(mut path: VectorPath, pts: &[(f32, f32)], interp: Interp, swap: bool) -
                     swap,
                 );
             }
-            let tangents = monotone_tangents(&pts);
-            for i in 0..n - 1 {
-                let ((x0, y0), (x1, y1)) = (pts[i], pts[i + 1]);
-                let h = (x1 - x0) / 3.;
-                let c1 = (x0 + h, y0 + tangents[i] * h);
-                let c2 = (x1 - h, y1 - tangents[i + 1] * h);
-                path = path.cubic_to(sw(c1), sw(c2), sw((x1, y1)));
+            let mut ascending = pts.clone();
+            if decreasing {
+                ascending.reverse();
+            }
+            let tangents = monotone_tangents(&ascending);
+            // Each segment's (control 1, control 2, end), left to right.
+            let segments: Vec<_> = (0..n - 1)
+                .map(|i| {
+                    let ((x0, y0), (x1, y1)) = (ascending[i], ascending[i + 1]);
+                    let h = (x1 - x0) / 3.;
+                    let c1 = (x0 + h, y0 + tangents[i] * h);
+                    let c2 = (x1 - h, y1 - tangents[i + 1] * h);
+                    (c1, c2, (x0, y0), (x1, y1))
+                })
+                .collect();
+            if decreasing {
+                for (c1, c2, start, _) in segments.into_iter().rev() {
+                    path = path.cubic_to(sw(c2), sw(c1), sw(start));
+                }
+            } else {
+                for (c1, c2, _, end) in segments {
+                    path = path.cubic_to(sw(c1), sw(c2), sw(end));
+                }
             }
         }
     }
@@ -412,7 +432,6 @@ fn monotone_tangents(pts: &[(f32, f32)]) -> Vec<f32> {
 fn lines(p: &Prepared, f: &Frame, out: &mut Out, area: bool) {
     let mark = &p.layer.mark;
     let swap = p.orient == Orient::Horizontal && !area;
-    let measure = p.measure();
     let mut markers = Vec::new();
     for s in series(p, f) {
         // (x, y, base) for each record with a place.
@@ -469,7 +488,6 @@ fn lines(p: &Prepared, f: &Frame, out: &mut Out, area: bool) {
             if dots {
                 markers.push((*x, *y, line_color.clone()));
             }
-            let _ = measure;
             let rec = &p.enc.recs[*i];
             hotspot(p, rec, Rect { x: x - 10., y: y - 10., w: 20., h: 20. }, 10., out);
         }
@@ -771,6 +789,25 @@ mod tests {
         // Repeated x doesn't make NaNs.
         let flat = monotone_tangents(&[(0., 0.), (0., 4.), (1., 1.)]);
         assert!(flat.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn monotone_curves_run_either_way() {
+        let pts = [(0., 0.), (10., 5.), (20., 2.)];
+        let forward = curve(VectorPath::new(pts[0]), &pts, Interp::Monotone, false);
+        let back: Vec<(f32, f32)> = pts.iter().rev().copied().collect();
+        let backward = curve(VectorPath::new(back[0]), &back, Interp::Monotone, false);
+        let cubics = |p: &VectorPath| {
+            p.segments.iter().filter(|s| matches!(s, VectorSegment::CubicTo(_))).count()
+        };
+        assert_eq!((cubics(&forward), cubics(&backward)), (2, 2));
+        // The backward curve's controls are the forward one's, swapped.
+        let (VectorSegment::CubicTo((f1, f2, _)), VectorSegment::CubicTo((b1, b2, end))) =
+            (&forward.segments[0], &backward.segments[1])
+        else {
+            panic!("not cubics")
+        };
+        assert_eq!((b1, b2, *end), (f2, f1, (0., 0.)));
     }
 
     #[test]

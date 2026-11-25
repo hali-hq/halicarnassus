@@ -119,7 +119,7 @@ pub type Row = BTreeMap<String, Datum>;
 /// `data.values` as rows: objects, or bare values (as the field `data`).
 pub fn rows_of(values: &[Value]) -> Result<Vec<Row>, String> {
     if values.len() > MAX_ROWS {
-        return Err(format!("{} rows is more than the {MAX_ROWS} drawn.", values.len()));
+        return Err(format!("The data has {} rows, more than the {MAX_ROWS} drawn.", values.len()));
     }
     Ok(values
         .iter()
@@ -233,7 +233,12 @@ pub fn civil(ms: f64) -> Civil {
 /// The time of a date and clock time, in UTC. Months and days out of
 /// range roll over, as JavaScript's `Date.UTC` does.
 pub fn civil_ms(y: i64, m: i64, d: i64, h: i64, min: i64, s: i64, ms: f64) -> f64 {
+    // Out-of-range parts roll over, within bounds that keep the sums in `i64`.
+    const PART: i64 = 1_000_000;
     let y = y.clamp(-300_000, 300_000);
+    let (m, h, min, s) =
+        (m.clamp(-PART, PART), h.clamp(-PART, PART), min.clamp(-PART, PART), s.clamp(-PART, PART));
+    let ms = if ms.is_finite() { ms.clamp(-1e12, 1e12) } else { 0. };
     let (y, m) = (y + (m - 1).div_euclid(12), (m - 1).rem_euclid(12) + 1);
     let days = days_from_civil(y, m, 1) + d.clamp(-100_000, 100_000) - 1;
     days as f64 * DAY_MS + (h * 3600 + min * 60 + s) as f64 * 1000. + ms
@@ -319,6 +324,10 @@ fn clock(t: &str) -> Option<f64> {
         Some(p) => {
             let (whole, frac) = p.split_once('.').unwrap_or((p, ""));
             let s = number(whole, 2..=2)? as f64;
+            if !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            // ASCII digits only, so any byte is a char boundary.
             let frac = if frac.is_empty() {
                 0.
             } else {
@@ -344,6 +353,10 @@ fn split_zone(t: &str) -> Option<(&str, f64)> {
         let (clock, zone) = (&t[..i], &t[i + 1..]);
         let sign = if t[i..].starts_with('-') { -1. } else { 1. };
         let digits: String = zone.chars().filter(|c| *c != ':').collect();
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        // ASCII digits only, so any byte is a char boundary.
         let (h, m) = match digits.len() {
             2 => (number(&digits, 2..=2)?, 0),
             4 => (number(&digits[..2], 2..=2)?, number(&digits[2..], 2..=2)?),
@@ -737,7 +750,7 @@ pub fn transform(rows: Vec<Row>, list: &[Value]) -> Result<Vec<Row>, String> {
     for t in list.iter().take(32) {
         rows = one_transform(rows, t)?;
         if rows.len() > MAX_ROWS {
-            return Err(format!("the transforms make more than the {MAX_ROWS} rows drawn"));
+            return Err(format!("The transforms make more than the {MAX_ROWS} rows drawn."));
         }
     }
     Ok(rows)
@@ -745,7 +758,7 @@ pub fn transform(rows: Vec<Row>, list: &[Value]) -> Result<Vec<Row>, String> {
 
 fn one_transform(rows: Vec<Row>, t: &Value) -> Result<Vec<Row>, String> {
     let unsupported = |name: &str| Err(format!("the `{name}` transform"));
-    let Some(obj) = t.as_object() else { return Err("a transform that isn't an object".into()) };
+    let Some(obj) = t.as_object() else { return Err("A transform isn't an object.".into()) };
     if let Some(pred) = obj.get("filter") {
         let pred = Predicate::parse(pred)?;
         return Ok(rows.into_iter().filter(|r| pred.test(r)).collect());
@@ -766,7 +779,7 @@ fn one_transform(rows: Vec<Row>, t: &Value) -> Result<Vec<Row>, String> {
                 r.insert(value.clone(), get(&row, f).clone());
                 out.push(r);
                 if out.len() > MAX_ROWS {
-                    return Err(format!("`fold` makes more than the {MAX_ROWS} rows drawn"));
+                    return Err(format!("`fold` makes more than the {MAX_ROWS} rows drawn."));
                 }
             }
         }
@@ -777,7 +790,7 @@ fn one_transform(rows: Vec<Row>, t: &Value) -> Result<Vec<Row>, String> {
             .as_str()
             .or_else(|| unit.get("unit").and_then(Value::as_str))
             .and_then(TimeUnit::parse)
-            .ok_or("a `timeUnit` transform with an unknown unit")?;
+            .ok_or("A `timeUnit` transform has an unknown unit.")?;
         let field = obj.get("field").and_then(Value::as_str).unwrap_or_default();
         let to = obj.get("as").and_then(Value::as_str).unwrap_or(field).to_owned();
         return Ok(rows
@@ -790,9 +803,9 @@ fn one_transform(rows: Vec<Row>, t: &Value) -> Result<Vec<Row>, String> {
             .collect());
     }
     if let Some(ops) = obj.get("aggregate").and_then(Value::as_array) {
-        let groupby = strings(obj.get("groupby"));
+        let groupby: Vec<String> = strings(obj.get("groupby")).into_iter().take(16).collect();
         let mut specs = Vec::new();
-        for op in ops {
+        for op in ops.iter().take(64) {
             let name = op.get("op").and_then(Value::as_str).unwrap_or("count");
             let field = op.get("field").and_then(Value::as_str).unwrap_or_default().to_owned();
             let to = op.get("as").and_then(Value::as_str).map(str::to_owned);
@@ -900,7 +913,7 @@ impl Pred {
     }
 
     fn parse_at(v: &Value, depth: usize) -> Result<Pred, String> {
-        let bad = || "a `filter` it can't read".to_owned();
+        let bad = || "A `filter` or `test` couldn't be read.".to_owned();
         if depth > 8 {
             return Err(bad());
         }
@@ -1056,7 +1069,7 @@ impl Expr {
     fn parse(text: &str) -> Result<Expr, String> {
         let bad = || {
             let short: String = text.chars().take(40).collect();
-            format!("the filter expression `{short}`")
+            format!("the expression `{short}`")
         };
         if text.len() > 500 {
             return Err(bad());
@@ -1078,8 +1091,9 @@ impl Expr {
             Expr::And(a, b) => Datum::Bool(a.eval(row).truthy() && b.eval(row).truthy()),
             Expr::Or(a, b) => Datum::Bool(a.eval(row).truthy() || b.eval(row).truthy()),
             Expr::Cmp(a, op, b) => {
-                let ord = compare(&a.eval(row), &b.eval(row));
-                let (a_null, b_null) = (a.eval(row).is_null(), b.eval(row).is_null());
+                let (a, b) = (a.eval(row), b.eval(row));
+                let ord = compare(&a, &b);
+                let (a_null, b_null) = (a.is_null(), b.is_null());
                 Datum::Bool(match *op {
                     "==" => ord == Some(Ordering::Equal) || (a_null && b_null),
                     "!=" => ord != Some(Ordering::Equal) && !(a_null && b_null),
@@ -1301,8 +1315,17 @@ mod tests {
         assert_eq!(parse_time("2024-03-05T16:30:00+02:00"), Some(day + 52_200_000.));
         assert_eq!(parse_time("2024-03-05 14:30"), Some(day + 52_200_000.));
         assert_eq!(parse_time("2024-03-05T14:30:00.500Z"), Some(day + 52_200_500.));
-        for bad in ["", "hello", "2024-13-01", "12", "Q5 2024", "2024-03-05T99:00", "ünïcödé 2024"]
-        {
+        for bad in [
+            "2024-01-01T12:30:05.12345é",
+            "2024-01-01T12:00+1é1",
+            "",
+            "hello",
+            "2024-13-01",
+            "12",
+            "Q5 2024",
+            "2024-03-05T99:00",
+            "ünïcödé 2024",
+        ] {
             assert_eq!(parse_time(bad), None, "{bad}");
         }
         assert_eq!(Datum::Num(2021.).time(), Some(civil_ms(2021, 1, 1, 0, 0, 0, 0.)));
@@ -1319,6 +1342,7 @@ mod tests {
         // Huge and odd values don't overflow.
         let _ = civil(f64::MAX);
         let _ = civil(f64::NAN);
+        let _ = civil_ms(2020, i64::MAX, i64::MIN, i64::MAX, i64::MAX, i64::MIN, f64::INFINITY);
     }
 
     #[test]
@@ -1382,7 +1406,7 @@ mod tests {
         assert_eq!(agg[0].get("total"), Some(&Datum::Num(4.)));
         assert!(t(r#"[{"calculate":"datum.b * 2","as":"d"}]"#).unwrap_err().contains("calculate"));
         assert!(
-            t(r#"[{"filter":"year(datum.d) > 2000"}]"#).unwrap_err().contains("filter expression")
+            t(r#"[{"filter":"year(datum.d) > 2000"}]"#).unwrap_err().contains("the expression")
         );
         assert!(t(r#"[{"filter":"datum.b > "}]"#).is_err());
     }

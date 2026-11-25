@@ -439,13 +439,13 @@ fn whats_left_out_falls_back_with_a_reason() {
     );
     assert_eq!(
         reason(r##"{"facet":{"row":{"field":"a"}},"spec":{"mark":"bar"}}"##),
-        "Small multiples (`facet`) isn't drawn yet."
+        "The chart uses small multiples (`facet`), which isn't drawn yet."
     );
     assert_eq!(
         reason(
             r##"{"data":{"values":[{"a":1}]},"transform":[{"window":[{"op":"rank","as":"r"}]}],"mark":"bar"}"##
         ),
-        "The `window` transform isn't drawn yet."
+        "The chart uses the `window` transform, which isn't drawn yet."
     );
     assert_eq!(reason("{nope"), "The spec isn't valid JSON.");
 }
@@ -472,9 +472,61 @@ fn hostile_input_stays_bounded() {
         r##"{"data":{"values":[{"🎉":"✨ ünïcödé label that is rather long indeed ✨","v":1}]},"mark":"bar","encoding":{"y":{"field":"🎉"},"x":{"field":"v","type":"quantitative"}}}"##,
         r##"{"data":{"values":[{"a":1}]},"mark":"text","encoding":{"text":{"field":"a"}},"width":1e30,"height":-5}"##,
         r##"{"mark":"rule","encoding":{"y":{"datum":3}}}"##,
+        // Times with non-ASCII where digits belong (once a panic).
+        r##"{"data":{"values":[{"d":"2024-01-01T12:30:05.12345é","v":1},{"d":"2024-01-01T12:00+1é1","v":2}]},"mark":"point","encoding":{"x":{"field":"d"},"y":{"field":"v"}}}"##,
+        // Date-object parts far out of range.
+        r##"{"data":{"values":[{"v":1}]},"transform":[{"filter":{"field":"v","lt":{"year":2020,"month":1e300,"hours":-1e300}}}],"mark":"point","encoding":{"x":{"field":"v","type":"quantitative"}}}"##,
+        // Sums past f64's range.
+        r##"{"data":{"values":[{"t":1e308,"c":"a"},{"t":1e308,"c":"b"},{"t":1,"c":"c"}]},"mark":"arc","encoding":{"theta":{"field":"t","type":"quantitative"},"color":{"field":"c"}}}"##,
+        r##"{"data":{"values":[{"x":"a","v":1e308},{"x":"a","v":1e308},{"c":-1e308},{"c":1e308}]},"mark":"bar","encoding":{"x":{"field":"x"},"y":{"field":"v","type":"quantitative"},"color":{"field":"c","type":"quantitative"}}}"##,
+        // Zero on a log scale.
+        r##"{"data":{"values":[{"a":5},{"a":50}]},"mark":"point","encoding":{"x":{"field":"a","type":"quantitative","scale":{"type":"log","zero":true,"domain":[0,100]}}}}"##,
     ] {
-        let _ = draw(src, &mut Estimate);
+        if let Ok(d) = draw(src, &mut Estimate) {
+            assert!(d.scene.width.is_finite() && d.scene.height.is_finite(), "{src}");
+            for shape in &d.scene.shapes {
+                assert!(super::layout::finite(shape), "{src}: {shape:?}");
+            }
+        }
     }
+}
+
+#[test]
+fn sizes_and_spec_size_are_capped() {
+    // 500 categories, 200 px each: no wider than the plot's cap.
+    let cats: String =
+        (0..500).map(|i| format!("{{\"a\":\"c{i}\",\"b\":{i}}}")).collect::<Vec<_>>().join(",");
+    let wide = draw(
+        &format!(r##"{{"width":{{"step":200}},"data":{{"values":[{cats}]}},"mark":"bar","encoding":{{"x":{{"field":"a"}},"y":{{"field":"b","type":"quantitative"}}}}}}"##),
+        &mut Estimate,
+    )
+    .unwrap();
+    assert!(wide.scene.width < 3000., "{}", wide.scene.width);
+    // Thousands of empty layers stop early instead of copying rows for each.
+    let empty: String = (0..2000).map(|_| r#"{"layer":[]}"#).collect::<Vec<_>>().join(",");
+    let err =
+        draw(&format!(r##"{{"data":{{"values":[{{"a":1}}]}},"layer":[{empty}]}}"##), &mut Estimate)
+            .err()
+            .unwrap();
+    assert!(err.contains("views and layers"), "{err}");
+    // A log scale asked to start at zero still places its marks.
+    let log = draw(
+        r##"{"data":{"values":[{"a":5},{"a":50}]},"mark":"point","encoding":{"x":{"field":"a","type":"quantitative","scale":{"type":"log","zero":true}}}}"##,
+        &mut Estimate,
+    )
+    .unwrap();
+    assert_eq!(log.scene.shapes.iter().filter(|s| matches!(s, VectorShape::Circle(_))).count(), 2);
+}
+
+#[test]
+fn an_axis_title_of_null_hides_the_fields() {
+    let d = draw(
+        r##"{"data":{"values":[{"a":"x","b":1}]},"mark":"bar","encoding":{"x":{"field":"a","title":"Category","axis":{"title":null}},"y":{"field":"b","type":"quantitative","title":"Amount"}}}"##,
+        &mut Estimate,
+    )
+    .unwrap();
+    let t = texts(&d.scene);
+    assert!(!t.contains(&"Category") && t.contains(&"Amount"), "{t:?}");
 }
 
 /// Dark's colors for the tokens charts use.
@@ -609,7 +661,9 @@ fn svg(scene: &VectorScene) -> String {
 
 /// Specs from a folder (`VL_SPEC_DIR`, `*.json`), drawn as SVGs beside
 /// them, or why not: for looking at what models really write.
+/// Run with `VL_SPEC_DIR=… cargo test -p diagrams -- --ignored --nocapture specs_in_a_folder`.
 #[test]
+#[ignore]
 fn specs_in_a_folder() {
     let Ok(dir) = std::env::var("VL_SPEC_DIR") else { return };
     let mut paths: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
