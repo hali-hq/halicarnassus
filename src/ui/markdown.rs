@@ -6,10 +6,15 @@
 //! `Document`, which is drawn on every frame; streaming text parses each new
 //! version.
 
+mod table;
+
 use std::rc::Rc;
 
+pub use table::TableSort;
+use table::{Align, Table};
+
 use gpui::{
-    AnyElement, App, ClipboardItem, ElementId, FontStyle, FontWeight, Hsla, InteractiveText,
+    AnyElement, App, ClipboardItem, ElementId, Font, FontStyle, FontWeight, Hsla, InteractiveText,
     SharedString, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window, div, font,
     prelude::*, px, relative,
 };
@@ -48,10 +53,8 @@ enum Block {
     },
     Quote(Vec<Block>),
     Rule,
-    Table {
-        header: Vec<Inline>,
-        rows: Vec<Vec<Inline>>,
-    },
+    /// Shared with its copy buttons' click handlers.
+    Table(Rc<Table>),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -234,6 +237,9 @@ struct TableState {
     header: Vec<Inline>,
     rows: Vec<Vec<Inline>>,
     in_head: bool,
+    written: Vec<Option<Align>>,
+    /// Each cell's markdown, header row first (see `Table::source`).
+    source: Vec<Vec<String>>,
 }
 
 /// `routed_links`: a plugin handles the links the app doesn't (see `routed`).
@@ -306,22 +312,34 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
                     flush(&mut stack, &mut inline, &mut heading);
                     stack.push(Container::Quote(Vec::new()));
                 }
-                Tag::Table(_) => {
+                Tag::Table(alignments) => {
                     flush(&mut stack, &mut inline, &mut heading);
-                    table =
-                        Some(TableState { header: Vec::new(), rows: Vec::new(), in_head: false });
+                    table = Some(TableState {
+                        header: Vec::new(),
+                        rows: Vec::new(),
+                        in_head: false,
+                        written: alignments.iter().map(|&a| Align::written(a)).collect(),
+                        source: Vec::new(),
+                    });
                 }
                 Tag::TableHead => {
                     if let Some(t) = &mut table {
                         t.in_head = true;
+                        t.source.push(Vec::new());
                     }
                 }
                 Tag::TableRow => {
                     if let Some(t) = &mut table {
                         t.rows.push(Vec::new());
+                        t.source.push(Vec::new());
                     }
                 }
-                Tag::TableCell => inline = Some(Inline::default()),
+                Tag::TableCell => {
+                    inline = Some(Inline::default());
+                    if let Some(row) = table.as_mut().and_then(|t| t.source.last_mut()) {
+                        row.push(text.get(range).unwrap_or("").trim().to_owned());
+                    }
+                }
                 Tag::Emphasis => style.italic = true,
                 Tag::Strong => style.bold = true,
                 Tag::Strikethrough => style.strike = true,
@@ -397,11 +415,8 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
                 }
                 TagEnd::Table => {
                     if let Some(t) = table.take() {
-                        stack
-                            .last_mut()
-                            .unwrap()
-                            .blocks()
-                            .push(Block::Table { header: t.header, rows: t.rows });
+                        let t = Table::new(t.header, t.rows, t.written, t.source);
+                        stack.last_mut().unwrap().blocks().push(Block::Table(Rc::new(t)));
                     }
                 }
                 TagEnd::Emphasis => style.italic = false,
@@ -510,6 +525,8 @@ struct Ctx<'a> {
     sel: &'a mut SelCtx,
     on_link: Option<LinkHandler>,
     fences: Option<FenceHandler<'a>>,
+    /// For measuring text (a table's columns).
+    window: &'a Window,
 }
 
 impl Ctx<'_> {
@@ -535,16 +552,18 @@ impl Document {
 /// id); all text is made selectable through `sel`. `on_link` gets clicks on
 /// the links the app doesn't open itself, which are drawn as chips when the
 /// document was parsed for it; without it they open outside the app.
-/// `fences` may draw closed fenced blocks its own way.
+/// `fences` may draw closed fenced blocks its own way. `window` measures
+/// text (a table's columns).
 pub fn render<'a>(
     id: impl Into<SharedString>,
     doc: &Document,
     sel: &'a mut SelCtx,
     on_link: Option<LinkHandler>,
     fences: Option<FenceHandler<'a>>,
+    window: &'a Window,
 ) -> AnyElement {
     let blocks = &doc.0;
-    let mut ctx = Ctx { id: id.into(), counter: 0, sel, on_link, fences };
+    let mut ctx = Ctx { id: id.into(), counter: 0, sel, on_link, fences, window };
     div()
         .flex()
         .flex_col()
@@ -619,42 +638,7 @@ fn render_block(block: &Block, ctx: &mut Ctx<'_>) -> AnyElement {
             .children(blocks.iter().map(|b| render_block(b, ctx)))
             .into_any_element(),
         Block::Rule => div().h(px(1.)).w_full().bg(theme::border()).into_any_element(),
-        Block::Table { header, rows } => {
-            let cell = |inline: &Inline, ctx: &mut Ctx<'_>, bold: bool| {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .px_2()
-                    .py_1()
-                    .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .child(render_inline(inline, ctx, theme::text()))
-            };
-            let mut table = div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .border_1()
-                .border_color(theme::border())
-                .rounded_md()
-                .text_sm();
-            if !header.is_empty() {
-                let row = div()
-                    .flex()
-                    .bg(theme::surface())
-                    .border_b_1()
-                    .border_color(theme::border())
-                    .children(header.iter().map(|c| cell(c, ctx, true)).collect::<Vec<_>>());
-                table = table.child(row);
-            }
-            for (i, r) in rows.iter().enumerate() {
-                let row = div()
-                    .flex()
-                    .when(i + 1 < rows.len(), |d| d.border_b_1().border_color(theme::border()))
-                    .children(r.iter().map(|c| cell(c, ctx, false)).collect::<Vec<_>>());
-                table = table.child(row);
-            }
-            table.into_any_element()
-        }
+        Block::Table(t) => table::render(t, ctx),
     }
 }
 
@@ -705,6 +689,24 @@ fn routed(url: &str) -> bool {
 }
 
 fn render_inline(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla) -> AnyElement {
+    render_inline_with(inline, ctx, color, &|_| {})
+}
+
+/// `render_inline`, each run's font changed by `adjust` (a table's header
+/// weight and tabular figures).
+fn render_inline_with(
+    inline: &Inline,
+    ctx: &mut Ctx<'_>,
+    color: Hsla,
+    adjust: &dyn Fn(&mut Font),
+) -> AnyElement {
+    let runs = text_runs(inline, color, adjust);
+    render_runs(inline, ctx, color, runs)
+}
+
+/// How `inline` is drawn, run by run: what drawing it lays out, and what
+/// measuring it should.
+fn text_runs(inline: &Inline, color: Hsla, adjust: &dyn Fn(&mut Font)) -> Vec<TextRun> {
     let mut runs = Vec::with_capacity(inline.spans.len());
     for &(len, style) in &inline.spans {
         let mut f = font(if style.code { theme::MONO_FONT } else { theme::UI_FONT });
@@ -714,6 +716,7 @@ fn render_inline(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla) -> AnyElement 
         if style.italic {
             f.style = FontStyle::Italic;
         }
+        adjust(&mut f);
         runs.push(TextRun {
             len,
             font: f,
@@ -738,6 +741,10 @@ fn render_inline(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla) -> AnyElement 
                 .then(|| StrikethroughStyle { thickness: px(1.), color: Some(color) }),
         });
     }
+    runs
+}
+
+fn render_runs(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla, runs: Vec<TextRun>) -> AnyElement {
     // Icons take the color of the text they sit in.
     let icons: Vec<InlineIcon> = inline
         .icons
@@ -1009,8 +1016,8 @@ mod tests {
         let Block::List { items, .. } = &blocks[0] else { panic!() };
         let Block::Paragraph(p) = &items[0][0] else { panic!() };
         assert_eq!(links(p), [("https://a.b", "https://a.b", true)]);
-        let Block::Table { rows, .. } = &blocks[1] else { panic!() };
-        assert_eq!(links(&rows[0][0]), [("https://c.d", "https://c.d", true)]);
+        let Block::Table(table) = &blocks[1] else { panic!() };
+        assert_eq!(links(&table.rows[0][0]), [("https://c.d", "https://c.d", true)]);
     }
 
     #[test]
@@ -1028,9 +1035,7 @@ mod tests {
     #[test]
     fn parses_tables() {
         let blocks = parse_plain("| a | b |\n|---|---|\n| 1 | 2 |\n");
-        assert!(
-            matches!(&blocks[0], Block::Table { header, rows } if header.len() == 2 && rows.len() == 1)
-        );
+        assert!(matches!(&blocks[0], Block::Table(t) if t.header.len() == 2 && t.rows.len() == 1));
     }
 
     /// Every code block's language and whether it's closed, nested ones too.

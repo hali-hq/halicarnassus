@@ -9,16 +9,22 @@
 //! Blocks are keyed by `(item index, order within item)`, which is also
 //! document order, so a selection is just an ordered pair of points.
 
-use std::{cell::RefCell, collections::BTreeMap, ops::Range, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+    rc::Rc,
+};
 
 use gpui::{
-    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId,
-    IntoElement as _, LayoutId, Pixels, Point, SharedString, StyledText, TextLayout,
-    TransformationMatrix, Window, fill, point, px, size,
+    AnyElement, App, Bounds, Element, ElementId, EntityId, GlobalElementId, Hsla,
+    InspectorElementId, IntoElement as _, LayoutId, Pixels, Point, SharedString, StyledText,
+    TextLayout, TransformationMatrix, Window, fill, point, px, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::ui::{
+    markdown::TableSort,
     text_input::{CHIP_PAD_X, CHIP_RADIUS},
     theme,
 };
@@ -59,20 +65,58 @@ pub struct SelectionState {
     pub dragging: bool,
     /// Blocks painted this frame, for hit-testing.
     frame: Vec<Entry>,
+    /// Boxes drawn this frame over the blocks drawn before them (as many
+    /// as `frame` held then): a table's pinned header, over its rows.
+    covers: Vec<(usize, Bounds<Pixels>)>,
     /// Text of every block we've rendered, for copying.
     pub texts: BTreeMap<BlockKey, SharedString>,
+    /// How each sorted markdown table is sorted, by the key of its first
+    /// cell, with the fingerprint of the table it was chosen for (another
+    /// table drawn under that key later isn't sorted by it): the view's,
+    /// not the text's.
+    pub tables: HashMap<BlockKey, (u64, TableSort)>,
+    /// The view drawing this text, to draw again when a table's sort changes.
+    pub owner: Option<EntityId>,
 }
 
 pub type SharedSelection = Rc<RefCell<SelectionState>>;
 
 impl SelectionState {
+    /// For the text `owner` draws.
+    pub fn owned_by(owner: EntityId) -> Self {
+        SelectionState { owner: Some(owner), ..SelectionState::default() }
+    }
+
+    /// Where each block was drawn this frame, in the order they were.
+    #[cfg(test)]
+    pub fn drawn(&self) -> Vec<(BlockKey, Bounds<Pixels>)> {
+        self.frame.iter().map(|e| (e.key, e.bounds)).collect()
+    }
+
     pub fn begin_frame(&mut self) {
         self.frame.clear();
+        self.covers.clear();
+    }
+
+    /// Something opaque is drawn at `bounds`, over the blocks drawn so far:
+    /// they can't be hit there.
+    pub fn cover(&mut self, bounds: Bounds<Pixels>) {
+        self.covers.push((self.frame.len(), bounds));
     }
 
     /// The block and offset exactly under `position`, if any.
     pub fn hit(&self, position: Point<Pixels>) -> Option<SelPoint> {
-        let entry = self.frame.iter().find(|e| e.bounds.contains(&position))?;
+        // Blocks drawn before a cover over `position` are hidden under it.
+        let visible_from = self
+            .covers
+            .iter()
+            .filter(|(_, bounds)| bounds.contains(&position))
+            .map(|&(drawn, _)| drawn)
+            .max()
+            .unwrap_or(0);
+        let entry = self.frame[visible_from.min(self.frame.len())..]
+            .iter()
+            .find(|e| e.bounds.contains(&position))?;
         Some(SelPoint { key: entry.key, offset: clamp_index(&entry.layout, position) })
     }
 
@@ -196,6 +240,11 @@ impl SelCtx {
             }
         }
         SelCtx { state, item, seq: 0 }
+    }
+
+    /// The key the next selectable text gets.
+    pub fn next_key(&self) -> BlockKey {
+        (self.item, self.seq)
     }
 
     /// Make plain text selectable (styled by the inherited text style).

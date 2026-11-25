@@ -580,7 +580,7 @@ impl PluginView {
             hover_groups: HashMap::new(),
             backdrops: Default::default(),
             scroller: None,
-            selection: Rc::new(RefCell::new(SelectionState::default())),
+            selection: Rc::new(RefCell::new(SelectionState::owned_by(cx.entity_id()))),
             focus_handle: cx.focus_handle(),
             focusables: Vec::new(),
             popups: Vec::new(),
@@ -910,7 +910,8 @@ impl PluginView {
                 };
                 // GPUI scopes ids by their parents: this one needn't say whose it is.
                 let mut fences = |lang: &str, source: &SharedString| self.fence(lang, source, cx);
-                el = el.child(markdown::render("md", doc, sel, on_link, Some(&mut fences)));
+                let md = markdown::render("md", doc, sel, on_link, Some(&mut fences), window);
+                el = el.child(md);
             }
             t::NodeKind::Image(path) => {
                 if let Some(name) = path.strip_prefix(super::vector::PREFIX) {
