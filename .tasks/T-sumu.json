@@ -8,7 +8,8 @@
     "host"
   ],
   "priority": 0,
+  "size": "l",
   "status": "backlog",
   "title": "Plugin workers: run heavy plugin work on a background thread",
-  "updated": 1795388724
+  "updated": 1795575819
 }

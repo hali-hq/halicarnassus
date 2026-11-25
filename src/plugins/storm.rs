@@ -29,7 +29,8 @@ use super::runtime::t;
 /// for the next. Far more than any real burst: a thread created, archived
 /// or switched to is a handful.
 const TURN_LIMIT: u32 = 500;
-/// A plugin call longer than this is logged.
+/// A plugin call longer than this is logged (unless `HAL_SLOW_CALLS` says
+/// otherwise, see [`slow_threshold`]).
 const SLOW: Duration = Duration::from_millis(50);
 /// How often a plugin's slow calls, or the storms, are logged at most.
 const SLOW_EVERY: Duration = Duration::from_secs(10);
@@ -157,12 +158,13 @@ impl Drop for CalledFor {
 /// A call into `plugin` took `took`: log it if that's slow. `caller` says
 /// where it was called from when nothing set [`CalledFor`].
 pub fn slow(plugin: &str, took: Duration, caller: &std::panic::Location<'_>) {
-    if took < SLOW {
+    let (threshold, every) = slow_threshold();
+    if took < threshold {
         return;
     }
     let now = Instant::now();
     let unlogged = SLOW_LOGGED.with_borrow_mut(|logged| match logged.get_mut(plugin) {
-        Some((at, unlogged)) if now.duration_since(*at) < SLOW_EVERY => {
+        Some((at, unlogged)) if now.duration_since(*at) < every => {
             *unlogged += 1;
             None
         }
@@ -175,6 +177,17 @@ pub fn slow(plugin: &str, took: Duration, caller: &std::panic::Location<'_>) {
         CALLED_FOR.get().map_or_else(|| format!("from {caller}"), |what| format!("for {what}"));
     let since = if unlogged > 0 { format!(" ({unlogged} more since)") } else { String::new() };
     plugin_log!(plugin, "[plugins] a call {what} took {} ms{since}", took.as_millis());
+}
+
+/// How long a call must take to be logged, and how often per plugin at
+/// most: [`SLOW`] and [`SLOW_EVERY`], or `HAL_SLOW_CALLS=<ms>` (a test hook,
+/// see `dev.rs`), which logs every call over that.
+fn slow_threshold() -> (Duration, Duration) {
+    static AT: std::sync::OnceLock<(Duration, Duration)> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| match std::env::var("HAL_SLOW_CALLS").ok().and_then(|ms| ms.parse().ok()) {
+        Some(ms) => (Duration::from_millis(ms), Duration::ZERO),
+        None => (SLOW, SLOW_EVERY),
+    })
 }
 
 /// The event's name, for the log.
@@ -203,6 +216,8 @@ pub fn name(event: &t::HostEvent) -> &'static str {
         H::FilesChanged(_) => "files-changed",
         H::GitChanged(_) => "git-changed",
         H::FileChanged(_) => "file-changed",
+        H::WorkerMessage(_) => "worker-message",
+        H::WorkerError(_) => "worker-error",
     }
 }
 

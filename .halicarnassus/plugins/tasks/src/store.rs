@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, hash_map::RandomState};
 use std::hash::{BuildHasher, Hasher};
 
-use hal_sdk::{host, json::Value};
+use hal_sdk::{FolderEntry, host, json::Value};
 
 pub const DIR: &str = ".tasks";
 const CLAIMS: &str = ".claims.json";
@@ -469,28 +469,79 @@ const SETTLED_SECS: u64 = 2;
 /// reported in the second list. Files unchanged since the last call aren't
 /// read again.
 pub fn load_all(dir: &str) -> (Vec<Issue>, Vec<String>) {
+    let Ok(entries) = host::read_folder(dir) else { return (Vec::new(), Vec::new()) };
+    let entries: Vec<Entry> = entries.into_iter().map(Entry::from).collect();
+    load_listed(dir, &entries, |path| host::read_file(path))
+}
+
+/// A folder entry, as `read-folder` gives it (or the scan worker sent it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: u64,
+}
+
+impl From<FolderEntry> for Entry {
+    fn from(e: FolderEntry) -> Self {
+        Entry { name: e.name, is_dir: e.is_dir, size: e.size, modified: e.modified }
+    }
+}
+
+impl Entry {
+    /// An issue file (not a folder, a hidden file or something else).
+    pub fn is_issue(&self) -> bool {
+        !self.is_dir && self.name.ends_with(".json") && !self.name.starts_with('.')
+    }
+
+    /// Whether a file last read at `size` and `modified` is still as it
+    /// was, `now`.
+    pub fn unchanged(&self, size: u64, modified: u64, now: u64) -> bool {
+        size == self.size
+            && modified == self.modified
+            && self.modified != 0
+            && now.saturating_sub(self.modified) >= SETTLED_SECS
+    }
+}
+
+/// The issue files of `dir` already read, as (name, size, modified): what a
+/// scan of it needn't read again if they haven't changed.
+pub fn known(dir: &str) -> Vec<(String, u64, u64)> {
+    let prefix = format!("{dir}/");
+    READ.with_borrow(|read| {
+        read.iter()
+            .filter_map(|(path, r)| {
+                Some((path.strip_prefix(&prefix)?.to_owned(), r.size, r.modified))
+            })
+            .collect()
+    })
+}
+
+/// [`load_all`] with the folder listed already: `read_file` reads the
+/// files that changed since they were last read.
+pub fn load_listed(
+    dir: &str,
+    entries: &[Entry],
+    mut read_file: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> (Vec<Issue>, Vec<String>) {
     let mut issues = Vec::new();
     let mut errors = Vec::new();
-    let Ok(entries) = host::read_folder(dir) else { return (issues, errors) };
     let now = host::now();
     READ.with_borrow_mut(|read| {
         // Files gone from this folder; other folders' are kept.
         let prefix = format!("{dir}/");
         let names: HashSet<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         read.retain(|path, _| path.strip_prefix(&prefix).is_none_or(|name| names.contains(name)));
-        for entry in &entries {
-            if entry.is_dir || !entry.name.ends_with(".json") || entry.name.starts_with('.') {
+        for entry in entries {
+            if !entry.is_issue() {
                 continue;
             }
             let path = format!("{prefix}{}", entry.name);
-            let unchanged = read.get(&path).is_some_and(|r| {
-                r.size == entry.size
-                    && r.modified == entry.modified
-                    && entry.modified != 0
-                    && now.saturating_sub(entry.modified) >= SETTLED_SECS
-            });
+            let unchanged =
+                read.get(&path).is_some_and(|r| entry.unchanged(r.size, r.modified, now));
             if !unchanged {
-                match host::read_file(&path) {
+                match read_file(&path) {
                     Ok(bytes) => {
                         let issue = parse_issue(&bytes);
                         read.insert(

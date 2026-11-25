@@ -1233,6 +1233,19 @@ impl Host for HostState {
         crate::processes::forget(self, &id)
     }
 
+    // ---- Workers (src/plugins/worker.rs) ------------------------------------------
+
+    fn worker_post(&mut self, worker: String, message: String) -> Result<(), String> {
+        let allowed = crate::processes::grants::worker_capabilities(self);
+        super::worker::post(self, worker, message, allowed)
+    }
+    fn worker_stop(&mut self, worker: String) {
+        super::worker::stop(self, &worker);
+    }
+    fn worker_emit(&mut self, message: String) {
+        super::worker::emit(self, message);
+    }
+
     // ---- Resource usage (src/usage.rs) ------------------------------------------
 
     fn resource_usage(&mut self) -> t::UsageSample {
@@ -2005,7 +2018,7 @@ fn plugin_usage(host: &HostState) -> Vec<t::PluginUsage> {
             let instance = entry.instance.as_ref()?;
             let usage = match instance.try_borrow() {
                 Ok(instance) => instance.usage(),
-                Err(_) if id == host.plugin_id => host.usage,
+                Err(_) if id == host.plugin_id => host.total_usage(),
                 // In a call further up the stack: no figures to read.
                 Err(_) => return None,
             };

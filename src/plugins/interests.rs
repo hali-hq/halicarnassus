@@ -476,7 +476,9 @@ pub fn event_change(event: &t::HostEvent) -> Change {
         | H::ProcessExited(_)
         | H::ProcessTitle(_)
         | H::PathChanged(_)
-        | H::FileChanged(_) => Change::everything(),
+        | H::FileChanged(_)
+        | H::WorkerMessage(_)
+        | H::WorkerError(_) => Change::everything(),
     }
 }
 

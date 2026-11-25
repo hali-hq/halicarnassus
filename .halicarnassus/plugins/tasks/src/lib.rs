@@ -10,6 +10,7 @@
 
 mod cli;
 mod deps;
+mod scan;
 mod store;
 mod who;
 
@@ -121,7 +122,19 @@ struct Tasks {
     page_rows: usize,
     /// The view that last handled an event, to give the keyboard back to.
     view: Option<u64>,
+    /// A scan of `.tasks/` is with the worker (see `scan`): when it was
+    /// posted, and `reloads` then.
+    scanning: Option<(u64, u64)>,
+    /// Something changed while it was: scan again when it's back.
+    rescan: bool,
+    /// Reloads done here (`reload_now`): a scan posted before the last one
+    /// is older than what's shown.
+    reloads: u64,
 }
+
+/// A scan not back after this many seconds is taken as lost (its worker
+/// was stopped, say) and posted again.
+const SCAN_LOST_SECS: u64 = 10;
 
 impl Tasks {
     /// Show the picked project, else follow the workspace you're in
@@ -137,11 +150,69 @@ impl Tasks {
             self.place = place;
             self.editing = false;
             self.selected = 0;
+            // Not the last project's issues while this one's are read.
+            self.issues.clear();
+            self.claims.clear();
+            self.errors.clear();
             self.reload();
         }
     }
 
+    /// Read the issues again, in the worker when we may read files (it
+    /// lists `.tasks/` and reads what changed, off the main thread; see
+    /// `scan`), else here.
     fn reload(&mut self) {
+        if self.place.is_some() && host::capability("read-files") == CapabilityState::Allowed {
+            let now = host::now();
+            if let Some((posted, _)) = self.scanning
+                && now.saturating_sub(posted) < SCAN_LOST_SECS
+            {
+                self.rescan = true;
+                return;
+            }
+            if worker::post(scan::WORKER, &scan::request(&self.shown().tasks())).is_ok() {
+                self.scanning = Some((now, self.reloads));
+                // Its worker may be stopped (the plugin turned off) with no
+                // answer: then this posts again.
+                host::set_timer(
+                    u32::try_from(SCAN_LOST_SECS * 1000).unwrap_or(u32::MAX),
+                    "scan-lost",
+                );
+                return;
+            }
+        }
+        self.reload_now();
+    }
+
+    /// The worker's scan is back: show what it found.
+    fn scanned(&mut self, message: &str) {
+        let Some((_, reloads)) = self.scanning.take() else { return };
+        let shown = self.shown();
+        match scan::Scan::parse(message) {
+            // Another project is shown now (the next scan is for it).
+            Some(scan) if scan.dir != shown.tasks() => self.rescan = true,
+            // Read here since it was posted (the user changed an issue):
+            // what's shown is newer.
+            Some(_) if reloads != self.reloads => {}
+            Some(scan) => {
+                self.blocked = None;
+                self.has_tracker = scan.error.is_none();
+                let (issues, errors) = scan.load();
+                self.loaded(shown, issues, errors);
+            }
+            None => {
+                host::log("[tasks] the scan worker's answer made no sense");
+                self.reload_now();
+            }
+        }
+        if std::mem::take(&mut self.rescan) {
+            self.reload();
+        }
+    }
+
+    /// Read the issues again, here and now.
+    fn reload_now(&mut self) {
+        self.reloads += 1;
         let Some(place) = self.place.clone() else {
             self.issues.clear();
             self.has_tracker = false;
@@ -164,6 +235,11 @@ impl Tasks {
             }
         }
         let (issues, errors) = store::load_all(&shown.tasks());
+        self.loaded(shown, issues, errors);
+    }
+
+    /// Show the issues read from `shown`.
+    fn loaded(&mut self, shown: Place, issues: Vec<Issue>, errors: Vec<String>) {
         // Keep the same issue selected, wherever it moved to.
         let selected = self.visible().get(self.selected).map(|i| i.id.clone());
         self.issues = issues;
@@ -272,9 +348,11 @@ impl Tasks {
         self.issues.iter().find(|i| i.id == id)
     }
 
+    /// After the user changed an issue: read them again now, so what they
+    /// did shows at once (a new issue opens, say).
     fn act(&mut self, result: Result<(), String>) {
         self.notice = result.err();
-        self.reload();
+        self.reload_now();
     }
 
     fn create(&mut self) {
@@ -1534,6 +1612,10 @@ impl Plugin for Tasks {
             self.sync_place();
         }
         self.sync_keys();
+        // Not "no tracker here" while the first scan of this project is out.
+        if self.blocked.is_none() && !self.has_tracker && self.scanning.is_some() {
+            return div();
+        }
         if self.blocked.is_some() || !self.has_tracker {
             return self.empty_view();
         }
@@ -1604,6 +1686,14 @@ impl Plugin for Tasks {
             },
             UiEvent::Action(a) => self.action(&a),
             UiEvent::Timer(t) if t == "sync" => self.sync_place(),
+            UiEvent::Timer(t) if t == "scan-lost" => {
+                if self
+                    .scanning
+                    .is_some_and(|(posted, _)| host::now().saturating_sub(posted) >= SCAN_LOST_SECS)
+                {
+                    self.reload();
+                }
+            }
             UiEvent::Timer(t) if t == "focus-filter" && self.open.is_none() => {
                 host::focus_input(FILTER)
             }
@@ -1624,6 +1714,15 @@ impl Plugin for Tasks {
                 self.reload();
             }
             HostEvent::PathChanged(_) => self.reload(),
+            HostEvent::WorkerMessage((name, message)) if name == scan::WORKER => {
+                self.scanned(&message);
+            }
+            HostEvent::WorkerError((name, error)) if name == scan::WORKER => {
+                host::log(&format!("[tasks] scanning in the worker failed: {error}"));
+                self.scanning = None;
+                self.rescan = false;
+                self.reload_now();
+            }
             // Perhaps another workspace, or this one got a project.
             HostEvent::ViewsChanged => {
                 self.sync_place();
@@ -1768,4 +1867,4 @@ impl Tasks {
     }
 }
 
-export_plugin!(Tasks);
+export_plugin!(Tasks, worker: scan::Scanner);
