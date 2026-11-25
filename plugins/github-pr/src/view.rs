@@ -4,7 +4,7 @@
 use hal_sdk::*;
 
 use crate::{
-    Loaded, Patch, PrState, Tab,
+    Loaded, Patch, PrState, PrUi, Tab,
     gh::{
         CheckState, DiffLine, Event, FileChange, InlineComment, Key, LineKind, Mergeable, Pr,
         State, Verdict,
@@ -47,7 +47,7 @@ fn loading(what: &str) -> El {
 
 // ---- The pull request -----------------------------------------------------------
 
-pub fn pr(view: &ViewInfo, key: &Key, st: &PrState, keys: &Keys) -> El {
+pub fn pr(view: &ViewInfo, key: &Key, st: &PrState, ui: &PrUi, keys: &Keys) -> El {
     let Some(pr) = &st.pr else {
         let head = div().px(PAD).pt(14.).child(
             text(format!("{} #{}", key.slug(), key.number)).text_sm().text_color("text-muted"),
@@ -57,17 +57,17 @@ pub fn pr(view: &ViewInfo, key: &Key, st: &PrState, keys: &Keys) -> El {
             None => loading("Reading the pull request…"),
         });
     };
-    let body = match st.tab {
-        Tab::Summary => summary(key, pr, st),
+    let body = match ui.tab {
+        Tab::Summary => summary(key, pr, ui),
         Tab::Timeline => timeline(key, pr, st),
-        Tab::Code => code(view, key, pr, st),
+        Tab::Code => code(view, key, pr, st, ui),
     };
     div()
         .size_full()
         .flex_col()
         .child(header(key, pr, st))
-        .child(tabs(pr, st))
-        .when(st.checks_open, |d| d.child(checks(pr)))
+        .child(tabs(pr, ui))
+        .when(ui.checks_open, |d| d.child(checks(pr)))
         .when_some(st.error.as_deref(), |d, error| {
             d.child(
                 div()
@@ -83,7 +83,7 @@ pub fn pr(view: &ViewInfo, key: &Key, st: &PrState, keys: &Keys) -> El {
             )
         })
         .child(div().flex_1().min_h_0().flex_col().child(body))
-        .child(hints(st.tab, keys))
+        .child(hints(ui.tab, keys))
 }
 
 fn header(key: &Key, pr: &Pr, st: &PrState) -> El {
@@ -241,9 +241,9 @@ fn avatar(login: &str) -> El {
         .child(initial)
 }
 
-fn tabs(pr: &Pr, st: &PrState) -> El {
+fn tabs(pr: &Pr, ui: &PrUi) -> El {
     let segments = Tab::ALL.iter().map(|(tab, label)| {
-        let on = *tab == st.tab;
+        let on = *tab == ui.tab;
         div()
             .px(12.)
             .py(4.)
@@ -267,7 +267,7 @@ fn tabs(pr: &Pr, st: &PrState) -> El {
         .border_color("border")
         .child(segmented)
         .child(div().flex_1())
-        .when_some(checks_summary(pr, st.checks_open), El::child)
+        .when_some(checks_summary(pr, ui.checks_open), El::child)
 }
 
 fn checks_summary(pr: &Pr, open: bool) -> Option<El> {
@@ -350,7 +350,7 @@ fn checks(pr: &Pr) -> El {
 
 // ---- Summary ------------------------------------------------------------------------
 
-fn summary(key: &Key, pr: &Pr, st: &PrState) -> El {
+fn summary(key: &Key, pr: &Pr, ui: &PrUi) -> El {
     let field = |label: &str, value: El| {
         div()
             .flex_row()
@@ -406,7 +406,7 @@ fn summary(key: &Key, pr: &Pr, st: &PrState) -> El {
         .hover(|s| s.text_color("text"))
         .on_click("description")
         .child("Description")
-        .child(icon(if st.body_folded { "chevron-right" } else { "chevron-down" }).size(12.));
+        .child(icon(if ui.body_folded { "chevron-right" } else { "chevron-down" }).size(12.));
     let body = if pr.body.trim().is_empty() {
         text("No description.").text_sm().text_color("text-faint")
     } else {
@@ -424,7 +424,7 @@ fn summary(key: &Key, pr: &Pr, st: &PrState) -> El {
         .child(field("Reviewers", reviewers).flex_none())
         .child(field("Labels", labels).flex_none())
         .child(description.flex_none())
-        .when(!st.body_folded, |d| d.child(div().flex_none().child(body)))
+        .when(!ui.body_folded, |d| d.child(div().flex_none().child(body)))
 }
 
 /// (icon, color, what it means) for a reviewer's verdict.
@@ -577,7 +577,7 @@ fn inline_comments(comments: &[InlineComment]) -> El {
 
 // ---- Code ---------------------------------------------------------------------------
 
-fn code(view: &ViewInfo, key: &Key, pr: &Pr, st: &PrState) -> El {
+fn code(view: &ViewInfo, key: &Key, pr: &Pr, st: &PrState, ui: &PrUi) -> El {
     let name = key.to_string();
     let files = match &st.files {
         None | Some(Loaded::Loading) => return loading("Listing the changed files…"),
@@ -588,7 +588,7 @@ fn code(view: &ViewInfo, key: &Key, pr: &Pr, st: &PrState) -> El {
         return message("No files changed.", None);
     }
     let rows: Vec<String> = (0..files.len())
-        .map(|ix| format!("{ix}:{}{}", st.files_rev, if ix == st.file { "*" } else { "" }))
+        .map(|ix| format!("{ix}:{}{}", st.files_rev, if ix == ui.file { "*" } else { "" }))
         .collect();
     let more = (pr.changed_files as usize > files.len()).then(|| {
         text(format!("GitHub lists {} of the {} files.", files.len(), pr.changed_files))
@@ -602,7 +602,7 @@ fn code(view: &ViewInfo, key: &Key, pr: &Pr, st: &PrState) -> El {
         .min_h_0()
         .child(div().flex_1().min_h_0().child(list(files_list(&name), rows, false)))
         .when_some(more, El::child);
-    let file = files.get(st.file);
+    let file = files.get(ui.file);
     let diff = || {
         diff_pane(
             file,
@@ -617,7 +617,7 @@ fn code(view: &ViewInfo, key: &Key, pr: &Pr, st: &PrState) -> El {
             .flex_row()
             .child(list_box.flex_none().w(FILES_W).border_r(1.).border_color("border"))
             .child(div().flex_1().min_w_0().flex_col().child(diff()))
-    } else if st.showing_diff {
+    } else if ui.showing_diff {
         div().flex_1().min_h_0().flex_col().child(diff())
     } else {
         list_box.flex_1()

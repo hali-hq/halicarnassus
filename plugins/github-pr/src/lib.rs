@@ -75,6 +75,14 @@ const FOCUS_STALE_SECS: u64 = 30;
 /// A listener that exits sooner than this after starting, however it exits,
 /// isn't started again: it would loop.
 const LISTEN_MIN_SECS: u64 = 10;
+/// A pull request shown again is read again in the background if its copy
+/// is older than this (it's shown meanwhile: stale while revalidating).
+const REVALIDATE_SECS: u64 = 5;
+/// Pull requests kept in memory once no pane shows them, and on disk (`kv`).
+const MEMORY_PRS: usize = 40;
+const STORED_PRS: usize = 20;
+/// `kv`: the newest stored pull requests' names, a line each.
+const PR_INDEX: &str = "pr-index";
 /// A read of the pull request that hasn't answered in this long is given up.
 const GIVE_UP_SECS: u64 = 60;
 /// Lines of one file's diff shown at most.
@@ -158,15 +166,7 @@ struct PrState {
     asked: bool,
     /// When it was last read (Unix seconds; 0: never).
     fetched: u64,
-    tab: Tab,
-    /// The description is folded.
-    body_folded: bool,
-    checks_open: bool,
     files: Option<Loaded<Vec<FileChange>>>,
-    /// The picked file, and whether its diff is shown (in a narrow pane,
-    /// instead of the list).
-    file: usize,
-    showing_diff: bool,
     /// By path, for the head commit read last.
     patches: HashMap<String, Loaded<Patch>>,
     /// Bumped when the files are read again, so the file list's rows are
@@ -184,7 +184,35 @@ struct PrState {
     no_events: bool,
     /// An event said it changed: read it once the burst settles.
     stale: bool,
+    /// A pane shows it, on screen or behind a tab (the catalog lists it).
+    in_panes: bool,
+    /// It was drawn since it last left the screen (cleared then, so being
+    /// shown again reads it again).
+    on_screen: bool,
+    /// When it was last drawn (Unix seconds): the oldest go first.
+    last_shown: u64,
 }
+
+/// How one pane shows the pull request it shows: its own, so two panes
+/// (in two workspaces, say) don't move together. Kept by the pane's slot
+/// (`pane-3`), which outlives its view while its workspace is off screen.
+#[derive(Default)]
+struct PrUi {
+    /// The pull request it's about; another one starts afresh.
+    name: String,
+    tab: Tab,
+    /// The description is folded.
+    body_folded: bool,
+    checks_open: bool,
+    /// The picked file, and whether its diff is shown (in a narrow pane,
+    /// instead of the list).
+    file: usize,
+    showing_diff: bool,
+}
+
+/// Panes' own state kept at most (lists' and pull requests' each); past
+/// it, those of panes not on screen go.
+const MAX_PANES: usize = 64;
 
 /// A `gh event listen` process following a pull request.
 struct Listener {
@@ -229,8 +257,15 @@ struct Prs {
     next: u64,
     /// A diff's rev → (pull request, path).
     revs: HashMap<u64, (String, String)>,
-    /// Views showing the list of pull requests (the launcher, or `/`).
-    asks: HashMap<u64, Ask>,
+    /// Panes' lists (by slot, see [`PrUi`]): kept while the pane shows a
+    /// pull request, so `/` comes back to the same tab and highlight.
+    asks: HashMap<String, Ask>,
+    /// Views showing a list now (the launcher, or `hal.github-pr:list`).
+    list_views: HashSet<u64>,
+    /// Each view's slot, the key of its pane's state.
+    view_slots: HashMap<u64, String>,
+    /// Panes' ways of showing a pull request (by slot).
+    pr_ui: HashMap<String, PrUi>,
     /// Running programs waits for the user to allow it.
     waiting: bool,
     keys: Option<Vec<(&'static str, Vec<String>)>>,
@@ -238,10 +273,6 @@ struct Prs {
     view: Option<(u64, Option<String>)>,
     /// Give the keyboard to the view of this pull request when it's next drawn.
     focus_next: Option<String>,
-    /// `/` asked for the list in place of this pull request: the list view
-    /// that's drawn new next takes it as where Esc goes back to, and the
-    /// keyboard.
-    to_list: Option<String>,
     /// The view keys claimed now: (a list has the keyboard, it has a pull
     /// request to go back to).
     list_keys: Option<(bool, bool)>,
@@ -295,12 +326,19 @@ impl Plugin for Prs {
 
     fn init(&mut self, previous: Option<String>) {
         self.load_scope();
-        // The tab each pull request showed, kept over a reload.
-        if let Some(json::Value::Object(tabs)) = previous.as_deref().and_then(json::Value::parse) {
-            for (name, tab) in tabs {
-                if let Some(tab) = tab.as_str().and_then(Tab::parse) {
-                    self.prs.insert(name, PrState { tab, ..PrState::default() });
-                }
+        // Each pane's tabs and repository, kept over a reload.
+        let panes = previous.as_deref().and_then(json::Value::parse);
+        let panes = panes.as_ref().and_then(|p| p.get("panes")).and_then(json::Value::as_object);
+        for (slot, pane) in panes.into_iter().flatten() {
+            let text = |k: &str| pane.get(k).and_then(json::Value::as_str).map(str::to_owned);
+            if let Some(name) = text("pr") {
+                let tab = text("tab").as_deref().and_then(Tab::parse).unwrap_or_default();
+                self.pr_ui.insert(slot.clone(), PrUi { name, tab, ..PrUi::default() });
+            }
+            let tab = text("list").as_deref().and_then(list::ListTab::parse);
+            if let Some(tab) = tab {
+                let scope = text("scope").filter(|s| gh::is_repo(s));
+                self.asks.insert(slot.clone(), Ask { tab, scope, ..Ask::default() });
             }
         }
         // Runs from before a reload: their answers would come to nobody.
@@ -317,16 +355,31 @@ impl Plugin for Prs {
             Interest::all(Topic::Plugins),
             Interest::all(Topic::Keybindings),
         ]);
-        self.publish();
+        // What the panes show, behind tabs too: the catalog names them.
+        self.forget_closed();
     }
 
     fn save_state(&self) -> Option<String> {
-        let tabs = self
-            .prs
-            .iter()
-            .map(|(name, st)| (name.clone(), json::Value::String(st.tab.name().to_owned())))
-            .collect();
-        Some(json::Value::Object(tabs).to_string())
+        use json::Value;
+        let mut panes: std::collections::BTreeMap<String, Value> = Default::default();
+        for (slot, ui) in &self.pr_ui {
+            let mut pane = std::collections::BTreeMap::new();
+            pane.insert("pr".to_owned(), Value::String(ui.name.clone()));
+            pane.insert("tab".to_owned(), Value::String(ui.tab.name().to_owned()));
+            panes.insert(slot.clone(), Value::Object(pane));
+        }
+        for (slot, ask) in &self.asks {
+            let pane =
+                panes.entry(slot.clone()).or_insert_with(|| Value::Object(Default::default()));
+            let Value::Object(pane) = pane else { continue };
+            pane.insert("list".to_owned(), Value::String(ask.tab.name().to_owned()));
+            if let Some(scope) = &ask.scope {
+                pane.insert("scope".to_owned(), Value::String(scope.clone()));
+            }
+        }
+        let mut state = std::collections::BTreeMap::new();
+        state.insert("panes".to_owned(), Value::Object(panes));
+        Some(Value::Object(state).to_string())
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -334,23 +387,34 @@ impl Plugin for Prs {
         let Some(shows) = Ref::of(view).and_then(|r| r.id_of(ID).map(str::to_owned)) else {
             return view::message("Nothing to show.", None);
         };
-        if shows == LAUNCHER && !self.asks.contains_key(&view.id) {
-            self.launch(view);
-        }
-        if shows == LIST && !self.asks.contains_key(&view.id) {
-            let folder = workspace::here().or_active_thread().folder();
-            // Just swapped in for a pull request by `/`: back to it, with
-            // the keyboard (after this frame: the pane it replaced is still
-            // going away in it, and a focus asked for now is lost with it).
-            let back = self.to_list.take();
-            if back.is_some() {
+        self.learn_slot(view.id);
+        if shows == LAUNCHER || shows == LIST {
+            self.list_views.insert(view.id);
+            let slot = self.slot(view.id);
+            let default_scope = self.scope.clone();
+            let ask = self
+                .asks
+                .entry(slot)
+                .or_insert_with(|| Ask { scope: default_scope, ..Ask::default() });
+            if ask.folder.is_none() {
+                ask.folder = workspace::here().or_active_thread().folder();
+            }
+            // Just swapped in for a pull request by `/`: the keyboard (after
+            // this frame: the pane it replaced is still going away in it,
+            // and a focus asked for now is lost with it).
+            if std::mem::take(&mut ask.focus_pending) {
                 focus_soon(view.id);
             }
-            self.asks.insert(view.id, Ask { folder, back, ..Ask::default() });
+            if shows == LAUNCHER && !ask.launched {
+                self.launch(view);
+            }
+        } else {
+            self.list_views.remove(&view.id);
         }
         self.sync_list_keys();
-        if let Some(ask) = self.asks.get(&view.id) {
-            let back = ask.back.clone();
+        if self.list_views.contains(&view.id) {
+            // A launcher has nowhere to go back to.
+            let back = (shows == LIST).then(|| self.ask(view.id)?.back.clone()).flatten();
             return self.render_list(view, back.as_deref());
         }
         let Some(key) = Key::parse(&shows) else {
@@ -376,23 +440,44 @@ impl Plugin for Prs {
             focus_soon(view.id);
         }
         if !self.prs.contains_key(&name) {
-            self.prs.insert(name.clone(), PrState::default());
+            self.prs.insert(name.clone(), stored_pr(&name));
+        }
+        let now = host::now();
+        let (revalidate, newly_in_panes) = match self.prs.get_mut(&name) {
+            Some(st) => {
+                st.last_shown = now;
+                let newly = !std::mem::replace(&mut st.on_screen, true);
+                // Shown again: the copy now, GitHub's answer when it comes.
+                // (An open one that has events re-reads anyway when its new
+                // listener attaches; this starts sooner, and covers the rest.)
+                let revalidate = newly
+                    && st.reading.is_none()
+                    && st.fetched > 0
+                    && now >= st.fetched + REVALIDATE_SECS;
+                (revalidate, !std::mem::replace(&mut st.in_panes, true))
+            }
+            None => (false, false),
+        };
+        if newly_in_panes {
+            self.publish();
+        }
+        if revalidate {
+            self.fetch(&key);
         }
         self.refresh_if_due(&key);
-        let Some(st) = self.prs.get(&name) else { return div() };
-        if st.tab == Tab::Code && st.files.is_none() && st.pr.is_some() {
+        let code = self.ui_mut(view.id, &name).tab == Tab::Code;
+        if code && self.prs.get(&name).is_some_and(|st| st.files.is_none() && st.pr.is_some()) {
             self.fetch_files(&key);
         }
-        if let Some(path) = self.picked_path(&name)
-            && self.prs.get(&name).is_some_and(|st| st.tab == Tab::Code)
-        {
+        if code && let Some(path) = self.picked_path(view.id, &name) {
             self.fetch_patch(&key, &path);
         }
         let Some(st) = self.prs.get(&name) else { return div() };
-        view::pr(view, &key, st, self.keys.as_deref().unwrap_or_default())
+        let Some(ui) = self.pr_ui.get(&self.slot(view.id)) else { return div() };
+        view::pr(view, &key, st, ui, self.keys.as_deref().unwrap_or_default())
     }
 
-    fn render_item(&mut self, _view: &ViewInfo, list: &str, key: &str) -> El {
+    fn render_item(&mut self, view: &ViewInfo, list: &str, key: &str) -> El {
         if let Some(name) = list.strip_prefix("timeline:") {
             let Some(pr) = self.prs.get(name).and_then(|st| st.pr.as_ref()) else {
                 return div();
@@ -407,8 +492,9 @@ impl Plugin for Prs {
         if let Some(name) = list.strip_prefix("files:") {
             let Some(st) = self.prs.get(name) else { return div() };
             let Some(Loaded::Ready(files)) = &st.files else { return div() };
+            let picked = self.pr_ui.get(&self.slot(view.id)).map_or(0, |ui| ui.file);
             let ix: usize = key.split(':').next().and_then(|i| i.parse().ok()).unwrap_or(0);
-            return files.get(ix).map_or_else(div, |f| view::file_row(f, ix, ix == st.file));
+            return files.get(ix).map_or_else(div, |f| view::file_row(f, ix, ix == picked));
         }
         let Some((rev, ix)) = key.split_once('#') else { return div() };
         let (Ok(rev), Ok(ix)) = (rev.parse::<u64>(), ix.parse::<usize>()) else { return div() };
@@ -421,6 +507,7 @@ impl Plugin for Prs {
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         if let Some(view) = view {
+            self.learn_slot(view.id);
             let shows =
                 Ref::of(view).and_then(|r| r.id_of(ID).and_then(Key::parse)).map(|k| k.to_string());
             self.view = Some((view.id, shows));
@@ -442,9 +529,11 @@ impl Plugin for Prs {
             UiEvent::Command(command) if command == "open" => {
                 // A launcher already on screen looks again.
                 let launcher = Ref::new(ID, LAUNCHER).as_string();
-                let views = host::views();
-                self.asks
-                    .retain(|id, _| !views.iter().any(|v| v.id == *id && v.reference == launcher));
+                for v in host::views().into_iter().filter(|v| v.reference == launcher) {
+                    if let Some(ask) = self.asks.get_mut(&v.slot) {
+                        ask.launched = false;
+                    }
+                }
                 host::open(&launcher, Placement::Auto);
             }
             UiEvent::Action(action) => self.action(&action),
@@ -480,7 +569,11 @@ impl Plugin for Prs {
                     st.no_events = false;
                 }
                 self.repo_folders.clear();
-                self.asks.clear();
+                for ask in self.asks.values_mut() {
+                    ask.launched = false;
+                    ask.looking = false;
+                    ask.resolving = false;
+                }
                 host::request_render();
             }
             HostEvent::KeybindingsChanged => {
@@ -531,6 +624,70 @@ fn focus_soon(view: u64) {
 /// What view `view` shows now.
 fn reference_of(view: u64) -> String {
     host::views().into_iter().find(|v| v.id == view).map(|v| v.reference).unwrap_or_default()
+}
+
+/// A pull request as stored the last time GitHub's answer changed
+/// (`kv`, `pr:<name>`: when, a line break, the answer), or nothing.
+fn stored_pr(name: &str) -> PrState {
+    let mut st = PrState::default();
+    let stored = host::kv_get(&format!("pr:{name}"));
+    if let Some((fetched, out)) = stored.as_deref().and_then(|s| s.split_once('\n'))
+        && let Ok(pr) = gh::parse_pr(out)
+    {
+        st.pr = Some(pr);
+        st.fetched = fetched.parse().unwrap_or(0);
+        st.timeline_rev = 1;
+    }
+    st
+}
+
+/// Store GitHub's answer `out` for `name` under `<prefix><name>` in `kv`
+/// (when, a line break, the answer), and put it first in the index kept
+/// under `index`, which holds `cap` of them: the ones that fall off go.
+/// With no `out` (the answer didn't change), only the index moves, and
+/// only if it isn't first already: `kv` copies the plugin's whole storage
+/// on every change.
+pub(crate) fn remember(prefix: &str, index: &str, cap: usize, name: &str, out: Option<&str>) {
+    let old = host::kv_get(index);
+    if out.is_none() && old.as_deref().and_then(|i| i.lines().next()) == Some(name) {
+        return;
+    }
+    if let Some(out) = out {
+        host::kv_set(&format!("{prefix}{name}"), Some(&format!("{}\n{out}", host::now())));
+    }
+    let (names, gone) = bump(old.as_deref(), name, cap);
+    for gone in gone {
+        host::kv_set(&format!("{prefix}{gone}"), None);
+    }
+    host::kv_set(index, Some(&names));
+}
+
+/// An index (a name a line) with `name` moved to the front and cut to
+/// `cap`, and the names cut off.
+fn bump(index: Option<&str>, name: &str, cap: usize) -> (String, Vec<String>) {
+    let mut names: Vec<&str> =
+        index.into_iter().flat_map(str::lines).filter(|l| !l.is_empty() && *l != name).collect();
+    names.insert(0, name);
+    let gone = names.split_off(cap.min(names.len())).into_iter().map(str::to_owned).collect();
+    (names.join("\n"), gone)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexes_keep_the_newest() {
+        assert_eq!(bump(None, "a", 2), ("a".to_owned(), vec![]));
+        assert_eq!(bump(Some("a\nb"), "b", 2), ("b\na".to_owned(), vec![]));
+        assert_eq!(bump(Some("a\nb"), "c", 2), ("c\na".to_owned(), vec!["b".to_owned()]));
+        // A cap lowered since: everything past it goes.
+        assert_eq!(
+            bump(Some("a\nb\nc"), "d", 2),
+            ("d\na".to_owned(), vec!["b".to_owned(), "c".to_owned()])
+        );
+        assert_eq!(bump(Some("\na\n"), "a", 3), ("a".to_owned(), vec![]));
+    }
 }
 
 /// Listener processes' ids start with this (other `gh` runs are `gh-…`).
@@ -749,7 +906,7 @@ impl Prs {
     /// A pane got the keyboard: read its pull request if it's a while since
     /// (comments send no event).
     fn focused(&mut self, view: u64) {
-        if self.asks.contains_key(&view) {
+        if self.list_views.contains(&view) {
             self.list_focused(view);
             return;
         }
@@ -822,10 +979,12 @@ impl Prs {
         st.patches.insert(path.to_owned(), state);
     }
 
-    fn picked_path(&self, name: &str) -> Option<String> {
+    /// The file view `view`'s pane picked in pull request `name`.
+    fn picked_path(&self, view: u64, name: &str) -> Option<String> {
         let st = self.prs.get(name)?;
         let Some(Loaded::Ready(files)) = &st.files else { return None };
-        files.get(st.file).map(|f| f.path.clone())
+        let file = self.pr_ui.get(&self.slot(view)).filter(|ui| ui.name == name)?.file;
+        files.get(file).map(|f| f.path.clone())
     }
 
     /// One of our processes exited: read what it said.
@@ -864,13 +1023,19 @@ impl Prs {
                         if st.pr.as_ref().is_some_and(|old| old.head_oid != pr.head_oid) {
                             // New commits: the files and patches read are out of date.
                             st.forget_files();
-                            st.showing_diff = false;
+                            for ui in self.pr_ui.values_mut().filter(|ui| ui.name == name) {
+                                ui.showing_diff = false;
+                            }
                         }
                         if st.pr.as_ref() != Some(&pr) || st.error.is_some() {
                             st.timeline_rev += 1;
                             st.pr = Some(pr);
                             st.error = None;
                             changed = true;
+                            remember("pr:", PR_INDEX, STORED_PRS, &name, Some(&out));
+                        } else {
+                            // The same answer: only say it was wanted lately.
+                            remember("pr:", PR_INDEX, STORED_PRS, &name, None);
                         }
                     }
                     Err(err) => {
@@ -896,7 +1061,10 @@ impl Prs {
                 st.files = Some(if ok {
                     match gh::parse_files(&out) {
                         Ok(files) => {
-                            st.file = st.file.min(files.len().saturating_sub(1));
+                            let last = files.len().saturating_sub(1);
+                            for ui in self.pr_ui.values_mut().filter(|ui| ui.name == name) {
+                                ui.file = ui.file.min(last);
+                            }
                             Loaded::Ready(files)
                         }
                         Err(err) => Loaded::Failed(err),
@@ -937,10 +1105,10 @@ impl Prs {
                     // meanwhile (or left the list): theirs wins.
                     (Some(_), Some((view, _)))
                         if branch
-                            && !self.asks.get(&view).is_some_and(|a| a.looking && !a.resolving) => {
-                    }
+                            && !(self.list_views.contains(&view)
+                                && self.ask(view).is_some_and(|a| a.looking && !a.resolving)) => {}
                     (Some(key), Some((view, shown))) => {
-                        self.asks.remove(&view);
+                        self.leave_list(view);
                         // The keyboard only if it's still in that pane: the
                         // user may have gone on while gh looked.
                         let keep = host::focused_view() == Some(view);
@@ -950,13 +1118,13 @@ impl Prs {
                     (Some(key), None) => self.open(&key, false),
                     // The branch has none: the list is what's wanted.
                     (None, Some((view, _))) if branch => {
-                        if let Some(ask) = self.asks.get_mut(&view) {
+                        if let Some(ask) = self.ask_mut(view) {
                             ask.looking = false;
                             ask.note = Some(fail(&out));
                         }
                     }
                     (None, Some((view, _))) => {
-                        if let Some(ask) = self.asks.get_mut(&view) {
+                        if let Some(ask) = self.ask_mut(view) {
                             ask.resolving = false;
                             ask.error = Some(fail(&out));
                             host::focus_input(&list::input_id(view));
@@ -998,16 +1166,22 @@ impl Prs {
     /// in the workspace you're in, else ask.
     fn launch(&mut self, view: &ViewInfo) {
         let folder = workspace::here().or_active_thread().folder();
-        let mut ask = Ask { folder: folder.clone(), ..Ask::default() };
+        let mut result = None;
         if let Some(dir) = &folder {
             let shown = Ref::of(view).map(|r| r.as_string()).unwrap_or_default();
             let job = Job::Resolve(Some((view.id, shown)), true);
-            match self.spawn(gh::resolve_args(None), dir, job) {
-                Ok(_) => ask.looking = true,
-                Err(err) => ask.error = Some(err),
+            result = Some(self.spawn(gh::resolve_args(None), dir, job));
+        }
+        if let Some(ask) = self.ask_mut(view.id) {
+            ask.launched = true;
+            ask.folder = folder;
+            ask.note = None;
+            match result {
+                Some(Ok(_)) => ask.looking = true,
+                Some(Err(err)) => ask.error = Some(err),
+                None => {}
             }
         }
-        self.asks.insert(view.id, ask);
         // The pane, not the box: the list's keys work at once; `/` searches.
         focus_soon(view.id);
     }
@@ -1019,23 +1193,23 @@ impl Prs {
         }
         // `gh` would read it as a flag.
         if which.starts_with('-') {
-            if let Some(ask) = self.asks.get_mut(&view.id) {
+            if let Some(ask) = self.ask_mut(view.id) {
                 ask.error = Some(NOT_A_PR.into());
             }
             return;
         }
-        if let Some(ask) = self.asks.get_mut(&view.id) {
+        if let Some(ask) = self.ask_mut(view.id) {
             ask.looking = false;
         }
         let shown = Ref::of(view).map(|r| r.as_string()).unwrap_or_default();
         if let Some(key) = Key::parse(which) {
-            self.asks.remove(&view.id);
+            self.leave_list(view.id);
             self.show_instead(&shown, &key, true);
             return;
         }
-        let Some(ask) = self.asks.get(&view.id) else { return };
+        let Some(ask) = self.ask(view.id) else { return };
         let Some(folder) = ask.folder.clone() else {
-            if let Some(ask) = self.asks.get_mut(&view.id) {
+            if let Some(ask) = self.ask_mut(view.id) {
                 ask.error = Some(
                     "There's no checkout here to look a number or branch up in: \
                      give a URL or owner/repo#123."
@@ -1049,7 +1223,7 @@ impl Prs {
             &folder,
             Job::Resolve(Some((view.id, shown)), false),
         );
-        if let Some(ask) = self.asks.get_mut(&view.id) {
+        if let Some(ask) = self.ask_mut(view.id) {
             match result {
                 Ok(_) => {
                     ask.resolving = true;
@@ -1063,10 +1237,64 @@ impl Prs {
     /// Esc in the list: back to the pull request `/` left there, if any.
     pub(crate) fn list_back(&mut self, view: u64) {
         let is_list = Ref::parse(&reference_of(view)).is_some_and(|r| r.id_of(ID) == Some(LIST));
-        let back = self.asks.get(&view).and_then(|a| a.back.as_deref()).and_then(Key::parse);
+        let back = self.ask(view).and_then(|a| a.back.as_deref()).and_then(Key::parse);
         let (true, Some(key)) = (is_list, back) else { return };
-        self.asks.remove(&view);
+        self.leave_list(view);
         self.show_instead(&Ref::new(ID, LIST).as_string(), &key, true);
+    }
+
+    /// The slot of view `view`'s pane: the key of its own state.
+    pub(crate) fn slot(&self, view: u64) -> String {
+        self.view_slots.get(&view).cloned().unwrap_or_else(|| format!("view-{view}"))
+    }
+
+    /// Find view `view`'s pane slot, the key of the pane's own state. A
+    /// view isn't in `host::views()` yet when it's first drawn: until it is,
+    /// its state goes under `view-<id>`, and moves to the slot once known.
+    fn learn_slot(&mut self, view: u64) {
+        if self.view_slots.contains_key(&view) {
+            return;
+        }
+        let Some(slot) = host::views().into_iter().find(|v| v.id == view).map(|v| v.slot) else {
+            return;
+        };
+        let interim = format!("view-{view}");
+        if let Some(ask) = self.asks.remove(&interim) {
+            self.asks.entry(slot.clone()).or_insert(ask);
+        }
+        if let Some(ui) = self.pr_ui.remove(&interim) {
+            self.pr_ui.entry(slot.clone()).or_insert(ui);
+        }
+        self.view_slots.insert(view, slot);
+    }
+
+    /// The list state of view `view`'s pane.
+    pub(crate) fn ask(&self, view: u64) -> Option<&Ask> {
+        self.asks.get(&self.slot(view))
+    }
+
+    pub(crate) fn ask_mut(&mut self, view: u64) -> Option<&mut Ask> {
+        let slot = self.slot(view);
+        self.asks.get_mut(&slot)
+    }
+
+    /// View `view` goes from its list to a pull request: lookups under way
+    /// for it no longer count. The pane's list (tab, highlight) stays.
+    pub(crate) fn leave_list(&mut self, view: u64) {
+        self.list_views.remove(&view);
+        if let Some(ask) = self.ask_mut(view) {
+            ask.looking = false;
+            ask.resolving = false;
+        }
+    }
+
+    /// How view `view`'s pane shows pull request `name` (afresh for another).
+    fn ui_mut(&mut self, view: u64, name: &str) -> &mut PrUi {
+        let ui = self.pr_ui.entry(self.slot(view)).or_default();
+        if ui.name != name {
+            *ui = PrUi { name: name.to_owned(), ..PrUi::default() };
+        }
+        ui
     }
 
     /// Stop following pull requests no pane shows any more, and stop
@@ -1074,22 +1302,66 @@ impl Prs {
     /// drawing one again starts it again.
     fn forget_closed(&mut self) {
         let views = host::views();
-        self.asks.retain(|id, _| views.iter().any(|v| v.id == *id));
-        self.redirected.retain(|id| views.iter().any(|v| v.id == *id));
-        let shown = shown_names(views.iter().map(|v| v.reference.as_str()));
-        for (name, st) in &mut self.prs {
-            if !shown.contains(name)
-                && let Some(listener) = st.listener.take()
-            {
-                process::kill(&listener.id);
-                process::forget(&listener.id);
-            }
+        for v in views.iter().filter(|v| v.plugin == ID) {
+            self.learn_slot(v.id);
         }
+        self.list_views.retain(|id| views.iter().any(|v| v.id == *id));
+        self.view_slots.retain(|id, _| views.iter().any(|v| v.id == *id));
+        self.redirected.retain(|id| views.iter().any(|v| v.id == *id));
+        // Panes' own state outlives their views (off-screen workspaces keep
+        // their panes); past MAX_PANES, those not on screen go.
+        let on_screen: HashSet<&str> = views.iter().map(|v| v.slot.as_str()).collect();
+        if self.asks.len() > MAX_PANES {
+            self.asks.retain(|slot, _| on_screen.contains(slot.as_str()));
+        }
+        if self.pr_ui.len() > MAX_PANES {
+            self.pr_ui.retain(|slot, _| on_screen.contains(slot.as_str()));
+        }
+        let shown = shown_names(views.iter().map(|v| v.reference.as_str()));
         let offscreen = host::offscreen();
         let behind = shown_names(offscreen.iter().map(String::as_str));
-        let before = self.prs.len();
-        self.prs.retain(|name, _| shown.contains(name) || behind.contains(name));
-        if self.prs.len() != before {
+        // Panes behind tabs aren't drawn, but the catalog names them (their
+        // tabs' titles): their pull requests' stored copies.
+        for name in shown.iter().chain(&behind) {
+            if !self.prs.contains_key(name) {
+                self.prs.insert(name.clone(), stored_pr(name));
+            }
+        }
+        let mut panes_changed = self.published.is_none();
+        for (name, st) in &mut self.prs {
+            if !shown.contains(name) {
+                st.on_screen = false;
+                // An event for it then waits for it to be shown again (and
+                // read then anyway).
+                st.stale = false;
+                if let Some(listener) = st.listener.take() {
+                    process::kill(&listener.id);
+                    process::forget(&listener.id);
+                }
+            }
+            let in_panes = shown.contains(name) || behind.contains(name);
+            if !in_panes && st.in_panes {
+                // Closed: keep what shows it at once, not its diffs.
+                st.forget_files();
+            }
+            panes_changed |= in_panes != std::mem::replace(&mut st.in_panes, in_panes);
+        }
+        // Closed ones stay, for showing at once when opened again: the
+        // MEMORY_PRS shown most lately.
+        if self.prs.len() > MEMORY_PRS {
+            let mut ages: Vec<(u64, String)> = self
+                .prs
+                .iter()
+                .filter(|(_, st)| !st.in_panes)
+                .map(|(name, st)| (st.last_shown, name.clone()))
+                .collect();
+            ages.sort();
+            let extra = self.prs.len() - MEMORY_PRS;
+            for (_, name) in ages.into_iter().take(extra) {
+                self.prs.remove(&name);
+            }
+        }
+        if panes_changed {
             self.publish();
         }
         self.sync_list_keys();
@@ -1100,6 +1372,7 @@ impl Prs {
         let mut open: Vec<(String, String)> = self
             .prs
             .iter()
+            .filter(|(_, st)| st.in_panes)
             .map(|(name, st)| {
                 (name.clone(), st.pr.as_ref().map(|p| p.title.clone()).unwrap_or_default())
             })
@@ -1165,8 +1438,12 @@ impl Prs {
     /// scroll a pull request. The host keeps one claim for all our views.
     fn sync_list_keys(&mut self) {
         let Some(keys) = &self.keys else { return };
-        let focused = host::focused_view().and_then(|v| self.asks.get(&v));
-        let now = (focused.is_some(), focused.is_some_and(|a| a.back.is_some()));
+        let focused = host::focused_view().filter(|v| self.list_views.contains(v));
+        let back = focused.is_some_and(|v| {
+            let list = Ref::parse(&reference_of(v)).is_some_and(|r| r.id_of(ID) == Some(LIST));
+            list && self.ask(v).is_some_and(|a| a.back.is_some())
+        });
+        let now = (focused.is_some(), back);
         if self.list_keys == Some(now) {
             return;
         }
@@ -1190,7 +1467,7 @@ impl Prs {
             return;
         };
         if let Some((view, _)) = self.view
-            && self.asks.contains_key(&view)
+            && self.list_views.contains(&view)
         {
             self.list_key(view, name);
             return;
@@ -1217,14 +1494,21 @@ impl Prs {
         }
         if verb == "other" {
             let Some((view_id, name)) = self.view.clone() else { return };
-            if self.asks.contains_key(&view_id) {
+            if self.list_views.contains(&view_id) {
                 // In the list already: search.
                 host::focus_input(&list::input_id(view_id));
                 return;
             }
-            // From a pull request: the list in its place, Esc comes back.
+            // From a pull request: the pane's list in its place, Esc comes
+            // back, and the list takes the keyboard.
             let Some(name) = name else { return };
-            self.to_list = Some(name);
+            let default_scope = self.scope.clone();
+            let ask = self
+                .asks
+                .entry(self.slot(view_id))
+                .or_insert_with(|| Ask { scope: default_scope, ..Ask::default() });
+            ask.back = Some(name);
+            ask.focus_pending = true;
             let list = Ref::new(ID, LIST).as_string();
             host::call_plugin("hal.layouts", "show-instead", &[reference_of(view_id), list]);
             return;
@@ -1238,30 +1522,38 @@ impl Prs {
         if matches!(verb, "list-tab" | "list-pick" | "scope" | "scope-set" | "list-refresh") {
             // Only in a list (`s` is a key in a pull request's view too).
             if let Some((view_id, _)) = self.view
-                && self.asks.contains_key(&view_id)
+                && self.list_views.contains(&view_id)
             {
                 self.list_action(view_id, verb, arg);
             }
             return;
         }
         let Some(key) = self.current() else { return };
+        let Some((view_id, _)) = self.view else { return };
         let name = key.to_string();
-        let Some(st) = self.prs.get_mut(&name) else { return };
+        if verb == "refresh" {
+            let Some(st) = self.prs.get_mut(&name) else { return };
+            st.forget_files();
+            if st.reading.is_none() {
+                st.asked = true;
+                self.fetch(&key);
+            }
+            host::request_render();
+            return;
+        }
+        let files = match self.prs.get(&name).map(|st| &st.files) {
+            Some(Some(Loaded::Ready(files))) => files.len(),
+            _ => 0,
+        };
+        let ui = self.ui_mut(view_id, &name);
         match verb {
             "tab" => {
                 if let Some(tab) = Tab::parse(arg) {
-                    st.tab = tab;
+                    ui.tab = tab;
                 }
             }
-            "checks" => st.checks_open = !st.checks_open,
-            "description" => st.body_folded = !st.body_folded,
-            "refresh" => {
-                st.forget_files();
-                if st.reading.is_none() {
-                    st.asked = true;
-                    self.fetch(&key);
-                }
-            }
+            "checks" => ui.checks_open = !ui.checks_open,
+            "description" => ui.body_folded = !ui.body_folded,
             "web" => host::open_url(&key.url()),
             "copy-checkout" => {
                 host::copy_to_clipboard(&format!(
@@ -1272,24 +1564,23 @@ impl Prs {
             }
             "file" => {
                 if let Ok(ix) = arg.parse() {
-                    st.tab = Tab::Code;
-                    st.file = ix;
-                    st.showing_diff = true;
+                    ui.tab = Tab::Code;
+                    ui.file = ix;
+                    ui.showing_diff = true;
                 }
             }
             "step" => {
-                let Some(Loaded::Ready(files)) = &st.files else { return };
-                if st.tab != Tab::Code || files.is_empty() {
+                if ui.tab != Tab::Code || files == 0 {
                     return;
                 }
                 let step: isize = arg.parse().unwrap_or(1);
-                st.file = st.file.saturating_add_signed(step).min(files.len() - 1);
-                host::scroll_to_child(&view::files_list(&name), st.file as u32);
+                ui.file = ui.file.saturating_add_signed(step).min(files - 1);
+                host::scroll_to_child(&view::files_list(&name), ui.file as u32);
             }
-            "show-file" if st.tab == Tab::Code => {
-                st.showing_diff = true;
+            "show-file" if ui.tab == Tab::Code => {
+                ui.showing_diff = true;
             }
-            "back" => st.showing_diff = false,
+            "back" => ui.showing_diff = false,
             _ => return,
         }
         host::request_render();

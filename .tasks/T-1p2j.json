@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795647567,
+  "description": "Raised by the user on 2026-11-25: two panes of the same plugin (e.g. in two workspaces) shouldn't share their UI state, and switching workspaces shouldn't reset a pane.\n\nWhat the GitHub PR plugin does now (plugins/github-pr, `PrUi` and `Ask` keyed by slot): keep each pane's own state (tab, selection, scroll, filters, scope) keyed by its **slot** (`view-entry.slot`, e.g. `pane-3`), not its view id. A view id goes away while its workspace is off screen; the slot outlives it. A view isn't in `host::views()` yet on its first render, so learn the slot on a later render, event or `ViewsChanged`, and move anything stored meanwhile. Shared data (caches) stays plugin-wide.\n\nTo do: go through the built-ins that can show in several panes (git-history, changes pane, files, viewer, browser, terminal, usage, task-manager, tasks…), find state that's plugin-wide or per view id but should be per pane, and move it. Consider an SDK helper (`hal_sdk::panes`: slot lookup with that first-render fallback, and a per-slot map with pruning) so plugins don't each reinvent it.",
+  "id": "T-1p2j",
+  "labels": [
+    "plugins"
+  ],
+  "priority": 3,
+  "size": "l",
+  "status": "todo",
+  "title": "Per-pane state in every plugin that can show in more than one pane",
+  "updated": 1795647567
+}

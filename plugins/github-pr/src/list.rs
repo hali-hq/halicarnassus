@@ -5,14 +5,20 @@
 //! `kv`). A box on top opens one by URL, `owner/repo#123`, or a number or
 //! branch; with the picker open, an `owner/repo` there picks it.
 //!
-//! A list is read when it's first shown, when its pane gets the keyboard
-//! and it's [`STALE_SECS`] old, and on `r`. No timer: a list isn't watched.
+//! A list shows its stored copy at once (`kv`), and is read again in the
+//! background when it's drawn or its pane gets the keyboard and it's
+//! [`STALE_SECS`] old, and on `r`. No timer: a list isn't watched. Each
+//! pane has its own list: tab, highlight, repository.
 
 use super::*;
 
 /// A list on screen is read again when its pane gets the keyboard and it's
 /// older than this.
-pub(crate) const STALE_SECS: u64 = 60;
+pub(crate) const STALE_SECS: u64 = 20;
+/// Lists stored (`kv`, `list:<search>`), the newest.
+const STORED_LISTS: usize = 12;
+/// `kv`: the stored lists' searches, newest first, a line each.
+const LIST_INDEX: &str = "list-index";
 /// Repositories remembered for the picker.
 const MAX_SCOPES: usize = 8;
 const SCOPE_KEY: &str = "scope";
@@ -29,7 +35,7 @@ pub(crate) enum ListTab {
 impl ListTab {
     const ALL: [ListTab; 3] = [ListTab::Mine, ListTab::Review, ListTab::Open];
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             ListTab::Mine => "mine",
             ListTab::Review => "review",
@@ -45,7 +51,7 @@ impl ListTab {
         }
     }
 
-    fn parse(s: &str) -> Option<ListTab> {
+    pub(crate) fn parse(s: &str) -> Option<ListTab> {
         ListTab::ALL.into_iter().find(|t| t.name() == s)
     }
 }
@@ -94,8 +100,14 @@ pub(crate) struct Ask {
     /// The folder numbers and branches are looked up in.
     pub folder: Option<String>,
     pub tab: ListTab,
+    /// The repository this pane's list searches (`None`: all of GitHub).
+    pub scope: Option<String>,
     /// The pull request `/` left for this list, which Esc goes back to.
     pub back: Option<String>,
+    /// `/` just swapped it in: it takes the keyboard when drawn.
+    pub focus_pending: bool,
+    /// A launcher here looked for its branch's pull request already.
+    pub launched: bool,
     pub selected: usize,
     /// The repository picker is open.
     pub picking: bool,
@@ -118,8 +130,9 @@ impl Prs {
             .unwrap_or_default();
     }
 
-    /// Search `scope` (`None`: all of GitHub) from now on, in every list.
-    fn set_scope(&mut self, scope: Option<String>) {
+    /// Search `scope` (`None`: all of GitHub) in view `view`'s pane, and in
+    /// panes that open a list from now on.
+    fn set_scope(&mut self, view: u64, scope: Option<String>) {
         match &scope {
             Some(repo) => {
                 host::kv_set(SCOPE_KEY, Some(repo));
@@ -130,8 +143,9 @@ impl Prs {
             }
             None => host::kv_set(SCOPE_KEY, None),
         }
-        self.scope = scope;
-        for ask in self.asks.values_mut() {
+        self.scope.clone_from(&scope);
+        if let Some(ask) = self.ask_mut(view) {
+            ask.scope = scope;
             ask.selected = 0;
             ask.picking = false;
         }
@@ -140,14 +154,14 @@ impl Prs {
 
     /// The search a list view shows now.
     fn query_of(&self, view: u64) -> Option<String> {
-        let tab = self.asks.get(&view)?.tab;
-        search_query(tab, self.scope.as_deref())
+        let ask = self.ask(view)?;
+        search_query(ask.tab, ask.scope.as_deref())
     }
 
     /// Read a list: never read, or `force`d.
     fn fetch_list(&mut self, query: &str, force: bool) {
         let now = host::now();
-        let list = self.lists.entry(query.to_owned()).or_default();
+        let list = self.lists.entry(query.to_owned()).or_insert_with(|| stored_list(query));
         if let Some((id, started)) = list.reading.clone() {
             if now < started + GIVE_UP_SECS {
                 self.tick_at(started + GIVE_UP_SECS);
@@ -191,6 +205,8 @@ impl Prs {
         list.fetched = host::now();
         match gh::parse_search(out) {
             Ok((rows, total)) if ok => {
+                let changed = list.rows != rows || list.total != total;
+                remember("list:", LIST_INDEX, STORED_LISTS, query, changed.then_some(out));
                 list.rows = rows;
                 list.total = total;
                 list.error = None;
@@ -206,9 +222,8 @@ impl Prs {
             }
         }
         let last = list.rows.len().saturating_sub(1);
-        let scope = self.scope.as_deref();
         for ask in self.asks.values_mut() {
-            if search_query(ask.tab, scope).as_deref() == Some(query) {
+            if search_query(ask.tab, ask.scope.as_deref()).as_deref() == Some(query) {
                 ask.selected = ask.selected.min(last);
             }
         }
@@ -244,7 +259,7 @@ impl Prs {
             self.fetch_list(&query, false);
         }
         // The workspace's repository, offered first in the picker.
-        let folder = self.asks.get(&view.id).and_then(|a| a.folder.clone());
+        let folder = self.ask(view.id).and_then(|a| a.folder.clone());
         if let Some(folder) = folder
             && !self.waiting
             && !self.repo_folders.contains(&folder)
@@ -256,12 +271,12 @@ impl Prs {
                 Err(err) => host::log(&format!("can't tell {folder}'s repository: {err}")),
             }
         }
-        let Some(ask) = self.asks.get(&view.id) else { return div() };
-        let query = search_query(ask.tab, self.scope.as_deref());
+        let Some(ask) = self.ask(view.id) else { return div() };
+        let query = search_query(ask.tab, ask.scope.as_deref());
         let list = query.as_ref().and_then(|q| self.lists.get(q));
         let keys = self.keys.as_deref().unwrap_or_default();
         let place =
-            Place { scope: self.scope.as_deref(), scopes: &self.scopes, waiting: self.waiting };
+            Place { scope: ask.scope.as_deref(), scopes: &self.scopes, waiting: self.waiting };
         draw(view.id, ask, list, &place, showing, keys)
     }
 
@@ -269,7 +284,7 @@ impl Prs {
     pub(crate) fn list_action(&mut self, view: u64, verb: &str, arg: &str) {
         match verb {
             "list-tab" => {
-                if let Some(ask) = self.asks.get_mut(&view)
+                if let Some(ask) = self.ask_mut(view)
                     && let Some(tab) = ListTab::parse(arg)
                 {
                     ask.tab = tab;
@@ -277,19 +292,19 @@ impl Prs {
                 }
             }
             "list-pick" => {
-                if let Some(ask) = self.asks.get_mut(&view) {
+                if let Some(ask) = self.ask_mut(view) {
                     ask.selected = arg.parse().unwrap_or(0);
                 }
                 self.open_selected(view, false);
                 return;
             }
             "scope" => {
-                if let Some(ask) = self.asks.get_mut(&view) {
+                if let Some(ask) = self.ask_mut(view) {
                     ask.picking = !ask.picking;
                 }
             }
             "scope-set" => {
-                self.set_scope(Some(arg.to_owned()).filter(|a| gh::is_repo(a)));
+                self.set_scope(view, Some(arg.to_owned()).filter(|a| gh::is_repo(a)));
                 return;
             }
             "list-refresh" => {
@@ -323,7 +338,7 @@ impl Prs {
     /// Move the highlight.
     fn step(&mut self, view: u64, by: isize) {
         let len = self.query_of(view).and_then(|q| self.lists.get(&q)).map_or(0, |l| l.rows.len());
-        let Some(ask) = self.asks.get_mut(&view) else { return };
+        let Some(ask) = self.ask_mut(view) else { return };
         if len == 0 {
             return;
         }
@@ -334,7 +349,7 @@ impl Prs {
 
     /// Open the highlighted pull request here, or (`web`) on GitHub.
     fn open_selected(&mut self, view: u64, web: bool) {
-        let Some(ask) = self.asks.get(&view) else { return };
+        let Some(ask) = self.ask(view) else { return };
         let selected = ask.selected;
         let row = self.query_of(view).and_then(|q| self.lists.get(&q)?.rows.get(selected).cloned());
         let Some(row) = row else { return };
@@ -343,7 +358,7 @@ impl Prs {
             return;
         }
         let shown = reference_of(view);
-        self.asks.remove(&view);
+        self.leave_list(view);
         self.show_instead(&shown, &row.key, true);
     }
 
@@ -354,18 +369,19 @@ impl Prs {
             "down" => self.step(view.id, 1),
             "up" => self.step(view.id, -1),
             "enter" if text.is_empty() => self.open_selected(view.id, false),
-            "enter" if self.asks.get(&view.id).is_some_and(|a| a.picking) && gh::is_repo(text) => {
+            "enter" if self.ask(view.id).is_some_and(|a| a.picking) && gh::is_repo(text) => {
                 host::set_input_text(&input_id(view.id), "");
-                self.set_scope(Some(text.to_owned()));
+                self.set_scope(view.id, Some(text.to_owned()));
             }
             "enter" => {
                 // A number, in a repository picked: no need to ask gh.
-                let scoped = self.scope.as_ref().filter(|_| text.parse::<u64>().is_ok());
+                let scope = self.ask(view.id).and_then(|a| a.scope.clone());
+                let scoped = scope.filter(|_| text.parse::<u64>().is_ok());
                 let which = scoped.map_or_else(|| text.to_owned(), |repo| format!("{repo}#{text}"));
                 self.ask_for(view, &which);
             }
             "escape" if !text.is_empty() => host::set_input_text(&input_id(view.id), ""),
-            "escape" if self.asks.get(&view.id).is_some_and(|a| a.picking) => {
+            "escape" if self.ask(view.id).is_some_and(|a| a.picking) => {
                 self.list_action(view.id, "scope", "");
             }
             // Out of the box: the list's keys (j/k, 1 2 3, s, Esc) work.
@@ -373,6 +389,17 @@ impl Prs {
             _ => {}
         }
     }
+}
+
+/// A list as stored the last time GitHub's answer changed (`kv`,
+/// `list:<search>`: when, a line break, the answer), or an empty one.
+fn stored_list(query: &str) -> List {
+    let stored = host::kv_get(&format!("list:{query}"));
+    let parsed = stored.as_deref().and_then(|s| s.split_once('\n')).and_then(|(when, out)| {
+        let (rows, total) = gh::parse_search(out).ok()?;
+        Some(List { rows, total, fetched: when.parse().unwrap_or(0), ..List::default() })
+    });
+    parsed.unwrap_or_default()
 }
 
 // ---- Drawing ------------------------------------------------------------------------
