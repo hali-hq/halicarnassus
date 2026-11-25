@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795571285,
+  "description": "`src/textfiles.rs` checks each file open in the viewer for growth or replacement every 500 ms (`WATCH_EVERY`), on a thread per file that wakes every 100 ms (`WATCH_TICK`) just to see whether the file was closed. Move it onto the app's file watcher (`src/watcher.rs`, `Scope::Path` on the file), as T-n1kp did for the plugin folders: no wake-ups while nothing changes, and a closed file costs nothing. Keep what the poll decides today (grew: index the new part; shrank or replaced: reopen) and how fast a tailed log shows new lines. Measure idle wake-ups and CPU with a file open before and after.",
+  "id": "T-abv7",
+  "labels": [
+    "performance"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Open text files: follow them with the file watcher, not a 500 ms poll",
+  "updated": 1795571285
+}

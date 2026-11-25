@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795571289,
+  "description": "The built-in plugins call `host::set_timer` in about 66 places. Some may still be recurring ticks that wake a plugin (and maybe redraw) while nothing changes, as Changes' 10 s rescan did before T-80xj. Count timer events and redraws per plugin on an idle test instance (`HAL_FLOAT=1`, `HAL_TRACE_EPOCH=1`, the layouts people use: Files, Changes, Git history, Tasks, Task manager, Usage, Terminal…), list each recurring timer with why it exists, and replace the ones that poll for something an event already says (`files-changed`, `git-changed`, `path-changed`, host events) or that redraw text that hasn't changed. Leave legitimate ones (a countdown on screen, settle/debounce timers) but make sure they stop when nothing is shown. Put the before/after numbers in the history entry.",
+  "id": "T-g4au",
+  "labels": [
+    "performance"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Audit the built-in plugins' timers: no recurring wake-ups while idle",
+  "updated": 1795571289
+}
