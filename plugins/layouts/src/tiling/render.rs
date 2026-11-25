@@ -268,7 +268,8 @@ impl Tiling {
     }
 
     /// A pane's tabs: click one to show it, right-click for its menu (its
-    /// name), middle-click to close it, drag to reorder, drop something on the strip for a new tab.
+    /// name), middle-click to close it, drag to reorder, drop something on the strip (or the header
+    /// under it) for a new tab.
     /// Each says what's going on in it.
     pub(super) fn tab_strip(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
         let id = pane.id;
@@ -558,6 +559,10 @@ impl Tiling {
                 .child(row),
         };
         row.when(whole, |d| d.draggable(action("pane", id)))
+            // A thread (or anything) dropped on the header joins the pane as
+            // a tab, as on a strip; without a strip, the header is where to
+            // aim. Below it, the pane's own target replaces or splits.
+            .reference_drop_target(action("tab-strip", id))
     }
 
     pub(super) fn tools(&self, pane: &Pane, cx: &Ctx) -> El {

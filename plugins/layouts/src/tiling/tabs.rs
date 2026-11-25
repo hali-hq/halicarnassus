@@ -135,8 +135,10 @@ impl Tiling {
         Ok(pane)
     }
 
-    /// A reference dropped on `pane`'s tab strip: a new tab showing it, at
-    /// strip place `ix` (the end if none).
+    /// A reference dropped on `pane`'s tab strip, or its header when it has
+    /// no strip: a new tab showing it, at strip place `ix` (the end if none).
+    /// A tab that shows it already comes to the front instead, and a pane
+    /// that shows nothing yet just shows it.
     pub(super) fn drop_tab(&mut self, pane: u32, reference: &str, ix: Option<usize>) -> bool {
         if Ref::parse(reference).is_none() {
             return false;
@@ -146,12 +148,28 @@ impl Tiling {
         {
             return changed;
         }
-        let Some(p) = self.root.pane_mut(pane) else { return false };
-        p.add_tab(reference);
-        let to = ix.unwrap_or(usize::MAX).min(p.tab_count() - 1);
-        p.move_tab(p.current_tab(), to);
+        if !self.put_dropped(pane, reference, ix) {
+            return false;
+        }
         self.focus(pane);
         self.after_tab_change(pane, reference);
+        true
+    }
+
+    /// [`Tiling::drop_tab`]'s change to the tree, without the host calls.
+    pub(super) fn put_dropped(&mut self, pane: u32, reference: &str, ix: Option<usize>) -> bool {
+        let Some(p) = self.root.pane_mut(pane) else { return false };
+        match p.tab_showing(reference) {
+            Some(at) => {
+                p.switch_tab(at);
+            }
+            None if p.show.is_empty() || is_launcher(&p.show) => p.navigate(reference),
+            None => {
+                p.add_tab(reference);
+                let to = ix.unwrap_or(usize::MAX).min(p.tab_count() - 1);
+                p.move_tab(p.current_tab(), to);
+            }
+        }
         true
     }
 

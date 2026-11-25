@@ -170,3 +170,26 @@ fn a_tab_menu_follows_its_tab_and_renames_it() {
     t.tab_menu = Some(TabMenu { pane: 3, ix: 1, show: "b".into(), picked: None });
     assert_eq!(t.tab_menu_target(), None);
 }
+
+#[test]
+fn a_thread_dropped_on_a_header_joins_the_pane_as_a_tab() {
+    let mut t = Tiling::default();
+    *t.root.pane_mut(3).unwrap() = conv(3);
+    // On a one-tab pane's header (no strip): a second tab, shown.
+    assert!(t.put_dropped(3, "thread:b", None));
+    let p = t.root.pane(3).unwrap();
+    assert_eq!((p.tab_shows(), p.current_tab()), (vec!["thread:t3", "thread:b"], 1));
+    // On a strip's first tab: before it.
+    assert!(t.put_dropped(3, "thread:c", Some(0)));
+    let p = t.root.pane(3).unwrap();
+    assert_eq!((p.tab_shows(), p.current_tab()), (vec!["thread:c", "thread:t3", "thread:b"], 0));
+    // Dropped again: no second copy, its tab comes to the front.
+    assert!(t.put_dropped(3, "thread:b", None));
+    let p = t.root.pane(3).unwrap();
+    assert_eq!((p.tab_count(), p.current_tab()), (3, 2));
+    // A pane that shows nothing yet just shows it.
+    *t.root.pane_mut(3).unwrap() = Pane::new(3, "");
+    assert!(t.put_dropped(3, "thread:d", None));
+    assert_eq!(t.root.pane(3).unwrap().tab_shows(), ["thread:d"]);
+    assert!(!t.put_dropped(99, "thread:d", None), "no such pane");
+}
