@@ -770,6 +770,12 @@ interface types {
         /// to this one to skip plain file edits. A folder the host can't
         /// watch (the home folder, `/`) never says it.
         git-changed(string),
+        /// A file you opened with `file-open` changed: it grew and the new
+        /// lines are indexed, it was read again from the start (replaced or
+        /// truncated), or indexing finished or failed. Carries the handle;
+        /// `file` says what it is now. From the OS's file events, so redraw
+        /// on this rather than polling `file`.
+        file-changed(u32),
     }
 
     /// See `host-event::thread-input`.
@@ -1671,7 +1677,7 @@ interface types {
         /// Bytes so far. The host watches the file: when it grows, the new
         /// lines are indexed (and a finished search carries on over them);
         /// when it shrinks or the path names another file, it's read again
-        /// from the start.
+        /// from the start. Either way you get `file-changed`.
         size: u64,
         /// Lines found so far (a last line without a line break counts once
         /// indexing is done).

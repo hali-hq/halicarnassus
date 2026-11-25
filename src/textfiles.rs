@@ -11,10 +11,16 @@
 //! map turns the next access into SIGBUS, which would take the app down. With
 //! `pread` it's a short read we report as an error.
 //!
-//! Once indexed, the same thread keeps watching the file. If it grows (a
-//! log being written), the new bytes are indexed and a finished search
-//! carries on over them. If it shrinks, or the path now names another file
-//! (a log rotated into place), it's opened again from the start.
+//! Once indexed, the same thread keeps following the file. It sleeps until
+//! the app's file watcher ([`crate::watcher`]) says the path changed
+//! ([`follow`] sets that up for files plugins open), then looks: if the file
+//! grew (a log being written), the new bytes are indexed and a finished
+//! search carries on over them; if it shrank, or the path now names another
+//! file (a log rotated into place), it's opened again from the start. While
+//! it keeps growing it looks again every [`SETTLE`] too, since the watcher
+//! hands over a steady stream of writes only once a second. Nothing wakes
+//! while the file doesn't change. After each change, [`TextFile::next_change`]
+//! tells whoever waits (the native view), and the plugin gets `file-changed`.
 //!
 //! Searching (`file-find`) is another background thread per file: it reads
 //! the file in chunks, finds the query with `memchr::memmem` and counts line
@@ -31,14 +37,21 @@ use std::{
     io,
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Condvar, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use crate::plugins::runtime::{Effect, HostState, t};
+use futures::channel::oneshot;
+use gpui::App;
+
+use crate::{
+    plugins::runtime::{Effect, HostState, t},
+    watcher::{self, Scope},
+};
 
 /// The capability plugins ask for in their manifest.
 pub const CAPABILITY: &str = "read-files";
@@ -61,10 +74,10 @@ const FIND_CHUNK: usize = 4 << 20;
 pub const MAX_FIND_LINES: usize = 1_000_000;
 /// The longest query searched for.
 const MAX_QUERY: usize = 1 << 10;
-/// How often an indexed file is checked for growth or replacement.
-const WATCH_EVERY: Duration = Duration::from_millis(500);
-/// How often the watch looks whether the file was closed.
-const WATCH_TICK: Duration = Duration::from_millis(100);
+/// While a file keeps changing, it's looked at again this soon, without
+/// waiting for the watcher (which hands over a steady stream of writes once
+/// a second); a tailed log shows new lines at least this often.
+const SETTLE: Duration = Duration::from_millis(500);
 
 // ---- One file ------------------------------------------------------------------------
 
@@ -77,6 +90,15 @@ pub struct TextFile {
     binary: bool,
     index: Mutex<Index>,
     cancel: AtomicBool,
+    /// Set (and `woken` signalled) when the path may have changed, or the
+    /// file was closed: the index thread looks then.
+    wake: Mutex<bool>,
+    woken: Condvar,
+    /// Told once after the next change (see [`TextFile::next_change`]);
+    /// dropped when the file is closed.
+    waiters: Mutex<Vec<oneshot::Sender<()>>>,
+    /// Bumped (under the `waiters` lock) at each change waiters are told of.
+    version: AtomicU64,
     cache: Mutex<BlockCache>,
     /// The last search, if any.
     find: Mutex<Option<Arc<Find>>>,
@@ -196,6 +218,10 @@ impl TextFile {
             binary,
             index: Mutex::new(Index { checkpoints: vec![0], ..Index::default() }),
             cancel: AtomicBool::new(false),
+            wake: Mutex::new(false),
+            woken: Condvar::new(),
+            waiters: Mutex::new(Vec::new()),
+            version: AtomicU64::new(0),
             cache: Mutex::new(BlockCache::default()),
             find: Mutex::new(None),
             generation: AtomicU64::new(0),
@@ -246,10 +272,81 @@ impl TextFile {
 
     /// Stop indexing and searching (the file was closed).
     fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        {
+            // Under the lock `next_change` checks it in, so no waiter is
+            // added after the rest are let go.
+            let mut waiters = self.waiters.lock().unwrap();
+            self.cancel.store(true, Ordering::Relaxed);
+            waiters.clear();
+        }
+        self.wake();
         let find = self.find.lock().unwrap().take();
         if let Some(find) = find {
             find.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The path may have changed: have the index thread look.
+    pub fn wake(&self) {
+        *self.wake.lock().unwrap() = true;
+        self.woken.notify_one();
+    }
+
+    /// Sleep until [`TextFile::wake`], or `timeout` if there is one; false
+    /// once the file is closed.
+    fn wait(&self, timeout: Option<Duration>) -> bool {
+        let deadline = timeout.map(|t| Instant::now() + t);
+        let mut woken = self.wake.lock().unwrap();
+        while !*woken {
+            match deadline {
+                None => woken = self.woken.wait(woken).unwrap(),
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    woken = self.woken.wait_timeout(woken, left).unwrap().0;
+                }
+            }
+        }
+        *woken = false;
+        !self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// Counts the changes [`TextFile::next_change`] tells of.
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    /// Resolves once the file has changed since [`TextFile::version`] said
+    /// `seen` (at once if it has): it grew and the new part is indexed, it
+    /// was opened again, indexing finished or failed. Fails (the sender is
+    /// dropped) once the file is closed.
+    pub fn next_change(&self, seen: u64) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        let mut waiters = self.waiters.lock().unwrap();
+        if self.cancel.load(Ordering::Relaxed) {
+            return rx;
+        }
+        if self.version() != seen {
+            let _ = tx.send(());
+        } else {
+            // Views that went away leave theirs behind.
+            waiters.retain(|w| !w.is_canceled());
+            waiters.push(tx);
+        }
+        rx
+    }
+
+    /// Tell everyone waiting for a change.
+    fn changed(&self) {
+        let waiters = {
+            let mut waiters = self.waiters.lock().unwrap();
+            self.version.fetch_add(1, Ordering::Release);
+            std::mem::take(&mut *waiters)
+        };
+        for waiter in waiters {
+            let _ = waiter.send(());
         }
     }
 
@@ -385,34 +482,38 @@ impl TextFile {
         }
     }
 
-    /// Index the file, then watch it until it's closed: index what's
-    /// appended, and start over when it's replaced.
+    /// Index the file, then follow it until it's closed: index what's
+    /// appended, and start over when it's replaced. It looks when woken
+    /// ([`TextFile::wake`]), and while the file keeps changing, every
+    /// [`SETTLE`] as well.
     fn index_and_watch(self: &Arc<Self>) {
+        // The last look found a change: look again soon.
+        let mut settling = false;
         loop {
             match self.index_to_end() {
-                Indexed::Caught => {}
-                Indexed::Stopped => return,
+                Indexed::Caught => self.changed(),
+                Indexed::Stopped => {
+                    self.changed();
+                    return;
+                }
                 Indexed::Shrank => {
                     if self.reopen() {
                         continue;
                     }
+                    self.changed();
                     return;
                 }
             }
             let change = loop {
-                let mut waited = Duration::ZERO;
-                while waited < WATCH_EVERY {
-                    if self.cancel.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    std::thread::sleep(WATCH_TICK);
-                    waited += WATCH_TICK;
+                if !self.wait(settling.then_some(SETTLE)) {
+                    return;
                 }
                 match self.check() {
-                    Change::Same => {}
+                    Change::Same => settling = false,
                     change => break change,
                 }
             };
+            settling = true;
             match change {
                 Change::Grew(size) => {
                     self.size.store(size, Ordering::Relaxed);
@@ -421,6 +522,7 @@ impl TextFile {
                 }
                 Change::Replaced => {
                     if !self.reopen() {
+                        self.changed();
                         return;
                     }
                 }
@@ -863,7 +965,63 @@ pub fn open(host: &mut HostState, path: &str) -> Result<u32, String> {
     let file = TextFile::open(Path::new(path)).map_err(|err| format!("{path}: {err}"))?;
     let handle = registry().next.fetch_add(1, Ordering::Relaxed) + 1;
     registry().files.lock().unwrap().insert((host.plugin_id.clone(), handle), file);
+    host.effects.push(Effect::FollowFile(handle));
     Ok(handle)
+}
+
+/// Follow `plugin`'s open file `handle` on the file watcher until it's
+/// closed: wake its index thread when the path changes, and send the plugin
+/// `file-changed` after each change that thread finds.
+pub fn follow(plugin: &str, handle: u32, cx: &mut App) {
+    let Some(file) = get(plugin, handle) else { return };
+    let weak = Arc::downgrade(&file);
+    let path = file.path().to_owned();
+    drop(file);
+    let handler: watcher::Handler = {
+        let (weak, plugin) = (weak.clone(), plugin.to_owned());
+        Rc::new(move |change, _| match change {
+            Ok(_) => {
+                if let Some(file) = weak.upgrade() {
+                    file.wake();
+                }
+            }
+            Err(err) => plugin_log!(&plugin, "[files] {plugin}: can't follow a file: {err}"),
+        })
+    };
+    let watch = watcher::watch(&path, Scope::Path, handler, cx)
+        .inspect_err(|err| {
+            plugin_log!(plugin, "[files] {plugin}: can't follow {}: {err}", path.display());
+        })
+        .ok();
+    let plugin = plugin.to_owned();
+    cx.spawn(async move |cx| {
+        let mut seen = weak.upgrade().map_or(0, |file| file.version());
+        loop {
+            let Some(next) = weak.upgrade().map(|file| file.next_change(seen)) else { break };
+            // Fails once the file is closed.
+            if next.await.is_err() {
+                break;
+            }
+            // Read before telling: a change while the plugin handles this
+            // one is told next time round.
+            let Some(file) = weak.upgrade() else { break };
+            seen = file.version();
+            drop(file);
+            cx.update(|cx| {
+                let event = t::HostEvent::FileChanged(handle);
+                let _ = crate::plugins::registry::deliver(&plugin, &event, cx);
+                // Only it may draw something else.
+                crate::plugins::interests::bump(
+                    crate::plugins::interests::Change::plugin(&plugin),
+                    cx,
+                );
+            });
+        }
+        if let Some(id) = watch {
+            cx.update(|cx| watcher::unwatch(id, cx));
+        }
+    })
+    .detach();
 }
 
 /// Entries `read-folder` returns at most: it runs on the main thread, and a
@@ -1071,7 +1229,7 @@ mod tests {
     }
 
     /// Wait until `ok` holds (the watch checks every half second).
-    fn eventually(what: &str, ok: impl Fn() -> bool) {
+    fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
         for _ in 0..400 {
             if ok() {
                 return;
@@ -1096,6 +1254,8 @@ mod tests {
             .unwrap()
             .write_all(b"o\nthree two\n")
             .unwrap();
+        // The watcher wakes it in the app.
+        file.wake();
         eventually("growth", || file.line_count() == 3 && file.is_indexed());
         assert_eq!(file.lines(0, 10, 100), ["one", "two", "three two"]);
         assert_eq!(file.info().size, 18);
@@ -1106,6 +1266,7 @@ mod tests {
 
         // Replaced by a shorter file: start over.
         std::fs::write(&path, b"new\n").unwrap();
+        file.wake();
         eventually("reopen", || file.line_count() == 1 && file.is_indexed());
         assert_eq!(file.lines(0, 10, 100), ["new"]);
         let find = file.current_find().unwrap();
@@ -1125,8 +1286,56 @@ mod tests {
             .unwrap()
             .write_all(b"ok\nboom\n")
             .unwrap();
+        file.wake();
         eventually("search over new lines", || find.info().done && find.info().matches == 1);
         assert_eq!(find.next(None, true), Some(1));
+    }
+
+    fn append(path: &Path, bytes: &[u8]) {
+        std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn looks_only_when_woken_and_while_it_keeps_changing() {
+        let path = temp("woken.txt", b"one\n");
+        let file = indexed(&path);
+        // Not woken: nothing looks (no polling), however long it waits.
+        append(&path, b"two\n");
+        std::thread::sleep(SETTLE * 2);
+        assert_eq!(file.line_count(), 1);
+        // Woken: it looks, and finds the new line.
+        file.wake();
+        eventually("woken", || file.line_count() == 2 && file.is_indexed());
+        // It changed, so it looks again soon by itself: a steady stream of
+        // writes shows faster than the watcher hands them over.
+        append(&path, b"three\n");
+        eventually("settling", || file.line_count() == 3 && file.is_indexed());
+        // That look found a change too; the one after finds none and stops.
+        std::thread::sleep(SETTLE * 3);
+        append(&path, b"four\n");
+        std::thread::sleep(SETTLE * 2);
+        assert_eq!(file.line_count(), 3);
+        file.cancel();
+    }
+
+    #[test]
+    fn says_when_it_changed_until_closed() {
+        let path = temp("next-change.txt", b"one\n");
+        let file = indexed(&path);
+        let seen = file.version();
+        let mut next = file.next_change(seen);
+        assert_eq!(next.try_recv(), Ok(None));
+        append(&path, b"two\n");
+        file.wake();
+        eventually("told", || next.try_recv() == Ok(Some(())));
+        assert_eq!(file.line_count(), 2);
+        // Asked after the change, about the version before it: told at once.
+        assert_eq!(file.next_change(seen).try_recv(), Ok(Some(())));
+        // Closed: waiting fails, now and later.
+        let mut waiting = file.next_change(file.version());
+        file.cancel();
+        assert!(waiting.try_recv().is_err());
+        assert!(file.next_change(file.version()).try_recv().is_err());
     }
 
     #[test]

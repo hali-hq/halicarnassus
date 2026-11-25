@@ -14,7 +14,8 @@
 //! plugin (`file-view-keys`); [`DEFAULT_KEYS`] until it says. The matches of
 //! the file's search (`file-find`) are highlighted in the lines on screen.
 //!
-//! A file being written to grows on screen (`crate::textfiles` watches it).
+//! A file being written to grows on screen (`crate::textfiles` follows it
+//! and says when it changed; nothing polls while it doesn't).
 //! Scrolled to the end, the view stays at the end as lines arrive, like
 //! `tail -f`; scrolled anywhere else, it stays put.
 //!
@@ -58,8 +59,6 @@ const INDEX_POLL: Duration = Duration::from_millis(150);
 /// The most rows one scroll event moves (a fling, while wrapping, walks
 /// rows one line at a time).
 const MAX_SCROLL_ROWS: u64 = 10_000;
-/// How often to look whether the file grew, once it's indexed.
-const GROWTH_POLL: Duration = Duration::from_millis(500);
 /// Each line copied is cut here.
 const COPY_LINE_LIMIT: usize = 1 << 20;
 /// Copying a selection stops once it has this many bytes.
@@ -406,7 +405,11 @@ pub struct FileView {
     char_w: f32,
     gutter_w: f32,
     drag: Drag,
-    polling: bool,
+    /// Waits to draw again: while the file is indexed or searched, a moment;
+    /// after that, until it changes. Dropped with the view.
+    polling: Option<gpui::Task<()>>,
+    /// The file's [`TextFile::version`] the last render drew.
+    seen: u64,
     /// The last render showed the end of the file, with the top here: if
     /// nothing has moved it since, it follows the end as the file grows.
     following: Option<Pos>,
@@ -442,7 +445,8 @@ impl FileView {
             char_w: DEFAULT_FONT_SIZE * 0.6,
             gutter_w: 0.,
             drag: Drag::None,
-            polling: false,
+            polling: None,
+            seen: 0,
             following: None,
             choice: Choice::Auto,
             highlights: None,
@@ -827,32 +831,29 @@ impl FileView {
 
     /// Re-render while the file is being indexed or searched, so the line
     /// count, scrollbar and matches keep up; after that, whenever the file
-    /// grows (checked every [`GROWTH_POLL`] for as long as the view lives).
+    /// changes ([`TextFile::next_change`]).
     fn poll(&mut self, find: Option<&Find>, cx: &mut Context<Self>) {
-        if self.polling {
+        if self.polling.is_some() {
             return;
         }
-        self.polling = true;
         let busy = !self.file.is_indexed() || find.is_some_and(|f| !f.info().done);
-        let file = self.file.clone();
-        let lines = file.line_count();
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(if busy { INDEX_POLL } else { GROWTH_POLL }).await;
-                if busy || file.line_count() != lines || !file.is_indexed() {
-                    break;
-                }
-                // Stop once the view is gone.
-                if this.update(cx, |_, _| ()).is_err() {
-                    return;
+        // As of this render: a change since then is drawn at once.
+        let next = (!busy).then(|| self.file.next_change(self.seen));
+        self.polling = Some(cx.spawn(async move |this, cx| {
+            match next {
+                None => cx.background_executor().timer(INDEX_POLL).await,
+                // Fails once the file is closed: nothing more to draw.
+                Some(next) => {
+                    if next.await.is_err() {
+                        return;
+                    }
                 }
             }
             let _ = this.update(cx, |this, cx| {
-                this.polling = false;
+                this.polling = None;
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     // ---- Drawing ---------------------------------------------------------------------
@@ -951,7 +952,9 @@ impl Render for FileView {
         self.line_h = (self.font_size * LINE_HEIGHT).round();
 
         // Read once: the index thread adds lines meanwhile, and everything
-        // below has to agree on the count.
+        // below has to agree on the count. The version first, so a change
+        // while this draws is drawn next.
+        self.seen = self.file.version();
         let total = self.file.line_count();
         let indexed = self.file.is_indexed();
         let digits = total.max(1).to_string().len().max(3) as f32;

@@ -190,6 +190,9 @@ pub enum Effect {
     /// Ask the user to allow a capability for the calling plugin (which is
     /// the grantee: where it was loaded from).
     RequestCapability(crate::processes::grants::Grantee, String),
+    /// Follow a file the plugin just opened on the file watcher
+    /// (`crate::textfiles::follow`).
+    FollowFile(u32),
     /// Scroll the plugin's `file-view`s of a file to a line.
     FileViewScroll(u32, u64),
     /// Put the cursor of the plugin's `file-view`s of a file on a line,
