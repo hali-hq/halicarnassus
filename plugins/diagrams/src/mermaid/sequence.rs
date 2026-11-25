@@ -50,6 +50,8 @@ enum Figure {
 
 #[derive(Debug)]
 struct Participant {
+    /// As the source names it (tests read it; drawing needs only the label).
+    #[cfg_attr(not(test), expect(dead_code))]
     id: String,
     label: String,
     figure: Figure,
@@ -202,10 +204,10 @@ fn decode_entities(text: &str) -> String {
 
 /// The entity `text` starts with (`#59;`, `&amp;`, `&#x41;`) and its length.
 fn entity(text: &str) -> Option<(char, usize)> {
-    let end = text.get(1..)?.find(';')? + 1;
-    if end > 12 {
-        return None;
-    }
+    // Within its first dozen bytes, so a label full of '#' stays linear.
+    // ';' is ASCII, so `end` is a char boundary.
+    let near = text.as_bytes().get(1..text.len().min(13))?;
+    let end = near.iter().position(|&b| b == b';')? + 1;
     let name = text[1..end].trim_start_matches('#');
     let c = match name {
         "quot" => '"',

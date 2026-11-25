@@ -383,11 +383,14 @@ fn columns(seq: &Sequence, head: &[(f32, f32)], sizes: &Sizes) -> Vec<f32> {
             Event::Message(Message { from, .. }) => {
                 needs.push((*from, from + 1, (tw + 6.).max(LOOP.0) + MSG_PAD + BAR_W));
             }
-            Event::Note(Note { side: Side::Right, b, .. }) => {
-                needs.push((*b, b + 1, tw + NOTE_PAD.0 * 2. + NOTE_GAP * 2. + BAR_W));
+            // Beside the rightmost (or leftmost) it names, as `note` draws it.
+            Event::Note(Note { side: Side::Right, a, b, .. }) => {
+                let p = (*a).max(*b);
+                needs.push((p, p + 1, tw + NOTE_PAD.0 * 2. + NOTE_GAP * 2. + BAR_W));
             }
-            Event::Note(Note { side: Side::Left, a, .. }) if *a > 0 => {
-                needs.push((a - 1, *a, tw + NOTE_PAD.0 * 2. + NOTE_GAP * 2. + BAR_W));
+            Event::Note(Note { side: Side::Left, a, b, .. }) if (*a).min(*b) > 0 => {
+                let p = (*a).min(*b);
+                needs.push((p - 1, p, tw + NOTE_PAD.0 * 2. + NOTE_GAP * 2. + BAR_W));
             }
             _ => {}
         }

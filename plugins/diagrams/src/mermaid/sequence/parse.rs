@@ -12,6 +12,11 @@ use crate::diagram::css_color;
 
 /// `box` groups: Mermaid draws few, and each costs a frame.
 const MAX_GROUPS: usize = 32;
+/// A statement longer than this isn't read: scanning one for arrows and
+/// entities mustn't take long, whatever it holds.
+const MAX_STATEMENT: usize = 4096;
+/// Arrows looked at in one statement: a message has one; more are text.
+const MAX_ARROWS: usize = 8;
 
 /// The arrows, longest first where one starts another.
 const ARROWS: [(&str, bool, Head, bool); 10] = [
@@ -44,12 +49,12 @@ pub(super) fn parse(source: &str) -> Result<Sequence, String> {
             in_description = true;
             continue;
         }
+        if line.len() > MAX_STATEMENT {
+            return Err(format!("a line is too long to read (over {MAX_STATEMENT} bytes)"));
+        }
         p.statement(line)?;
-        if p.too_big {
-            return Err(format!(
-                "It's too big to draw: at most {MAX_PARTICIPANTS} participants, \
-                 {MAX_EVENTS} messages and notes, and boxes {MAX_DEPTH} deep."
-            ));
+        if let Some(why) = p.too_big.take() {
+            return Err(format!("It's too big to draw: {why}."));
         }
     }
     // Fragments left open close at the end.
@@ -116,7 +121,8 @@ struct Parser {
     depth: usize,
     /// `autonumber`: the next number, and the step.
     numbers: Option<(u32, u32)>,
-    too_big: bool,
+    /// Past a limit: which.
+    too_big: Option<String>,
 }
 
 impl Parser {
@@ -218,7 +224,7 @@ impl Parser {
     fn open_group(&mut self, rest: &str) {
         self.stack.push(Open::Group);
         if self.seq.groups.len() >= MAX_GROUPS {
-            self.too_big = true;
+            self.too_big = Some(format!("at most {MAX_GROUPS} boxes"));
             return;
         }
         let (color, title) = if rest.to_ascii_lowercase().starts_with("rgb") {
@@ -241,7 +247,7 @@ impl Parser {
         self.stack.push(Open::Fragment);
         self.depth += 1;
         if self.depth > MAX_DEPTH {
-            self.too_big = true;
+            self.too_big = Some(format!("fragments at most {MAX_DEPTH} deep"));
             return;
         }
         let (label, color) = match kind {
@@ -295,6 +301,9 @@ impl Parser {
             match ARROWS.iter().find(|(a, ..)| rest.starts_with(a)) {
                 Some(&(arrow, dotted, kind, both)) => {
                     found.push((i, i + arrow.len(), dotted, kind, both));
+                    if found.len() == MAX_ARROWS {
+                        break;
+                    }
                     i += arrow.len();
                 }
                 None => i += rest.chars().next().map_or(1, char::len_utf8),
@@ -348,7 +357,8 @@ impl Parser {
             return ix;
         }
         if self.seq.participants.len() >= MAX_PARTICIPANTS {
-            self.too_big = true;
+            // A stand-in: `parse` stops after this statement.
+            self.too_big = Some(format!("at most {MAX_PARTICIPANTS} participants"));
             return 0;
         }
         self.seq.participants.push(Participant {
@@ -363,7 +373,7 @@ impl Parser {
 
     fn push(&mut self, event: Event) {
         if self.seq.events.len() >= MAX_EVENTS {
-            self.too_big = true;
+            self.too_big = Some(format!("at most {MAX_EVENTS} messages, notes and fragments"));
             return;
         }
         self.seq.events.push(event);
@@ -738,12 +748,30 @@ mod tests {
     #[test]
     fn too_big_says_so() {
         let many = (0..100).map(|i| format!("participant P{i}")).collect::<Vec<_>>().join("\n");
-        assert!(parse(&format!("sequenceDiagram\n{many}")).err().unwrap().contains("too big"));
+        let err = parse(&format!("sequenceDiagram\n{many}")).err().unwrap();
+        assert!(err.contains("too big") && err.contains("participants"), "{err}");
         let deep = "loop x\n".repeat(MAX_DEPTH + 1);
-        assert!(parse(&format!("sequenceDiagram\n{deep}A->>B: x")).is_err());
+        let err = parse(&format!("sequenceDiagram\n{deep}A->>B: x")).err().unwrap();
+        assert!(err.contains("deep"), "{err}");
         let long = "A->>B: x\n".repeat(MAX_EVENTS + 1);
-        assert!(parse(&format!("sequenceDiagram\n{long}")).is_err());
+        let err = parse(&format!("sequenceDiagram\n{long}")).err().unwrap();
+        assert!(err.contains("messages"), "{err}");
         let boxes = "box x\nend\n".repeat(MAX_GROUPS + 1);
-        assert!(parse(&format!("sequenceDiagram\n{boxes}")).is_err());
+        assert!(parse(&format!("sequenceDiagram\n{boxes}")).err().unwrap().contains("boxes"));
+    }
+
+    #[test]
+    fn long_lines_stay_quick() {
+        // Each would take seconds if a line's scan grew with its square.
+        let long = format!("sequenceDiagram\nparticipant Z\n{}", "->".repeat(MAX_STATEMENT));
+        assert!(parse(&long).err().unwrap().contains("too long"));
+        let arrows = format!("sequenceDiagram\nparticipant Z\nA{}B: x", "->".repeat(1000));
+        let s = seq(&arrows);
+        assert_eq!(messages(&s).len(), 1);
+        let hashes = format!("sequenceDiagram\nA->>B: {}", "#".repeat(MAX_STATEMENT - 20));
+        assert_eq!(
+            messages(&seq(&hashes))[0].text.chars().count(),
+            super::super::MAX_LABEL_CHARS + 1
+        );
     }
 }
