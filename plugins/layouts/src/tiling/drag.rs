@@ -36,6 +36,12 @@ pub const REF_HOVER: &str = "tile-ref-hover";
 /// make room for it).
 pub const REF_DRAWN: [&str; 2] = ["tab-strip", "tile-drop"];
 
+/// How far under a pane's header a thread dragged in still becomes a tab
+/// (px): the top of the pane's body splits it, and a split's new pane puts
+/// its header right where this one was, so aiming for the header a little
+/// short shouldn't split.
+const HEADER_SLACK: f32 = 24.;
+
 /// The glass over a dragged pane's new place.
 pub(super) const DRAG_GLASS: &str = "tile-drag-glass";
 
@@ -464,7 +470,7 @@ impl Tiling {
     /// pane or replaces what it shows). The panes' own targets are off
     /// meanwhile, as they move. `top`: the tile is in the layout's top row,
     /// and that's the window's title bar.
-    fn reference_zones(&self, tile: &Tile, top: bool) -> El {
+    pub(super) fn reference_zones(&self, tile: &Tile, top: bool) -> El {
         match tile {
             Tile::Pane(pane) => {
                 let id = pane.id;
@@ -491,7 +497,7 @@ impl Tiling {
                                 .top(0.)
                                 .left(0.)
                                 .w_full()
-                                .h(header + 1.)
+                                .h(header + 1. + HEADER_SLACK)
                                 .reference_drop_target(action("tab-strip", id)),
                         ),
                 )
