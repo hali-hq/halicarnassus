@@ -53,6 +53,7 @@ use hal_sdk::{
 };
 
 mod git;
+mod listing;
 mod pane;
 
 use git::Mark;
@@ -329,6 +330,26 @@ impl Plugin for Files {
             HostEvent::KeybindingsChanged => {
                 self.sh.mention_keys = None;
                 self.sh.tree_keys = None;
+            }
+            HostEvent::WorkerMessage((name, message)) if name == listing::WORKER => {
+                if let Some(answer) = listing::Answer::parse(&message)
+                    && let Some(pane) = self.panes.get_mut(&answer.pane)
+                {
+                    pane.listed(&mut self.sh, answer);
+                }
+            }
+            // List here from now on, starting now. What was queued for the
+            // worker goes with it.
+            HostEvent::WorkerError((name, error))
+                if name == listing::WORKER && !self.sh.worker_failed =>
+            {
+                host::log(&format!("[files] listing in the worker failed: {error}"));
+                worker::stop(listing::WORKER);
+                self.sh.worker_failed = true;
+                for pane in self.panes.values_mut() {
+                    pane.stale = true;
+                    pane.relist = true;
+                }
             }
             // You went to a thread: clicked in it, or moved there with the
             // keyboard. A thread an agent focused doesn't count.
@@ -914,7 +935,7 @@ fn menu_separator() -> El {
     div().h(1.).my(4.).bg("border")
 }
 
-export_plugin!(Files);
+export_plugin!(Files, worker: listing::Lister);
 
 #[cfg(test)]
 mod tests {

@@ -113,6 +113,21 @@ impl Places {
         Places { home, config_dirs: dirs }
     }
 
+    /// For the worker (see `background`): the home folder, then one
+    /// config folder per line.
+    pub fn to_message(&self) -> String {
+        std::iter::once(self.home.as_str())
+            .chain(self.config_dirs.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn from_message(text: &str) -> Places {
+        let mut lines = text.lines().map(str::to_owned);
+        let home = lines.next().unwrap_or_default();
+        Places { home, config_dirs: lines.collect() }
+    }
+
     pub fn desktop_sessions(&self) -> String {
         format!("{}/Library/Application Support/Claude/claude-code-sessions", self.home)
     }
