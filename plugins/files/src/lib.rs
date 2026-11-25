@@ -335,12 +335,16 @@ impl Plugin for Files {
                 if let Some(answer) = listing::Answer::parse(&message)
                     && let Some(pane) = self.panes.get_mut(&answer.pane)
                 {
-                    pane.listed(answer);
+                    pane.listed(&mut self.sh, answer);
                 }
             }
-            // List here from now on, starting now.
-            HostEvent::WorkerError((name, error)) if name == listing::WORKER => {
+            // List here from now on, starting now. What was queued for the
+            // worker goes with it.
+            HostEvent::WorkerError((name, error))
+                if name == listing::WORKER && !self.sh.worker_failed =>
+            {
                 host::log(&format!("[files] listing in the worker failed: {error}"));
+                worker::stop(listing::WORKER);
                 self.sh.worker_failed = true;
                 for pane in self.panes.values_mut() {
                     pane.stale = true;

@@ -13,10 +13,11 @@
 //! (`claude-config` reads app state) and running T3 Code's `sqlite3`.
 //!
 //! Messages to the worker are a kind, a newline and the rest: `scan`
-//! (the places, see [`Places::to_message`]), `t3` (`sqlite3 -json`'s
-//! output), `load` (an offer id). Its answers: `offers\t<done>` and the
-//! offers' JSON, `blocked` and why, `deliver\t<id>` then `ok` and the
-//! conversation's JSON, or `err` and why.
+//! (`1` if T3 Code's answer is coming, then the places, see
+//! [`Places::to_message`]), `t3` (`sqlite3 -json`'s output), `load` (an
+//! offer id). Its answers: `offers\t<done>` and the offers' JSON (done:
+//! every transcript read and T3's rows in), `blocked` and why,
+//! `deliver\t<id>` then `ok` and the conversation's JSON, or `err` and why.
 
 use std::time::{Duration, Instant};
 
@@ -37,8 +38,9 @@ const FILES_PER_BATCH: usize = 24;
 /// fills in as they come, without the host reading the list every batch.
 const OFFER_EVERY: Duration = Duration::from_millis(150);
 
-pub fn scan(places: &Places) -> String {
-    format!("scan\n{}", places.to_message())
+/// List `places`; `t3`: T3 Code's rows will follow (see [`t3`]).
+pub fn scan(places: &Places, t3: bool) -> String {
+    format!("scan\n{}\n{}", u8::from(t3), places.to_message())
 }
 
 pub fn t3(json: &str) -> String {
@@ -58,11 +60,15 @@ impl Worker for Background {
     fn message(&mut self, _name: &str, message: String) {
         let (kind, body) = message.split_once('\n').unwrap_or((message.as_str(), ""));
         match kind {
-            "scan" => self.scan(&Places::from_message(body)),
+            "scan" => {
+                let (t3, places) = body.split_once('\n').unwrap_or((body, ""));
+                self.scanner.t3_running = t3 == "1";
+                self.scan(&Places::from_message(places));
+            }
             "t3" => {
                 self.scanner.t3_rows(body);
                 self.scanner.step(0);
-                self.offer(true);
+                self.offer(!self.scanner.running);
             }
             "load" => self.load(body),
             _ => {}
@@ -85,7 +91,8 @@ impl Background {
         loop {
             let more = self.scanner.step(FILES_PER_BATCH);
             if !more {
-                self.offer(true);
+                // Not done while T3 Code's rows are still to come.
+                self.offer(!self.scanner.running);
                 return;
             }
             if offered.elapsed() >= OFFER_EVERY {
@@ -95,7 +102,8 @@ impl Background {
         }
     }
 
-    /// The offers found so far; `done` once the transcripts are all read.
+    /// The offers found so far; `done` once the transcripts are all read
+    /// and T3 Code's rows are in.
     fn offer(&self, done: bool) {
         let json = self.scanner.offers().to_json().to_string();
         worker::emit(&format!("offers\t{}\n{json}", u8::from(done)));

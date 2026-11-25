@@ -155,7 +155,9 @@ fn decode(body: &str) -> Option<Dir> {
     // The folders being filled, root first; each line's depth says how
     // many of them it's inside.
     let mut stack: Vec<(String, Dir)> = vec![(String::new(), Dir::default())];
-    for line in body.lines() {
+    // Not `lines()`: it would take the `\r` off a name that ends in one
+    // (macOS's `Icon\r`, in every folder with a custom icon).
+    for line in body.split('\n').filter(|l| !l.is_empty()) {
         let bytes = line.as_bytes();
         let (kind, ignored) = (*bytes.first()?, *bytes.get(1)? == b'i');
         let (depth, name) = line.get(2..)?.split_once('\t')?;
@@ -192,7 +194,7 @@ mod tests {
     fn tree() -> Dir {
         Dir {
             dirs: vec![
-                ("src".into(), files(&["lib.rs", "odd\nname\\x"])),
+                ("src".into(), files(&["Icon\r", "lib.rs", "odd\nname\\x"])),
                 ("target".into(), files(&["build.log"])),
                 ("empty".into(), Dir::default()),
             ],

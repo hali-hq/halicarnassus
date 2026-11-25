@@ -32,6 +32,8 @@ const FILTER_PREFIX: &str = "filter:";
 const LIST_PREFIX: &str = "files:";
 /// How long a thread's folder is trusted before asking the host again (s).
 const CWD_SECS: u64 = 3;
+/// A listing not back from the worker after this long is taken as lost.
+const LISTING_LOST_SECS: u64 = 10;
 
 /// What a pane keeps across reloads and restarts.
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -94,6 +96,8 @@ pub struct Shared {
     pub last_thread: Option<String>,
     /// Threads' folders, and when they were asked for.
     cwds: BTreeMap<String, (String, u64)>,
+    /// Listings asked of the worker, numbered across panes (see `listing`).
+    pub list_seq: u64,
     /// The listing worker failed: list here from now on.
     pub worker_failed: bool,
 }
@@ -274,6 +278,10 @@ pub struct Pane {
     /// The last listing asked of the worker (see `listing`): older answers
     /// are dropped.
     list_seq: u64,
+    /// A listing is with the worker (since when): one at a time per pane.
+    listing_since: Option<u64>,
+    /// Asked to list again while one was out: list once it's back.
+    list_again: bool,
 }
 
 impl Pane {
@@ -523,15 +531,17 @@ impl Pane {
 
     fn fetch(&mut self, sh: &mut Shared) {
         let Some(root) = self.root.clone() else { return };
-        self.stale = false;
+        let asked = std::mem::replace(&mut self.stale, false);
         self.fetches = self.fetches.saturating_add(1);
         // The index keeps listing a folder for a while after it's removed (a
         // worktree cleaned up after merging), so look for it, unless the
         // pane follows the thread you're in. The worker's listing says so
-        // off the main thread; else read it here.
+        // off the main thread, when something changed (not on every poll
+        // while the host indexes: each answer draws the pane, which would
+        // poll again); else read it here.
         if !(self.saved.follow && self.saved.pinned.is_none()) && self.listed {
             if sh.use_worker() {
-                self.relist = true;
+                self.relist |= asked;
             } else if host::read_folder(&root).is_err() && folder_gone(&root) {
                 self.gone = true;
                 return;
@@ -539,9 +549,10 @@ impl Pane {
         }
         let files = host::search_files(&root, "", MAX_FILES);
         let fingerprint = fingerprint(&files);
-        // Listing reads the disk on the main thread, so the timer re-lists
-        // only when the index saw files come or go (and on the first fetch).
-        // Expanding a folder, Refresh and a finished turn list right away.
+        // Listing reads the disk (on the main thread without a worker), so
+        // the timer re-lists only when the index saw files come or go (and
+        // on the first fetch). Expanding a folder, Refresh and a finished
+        // turn list right away.
         let changed = fingerprint != self.fingerprint || files.len() != self.files.len();
         if changed {
             self.fingerprint = fingerprint;
@@ -570,12 +581,21 @@ impl Pane {
         let empty = BTreeSet::new();
         let expanded = self.saved.expanded.get(&root).unwrap_or(&empty);
         // Off the main thread when we may read files: the answer comes back
-        // as a `worker-message` (see `listing`).
+        // as a `worker-message` (see `listing`). One at a time: what's asked
+        // meanwhile is listed once it's back (unless it's lost: its worker
+        // was stopped, say).
         if sh.use_worker() {
-            self.list_seq += 1;
+            let now = host::now();
+            if self.listing_since.is_some_and(|at| now.saturating_sub(at) < LISTING_LOST_SECS) {
+                self.list_again = true;
+                return;
+            }
+            sh.list_seq += 1;
+            self.list_seq = sh.list_seq;
             let request =
                 listing::request(&self.key, self.list_seq, &root, expanded, sh.show_ignored);
             if worker::post(listing::WORKER, &request).is_ok() {
+                self.listing_since = Some(now);
                 return;
             }
         }
@@ -595,8 +615,14 @@ impl Pane {
 
     /// The worker's listing is back: show it, if it's the latest one asked
     /// for the folder shown.
-    pub fn listed(&mut self, answer: listing::Answer) {
-        if answer.seq != self.list_seq || self.root.as_deref() != Some(answer.root.as_str()) {
+    pub fn listed(&mut self, sh: &mut Shared, answer: listing::Answer) {
+        if answer.seq != self.list_seq {
+            return;
+        }
+        self.listing_since = None;
+        if std::mem::take(&mut self.list_again) || self.root.as_deref() != Some(&answer.root) {
+            // Out of date already: the expanded folders or the root changed.
+            self.list_tree(sh);
             return;
         }
         match answer.listed {

@@ -6,8 +6,10 @@
 //! - **An importer** (`sdk::import`) for Claude Code, Claude Desktop and T3
 //!   Code (see `sources`): every Claude Code session in the config folders,
 //!   labeled with the app that ran it. It lists them on `import.list` and
-//!   reads one on `import.load` (see `transcript`), a few files or a few MB
-//!   per timer tick so no call runs long.
+//!   reads one on `import.load` (see `transcript`). Once reading files is
+//!   allowed that runs in a worker, off the main thread (see `background`);
+//!   until then, here, a few files or a few MB per timer tick so no call
+//!   runs long.
 //! - **The window** (⌘K, *Import conversations…*), which lists what every
 //!   importer offers, this one or another plugin, and imports what you
 //!   pick. Keyboard first: ↑↓ move, ⇧↑↓ or ⇧Space mark, ⌘A marks all shown,
@@ -40,6 +42,8 @@ const LIST: &str = "offers";
 const T3_PROCESS: &str = "t3-query";
 /// Transcripts summarized per tick while listing.
 const FILES_PER_TICK: usize = 24;
+/// A scan not done in the worker after this long is taken as lost.
+const SCAN_LOST_SECS: u64 = 60;
 /// Bytes of a transcript read per tick while importing it.
 const LOAD_CHUNK: u32 = 4 << 20;
 
@@ -112,6 +116,10 @@ struct Import {
     worker_failed: bool,
     /// Offers it was asked to load and hasn't delivered yet.
     worker_loads: Vec<String>,
+    /// A scan is with it (since when): one at a time.
+    worker_scan: Option<u64>,
+    /// Asked to scan again while one was out: scan once it's done.
+    rescan: bool,
 }
 
 impl Import {
@@ -125,11 +133,23 @@ impl Import {
 
     fn list(&mut self) -> Result<(), String> {
         let places = Places::find();
-        if self.use_worker() && worker::post(background::WORKER, &background::scan(&places)).is_ok()
-        {
-            self.retry_scan = false;
+        if self.use_worker() {
+            // One scan at a time: one asked for meanwhile runs once it's
+            // done (unless it's lost: its worker was stopped, say).
+            let now = host::now();
+            if self.worker_scan.is_some_and(|at| now.saturating_sub(at) < SCAN_LOST_SECS) {
+                self.rescan = true;
+                return Ok(());
+            }
+            // T3 Code's rows go to the worker when `sqlite3` is done; it
+            // says the list is complete only once they're in.
             self.start_t3(&places);
-            return Ok(());
+            let scan = background::scan(&places, self.scanner.t3_running);
+            if worker::post(background::WORKER, &scan).is_ok() {
+                self.retry_scan = false;
+                self.worker_scan = Some(now);
+                return Ok(());
+            }
         }
         if let Err(err) = self.scanner.start(&places) {
             self.retry_scan = true;
@@ -272,14 +292,18 @@ impl Import {
     fn worker_answered(&mut self, message: &str) {
         match background::Answer::parse(message) {
             Some(background::Answer::Offers(json, done)) => {
-                let complete = done && !self.scanner.t3_running;
-                if let Err(err) = host::import_offer(json, complete) {
+                if let Err(err) = host::import_offer(json, done) {
                     host::log(&format!("[import] offer: {err}"));
+                }
+                if done {
+                    self.scan_done();
                 }
             }
             Some(background::Answer::Blocked(err)) => {
                 host::log(&format!("[import] listing: {err}"));
                 self.retry_scan = true;
+                self.worker_scan = None;
+                self.rescan = false;
             }
             Some(background::Answer::Deliver(id, conversation)) => {
                 self.worker_loads.retain(|l| l != id);
@@ -291,12 +315,31 @@ impl Import {
         }
     }
 
-    /// The worker failed: carry on here. The imports it had fail (the
+    /// The worker's scan is done: run the one asked for meanwhile.
+    fn scan_done(&mut self) {
+        self.worker_scan = None;
+        if std::mem::take(&mut self.rescan)
+            && let Err(err) = self.list()
+        {
+            host::log(&format!("[import] listing: {err}"));
+        }
+    }
+
+    /// The worker failed: carry on here, and stop it, so nothing queued for
+    /// it runs (and answers) in a fresh one. The imports it had fail (the
     /// next try reads here), and the listing starts over here, since what
     /// the worker found went with it.
     fn worker_failed(&mut self, error: &str) {
+        if self.worker_failed {
+            return;
+        }
         host::log(&format!("[import] the worker failed: {error}"));
+        worker::stop(background::WORKER);
         self.worker_failed = true;
+        self.worker_scan = None;
+        self.rescan = false;
+        // The whole text is in the log; a row shows a line.
+        let error = error.lines().next().unwrap_or_default();
         for id in std::mem::take(&mut self.worker_loads) {
             let err = format!("Reading it failed ({error}). Try again.");
             if let Err(err) = import::deliver(&id, Err(err)) {
