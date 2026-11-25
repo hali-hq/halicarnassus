@@ -282,9 +282,14 @@ impl Tiling {
                 // only while its props stay the same, but its pane's id
                 // changes as it's hidden and shown and between workspaces.
                 let id = pane.id.to_string();
-                let props = match pane.show.starts_with("thread:") {
-                    true => props(&[("chrome", "islands"), ("pane", &id)]),
-                    false => props(&[("chrome", "islands")]),
+                // The sidebar's New thread and Open folder are in its header
+                // here (`SIDEBAR_HEADER`), so the list leaves its own out.
+                let props = if pane.show.starts_with("thread:") {
+                    props(&[("chrome", "islands"), ("pane", &id)])
+                } else if pane.show == SIDEBAR {
+                    props(&[("chrome", "islands"), ("header", "layout")])
+                } else {
+                    props(&[("chrome", "islands")])
                 };
                 div().flex_1().min_h_0().child(mount(pane.show.as_str(), slot_of(pane), props))
             })
@@ -534,8 +539,15 @@ impl Tiling {
                             },
                         )),
                 ),
-            // The sidebar says what it is; a title would only repeat "Threads".
-            None if pane.show == SIDEBAR => div().flex_1(),
+            // The sidebar says what it is; a title would only repeat
+            // "Threads". Its New thread and Open folder go here instead.
+            None if pane.show == SIDEBAR => {
+                div().flex_1().min_w_0().h(height).flex_row().items_center().child(mount(
+                    Ref::panel(SIDEBAR_HEADER),
+                    "sidebar/header",
+                    "{}",
+                ))
+            }
             // Click the title to change what the pane shows. It looks like
             // the rest of the header under the pointer, as a window's title
             // does: no highlight, and the arrow (`on_click` sets the hand, so

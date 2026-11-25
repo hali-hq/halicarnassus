@@ -126,6 +126,8 @@ impl Plugin for Sidebar {
         let built = manifest("hal.sidebar", "Sidebar")
             .description("Projects and their threads")
             .panel("threads", "Threads")
+            // New thread and Open folder, for the layout's header.
+            .panel("header", "Sidebar header")
             .command("new-thread", "New thread", None)
             .command("open-folder", "Open folder…", Some("cmd-o"))
             .command("archived", "Archived threads", None)
@@ -181,6 +183,11 @@ impl Plugin for Sidebar {
     fn render(&mut self, view: &ViewInfo) -> El {
         if view.surface == "settings" {
             return self.settings(highlighted_setting(view).as_deref());
+        }
+        if view.surface == "header" {
+            // Two fixed buttons: nothing the list hears about changes them.
+            interests::subscribe_view(view.id, &[]);
+            return header_buttons();
         }
         // Ages count in minutes, in the list and the archive alike: draw
         // them again once a minute, since nothing else needs to while the
@@ -329,52 +336,9 @@ impl Plugin for Sidebar {
         div()
             .size_full()
             .flex_col()
-            .child(
-                div()
-                    .p(8.)
-                    .flex_row()
-                    .gap(6.)
-                    .child(
-                        div()
-                            .flex_1()
-                            // Shrinks in a narrow pane (label first), so the
-                            // folder button keeps its room.
-                            .min_w_0()
-                            .overflow_hidden()
-                            .flex_row()
-                            .items_center()
-                            .gap(8.)
-                            .px(10.)
-                            .py(6.)
-                            .rounded(8.)
-                            .text_sm()
-                            .text_color("text")
-                            .bg("surface")
-                            .border_1()
-                            .border_color("border")
-                            .hover(|s| s.bg("surface-hover"))
-                            .on_click("new-thread")
-                            .child(icon("plus").size(14.).text_color("text-muted"))
-                            .child(div().min_w_0().truncate().child("New thread")),
-                    )
-                    .child(
-                        div()
-                            .flex_row()
-                            .items_center()
-                            .justify_center()
-                            .w(34.)
-                            .flex_none()
-                            .rounded(8.)
-                            .bg("surface")
-                            .border_1()
-                            .border_color("border")
-                            .text_color("text-muted")
-                            .hover(|s| s.bg("surface-hover").text_color("text"))
-                            .tooltip("Open folder (⌘O)")
-                            .on_click("open-folder")
-                            .child(icon("folder-open").size(14.)),
-                    ),
-            )
+            // In the tiling layout these sit in the pane's header instead
+            // (the `header` panel).
+            .when(prop(view, "header").is_none(), |d| d.child(new_buttons()))
             .child(list)
             .when(cursor.is_some(), |d| d.child(self.key_hints()))
             .child(
@@ -1820,6 +1784,66 @@ fn small_button(label: &str, color: &str, act: String) -> El {
         .hover(|s| s.bg("surface-raised"))
         .on_click(act)
         .child(label.to_owned())
+}
+
+/// New thread and Open folder, above the list when nothing else shows them.
+fn new_buttons() -> El {
+    div()
+        .p(8.)
+        .flex_row()
+        .gap(6.)
+        .child(
+            div()
+                .flex_1()
+                // Shrinks in a narrow pane (label first), so the
+                // folder button keeps its room.
+                .min_w_0()
+                .overflow_hidden()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .px(10.)
+                .py(6.)
+                .rounded(8.)
+                .text_sm()
+                .text_color("text")
+                .bg("surface")
+                .border_1()
+                .border_color("border")
+                .hover(|s| s.bg("surface-hover"))
+                .on_click("new-thread")
+                .child(icon("plus").size(14.).text_color("text-muted"))
+                .child(div().min_w_0().truncate().child("New thread")),
+        )
+        .child(
+            div()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .w(34.)
+                .flex_none()
+                .rounded(8.)
+                .bg("surface")
+                .border_1()
+                .border_color("border")
+                .text_color("text-muted")
+                .hover(|s| s.bg("surface-hover").text_color("text"))
+                .tooltip("Open folder (⌘O)")
+                .on_click("open-folder")
+                .child(icon("folder-open").size(14.)),
+        )
+}
+
+/// The `header` panel: New thread and Open folder as icons, for the
+/// layout to put in the sidebar pane's header (it then mounts the list with
+/// a `header` prop, so the list leaves its own out).
+fn header_buttons() -> El {
+    div()
+        .flex_row()
+        .items_center()
+        .gap(2.)
+        .child(icon_button("plus").tooltip("New thread").on_click("new-thread"))
+        .child(icon_button("folder-open").tooltip("Open folder (⌘O)").on_click("open-folder"))
 }
 
 /// An icon in the footer, named by its tooltip.

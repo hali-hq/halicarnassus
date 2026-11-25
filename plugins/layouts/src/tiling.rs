@@ -67,6 +67,8 @@ pub use self::{
 };
 
 const SIDEBAR: &str = "panel:hal.sidebar/threads";
+/// The sidebar's New thread and Open folder, mounted in its pane's header.
+const SIDEBAR_HEADER: &str = "hal.sidebar/header";
 
 /// The terminal plugin's tabbed panel, and the file tree, for the presets.
 const TERMINAL: &str = "panel:hal.terminal/terminal";
