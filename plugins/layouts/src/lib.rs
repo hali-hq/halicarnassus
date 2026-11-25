@@ -484,6 +484,8 @@ impl Plugin for Layouts {
             &tiling::DRAG_DRAWN.map(str::to_owned),
             tiling::DRAG_WATCH,
         );
+        // A thread dragged over a tab strip or header: the tab it would become.
+        host::watch_reference_drops(&tiling::REF_DRAWN.map(str::to_owned), tiling::REF_HOVER);
         // …gliding there, while pane motion is on.
         host::glide_nodes(&[tiling::GLIDE_PREFIX.to_owned()]);
         // State from a build before workspaces has none: load what's saved instead.

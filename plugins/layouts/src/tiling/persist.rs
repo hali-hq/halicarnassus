@@ -210,6 +210,7 @@ impl Persist for Tiling {
             elsewhere: Vec::new(),
             history: History::default(),
             drag: None,
+            ref_hover: None,
         })
     }
 }

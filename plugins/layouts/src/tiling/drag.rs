@@ -27,6 +27,13 @@ pub const DRAG_WATCH: &str = "tile-drag";
 /// The `drag` actions it follows: a pane's header, a tab.
 pub const DRAG_PREFIXES: [&str; 2] = ["pane:", "tab:"];
 
+/// What the host sends when a reference dragged in from elsewhere comes
+/// over a tab strip or header, moves or goes (`watch-reference-drops`).
+pub const REF_HOVER: &str = "tile-ref-hover";
+
+/// The drop targets that show the tab a dragged reference would become.
+pub const REF_DRAWN: [&str; 1] = ["tab-strip"];
+
 /// The glass over a dragged pane's new place.
 pub(super) const DRAG_GLASS: &str = "tile-drag-glass";
 
@@ -299,6 +306,22 @@ impl Tiling {
         }
         self.focus(to);
         true
+    }
+
+    /// The reference dragged over `pane`'s strip or header, if dropping it
+    /// there would add a tab (rather than bring one forward). The pane draws
+    /// it as that tab.
+    pub(super) fn incoming_tab(&self, pane: &Pane) -> Option<&str> {
+        let (over, reference) = self.ref_hover.as_ref()?;
+        (*over == pane.id && reference != SIDEBAR && pane.tab_showing(reference).is_none())
+            .then_some(reference.as_str())
+    }
+
+    /// The tab of `pane` that already shows the reference dragged over it:
+    /// dropping brings it forward.
+    pub(super) fn landing_tab(&self, pane: &Pane) -> Option<usize> {
+        let (over, reference) = self.ref_hover.as_ref()?;
+        (*over == pane.id).then(|| pane.tab_showing(reference))?
     }
 
     /// The drop zones over the layout while something's dragged: one per

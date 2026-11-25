@@ -59,7 +59,7 @@ use self::{
     drag::*, focus::*, ghost::*, picker::*, render::*, resize::*, tabs::*, tree::*, undo::History,
 };
 pub use self::{
-    drag::{DRAG_DRAWN, DRAG_PREFIXES, DRAG_WATCH, GLIDE_PREFIX},
+    drag::{DRAG_DRAWN, DRAG_PREFIXES, DRAG_WATCH, GLIDE_PREFIX, REF_DRAWN, REF_HOVER},
     focus::Dir,
     presets::Preset,
     render::title_of,
@@ -233,7 +233,7 @@ impl Pane {
     }
 
     /// The tab showing `reference`, if one does.
-    fn tab_showing(&self, reference: &str) -> Option<usize> {
+    pub(super) fn tab_showing(&self, reference: &str) -> Option<usize> {
         self.tab_shows().iter().position(|s| *s == reference)
     }
 
@@ -472,6 +472,10 @@ pub struct Tiling {
     /// A pane being dragged by its header, and where it would land (see
     /// `drag`). Not saved.
     drag: Option<MouseDrag>,
+    /// A reference dragged in from elsewhere (a thread from the sidebar)
+    /// over a pane's tab strip or header: (the pane, the reference). The
+    /// pane shows the tab it would become. Not saved.
+    ref_hover: Option<(u32, String)>,
 }
 
 struct Added {
@@ -538,6 +542,7 @@ impl Tiling {
             elsewhere: Vec::new(),
             history: History::default(),
             drag: None,
+            ref_hover: None,
         }
     }
 

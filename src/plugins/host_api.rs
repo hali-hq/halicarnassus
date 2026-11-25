@@ -929,6 +929,16 @@ impl Host for HostState {
         super::view::followed_drag(&self.plugin_id, self.app())
     }
 
+    fn watch_reference_drops(&mut self, targets: Vec<String>, action: String) {
+        self.effects
+            .push(Effect::WatchReferences(super::registry::ReferenceWatch { targets, action }));
+    }
+
+    fn hovered_reference(&mut self) -> Option<t::ReferenceHover> {
+        self.reads("hovered-reference", &[Topic::Views], Read::List);
+        super::view::hovered_reference(&self.plugin_id, self.app())
+    }
+
     fn drag_cards(&mut self, cards: Vec<t::DragCard>) {
         self.effects.push(Effect::DragCards(cards));
     }

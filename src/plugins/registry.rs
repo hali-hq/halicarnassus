@@ -65,6 +65,9 @@ pub struct PluginEntry {
     pub list_drops: Vec<(String, t::Axis)>,
     /// The drags it follows (`watch-drags`). Cleared when it reloads.
     pub watch_drags: Option<DragWatch>,
+    /// The targets over which it shows a dragged reference itself
+    /// (`watch-reference-drops`). Cleared when it reloads.
+    pub watch_references: Option<ReferenceWatch>,
     /// Its drags drawn as small windows (`drag-cards`). Cleared when it
     /// reloads.
     pub drag_cards: Vec<t::DragCard>,
@@ -169,6 +172,7 @@ impl PluginEntry {
             command_states: Vec::new(),
             list_drops: Vec::new(),
             watch_drags: None,
+            watch_references: None,
             drag_cards: Vec::new(),
             glide_nodes: Vec::new(),
             divider_clicks: String::new(),
@@ -332,6 +336,16 @@ impl DragWatch {
     pub fn draws(&self, action: &str) -> bool {
         self.drawn.iter().any(|prefix| action_has_prefix(action, prefix))
     }
+}
+
+/// The `drop-reference` targets over which a plugin shows a dragged
+/// reference itself (`watch-reference-drops`).
+#[derive(Clone, Debug)]
+pub struct ReferenceWatch {
+    /// Their actions start with one of these (as `list-drops`).
+    pub targets: Vec<String>,
+    /// What it hears when a reference comes over one, moves, leaves or ends.
+    pub action: String,
 }
 
 /// Whether `action` is `prefix`, or `prefix` and then `:` and more: how
@@ -661,6 +675,15 @@ impl PluginRegistry {
         let entry = self.entries.iter().find(|e| e.instance.is_some() && e.id() == Some(plugin))?;
         let watch = entry.watch_drags.as_ref()?;
         watch.prefixes.iter().any(|p| payload.starts_with(p.as_str())).then_some(watch)
+    }
+
+    /// What `plugin` hears about a reference dragged over its target
+    /// `target` (a `drop-reference` action), if it shows that itself
+    /// (`watch-reference-drops`).
+    pub fn reference_watch(&self, plugin: &str, target: &str) -> Option<&ReferenceWatch> {
+        let entry = self.entries.iter().find(|e| e.instance.is_some() && e.id() == Some(plugin))?;
+        let watch = entry.watch_references.as_ref()?;
+        watch.targets.iter().any(|p| action_has_prefix(target, p)).then_some(watch)
     }
 
     /// The id prefixes of `plugin`'s nodes that glide (`glide-nodes`).
@@ -1600,6 +1623,7 @@ fn reach(effect: &Effect) -> Reach {
         // as panes resize, every frame of a window resize.
         | Effect::DragCards(_)
         | Effect::WatchDrags(_)
+        | Effect::WatchReferences(_)
         // Read as nodes are built, and set in `init`; motion only changes
         // how the next change looks.
         | Effect::GlideNodes(_)
@@ -1952,6 +1976,15 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 cx.update_global::<PluginRegistry, _>(|registry, _| {
                     for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
                         entry.watch_drags.clone_from(&watch);
+                    }
+                })
+            }
+            Effect::WatchReferences(watch) => {
+                // No targets: it shows none itself.
+                let watch = Some(watch).filter(|w| !w.targets.is_empty());
+                cx.update_global::<PluginRegistry, _>(|registry, _| {
+                    for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+                        entry.watch_references.clone_from(&watch);
                     }
                 })
             }
@@ -2444,6 +2477,10 @@ pub(crate) mod tests {
                 prefixes: vec!["pane:".into()],
                 drawn: vec!["tile-drop".into()],
                 action: "tile-drag".into(),
+            }),
+            Effect::WatchReferences(ReferenceWatch {
+                targets: vec!["tab-strip".into()],
+                action: "tile-ref-hover".into(),
             }),
             Effect::SetMotion { windows: true, panes: false },
             // Browser: `webview_show`; lists: `scroll_to_child`.

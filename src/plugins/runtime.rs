@@ -119,6 +119,8 @@ pub enum Effect {
     ListDrops(Vec<(String, t::Axis)>),
     /// `watch-drags`: the drags a plugin follows.
     WatchDrags(super::registry::DragWatch),
+    /// `watch-reference-drops`: targets showing a dragged reference themselves.
+    WatchReferences(super::registry::ReferenceWatch),
     /// `drag-cards`: drags drawn as small windows.
     DragCards(Vec<t::DragCard>),
     /// `glide-nodes`: id prefixes of nodes that glide when a drag moves them.

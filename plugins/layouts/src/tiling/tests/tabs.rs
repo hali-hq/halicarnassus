@@ -193,3 +193,22 @@ fn a_thread_dropped_on_a_header_joins_the_pane_as_a_tab() {
     assert_eq!(t.root.pane(3).unwrap().tab_shows(), ["thread:d"]);
     assert!(!t.put_dropped(99, "thread:d", None), "no such pane");
 }
+
+#[test]
+fn a_thread_dragged_over_a_pane_shows_the_tab_it_would_become() {
+    let mut t = Tiling::default();
+    *t.root.pane_mut(3).unwrap() = conv(3);
+    let pane = |t: &Tiling| t.root.pane(3).unwrap().clone();
+    assert_eq!(t.incoming_tab(&pane(&t)), None, "nothing dragged");
+    // Over the pane: a new tab, as nothing in it shows that thread.
+    t.ref_hover = Some((3, "thread:b".into()));
+    assert_eq!(t.incoming_tab(&pane(&t)), Some("thread:b"));
+    assert_eq!(t.landing_tab(&pane(&t)), None);
+    // Over another pane: not this one's.
+    t.ref_hover = Some((2, "thread:b".into()));
+    assert_eq!(t.incoming_tab(&pane(&t)), None);
+    // A thread it shows already: no new tab, its tab comes forward.
+    t.ref_hover = Some((3, "thread:t3".into()));
+    assert_eq!(t.incoming_tab(&pane(&t)), None);
+    assert_eq!(t.landing_tab(&pane(&t)), Some(0));
+}

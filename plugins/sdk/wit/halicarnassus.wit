@@ -342,6 +342,16 @@ interface types {
         over: option<tuple<string, drop-edge>>,
     }
 
+    /// A reference dragged over one of your `drop-reference` targets that
+    /// `watch-reference-drops` names, as `hovered-reference` says.
+    record reference-hover {
+        /// The dragged node's `drag-reference` action: the reference.
+        reference: string,
+        /// The target's `drop-reference` action.
+        over: string,
+        edge: drop-edge,
+    }
+
     /// One of your drags drawn as a small window under the pointer
     /// (`drag-cards`), rather than its tooltip.
     record drag-card {
@@ -1873,7 +1883,7 @@ interface host {
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
         file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, workspace-context, catalog-entry, catalog-item, backdrop-spec,
         input-span, input-chip, message-sender, work-location, mention-source, send-options,
-        background-task, extension, extension-ref, axis, drag-state, drag-card,
+        background-task, extension, extension-ref, axis, drag-state, drag-card, reference-hover,
         notification-spec, notification,
         thread-token-usage, vector-scene, text-measure, vector-zoom-op,
     };
@@ -2350,6 +2360,18 @@ interface host {
     watch-drags: func(prefixes: list<string>, drawn: list<string>, action: string);
     /// The drag `watch-drags` follows, while one is under way.
     current-drag: func() -> option<drag-state>;
+    /// Show what a reference dragged over some of your `drop-reference`
+    /// targets would do yourself (a tab it would become, say): those whose
+    /// action starts with one of `targets` (`"tab-strip"` covers
+    /// `tab-strip:<id>`). The host draws no highlight over them, and you get
+    /// `ui-event::action(action)` when a `drag-reference` comes over one,
+    /// moves to another or to another edge, leaves, or ends, dropped or not.
+    /// `hovered-reference` says where it is. Ask from that event, not from
+    /// `render`.
+    watch-reference-drops: func(targets: list<string>, action: string);
+    /// The reference dragged over one of the targets
+    /// `watch-reference-drops` names, while it's there.
+    hovered-reference: func() -> option<reference-hover>;
     /// Draw these drags of yours as small windows under the pointer (a
     /// title bar, a blank body), each matched by its whole `drag` action.
     /// Replaces what you set before: set it again when they change.
@@ -3170,7 +3192,8 @@ interface host {
         thread-items,
         /// What's on screen and where the focus is. Reads: `views`,
         /// `focused-view`, `offscreen`, `current-workspace`,
-        /// `current-drag`. Events: `views-changed`, `focus-changed`.
+        /// `current-drag`, `hovered-reference`. Events: `views-changed`,
+        /// `focus-changed`.
         views,
         /// Reads: `catalog`, `recent`. Event: `catalog-changed`. The
         /// catalog lists threads by title and status, so a `threads` change
