@@ -904,6 +904,11 @@ pub trait Styled: Sized {
     fn mono(self) -> Self {
         self.with(Style::Mono)
     }
+    /// Text in font family `family` (to preview a font, say). Prefer the
+    /// app's own and [`mono`](Self::mono): they follow the user's choice.
+    fn font_family(self, family: impl Into<String>) -> Self {
+        self.with(Style::FontFamily(family.into()))
+    }
     /// Italic text.
     fn italic(self) -> Self {
         self.with(Style::Italic)

@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     processes::grants::{PendingApprovals, Question},
-    ui::{motion, spinner, theme},
+    ui::{fonts, motion, spinner, theme},
 };
 
 /// A panel shown over everything (`open-modal`, `open-fullscreen`).
@@ -507,7 +507,7 @@ impl Root {
                         .justify_center()
                         .gap_x_3()
                         .text_xs()
-                        .font_family(theme::MONO_FONT)
+                        .font_family(fonts::mono())
                         .text_color(theme::text_faint())
                         .children(building.into_iter().map(|key| div().child(key))),
                 )
@@ -547,7 +547,7 @@ impl Root {
                     .children(status.error.map(|e| {
                         div()
                             .text_xs()
-                            .font_family(theme::MONO_FONT)
+                            .font_family(fonts::mono())
                             .text_color(theme::text_muted())
                             .child(truncate(&e, 1200))
                     })),
@@ -689,7 +689,7 @@ impl Root {
                             .max_h(px(180.))
                             .overflow_y_scroll()
                             .text_xs()
-                            .font_family(theme::MONO_FONT)
+                            .font_family(fonts::mono())
                             .text_color(theme::text_muted())
                             .child(truncate(&err, 4000)),
                     )
@@ -1089,7 +1089,7 @@ impl Render for Root {
             .bg(theme::app_bg())
             .text_color(theme::text())
             .text_size(px(14.))
-            .font_family(theme::UI_FONT)
+            .font_family(fonts::ui())
             // Watching only, for the modifier hint: modifiers and presses go
             // on to do what they always do.
             .on_modifiers_changed(|event, window, cx| {
@@ -1193,6 +1193,13 @@ fn toasts_over_pages() -> AnyElement {
         div().into_any_element()
     }
 }
+
+/// The modal layer's draw priority. Plugins' popups (`overlay`) share it:
+/// GPUI draws ties in the order they were laid out, so a pane's popup draws
+/// under a modal opened over it, and a popup inside the modal (laid out
+/// after it, as a nested deferred draw) over it. Under it, a menu in Settings
+/// was hidden behind the very window it opened in.
+pub const MODAL_PRIORITY: usize = 3;
 
 /// The modifier hint: a plugin's panel at the bottom of the window, in a
 /// column at most 720 px wide, over the app but under any modal. It takes no
@@ -1389,7 +1396,7 @@ fn modal_layer(
     // A fullscreen panel fades without moving: it has no frame to move.
     let rise = if opened.fullscreen { 0. } else { motion::WINDOW_RISE };
     let layer = moving(layer, frame, motion, dim, rise);
-    deferred(layer).priority(3).into_any_element()
+    deferred(layer).priority(MODAL_PRIORITY).into_any_element()
 }
 
 /// The modal layer (`layer`, dimmed `dim`) with its window (`frame`), as

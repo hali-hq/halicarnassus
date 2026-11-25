@@ -70,6 +70,7 @@ fn main() {
         stall::start(cx);
         set_dock_icon();
         highlight::warm_up();
+        ui::fonts::register(cx);
         watcher::init(cx);
         let state = cx.new(|cx| app_state::AppState::new(explicit, cx));
         handoff::mark("threads loaded");

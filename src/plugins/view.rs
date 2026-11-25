@@ -29,7 +29,7 @@ use super::{
     slider,
 };
 use crate::ui::{
-    Tooltip,
+    Tooltip, fonts,
     icons::{self, Icon},
     markdown,
     selection::{SelCtx, Selection, SelectionState, SharedSelection},
@@ -194,6 +194,9 @@ struct ListEntry {
     /// Where it was before a restart in place: the top row's key and how far
     /// into it, put back once that row is in the list.
     restore: Option<scrolls::Pending<(String, Pixels)>>,
+    /// The `fonts::generation` its rows were measured in: a new font sizes
+    /// every row anew.
+    fonts_at: u64,
 }
 
 /// A scrolling box with an id, whose handle `scroll-to-child` moves.
@@ -1852,7 +1855,7 @@ impl PluginView {
                             ),
                     ),
             )
-            .priority(1)
+            .priority(super::root::MODAL_PRIORITY)
         });
         anchor_box
             .children(backdrop)
@@ -1860,7 +1863,8 @@ impl PluginView {
                 deferred(
                     anchored().anchor(corner).snap_to_window_with_margin(px(8.)).child(content),
                 )
-                .priority(2),
+                // After the backdrop, which shares it: ties draw in order.
+                .priority(super::root::MODAL_PRIORITY),
             )
             .into_any_element()
     }
@@ -2387,11 +2391,16 @@ impl PluginView {
                     base,
                     drawn: false,
                     restore,
+                    fonts_at: fonts::generation(),
                 };
                 self.lists.entry(spec.id.clone()).or_insert(entry)
             }
         };
         entry.drawn = true;
+        if entry.fonts_at != fonts::generation() {
+            entry.fonts_at = fonts::generation();
+            entry.state.remeasure();
+        }
         let mut spliced_from = None;
         let (old, new) = (&entry.keys, &spec.items);
         if old != new {
@@ -3031,7 +3040,8 @@ fn apply_styles<E: Styled>(mut e: E, styles: &[t::Style]) -> E {
             S::TextColor(c) => e.text_color(resolve_color(c)),
             S::TextSize(v) => e.text_size(px(*v)),
             S::FontWeight(w) => e.font_weight(font_weight(*w)),
-            S::Mono => e.font_family(theme::MONO_FONT),
+            S::Mono => e.font_family(fonts::mono()),
+            S::FontFamily(family) => e.font_family(SharedString::from(family.clone())),
             S::Italic => e.italic(),
             S::LineHeight(m) => e.line_height(relative(*m)),
             S::Truncate => e.truncate(),
@@ -3690,7 +3700,7 @@ pub fn error_box(err: &str, plugin: Option<String>, cx: &mut App) -> AnyElement 
         ))
         .child(
             div()
-                .font_family(theme::MONO_FONT)
+                .font_family(fonts::mono())
                 .text_xs()
                 .text_color(theme::text_muted())
                 .child(err.to_owned()),

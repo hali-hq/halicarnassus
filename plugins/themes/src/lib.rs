@@ -12,6 +12,68 @@ const THEME_KEY: &str = "theme";
 const SEE_THROUGH_KEY: &str = "see-through";
 const BLUR_KEY: &str = "blur";
 const MOTION_KEY: &str = "motion";
+const UI_FONT_KEY: &str = "font-ui";
+const MONO_FONT_KEY: &str = "font-mono";
+
+/// A font on offer: (the family `set-fonts` gets, "" for the app's own;
+/// what the picker calls it; the family that draws its name).
+type FontChoice = (&'static str, &'static str, &'static str);
+
+/// For everything but code. The host bundles all but the system font.
+const UI_FONTS: [FontChoice; 4] = [
+    ("", "System (SF Pro)", ".SystemUIFont"),
+    ("Inter", "Inter", "Inter"),
+    ("Geist", "Geist", "Geist"),
+    ("IBM Plex Sans", "IBM Plex Sans", "IBM Plex Sans"),
+];
+/// For code, diffs, file views and terminals. The host bundles these but
+/// Menlo, and loads SF Mono from macOS.
+const MONO_FONTS: [FontChoice; 6] = [
+    ("", "Menlo", "Menlo"),
+    (".SF NS Mono", "SF Mono", ".SF NS Mono"),
+    ("JetBrains Mono", "JetBrains Mono", "JetBrains Mono"),
+    ("Geist Mono", "Geist Mono", "Geist Mono"),
+    ("CommitMono", "Commit Mono", "CommitMono"),
+    ("IBM Plex Mono", "IBM Plex Mono", "IBM Plex Mono"),
+];
+
+/// Which font a picker sets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Ui,
+    Mono,
+}
+
+impl Slot {
+    fn name(self) -> &'static str {
+        match self {
+            Slot::Ui => "ui",
+            Slot::Mono => "mono",
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "ui" => Some(Slot::Ui),
+            "mono" => Some(Slot::Mono),
+            _ => None,
+        }
+    }
+
+    fn choices(self) -> &'static [FontChoice] {
+        match self {
+            Slot::Ui => &UI_FONTS,
+            Slot::Mono => &MONO_FONTS,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Slot::Ui => UI_FONT_KEY,
+            Slot::Mono => MONO_FONT_KEY,
+        }
+    }
+}
 
 /// The app icons (the host's `app-icon` names) and what the picker calls them.
 const APP_ICONS: [(&str, &str); 3] =
@@ -202,6 +264,11 @@ struct Themes {
     see_through: usize,
     blur: usize,
     motion: usize,
+    /// The families picked ("" for the app's own).
+    ui_font: String,
+    mono_font: String,
+    /// The font picker that's open.
+    open: Option<Slot>,
 }
 
 /// Tell the host what moves at `level` of `MOTION`.
@@ -266,6 +333,88 @@ impl Themes {
         self.motion = level.min(MOTION.len() - 1);
         host::kv_set(MOTION_KEY, Some(&self.motion.to_string()));
         apply_motion(self.motion);
+    }
+
+    fn font(&self, slot: Slot) -> &str {
+        match slot {
+            Slot::Ui => &self.ui_font,
+            Slot::Mono => &self.mono_font,
+        }
+    }
+
+    /// Pick `family` for `slot`, save it and tell the host. Only what's on
+    /// offer: anything else is the app's own.
+    fn set_font(&mut self, slot: Slot, family: &str) {
+        let family = slot.choices().iter().find(|c| c.0 == family).map_or("", |c| c.0);
+        match slot {
+            Slot::Ui => family.clone_into(&mut self.ui_font),
+            Slot::Mono => family.clone_into(&mut self.mono_font),
+        }
+        host::kv_set(slot.key(), (!family.is_empty()).then_some(family));
+        host::set_fonts(&self.ui_font, &self.mono_font);
+    }
+
+    /// A font picker: the current font, named in itself, that opens a list
+    /// of them all, each named in itself.
+    fn font_picker(&self, label: &str, slot: Slot) -> El {
+        let current = self.font(slot);
+        let choices = slot.choices();
+        let (_, name, family) =
+            choices.iter().find(|c| c.0 == current).copied().unwrap_or(choices[0]);
+        let open = self.open == Some(slot);
+        let menu = || {
+            overlay(OverlayAnchor::BelowLeft)
+                .on_click_outside("font-close")
+                .mt(4.)
+                .w(200.)
+                .p(4.)
+                .rounded(8.)
+                .bg("surface-raised")
+                .border_1()
+                .border_color("border-strong")
+                .shadow()
+                .flex_col()
+                .children(choices.iter().map(|&(value, name, family)| {
+                    div()
+                        .flex_row()
+                        .items_center()
+                        .gap(8.)
+                        .px(8.)
+                        .py(5.)
+                        .rounded(5.)
+                        .text_sm()
+                        .text_color("text")
+                        .cursor_pointer()
+                        .hover(|s| s.bg("surface-hover"))
+                        .on_click(format!("font:{}:{value}", slot.name()))
+                        .child(div().grow(1.).font_family(family).child(name))
+                        .when(value == current, |d| {
+                            d.child(icon("check").size(12.).text_color("accent"))
+                        })
+                }))
+        };
+        let field = div()
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .w(200.)
+            .px(10.)
+            .py(4.)
+            .rounded(8.)
+            .bg("surface")
+            .border(1.)
+            .border_color(if open { "accent" } else { "border" })
+            .cursor_pointer()
+            .hover(|s| s.bg("surface-hover"))
+            .on_click(format!("font-open:{}", slot.name()))
+            .child(div().grow(1.).text_sm().text_color("text").font_family(family).child(name))
+            .child(icon("chevron-down").size(12.).text_color("text-muted"));
+        div()
+            .flex_row()
+            .items_center()
+            .gap(10.)
+            .child(div().w(120.).child(text(label.to_owned()).text_xs().text_color("text-muted")))
+            .child(div().child(field).when(open, |d| d.child(menu())))
     }
 
     /// The app icon picker: each icon as a tile, the one in use marked.
@@ -405,6 +554,11 @@ impl Plugin for Themes {
             .setting("see-through", "See-through", "transparent translucent opacity window desktop")
             .setting("blur", "Blur", "frosted glass backdrop")
             .setting("motion", "Motion", "animation animate transitions fade glide reduce motion")
+            .setting(
+                "fonts",
+                "Fonts",
+                "font typeface interface code terminal monospace inter geist jetbrains plex sf",
+            )
             .setting("app-icon", "App icon", "icon dock logo blueprint blue original")
             .command("settings", "Appearance…", None);
         for theme in THEMES {
@@ -412,6 +566,15 @@ impl Plugin for Themes {
         }
         for (ix, (_, label, ..)) in MOTION.iter().enumerate() {
             m = m.command(&format!("motion-{ix}"), &format!("Motion: {label}"), None);
+        }
+        for (slot, what) in [(Slot::Ui, "Interface font"), (Slot::Mono, "Code font")] {
+            for (ix, (_, name, _)) in slot.choices().iter().enumerate() {
+                m = m.command(
+                    &format!("font-{}-{ix}", slot.name()),
+                    &format!("{what}: {name}"),
+                    None,
+                );
+            }
         }
         for (name, label) in APP_ICONS {
             m = m.command(&format!("app-icon-{name}"), &format!("App icon: {label}"), None);
@@ -434,6 +597,14 @@ impl Plugin for Themes {
         host::set_blur(BLUR[self.blur].1);
         self.motion = saved(MOTION_KEY, MOTION.len()).unwrap_or(MOTION_DEFAULT);
         apply_motion(self.motion);
+        // A saved name this build doesn't offer is the app's own.
+        let saved = |slot: Slot| {
+            let name = host::kv_get(slot.key()).unwrap_or_default();
+            slot.choices().iter().find(|c| c.0 == name).map_or("", |c| c.0).to_owned()
+        };
+        self.ui_font = saved(Slot::Ui);
+        self.mono_font = saved(Slot::Mono);
+        host::set_fonts(&self.ui_font, &self.mono_font);
         let mut saved = host::kv_get(THEME_KEY).unwrap_or_default();
         // OLED Islands was briefly a theme; its gaps are a layout setting now.
         if saved == "oled-islands" {
@@ -452,6 +623,17 @@ impl Plugin for Themes {
             .scroll_y()
             .child(settings_heading("Theme", hl == Some("theme")))
             .children(THEMES.iter().map(|t| self.card(t)))
+            .child(div().pt(8.).child(settings_heading("Fonts", hl == Some("fonts"))))
+            .child(self.font_picker("Interface", Slot::Ui))
+            .child(self.font_picker("Code and terminal", Slot::Mono))
+            .child(
+                text(
+                    "Code and terminal covers code blocks, diffs, files and terminals. \
+                     The app brings all of these but the system's own.",
+                )
+                .text_xs()
+                .text_color("text-faint"),
+            )
             .child(div().pt(8.).child(settings_heading("Appearance", matches!(hl, Some("see-through" | "blur")))))
             .child(Self::levels(
                 "See-through",
@@ -499,12 +681,31 @@ impl Plugin for Themes {
                     self.set_motion(level);
                 }
             }
+            UiEvent::Command(id) if id.starts_with("font-") => {
+                let pick = id.trim_start_matches("font-").split_once('-').and_then(|(slot, ix)| {
+                    let slot = Slot::parse(slot)?;
+                    Some((slot, slot.choices().get(ix.parse::<usize>().ok()?)?.0))
+                });
+                if let Some((slot, family)) = pick {
+                    self.set_font(slot, family);
+                }
+            }
             UiEvent::Command(id) if id.starts_with("app-icon-") => {
                 set_app_icon(id.trim_start_matches("app-icon-"));
             }
             UiEvent::Command(id) => self.pick(&id),
             UiEvent::Action(a) => {
-                if let Some(name) = a.strip_prefix("app-icon:") {
+                if a == "font-close" {
+                    self.open = None;
+                } else if let Some(slot) = a.strip_prefix("font-open:").and_then(Slot::parse) {
+                    self.open = if self.open == Some(slot) { None } else { Some(slot) };
+                } else if let Some((slot, family)) =
+                    a.strip_prefix("font:").and_then(|f| f.split_once(':'))
+                    && let Some(slot) = Slot::parse(slot)
+                {
+                    self.open = None;
+                    self.set_font(slot, family);
+                } else if let Some(name) = a.strip_prefix("app-icon:") {
                     set_app_icon(name);
                 } else if let Some(id) = a.strip_prefix("pick:") {
                     self.pick(id);

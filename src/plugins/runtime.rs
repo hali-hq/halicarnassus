@@ -231,6 +231,11 @@ pub enum Effect {
         windows: bool,
         panes: bool,
     },
+    /// `set-fonts`: the interface's and code's font families.
+    SetFonts {
+        ui: String,
+        mono: String,
+    },
     /// `webview-show`: (node id, the page, or none to stop).
     WebviewShow(String, Option<u32>),
     /// `select-input`: focus an input with its text selected.
