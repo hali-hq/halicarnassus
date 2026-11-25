@@ -29,7 +29,9 @@ struct Block {
     ins: Vec<usize>,
 }
 
-pub(super) fn solve(want: &[f32], weight: &[f32], cons: &[Con]) -> Vec<f32> {
+/// The places, and whether the constraints were free of cycles (else
+/// those in one may not hold).
+pub(super) fn solve(want: &[f32], weight: &[f32], cons: &[Con]) -> (Vec<f32>, bool) {
     let n = want.len();
     let mut ins: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut outs: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -119,7 +121,7 @@ pub(super) fn solve(want: &[f32], weight: &[f32], cons: &[Con]) -> Vec<f32> {
             x[v] = x[v].max(x[c.left] + c.gap);
         }
     }
-    x
+    (x, acyclic == n)
 }
 
 #[cfg(test)]
@@ -133,19 +135,19 @@ mod tests {
     #[test]
     fn a_chain_spreads_around_where_it_wants_to_be() {
         // All three want 0: they spread 10 apart, centred on it.
-        let x = solve(&[0., 0., 0.], &[1., 1., 1.], &chain(&[10., 10.]));
+        let (x, _) = solve(&[0., 0., 0.], &[1., 1., 1.], &chain(&[10., 10.]));
         assert!((x[0] + 10.).abs() < 1e-3 && x[1].abs() < 1e-3 && (x[2] - 10.).abs() < 1e-3);
     }
 
     #[test]
     fn heavy_ones_move_less() {
-        let x = solve(&[0., 0.], &[9., 1.], &chain(&[10.]));
+        let (x, _) = solve(&[0., 0.], &[9., 1.], &chain(&[10.]));
         assert!((x[0] + 1.).abs() < 1e-3 && (x[1] - 9.).abs() < 1e-3, "{x:?}");
     }
 
     #[test]
     fn satisfied_constraints_leave_things_alone() {
-        let x = solve(&[0., 50., 100.], &[1., 1., 1.], &chain(&[10., 10.]));
+        let (x, _) = solve(&[0., 50., 100.], &[1., 1., 1.], &chain(&[10., 10.]));
         assert_eq!(x, [0., 50., 100.]);
     }
 
@@ -158,7 +160,8 @@ mod tests {
             Con { left: 3, right: 1, gap: 5. },
             Con { left: 1, right: 2, gap: 10. },
         ];
-        let x = solve(&[0., 0., 0., 40.], &[1e-3, 1e-3, 1., 1.], &cons);
+        let (x, acyclic) = solve(&[0., 0., 0., 40.], &[1e-3, 1e-3, 1., 1.], &cons);
+        assert!(acyclic);
         assert!(x[3] - x[0] >= 5. - 1e-3 && x[1] - x[3] >= 5. - 1e-3);
         assert!(x[2] - x[1] >= 10. - 1e-3);
     }
@@ -172,7 +175,8 @@ mod tests {
             Con { left: 1, right: 1, gap: 1. },
             Con { left: 0, right: 1, gap: f32::NAN },
         ];
-        let x = solve(&[f32::NAN, 0.], &[1., f32::INFINITY], &cons);
+        let (x, acyclic) = solve(&[f32::NAN, 0.], &[1., f32::INFINITY], &cons);
+        assert!(!acyclic);
         assert_eq!(x.len(), 2);
     }
 }

@@ -218,6 +218,24 @@ fn nodes_do_not_overlap_and_groups_hold_their_own() {
             }
             false
         };
+        let nested = |a: usize, b: usize| {
+            let mut at = Some(a);
+            while let Some(h) = at {
+                if h == b {
+                    return true;
+                }
+                at = g.groups[h].parent;
+            }
+            false
+        };
+        for a in 0..p.groups.len() {
+            for b in a + 1..p.groups.len() {
+                if !nested(a, b) && !nested(b, a) {
+                    let (ra, rb) = (p.groups[a].unwrap().rect, p.groups[b].unwrap().rect);
+                    assert!(!overlaps(ra, rb), "{name}: groups {a} and {b} overlap");
+                }
+            }
+        }
         for (gi, b) in p.groups.iter().enumerate() {
             let b = b.expect("every group is drawn").rect;
             for (n, r) in p.nodes.iter().enumerate() {
@@ -231,6 +249,90 @@ fn nodes_do_not_overlap_and_groups_hold_their_own() {
                 }
             }
         }
+    }
+}
+
+/// Group boxes hold their nodes and keep apart, in chart `src`.
+fn check_boxes(name: &str, src: &str) {
+    let (g, p) = placed(src);
+    let within = |mut at: Option<usize>, gi: usize| {
+        while let Some(h) = at {
+            if h == gi {
+                return true;
+            }
+            at = g.groups[h].parent;
+        }
+        false
+    };
+    for (gi, b) in p.groups.iter().enumerate() {
+        let b = b.expect("every group is drawn").rect;
+        for (n, r) in p.nodes.iter().enumerate() {
+            if within(g.nodes[n].group, gi) {
+                assert!(
+                    inside(b, (r.x, r.y), 0.) && inside(b, (r.x + r.w, r.y + r.h), 0.),
+                    "{name}: node {n} is outside group {gi}\n{src}"
+                );
+            } else {
+                assert!(!overlaps(b, *r), "{name}: node {n} is inside group {gi}\n{src}");
+            }
+        }
+        for (gj, other) in p.groups.iter().enumerate().skip(gi + 1) {
+            if !within(Some(gi), gj) && !within(Some(gj), gi) {
+                let other = other.unwrap().rect;
+                assert!(!overlaps(b, other), "{name}: groups {gi} and {gj} overlap\n{src}");
+            }
+        }
+    }
+}
+
+#[test]
+fn clusters_that_tie_stay_in_order() {
+    // Sibling clusters with the same key once came out in a different
+    // order in different ranks: their boxes overlapped.
+    for (k, src) in [
+        "graph TD; subgraph G0; n0_0; n0_1; end; subgraph G1; n1_0; n1_1; end; subgraph G2; n2_0; n2_1; end; subgraph G3; n3_0; n3_1; n3_2; end; subgraph G4; n4_0; n4_1; n4_2; end; n1_0 --> n2_0; n0_0 --> n2_0; n1_0 --> n0_0; n2_0 --> n4_0; n1_0 --> n0_0; n2_0 --> n3_0; n2_0 --> n1_0",
+        "graph BT; subgraph G0; n0_0; n0_1; end; subgraph G1; n1_0; n1_1; end; subgraph G2; n2_0; n2_1; n2_2; end; subgraph G3; n3_0; n3_1; end; subgraph G4; n4_0; end; n0_0 --> n3_0; n4_0 --> n3_0; n1_0 --> n4_0; n4_0 --> n2_0; n4_0 --> n0_0",
+        "graph LR; subgraph G0; n0_0; end; subgraph G1; n1_0; n1_1; n1_2; end; subgraph G2; n2_0; n2_1; end; subgraph G3; n3_0; n3_1; n3_2; end; n3_0 --> n1_0; n0_0 --> n3_0; n2_0 --> n0_0; n1_0 --> n0_0; n2_0 --> n2_0; n0_0 --> n1_0; n3_0 --> n3_0; n1_0 --> n3_0",
+    ]
+    .iter()
+    .enumerate()
+    {
+        check_boxes(&format!("tie {k}"), src);
+    }
+}
+
+#[test]
+fn random_clusters_stay_boxes() {
+    // A small fixed-seed generator: the same charts every run.
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for round in 0..2000 {
+        let dir = ["TD", "LR", "BT", "RL"][next(4)];
+        let groups = 1 + next(5);
+        let mut src = format!("graph {dir}\n");
+        let mut nodes = Vec::new();
+        for gi in 0..groups {
+            src += &format!("subgraph G{gi}\n");
+            for k in 0..1 + next(3) {
+                src += &format!("n{gi}_{k}\n");
+                nodes.push(format!("n{gi}_{k}"));
+            }
+            src += "end\n";
+        }
+        for k in 0..next(4) {
+            src += &format!("free{k}\n");
+            nodes.push(format!("free{k}"));
+        }
+        for _ in 0..next(10) {
+            let (a, b) = (next(nodes.len()), next(nodes.len()));
+            src += &format!("{} --> {}\n", nodes[a], nodes[b]);
+        }
+        check_boxes(&format!("round {round}"), &src);
     }
 }
 
@@ -422,7 +524,10 @@ fn biggest_allowed_stays_quick() {
         let started = std::time::Instant::now();
         let drawn = draw(&src, &mut Estimate);
         println!("{name}: {:?}, drawn: {}", started.elapsed(), drawn.is_ok());
-        assert!(started.elapsed().as_secs_f32() < 20., "{:?}", started.elapsed());
+        // Natively these take tens of ms; the plugin's main thread can't
+        // wait a second. Debug builds are some 20 times slower.
+        let limit = if cfg!(debug_assertions) { 3. } else { 0.3 };
+        assert!(started.elapsed().as_secs_f32() < limit, "{name}: {:?}", started.elapsed());
     }
 }
 

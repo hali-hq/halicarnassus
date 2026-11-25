@@ -4,7 +4,7 @@
 //! goes, rather than failing the whole diagram. Only a diagram too big to
 //! lay out is an error.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{
     Dir, Edge, End, Graph, Group, Line, MAX_EDGES, MAX_GROUPS, MAX_NODES, Node, Shape, Style, Tip,
@@ -60,7 +60,7 @@ struct Parser {
     link_styles: Vec<(Option<Vec<usize>>, String)>,
     /// Edges' ids (`A e1@--> B`), whose `e1@{ … }` configures an edge, not
     /// a node.
-    edge_ids: std::collections::HashSet<String>,
+    edge_ids: HashSet<String>,
     /// Inside `accDescr { … }`.
     in_block_comment: bool,
     /// Past `MAX_EDGES` or `MAX_GROUPS`: stop.
@@ -193,7 +193,9 @@ impl Parser {
             if right.is_empty() {
                 break;
             }
-            if self.graph.edges.len() + left.len() * right.len() > MAX_EDGES {
+            if self.graph.edges.len().saturating_add(left.len().saturating_mul(right.len()))
+                > MAX_EDGES
+            {
                 self.too_big = true;
                 return;
             }
@@ -224,6 +226,11 @@ impl Parser {
             let shaped = s.shape();
             let class = s.class();
             let ix = self.node(&id);
+            // `a & b & …` can name many nodes in one statement: stop at the cap.
+            if self.graph.nodes.len() > MAX_NODES {
+                self.too_big = true;
+                break;
+            }
             self.mention(ix);
             let node = &mut self.graph.nodes[ix];
             if let Some((shape, label)) = shaped {
@@ -251,7 +258,7 @@ impl Parser {
         }
         self.graph.nodes.push(Node {
             id: id.to_owned(),
-            label: id.to_owned(),
+            label: clean_label(id),
             shape: Shape::Rect,
             classes: Vec::new(),
             style: Style::default(),
@@ -455,7 +462,7 @@ impl Scan<'_> {
     /// or `@{ shape: …, label: … }` (either may be missing there).
     fn shape(&mut self) -> Option<(Option<Shape>, Option<String>)> {
         if self.rest().starts_with("@{") {
-            return self.at_shape().map(|(shape, label)| (shape, label));
+            return self.at_shape();
         }
         type Closes = &'static [(&'static str, Shape)];
         const SHAPES: [(&str, Closes); 12] = [

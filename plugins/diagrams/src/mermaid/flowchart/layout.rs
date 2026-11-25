@@ -625,7 +625,7 @@ fn level(
 }
 
 /// Lay out one part of a level: `items` that edges or clusters link.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the level's context, then this part's own")]
 fn place(
     g: &Graph,
     s: &Sizes,
@@ -857,9 +857,10 @@ fn ranks(n: usize, edges: &[(usize, usize, usize)]) -> Vec<usize> {
             }
         }
     }
-    // Turning a back edge round can't make a cycle: it goes from an item to
-    // one already finished below it... unless it parallels another. Kahn's
-    // order skips whatever's left in a cycle, and those keep rank 0.
+    // With every back edge turned round this is acyclic: each edge goes from
+    // an item that finished later in the search to one that finished
+    // earlier. (Kahn's order below would leave anything in a cycle at rank
+    // 0, as a guard.)
     let mut indegree = vec![0usize; n];
     for ws in &forward {
         for &(w, _) in ws {
@@ -1176,7 +1177,8 @@ impl<'a> Lay<'a> {
         for (k, (c, its, _)) in groups.iter().enumerate() {
             let mean = (!its.is_empty())
                 .then(|| its.iter().map(|&i| key(i)).sum::<f32>() / its.len() as f32);
-            entries.push((ckey(*c, mean), usize::MAX / 2 + k, Entry::Group(k)));
+            // Ties go by cluster, the same way in every rank.
+            entries.push((ckey(*c, mean), usize::MAX / 2 + *c, Entry::Group(k)));
         }
         entries.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         for (_, _, entry) in entries {
@@ -1219,13 +1221,13 @@ impl<'a> Lay<'a> {
                 let mut k = b + 1;
                 while k > 0 {
                     not_after += tree[k];
-                    k -= k & k.wrapping_neg();
+                    k -= k.isolate_lowest_one();
                 }
                 total += seen - not_after;
                 let mut k = b + 1;
                 while k <= m {
                     tree[k] += 1;
-                    k += k & k.wrapping_neg();
+                    k += k.isolate_lowest_one();
                 }
             }
         }
@@ -1246,26 +1248,25 @@ impl<'a> Lay<'a> {
             let order: Vec<usize> =
                 if down { (1..n).collect() } else { (0..n.saturating_sub(1)).rev().collect() };
             for r in order {
-                let keys: HashMap<usize, f32> = self.layers[r]
-                    .iter()
-                    .map(|&i| {
-                        let near = if down { &self.up[i] } else { &self.down[i] };
-                        let key = if near.is_empty() {
-                            pos[i] as f32
-                        } else {
-                            near.iter().map(|&(j, _)| pos[j] as f32).sum::<f32>()
-                                / near.len() as f32
-                        };
-                        (i, key)
-                    })
-                    .collect();
+                let mut keys = vec![0f32; self.kind.len()];
+                for (i, key) in self.layers[r].iter().map(|&i| {
+                    let near = if down { &self.up[i] } else { &self.down[i] };
+                    let key = if near.is_empty() {
+                        pos[i] as f32
+                    } else {
+                        near.iter().map(|&(j, _)| pos[j] as f32).sum::<f32>() / near.len() as f32
+                    };
+                    (i, key)
+                }) {
+                    keys[i] = key;
+                }
                 let mut toks = Vec::new();
                 let items = self.layers[r].clone();
                 self.arrange(
                     0,
                     &items,
                     &[],
-                    &|i| keys[&i],
+                    &|i| keys[i],
                     &|_, mean| mean.unwrap_or(0.),
                     &mut toks,
                 );
@@ -1508,7 +1509,7 @@ impl<'a> Lay<'a> {
                         gap: self.sep(layer[k - 1], layer[k], r),
                     })
                     .collect();
-                for (k, v) in solve(&want, &weight, &cons).into_iter().enumerate() {
+                for (k, v) in solve(&want, &weight, &cons).0.into_iter().enumerate() {
                     x[layer[k]] = v;
                 }
             }
@@ -1550,7 +1551,10 @@ impl<'a> Lay<'a> {
             };
             cons.push(Con { left: n + 2 * c, right: n + 2 * c + 1, gap: least });
         }
-        let solved = solve(&want, &weight, &cons);
+        let (solved, acyclic) = solve(&want, &weight, &cons);
+        // Ranks order sibling clusters alike (`consistent`), so the sides'
+        // constraints can't form a cycle; if they did, boxes would overlap.
+        debug_assert!(acyclic, "cluster sides' constraints form a cycle");
         let sides = (0..nc).map(|c| (solved[n + 2 * c], solved[n + 2 * c + 1])).collect();
         (solved[..n].to_vec(), sides)
     }
