@@ -855,7 +855,8 @@ impl Workspaces {
             .gap(4.)
             .pl(TRAFFIC_LIGHTS_W)
             .pr(8.)
-            .bg("sidebar-bg")
+            // No fill: the window shows, and the focused pane's glow fades
+            // out over it rather than stopping at the bar.
             .window_drag()
             .child(tabs)
             .child(

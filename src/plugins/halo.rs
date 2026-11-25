@@ -94,7 +94,8 @@ pub struct Halo {
     color: Hsla,
     reach: f32,
     radius: f32,
-    clip: Option<f32>,
+    /// Out from the target's top, right, bottom and left edges.
+    clip: Option<[f32; 4]>,
     places: Places,
     render: u64,
 }
@@ -111,7 +112,7 @@ impl Halo {
             // NaN goes to 0: no light.
             reach: if spec.reach.is_nan() { 0. } else { spec.reach.clamp(0., MAX_REACH) },
             radius: spec.radius,
-            clip: spec.clip,
+            clip: spec.clip.map(|c| [c.top, c.right, c.bottom, c.left]),
             places,
             render,
         }
@@ -204,8 +205,13 @@ impl Element for Halo {
             }
         };
         match self.clip {
-            Some(clip) => window
-                .with_content_mask(Some(gpui::ContentMask { bounds: at.dilate(px(clip)) }), paint),
+            Some([top, right, bottom, left]) => {
+                let bounds = Bounds::from_corners(
+                    gpui::point(at.left() - px(left), at.top() - px(top)),
+                    gpui::point(at.right() + px(right), at.bottom() + px(bottom)),
+                );
+                window.with_content_mask(Some(gpui::ContentMask { bounds }), paint);
+            }
             None => paint(window),
         }
     }
