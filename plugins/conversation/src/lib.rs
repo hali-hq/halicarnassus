@@ -1594,7 +1594,10 @@ fn fork_button(thread: &str, item: u64, tip: &str) -> El {
         .justify_center()
         .size(20.)
         .rounded(6.)
-        .hover(|s| s.bg("surface").text_color("text-muted"))
+        // Only a background: an icon lights with the nearest hover that sets
+        // a text color, so one here would hide the icon until the pointer is
+        // on the button rather than anywhere on the message.
+        .hover(|s| s.bg("surface"))
         .tooltip(tip)
         .on_click(action("fork-at", format!("{thread}|{item}")))
         .child(icon("fork").size(12.))
