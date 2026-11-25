@@ -33,6 +33,11 @@ impl Tiling {
 
     /// Handle a tiling event. Returns whether the tree changed (and so needs saving).
     pub fn handle(&mut self, event: &UiEvent) -> bool {
+        // Whatever was dragged in has landed: no tab to preview, even before
+        // the host says the drag is over.
+        if matches!(event, UiEvent::ReferenceDropped(_)) {
+            self.ref_hover = None;
+        }
         match event {
             UiEvent::SplitResized((id, sizes)) => {
                 // Dragged in the preview, whose splits aren't `root`'s:
@@ -206,6 +211,14 @@ impl Tiling {
         // A pane dragged by its header went somewhere else, or let go.
         if action == DRAG_WATCH {
             self.follow_drag(host::current_drag());
+            return false;
+        }
+        // A reference dragged over a tab strip or header came, moved or went.
+        if action == REF_HOVER {
+            self.ref_hover = host::hovered_reference().and_then(|h| {
+                let pane = h.over.strip_prefix("tab-strip:")?.parse().ok()?;
+                Some((pane, h.reference))
+            });
             return false;
         }
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));

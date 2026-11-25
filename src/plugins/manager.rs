@@ -1088,6 +1088,7 @@ fn swap_in(
             entry.command_states.clear();
             entry.list_drops.clear();
             entry.watch_drags = None;
+            entry.watch_references = None;
             entry.drag_cards.clear();
             entry.glide_nodes.clear();
             entry.divider_clicks.clear();

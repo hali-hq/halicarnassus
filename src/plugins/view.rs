@@ -1321,6 +1321,9 @@ impl PluginView {
                                 None => Ghost::Label(drag.label()),
                             };
                             let ghost = cx.new(|_| DragGhost(Some((look, grab))));
+                            if drag.reference() {
+                                HoveredReference::end_with(&ghost, alive.clone(), cx);
+                            }
                             if let Some(watch) = watch {
                                 FollowedDrag::start(
                                     FollowedDrag {
@@ -1497,10 +1500,15 @@ impl PluginView {
         // innermost target, which passes it on.
         el.can_drop(|value, _, _| value.downcast_ref::<NodeDrag>().is_some())
             .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<NodeDrag>, _, cx| {
-                let accepts = targets.action_for(event.drag(cx));
+                let drag = event.drag(cx);
+                let accepts = targets.action_for(drag);
+                // Owned, as `cx` is lent below; only for a target that takes it.
+                let reference =
+                    accepts.and_then(|_| drag.reference().then(|| drag.payload().to_owned()));
                 let view = cx.weak_entity();
+                let mover = Mover { view_id: this.view_id, view, plugin: &this.record.plugin };
                 let check = cx.update_default_global::<DropState, _>(|state, _| {
-                    state.track(this.view_id, view, accepts, event.bounds, event.event.position)
+                    state.track(mover, accepts, reference, event.bounds, event.event.position)
                 });
                 if check {
                     cx.defer(DropState::settle);
@@ -2234,7 +2242,7 @@ impl PluginView {
 
     /// The highlight over the part of a `drop` target a drag would land in.
     fn drop_highlight(&self, node: &t::Node, cx: &App) -> Option<Div> {
-        let DropOwner { view_id, action, edge, list, .. } =
+        let DropOwner { view_id, action, edge, list, reference, .. } =
             cx.try_global::<DropState>()?.owner.as_ref()?;
         if dragged_node(cx).is_none()
             || *view_id != self.view_id
@@ -2269,8 +2277,15 @@ impl PluginView {
             });
         }
         // A drag the plugin follows, over a target where it shows where the
-        // drag lands itself (`watch-drags`).
+        // drag lands itself (`watch-drags`), or a reference over a target
+        // where it shows what it becomes (`watch-reference-drops`).
         if following(&self.plugin, cx).is_some_and(|d| d.watch.draws(action)) {
+            return None;
+        }
+        let registry = cx.try_global::<registry::PluginRegistry>();
+        if reference.is_some()
+            && registry.is_some_and(|r| r.reference_watch(&self.plugin, action).is_some())
+        {
             return None;
         }
         let area = div()
@@ -3148,9 +3163,20 @@ struct DropState {
 
 impl Global for DropState {}
 
+/// The target view a drag moved over or near, for [`DropState::track`].
+struct Mover<'a> {
+    view_id: u64,
+    view: WeakEntity<PluginView>,
+    plugin: &'a SharedString,
+}
+
 struct DropOwner {
     view_id: u64,
     view: WeakEntity<PluginView>,
+    /// The plugin whose target it is.
+    plugin: SharedString,
+    /// What's dragged, if it's a reference (`drag-reference`).
+    reference: Option<String>,
     action: String,
     edge: t::DropEdge,
     /// The axis of the list it's an item of (`list-drops`).
@@ -3160,13 +3186,14 @@ struct DropOwner {
 
 impl DropState {
     /// A drag moved over (or near) a target of `view`: `accepts` is its
-    /// action, and its list's axis, if it takes this drag. Whether to
-    /// `settle` once every target has heard the move.
+    /// action, and its list's axis, if it takes this drag; `reference`,
+    /// what's dragged if it's a reference. Whether to `settle` once every
+    /// target has heard the move.
     fn track(
         &mut self,
-        view_id: u64,
-        view: WeakEntity<PluginView>,
+        Mover { view_id, view, plugin }: Mover,
         accepts: Option<(&str, Option<t::Axis>)>,
+        reference: Option<String>,
         bounds: Bounds<Pixels>,
         at: Point<Pixels>,
     ) -> bool {
@@ -3183,8 +3210,16 @@ impl DropState {
                     Some(axis) => list_edge(bounds, at, axis),
                     None => drop_edge(bounds, at),
                 };
-                self.owner =
-                    Some(DropOwner { view_id, view, action: action.to_owned(), edge, list, area });
+                self.owner = Some(DropOwner {
+                    view_id,
+                    view,
+                    plugin: plugin.clone(),
+                    reference,
+                    action: action.to_owned(),
+                    edge,
+                    list,
+                    area,
+                });
             }
         }
         !std::mem::replace(&mut self.settling, true)
@@ -3204,6 +3239,7 @@ impl DropState {
         if changed {
             cx.refresh_windows();
             FollowedDrag::moved(over, cx);
+            HoveredReference::moved(cx);
         }
     }
 
@@ -3307,6 +3343,85 @@ impl FollowedDrag {
 pub(super) fn followed_drag(plugin: &str, cx: &App) -> Option<t::DragState> {
     let drag = following(plugin, cx)?;
     Some(t::DragState { payload: drag.payload.clone(), over: drag.over.clone() })
+}
+
+/// A reference dragged over a target whose plugin shows what it becomes
+/// (`watch-reference-drops`), while it's there.
+struct HoveredReference {
+    plugin: SharedString,
+    view_id: u64,
+    view: WeakEntity<PluginView>,
+    /// What the view hears (`ui-event::action`).
+    action: String,
+    hover: t::ReferenceHover,
+}
+
+#[derive(Default)]
+struct HoveredReferences(Option<HoveredReference>);
+
+impl Global for HoveredReferences {}
+
+impl HoveredReference {
+    /// The drop target under the drag changed: if that changes what's
+    /// hovered, tell the view it left and the one it's over now.
+    fn moved(cx: &mut App) {
+        let now = cx.try_global::<DropState>().and_then(|s| s.owner.as_ref()).and_then(|o| {
+            let reference = o.reference.as_ref()?;
+            let registry = cx.try_global::<registry::PluginRegistry>()?;
+            let watch = registry.reference_watch(&o.plugin, &o.action)?;
+            Some(HoveredReference {
+                plugin: o.plugin.clone(),
+                view_id: o.view_id,
+                view: o.view.clone(),
+                action: watch.action.clone(),
+                hover: t::ReferenceHover {
+                    reference: reference.clone(),
+                    over: o.action.clone(),
+                    edge: o.edge,
+                },
+            })
+        });
+        Self::replace(now, cx);
+    }
+
+    /// The reference drag `alive` belongs to, drawn by `ghost`: once GPUI
+    /// lets go of the ghost, the drag is over (dropped or not), so the view
+    /// it was over hears that it left.
+    fn end_with(ghost: &Entity<DragGhost>, alive: std::rc::Weak<()>, cx: &mut App) {
+        cx.observe_release(ghost, move |_, cx| {
+            // A later drag has its own; this one's only clears its own end.
+            if alive.strong_count() == 0 || dragged_node(cx).is_none() {
+                Self::replace(None, cx);
+            }
+        })
+        .detach();
+    }
+
+    fn replace(now: Option<HoveredReference>, cx: &mut App) {
+        let key = |h: &HoveredReference| (h.view_id, h.hover.over.clone(), h.hover.edge);
+        let before = cx.try_global::<HoveredReferences>().and_then(|h| h.0.as_ref());
+        if before.map(key) == now.as_ref().map(key) {
+            return;
+        }
+        let left = before.map(|h| (h.view_id, h.view.clone(), h.action.clone()));
+        let entered = now.as_ref().map(|h| (h.view_id, h.view.clone(), h.action.clone()));
+        cx.set_global(HoveredReferences(now));
+        if let Some((id, view, action)) = left
+            && entered.as_ref().is_none_or(|(now_id, ..)| *now_id != id)
+        {
+            FollowedDrag::tell(&view, action, cx);
+        }
+        if let Some((_, view, action)) = entered {
+            FollowedDrag::tell(&view, action, cx);
+        }
+    }
+}
+
+/// The reference dragged over one of `plugin`'s targets that it shows
+/// itself (`watch-reference-drops`), while it's there.
+pub(super) fn hovered_reference(plugin: &str, cx: &App) -> Option<t::ReferenceHover> {
+    let hovered = cx.try_global::<HoveredReferences>()?.0.as_ref()?;
+    (hovered.plugin == plugin && dragged_node(cx).is_some()).then(|| hovered.hover.clone())
 }
 
 /// The drag `plugin` follows, while it's under way.
@@ -3642,6 +3757,8 @@ mod tests {
 
     #[test]
     fn the_smallest_target_under_the_pointer_takes_the_drop() {
+        let plugin = SharedString::from("p");
+        let mover = |view_id| Mover { view_id, view: WeakEntity::new_invalid(), plugin: &plugin };
         let pane = rect(0., 0., 400., 800.);
         let row = rect(0., 100., 400., 30.);
         let at = point(px(50.), px(105.));
@@ -3649,13 +3766,8 @@ mod tests {
         for order in [row_first, [row_first[1], row_first[0]]] {
             let mut state = DropState::default();
             for (view, action, bounds) in order {
-                state.track(
-                    view,
-                    WeakEntity::new_invalid(),
-                    Some((action, Some(t::Axis::Vertical))),
-                    bounds,
-                    at,
-                );
+                let accepts = Some((action, Some(t::Axis::Vertical)));
+                state.track(mover(view), accepts, None, bounds, at);
             }
             let owner = state.owner.as_ref().expect("an owner");
             assert_eq!(
@@ -3666,17 +3778,16 @@ mod tests {
         // A target that doesn't take the drag (a row that takes only
         // references, under a project drag) leaves it to the one around it.
         let mut state = DropState::default();
-        state.track(1, WeakEntity::new_invalid(), Some(("group", None)), pane, at);
-        state.track(2, WeakEntity::new_invalid(), None, row, at);
+        state.track(mover(1), Some(("group", None)), None, pane, at);
+        state.track(mover(2), None, None, row, at);
         assert_eq!(state.owner.as_ref().map(|o| o.view_id), Some(1));
+        // A reference keeps what it is, for the plugin that shows it.
+        let mut dragging = DropState::default();
+        dragging.track(mover(1), Some(("group", None)), Some("thread:a".into()), pane, at);
+        let owner = dragging.owner.as_ref().expect("an owner");
+        assert_eq!((owner.plugin.as_ref(), owner.reference.as_deref()), ("p", Some("thread:a")));
         // The pointer moved off every target: no owner.
-        state.track(
-            1,
-            WeakEntity::new_invalid(),
-            Some(("group", None)),
-            pane,
-            point(px(900.), px(5.)),
-        );
+        state.track(mover(1), Some(("group", None)), None, pane, point(px(900.), px(5.)));
         assert!(state.owner.is_none());
     }
 

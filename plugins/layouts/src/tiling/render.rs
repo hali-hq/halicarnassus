@@ -287,6 +287,7 @@ impl Tiling {
             .when(top, |d| d.window_drag())
             .reference_drop_target(action("tab-strip", id));
         let menu = self.tab_menu_target();
+        let landing = self.landing_tab(pane);
         for (ix, (show, name)) in pane.tab_shows().into_iter().zip(pane.tab_names()).enumerate() {
             let current = ix == pane.current_tab();
             let shown = cx.title(show);
@@ -326,6 +327,9 @@ impl Tiling {
                             .text_color("text-muted")
                             .hover(|s| s.bg("surface-hover").text_color("text"))
                     })
+                    // A thread dragged over the strip that this tab shows:
+                    // dropping brings it forward.
+                    .when(landing == Some(ix), |d| d.border_color("accent"))
                     .tooltip(tooltip)
                     .on_click(format!("tab-go:{id}:{ix}"))
                     .on_right_click(format!("tab-menu:{id}:{ix}"))
@@ -360,6 +364,7 @@ impl Tiling {
             );
         }
         strip
+            .when_some(self.incoming_tab(pane), |d, show| d.child(ghost_tab(&cx.title(show))))
             .child(
                 div()
                     .flex_none()
@@ -518,6 +523,28 @@ impl Tiling {
                 title.relative().child(self.tab_menu(id, &cx.title(&pane.show)))
             }
             _ => title,
+        };
+        // A thread dragged over a pane with no strip: the header shows the
+        // strip it would get, what it shows now as a tab and the new one
+        // after it. What the header holds stays mounted under it, unseen.
+        let title = match self.incoming_tab(pane).filter(|_| pane.tab_count() < 2) {
+            Some(show) => {
+                let shown = !pane.show.is_empty() && !is_launcher(&pane.show);
+                let current = pane.shown_name().map_or_else(|| cx.title(&pane.show), str::to_owned);
+                div().flex_1().min_w_0().flex_row().relative().child(title.opacity(0.)).child(
+                    div().absolute().inset(0.).child(
+                        div()
+                            .h(height)
+                            .flex_row()
+                            .items_center()
+                            .gap(2.)
+                            .overflow_hidden()
+                            .when(shown, |d| d.child(current_tab(&current)))
+                            .child(ghost_tab(&cx.title(show))),
+                    ),
+                )
+            }
+            None => title,
         };
         // Everything sits on the first line, `height` tall (beside the
         // traffic lights in the top row); a conversation's header may add a
@@ -820,4 +847,46 @@ pub(super) fn confirm_text(reference: &str, title: &str, tab: bool) -> String {
     };
     let closing = if tab { "the tab" } else { "the pane" };
     format!("{what} Closing {closing} doesn't stop it, and ⌘K opens it again.")
+}
+
+/// The tab a thread dragged over a strip or header would become: outlined
+/// in the accent, with a +.
+fn ghost_tab(title: &str) -> El {
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(5.)
+        .h(24.)
+        .pl(7.)
+        .pr(10.)
+        .max_w(MAX_TAB_W)
+        .rounded(6.)
+        .text_sm()
+        .border_1()
+        .border_color("accent")
+        .bg(faded("accent", 0.14))
+        .text_color("accent")
+        .child(icon("plus").size(10.))
+        .child(div().min_w_0().truncate().child(title.to_owned()))
+}
+
+/// A pane's one tab, as its strip would show it once a second one comes:
+/// the header's preview while a thread is dragged over it.
+fn current_tab(title: &str) -> El {
+    div()
+        .flex_row()
+        .items_center()
+        .h(24.)
+        .px(10.)
+        .min_w(48.)
+        .max_w(MAX_TAB_W)
+        .shrink(1.)
+        .rounded(6.)
+        .text_sm()
+        .border_1()
+        .bg("surface-raised")
+        .border_color("border")
+        .text_color("text")
+        .child(div().min_w_0().truncate().child(title.to_owned()))
 }
