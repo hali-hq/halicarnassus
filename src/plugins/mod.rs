@@ -61,6 +61,7 @@ pub mod toolchain;
 pub mod upstream;
 pub mod vector;
 pub mod view;
+pub mod worker;
 
 use gpui::{Action, App, KeyBinding, actions};
 use schemars::JsonSchema;
@@ -295,6 +296,7 @@ pub fn init(cx: &mut App) {
 
     recent::init(cx);
     crate::processes::init(cx);
+    worker::init(cx);
     crate::http::init(cx);
     toolchain::init(cx);
     skill::write(cx);

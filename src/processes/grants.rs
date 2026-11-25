@@ -226,6 +226,19 @@ fn builtin_right_withheld(capability: &str, driven: bool) -> bool {
     driven && capability != WEB && capability != LOCAL_NETWORK
 }
 
+/// The capabilities a worker of the calling plugin may use (see
+/// `plugins::worker`): those of [`WORKER_CAPABILITIES`] it has now. Never asks.
+pub fn worker_capabilities(host: &HostState) -> Vec<&'static str> {
+    WORKER_CAPABILITIES
+        .into_iter()
+        .filter(|capability| matches!(standing(host, capability), Standing::Allowed))
+        .collect()
+}
+
+/// The capabilities a worker's calls can need: reading files and process
+/// output.
+const WORKER_CAPABILITIES: [&str; 2] = [crate::textfiles::CAPABILITY, CAPABILITY];
+
 /// Where `capability` stands for the calling plugin by its manifest and
 /// the user's answers.
 fn granted(host: &HostState, capability: &str) -> Standing {
@@ -272,6 +285,11 @@ pub fn state(host: &HostState, capability: &str) -> t::CapabilityState {
 /// user. Plugins built before `host.capability` match "Waiting for the
 /// user" and "declined" in the errors, so keep those words.
 pub fn gate(host: &mut HostState, capability: &str, doing: &str, ask: bool) -> Result<(), String> {
+    // A worker can't see the app (or ask): what its plugin could do when it
+    // posted holds.
+    if let Some(worker) = &host.worker {
+        return worker.gate(capability, doing);
+    }
     // Runs on every process and file call: work out the name for `hal
     // grant` only for the errors.
     match standing(host, capability) {

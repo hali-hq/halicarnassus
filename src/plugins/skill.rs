@@ -518,6 +518,29 @@ can open text files of any size and list folders:
   and `HostEvent::FilesChanged(cwd)` says when files under `cwd` (or its git state) changed;
   `HostEvent::GitChanged(cwd)` only when its repository's state moved (commit, checkout, staging).
 
+## Workers: heavy work off the main thread
+
+Plugins run on the app's main thread, between frames: a call that takes 20 ms drops frames.
+For heavy work (parsing big output, indexing, reading many files), use a worker, like a web
+page's Web Worker. `{sdk}/src/worker.rs` has the details and an example.
+
+- A worker is a second copy of the plugin on a thread of its own, with its own state (nothing
+  is shared with the plugin). Implement `Worker` (`fn message(&mut self, name, message)`) on a
+  type of its own and export it with `export_plugin!(MyPlugin, worker: MyWorker)`.
+- The plugin sends it strings with `worker::post(name, message)`; it handles them one at a
+  time, in order, and answers with `worker::emit(text)` as often as it likes. Answers arrive as
+  `HostEvent::WorkerMessage((name, text))`, failures (a crash, over a minute on one message,
+  a call it can't make) as `HostEvent::WorkerError((name, error))`; the next post starts it
+  again from scratch. Use `json` for structured messages. Up to 8 named workers per plugin.
+- A worker can't see the app. It may call `log`, `now`, `utc_offset`, `home_dir`,
+  `worker::emit`, and, if the plugin had the capability when it posted, `read_file`,
+  `read_file_range`, `read_folder` ("read-files") and `process`, `process_read` ("process").
+  Anything else stops it with a `WorkerError`. It can't ask the user: make one call that needs
+  the capability from the plugin first.
+- Workers stop when the plugin is reloaded, disabled or removed (`worker::stop(name)` stops
+  one), so a new build starts its own: post again from `init` if you need it running.
+  What they print goes to the plugin's log, marked `[worker <name>]`.
+
 ## Web pages
 
 With the "web" capability (built-ins and your copies of them have it without asking), a plugin

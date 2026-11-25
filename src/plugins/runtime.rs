@@ -5,7 +5,10 @@ use std::{
     collections::BTreeMap,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -277,8 +280,10 @@ pub enum Effect {
 /// `*mut App`, valid only while the host is inside a call into the plugin.
 pub struct AppPtr(*mut App);
 
-// SAFETY: plugins only ever run on the main thread; wasmtime merely requires
-// store data to be `Send`.
+// SAFETY: it's only ever set (non-null) on the main thread, for a call into
+// a plugin there. Workers' stores move to threads of their own, but theirs
+// is always null, and they can't reach `HostState::app` (see `worker`).
+// Wasmtime merely requires store data to be `Send`.
 unsafe impl Send for AppPtr {}
 
 pub struct HostState {
@@ -318,6 +323,15 @@ pub struct HostState {
     pub warned_reads: std::collections::HashSet<&'static str>,
     /// Its vector scenes (`set-vector-scene`), drawn by `image("vector:…")`.
     pub vector_scenes: super::vector::Scenes,
+    /// Tells this instance from every other (a worker's events say which
+    /// instance started it).
+    pub serial: u64,
+    /// What it was instantiated from, to start its workers from.
+    pub component: Option<Component>,
+    /// Its workers (`worker-post`); dropping them stops them.
+    pub workers: super::worker::Workers,
+    /// Set when this is a worker's instance, not a plugin's.
+    pub worker: Option<super::worker::WorkerSide>,
 }
 
 /// What one plugin instance has cost: its WebAssembly memory and the time
@@ -375,6 +389,52 @@ impl WasiView for HostState {
 }
 
 impl HostState {
+    /// A fresh instance's state: no id yet (its manifest says), its storage
+    /// `kv`, and the app as `app` (null outside a call).
+    pub(super) fn new(
+        kv: BTreeMap<String, String>,
+        app: *mut App,
+        component: Option<Component>,
+    ) -> Self {
+        static SERIAL: AtomicU64 = AtomicU64::new(1);
+        let output = Output::default();
+        let wasi = WasiCtxBuilder::new().stdout(output.clone()).stderr(output.clone()).build();
+        HostState {
+            plugin_id: String::new(),
+            plugin_name: String::new(),
+            wasi,
+            table: ResourceTable::new(),
+            output,
+            app: AppPtr(app),
+            effects: Vec::new(),
+            kv,
+            kv_dirty: false,
+            kv_adopted: false,
+            capabilities: Vec::new(),
+            source: None,
+            usage: Usage::default(),
+            notify_limit: Default::default(),
+            render_check: None,
+            last_declared: None,
+            warned_reads: Default::default(),
+            vector_scenes: Default::default(),
+            serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+            component,
+            workers: Default::default(),
+            worker: None,
+        }
+    }
+
+    /// What it has cost, with its workers.
+    pub fn total_usage(&self) -> Usage {
+        let workers = self.workers.usage();
+        Usage {
+            memory: self.usage.memory + workers.memory,
+            cpu: self.usage.cpu + workers.cpu,
+            calls: self.usage.calls + workers.calls,
+        }
+    }
+
     /// The app, for reading state from host functions.
     pub fn app(&self) -> &App {
         assert!(!self.app.0.is_null(), "host function called outside a plugin call");
@@ -450,6 +510,10 @@ impl Runtime {
         Ok(Runtime { engine, linker })
     }
 
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
     /// Compile a component, reusing a cached native build when the bytes
     /// haven't changed; the flag says whether it did. Slow on a miss: call
     /// off the main thread.
@@ -487,33 +551,10 @@ impl Runtime {
         kv: BTreeMap<String, String>,
         cx: &mut App,
     ) -> Result<(Instance, t::Manifest)> {
-        let output = Output::default();
-        let wasi = WasiCtxBuilder::new().stdout(output.clone()).stderr(output.clone()).build();
         // Instantiating runs the component's start code, which may call host
         // functions (`HostState::app`): give it the app as a call would.
-        let mut store = Store::new(
-            &self.engine,
-            HostState {
-                plugin_id: String::new(),
-                plugin_name: String::new(),
-                wasi,
-                table: ResourceTable::new(),
-                output,
-                app: AppPtr(cx as *mut App),
-                effects: Vec::new(),
-                kv,
-                kv_dirty: false,
-                kv_adopted: false,
-                capabilities: Vec::new(),
-                source: None,
-                usage: Usage::default(),
-                notify_limit: Default::default(),
-                render_check: None,
-                last_declared: None,
-                warned_reads: Default::default(),
-                vector_scenes: Default::default(),
-            },
-        );
+        let mut store =
+            Store::new(&self.engine, HostState::new(kv, cx as *mut App, Some(component.clone())));
         store.limiter(|state| &mut state.usage);
         store.epoch_deadline_trap();
         store.set_epoch_deadline(INIT_BUDGET_TICKS);
@@ -555,8 +596,14 @@ impl Instance {
         self.poisoned.as_deref()
     }
 
+    /// What it has cost, with its workers.
     pub fn usage(&self) -> Usage {
-        self.store.data().usage
+        self.store.data().total_usage()
+    }
+
+    /// Its [`HostState::serial`].
+    pub fn serial(&self) -> u64 {
+        self.store.data().serial
     }
 
     /// Scripted tests (`HAL_CRASH`): act as if the plugin had trapped.

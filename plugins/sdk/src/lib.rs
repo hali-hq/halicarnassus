@@ -17,7 +17,8 @@
 //! - **handles** events: clicks (as action strings you chose), input edits,
 //!   commands, timers;
 //! - reads app state and acts through the [`host`] module;
-//! - with the user's approval, runs programs and terminals ([`process`]).
+//! - with the user's approval, runs programs and terminals ([`process`]);
+//! - does heavy work off the main thread in [`worker`]s.
 //!
 //! ```ignore
 //! use hal_sdk::*;
@@ -117,6 +118,7 @@ mod reference;
 pub mod session;
 pub mod util;
 mod vector;
+pub mod worker;
 pub mod workspace;
 
 pub use bindings::hal::plugin::host;
@@ -124,6 +126,7 @@ pub use bindings::hal::plugin::types::*;
 pub use el::*;
 pub use reference::Ref;
 pub use vector::vector;
+pub use worker::Worker;
 
 /// Implement this for your plugin type (which must also be `Default`) and
 /// register it with [`export_plugin!`].
@@ -172,10 +175,14 @@ pub trait Plugin: Default + 'static {
     }
 }
 
-/// Export a [`Plugin`] type as this component's implementation.
+/// Export a [`Plugin`] type as this component's implementation, and its
+/// [`Worker`] type if it has one: `export_plugin!(MyPlugin, worker: MyWorker)`.
 #[macro_export]
 macro_rules! export_plugin {
     ($ty:ty) => {
+        $crate::export_plugin!($ty, worker: $crate::worker::NoWorker);
+    };
+    ($ty:ty, worker: $worker:ty) => {
         struct __HalGuest;
 
         impl $crate::bindings::Guest for __HalGuest {
@@ -209,6 +216,9 @@ macro_rules! export_plugin {
             fn call(method: String, args: Vec<String>, caller: $crate::Caller) -> Result<String, String> {
                 $crate::__glue::with::<$ty, _>(|p| $crate::Plugin::call(p, &method, args, &caller))
             }
+            fn worker(name: String, message: String) {
+                $crate::__glue::with_worker::<$worker, _>(|w| $crate::Worker::message(w, &name, message))
+            }
         }
 
         $crate::bindings::__export_plugin_world!(__HalGuest with_types_in $crate::bindings);
@@ -221,6 +231,9 @@ pub mod __glue {
 
     thread_local! {
         static INSTANCE: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
+        /// In a worker instance: the [`crate::Worker`] (the plugin itself is
+        /// never made there).
+        static WORKER: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
     }
 
     pub fn with<P: crate::Plugin, R>(f: impl FnOnce(&mut P) -> R) -> R {
@@ -231,6 +244,17 @@ pub mod __glue {
                 .downcast_mut::<P>()
                 .expect("plugin type");
             f(plugin)
+        })
+    }
+
+    pub fn with_worker<W: crate::Worker, R>(f: impl FnOnce(&mut W) -> R) -> R {
+        WORKER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let worker = slot
+                .get_or_insert_with(|| Box::new(W::default()))
+                .downcast_mut::<W>()
+                .expect("worker type");
+            f(worker)
         })
     }
 }
