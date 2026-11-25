@@ -268,14 +268,20 @@ pub fn prompt() -> String {
 pub fn drawing_note(cx: &gpui::App) -> Option<String> {
     let registry = cx.try_global::<crate::plugins::registry::PluginRegistry>()?;
     let config = cx.global::<crate::plugins::config::UiConfig>();
-    registry.fence_for("mermaid", config)?;
+    let mermaid = registry.fence_for("mermaid", config)?;
+    // The built-in's kinds and skill; a plugin of the user's may draw others.
+    let ours = mermaid.starts_with("hal.diagrams/");
     let charts = registry.fence_for("vega-lite", config).is_some();
     Some(format!(
-        "This app's conversation view draws ```mermaid diagrams (flowchart, sequenceDiagram){} \
-         natively, and markdown tables as tables: when a diagram, chart or table would help, \
-         write one of those, never an ASCII-art diagram. In Claude Code, the \
-         `halicarnassus:diagrams` skill says exactly what's drawn.",
-        if charts { " and ```vega-lite charts" } else { "" },
+        "This app draws ```mermaid {}{} and markdown tables in the conversation: use them, never \
+         ASCII-art diagrams{}.",
+        if ours { "flowcharts and sequence diagrams" } else { "diagrams" },
+        if charts { ", ```vega-lite charts" } else { "" },
+        if ours {
+            " (in Claude Code, the `halicarnassus:diagrams` skill lists what's drawn)"
+        } else {
+            ""
+        },
     ))
 }
 
