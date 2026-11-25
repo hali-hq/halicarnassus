@@ -116,7 +116,8 @@
   },
   {
     "type": "checkpoint",
-    "id": "u"
+    "id": "u",
+    "user": true
   },
   {
     "type": "peer_message",

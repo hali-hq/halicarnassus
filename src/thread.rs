@@ -197,11 +197,29 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
     /// Where a fork from here starts (`AppState::fork_thread_at`): for a
-    /// message, the conversation just before it; for a turn's end, the
-    /// conversation through that turn. `None` where that isn't known (other
+    /// message, the conversation just before it; for a reply or a turn's
+    /// end, the conversation through it. `None` where that isn't known (other
     /// items, and those from before the app recorded it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_from: Option<ResumePoint>,
+    /// Where it is in the agent's own transcript: a message, a reply or a
+    /// tool call. Whatever the agent keeps there (the model, folder, branch,
+    /// permission mode, …) can be looked up by it. `None` for items it has
+    /// no message for, and those from before the app recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<SessionMessage>,
+    /// For a turn's end: the git checkout the session worked in, as the
+    /// turn left it. Read just after the turn ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<git::Snapshot>,
+}
+
+/// A message in an agent's session transcript.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMessage {
+    pub session: String,
+    /// The transcript's id for it (Claude Code's `uuid`).
+    pub id: String,
 }
 
 /// A point in a thread's conversation a new session can start from.
@@ -512,6 +530,13 @@ pub struct Thread {
     /// The session's latest checkpoint ([`AgentEvent::Checkpoint`]): where
     /// a fork from now on would start.
     checkpoint: Option<ResumePoint>,
+    /// Items from this one on may still be waiting for their message's id
+    /// (see [`Thread::name_message`]).
+    unnamed_from: u64,
+    /// The last event (stderr aside) was a message of the user's side the
+    /// agent took in (ours echoed, or a peer's): a checkpoint right after it
+    /// names it.
+    took_in_message: bool,
     /// Imported from another app: where from (see `crate::import`).
     pub imported: Option<ImportOrigin>,
     /// Tokens per API request and per turn (`token-usage`).
@@ -722,6 +747,8 @@ impl Thread {
             fork_pending: false,
             resume_at: None,
             checkpoint: None,
+            unnamed_from: 0,
+            took_in_message: false,
             imported: None,
             tokens: TokenLog::default(),
             tokens_changed: false,
@@ -815,6 +842,7 @@ impl Thread {
         }
         thread.items = snapshot.items;
         thread.next_item_id = thread.items.iter().map(|i| i.id + 1).max().unwrap_or(0);
+        thread.unnamed_from = thread.next_item_id;
         thread.outbox = snapshot.outbox;
         thread.next_outgoing_id = thread.outbox.iter().map(|o| o.id + 1).max().unwrap_or(0);
         thread.cache = snapshot.cache;
@@ -1121,10 +1149,63 @@ impl Thread {
             kind,
             at: Some(store::now_unix()),
             fork_from,
+            message: None,
+            git: None,
         });
         self.next_item_id += 1;
         self.mark_dirty(ix);
         ix
+    }
+
+    /// The agent kept a message under `id`: note it on its item, the first
+    /// of its side's still without one this turn. The agent reports its
+    /// messages in order, one content block each (so one item each), after
+    /// the item's made. A reply can be forked from then (through it).
+    fn name_message(&mut self, session: &str, id: &str, user: bool) {
+        let first = self.items.iter().position(|i| i.id >= self.unnamed_from).and_then(|from| {
+            self.items[from..]
+                .iter()
+                .position(|i| {
+                    i.message.is_none()
+                        && match i.kind {
+                            ItemKind::User { .. } => user,
+                            ItemKind::Assistant { .. }
+                            | ItemKind::Thinking { .. }
+                            | ItemKind::Tool(_) => !user,
+                            ItemKind::TurnEnd { .. } | ItemKind::Notice { .. } => false,
+                        }
+                })
+                .map(|ix| from + ix)
+        });
+        let Some(ix) = first else { return };
+        let message = SessionMessage { session: session.to_owned(), id: id.to_owned() };
+        let item = &mut self.items[ix];
+        if matches!(item.kind, ItemKind::Assistant { .. }) {
+            item.fork_from =
+                Some(ResumePoint::At { session: message.session.clone(), at: message.id.clone() });
+        }
+        item.message = Some(message);
+        self.mark_dirty(ix);
+    }
+
+    /// Note on the turn's end `item` the state of the checkout the session
+    /// works in, read in the background.
+    fn record_git(&mut self, item: u64, cx: &mut Context<Self>) {
+        let dir = self.work_dir().to_owned();
+        cx.spawn(async move |this, cx| {
+            let Some(state) = cx.background_spawn(async move { git::snapshot(&dir) }).await else {
+                return;
+            };
+            // The thread may be gone; nothing to note it on then.
+            let _ = this.update(cx, |thread, _| {
+                if let Some(ix) = thread.item_index(item) {
+                    // Nothing draws it: saved, not shown again.
+                    thread.items[ix].git = Some(state);
+                    thread.persist_dirty = true;
+                }
+            });
+        })
+        .detach();
     }
 
     fn notice(&mut self, text: impl Into<String>, error: bool) {
@@ -2341,9 +2422,14 @@ impl Thread {
             return;
         }
         // What it writes to stderr isn't work (an MCP server's logging, say).
-        if !matches!(event, AgentEvent::Stderr { .. }) {
+        // It comes apart from the rest, so it can land between a message and
+        // its checkpoint.
+        let took_in_message = if matches!(event, AgentEvent::Stderr { .. }) {
+            self.took_in_message
+        } else {
             self.active_at = store::now_unix();
-        }
+            std::mem::take(&mut self.took_in_message)
+        };
         match event {
             AgentEvent::Initialized { models, commands, version } => {
                 project::set_commands(&self.cwd, commands, cx);
@@ -2398,14 +2484,26 @@ impl Thread {
                     self.set_running(true, cx);
                 }
             }
-            AgentEvent::UserEcho { text } => self.user_echo(&text, cx),
-            AgentEvent::Checkpoint { id } => {
+            AgentEvent::UserEcho { text } => {
+                self.took_in_message = true;
+                self.user_echo(&text, cx);
+            }
+            AgentEvent::Checkpoint { id, user } => {
+                // A user-side line that isn't a message we have an item for
+                // (tools' results, one the CLI made itself) names nothing.
+                let names = !user || took_in_message;
                 if let Some(session) = self.session_id.clone() {
+                    if names {
+                        self.name_message(&session, &id, user);
+                    }
                     self.checkpoint = Some(ResumePoint::At { session, at: id });
                     self.persist_dirty = true;
                 }
             }
-            AgentEvent::PeerMessage(peer) => self.peer_message(&peer, cx),
+            AgentEvent::PeerMessage(peer) => {
+                self.took_in_message = true;
+                self.peer_message(&peer, cx);
+            }
             AgentEvent::BlockStart { index, kind } => self.block_start(index, kind),
             AgentEvent::BlockDelta { index, delta } => self.block_delta(index, delta),
             AgentEvent::BlockStop { index } => self.block_stop(index),
@@ -2516,6 +2614,9 @@ impl Thread {
                 }
                 self.refresh_location(cx);
                 let end = self.push(ItemKind::TurnEnd { result, turn_cost });
+                // Whatever is still waiting for its message's id won't get it.
+                self.unnamed_from = self.next_item_id;
+                self.record_git(self.items[end].id, cx);
                 if let Some(models) = self.turn_usage.take() {
                     self.tokens.turn(models, self.items[end].id, store::now_unix_ms());
                     self.tokens_touched();
@@ -3583,20 +3684,40 @@ mod tests {
                     skills: Vec::new(),
                 };
                 t.handle_event(0, info, cx);
-                for id in ["u1", "a1"] {
-                    t.handle_event(0, AgentEvent::Checkpoint { id: id.into() }, cx);
-                }
+                let checkpoint = |id: &str, user| AgentEvent::Checkpoint { id: id.into(), user };
+                t.handle_event(0, AgentEvent::UserEcho { text: "one".into() }, cx);
+                t.handle_event(0, checkpoint("u1", true), cx);
+                let reply = AgentEvent::Assistant {
+                    message_id: "m1".into(),
+                    parent_tool_use_id: None,
+                    blocks: vec![ContentBlock::Text { text: "hi".into() }],
+                    cache: None,
+                };
+                t.handle_event(0, reply, cx);
+                t.handle_event(0, checkpoint("a1", false), cx);
+                // One the CLI made itself (a task notification): a place to
+                // fork from, but not any item's message.
+                t.handle_event(0, checkpoint("n1", true), cx);
                 t.handle_event(0, AgentEvent::Result(TurnResult::default()), cx);
                 t.push(user("two"));
-                t.handle_event(0, AgentEvent::Checkpoint { id: "u2".into() }, cx);
+                t.handle_event(0, AgentEvent::UserEcho { text: "two".into() }, cx);
+                t.handle_event(0, checkpoint("u2", true), cx);
                 t.notice("hm", false);
             });
             thread
         });
-        let points = app.read(|cx| {
-            thread.read(cx).items.iter().map(|i| i.fork_from.clone()).collect::<Vec<_>>()
+        let (points, messages) = app.read(|cx| {
+            let items = &thread.read(cx).items;
+            let points: Vec<_> = items.iter().map(|i| i.fork_from.clone()).collect();
+            let messages: Vec<_> =
+                items.iter().map(|i| i.message.as_ref().map(|m| m.id.clone())).collect();
+            (points, messages)
         });
-        assert_eq!(points, [Some(ResumePoint::Start), at("a1"), at("a1"), None]);
+        // The first message, the reply (through itself), the turn's end, the
+        // second message, the notice.
+        assert_eq!(points, [Some(ResumePoint::Start), at("a1"), at("n1"), at("n1"), None]);
+        let named = |id: &str| Some(id.to_owned());
+        assert_eq!(messages, [named("u1"), named("a1"), None, named("u2"), None]);
 
         // Kept with the thread, and where it's got to.
         let json = app.read(|cx| store::encode_thread(&thread.read(cx).snapshot()).unwrap());
