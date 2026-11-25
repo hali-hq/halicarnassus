@@ -699,7 +699,8 @@ fn copy_button(
     // when they're drawn (a hover style can't add them: it's only known at
     // paint, after layout).
     let state = ctx.sel.state.clone();
-    let open = state.borrow().copy_open == Some(key);
+    let fingerprint = table.fingerprint;
+    let open = state.borrow().copy_open == Some((key, fingerprint));
     let formats = [
         (CopyAs::Tsv, "TSV", "Copy as tab-separated values, which spreadsheets paste as cells"),
         (CopyAs::Csv, "CSV", "Copy as comma-separated values"),
@@ -759,11 +760,11 @@ fn copy_button(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_hover(move |hovered, window, cx| {
             let mut state = state.borrow_mut();
-            let open = state.copy_open == Some(key);
+            let open = state.copy_open == Some((key, fingerprint));
             if *hovered == open {
                 return;
             }
-            state.copy_open = hovered.then_some(key);
+            state.copy_open = hovered.then_some((key, fingerprint));
             match state.owner {
                 Some(owner) => cx.notify(owner),
                 None => window.refresh(),
@@ -1118,7 +1119,7 @@ mod tests {
             }
         }
         let icon = icon.expect("the copy button never opened");
-        assert_eq!(state.borrow().copy_open, Some((1, 1)));
+        assert_eq!(state.borrow().copy_open, Some(((1, 1), fingerprint(markdown))));
         frame(cx);
         // MD is the choice beside the button.
         cx.simulate_mouse_move(at(icon - px(12.), y), None, Modifiers::default());
