@@ -37,8 +37,8 @@ use gpui::{
     AnyElement, App, Bounds, ContentMask, CursorStyle, DispatchPhase, EntityId, FillOptions,
     FillRule, Font, Hitbox, HitboxBehavior, IntoElement, LineCap, LineJoin, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Path, PathBuilder, PathStyle, PinchEvent, Pixels,
-    Point, ScrollEvent, SharedString, StrokeOptions, Styled, TextAlign, TextRun, Window, canvas,
-    fill, font, point, px, size,
+    Point, ScrollEvent, SharedString, StrokeOptions, Styled, TextAlign, TextRun, TextSystem,
+    Window, canvas, fill, font, point, px, size,
 };
 
 use super::runtime::t;
@@ -198,6 +198,10 @@ pub struct Painted {
     /// What was built last, for up to two boxes: two nodes in one view can
     /// show the same scene at different sizes.
     cache: RefCell<Vec<Built>>,
+    /// Each text shape's lines' widths at the text's own size, as
+    /// `measure-text` gives them, for the scene version they're from: they
+    /// change with the scene, never with the box, zoom or pan.
+    rooms: RefCell<Option<(u64, Rooms)>>,
     /// Where the user panned and zoomed to (`pan-zoom`).
     view: Cell<View>,
     /// The box it was painted in last, and the frame fitted to it: what
@@ -351,7 +355,7 @@ pub fn element(scene: Option<Arc<Stored>>, painted: Rc<Painted>, behavior: Behav
     let behavior = Rc::new(behavior);
     let prepare = {
         let painted = painted.clone();
-        move |bounds: Bounds<Pixels>, window: &mut Window, _: &mut App| {
+        move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
             let Some(stored) = scene else {
                 painted.version.set(0);
                 painted.placed.set(None);
@@ -373,7 +377,18 @@ pub fn element(scene: Option<Arc<Stored>>, painted: Rc<Painted>, behavior: Behav
                         .into_iter()
                         .filter_map(|piece| Some((piece.to_path()?, piece.color)))
                         .collect();
-                    let labels: Rc<[_]> = labels_in(&stored.scene, &frame).into();
+                    let rooms = {
+                        let mut rooms = painted.rooms.borrow_mut();
+                        match &*rooms {
+                            Some((version, rooms)) if *version == stored.version => rooms.clone(),
+                            _ => {
+                                let made = text_rooms(&stored.scene, cx);
+                                *rooms = Some((stored.version, made.clone()));
+                                made
+                            }
+                        }
+                    };
+                    let labels: Rc<[_]> = labels_in(&stored.scene, &frame, &rooms).into();
                     if cache.len() >= 2 {
                         cache.remove(0);
                     }
@@ -690,6 +705,10 @@ pub struct Label {
     /// Font size, px.
     pub size: f32,
     pub lines: Vec<SharedString>,
+    /// Each line's room, px: as wide as `measure-text` said it would be,
+    /// scaled with the scene. A line that shapes wider is drawn smaller to
+    /// fit, so text stays inside the box its plugin measured it for.
+    pub room: Vec<f32>,
     pub color: t::Color,
     pub weight: t::Weight,
     pub mono: bool,
@@ -712,12 +731,51 @@ fn text_px(size: f32) -> Option<f32> {
     Some(2f32.powf((size.min(MAX_TEXT).log2() * 12.).round() / 12.))
 }
 
+/// Each text shape's lines' widths at its own size, one entry per text shape.
+type Rooms = Rc<[Vec<f32>]>;
+
+/// Each text shape's lines' widths at the text's own size, as
+/// `measure-text` gives them: one entry per text shape, in order.
+fn text_rooms(scene: &t::VectorScene, cx: &App) -> Rooms {
+    let system = cx.text_system();
+    scene
+        .shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            t::VectorShape::Text(text) => {
+                let font = label_font(text.weight, text.mono);
+                Some(
+                    text.content.lines().map(|l| line_width(system, &font, text.size, l)).collect(),
+                )
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The size to draw a line at when, shaped at `size`, it's `shaped` px wide
+/// but has only `room`: none when it fits. Wider than measured happens (the
+/// font runs wider at small sizes, the size rounded up a step); the smaller
+/// size is rounded *down* onto `text_px`'s steps, so zooming still meets
+/// only a few dozen sizes.
+fn fit_size(size: f32, room: f32, shaped: f32) -> Option<f32> {
+    if !(shaped > room + 0.5 && room > 0. && size.is_finite()) {
+        return None;
+    }
+    let want = size * room / shaped;
+    (want.is_finite() && want > 0.).then(|| 2f32.powf((want.log2() * 12.).floor() / 12.))
+}
+
 /// The scene's text, in px, in order. Leaves out what's too small to read
-/// (zoomed far out) and what isn't a number.
-pub fn labels_in(scene: &t::VectorScene, frame: &Frame) -> Vec<Label> {
+/// (zoomed far out) and what isn't a number. `rooms` has each text shape's
+/// line widths at its own size (`text_rooms`).
+pub fn labels_in(scene: &t::VectorScene, frame: &Frame, rooms: &[Vec<f32>]) -> Vec<Label> {
     let mut out = Vec::new();
-    for shape in &scene.shapes {
-        let t::VectorShape::Text(text) = shape else { continue };
+    let texts = scene.shapes.iter().filter_map(|shape| match shape {
+        t::VectorShape::Text(text) => Some(text),
+        _ => None,
+    });
+    for (nth, text) in texts.enumerate() {
         let at = frame.map((text.x, text.y));
         let Some(size) = text_px(text.size * frame.unit) else { continue };
         if !(at.0.is_finite() && at.1.is_finite()) {
@@ -726,9 +784,13 @@ pub fn labels_in(scene: &t::VectorScene, frame: &Frame) -> Vec<Label> {
         if text.content.trim().is_empty() {
             continue;
         }
+        let room = rooms
+            .get(nth)
+            .map_or_else(Vec::new, |widths| widths.iter().map(|w| w * frame.unit).collect());
         out.push(Label {
             at,
             size,
+            room,
             lines: text.content.lines().map(|l| SharedString::from(l.to_owned())).collect(),
             color: text.color.clone(),
             weight: text.weight,
@@ -767,7 +829,16 @@ fn paint_label(label: &Label, bounds: Bounds<Pixels>, window: &mut Window, cx: &
             underline: None,
             strikethrough: None,
         };
-        let shaped = window.text_system().shape_line(line.clone(), px(label.size), &[run], None);
+        let mut shaped = window.text_system().shape_line(
+            line.clone(),
+            px(label.size),
+            std::slice::from_ref(&run),
+            None,
+        );
+        let room = label.room.get(i).copied().unwrap_or(f32::INFINITY);
+        if let Some(size) = fit_size(label.size, room, f32::from(shaped.width)) {
+            shaped = window.text_system().shape_line(line.clone(), px(size), &[run], None);
+        }
         let width = f32::from(shaped.width);
         let x = match label.align {
             t::VectorAlign::Start => label.at.0,
@@ -790,29 +861,33 @@ pub fn measure(texts: &[t::TextMeasure], cx: &App) -> Vec<(f32, f32)> {
     texts
         .iter()
         .map(|text| {
-            let size = if text.size.is_finite() && text.size > 0. { text.size } else { 0. };
-            let id = system.resolve_font(&label_font(text.weight, text.mono));
+            let font = label_font(text.weight, text.mono);
             let lines: Vec<&str> = text.content.lines().collect();
             let width = lines
                 .iter()
-                .map(|line| {
-                    line.chars()
-                        .map(|ch| {
-                            let own =
-                                system.advance(id, px(size), ch).ok().map(|a| f32::from(a.width));
-                            match (wide(ch), own) {
-                                (Some(em), own) => own.unwrap_or(0.).max(em * size),
-                                (None, Some(own)) => own,
-                                // A character the font can't measure: about an average one.
-                                (None, None) => size * 0.6,
-                            }
-                        })
-                        .sum::<f32>()
-                })
+                .map(|line| line_width(system, &font, text.size, line))
                 .fold(0., f32::max);
+            let size = if text.size.is_finite() && text.size > 0. { text.size } else { 0. };
             (width, size * LINE_HEIGHT * lines.len().max(1) as f32)
         })
         .collect()
+}
+
+/// How wide one line of text is at `size` in `font`, as `measure-text` says.
+fn line_width(system: &TextSystem, font: &Font, size: f32, line: &str) -> f32 {
+    let size = if size.is_finite() && size > 0. { size } else { 0. };
+    let id = system.resolve_font(font);
+    line.chars()
+        .map(|ch| {
+            let own = system.advance(id, px(size), ch).ok().map(|a| f32::from(a.width));
+            match (wide(ch), own) {
+                (Some(em), own) => own.unwrap_or(0.).max(em * size),
+                (None, Some(own)) => own,
+                // A character the font can't measure: about an average one.
+                (None, None) => size * 0.6,
+            }
+        })
+        .sum()
 }
 
 /// How many ems wide a character drawn from a fallback font is, for the
@@ -1598,12 +1673,17 @@ mod tests {
             })
         };
         let s = contain(100., 20., vec![text(12., "a\nb"), text(12., "  "), text(1., "tiny")]);
-        let labels = labels_in(&s, &Frame::fit(&s, (0., 0.), (50., 10.)).unwrap());
+        // Each character 6 units wide, whatever its size.
+        // The text shapes' lines, each 6 units a character, whatever its size.
+        let rooms = [vec![6., 6.], vec![12.], vec![24.]];
+        let labels = labels_in(&s, &Frame::fit(&s, (0., 0.), (50., 10.)).unwrap(), &rooms);
         // Half size: 6 px, at the scene's (50, 10) halved.
         assert_eq!(labels.len(), 1);
         assert!((labels[0].size - 6.).abs() < 6. * 0.03, "{}", labels[0].size);
         assert_eq!(labels[0].at, (25., 5.));
         assert_eq!(labels[0].lines, vec![SharedString::from("a"), SharedString::from("b")]);
+        // Room scales with the scene: one character, half size.
+        assert_eq!(labels[0].room, vec![3., 3.]);
     }
 
     #[test]
@@ -1639,6 +1719,22 @@ mod tests {
         assert_eq!(text_px(12.8), text_px(12.9));
         assert_ne!(text_px(13.), text_px(14.));
         assert!(text_px(1e6).unwrap() <= MAX_TEXT * 1.001);
+    }
+
+    #[test]
+    fn a_line_too_wide_shrinks_onto_a_lower_step() {
+        // Fits (or nearly): left as it is.
+        assert_eq!(fit_size(12., 100., 100.), None);
+        assert_eq!(fit_size(12., 100., 100.4), None);
+        // 8% too wide: below 12 / 1.08, on a step, and on the same step for
+        // nearby sizes (zooming meets few sizes).
+        let fitted = fit_size(12., 100., 108.).unwrap();
+        assert!(fitted <= 12. / 1.08, "{fitted}");
+        assert_eq!(text_px(fitted), Some(fitted));
+        assert_eq!(fit_size(12., 100., 108.), fit_size(12., 100., 108.3));
+        // Nonsense in: nothing.
+        assert_eq!(fit_size(12., 0., 50.), None);
+        assert_eq!(fit_size(f32::NAN, 10., 50.), None);
     }
 
     #[test]

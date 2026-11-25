@@ -48,6 +48,9 @@ pub const HELP: &str = "\
                                     thread, for the recipient and in the transcript
   hal thread fork <id> [--focus]    a new thread from its conversation so far (it must be idle)
   hal thread rename <id> <title…>   give it a new title
+  hal thread effort <id> <level>    change its effort to one its model takes (low, medium,
+                                    high, xhigh or max), as the composer's picker does: from
+                                    its next request, without restarting it or stopping a turn
   hal thread move <id> <folder>     have it work in another folder from now on, which puts it
                                     in that folder's project (a worktree's is its repository's).
                                     It must be idle; its next message resumes the conversation
@@ -219,6 +222,34 @@ pub async fn run(
                     ok(format!("Renamed {} to \"{}\".", t.id, title.trim()))
                 }),
                 Err(err) => fail(err),
+            })
+        }
+        Some("effort") => {
+            let Some(id) = opts.take_id() else {
+                return fail("Which thread? `hal thread effort <id> <level>`");
+            };
+            let level = opts.text().trim().to_owned();
+            cx.update(|cx| {
+                let thread = match find(&id, cx) {
+                    Ok(thread) => thread,
+                    Err(err) => return fail(err),
+                };
+                // The model's own levels, as the picker offers them; these when
+                // the catalog doesn't know the model.
+                let levels = crate::thread::effort_levels(thread.read(cx).model.as_deref(), cx)
+                    .unwrap_or_else(|| {
+                        ["low", "medium", "high", "xhigh", "max"].map(str::to_owned).to_vec()
+                    });
+                if !levels.contains(&level) {
+                    return fail(format!(
+                        "\"{level}\" isn't an effort its model takes: {}.",
+                        levels.join(", ")
+                    ));
+                }
+                thread.update(cx, |t, cx| {
+                    t.set_effort(Some(level.clone()), cx);
+                    ok(format!("{} works at {level} effort now.", t.id))
+                })
             })
         }
         Some("show") => {
