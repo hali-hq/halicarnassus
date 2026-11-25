@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795640508,
+  "description": "Idea from the GitHub PR plugin design (2026-11-25): a toast when someone requests your review. Needs a background check while the pane is hidden, which v1 deliberately doesn't do. Not wanted for now.",
+  "id": "T-u568",
+  "labels": [
+    "github"
+  ],
+  "priority": 4,
+  "status": "backlog",
+  "title": "GitHub PRs: notify when a review is requested",
+  "updated": 1795640508
+}

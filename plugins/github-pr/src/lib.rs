@@ -1,0 +1,925 @@
+//! A GitHub pull request in a pane (`hal.github-pr:<owner>/<repo>#<n>`): a
+//! header with its title, author, branches, size and checks, then three
+//! tabs. Summary has its reviewers, labels and description; Timeline its
+//! commits, comments and reviews, newest first; Code its changed files,
+//! and the diff of the file picked there.
+//!
+//! *Pull request* (⌥⌘P, ⌘K, or a new pane's launcher `hal.github-pr:new`)
+//! opens the pull request of the branch checked out in the workspace you're
+//! in, or asks which one to open (a URL, `owner/repo#123`, or a number or
+//! branch of that checkout). `/` in a pull request asks for another. Claude
+//! opens one with `hal call github-pr open <which>`.
+//!
+//! GitHub's `gh` CLI does the talking, run as the user, so the plugin needs
+//! the "process" capability (see [`gh`] for what it asks). A pull request
+//! is read when it's shown, then every minute while it's on screen, every
+//! 15 s while checks run; `r` reads it now. Nothing is read while it's
+//! hidden: the timer only asks for a render, and only a drawn view reads.
+//! Changed files are read when the Code tab is first shown, and again when
+//! the head commit moves; a file's patch when it's picked.
+
+use std::collections::HashMap;
+
+use hal_sdk::{
+    interests::{self, Interest, Topic},
+    process::{self, Output, Spawn},
+    util::ago,
+    *,
+};
+
+mod gh;
+mod view;
+
+use gh::{DiffLine, FileChange, Key, Pr};
+
+const ID: &str = "hal.github-pr";
+const PANE: &str = "pr";
+/// The launcher's id (`hal.github-pr:new`): a new pane's picker and ⌘K
+/// list it; a pane asked to show it shows the workspace's branch's pull
+/// request, or asks which to show.
+const LAUNCHER: &str = "new";
+/// The command's title and the launcher's, so ⌘K lists them as one row.
+const TITLE: &str = "Pull request";
+/// How often a pull request on screen is read again, and while checks run.
+const REFRESH_SECS: u64 = 60;
+const REFRESH_RUNNING_SECS: u64 = 15;
+/// A read of the pull request that hasn't answered in this long is given up.
+const GIVE_UP_SECS: u64 = 60;
+/// Lines of one file's diff shown at most.
+const MAX_DIFF_LINES: usize = 20_000;
+
+/// Keys taken while a pull request view has the keyboard: (name, title,
+/// defaults). The arrows are left to scroll the view.
+const KEYS: [(&str, &str, &[&str]); 13] = [
+    ("summary", "Pull request: Summary tab", &["1"]),
+    ("timeline", "Pull request: Timeline tab", &["2"]),
+    ("code", "Pull request: Code tab", &["3"]),
+    ("next-file", "Pull request: Next changed file", &["j", "]"]),
+    ("prev-file", "Pull request: Previous changed file", &["k", "["]),
+    ("show-file", "Pull request: Show the file's diff", &["enter", "l"]),
+    ("back", "Pull request: Back to the changed files", &["h", "backspace"]),
+    ("checks", "Pull request: Show or hide the checks", &["c"]),
+    ("description", "Pull request: Fold or unfold the description", &["d"]),
+    ("refresh", "Pull request: Ask GitHub again", &["r"]),
+    ("web", "Pull request: Open it on GitHub", &["o"]),
+    ("copy-checkout", "Pull request: Copy its `gh pr checkout` command", &["y"]),
+    ("other", "Pull request: Open another", &["/"]),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum Tab {
+    #[default]
+    Summary,
+    Timeline,
+    Code,
+}
+
+impl Tab {
+    const ALL: [(Tab, &'static str); 3] =
+        [(Tab::Summary, "Summary"), (Tab::Timeline, "Timeline"), (Tab::Code, "Code")];
+
+    fn name(self) -> &'static str {
+        match self {
+            Tab::Summary => "summary",
+            Tab::Timeline => "timeline",
+            Tab::Code => "code",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Tab> {
+        Tab::ALL.iter().map(|(t, _)| *t).find(|t| t.name() == s)
+    }
+}
+
+enum Loaded<T> {
+    Loading,
+    Failed(String),
+    Ready(T),
+}
+
+struct Patch {
+    lines: Vec<DiffLine>,
+    /// Names the diff's list and its rows.
+    rev: u64,
+    /// Lines were left out ([`MAX_DIFF_LINES`]).
+    cut: bool,
+}
+
+/// One pull request, as shown.
+#[derive(Default)]
+struct PrState {
+    /// What GitHub said last (kept while it's read again).
+    pr: Option<Pr>,
+    /// The last read failed.
+    error: Option<String>,
+    /// The read under way: its process, and when it started (Unix seconds).
+    reading: Option<(String, u64)>,
+    /// The user asked for the read under way (`r`): the header shows it.
+    asked: bool,
+    /// When it was last read (Unix seconds; 0: never).
+    fetched: u64,
+    tab: Tab,
+    /// The description is folded.
+    body_folded: bool,
+    checks_open: bool,
+    files: Option<Loaded<Vec<FileChange>>>,
+    /// The picked file, and whether its diff is shown (in a narrow pane,
+    /// instead of the list).
+    file: usize,
+    showing_diff: bool,
+    /// By path, for the head commit read last.
+    patches: HashMap<String, Loaded<Patch>>,
+    /// Bumped when the files are read again, so the file list's rows are
+    /// drawn again.
+    files_rev: u64,
+    /// Bumped when the files and patches read are dropped (new commits, or
+    /// `r`): answers to reads started before are for an older head.
+    generation: u64,
+    /// Bumped when the pull request read differs, so the timeline's rows
+    /// are drawn again.
+    timeline_rev: u64,
+}
+
+impl PrState {
+    /// Drop the files and patches read: they're out of date.
+    fn forget_files(&mut self) {
+        self.files = None;
+        self.patches.clear();
+        self.generation += 1;
+    }
+}
+
+/// A view asking which pull request to show: the launcher, or `/`.
+#[derive(Default)]
+struct Ask {
+    /// `gh` is looking for the one asked for (or the branch's).
+    resolving: bool,
+    error: Option<String>,
+    /// The folder numbers and branches are looked up in.
+    folder: Option<String>,
+}
+
+enum Job {
+    Pr(String),
+    /// The files of a pull request, for its files' generation.
+    Files(String, u64),
+    /// A file's patch: the pull request, its files' generation, the path.
+    Patch(String, u64, String),
+    /// Find a pull request's URL; show it in this view (by its id and what
+    /// it shows), or open it where the layout likes.
+    Resolve(Option<(u64, String)>),
+}
+
+#[derive(Default)]
+struct Prs {
+    /// By `owner/repo#n`.
+    prs: HashMap<String, PrState>,
+    jobs: HashMap<String, Job>,
+    next: u64,
+    /// A diff's rev → (pull request, path).
+    revs: HashMap<u64, (String, String)>,
+    /// Views asking which pull request to show.
+    asks: HashMap<u64, Ask>,
+    /// Running programs waits for the user to allow it.
+    waiting: bool,
+    keys: Option<Vec<(&'static str, Vec<String>)>>,
+    /// The view that last handled an event, and the pull request it shows.
+    view: Option<(u64, Option<String>)>,
+    /// Give the keyboard to the view of this pull request when it's next drawn.
+    focus_next: Option<String>,
+    /// The pending render tick: (token, when it fires in Unix seconds).
+    ticking: Option<(String, u64)>,
+    /// What the catalog lists now.
+    published: Option<Vec<(String, String)>>,
+}
+
+impl Plugin for Prs {
+    fn manifest(&self) -> Manifest {
+        let mut m = manifest(ID, "Pull requests")
+            .description("A GitHub pull request in a pane: its summary, timeline, checks and changed files")
+            .panel(PANE, TITLE)
+            .viewer(ID, PANE)
+            .command("open", TITLE, Some("alt-cmd-p"))
+            .capability("process")
+            .skill(
+                "github-pr",
+                "Use to show the user a GitHub pull request (its summary, timeline, checks and changed files) in the app.",
+                SKILL,
+            );
+        for (name, title, defaults) in KEYS {
+            m = m.key(name, title, defaults);
+        }
+        m.build()
+    }
+
+    fn init(&mut self, previous: Option<String>) {
+        // The tab each pull request showed, kept over a reload.
+        if let Some(json::Value::Object(tabs)) = previous.as_deref().and_then(json::Value::parse) {
+            for (name, tab) in tabs {
+                if let Some(tab) = tab.as_str().and_then(Tab::parse) {
+                    self.prs.insert(name, PrState { tab, ..PrState::default() });
+                }
+            }
+        }
+        // Runs from before a reload: their answers would come to nobody.
+        for info in process::list() {
+            process::kill(&info.id);
+            process::forget(&info.id);
+        }
+        interests::subscribe(&[
+            // The workspace's folder (`workspace::here`), and pull requests
+            // closed (`ViewsChanged`).
+            Interest::all(Topic::Threads),
+            Interest::all(Topic::Views),
+            // The user letting us run `gh` (`PluginsChanged`, while `waiting`).
+            Interest::all(Topic::Plugins),
+            Interest::all(Topic::Keybindings),
+        ]);
+        self.publish();
+    }
+
+    fn save_state(&self) -> Option<String> {
+        let tabs = self
+            .prs
+            .iter()
+            .map(|(name, st)| (name.clone(), json::Value::String(st.tab.name().to_owned())))
+            .collect();
+        Some(json::Value::Object(tabs).to_string())
+    }
+
+    fn render(&mut self, view: &ViewInfo) -> El {
+        self.sync_keys();
+        let Some(shows) = Ref::of(view).and_then(|r| r.id_of(ID).map(str::to_owned)) else {
+            return view::message("Nothing to show.", None);
+        };
+        if shows == LAUNCHER && !self.asks.contains_key(&view.id) {
+            self.launch(view);
+        }
+        if let Some(ask) = self.asks.get(&view.id) {
+            let pr = (shows != LAUNCHER).then_some(shows.as_str());
+            return view::ask(view.id, ask, pr);
+        }
+        let Some(key) = Key::parse(&shows) else {
+            return view::message(
+                "That isn't a pull request.",
+                Some("Pull requests are shown as owner/repo#123."),
+            );
+        };
+        let name = key.to_string();
+        if self.focus_next.as_ref() == Some(&name) {
+            self.focus_next = None;
+            host::focus_view_itself(view.id);
+        }
+        if !self.prs.contains_key(&name) {
+            self.prs.insert(name.clone(), PrState::default());
+        }
+        self.refresh_if_due(&key);
+        let Some(st) = self.prs.get(&name) else { return div() };
+        if st.tab == Tab::Code && st.files.is_none() && st.pr.is_some() {
+            self.fetch_files(&key);
+        }
+        if let Some(path) = self.picked_path(&name)
+            && self.prs.get(&name).is_some_and(|st| st.tab == Tab::Code)
+        {
+            self.fetch_patch(&key, &path);
+        }
+        let Some(st) = self.prs.get(&name) else { return div() };
+        view::pr(view, &key, st, self.keys.as_deref().unwrap_or_default())
+    }
+
+    fn render_item(&mut self, _view: &ViewInfo, list: &str, key: &str) -> El {
+        if let Some(name) = list.strip_prefix("timeline:") {
+            let Some(pr) = self.prs.get(name).and_then(|st| st.pr.as_ref()) else {
+                return div();
+            };
+            let row = key.rsplit('#').next().unwrap_or_default();
+            if row == view::OLDER {
+                return view::older(pr);
+            }
+            let ix: usize = row.parse().unwrap_or(usize::MAX);
+            return pr.timeline.get(ix).map_or_else(div, |e| view::event(pr, e));
+        }
+        if let Some(name) = list.strip_prefix("files:") {
+            let Some(st) = self.prs.get(name) else { return div() };
+            let Some(Loaded::Ready(files)) = &st.files else { return div() };
+            let ix: usize = key.split(':').next().and_then(|i| i.parse().ok()).unwrap_or(0);
+            return files.get(ix).map_or_else(div, |f| view::file_row(f, ix, ix == st.file));
+        }
+        let Some((rev, ix)) = key.split_once('#') else { return div() };
+        let (Ok(rev), Ok(ix)) = (rev.parse::<u64>(), ix.parse::<usize>()) else { return div() };
+        let Some((name, path)) = self.revs.get(&rev) else { return div() };
+        match self.prs.get(name).and_then(|st| st.patches.get(path)) {
+            Some(Loaded::Ready(patch)) => patch.lines.get(ix).map_or_else(div, view::diff_row),
+            _ => div(),
+        }
+    }
+
+    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
+        if let Some(view) = view {
+            let shows =
+                Ref::of(view).and_then(|r| r.id_of(ID).and_then(Key::parse)).map(|k| k.to_string());
+            self.view = Some((view.id, shows));
+        }
+        match event {
+            UiEvent::Timer(token) => {
+                if self.ticking.as_ref().is_some_and(|(t, _)| *t == token) {
+                    self.ticking = None;
+                    host::request_render();
+                }
+            }
+            UiEvent::Command(command) if command == "open" => {
+                // A launcher already on screen looks again.
+                let launcher = Ref::new(ID, LAUNCHER).as_string();
+                let views = host::views();
+                self.asks
+                    .retain(|id, _| !views.iter().any(|v| v.id == *id && v.reference == launcher));
+                host::open(&launcher, Placement::Auto);
+            }
+            UiEvent::Action(action) => self.action(&action),
+            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),
+            UiEvent::InputKey((input, key)) => {
+                let Some(view) = view else { return };
+                if input.id != view::ask_input(view.id) {
+                    return;
+                }
+                match key.as_str() {
+                    "enter" => self.ask_for(view, input.text.trim()),
+                    "escape" => self.stop_asking(view),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_host_event(&mut self, event: HostEvent) {
+        match event {
+            HostEvent::ProcessExited((id, code)) => self.finished(&id, code),
+            HostEvent::PluginsChanged if self.waiting => {
+                // The user answered whether we may run programs: try again.
+                self.waiting = false;
+                for st in self.prs.values_mut() {
+                    st.fetched = 0;
+                }
+                self.asks.clear();
+                host::request_render();
+            }
+            HostEvent::KeybindingsChanged => {
+                self.keys = None;
+                host::request_render();
+            }
+            HostEvent::ViewsChanged => self.forget_closed(),
+            _ => {}
+        }
+    }
+
+    fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
+        match method {
+            "open" => {
+                let which = args.first().map(|a| a.trim()).filter(|a| !a.is_empty());
+                if which.is_some_and(|w| w.starts_with('-')) {
+                    return Err(NOT_A_PR.into());
+                }
+                if let Some(key) = which.and_then(Key::parse) {
+                    self.open(&key);
+                    return Ok(format!("Showing {key}."));
+                }
+                self.spawn(gh::resolve_args(which), &caller.cwd, Job::Resolve(None))?;
+                Ok(match which {
+                    Some(w) => format!(
+                        "Looking up pull request {w} in {}; it opens once found.",
+                        caller.cwd
+                    ),
+                    None => format!(
+                        "Looking up the pull request of the branch in {}; it opens once found.",
+                        caller.cwd
+                    ),
+                })
+            }
+            _ => Err(format!("Pull requests have no method \"{method}\"; there's open [which].")),
+        }
+    }
+}
+
+const NOT_A_PR: &str =
+    "That isn't a pull request: give a URL, owner/repo#123, or a number or branch.";
+
+const SKILL: &str = "\
+`hal call github-pr open [which]` shows a GitHub pull request in a pane of the app: its \
+title, branches, checks, reviewers, description, timeline and changed files. `which` is a \
+URL, `owner/repo#123`, or a number or branch of the repository in the thread's folder; \
+without it, the pull request of the branch checked out there. Use it when the user asks to \
+see a pull request; it prints nothing about the pull request back (use `gh` for that).";
+
+// ---- Running gh ---------------------------------------------------------------------
+
+impl Prs {
+    fn spawn(&mut self, args: Vec<String>, cwd: &str, job: Job) -> Result<String, String> {
+        self.next += 1;
+        let id = format!("gh-{}", self.next);
+        let mut spawn = Spawn::new(gh::quiet(args));
+        if !cwd.is_empty() {
+            spawn = spawn.cwd(cwd);
+        }
+        match spawn.start(&id) {
+            Ok(()) => {
+                self.jobs.insert(id.clone(), job);
+                Ok(id)
+            }
+            Err(err) => {
+                if matches!(
+                    host::capability("process"),
+                    CapabilityState::Waiting | CapabilityState::Unasked
+                ) {
+                    self.waiting = true;
+                    return Err("Waiting for you to let Pull requests run gh.".into());
+                }
+                if matches!(host::capability("process"), CapabilityState::Declined) {
+                    return Err(format!(
+                        "Pull requests may not run programs, so they can't ask gh. \
+                         Allow it in Settings › Plugins (or `hal grant {ID}`)."
+                    ));
+                }
+                Err(gh::failure(&err))
+            }
+        }
+    }
+
+    /// Read the pull request if it's shown and due: never read, or read
+    /// longer ago than its refresh time. Then ask for a render when it's
+    /// next due, so a view still on screen reads it again. A read that
+    /// hasn't answered in [`GIVE_UP_SECS`] is given up. While the user is
+    /// asked whether we may run `gh`, nothing is armed: their answer
+    /// (`PluginsChanged`) renders again.
+    fn refresh_if_due(&mut self, key: &Key) {
+        let name = key.to_string();
+        let now = host::now();
+        let Some(st) = self.prs.get_mut(&name) else { return };
+        if let Some((id, started)) = st.reading.clone() {
+            if now < started + GIVE_UP_SECS {
+                self.tick_at(started + GIVE_UP_SECS);
+                return;
+            }
+            process::kill(&id);
+            process::forget(&id);
+            self.jobs.remove(&id);
+            st.reading = None;
+            st.asked = false;
+            st.fetched = now;
+            st.error = Some("GitHub didn't answer within a minute.".into());
+        }
+        if self.waiting {
+            return;
+        }
+        let running = st.pr.as_ref().is_some_and(|pr| pr.check_counts().0 > 0);
+        let every = if running { REFRESH_RUNNING_SECS } else { REFRESH_SECS };
+        let due = st.fetched + every;
+        if st.fetched == 0 || now >= due {
+            self.fetch(key);
+            if !self.waiting {
+                self.tick_at(now + GIVE_UP_SECS);
+            }
+        } else {
+            self.tick_at(due);
+        }
+    }
+
+    /// Render again at `at` (Unix seconds), unless a tick at least as soon
+    /// is set. Timers outlive a reload: one an earlier instance armed has
+    /// another token and is dropped.
+    fn tick_at(&mut self, at: u64) {
+        if self.ticking.as_ref().is_some_and(|(_, set)| *set <= at) {
+            return;
+        }
+        let token = timer_token("tick");
+        let ms = at.saturating_sub(host::now()).saturating_mul(1000);
+        host::set_timer(u32::try_from(ms).unwrap_or(u32::MAX), &token);
+        self.ticking = Some((token, at));
+    }
+
+    fn fetch(&mut self, key: &Key) {
+        let name = key.to_string();
+        let result = self.spawn(gh::pr_args(key), "", Job::Pr(name.clone()));
+        let Some(st) = self.prs.get_mut(&name) else { return };
+        match result {
+            Ok(id) => st.reading = Some((id, host::now())),
+            Err(_) if self.waiting => {}
+            Err(err) => {
+                st.error = Some(err);
+                st.fetched = host::now();
+            }
+        }
+    }
+
+    fn fetch_files(&mut self, key: &Key) {
+        let name = key.to_string();
+        let generation = self.prs.get(&name).map_or(0, |st| st.generation);
+        let result = self.spawn(gh::files_args(key), "", Job::Files(name.clone(), generation));
+        let Some(st) = self.prs.get_mut(&name) else { return };
+        st.files = Some(match result {
+            Ok(_) => Loaded::Loading,
+            Err(err) => Loaded::Failed(err),
+        });
+    }
+
+    fn fetch_patch(&mut self, key: &Key, path: &str) {
+        let name = key.to_string();
+        if self.prs.get(&name).is_none_or(|st| st.patches.contains_key(path)) {
+            return;
+        }
+        let generation = self.prs.get(&name).map_or(0, |st| st.generation);
+        let job = Job::Patch(name.clone(), generation, path.to_owned());
+        let result = self.spawn(gh::patch_args(key, path), "", job);
+        let Some(st) = self.prs.get_mut(&name) else { return };
+        let state = match result {
+            Ok(_) => Loaded::Loading,
+            Err(err) => Loaded::Failed(err),
+        };
+        st.patches.insert(path.to_owned(), state);
+    }
+
+    fn picked_path(&self, name: &str) -> Option<String> {
+        let st = self.prs.get(name)?;
+        let Some(Loaded::Ready(files)) = &st.files else { return None };
+        files.get(st.file).map(|f| f.path.clone())
+    }
+
+    /// One of our processes exited: read what it said.
+    fn finished(&mut self, id: &str, code: Option<i32>) {
+        let Some(job) = self.jobs.remove(id) else { return };
+        let mut output = Output::new(id);
+        let out = output.read_string();
+        process::forget(id);
+        let cut = output.missed > 0;
+        let ok = code == Some(0) && !cut;
+        let fail = |out: &str| {
+            if cut { "gh said more than the app can read.".to_owned() } else { gh::failure(out) }
+        };
+        match job {
+            Job::Pr(name) => {
+                let Some(st) = self.prs.get_mut(&name) else { return };
+                if st.reading.as_ref().is_none_or(|(reading, _)| reading != id) {
+                    return;
+                }
+                st.reading = None;
+                st.fetched = host::now();
+                // A refresh that changed nothing draws nothing (but the
+                // header's spinner, if the user asked for it).
+                let mut changed = std::mem::take(&mut st.asked);
+                match gh::parse_pr(&out) {
+                    Ok(pr) => {
+                        if st.pr.as_ref().is_some_and(|old| old.head_oid != pr.head_oid) {
+                            // New commits: the files and patches read are out of date.
+                            st.forget_files();
+                            st.showing_diff = false;
+                        }
+                        if st.pr.as_ref() != Some(&pr) || st.error.is_some() {
+                            st.timeline_rev += 1;
+                            st.pr = Some(pr);
+                            st.error = None;
+                            changed = true;
+                        }
+                    }
+                    Err(err) => {
+                        st.error = Some(if cut { fail(&out) } else { err });
+                        changed = true;
+                    }
+                }
+                self.publish();
+                if !changed {
+                    return;
+                }
+            }
+            Job::Files(name, generation) => {
+                let Some(st) = self.prs.get_mut(&name) else { return };
+                if st.generation != generation {
+                    return;
+                }
+                st.files_rev += 1;
+                st.files = Some(if ok {
+                    match gh::parse_files(&out) {
+                        Ok(files) => {
+                            st.file = st.file.min(files.len().saturating_sub(1));
+                            Loaded::Ready(files)
+                        }
+                        Err(err) => Loaded::Failed(err),
+                    }
+                } else {
+                    Loaded::Failed(fail(&out))
+                });
+            }
+            Job::Patch(name, generation, path) => {
+                let Some(st) = self.prs.get_mut(&name) else { return };
+                if st.generation != generation {
+                    return;
+                }
+                let state = if !ok {
+                    Loaded::Failed(fail(&out))
+                } else if out.contains(gh::NO_PATCH) {
+                    Loaded::Failed(
+                        "GitHub doesn't show this file's diff: it's too big, or binary.".into(),
+                    )
+                } else {
+                    let mut lines = gh::parse_patch(&out);
+                    let cut = lines.len() > MAX_DIFF_LINES;
+                    lines.truncate(MAX_DIFF_LINES);
+                    self.next += 1;
+                    self.revs.insert(self.next, (name.clone(), path.clone()));
+                    Loaded::Ready(Patch { lines, rev: self.next, cut })
+                };
+                if let Some(Loaded::Ready(old)) = st.patches.insert(path, state) {
+                    self.revs.remove(&old.rev);
+                }
+            }
+            Job::Resolve(target) => {
+                let key = out.lines().rev().find_map(Key::parse).filter(|_| ok);
+                match (key, target) {
+                    (Some(key), Some((view, shown))) => {
+                        self.asks.remove(&view);
+                        self.show_instead(&shown, &key);
+                    }
+                    (Some(key), None) => self.open(&key),
+                    (None, Some((view, _))) => {
+                        if let Some(ask) = self.asks.get_mut(&view) {
+                            ask.resolving = false;
+                            ask.error = Some(fail(&out));
+                            host::focus_input(&view::ask_input(view));
+                        }
+                    }
+                    (None, None) => notify_error("Couldn't find the pull request", &fail(&out)),
+                }
+            }
+        }
+        // Patches dropped with their pull requests leave their revs behind.
+        let prs = &self.prs;
+        self.revs.retain(|_, (name, path)| {
+            prs.get(name).is_some_and(|st| st.patches.contains_key(path))
+        });
+        host::request_render();
+    }
+
+    /// Show a pull request where the layout likes, with the keyboard.
+    fn open(&mut self, key: &Key) {
+        self.focus_next = Some(key.to_string());
+        host::open(&Ref::new(ID, key.to_string()).as_string(), Placement::Auto);
+        host::request_render();
+    }
+
+    /// Show a pull request in the pane that shows `shown` now.
+    fn show_instead(&mut self, shown: &str, key: &Key) {
+        self.focus_next = Some(key.to_string());
+        let new = Ref::new(ID, key.to_string()).as_string();
+        host::call_plugin("hal.layouts", "show-instead", &[shown.to_owned(), new]);
+        host::request_render();
+    }
+
+    /// A launcher view: look for the pull request of the branch checked out
+    /// in the workspace you're in, else ask.
+    fn launch(&mut self, view: &ViewInfo) {
+        let folder = workspace::here().or_active_thread().folder();
+        let mut ask = Ask { folder: folder.clone(), ..Ask::default() };
+        if let Some(dir) = &folder {
+            let shown = Ref::of(view).map(|r| r.as_string()).unwrap_or_default();
+            match self.spawn(gh::resolve_args(None), dir, Job::Resolve(Some((view.id, shown)))) {
+                Ok(_) => ask.resolving = true,
+                Err(err) => ask.error = Some(err),
+            }
+        }
+        self.asks.insert(view.id, ask);
+        host::focus_input(&view::ask_input(view.id));
+    }
+
+    /// The user typed which pull request to show in `view`.
+    fn ask_for(&mut self, view: &ViewInfo, which: &str) {
+        if which.is_empty() {
+            return;
+        }
+        // `gh` would read it as a flag.
+        if which.starts_with('-') {
+            if let Some(ask) = self.asks.get_mut(&view.id) {
+                ask.error = Some(NOT_A_PR.into());
+            }
+            return;
+        }
+        let shown = Ref::of(view).map(|r| r.as_string()).unwrap_or_default();
+        if let Some(key) = Key::parse(which) {
+            self.asks.remove(&view.id);
+            self.show_instead(&shown, &key);
+            return;
+        }
+        let Some(ask) = self.asks.get(&view.id) else { return };
+        let Some(folder) = ask.folder.clone() else {
+            if let Some(ask) = self.asks.get_mut(&view.id) {
+                ask.error = Some(
+                    "There's no checkout here to look a number or branch up in: \
+                     give a URL or owner/repo#123."
+                        .into(),
+                );
+            }
+            return;
+        };
+        let result = self.spawn(
+            gh::resolve_args(Some(which)),
+            &folder,
+            Job::Resolve(Some((view.id, shown))),
+        );
+        if let Some(ask) = self.asks.get_mut(&view.id) {
+            match result {
+                Ok(_) => {
+                    ask.resolving = true;
+                    ask.error = None;
+                }
+                Err(err) => ask.error = Some(err),
+            }
+        }
+    }
+
+    /// Esc in the box: a pull request view goes back to showing it.
+    fn stop_asking(&mut self, view: &ViewInfo) {
+        let is_launcher = Ref::of(view).is_some_and(|r| r.id_of(ID) == Some(LAUNCHER));
+        if !is_launcher {
+            self.asks.remove(&view.id);
+            host::focus_view_itself(view.id);
+        }
+    }
+
+    /// Stop following pull requests no pane shows any more.
+    fn forget_closed(&mut self) {
+        let views = host::views();
+        self.asks.retain(|id, _| views.iter().any(|v| v.id == *id));
+        let offscreen = host::offscreen();
+        let before = self.prs.len();
+        self.prs.retain(|name, _| {
+            let reference = Ref::new(ID, name.clone()).as_string();
+            views.iter().any(|v| v.reference == reference) || offscreen.contains(&reference)
+        });
+        if self.prs.len() != before {
+            self.publish();
+        }
+    }
+
+    /// Name the open pull requests in the catalog (their panes' titles).
+    fn publish(&mut self) {
+        let mut open: Vec<(String, String)> = self
+            .prs
+            .iter()
+            .map(|(name, st)| {
+                (name.clone(), st.pr.as_ref().map(|p| p.title.clone()).unwrap_or_default())
+            })
+            .collect();
+        open.sort();
+        if self.published.as_ref() == Some(&open) {
+            return;
+        }
+        let launcher = CatalogEntry {
+            reference: Ref::new(ID, LAUNCHER).as_string(),
+            title: TITLE.into(),
+            icon: Some("git-branch".into()),
+            detail: Some("The pull request of the branch you're on, or one you name".into()),
+            ..Default::default()
+        };
+        let entries: Vec<CatalogEntry> = std::iter::once(launcher)
+            .chain(open.iter().map(|(name, title)| {
+                let number = name.rsplit_once('#').map_or(name.as_str(), |(_, n)| n);
+                CatalogEntry {
+                    reference: Ref::new(ID, name.clone()).as_string(),
+                    title: if title.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("#{number} {title}")
+                    },
+                    icon: Some("git-branch".into()),
+                    detail: Some(name.clone()),
+                    ..Default::default()
+                }
+            }))
+            .collect();
+        host::publish_catalog(&entries);
+        self.published = Some(open);
+    }
+}
+
+// ---- Clicks and keys -----------------------------------------------------------------
+
+impl Prs {
+    fn sync_keys(&mut self) {
+        if self.keys.is_none() {
+            let keys: Vec<_> =
+                KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
+            host::set_view_keys(
+                &keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>(),
+            );
+            self.keys = Some(keys);
+        }
+    }
+
+    fn key(&mut self, key: &str) {
+        let Some(keys) = &self.keys else { return };
+        let Some((name, _)) = keys.iter().find(|(_, k)| k.iter().any(|k| k == key)) else {
+            return;
+        };
+        let action = match *name {
+            "summary" | "timeline" | "code" => format!("tab:{name}"),
+            "next-file" => "step:1".into(),
+            "prev-file" => "step:-1".into(),
+            other => other.to_owned(),
+        };
+        self.action(&action);
+    }
+
+    /// The pull request of the view that last had an event.
+    fn current(&self) -> Option<Key> {
+        self.view.as_ref().and_then(|(_, name)| name.as_deref()).and_then(Key::parse)
+    }
+
+    fn action(&mut self, action: &str) {
+        let (verb, arg) = action.split_once(':').unwrap_or((action, ""));
+        if verb == "open-url" {
+            host::open_url(arg);
+            return;
+        }
+        if verb == "other" {
+            let Some((view_id, _)) = self.view else { return };
+            let folder = workspace::here().or_active_thread().folder();
+            self.asks.insert(view_id, Ask { folder, ..Ask::default() });
+            host::focus_input(&view::ask_input(view_id));
+            host::request_render();
+            return;
+        }
+        let Some(key) = self.current() else { return };
+        let name = key.to_string();
+        let Some(st) = self.prs.get_mut(&name) else { return };
+        match verb {
+            "tab" => {
+                if let Some(tab) = Tab::parse(arg) {
+                    st.tab = tab;
+                }
+            }
+            "checks" => st.checks_open = !st.checks_open,
+            "description" => st.body_folded = !st.body_folded,
+            "refresh" => {
+                st.forget_files();
+                if st.reading.is_none() {
+                    st.asked = true;
+                    self.fetch(&key);
+                }
+            }
+            "web" => host::open_url(&key.url()),
+            "copy-checkout" => {
+                host::copy_to_clipboard(&format!(
+                    "gh pr checkout {} --repo {}",
+                    key.number,
+                    key.slug()
+                ));
+            }
+            "file" => {
+                if let Ok(ix) = arg.parse() {
+                    st.tab = Tab::Code;
+                    st.file = ix;
+                    st.showing_diff = true;
+                }
+            }
+            "step" => {
+                let Some(Loaded::Ready(files)) = &st.files else { return };
+                if st.tab != Tab::Code || files.is_empty() {
+                    return;
+                }
+                let step: isize = arg.parse().unwrap_or(1);
+                st.file = st.file.saturating_add_signed(step).min(files.len() - 1);
+                host::scroll_to_child(&view::files_list(&name), st.file as u32);
+            }
+            "show-file" if st.tab == Tab::Code => {
+                st.showing_diff = true;
+            }
+            "back" => st.showing_diff = false,
+            _ => return,
+        }
+        host::request_render();
+    }
+}
+
+fn notify_error(title: &str, body: &str) {
+    let spec = NotificationSpec {
+        key: format!("{ID}:error"),
+        kind: "error".into(),
+        level: NotificationLevel::Error,
+        title: title.into(),
+        body: Some(body.into()),
+        ..Default::default()
+    };
+    if let Err(err) = host::notify(&spec) {
+        host::log(&format!("couldn't notify “{title}”: {err}"));
+    }
+}
+
+/// "3 min ago", for a time GitHub gave (0: unknown).
+fn when(at: u64) -> String {
+    if at == 0 { String::new() } else { ago(at, host::now()) }
+}
+
+/// Keys of `name` as the hint line shows them.
+fn keys_of<'a>(keys: &'a [(&'static str, Vec<String>)], name: &str) -> &'a [String] {
+    keys.iter().find(|(n, _)| *n == name).map_or(&[], |(_, k)| k.as_slice())
+}
+
+export_plugin!(Prs);

@@ -1,0 +1,12 @@
+[package]
+name = "github-pr"
+description = "A GitHub pull request in a pane: its summary, timeline, checks and changed files"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }
