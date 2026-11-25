@@ -12,11 +12,20 @@
 //!
 //! GitHub's `gh` CLI does the talking, run as the user, so the plugin needs
 //! the "process" capability (see [`gh`] for what it asks). A pull request
-//! is read when it's shown, then every minute while it's on screen, every
-//! 15 s while checks run; `r` reads it now. Nothing is read while it's
-//! hidden: the timer only asks for a render, and only a drawn view reads.
-//! Changed files are read when the Code tab is first shown, and again when
-//! the head commit moves; a file's patch when it's picked.
+//! is read when it's shown. While an open one is on screen, `gh event
+//! listen` follows it, and it's read again a moment after GitHub says it
+//! changed: a review, a push, a state change, a conflict, a check suite
+//! finishing ([`gh::EVENTS`]), or the stream (re)attaching, which may have
+//! missed some. GitHub sends no event for comments, labels or reviewers
+//! asked for, so a pull request is also read when its pane gets the keyboard
+//! (if it's [`FOCUS_STALE_SECS`] old), and `r` reads it now. Where `gh` can't
+//! listen (an older `gh`, events not enabled for the account, GitHub
+//! Enterprise), it's read every minute instead, every 15 s while checks
+//! run. Nothing is read or followed while it's hidden: the listener stops
+//! when no pane shows it, the timer only asks for a render, and only a
+//! drawn view reads. Changed files are read when the Code tab is first
+//! shown, and again when the head commit moves; a file's patch when it's
+//! picked.
 
 use std::collections::HashMap;
 
@@ -40,9 +49,19 @@ const PANE: &str = "pr";
 const LAUNCHER: &str = "new";
 /// The command's title and the launcher's, so ⌘K lists them as one row.
 const TITLE: &str = "Pull request";
-/// How often a pull request on screen is read again, and while checks run.
+/// How often a pull request on screen is read again where `gh` can't listen
+/// for its events, and while checks run.
 const REFRESH_SECS: u64 = 60;
 const REFRESH_RUNNING_SECS: u64 = 15;
+/// How long after an event the pull request is read, so a burst of them
+/// (check suites finishing together) costs one read.
+const SETTLE_MS: u32 = 1500;
+/// A pane getting the keyboard reads its pull request if it was read longer
+/// ago than this: GitHub sends no event for comments.
+const FOCUS_STALE_SECS: u64 = 30;
+/// A listener that exits sooner than this after starting, however it exits,
+/// isn't started again: it would loop.
+const LISTEN_MIN_SECS: u64 = 10;
 /// A read of the pull request that hasn't answered in this long is given up.
 const GIVE_UP_SECS: u64 = 60;
 /// Lines of one file's diff shown at most.
@@ -138,6 +157,22 @@ struct PrState {
     /// Bumped when the pull request read differs, so the timeline's rows
     /// are drawn again.
     timeline_rev: u64,
+    /// `gh event listen` following it while it's on screen.
+    listener: Option<Listener>,
+    /// `gh` couldn't listen for its events: it's read on a timer instead.
+    no_events: bool,
+    /// An event said it changed: read it once the burst settles.
+    stale: bool,
+}
+
+/// A `gh event listen` process following a pull request.
+struct Listener {
+    id: String,
+    lines: process::Lines,
+    /// When it started (Unix seconds).
+    started: u64,
+    /// It has said it's listening (and says so again when it reconnects).
+    attached: bool,
 }
 
 impl PrState {
@@ -189,6 +224,8 @@ struct Prs {
     focus_next: Option<String>,
     /// The pending render tick: (token, when it fires in Unix seconds).
     ticking: Option<(String, u64)>,
+    /// The pending settle timer's token, after an event.
+    settling: Option<String>,
     /// What the catalog lists now.
     published: Option<Vec<(String, String)>>,
 }
@@ -325,6 +362,9 @@ impl Plugin for Prs {
                 if self.ticking.as_ref().is_some_and(|(t, _)| *t == token) {
                     self.ticking = None;
                     host::request_render();
+                } else if self.settling.as_ref() == Some(&token) {
+                    self.settling = None;
+                    self.read_stale();
                 }
             }
             UiEvent::Command(command) if command == "open" => {
@@ -354,7 +394,12 @@ impl Plugin for Prs {
 
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
+            HostEvent::ProcessOutput((id, _)) => self.heard(&id),
+            HostEvent::ProcessExited((id, code)) if id.starts_with(LISTEN_PREFIX) => {
+                self.stopped_listening(&id, code);
+            }
             HostEvent::ProcessExited((id, code)) => self.finished(&id, code),
+            HostEvent::FocusChanged(Some(view)) => self.focused(view),
             HostEvent::PluginsChanged if self.waiting => {
                 // The user answered whether we may run programs: try again.
                 self.waiting = false;
@@ -400,6 +445,9 @@ impl Plugin for Prs {
         }
     }
 }
+
+/// Listener processes' ids start with this (other `gh` runs are `gh-…`).
+const LISTEN_PREFIX: &str = "listen-";
 
 const NOT_A_PR: &str =
     "That isn't a pull request: give a URL, owner/repo#123, or a number or branch.";
@@ -471,6 +519,17 @@ impl Prs {
         if self.waiting {
             return;
         }
+        if !st.no_events && st.pr.as_ref().is_none_or(|pr| pr.state.is_open()) {
+            // GitHub says when it changes: no timer.
+            if st.listener.is_none() {
+                self.listen(key);
+            }
+            if self.prs.get(&name).is_some_and(|st| st.fetched == 0) {
+                self.fetch(key);
+                self.tick_at(now + GIVE_UP_SECS);
+            }
+            return;
+        }
         let running = st.pr.as_ref().is_some_and(|pr| pr.check_counts().0 > 0);
         let every = if running { REFRESH_RUNNING_SECS } else { REFRESH_SECS };
         let due = st.fetched + every;
@@ -481,6 +540,124 @@ impl Prs {
             }
         } else {
             self.tick_at(due);
+        }
+    }
+
+    /// Follow a pull request's events with `gh event listen`.
+    fn listen(&mut self, key: &Key) {
+        let name = key.to_string();
+        self.next += 1;
+        let id = format!("{LISTEN_PREFIX}{}", self.next);
+        // Not through `gh::quiet`: its status lines (stderr, merged into the
+        // output) say when it's attached.
+        match Spawn::new(gh::listen_args(key)).start(&id) {
+            Ok(()) => {
+                if let Some(st) = self.prs.get_mut(&name) {
+                    let lines = process::Lines::from_offset(&id, 0);
+                    st.listener =
+                        Some(Listener { id, lines, started: host::now(), attached: false });
+                }
+            }
+            Err(err) => {
+                host::log(&format!("can't follow {name}'s events, reading it on a timer: {err}"));
+                if let Some(st) = self.prs.get_mut(&name) {
+                    st.no_events = true;
+                }
+            }
+        }
+    }
+
+    /// A listener said something: an event, or that it's (re)attached.
+    fn heard(&mut self, id: &str) {
+        let mut any = false;
+        for st in self.prs.values_mut() {
+            let Some(listener) = st.listener.as_mut().filter(|l| l.id == id) else { continue };
+            for line in listener.lines.read() {
+                if line.starts_with(gh::EVENT_LINE) {
+                    st.stale = true;
+                } else if line.starts_with(gh::LISTENING) {
+                    // Events from before aren't sent. On the first attach, a
+                    // read that ended after the listener started covers them;
+                    // on a reconnect, some may have been lost.
+                    let covered = !listener.attached && st.fetched >= listener.started;
+                    listener.attached = true;
+                    st.stale |= !covered && st.reading.is_none();
+                }
+            }
+            any |= st.stale;
+        }
+        if any {
+            self.settle();
+        }
+    }
+
+    /// Read what events said changed, once they settle.
+    fn settle(&mut self) {
+        if self.settling.is_none() {
+            let token = timer_token("settle");
+            host::set_timer(SETTLE_MS, &token);
+            self.settling = Some(token);
+        }
+    }
+
+    /// The settle timer: read the pull requests events said changed (those
+    /// being read already are read again when that ends).
+    fn read_stale(&mut self) {
+        let due: Vec<String> = self
+            .prs
+            .iter()
+            .filter(|(_, st)| st.stale && st.reading.is_none())
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in due {
+            let Some(key) = Key::parse(&name) else { continue };
+            if let Some(st) = self.prs.get_mut(&name) {
+                st.stale = false;
+            }
+            self.fetch(&key);
+        }
+        self.tick_at(host::now() + GIVE_UP_SECS);
+    }
+
+    /// A listener stopped. Killed (hidden, or a reload): nothing to do. Failed
+    /// (an older `gh` without `event`, events not enabled for the account,
+    /// GitHub Enterprise) or gone at once: read that pull request on a timer.
+    fn stopped_listening(&mut self, id: &str, code: Option<i32>) {
+        let mut output = Output::new(id);
+        let out = output.read_string();
+        process::forget(id);
+        let now = host::now();
+        for (name, st) in &mut self.prs {
+            if st.listener.as_ref().is_none_or(|l| l.id != id) {
+                continue;
+            }
+            let Some(listener) = st.listener.take() else { continue };
+            if code.is_some() && (code != Some(0) || now < listener.started + LISTEN_MIN_SECS) {
+                host::log(&format!(
+                    "stopped following {name}'s events, reading it on a timer: {}",
+                    gh::failure(&out)
+                ));
+                st.no_events = true;
+            }
+            host::request_render();
+        }
+    }
+
+    /// A pane got the keyboard: read its pull request if it's a while since
+    /// (comments send no event).
+    fn focused(&mut self, view: u64) {
+        let Some(shown) = host::views().into_iter().find(|v| v.id == view) else { return };
+        let Some(key) = Ref::parse(&shown.reference).and_then(|r| r.id_of(ID).and_then(Key::parse))
+        else {
+            return;
+        };
+        let now = host::now();
+        let due = self.prs.get(&key.to_string()).is_some_and(|st| {
+            st.reading.is_none() && st.fetched > 0 && now >= st.fetched + FOCUS_STALE_SECS
+        });
+        if due {
+            self.fetch(&key);
+            self.tick_at(now + GIVE_UP_SECS);
         }
     }
 
@@ -566,6 +743,7 @@ impl Prs {
                 // A refresh that changed nothing draws nothing (but the
                 // header's spinner, if the user asked for it).
                 let mut changed = std::mem::take(&mut st.asked);
+                let reread = st.stale;
                 match gh::parse_pr(&out) {
                     Ok(pr) => {
                         if st.pr.as_ref().is_some_and(|old| old.head_oid != pr.head_oid) {
@@ -586,6 +764,10 @@ impl Prs {
                     }
                 }
                 self.publish();
+                if reread {
+                    // An event came while it was being read.
+                    self.settle();
+                }
                 if !changed {
                     return;
                 }
@@ -743,10 +925,21 @@ impl Prs {
         }
     }
 
-    /// Stop following pull requests no pane shows any more.
+    /// Stop following pull requests no pane shows any more, and stop
+    /// listening for the events of those not on screen (behind a tab, say):
+    /// drawing one again starts it again.
     fn forget_closed(&mut self) {
         let views = host::views();
         self.asks.retain(|id, _| views.iter().any(|v| v.id == *id));
+        for (name, st) in &mut self.prs {
+            let reference = Ref::new(ID, name.clone()).as_string();
+            if !views.iter().any(|v| v.reference == reference)
+                && let Some(listener) = st.listener.take()
+            {
+                process::kill(&listener.id);
+                process::forget(&listener.id);
+            }
+        }
         let offscreen = host::offscreen();
         let before = self.prs.len();
         self.prs.retain(|name, _| {

@@ -73,6 +73,13 @@ pub enum State {
     Closed,
 }
 
+impl State {
+    /// Open or a draft: it can still change.
+    pub fn is_open(self) -> bool {
+        matches!(self, State::Open | State::Draft)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mergeable {
     Yes,
@@ -644,6 +651,36 @@ fn hunk_starts(line: &str) -> Option<(u32, u32)> {
     Some((old, new))
 }
 
+/// What a pull request's listener follows: everything `gh event listen`
+/// offers.
+pub const EVENTS: &str = "com.github.pull_request.review.submitted.v1,\
+com.github.pull_request.state.changed.v1,\
+com.github.pull_request.head.changed.v1,\
+com.github.pull_request.merge_conflict.v1,\
+com.github.pull_request.check_suite.status.changed.v1";
+
+/// How [`listen_args`] prints an event (`event <type>`)…
+pub const EVENT_LINE: &str = "event ";
+/// …and what `gh` says each time it's attached to the stream.
+pub const LISTENING: &str = "Listening for events";
+
+/// `gh` arguments that follow a pull request's events until stopped, one
+/// [`EVENT_LINE`] each. Its status messages go to stderr.
+pub fn listen_args(key: &Key) -> Vec<String> {
+    vec![
+        "gh".into(),
+        "event".into(),
+        "listen".into(),
+        "--resource".into(),
+        key.url(),
+        "--follow".into(),
+        "--event".into(),
+        EVENTS.into(),
+        "--jq".into(),
+        format!("\"{EVENT_LINE}\" + .type"),
+    ]
+}
+
 /// `gh` arguments that print the URL of the pull request `which` names (a
 /// number, URL or branch; none: the checked-out branch's), run in a checkout.
 pub fn resolve_args(which: Option<&str>) -> Vec<String> {
@@ -800,6 +837,23 @@ mod tests {
         );
         let merged = ANSWER.replace(r#""state":"OPEN""#, r#""state":"MERGED""#);
         assert_eq!(parse_pr(&merged).unwrap().state, State::Merged);
+    }
+
+    #[test]
+    fn listens_for_every_event() {
+        let args = listen_args(&Key::parse("o/r#7").unwrap());
+        assert_eq!(
+            args[..5],
+            ["gh", "event", "listen", "--resource", "https://github.com/o/r/pull/7"]
+        );
+        assert_eq!(EVENTS.split(',').count(), 5);
+        assert!(
+            EVENTS
+                .split(',')
+                .all(|e| e.starts_with("com.github.pull_request.") && !e.contains(' '))
+        );
+        assert_eq!(args.last().map(String::as_str), Some(r#""event " + .type"#));
+        assert!(State::Draft.is_open() && !State::Merged.is_open());
     }
 
     #[test]
