@@ -971,13 +971,11 @@ impl PluginView {
             t::NodeKind::TextInput(spec) => {
                 let input = inputs::get_or_create(&self.plugin, spec, self.drawn(), cx);
                 self.focusables.push(input.focus_handle(cx));
-                let max_h = spec.max_lines.max(1) as f32 * 21. + 4.;
+                // The input grows to `max_lines` and scrolls itself past
+                // that, following the caret.
                 el = el.child(
                     div()
-                        .id("input-scroll")
                         .w_full()
-                        .max_h(px(max_h))
-                        .overflow_y_scroll()
                         // A press in the input is the input's: without this an
                         // ancestor's `click` fires on release too, and one that
                         // focuses the view (`focus-view-itself`) takes the
