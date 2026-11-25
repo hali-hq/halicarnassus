@@ -242,6 +242,10 @@ impl Plugin for Conversation {
                         .child(div().px(24.).child(greeting(Some(&info))))
                         .child(div().w_full().max_w(760.).child(composer));
                 }
+                // No project at all: nothing to write in, so no composer.
+                if thread.is_none() && host::projects().is_empty() {
+                    return no_project_state();
+                }
                 let body = match &thread {
                     Some(thread) => self.transcript(thread),
                     None => empty_state(None),
@@ -755,6 +759,8 @@ impl Conversation {
                 host::call_plugin("hal.composer", "project-menu", &[arg.to_owned()]);
                 return;
             }
+            // No project yet: the empty state's button.
+            "add-project" => return host::open_folder(),
             "drawer" => return self.toggle_drawer(arg),
             "drawer-close" => {
                 self.drawers.remove(arg);
@@ -2440,6 +2446,52 @@ fn empty_state(thread: Option<ThreadInfo>) -> El {
         .justify_center()
         .px(24.)
         .child(greeting(thread.as_ref()))
+}
+
+/// The sidebar's "Open folder…", whose key the empty state shows.
+const OPEN_FOLDER: &str = "hal.sidebar/open-folder";
+
+/// No project yet (the user skipped onboarding's folder, or removed the
+/// last one): a button to add one, with the key that does it anywhere.
+fn no_project_state() -> El {
+    // Another plugin's command: `keys_for` knows only our own keys.
+    let keys: Vec<String> = host::keybindings()
+        .into_iter()
+        .find(|b| b.id == OPEN_FOLDER)
+        .map(|b| b.keys)
+        .unwrap_or_default();
+    div()
+        .size_full()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(16.)
+        .px(24.)
+        .child(
+            div()
+                .relative()
+                .flex_col()
+                .items_center()
+                .gap(8.)
+                .child(aura())
+                .child(icon("halicarnassus").size(88.))
+                .child(div().text_xl().semibold().text_color("text").child("No project yet"))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color("text-muted")
+                        .child("Pick the folder you want to work in."),
+                ),
+        )
+        .child(primary_button("Add project…").on_click("add-project"))
+        .when_some(keys.first(), |d, keys| {
+            d.child(
+                div()
+                    .text_xs()
+                    .text_color("text-faint")
+                    .child(format!("or press {} anywhere", util::pretty_keys(keys))),
+            )
+        })
 }
 
 /// The app icon, "Let's build", and where: a new thread's folder, which a

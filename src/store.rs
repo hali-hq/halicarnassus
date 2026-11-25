@@ -226,7 +226,19 @@ pub struct ThreadSnapshotRef<'a> {
 /// The index. A missing one is empty; one that won't parse is moved aside
 /// (see [`load_json`]): every save rewrites it, so it wouldn't last long.
 pub fn load_index() -> Index {
-    load_json(&data_dir().join("index.json"), SetAside::Move).unwrap_or_default()
+    let path = data_dir().join("index.json");
+    FIRST_RUN.get_or_init(|| !path.exists());
+    load_json(&path, SetAside::Move).unwrap_or_default()
+}
+
+/// Whether there was no saved state (no `index.json`) when the app first
+/// loaded it: its first run on this data folder. A restart in place finds
+/// the one the run before saved, so it's about the data, not the process.
+static FIRST_RUN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// See [`FIRST_RUN`]. False before the index is loaded.
+pub fn first_run() -> bool {
+    FIRST_RUN.get().copied().unwrap_or(false)
 }
 
 /// A thread's saved state. `Ok(None)`: it has no file. `Err`: the file is

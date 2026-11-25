@@ -238,12 +238,8 @@ pub fn get(cx: &App) -> Entity<AppState> {
 impl AppState {
     /// Restore saved projects/threads. `explicit_project` (from the command
     /// line) gets a fresh thread; otherwise we return to the last active thread,
-    /// falling back to `default_project`.
-    pub fn new(
-        explicit_project: Option<PathBuf>,
-        default_project: PathBuf,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    /// else a new one in the first project, else there's none.
+    pub fn new(explicit_project: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let mut this = AppState {
             projects: Vec::new(),
             active: None,
@@ -294,10 +290,13 @@ impl AppState {
         match (explicit_project, restored) {
             (Some(path), _) => this.add_project(path, cx),
             (None, Some(thread)) => this.activate(thread, cx),
-            (None, None) => match this.projects.first().map(|p| p.path.clone()) {
-                Some(path) => this.add_project(path, cx),
-                None => this.add_project(default_project, cx),
-            },
+            // No project: none until the user picks a folder (onboarding,
+            // or the empty state's "Add project…"), never the home folder.
+            (None, None) => {
+                if let Some(path) = this.projects.first().map(|p| p.path.clone()) {
+                    this.add_project(path, cx);
+                }
+            }
         }
         this
     }
@@ -561,9 +560,11 @@ impl AppState {
     /// A new thread in `cwd`'s project (or the active thread's, in its
     /// folder rather than the worktree the active thread may be in), reusing
     /// an untouched one rather than piling up empty threads.
+    /// With no project yet, it asks for a folder instead.
     pub fn new_thread(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
-        if let Some(path) = cwd.or_else(|| self.default_folder()) {
-            self.add_project(path, cx);
+        match cwd.or_else(|| self.default_folder()) {
+            Some(path) => self.add_project(path, cx),
+            None => self.open_folder(cx),
         }
     }
 
@@ -583,10 +584,13 @@ impl AppState {
         on_screen: &[String],
         cx: &mut Context<Self>,
     ) {
-        if let Some(path) = cwd.or_else(|| self.default_folder()) {
-            let path = self.live_folder(path);
-            let ix = self.ensure_project(path.clone());
-            self.new_thread_in(ix, Some(path), on_screen, cx);
+        match cwd.or_else(|| self.default_folder()) {
+            Some(path) => {
+                let path = self.live_folder(path);
+                let ix = self.ensure_project(path.clone());
+                self.new_thread_in(ix, Some(path), on_screen, cx);
+            }
+            None => self.open_folder(cx),
         }
     }
 
@@ -694,13 +698,25 @@ impl AppState {
                 (t.model.clone(), t.effort.clone())
             })
             .unwrap_or_default();
-        crate::settings::get(|s| {
+        let (model, effort, mode) = crate::settings::get(|s| {
             (
                 s.new_thread_model.clone().or(model),
                 s.new_thread_effort.clone().or(effort),
                 s.new_thread_mode.unwrap_or(self.last_mode),
             )
-        })
+        });
+        // Its provider turned off: Claude Code's default if that's on, else
+        // the first model of a provider that is, if there's one.
+        use crate::agent::plugins::{first_model_on, is_off, provider_of};
+        if is_off(model.as_deref().and_then(provider_of).as_deref()) {
+            if !is_off(None) {
+                return (None, None, mode);
+            }
+            if let Some(other) = first_model_on(cx) {
+                return (Some(other), None, mode);
+            }
+        }
+        (model, effort, mode)
     }
 
     /// A new thread in `cwd`'s project (added if needed), created in the

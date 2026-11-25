@@ -55,6 +55,11 @@ pub struct Settings {
         deserialize_with = "crate::store::lenient"
     )]
     pub app_icon: Option<AppIcon>,
+    /// Claude Code is turned off (Settings › Providers › Claude, or
+    /// onboarding): its models leave the picker and new threads run on
+    /// another provider. Threads already on it keep working.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claude_off: bool,
 }
 
 /// The app's icons: the same rendered temple three ways.
@@ -99,6 +104,7 @@ impl Default for Settings {
             new_thread_mode: None,
             update_channel: None,
             app_icon: None,
+            claude_off: false,
         }
     }
 }

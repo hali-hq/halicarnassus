@@ -1680,6 +1680,7 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::OpenChoosing(..)
         | Effect::OpenFolder
         | Effect::OpenFullscreen(..)
+        | Effect::OpenBlocking(..)
         | Effect::OpenInTab(..)
         | Effect::OpenModal(..)
         | Effect::ProvidersChanged
@@ -2006,7 +2007,8 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             }
             Effect::OpenModal(panel, props) => super::root::open_modal(panel, props, cx),
             Effect::OpenFullscreen(panel, props) => super::root::open_fullscreen(panel, props, cx),
-            Effect::CloseModal => super::root::close_modal(cx),
+            Effect::OpenBlocking(panel, props) => super::root::open_blocking(panel, props, cx),
+            Effect::CloseModal => super::root::close_modal_from(plugin_id, cx),
             Effect::SetModifierHint(panel, delay_ms) => {
                 super::hint::set(plugin_id, panel, delay_ms, cx)
             }
