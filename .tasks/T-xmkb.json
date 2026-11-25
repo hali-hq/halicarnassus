@@ -8,6 +8,12 @@
       "by": "Paulius Imbrasas",
       "text": "The base (T-8nk0) leaves a stub at plugins/diagrams/src/vegalite.rs: `draw(source, &mut dyn Measure) -> Drawn`; parse with hal_sdk::json::Value. Draw into a `contain` VectorScene (one unit = a px at actual size); `stretch` scenes are for sparklines, not here, since text must keep its shape. Hotspots carry tooltips (shown by the host on hover); a hotspot's action can be empty for tooltip-only marks. Theme has series-1…series-N tokens for categorical colors.",
       "thread": "Visualization tool for providers"
+    },
+    {
+      "at": 1795624624,
+      "by": "Paulius Imbrasas",
+      "text": "Merged as d672989 from worktree-diagrams-vegalite (7a1cc05, 1f03e08, c1cdbd2): plugins/diagrams/src/vegalite/{spec,data,encode,format,scale,layout,marks}.rs. Inline data and datasets; bar/line/trail/area/point/circle/square/arc/rule/text/tick/rect; x/y/x2/y2/color/theta/size/text/offsets/detail/order/href/tooltip; aggregates, bin, timeUnit, stacking, sort, filter/fold/aggregate/timeUnit transforms, layers; linear/log/sqrt/pow/time scales; axes, legends, titles. Theme series colors in a CVD-safer order. Falls back to source (with what) for facet/repeat/concat, maps, URL data, other transforms, boxplot/errorbar, dual axes. Reviewed independently twice. Follow-ups: T-7uel (rotated text), T-tm2i (shaped hotspots), T-w63t (series palette).",
+      "thread": "Visualization tool for providers"
     }
   ],
   "created": 1795617752,
@@ -18,7 +24,7 @@
   ],
   "priority": 3,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Diagrams: Vega-Lite chart subset",
-  "updated": 1795620136
+  "updated": 1795624624
 }

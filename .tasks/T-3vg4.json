@@ -8,6 +8,12 @@
       "by": "Paulius Imbrasas",
       "text": "The base (T-8nk0) ships a first flowchart in plugins/diagrams/src/mermaid/flowchart.rs: shapes, edge kinds, chains/&, subgraphs, classDef/class/style, click → hotspots, a layered layout (longest-path ranks, barycentre ordering with groups kept together, neighbour pull). Extend it rather than starting over. Known gaps seen on a real diagram: edges that skip ranks cut through nodes (no dummy nodes yet); edges entering a group run through its title; several edges leave a node from one point; nested-group `direction` is ignored; inline text gets small on tall TD diagrams (the plugin caps inline height at 800). Test with `cargo test -p diagrams` (an `Estimate` measure stands in for the host) and on a test instance.",
       "thread": "Visualization tool for providers"
+    },
+    {
+      "at": 1795624594,
+      "by": "Paulius Imbrasas",
+      "text": "Merged as 5d1387f from worktree-diagrams-flowchart (4b27e8c, f74c446, 224126f, 6faea28): plugins/diagrams/src/mermaid/flowchart/{mod,parse,layout,solve,paint}.rs. Layered layout with lanes for rank-skipping edges, ports spread along node sides, clusters kept as boxes (VPSC), titles kept clear of edges, independent subgraphs laid out in their own direction, disconnected parts side by side, wrapped labels, self-loops; all Mermaid shapes, edge kinds/lengths/ids, linkStyle, class/style on subgraphs. Reviewed independently twice; 43 flowchart tests incl. 2000 random clustered charts. Not drawn: direction on subgraphs edges cross (as Mermaid), icon/image shapes, edge animation.",
+      "thread": "Visualization tool for providers"
     }
   ],
   "created": 1795617743,
@@ -18,7 +24,7 @@
   ],
   "priority": 2,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Diagrams: Mermaid flowcharts (layered layout, subgraphs, classDef/style, click links)",
-  "updated": 1795620132
+  "updated": 1795624594
 }
