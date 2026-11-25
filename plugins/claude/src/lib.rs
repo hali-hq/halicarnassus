@@ -109,6 +109,10 @@ fn command(config: &StartRequest) -> Result<Vec<String>, String> {
     flag("--model", &config.model);
     flag("--effort", &config.effort);
     flag("--resume", &config.resume);
+    // Cut there: what came after it stays in the original only.
+    if config.resume.is_some() {
+        flag("--resume-session-at", &config.resume_at);
+    }
     flag("--append-system-prompt", &config.append_system_prompt);
     // The app's skills, as a session-only Claude Code plugin.
     flag("--plugin-dir", &config.hal.skills_dir);

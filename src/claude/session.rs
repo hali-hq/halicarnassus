@@ -236,6 +236,10 @@ impl ClaudeSession {
             if config.fork_session {
                 cmd.arg("--fork-session");
             }
+            // Cut there: what came after it stays in the original only.
+            if let Some(at) = &config.resume_at {
+                cmd.args(["--resume-session-at", at]);
+            }
         }
         if config.resume.is_none()
             && let Some(name) = &config.worktree

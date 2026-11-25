@@ -243,6 +243,14 @@ impl Host for HostState {
         t::ThreadTokenUsage { requests, turns }
     }
 
+    fn item_forkable(&mut self, thread: String, item: u64) -> bool {
+        self.reads("item-forkable", &[Topic::ThreadItems], Read::Thread(&thread));
+        let cx = self.app();
+        let Some(entity) = app_state::get(cx).read(cx).thread(&thread, cx) else { return false };
+        let thread = entity.read(cx);
+        thread.item_index(item).is_some_and(|ix| thread.items[ix].fork_from.is_some())
+    }
+
     fn item_time(&mut self, thread: String, item: u64) -> Option<u64> {
         self.reads("item-time", &[Topic::ThreadItems], Read::Thread(&thread));
         let cx = self.app();
@@ -570,6 +578,14 @@ impl Host for HostState {
     }
     fn fork_thread(&mut self, thread: String) {
         self.effects.push(Effect::ForkThread(thread));
+    }
+    fn fork_thread_at(&mut self, thread: String, item: u64) -> Result<String, String> {
+        if !self.item_forkable(thread.clone(), item) {
+            return Err("There's no forking from there.".into());
+        }
+        let fork = uuid::Uuid::new_v4().to_string();
+        self.effects.push(Effect::ForkThreadAt { thread, item, fork: fork.clone() });
+        Ok(fork)
     }
     fn interrupt(&mut self, thread: String) {
         self.effects.push(Effect::Interrupt(thread));

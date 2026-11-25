@@ -22,7 +22,7 @@ use crate::{
     agent::{ContextUsage, PermissionMode},
     background::Tasks,
     import::ImportOrigin,
-    thread::{CacheState, Item, Outgoing, PermissionRules, ThreadParent},
+    thread::{CacheState, Item, Outgoing, PermissionRules, ResumePoint, ThreadParent},
     tokens::TokenLog,
 };
 
@@ -136,6 +136,13 @@ pub struct ThreadSnapshot {
     /// A fork whose first message starts a new session from `session_id`'s.
     #[serde(default)]
     pub fork_pending: bool,
+    /// With `fork_pending`: only `session_id`'s conversation up to this
+    /// checkpoint.
+    #[serde(default)]
+    pub resume_at: Option<String>,
+    /// The session's latest checkpoint: where a fork from now on starts.
+    #[serde(default)]
+    pub checkpoint: Option<ResumePoint>,
     /// Imported from another app: where from.
     #[serde(default)]
     pub imported: Option<ImportOrigin>,
@@ -195,6 +202,10 @@ pub struct ThreadSnapshotRef<'a> {
     pub outbox: &'a [Outgoing],
     pub cache: Option<CacheState>,
     pub fork_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_at: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<&'a ResumePoint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imported: Option<&'a ImportOrigin>,
     #[serde(skip_serializing_if = "Option::is_none")]

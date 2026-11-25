@@ -1628,6 +1628,7 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::FocusView(..)
         | Effect::FocusViewItself(..)
         | Effect::ForkThread(..)
+        | Effect::ForkThreadAt { .. }
         | Effect::ImportCreate(..)
         | Effect::ImportLoad(..)
         | Effect::ImportRefresh
@@ -1763,6 +1764,14 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 let state = crate::app_state::get(cx);
                 if let Err(err) = state.update(cx, |state, cx| state.fork_thread(&id, true, cx)) {
                     plugin_log!(plugin_id, "[plugins] fork-thread: {err}");
+                }
+            }
+            Effect::ForkThreadAt { thread, item, fork } => {
+                let state = crate::app_state::get(cx);
+                if let Err(err) = state.update(cx, |state, cx| {
+                    state.fork_thread_at(&thread, item, Some(fork), true, cx)
+                }) {
+                    plugin_log!(plugin_id, "[plugins] fork-thread-at: {err}");
                 }
             }
             Effect::SetModel(id, model) => with_thread(&id, cx, |t, cx| t.set_model(model, cx)),

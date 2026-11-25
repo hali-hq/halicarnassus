@@ -5,6 +5,7 @@
   "permission_mode": "Ask",
   "resume": "s",
   "fork_session": true,
+  "resume_at": "u",
   "append_system_prompt": "hi",
   "env": {
     "HAL_THREAD": "t"

@@ -302,12 +302,25 @@ pub fn parse_events(line: &str) -> Vec<AgentEvent> {
     let Ok(msg) = serde_json::from_str::<Value>(line) else { return Vec::new() };
     let usage = parse_usage(&msg);
     let event = parse_message(&msg);
+    let checkpoint = parse_checkpoint(&msg);
     match usage {
         Some(turn @ AgentEvent::TurnUsage { .. }) => {
-            [Some(turn), event].into_iter().flatten().collect()
+            [Some(turn), event, checkpoint].into_iter().flatten().collect()
         }
-        usage => [event, usage].into_iter().flatten().collect(),
+        usage => [event, checkpoint, usage].into_iter().flatten().collect(),
     }
+}
+
+/// A message of the thread's own conversation (not a subagent's) that the
+/// session's transcript keeps under its `uuid`: where a later resume can
+/// cut it (`--resume-session-at`).
+fn parse_checkpoint(msg: &Value) -> Option<AgentEvent> {
+    let kept = matches!(msg.get("type")?.as_str()?, "user" | "assistant");
+    let own = msg.get("parent_tool_use_id").is_none_or(Value::is_null);
+    if !(kept && own) {
+        return None;
+    }
+    Some(AgentEvent::Checkpoint { id: str_field(msg, "uuid")? })
 }
 
 fn parse_message(msg: &Value) -> Option<AgentEvent> {
@@ -776,6 +789,35 @@ mod tests {
         assert_eq!(peer(line), expected);
         // Without `body` in the origin, it's cut out of the envelope.
         assert_eq!(peer(&line.replace(r#","body":"ping""#, "")), expected);
+    }
+
+    #[test]
+    fn the_threads_own_messages_are_checkpoints() {
+        let checkpoints = |line: &str| -> Vec<String> {
+            parse_events(line)
+                .into_iter()
+                .filter_map(|e| match e {
+                    AgentEvent::Checkpoint { id } => Some(id),
+                    _ => None,
+                })
+                .collect()
+        };
+        // After the echo itself, so a message joins the transcript before it.
+        let echo = r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"},"parent_tool_use_id":null}"#;
+        let events = parse_events(echo);
+        assert!(
+            matches!(&events[..], [AgentEvent::UserEcho { .. }, AgentEvent::Checkpoint { id }] if id == "u1")
+        );
+        let reply = r#"{"type":"assistant","uuid":"a1","message":{"id":"m","content":[{"type":"text","text":"x"}]},"parent_tool_use_id":null}"#;
+        assert_eq!(checkpoints(reply), ["a1"]);
+        // A subagent's are in a transcript of their own; streaming and the
+        // turn's result aren't kept at all.
+        let sub = r#"{"type":"assistant","uuid":"s1","message":{"id":"m","content":[]},"parent_tool_use_id":"t"}"#;
+        let stream = r#"{"type":"stream_event","uuid":"e1","event":{"type":"ping"},"parent_tool_use_id":null}"#;
+        let result = r#"{"type":"result","uuid":"r1","subtype":"success","is_error":false}"#;
+        for line in [sub, stream, result] {
+            assert!(checkpoints(line).is_empty(), "{line}");
+        }
     }
 
     #[test]
