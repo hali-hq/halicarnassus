@@ -201,7 +201,7 @@ pub struct Painted {
     /// Each text shape's lines' widths at the text's own size, as
     /// `measure-text` gives them, for the scene version they're from: they
     /// change with the scene, never with the box, zoom or pan.
-    rooms: RefCell<Option<(u64, Rc<[Vec<f32>]>)>>,
+    rooms: RefCell<Option<(u64, Rooms)>>,
     /// Where the user panned and zoomed to (`pan-zoom`).
     view: Cell<View>,
     /// The box it was painted in last, and the frame fitted to it: what
@@ -731,9 +731,12 @@ fn text_px(size: f32) -> Option<f32> {
     Some(2f32.powf((size.min(MAX_TEXT).log2() * 12.).round() / 12.))
 }
 
+/// Each text shape's lines' widths at its own size, one entry per text shape.
+type Rooms = Rc<[Vec<f32>]>;
+
 /// Each text shape's lines' widths at the text's own size, as
 /// `measure-text` gives them: one entry per text shape, in order.
-fn text_rooms(scene: &t::VectorScene, cx: &App) -> Rc<[Vec<f32>]> {
+fn text_rooms(scene: &t::VectorScene, cx: &App) -> Rooms {
     let system = cx.text_system();
     scene
         .shapes
