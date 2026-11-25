@@ -37,6 +37,7 @@ pub mod fs;
 mod glide;
 pub mod hal_rules;
 mod halo;
+mod held;
 pub mod hint;
 mod host_api;
 pub mod inputs;

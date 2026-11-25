@@ -1810,6 +1810,15 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
         if !matches!(reach(&effect), Reach::Nothing) {
             super::storm::effect_applied(plugin_id, &effect, cx);
         }
+        // A window over the app for a thread the user isn't looking at:
+        // held until they click its notification (see `held`).
+        if let Some(thread) = thread
+            && super::held::is_window(&effect)
+            && !super::held::on_screen(thread, cx)
+        {
+            super::held::hold(plugin_id, thread, effect, cx);
+            continue;
+        }
         match effect {
             Effect::EnsureProject(path) => crate::project::ensure(&path, cx),
             Effect::Watch(path, on) => super::fs::set_watch(plugin_id, path, on, cx),

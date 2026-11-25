@@ -400,10 +400,24 @@ async fn run(
                 thread,
                 cwd: cwd.display().to_string(),
             };
-            cx.update(|cx| match super::registry::call_method(plugin, method, &args[3..], &caller, cx) {
-                Ok(out) => ok(out),
-                Err(err) => fail(err),
-            })
+            let reply = cx.update(|cx| {
+                let id = super::registry::resolve_id(plugin, cx).unwrap_or_default();
+                let reply = match super::registry::call_method(plugin, method, &args[3..], &caller, cx) {
+                    Ok(out) => ok(out),
+                    Err(err) => fail(err),
+                };
+                (id, reply)
+            });
+            // Its effects ran once that update ended: a window it opened for
+            // a thread the user isn't looking at waits on a notification.
+            let (id, mut reply) = reply;
+            if cx.update(|cx| super::held::just_held(&id, cx)) {
+                reply.output.push_str(
+                    "\n(It opens a window, but the user isn't looking at this thread: a \
+                     notification offers it instead, and it opens when they click it.)",
+                );
+            }
+            reply
         }
         (Some("restart"), _) => cx.update(|cx| match crate::handoff::restart(cx) {
             Ok(()) => ok("Restarting in place. Conversations and terminals keep running."),
@@ -907,6 +921,19 @@ pub(super) fn open(opts: &OpenArgs, thread: Option<&str>, cx: &mut App) -> Resul
     let reference = &opts.reference;
     let panel = registry::resolve_reference(reference, cx)?;
     if registry::window_of(&panel, cx).is_some() {
+        // For a thread the user isn't looking at: held behind a notification.
+        if let Some(thread) = thread
+            && !opts.focus
+            && !super::held::on_screen(thread, cx)
+        {
+            let owner = panel.split_once('/').map_or(panel.as_str(), |(plugin, _)| plugin);
+            super::held::hold(owner, thread, Effect::OpenModal(panel.clone(), "{}".into()), cx);
+            super::held::just_held(owner, cx);
+            return Ok(format!(
+                "{reference} is a window: the user isn't looking at this thread, so a \
+                 notification offers it instead."
+            ));
+        }
         registry::apply_effects(
             "hal",
             vec![Effect::Open(reference.clone(), t::Placement::Auto)],
