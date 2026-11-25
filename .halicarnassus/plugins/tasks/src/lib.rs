@@ -108,9 +108,11 @@ struct Tasks {
     sort_menu: bool,
     /// Something to say at the bottom (last action's error).
     notice: Option<String>,
-    /// This plugin's views on screen, once first seen (`None` until then, so
-    /// views there at launch don't take the focus).
-    views: Option<Vec<u64>>,
+    /// This plugin's views, and what each shows: those on screen, and those
+    /// kept for a pane in another workspace (`host::offscreen`), so coming
+    /// back to it doesn't count as it appearing. `None` until the first
+    /// look, so views there at launch don't take the focus.
+    views: Option<BTreeMap<u64, String>>,
     /// An action that failed while the user was being asked for access:
     /// run again once they answer (`plugins-changed`).
     retry: Option<String>,
@@ -302,14 +304,24 @@ impl Tasks {
         });
     }
 
-    /// Focus the filter when a Tasks panel appears (opened, or its layout
-    /// switched to), not when it was already there or came with the launch.
+    /// Focus the filter when a new Tasks panel appears (opened, or a layout
+    /// preset made one), not when it was already there, came with the
+    /// launch, or comes back on screen with its workspace: switching
+    /// workspaces, the layout gives the keyboard back to the pane that had
+    /// it, and that may not be this one.
     fn note_views(&mut self) {
-        let now: Vec<u64> =
-            host::views().into_iter().filter(|v| v.plugin == ID).map(|v| v.id).collect();
+        let now: BTreeMap<u64, String> = host::views()
+            .into_iter()
+            .filter(|v| v.plugin == ID)
+            .map(|v| (v.id, v.reference))
+            .collect();
         let appeared =
-            self.views.as_ref().is_some_and(|before| now.iter().any(|v| !before.contains(v)));
-        self.views = Some(now);
+            self.views.as_ref().is_some_and(|before| now.keys().any(|v| !before.contains_key(v)));
+        let mut known = self.views.take().unwrap_or_default();
+        let offscreen = host::offscreen();
+        known.retain(|_, reference| offscreen.contains(reference));
+        known.extend(now);
+        self.views = Some(known);
         if appeared && self.open.is_none() {
             focus_filter_soon();
         }
