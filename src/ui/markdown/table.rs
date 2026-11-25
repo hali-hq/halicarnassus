@@ -16,7 +16,12 @@ use gpui::{
 use pulldown_cmark::Alignment;
 
 use super::{Ctx, Inline, render_inline_with, text_runs};
-use crate::ui::{Tooltip, icons::Icon, selection::BlockKey, theme};
+use crate::ui::{
+    Tooltip,
+    icons::Icon,
+    selection::{BlockKey, SelectionState, SharedSelection},
+    theme,
+};
 
 /// How wide a cell's text grows before it wraps.
 const CELL_MAX_TEXT: Pixels = px(336.);
@@ -90,6 +95,11 @@ pub(super) struct Table {
     /// Each cell's markdown as written, header row first: what "copy as
     /// markdown" puts back together, formatting and links included.
     source: Vec<Vec<String>>,
+    /// Its header's text, hashed: a sort the view keeps for the table drawn
+    /// under some key applies only to a table with the same header (see
+    /// `SelectionState::tables`). Rows aren't in it, so a sort holds while
+    /// they stream in.
+    fingerprint: u64,
     /// The row order of the last sort it was drawn with: sorting once when
     /// the sort changes, not on every frame.
     sorted: RefCell<Option<(TableSort, Rc<[usize]>)>>,
@@ -129,10 +139,19 @@ impl Table {
                 all && any
             })
             .collect();
+        let fingerprint = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for cell in &header {
+                cell.text.hash(&mut hasher);
+            }
+            hasher.finish()
+        };
         Table {
             header,
             rows,
             written,
+            fingerprint,
             numeric,
             source,
             sorted: RefCell::default(),
@@ -201,6 +220,13 @@ impl Table {
         } else {
             Align::Left
         })
+    }
+
+    /// The sort `selection` keeps under `key`, if it was chosen for this
+    /// table (by its fingerprint).
+    fn sort_in(&self, selection: &SelectionState, key: BlockKey) -> Option<TableSort> {
+        let &(fingerprint, sort) = selection.tables.get(&key)?;
+        (fingerprint == self.fingerprint).then_some(sort)
     }
 
     /// The rows' order under `sort`, by index into `rows`; `None` for the
@@ -412,7 +438,7 @@ pub(super) fn render(table: &Rc<Table>, ctx: &mut Ctx<'_>) -> AnyElement {
     }
     // The table's sort is kept under the key its first cell gets.
     let key = ctx.sel.next_key();
-    let sort = ctx.sel.state.borrow().tables.get(&key).copied();
+    let sort = table.sort_in(&ctx.sel.state.borrow(), key);
     let order = table.order(sort);
     let widths = table.widths(ctx.window);
     // The header comes first, so selection keys run in reading order.
@@ -442,7 +468,7 @@ pub(super) fn render(table: &Rc<Table>, ctx: &mut Ctx<'_>) -> AnyElement {
         rows.push(row.into_any_element());
     }
     // Last, so the header is drawn over the rows it passes while it's pinned.
-    rows.push(HeaderPainter { pinned }.into_any_element());
+    rows.push(HeaderPainter { pinned, selection: ctx.sel.state.clone() }.into_any_element());
     // As wide as its columns, so the box around it has something to scroll.
     // Saying so, rather than leaving it to the rows, saves sizing every row
     // to its content before laying it out.
@@ -460,7 +486,8 @@ pub(super) fn render(table: &Rc<Table>, ctx: &mut Ctx<'_>) -> AnyElement {
         .rounded_md()
         .text_size(TEXT_SIZE)
         .child(body);
-    // Clips to the table's height, so the copy buttons stop at its bottom.
+    // Clips the copy buttons, which follow a tall table down (`Sticky`), to
+    // its box: as tall as the table, or the buttons beside a shorter one.
     div()
         .group(GROUP)
         .flex()
@@ -469,7 +496,7 @@ pub(super) fn render(table: &Rc<Table>, ctx: &mut Ctx<'_>) -> AnyElement {
         .w_full()
         .overflow_hidden()
         .child(scroller)
-        .child(Sticky(toolbar(table, order, ctx).into_any_element()))
+        .child(Sticky(toolbar(table, order.as_ref(), ctx).into_any_element()))
         .into_any_element()
 }
 
@@ -523,6 +550,7 @@ fn header_cell(
     // rather than spilling out.
     let text = div().min_w_0().child(cell_text(table, column, true, &table.header[column], ctx));
     let state = ctx.sel.state.clone();
+    let fingerprint = table.fingerprint;
     cell(table, widths, column)
         .id(ctx.next_id())
         .flex()
@@ -534,16 +562,26 @@ fn header_cell(
         .child(text)
         .children(after)
         .on_click(move |event, window, cx| {
-            // The end of a drag selecting the header's text isn't a click.
+            // Selecting the header's text isn't sorting: the end of a drag,
+            // a double or triple click (a word, the cell), a shift-click
+            // (extending a selection).
             if let ClickEvent::Mouse(click) = event {
                 let moved = click.up.position - click.down.position;
-                if moved.x.abs() + moved.y.abs() > px(4.) {
+                if moved.x.abs() + moved.y.abs() > px(4.)
+                    || click.down.click_count > 1
+                    || click.down.modifiers.shift
+                {
                     return;
                 }
             }
             let mut state = state.borrow_mut();
-            match TableSort::after_click(state.tables.get(&key).copied(), column) {
-                Some(sort) => state.tables.insert(key, sort),
+            let current = state
+                .tables
+                .get(&key)
+                .filter(|(drawn, _)| *drawn == fingerprint)
+                .map(|&(_, sort)| sort);
+            match TableSort::after_click(current, column) {
+                Some(sort) => state.tables.insert(key, (fingerprint, sort)),
                 None => state.tables.remove(&key),
             };
             match state.owner {
@@ -555,7 +593,7 @@ fn header_cell(
 }
 
 /// The copy buttons beside a table, shown while it's hovered.
-fn toolbar(table: &Rc<Table>, order: Option<Rc<[usize]>>, ctx: &mut Ctx<'_>) -> Div {
+fn toolbar(table: &Rc<Table>, order: Option<&Rc<[usize]>>, ctx: &mut Ctx<'_>) -> Div {
     let buttons = [
         (CopyAs::Tsv, "TSV", "Copy as tab-separated values, which spreadsheets paste as cells"),
         (CopyAs::Csv, "CSV", "Copy as comma-separated values"),
@@ -569,7 +607,7 @@ fn toolbar(table: &Rc<Table>, order: Option<Rc<[usize]>>, ctx: &mut Ctx<'_>) -> 
         .invisible()
         .group_hover(GROUP, |s| s.visible())
         .children(buttons.map(|(format, label, tip)| {
-            let (table, order) = (table.clone(), order.clone());
+            let (table, order) = (table.clone(), order.cloned());
             div()
                 .id(ctx.next_id())
                 .flex()
@@ -720,6 +758,9 @@ impl Element for HeaderSlot {
 /// Draws the header its `HeaderSlot` laid out, after the rows.
 struct HeaderPainter {
     pinned: Pinned,
+    /// Told where the header covers the rows, so a press there can't
+    /// select text hidden under it.
+    selection: SharedSelection,
 }
 
 impl Element for HeaderPainter {
@@ -756,7 +797,10 @@ impl Element for HeaderPainter {
         cx: &mut App,
     ) -> Option<AnyElement> {
         let (mut header, layout) = self.pinned.borrow_mut().take()?;
-        let shift = pin(window.layout_bounds(layout), window);
+        let laid_out = window.layout_bounds(layout);
+        let shift = pin(laid_out, window);
+        let drawn = Bounds { origin: laid_out.origin + point(px(0.), shift), ..laid_out };
+        self.selection.borrow_mut().cover(drawn.intersect(&window.content_mask().bounds));
         window.with_element_offset(point(px(0.), shift), |window| header.prepaint(window, cx));
         Some(header)
     }
@@ -808,20 +852,30 @@ mod tests {
         }
     }
 
+    /// The fingerprint of the first table in `markdown`.
+    fn fingerprint(markdown: &str) -> u64 {
+        let doc = super::super::Document::parse(markdown, false);
+        doc.0
+            .iter()
+            .find_map(|b| if let Block::Table(t) = b { Some(t.fingerprint) } else { None })
+            .unwrap()
+    }
+
     /// Each cell's text and where it was drawn, header first, when
     /// `markdown` is drawn `scrolled` down by that much in a box 200 high,
-    /// sorted as `sort` says (for a table after one paragraph).
+    /// with `saved` kept as the sort of a table after one paragraph; and the
+    /// selection state it was drawn with.
     fn draw(
         markdown: &str,
         scrolled: f32,
-        sort: Option<TableSort>,
-    ) -> Vec<(String, Bounds<Pixels>)> {
+        saved: Option<(u64, TableSort)>,
+    ) -> (Vec<(String, Bounds<Pixels>)>, SharedSelection) {
         use gpui::{AvailableSpace, size};
         let mut app = gpui::TestAppContext::single();
         let cx = app.add_empty_window();
-        let state = Rc::new(RefCell::new(crate::ui::selection::SelectionState::default()));
-        if let Some(sort) = sort {
-            state.borrow_mut().tables.insert((1, 1), sort);
+        let state = Rc::new(RefCell::new(SelectionState::default()));
+        if let Some(saved) = saved {
+            state.borrow_mut().tables.insert((1, 1), saved);
         }
         let harness = Harness {
             doc: super::super::Document::parse(markdown, false),
@@ -831,10 +885,13 @@ mod tests {
         let view = cx.update(|_, cx| cx.new(|_| harness));
         let space = size(AvailableSpace::Definite(px(800.)), AvailableSpace::Definite(px(200.)));
         cx.draw(point(px(0.), px(0.)), space, |_, _| div().size_full().child(view));
-        let state = state.borrow();
-        let mut drawn = state.drawn();
-        drawn.sort_by_key(|(key, _)| *key);
-        drawn.into_iter().map(|(key, bounds)| (state.texts[&key].to_string(), bounds)).collect()
+        let cells = {
+            let state = state.borrow();
+            let mut drawn = state.drawn();
+            drawn.sort_by_key(|(key, _)| *key);
+            drawn.into_iter().map(|(key, bounds)| (state.texts[&key].to_string(), bounds)).collect()
+        };
+        (cells, state)
     }
 
     #[test]
@@ -843,7 +900,7 @@ mod tests {
         let markdown = format!(
             "| name | qty | note |\n|---|---|---|\n| apples | 3 | short |\n| kiwis | 1,250 | {long} |\n"
         );
-        let cells = draw(&markdown, 0., None);
+        let (cells, _) = draw(&markdown, 0., None);
         let at = |text: &str| cells.iter().find(|(t, _)| t == text).unwrap().1;
         // Text columns line up on the left, number columns on the right.
         assert_eq!(at("name").left(), at("apples").left());
@@ -867,29 +924,48 @@ mod tests {
     fn draws_rows_sorted_and_the_header_pinned_while_scrolled_past() {
         let rows: String = (1..=30).map(|n| format!("| item {n} | {} |\n", n * 7 % 31)).collect();
         let markdown = format!("Intro\n\n| name | n |\n|---|---|\n{rows}");
+        // The first three rows' names, top to bottom.
+        let first_rows = |cells: &[(String, Bounds<Pixels>)]| {
+            let mut drawn: Vec<_> = cells.iter().skip(3).step_by(2).collect();
+            drawn.sort_by(|a, b| f32::from(a.1.top()).total_cmp(&f32::from(b.1.top())));
+            drawn.iter().take(3).map(|(t, _)| t.clone()).collect::<Vec<_>>()
+        };
         // Sorted by n, down: the rows are drawn in that order.
         let sort = TableSort { column: 1, descending: true };
-        let cells = draw(&markdown, 0., Some(sort));
-        let mut drawn: Vec<_> = cells.iter().skip(3).step_by(2).collect();
-        drawn.sort_by(|a, b| f32::from(a.1.top()).total_cmp(&f32::from(b.1.top())));
-        let names: Vec<&str> = drawn.iter().take(3).map(|(t, _)| t.as_str()).collect();
+        let (cells, _) = draw(&markdown, 0., Some((fingerprint(&markdown), sort)));
         // n = 7n mod 31: 30 for n = 22, 29 for n = 13, 28 for n = 4.
-        assert_eq!(names, ["item 22", "item 13", "item 4"]);
+        assert_eq!(first_rows(&cells), ["item 22", "item 13", "item 4"]);
+        // A sort chosen for another table under the same key isn't this one's.
+        let (cells, _) = draw(&markdown, 0., Some((fingerprint(&markdown) ^ 1, sort)));
+        assert_eq!(first_rows(&cells), ["item 1", "item 2", "item 3"]);
 
         // Unscrolled, the header sits below the intro.
-        let cells = draw(&markdown, 0., None);
+        let (cells, _) = draw(&markdown, 0., None);
         let header = cells.iter().find(|(t, _)| t == "name").unwrap().1;
         assert!(header.top() > px(20.));
         // Scrolled well into the table, it's drawn at the top of the box,
         // over the rows passing under it.
-        let cells = draw(&markdown, 400., None);
+        let (cells, state) = draw(&markdown, 400., None);
         let header = cells.iter().find(|(t, _)| t == "name").unwrap().1;
         assert!(header.top() >= px(0.) && header.top() < px(12.), "{header:?}");
         let under =
             cells.iter().find(|(t, b)| t.starts_with("item") && b.bottom() > px(0.)).unwrap();
         assert!(under.1.top() < header.bottom());
+        // A press on it reaches its own text, and never the rows' text under
+        // it, padding included (`under`'s text reaches up into it).
+        let state = state.borrow();
+        let on_name = point(header.left() + px(2.), header.center().y);
+        assert_eq!(state.hit(on_name).map(|p| p.key), Some((1, 1)));
+        for y in (0..f32::from(header.bottom() + px(4.)) as i32).map(|y| px(y as f32)) {
+            for x in (0..300).step_by(5).map(|x| px(x as f32)) {
+                if let Some(hit) = state.hit(point(x, y)) {
+                    assert!(hit.key.1 <= 2, "a row's text under the header at {x:?}, {y:?}");
+                }
+            }
+        }
+        drop(state);
         // Scrolled past the table, it leaves with the table's bottom.
-        let cells = draw(&markdown, 2000., None);
+        let (cells, _) = draw(&markdown, 2000., None);
         let header = cells.iter().find(|(t, _)| t == "name").unwrap().1;
         assert!(header.bottom() < px(0.), "{header:?}");
     }

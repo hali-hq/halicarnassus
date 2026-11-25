@@ -65,11 +65,16 @@ pub struct SelectionState {
     pub dragging: bool,
     /// Blocks painted this frame, for hit-testing.
     frame: Vec<Entry>,
+    /// Boxes drawn this frame over the blocks drawn before them (as many
+    /// as `frame` held then): a table's pinned header, over its rows.
+    covers: Vec<(usize, Bounds<Pixels>)>,
     /// Text of every block we've rendered, for copying.
     pub texts: BTreeMap<BlockKey, SharedString>,
     /// How each sorted markdown table is sorted, by the key of its first
-    /// cell: the view's, not the text's.
-    pub tables: HashMap<BlockKey, TableSort>,
+    /// cell, with the fingerprint of the table it was chosen for (another
+    /// table drawn under that key later isn't sorted by it): the view's,
+    /// not the text's.
+    pub tables: HashMap<BlockKey, (u64, TableSort)>,
     /// The view drawing this text, to draw again when a table's sort changes.
     pub owner: Option<EntityId>,
 }
@@ -90,12 +95,28 @@ impl SelectionState {
 
     pub fn begin_frame(&mut self) {
         self.frame.clear();
+        self.covers.clear();
+    }
+
+    /// Something opaque is drawn at `bounds`, over the blocks drawn so far:
+    /// they can't be hit there.
+    pub fn cover(&mut self, bounds: Bounds<Pixels>) {
+        self.covers.push((self.frame.len(), bounds));
     }
 
     /// The block and offset exactly under `position`, if any.
     pub fn hit(&self, position: Point<Pixels>) -> Option<SelPoint> {
-        // The last drawn is on top (a table's header, over the rows it passes).
-        let entry = self.frame.iter().rev().find(|e| e.bounds.contains(&position))?;
+        // Blocks drawn before a cover over `position` are hidden under it.
+        let visible_from = self
+            .covers
+            .iter()
+            .filter(|(_, bounds)| bounds.contains(&position))
+            .map(|&(drawn, _)| drawn)
+            .max()
+            .unwrap_or(0);
+        let entry = self.frame[visible_from.min(self.frame.len())..]
+            .iter()
+            .find(|e| e.bounds.contains(&position))?;
         Some(SelPoint { key: entry.key, offset: clamp_index(&entry.layout, position) })
     }
 
