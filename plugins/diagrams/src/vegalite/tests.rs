@@ -439,13 +439,13 @@ fn whats_left_out_falls_back_with_a_reason() {
     );
     assert_eq!(
         reason(r##"{"facet":{"row":{"field":"a"}},"spec":{"mark":"bar"}}"##),
-        "The chart uses small multiples (`facet`), which isn't drawn yet."
+        "The chart uses small multiples (`facet`): not drawn yet."
     );
     assert_eq!(
         reason(
             r##"{"data":{"values":[{"a":1}]},"transform":[{"window":[{"op":"rank","as":"r"}]}],"mark":"bar"}"##
         ),
-        "The chart uses the `window` transform, which isn't drawn yet."
+        "The chart uses the `window` transform: not drawn yet."
     );
     assert_eq!(reason("{nope"), "The spec isn't valid JSON.");
 }
@@ -516,6 +516,16 @@ fn sizes_and_spec_size_are_capped() {
     )
     .unwrap();
     assert_eq!(log.scene.shapes.iter().filter(|s| matches!(s, VectorShape::Circle(_))).count(), 2);
+    // So does one given a domain from zero.
+    let given = draw(
+        r##"{"data":{"values":[{"a":5},{"a":50}]},"mark":"point","encoding":{"x":{"field":"a","type":"quantitative","scale":{"type":"log","domain":[0,100]}}}}"##,
+        &mut Estimate,
+    )
+    .unwrap();
+    assert_eq!(
+        given.scene.shapes.iter().filter(|s| matches!(s, VectorShape::Circle(_))).count(),
+        2
+    );
 }
 
 #[test]
@@ -527,6 +537,12 @@ fn an_axis_title_of_null_hides_the_fields() {
     .unwrap();
     let t = texts(&d.scene);
     assert!(!t.contains(&"Category") && t.contains(&"Amount"), "{t:?}");
+    // The axis's title is the axis's: tooltips keep the field's own.
+    assert!(
+        tooltips(&d.scene).iter().any(|t| t.starts_with("Category: x")),
+        "{:?}",
+        tooltips(&d.scene)
+    );
 }
 
 /// Dark's colors for the tokens charts use.

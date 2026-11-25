@@ -220,6 +220,8 @@ impl Out {
     }
 }
 
+/// Whether every coordinate and size of `shape` is a number the host can
+/// place (values past f64's range make NaN and infinities).
 pub fn finite(shape: &VectorShape) -> bool {
     use hal_sdk::VectorSegment;
     let ok = |p: (f32, f32)| p.0.is_finite() && p.1.is_finite();
@@ -605,7 +607,8 @@ fn continuous_domain(
             && lo.is_finite()
             && hi.is_finite()
         {
-            return (lo.min(hi), lo.max(hi).max(lo.min(hi) + f64::EPSILON));
+            let (lo, hi) = (lo.min(hi), lo.max(hi).max(lo.min(hi) + f64::EPSILON));
+            return log_safe(kind, lo, hi);
         }
     }
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -661,18 +664,23 @@ fn continuous_domain(
             lo = 0.;
         }
     }
-    if kind == Kind::Log && lo <= 0. {
-        // Zero (asked for, or in the given domain) has no place on a log
-        // scale: start three decades below the top.
-        lo = if hi > 0. { hi / 1000. } else { 1. };
-        hi = hi.max(lo * 10.);
-    }
+    (lo, hi) = log_safe(kind, lo, hi);
     let nice = def.scale.nice.unwrap_or(kind != Kind::Time);
     match kind {
         Kind::Log if nice => scale::nice_log(lo, hi),
         Kind::Linear | Kind::Pow(_) if nice => scale::nice_domain(lo, hi, count),
         _ => (lo, hi),
     }
+}
+
+/// A log scale's domain without zero or below, which it can't place:
+/// asked for (`zero`) or given, it starts three decades below the top.
+fn log_safe(kind: Kind, lo: f64, hi: f64) -> (f64, f64) {
+    if kind != Kind::Log || lo > 0. {
+        return (lo, hi);
+    }
+    let lo = if hi > 0. { hi / 1000. } else { 1. };
+    (lo, hi.max(lo * 10.))
 }
 
 /// Categorical colors for a domain: the spec's `range` when it gives one,
@@ -995,7 +1003,7 @@ fn draw_xy(
     };
     let title_of = |def: &Option<Def>, axis: bool| -> Option<String> {
         let def = def.as_ref().filter(|_| axis)?;
-        let t = def.title()?;
+        let t = def.axis_title()?;
         let t: String = t.chars().take(200).collect();
         (!t.trim().is_empty()).then_some(t)
     };

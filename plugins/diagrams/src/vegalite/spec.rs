@@ -216,14 +216,23 @@ impl Def {
         }
     }
 
+    /// The field's title (for tooltips and legends): its own, or the
+    /// default; None when it's `null`.
     pub fn title(&self) -> Option<String> {
-        // The axis's own title first: `axis.title: null` hides the field's.
-        match (&self.axis.title, &self.title) {
-            (Title::Text(t), _) => Some(t.clone()),
-            (Title::Off, _) => None,
-            (_, Title::Text(t)) => Some(t.clone()),
-            (_, Title::Off) => None,
-            _ => Some(self.default_title()),
+        match &self.title {
+            Title::Text(t) => Some(t.clone()),
+            Title::Off => None,
+            Title::Default => Some(self.default_title()),
+        }
+    }
+
+    /// The axis's title: the axis's own (`axis.title: null` hides it),
+    /// else the field's.
+    pub fn axis_title(&self) -> Option<String> {
+        match &self.axis.title {
+            Title::Text(t) => Some(t.clone()),
+            Title::Off => None,
+            Title::Default => self.title(),
         }
     }
 }
@@ -1051,7 +1060,7 @@ mod tests {
         assert_eq!(l.rows.len(), 2);
         let y = l.enc.get(Ch::Y).unwrap();
         assert_eq!((y.ty, y.aggregate), (Ty::Quantitative, Some(Op::Sum)));
-        assert_eq!(y.title().as_deref(), Some("Total"));
+        assert_eq!(y.axis_title().as_deref(), Some("Total"));
         assert_eq!(
             l.enc.get(Ch::X).unwrap().sort,
             Sort::ByChannel { ch: Ch::Y, op: Op::Sum, desc: true }

@@ -5,8 +5,6 @@
 use std::collections::BTreeMap;
 use std::f32::consts::{FRAC_PI_2, TAU};
 
-#[cfg(test)]
-use hal_sdk::VectorSegment;
 use hal_sdk::{Color, VectorCircle, VectorPath, VectorRect, VectorText, Weight};
 
 use super::data::Datum;
@@ -776,6 +774,8 @@ fn arcs(p: &Prepared, f: &Frame, out: &mut Out) {
 
 #[cfg(test)]
 mod tests {
+    use hal_sdk::VectorSegment;
+
     use super::*;
 
     #[test]

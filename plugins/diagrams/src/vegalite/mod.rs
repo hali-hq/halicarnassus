@@ -31,11 +31,7 @@ pub fn draw(source: &str, m: &mut dyn Measure) -> Drawn {
 /// (ending in `.`: "The spec isn't valid JSON.") or name what isn't read
 /// ("small multiples (`facet`)").
 fn not_drawn(what: String) -> String {
-    if what.ends_with('.') {
-        what
-    } else {
-        format!("The chart uses {what}, which isn't drawn yet.")
-    }
+    if what.ends_with('.') { what } else { format!("The chart uses {what}: not drawn yet.") }
 }
 
 #[cfg(test)]
