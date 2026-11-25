@@ -81,6 +81,12 @@ pub enum Effect {
     /// Send a queued message now: (thread, outbox id).
     SendQueued(String, u64),
     ForkThread(String),
+    /// A fork from item `item` of `thread`, given the id `fork`.
+    ForkThreadAt {
+        thread: String,
+        item: u64,
+        fork: String,
+    },
     SetModel(String, Option<String>),
     SetEffort(String, Option<String>),
     RenameThread(String, String),

@@ -236,6 +236,13 @@ pub enum AgentEvent {
         /// How the request used the prompt cache.
         cache: Option<CacheUsage>,
     },
+    /// A point the conversation can be resumed from later, leaving out what
+    /// comes after it ([`StartRequest::resume_at`]): the agent's id for the
+    /// message it just took in or wrote. Only an agent that can resume that
+    /// way sends these; the thread's own messages only, not subagents'.
+    Checkpoint {
+        id: String,
+    },
     /// The agent read one of our user messages: its text.
     UserEcho {
         text: String,
@@ -484,6 +491,10 @@ pub struct StartRequest {
     /// With `resume`: start a new session from that one's history.
     #[serde(default)]
     pub fork_session: bool,
+    /// With `resume`: only the conversation up to this
+    /// [`AgentEvent::Checkpoint`], leaving out what came after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_at: Option<String>,
     /// Start a new session in a new git worktree of this name, as Claude
     /// Code's `--worktree` does; never set with `resume`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -750,6 +761,7 @@ mod tests {
                 permission_mode: PermissionMode::Ask,
                 resume: None,
                 fork_session: false,
+                resume_at: None,
                 worktree: None,
                 append_system_prompt: Some("hi".into()),
                 env: BTreeMap::from([("HAL_THREAD".into(), "t".into())]),
@@ -841,6 +853,7 @@ mod tests {
                 cache: Some(CacheUsage { read: 1, written_5m: 2, written_1h: 3 }),
             },
             AgentEvent::UserEcho { text: "hello".into() },
+            AgentEvent::Checkpoint { id: "u".into() },
             AgentEvent::PeerMessage(PeerMessage {
                 pid: Some(7),
                 from: "uds:x".into(),
@@ -969,6 +982,7 @@ mod tests {
             permission_mode: PermissionMode::Ask,
             resume: Some("s".into()),
             fork_session: true,
+            resume_at: Some("u".into()),
             worktree: None,
             append_system_prompt: Some("hi".into()),
             env: BTreeMap::from([("HAL_THREAD".into(), "t".into())]),

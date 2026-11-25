@@ -45,6 +45,9 @@ pub struct StartConfig {
     pub resume: Option<String>,
     /// With `resume`: start a new session from that one's history (a fork).
     pub fork_session: bool,
+    /// With `resume`: only the conversation up to this checkpoint
+    /// ([`AgentEvent::Checkpoint`]).
+    pub resume_at: Option<String>,
     /// A new session starts in a new git worktree of this name, made by the
     /// agent (Claude Code's `--worktree`), and stays based in `cwd`. Ignored
     /// with `resume`: a resumed session goes back into its own worktree.
@@ -80,6 +83,7 @@ impl StartConfig {
             permission_mode: self.permission_mode,
             resume: self.resume.clone(),
             fork_session: self.fork_session,
+            resume_at: self.resume_at.clone().filter(|_| self.resume.is_some()),
             worktree: self.worktree.clone().filter(|_| self.resume.is_none()),
             append_system_prompt: self.append_system_prompt.clone(),
             env: self.env.iter().cloned().collect(),

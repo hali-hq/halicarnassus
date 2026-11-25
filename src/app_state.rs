@@ -20,7 +20,8 @@ use crate::{
     plugins::{notifications, runtime::t},
     store::{self, ArchivedEntry, Index, ProjectEntry, Retry, SaveBatch, SaveError, ThreadWrite},
     thread::{
-        ImportedThread, ItemKind, PermissionRules, Thread, ThreadEvent, ThreadParent, ThreadStatus,
+        ImportedThread, ItemKind, PermissionRules, ResumePoint, Thread, ThreadEvent, ThreadParent,
+        ThreadStatus,
     },
 };
 
@@ -795,7 +796,7 @@ impl AppState {
 
     /// A new thread from `id`'s conversation so far: a copy of its transcript,
     /// whose first message starts a new Claude session from the original's
-    /// (`--fork-session`). It goes right below the original.
+    /// (`--fork-session`). It goes right below the original, nested under it.
     pub fn fork_thread(
         &mut self,
         id: &str,
@@ -819,16 +820,59 @@ impl AppState {
         let mut snapshot: store::ThreadSnapshot =
             serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
         as_fork(&mut snapshot, &title, store::now_unix());
-        let fork = cx.new(|_| Thread::from_snapshot(snapshot));
-        self.register_thread(&fork, cx);
-        let project = self.projects.iter_mut().find(|p| p.threads.contains(&parent));
-        match project {
-            Some(project) => {
-                let at = project.threads.iter().position(|t| t == &parent).map_or(0, |i| i + 1);
-                project.threads.insert(at, fork.clone());
-            }
-            None => return Err("The thread isn't in any project.".into()),
+        self.add_fork(&parent, snapshot, activate, cx)
+    }
+
+    /// A new thread from `id`'s conversation up to its item `item`: through
+    /// a turn's end, or up to just before a message (see `Item::fork_from`).
+    /// It may be running: what's forked has happened already. The fork gets
+    /// the id `fork_id` (a new one if `None`), and goes right below the
+    /// original, nested under it.
+    pub fn fork_thread_at(
+        &mut self,
+        id: &str,
+        item: u64,
+        fork_id: Option<String>,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<Thread>, String> {
+        let parent = self.thread(id, cx).ok_or_else(|| format!("No thread {id}."))?;
+        let (bytes, title) = {
+            let p = parent.read(cx);
+            // Only what it needs: the encoding copies every item.
+            p.item_index(item)
+                .and_then(|ix| p.items[ix].fork_from.as_ref())
+                .ok_or_else(|| "There's no forking from there.".to_owned())?;
+            let bytes = store::encode_thread(&p.snapshot()).map_err(|err| format!("{err:#}"))?;
+            (bytes, p.title.as_ref().map_or_else(|| "New thread".to_owned(), ToString::to_string))
+        };
+        let mut snapshot: store::ThreadSnapshot =
+            serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
+        as_fork(&mut snapshot, &title, store::now_unix());
+        cut_at(&mut snapshot, item)?;
+        if let Some(fork_id) = fork_id {
+            snapshot.id = fork_id;
         }
+        self.add_fork(&parent, snapshot, activate, cx)
+    }
+
+    /// Put a fork of `parent` right below it.
+    fn add_fork(
+        &mut self,
+        parent: &Entity<Thread>,
+        snapshot: store::ThreadSnapshot,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<Thread>, String> {
+        let project = self
+            .projects
+            .iter_mut()
+            .find(|p| p.threads.contains(parent))
+            .ok_or("The thread isn't in any project.")?;
+        let fork = cx.new(|_| Thread::from_snapshot(snapshot));
+        let at = project.threads.iter().position(|t| t == parent).map_or(0, |i| i + 1);
+        project.threads.insert(at, fork.clone());
+        self.register_thread(&fork, cx);
         cx.emit(AppEvent::ThreadCreated(fork.read(cx).id.clone()));
         if activate {
             self.activate(fork.clone(), cx);
@@ -1592,7 +1636,6 @@ fn worktree_project_candidates(path: &Path) -> Vec<PathBuf> {
 /// Make a thread's saved state a fork of it: a thread of its own, from now
 /// on, whose cost and token use start at nothing (they're the original's).
 fn as_fork(snapshot: &mut store::ThreadSnapshot, title: &str, now: u64) {
-    snapshot.id = uuid::Uuid::new_v4().to_string();
     snapshot.title = Some(format!("{title} (fork)"));
     snapshot.created_at = now;
     snapshot.updated_at = now;
@@ -1602,6 +1645,42 @@ fn as_fork(snapshot: &mut store::ThreadSnapshot, title: &str, now: u64) {
     snapshot.fork_pending = true;
     // The original stands for the import; a fork is a thread of its own.
     snapshot.imported = None;
+    // Shown under the thread it came from.
+    snapshot.parent = Some(ThreadParent::Thread(std::mem::take(&mut snapshot.id)));
+    snapshot.id = uuid::Uuid::new_v4().to_string();
+}
+
+/// Cut a fork's saved state ([`as_fork`]) down to what a fork from item
+/// `item` keeps (see `Item::fork_from`): through a turn's end, or everything
+/// before a message. Whatever was under way after it (a running turn, its
+/// prompt cache) stays with the original.
+fn cut_at(snapshot: &mut store::ThreadSnapshot, item: u64) -> Result<(), String> {
+    let ix = snapshot.items.iter().position(|i| i.id == item).ok_or("No such item.")?;
+    let point = snapshot.items[ix].fork_from.clone().ok_or("There's no forking from there.")?;
+    let keep = match &snapshot.items[ix].kind {
+        ItemKind::TurnEnd { .. } => ix + 1,
+        ItemKind::User { .. } => ix,
+        _ => return Err("There's no forking from there.".into()),
+    };
+    snapshot.items.truncate(keep);
+    match point {
+        ResumePoint::Start => {
+            snapshot.session_id = None;
+            snapshot.fork_pending = false;
+            snapshot.resume_at = None;
+            snapshot.checkpoint = None;
+        }
+        ResumePoint::At { ref session, ref at } => {
+            snapshot.session_id = Some(session.clone());
+            snapshot.resume_at = Some(at.clone());
+            snapshot.checkpoint = Some(point.clone());
+        }
+    }
+    snapshot.context = None;
+    snapshot.cache = None;
+    snapshot.finished_unseen = false;
+    snapshot.resume_pending = None;
+    Ok(())
 }
 
 /// Whether two folders are the same, through symlinks (`/tmp` and
@@ -1630,6 +1709,57 @@ mod tests {
         assert_eq!((fork.title.as_deref(), fork.total_cost), (Some("T (fork)"), 0.));
         assert!(fork.tokens.is_empty());
         assert!(fork.fork_pending);
+        assert_eq!(fork.parent, Some(ThreadParent::Thread(original.id)));
+    }
+
+    #[test]
+    fn a_fork_from_an_item_keeps_the_conversation_up_to_it() {
+        use crate::thread::Item;
+        let at = |at: &str| Some(ResumePoint::At { session: "s1".into(), at: at.into() });
+        let user = |text: &str| ItemKind::User {
+            text: text.into(),
+            attachments: Vec::new(),
+            sender: None,
+            meta: Default::default(),
+        };
+        let end = || ItemKind::TurnEnd { result: Default::default(), turn_cost: None };
+        let mut original = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        original.session_id = Some("s2".into());
+        let items = [
+            (user("one"), Some(ResumePoint::Start)),
+            (end(), at("a1")),
+            (user("two"), at("a1")),
+            (ItemKind::Notice { text: "n".into(), error: false }, None),
+            (end(), at("a2")),
+        ];
+        for (id, (kind, fork_from)) in (0..).zip(items) {
+            original.items.push(Item { id, kind, at: None, fork_from });
+        }
+        let fork = |item: u64| {
+            let bytes = store::encode_thread(&original.snapshot()).unwrap();
+            let mut fork: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
+            as_fork(&mut fork, "T", 20);
+            cut_at(&mut fork, item).map(|()| fork)
+        };
+        // Through the first turn, from the session the point is in.
+        let through = fork(1).unwrap();
+        assert_eq!(through.items.len(), 2);
+        assert_eq!(through.session_id.as_deref(), Some("s1"));
+        assert_eq!((through.fork_pending, through.resume_at.as_deref()), (true, Some("a1")));
+        assert_eq!(through.checkpoint, at("a1"));
+        // Before the second message: the same place, without it.
+        let before = fork(2).unwrap();
+        assert_eq!((before.items.len(), before.resume_at.as_deref()), (2, Some("a1")));
+        // Before the first: a new conversation.
+        let fresh = fork(0).unwrap();
+        assert!(fresh.items.is_empty());
+        assert_eq!((fresh.session_id, fresh.fork_pending, fresh.checkpoint), (None, false, None));
+        // Not from just anywhere.
+        assert!(fork(3).is_err());
+        assert!(fork(9).is_err());
+        // It loads as a fork, which starts its session there.
+        let loaded = Thread::from_snapshot(through);
+        assert_eq!(loaded.resume_at.as_deref(), Some("a1"));
     }
 
     #[test]

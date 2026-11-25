@@ -154,6 +154,9 @@ pub struct StartRequest {
     pub resume: Option<String>,
     /// With `resume`: start a new session from that one's history.
     pub fork_session: bool,
+    /// With `resume`: only the conversation up to this [`Event::Checkpoint`]
+    /// you reported, leaving out what came after it.
+    pub resume_at: Option<String>,
     /// Start a new session in a new git worktree of this name (Claude Code's
     /// `--worktree`); never set with `resume`. A provider that can't make
     /// one starts in `cwd`.
@@ -175,6 +178,7 @@ impl Default for StartRequest {
             permission_mode: PermissionMode::Auto,
             resume: None,
             fork_session: false,
+            resume_at: None,
             worktree: None,
             append_system_prompt: None,
             env: BTreeMap::new(),
@@ -189,6 +193,7 @@ persist!(StartRequest {
     permission_mode,
     resume,
     fork_session,
+    resume_at,
     worktree,
     append_system_prompt,
     env,
@@ -398,6 +403,15 @@ pub enum Event {
         /// How the request used the prompt cache, if known.
         cache: Option<CacheUsage>,
     },
+    /// A point the conversation can be resumed from later, leaving out what
+    /// comes after it ([`StartRequest::resume_at`]): your id for the message
+    /// the agent just took in or wrote. Send these only if you can resume
+    /// that way (a thread offers to fork from them), and only for the
+    /// thread's own messages, not subagents'.
+    Checkpoint {
+        /// The message's id.
+        id: String,
+    },
     /// The agent read one of the user's messages: its text.
     UserEcho {
         /// The message's text.
@@ -529,6 +543,7 @@ impl Event {
                 ]),
             ),
             Event::UserEcho { text } => ("user_echo", object([("text", text.to_json())])),
+            Event::Checkpoint { id } => ("checkpoint", object([("id", id.to_json())])),
             Event::PeerMessage(peer) => ("peer_message", peer.to_json()),
             Event::ToolResults { parent_tool_use_id, results } => (
                 "tool_results",
@@ -1021,6 +1036,7 @@ mod tests {
                 cache: Some(CacheUsage { read: 1, written_5m: 2, written_1h: 3 }),
             },
             Event::UserEcho { text: "hello".into() },
+            Event::Checkpoint { id: "u".into() },
             Event::PeerMessage(PeerMessage {
                 pid: Some(7),
                 from: "uds:x".into(),
@@ -1172,6 +1188,7 @@ mod tests {
         assert_eq!(config.cwd, "/p");
         assert_eq!(config.model.as_deref(), Some("m"));
         assert_eq!(config.permission_mode, PermissionMode::Ask);
+        assert_eq!((config.fork_session, config.resume_at.as_deref()), (true, Some("u")));
         assert_eq!(config.env.get("HAL_THREAD").map(String::as_str), Some("t"));
         assert_eq!(config.hal.mcp.args, ["mcp"]);
         assert_eq!(config.hal.rules.deny, ["Bash(rm:*)"]);

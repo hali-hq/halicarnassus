@@ -486,6 +486,38 @@ impl Plugin for Composer {
             self.toggle_project_menu(thread);
             return Ok(String::new());
         }
+        // A message to edit and send again, in a thread that may not be
+        // drawn yet (a fork from before it, `conversation`):
+        // `draft <thread> <text> [<path> <media type> <name>]…`.
+        if method == "draft" {
+            let [thread, text, attachments @ ..] = args.as_slice() else {
+                return Err("Usage: draft <thread> <text> [<path> <media type> <name>]…".into());
+            };
+            let st = self.threads.entry(thread.clone()).or_default();
+            let (attachments, _) = attachments.as_chunks::<3>();
+            st.attachments.extend(attachments.iter().map(|[path, media_type, name]| Att {
+                path: path.clone(),
+                media_type: media_type.clone(),
+                name: name.clone(),
+            }));
+            if !text.is_empty() {
+                if st.drawn {
+                    self.insert_at_cursor(thread, text);
+                } else {
+                    // Added once its input is there.
+                    st.queued.push(text.clone());
+                }
+            }
+            let st = self.threads.entry(thread.clone()).or_default();
+            if st.drawn {
+                host::focus_input(&input_id(thread));
+            } else {
+                st.focus_pending = true;
+            }
+            session::save(SESSION_KEY, self);
+            host::request_render();
+            return Ok(format!("Put the message in the composer of thread {thread}."));
+        }
         let thread = host::active_thread().ok_or("There's no active thread to write in.")?;
         match method {
             "insert" => {
@@ -511,7 +543,7 @@ impl Plugin for Composer {
             }
             _ => {
                 return Err(format!(
-                    "The composer has no method \"{method}\"; it has insert, mention, project-menu and focused-pane."
+                    "The composer has no method \"{method}\"; it has insert, mention, draft, project-menu and focused-pane."
                 ));
             }
         }

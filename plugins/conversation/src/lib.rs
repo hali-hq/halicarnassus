@@ -160,6 +160,7 @@ impl Plugin for Conversation {
             .viewer(Ref::THREAD, "thread")
             .command("interrupt", "Interrupt Claude", Some("escape"))
             .command("fork", "Fork thread", None)
+            .command("fork-last-turn", "Fork thread from its last finished turn", None)
             .command("drawer", "Open or close the thread's drawer", Some("cmd-alt-b"));
         QUESTION_KEYS
             .iter()
@@ -339,7 +340,13 @@ impl Plugin for Conversation {
             {
                 return div();
             }
-            Item::TurnEnd(end) => turn_end(&end, host::item_time(thread, id)),
+            Item::TurnEnd(end) => turn_end(
+                thread,
+                id,
+                &end,
+                host::item_time(thread, id),
+                host::item_forkable(thread, id),
+            ),
             Item::Notice((text, error)) => notice(text, error),
         };
         div()
@@ -355,6 +362,21 @@ impl Plugin for Conversation {
             UiEvent::Command(c) if c == "fork" => {
                 if let Some(thread) = host::active_thread() {
                     host::fork_thread(&thread);
+                }
+            }
+            // Works while Claude is still at it: the turn under way stays
+            // with the original.
+            UiEvent::Command(c) if c == "fork-last-turn" => {
+                let Some(thread) = host::active_thread() else { return };
+                let last = host::thread_items(&thread).into_iter().rev().find(|k| {
+                    // The cheap check first: it rules out all but messages
+                    // and turns' ends without copying them.
+                    host::item_forkable(&thread, k.id)
+                        && matches!(host::thread_item(&thread, k.id), Some(Item::TurnEnd(_)))
+                });
+                match last {
+                    Some(k) => fork_at(&thread, k.id),
+                    None => host::log("fork-last-turn: no finished turn to fork from"),
                 }
             }
             UiEvent::Command(c) if c == "drawer" => {
@@ -794,6 +816,7 @@ impl Conversation {
                     self.return_keyboard(thread);
                 }
             }
+            "fork-at" => fork_at(thread, id),
             // "preview:<thread>|<item>|<n>": the item's n-th image, full size.
             "preview" => {
                 preview_images(thread, id, parts.next().and_then(|n| n.parse().ok()).unwrap_or(0))
@@ -1430,6 +1453,7 @@ fn user_message(
     };
     let from = sender.is_some();
     let at = host::item_time(thread, item);
+    let forkable = host::item_forkable(thread, item);
     let folds = from && foldable(&body);
     let folded = folds && !unfolded;
     // Folded, its last lines fade into the bubble, so it reads as text that
@@ -1514,18 +1538,71 @@ fn user_message(
             )
         })
         .when(folds, |d| d.child(fold_button(thread, item, folded)))
-        // When Claude got it, under the message while it's hovered: the
-        // message's text color is see-through until then, and the time is
-        // the one thing here that doesn't set its own.
-        .when_some(at, |d, at| {
-            let when = div()
+        // When Claude got it, and forking from before it, under the message
+        // while it's hovered: the message's text color is see-through until
+        // then, and these are the only things here that don't set their own.
+        .when(at.is_some() || forkable, |d| {
+            let footer = div()
+                .flex_row()
+                .items_center()
+                .gap(2.)
                 .mt(-4.)
-                .px(4.)
                 .text_xs()
-                .tooltip(time::full(at))
-                .child(time::when(at, host::now()));
-            d.text_color(faded("text-faint", 0.)).hover(|s| s.text_color("text-faint")).child(when)
+                .when_some(at, |d, at| {
+                    d.child(div().px(4.).tooltip(time::full(at)).child(time::when(at, host::now())))
+                })
+                .when(forkable, |d| {
+                    d.child(fork_button(
+                        thread,
+                        item,
+                        "Fork from before this message, to edit and send it again",
+                    ))
+                });
+            d.text_color(faded("text-faint", 0.))
+                .hover(|s| s.text_color("text-faint"))
+                .child(footer)
         })
+}
+
+/// The small fork icon under a message or at a turn's end, in its parent's
+/// text color (see-through until the pointer is over it).
+fn fork_button(thread: &str, item: u64, tip: &str) -> El {
+    div()
+        .id(format!("fork-{thread}-{item}"))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .size(20.)
+        .rounded(6.)
+        .hover(|s| s.bg("surface").text_color("text-muted"))
+        .tooltip(tip)
+        .on_click(action("fork-at", format!("{thread}|{item}")))
+        .child(icon("fork").size(12.))
+}
+
+/// A new thread from `thread`'s conversation up to `item` (see
+/// `host::fork_thread_at`). From before a message, the message goes in the
+/// fork's composer, to edit and send again.
+fn fork_at(thread: &str, item: u64) {
+    let draft = match host::thread_item(thread, item) {
+        Some(Item::User((text, attachments))) => Some((text, attachments)),
+        _ => None,
+    };
+    let fork = match host::fork_thread_at(thread, item) {
+        Ok(fork) => fork,
+        Err(err) => return host::log(&format!("fork-at: {err}")),
+    };
+    let Some((text, attachments)) = draft else { return };
+    // As it was typed: what was sent with it goes again from the mentions.
+    let (text, _) = split_thread_contexts(&text);
+    if text.trim().is_empty() && attachments.is_empty() {
+        return;
+    }
+    let mut args = vec![fork, text];
+    for a in attachments {
+        args.extend([a.path, a.media_type, a.name]);
+    }
+    host::call_plugin("hal.composer", "draft", &args);
 }
 
 /// "Show all" under a folded message, "Collapse" under an unfolded one.
@@ -2197,7 +2274,7 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
         )
 }
 
-fn turn_end(end: &TurnEnd, at: Option<u64>) -> El {
+fn turn_end(thread: &str, item: u64, end: &TurnEnd, at: Option<u64>, forkable: bool) -> El {
     let label = if end.is_error {
         match end.subtype.as_str() {
             "error_max_turns" => "Stopped: max turns",
@@ -2235,6 +2312,21 @@ fn turn_end(end: &TurnEnd, at: Option<u64>) -> El {
         .child(div().flex_none().h(1.).w(16.).bg("border-strong"))
         .child(div().flex_none().child(parts.join("  ·  ")))
         .child(div().flex_1().h(1.).bg("border"))
+        // Forking from here, at the line's end while it's hovered (see-through
+        // until then).
+        .when(forkable, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .text_color(faded("text-faint", 0.))
+                    .hover(|s| s.text_color("text-faint"))
+                    .child(fork_button(
+                        thread,
+                        item,
+                        "Fork from here: a new thread up to this turn's end",
+                    )),
+            )
+        })
 }
 
 /// The item before `item` in the thread, if any.

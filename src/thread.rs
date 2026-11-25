@@ -196,6 +196,22 @@ pub struct Item {
     /// before the app recorded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
+    /// Where a fork from here starts (`AppState::fork_thread_at`): for a
+    /// message, the conversation just before it; for a turn's end, the
+    /// conversation through that turn. `None` where that isn't known (other
+    /// items, and those from before the app recorded it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_from: Option<ResumePoint>,
+}
+
+/// A point in a thread's conversation a new session can start from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResumePoint {
+    /// Before anything was said: a new conversation.
+    Start,
+    /// Session `session`, up to its message `at` ([`AgentEvent::Checkpoint`]).
+    At { session: String, at: String },
 }
 
 /// A message on its way to Claude, shown apart from the transcript until
@@ -359,11 +375,12 @@ impl CacheState {
     }
 }
 
-/// Who started a thread (`start-thread-with`).
+/// Who started a thread (`start-thread-with`), or the thread it's a fork of.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThreadParent {
-    /// Another thread, by id: the sidebar nests this one under it.
+    /// Another thread, by id (or the one it's a fork of): the sidebar nests
+    /// this one under it.
     Thread(String),
     /// A plugin, by id, on its own behalf.
     Plugin(String),
@@ -489,6 +506,12 @@ pub struct Thread {
     quiet_turn: bool,
     /// A fork: the next process starts a new session from `session_id`'s.
     pub fork_pending: bool,
+    /// With `fork_pending`: only `session_id`'s conversation up to this
+    /// checkpoint (a fork from an earlier point).
+    pub resume_at: Option<String>,
+    /// The session's latest checkpoint ([`AgentEvent::Checkpoint`]): where
+    /// a fork from now on would start.
+    checkpoint: Option<ResumePoint>,
     /// Imported from another app: where from (see `crate::import`).
     pub imported: Option<ImportOrigin>,
     /// Tokens per API request and per turn (`token-usage`).
@@ -697,6 +720,8 @@ impl Thread {
             request_started: None,
             quiet_turn: false,
             fork_pending: false,
+            resume_at: None,
+            checkpoint: None,
             imported: None,
             tokens: TokenLog::default(),
             tokens_changed: false,
@@ -794,6 +819,8 @@ impl Thread {
         thread.next_outgoing_id = thread.outbox.iter().map(|o| o.id + 1).max().unwrap_or(0);
         thread.cache = snapshot.cache;
         thread.fork_pending = snapshot.fork_pending;
+        thread.resume_at = snapshot.resume_at.filter(|_| thread.fork_pending);
+        thread.checkpoint = snapshot.checkpoint;
         thread.imported = snapshot.imported;
         thread.tokens = snapshot.tokens;
         if let Some(path) = moved_to {
@@ -878,6 +905,8 @@ impl Thread {
             outbox: &self.outbox,
             cache: self.cache,
             fork_pending: self.fork_pending,
+            resume_at: self.resume_at.as_deref(),
+            checkpoint: self.checkpoint.as_ref(),
             imported: self.imported.as_ref(),
             worktree_pending: self.worktree_pending.as_deref(),
             resume_pending: self.resume_pending,
@@ -1080,7 +1109,19 @@ impl Thread {
 
     fn push(&mut self, kind: ItemKind) -> usize {
         let ix = self.items.len();
-        self.items.push(Item { id: self.next_item_id, kind, at: Some(store::now_unix()) });
+        let fork_from = match &kind {
+            // Before it: where the conversation stands now. Before the first
+            // message, nothing was said yet.
+            ItemKind::User { .. } if self.session_id.is_none() => Some(ResumePoint::Start),
+            ItemKind::User { .. } | ItemKind::TurnEnd { .. } => self.checkpoint.clone(),
+            _ => None,
+        };
+        self.items.push(Item {
+            id: self.next_item_id,
+            kind,
+            at: Some(store::now_unix()),
+            fork_from,
+        });
         self.next_item_id += 1;
         self.mark_dirty(ix);
         ix
@@ -2029,6 +2070,7 @@ impl Thread {
             permission_mode: self.mode,
             resume: self.session_id.clone(),
             fork_session: self.fork_pending && self.session_id.is_some(),
+            resume_at: self.resume_at.clone().filter(|_| self.fork_pending),
             worktree: self.worktree.clone(),
             // Which app this is, then (for Customize threads) the plugin
             // brief, then whatever the plugin that started it asked for.
@@ -2319,8 +2361,14 @@ impl Thread {
                 project::set_skills(&self.cwd, skills, cx);
                 if self.session_id.as_deref() != Some(&session_id) {
                     self.persist_dirty = true;
+                    // A fork's session has the original's messages, under
+                    // the same ids; another new one has none of them.
+                    if !self.fork_pending {
+                        self.checkpoint = None;
+                    }
                     // A fork's first turn: it has a session of its own now.
                     self.fork_pending = false;
+                    self.resume_at = None;
                     self.transcript = None;
                     // Made, and the session comes back to it on its own.
                     self.worktree = None;
@@ -2351,6 +2399,12 @@ impl Thread {
                 }
             }
             AgentEvent::UserEcho { text } => self.user_echo(&text, cx),
+            AgentEvent::Checkpoint { id } => {
+                if let Some(session) = self.session_id.clone() {
+                    self.checkpoint = Some(ResumePoint::At { session, at: id });
+                    self.persist_dirty = true;
+                }
+            }
             AgentEvent::PeerMessage(peer) => self.peer_message(&peer, cx),
             AgentEvent::BlockStart { index, kind } => self.block_start(index, kind),
             AgentEvent::BlockDelta { index, delta } => self.block_delta(index, delta),
@@ -3502,6 +3556,74 @@ mod tests {
         assert!(!json.contains("tokens"), "{json}");
         let back = Thread::from_snapshot(serde_json::from_str(&json).unwrap());
         assert!(back.tokens.is_empty());
+    }
+
+    /// Messages and turns' ends note where a fork from them starts: the
+    /// checkpoint the conversation had reached.
+    #[test]
+    fn messages_and_turn_ends_know_where_a_fork_starts() {
+        let user = |text: &str| ItemKind::User {
+            text: text.into(),
+            attachments: Vec::new(),
+            sender: None,
+            meta: Meta::new(),
+        };
+        let at = |at: &str| Some(ResumePoint::At { session: "s1".into(), at: at.into() });
+        let app = gpui::TestAppContext::single();
+        let thread = app.update(|cx| {
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, cx| {
+                // Before the session: nothing said yet.
+                t.push(user("one"));
+                let info = AgentEvent::SessionInfo {
+                    session_id: "s1".into(),
+                    cwd: None,
+                    model: None,
+                    permission_mode: None,
+                    skills: Vec::new(),
+                };
+                t.handle_event(0, info, cx);
+                for id in ["u1", "a1"] {
+                    t.handle_event(0, AgentEvent::Checkpoint { id: id.into() }, cx);
+                }
+                t.handle_event(0, AgentEvent::Result(TurnResult::default()), cx);
+                t.push(user("two"));
+                t.handle_event(0, AgentEvent::Checkpoint { id: "u2".into() }, cx);
+                t.notice("hm", false);
+            });
+            thread
+        });
+        let points = app.read(|cx| {
+            thread.read(cx).items.iter().map(|i| i.fork_from.clone()).collect::<Vec<_>>()
+        });
+        assert_eq!(points, [Some(ResumePoint::Start), at("a1"), at("a1"), None]);
+
+        // Kept with the thread, and where it's got to.
+        let json = app.read(|cx| store::encode_thread(&thread.read(cx).snapshot()).unwrap());
+        let mut back = Thread::from_snapshot(serde_json::from_slice(&json).unwrap());
+        assert_eq!(back.checkpoint, at("u2"));
+        back.push(user("three"));
+        assert_eq!(back.items.last().unwrap().fork_from, at("u2"));
+        // A new session that isn't a fork has none of the old one's messages.
+        let app = gpui::TestAppContext::single();
+        let back = app.update(|cx| cx.new(|_| back));
+        app.update(|cx| {
+            back.update(cx, |t, cx| {
+                let info = AgentEvent::SessionInfo {
+                    session_id: "s2".into(),
+                    cwd: None,
+                    model: None,
+                    permission_mode: None,
+                    skills: Vec::new(),
+                };
+                t.handle_event(0, info, cx);
+                assert_eq!(t.checkpoint, None);
+            });
+        });
+        // A thread without any writes nothing.
+        let plain = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        let json = String::from_utf8(store::encode_thread(&plain.snapshot()).unwrap()).unwrap();
+        assert!(!json.contains("fork_from") && !json.contains("checkpoint"), "{json}");
     }
 
     /// The open message and the turn's usage go with a restart in place; a

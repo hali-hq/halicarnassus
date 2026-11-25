@@ -115,6 +115,10 @@
     "text": "hello"
   },
   {
+    "type": "checkpoint",
+    "id": "u"
+  },
+  {
     "type": "peer_message",
     "pid": 7,
     "from": "uds:x",
