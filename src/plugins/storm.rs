@@ -215,6 +215,7 @@ pub fn name(event: &t::HostEvent) -> &'static str {
         H::MentionablesChanged => "mentionables-changed",
         H::FilesChanged(_) => "files-changed",
         H::GitChanged(_) => "git-changed",
+        H::FileChanged(_) => "file-changed",
         H::WorkerMessage(_) => "worker-message",
         H::WorkerError(_) => "worker-error",
     }

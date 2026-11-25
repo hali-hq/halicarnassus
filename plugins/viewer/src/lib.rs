@@ -52,10 +52,6 @@ const PLAIN: &str = "Plain Text";
 /// asked for the first match goes there once there is one.
 const FIND_POLL: &str = "find-poll";
 const FIND_POLL_MS: u32 = 150;
-/// Timer token while a viewer is on screen: the header's size and line
-/// count are redrawn, for files that grow.
-const REFRESH: &str = "refresh";
-const REFRESH_MS: u32 = 1000;
 
 /// Setting (`host::kv_*`): soft wrap, in every file pane.
 const WRAP_KEY: &str = "wrap";
@@ -120,8 +116,6 @@ struct Viewer {
     case_sensitive: bool,
     /// A `find-poll` timer is armed.
     polling: bool,
-    /// A `refresh` timer is armed.
-    refreshing: bool,
     /// The file view's keys went to the host since this build loaded.
     keys_sent: bool,
     /// The open language menu: its view, filter and highlighted entry.
@@ -202,10 +196,6 @@ impl Plugin for Viewer {
         if found.as_ref().is_some_and(|f| !f.done) || !self.find_jump.is_empty() {
             self.arm_poll();
         }
-        if !self.refreshing {
-            self.refreshing = true;
-            host::set_timer(REFRESH_MS, REFRESH);
-        }
         if self.lang_menu.as_ref().is_some_and(|(v, _, _)| *v == view.id)
             && std::mem::take(&mut self.lang_focus)
         {
@@ -240,6 +230,9 @@ impl Plugin for Viewer {
             // Maybe the user answered the "read files" question: try again.
             HostEvent::PluginsChanged => self.waiting = false,
             HostEvent::KeybindingsChanged => self.send_keys(),
+            // A file grew or was replaced: the host draws our views again,
+            // with the header's size and line count.
+            HostEvent::FileChanged(_) => {}
             _ => {}
         }
         self.publish();
@@ -294,9 +287,6 @@ impl Viewer {
                 if token == FIND_POLL {
                     self.polling = false;
                     self.jump_to_first_matches();
-                } else if token == REFRESH {
-                    // Handling it redraws our views, which arm it again.
-                    self.refreshing = false;
                 } else if let Some(id) = parse_view(&token, REFOCUS)
                     && self.views.contains_key(&id)
                 {

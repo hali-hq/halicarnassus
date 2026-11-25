@@ -17,11 +17,13 @@
 //! section mounts this plugin's `settings` panel there.
 //!
 //! The host tracks the cache (`thread-info.cache-expires-at`); this plugin
-//! only watches it with a timer and sends the command. It sends on its own
-//! behalf, quietly (the thread keeps its place in the sidebar), and tags the
-//! message with [`META_KEY`] so the conversation draws it as a divider
-//! rather than a message from the user. As a built-in, its lone `/compact`
-//! goes to the CLI without the sender line, which would stop it running.
+//! looks when a thread's state changes (a turn finishing, a status moving)
+//! and at the next time one is due, and sends the command. With nothing due
+//! it doesn't wake. It sends on its own behalf, quietly (the thread keeps
+//! its place in the sidebar), and tags the message with [`META_KEY`] so the
+//! conversation draws it as a divider rather than a message from the user.
+//! As a built-in, its lone `/compact` goes to the CLI without the sender
+//! line, which would stop it running.
 
 use hal_sdk::*;
 
@@ -63,8 +65,6 @@ const META_REASON: &str = "cache-expiry";
 /// The compact request has to reach the API before the cache expires: never
 /// start one later than this before expiry.
 const MARGIN_SECS: u64 = 20;
-/// Look again at least this often, for threads that finish a turn meanwhile.
-const MAX_WAIT_SECS: u64 = 60;
 /// How far back to look for the last message when deciding whether a
 /// thread was just compacted.
 const LOOKBACK_ITEMS: usize = 500;
@@ -101,7 +101,7 @@ struct Watched {
 #[derive(Debug, PartialEq)]
 enum Due {
     Now,
-    /// Not yet: at this time (unix seconds), if nothing changes.
+    /// Not yet: look at this time (unix seconds), when its size is judged.
     At(u64),
     Never,
 }
@@ -112,12 +112,14 @@ fn lead_secs(ttl_secs: u32) -> u64 {
     if ttl_secs >= 3600 { 120 } else { 60 }
 }
 
-/// When `thread` is due, for threads of at least `min_tokens`.
+/// When `thread` is due, for threads of at least `min_tokens`: a live cache
+/// is looked at when it would be due whatever its size, as the size may come
+/// later.
 fn due(thread: Watched, now: u64, min_tokens: u64) -> Due {
-    let (Some(expires_at), Some(tokens)) = (thread.expires_at, thread.tokens) else {
+    let Some(expires_at) = thread.expires_at else {
         return Due::Never;
     };
-    if !thread.idle || tokens < min_tokens {
+    if !thread.idle {
         return Due::Never;
     }
     let latest = expires_at.saturating_sub(MARGIN_SECS);
@@ -126,8 +128,10 @@ fn due(thread: Watched, now: u64, min_tokens: u64) -> Due {
         // Expired, or too close: compacting now would write it all again.
         Due::Never
     } else if now >= from {
-        Due::Now
+        if thread.tokens.is_some_and(|tokens| tokens >= min_tokens) { Due::Now } else { Due::Never }
     } else {
+        // The size is judged then: the host learns it after the turn has
+        // ended, and no event says when it does.
         Due::At(from)
     }
 }
@@ -234,13 +238,14 @@ impl IdleCompact {
     }
 
     /// Compact the threads that are due, then come back when the next one
-    /// will be (or in a minute, whichever is sooner).
+    /// will be. Threads that change meanwhile bring a look of their own
+    /// (`on_host_event`).
     fn check(&mut self) {
         let Some(min_tokens) = self.min_tokens else {
             return;
         };
         let now = host::now();
-        let mut next = now + MAX_WAIT_SECS;
+        let mut next: Option<u64> = None;
         for summary in host::threads() {
             if summary.status != ThreadStatus::Idle
                 || summary.needs_input
@@ -273,12 +278,14 @@ impl IdleCompact {
                     };
                     host::send_with(&summary.id, COMPACT, &[], &options);
                 }
-                Due::At(at) => next = next.min(at),
+                Due::At(at) => next = Some(next.map_or(at, |next| next.min(at))),
                 Due::Now | Due::Never => {}
             }
         }
-        let wait_ms = next.saturating_sub(now).max(1) * 1000;
-        host::set_timer(u32::try_from(wait_ms).unwrap_or(u32::MAX), &self.token());
+        if let Some(next) = next {
+            let wait_ms = next.saturating_sub(now).max(1).saturating_mul(1000);
+            host::set_timer(u32::try_from(wait_ms).unwrap_or(u32::MAX), &self.token());
+        }
     }
 
     fn token(&self) -> String {
@@ -362,9 +369,9 @@ impl Plugin for IdleCompact {
     }
 
     fn init(&mut self, _previous: Option<String>) {
-        // Nothing of the app's: its panel draws only its own setting, and it
-        // looks at threads on its own timer.
-        interests::subscribe(&[]);
+        // Threads: when one finishes a turn or its status moves, when it's
+        // due may have too. Its panel draws only its own setting.
+        interests::subscribe(&[interests::Interest::all(interests::Topic::Threads)]);
         // The presets, and the custom stop after them.
         host::sliders(&[(SLIDER.to_owned(), CUSTOM + 1)]);
         self.min_tokens = host::kv_get(MIN_TOKENS_KEY).and_then(|v| v.parse().ok());
@@ -414,6 +421,18 @@ impl Plugin for IdleCompact {
             _ => {}
         }
     }
+
+    fn on_host_event(&mut self, event: HostEvent) {
+        match event {
+            // When a thread is due may have moved: look again, under a new
+            // tag so the timer armed for the old answer dies out.
+            HostEvent::TurnFinished(_)
+            | HostEvent::ThreadStatusChanged(_)
+            | HostEvent::ThreadCreated(_)
+            | HostEvent::ThreadDeleted(_) => self.restart(),
+            _ => {}
+        }
+    }
 }
 
 export_plugin!(IdleCompact);
@@ -453,6 +472,13 @@ mod tests {
         assert_eq!(due(Watched { idle: false, ..HOUR }, 9_900, 50_000), Due::Never);
         assert_eq!(due(Watched { tokens: None, ..HOUR }, 9_900, 50_000), Due::Never);
         assert_eq!(due(Watched { expires_at: None, ..HOUR }, 9_900, 50_000), Due::Never);
+    }
+
+    #[test]
+    fn judges_the_size_when_due() {
+        // Small or not known yet: looked at again when it would be due.
+        assert_eq!(due(HOUR, 6_400, 100_000), Due::At(9_880));
+        assert_eq!(due(Watched { tokens: None, ..HOUR }, 6_400, 50_000), Due::At(9_880));
     }
 
     #[test]

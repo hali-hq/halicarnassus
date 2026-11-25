@@ -504,7 +504,8 @@ can open text files of any size and list folders:
   `host::file_view_scroll(handle, line)` jumps to a line; `host::file_view_state(handle)` says
   where the view is and what's selected. Its keys are actions you bind with
   `host::file_view_keys(&[(key, action)])` (declare them with `.key(…)` so they can be rebound).
-  A file being written grows on screen; a view at the end follows it.
+  A file being written grows on screen; a view at the end follows it. `HostEvent::FileChanged(handle)`
+  says when it grew or was replaced (redraw a line count from `host::file` then; don't poll).
 - Search with `host::file_find(handle, query, case_sensitive)`: the host scans on a thread and
   highlights matches; `host::file_find_state(handle)` counts them, and
   `host::file_find_next(handle, forward)` moves the cursor to the next one.
@@ -713,7 +714,10 @@ Rules:
   and you hear only those topics' host events (your processes and watched paths always). Each
   topic in the WIT (`enum topic`) lists the reads and events it covers; leave out one your
   render reads and the view goes stale. A debug build of the app logs such reads. Until you
-  first call it, you get everything.
+  first call it, you get everything. When views show different threads (a conversation per
+  pane), also call `interests::subscribe_view(view.id, &[…])` in each view's `render`, listing
+  everything that view reads: it then renders only for its own thread, not when another
+  streams.
 - Pick where state outlives the plugin by how long it must last. `save_state` → `init` hands
   state over a clean hot reload only; a crashed plugin can't run it. `hal_sdk::session`
   (`get`/`set`, typed `load`/`save`) is host memory: it survives reloads and crashes but not

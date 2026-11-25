@@ -1534,6 +1534,7 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::WebviewFocus(_)
         | Effect::ScrollToChild(..)
         | Effect::ScrollToNode(_)
+        | Effect::FollowFile(_)
         | Effect::FileViewScroll(..)
         | Effect::FileViewReveal(..)
         | Effect::FileViewKeys(_)
@@ -1571,10 +1572,15 @@ fn reach(effect: &Effect) -> Reach {
         // Declared from `render` as often as not; what it changes is whom
         // the next changes concern.
         | Effect::Subscribe(_)
+        | Effect::SubscribeView(..)
         // Its handler tells those who show it.
         | Effect::LogToDiskChanged
         // Its handler redraws the views showing the scene, no others.
-        | Effect::VectorScene(_) => Reach::Nothing,
+        | Effect::VectorScene(_)
+        // Its handler redraws the plugin's file view when wrapping changes.
+        // The viewer sets it from `render`: as `Own`, each render asked for
+        // the next, ~30 times a second while a file was on screen.
+        | Effect::FileViewWrap(..) => Reach::Nothing,
         Effect::RequestRender
         | Effect::SetInputText(..)
         | Effect::ReplaceInputRange(..)
@@ -1586,7 +1592,6 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::Sliders(_)
         | Effect::BackdropBlur(..)
         | Effect::FileViewLanguage(..)
-        | Effect::FileViewWrap(..)
         | Effect::CaptureKeys(_)
         | Effect::PickFiles(..)
         | Effect::PickFolder(..)
@@ -1983,6 +1988,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                     crate::processes::request_approval(grantee, &id, &capability, cx)
                 });
             }
+            Effect::FollowFile(handle) => crate::textfiles::follow(plugin_id, handle, cx),
             Effect::FileViewScroll(handle, line) => {
                 crate::ui::file_view::scroll(plugin_id, handle, line, cx)
             }
@@ -2095,6 +2101,9 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             }
             Effect::Visit(key) => super::recent::visit(&key, cx),
             Effect::Subscribe(list) => interests::declare(plugin_id, &list, cx),
+            Effect::SubscribeView(view, list) => {
+                interests::declare_view(plugin_id, view, &list, cx);
+            }
             // Bumped below.
             Effect::Changed(_) => {}
             Effect::LogToDiskChanged => super::log_to_disk_changed(cx),
@@ -2279,6 +2288,7 @@ pub(crate) mod tests {
                 action: "tile-drag".into(),
             }),
             Effect::Subscribe(Vec::new()),
+            Effect::SubscribeView(1, Vec::new()),
         ] {
             assert!(matches!(reach(&quiet), Reach::Nothing), "{quiet:?}");
         }

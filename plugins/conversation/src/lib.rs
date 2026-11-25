@@ -188,6 +188,7 @@ impl Plugin for Conversation {
     fn render(&mut self, view: &ViewInfo) -> El {
         let thread = view_thread(view);
         self.subscribe(thread.as_deref());
+        subscribe_view(view, thread.as_deref());
         // The drawer's Session section. Before the bookkeeping below: it
         // isn't a conversation, so it mustn't take a question's keys when
         // it has the keyboard.
@@ -512,6 +513,25 @@ impl Conversation {
             Interest::all(Topic::Models),
         ]);
     }
+}
+
+/// What one view draws from: its own thread, not every one on screen, so
+/// it doesn't render again while another conversation streams. The rest as
+/// in [`Conversation::subscribe`].
+fn subscribe_view(view: &ViewInfo, thread: Option<&str>) {
+    let own: Vec<&str> = thread.into_iter().collect();
+    interests::subscribe_view(
+        view.id,
+        &[
+            Interest::threads(Topic::Threads, own.iter().copied()),
+            Interest::threads(Topic::ThreadItems, own),
+            Interest::all(Topic::Views),
+            Interest::all(Topic::Keybindings),
+            Interest::all(Topic::Plugins),
+            Interest::all(Topic::Mentionables),
+            Interest::all(Topic::Models),
+        ],
+    );
 }
 
 /// The thread a view of ours on screen shows (as `view_thread`).

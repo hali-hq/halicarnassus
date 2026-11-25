@@ -42,6 +42,9 @@
 //!   (`host::subscribe`, see `plugins::interests`): every plugin renders on every change
 //!   and hears every host event, as before declarations. A view that draws stale only
 //!   without it is missing an interest; and it's the "before" for measuring them
+//! - `HAL_NO_VIEW_INTERESTS=1`         ignore only what views declare for themselves
+//!   (`host::subscribe-view`): each view goes by its plugin's declaration, as before
+//!   per-view interests. The same use, one level down
 //! - `HAL_TRACE_EPOCH=1`               log each render epoch with the line that bumped it,
 //!   the plugin events and host events delivered, and the effects that asked for a
 //!   re-render: where work comes from while the app should be idle

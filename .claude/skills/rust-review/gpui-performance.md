@@ -84,7 +84,9 @@ on every display refresh (see `docs/history/2026-11-24.md`).
 - **Only the plugins a change concerns render.** A plugin declares the topics it cares about
   (`host::subscribe`, see `plugins::interests`). `interests::bump` takes a `Change` (topics,
   maybe one thread, maybe the plugin that handled something), and a view skips `render` unless
-  its plugin was concerned since it last rendered. `bump_epoch` is `Change::everything()`:
+  its plugin was concerned since it last rendered. A view can declare for itself
+  (`host::subscribe-view`): it then goes by its own declaration, not its plugin's, so of
+  several conversations only the one whose thread changed renders. `bump_epoch` is `Change::everything()`:
   fine for rare changes, but a change that can come often (per chunk, per keystroke, per
   timer) should say what it is. Host events go only to plugins that listed their topic.
   - **should fix:** a frequent bump with `bump_epoch` where the topic is known, or a host
@@ -92,7 +94,8 @@ on every display refresh (see `docs/history/2026-11-24.md`).
   - **must fix:** a new host read in a topic's area without `reads(...)`, a new broadcast
     host event missing from `interests::event_change`, or a change to state a topic covers
     that doesn't bump that topic: declared plugins then show it stale.
-  - `HAL_NO_INTERESTS=1` ignores declarations, to tell a missed interest from other bugs.
+  - `HAL_NO_INTERESTS=1` ignores declarations, to tell a missed interest from other bugs;
+    `HAL_NO_VIEW_INTERESTS=1` ignores only views' own.
 - **Where the time goes:** in a profile with threads working, about 40% of each frame was
   plugin `render` calls before views were cached. Interests (T-9iyr) skip the calls for
   plugins a change doesn't concern.
