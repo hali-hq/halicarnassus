@@ -1146,7 +1146,15 @@ impl PluginView {
         for style in styles {
             match style {
                 t::Style::ScrollY => el = el.overflow_y_scroll(),
-                t::Style::ScrollX => el = el.overflow_x_scroll(),
+                t::Style::ScrollX => {
+                    el = el.overflow_x_scroll();
+                    // Only sideways: without this GPUI turns a vertical wheel
+                    // over it into a sideways scroll, so scrolling the page
+                    // past it would slide it (as code blocks found).
+                    if !styles.iter().any(|s| matches!(s, t::Style::ScrollY)) {
+                        el = el.restrict_scroll_to_axis();
+                    }
+                }
                 t::Style::WindowDrag => {
                     el = el.on_mouse_down(MouseButton::Left, |event, window, _| {
                         if event.click_count == 2 {

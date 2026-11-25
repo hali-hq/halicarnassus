@@ -8705,7 +8705,7 @@ pub mod hal {
                 /// a web address (`http:`, `https:`) opens; anything else comes back
                 /// to you as `ui-event::action` with this string.
                 pub action: _rt::String,
-                /// Shown while hovered. Empty: none.
+                /// Shown while hovered, `\n` breaking its lines. Empty: none.
                 pub tooltip: _rt::String,
             }
             impl ::core::fmt::Debug for VectorHotspot {

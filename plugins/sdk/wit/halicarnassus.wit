@@ -489,7 +489,7 @@ interface types {
         /// a web address (`http:`, `https:`) opens; anything else comes back
         /// to you as `ui-event::action` with this string.
         action: string,
-        /// Shown while hovered. Empty: none.
+        /// Shown while hovered, `\n` breaking its lines. Empty: none.
         tooltip: string,
     }
 
