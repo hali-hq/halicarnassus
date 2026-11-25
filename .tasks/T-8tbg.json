@@ -1,0 +1,19 @@
+{
+  "blocked-by": [
+    "T-3vg4",
+    "T-vape",
+    "T-xmkb"
+  ],
+  "comments": [],
+  "created": 1795617764,
+  "description": "Left alone, models draw ASCII art: Claude Code assumes a terminal. Decided with the user on 2026-11-25, as an explicit exception to the on-demand-only rule:\n\n- Add **one line** to the always-on instance note (`crate::instance::prompt()`, which reaches Claude, Codex and Local), along the lines of: \"This app draws ```mermaid (flowchart, sequenceDiagram) and ```vega-lite blocks natively; use them instead of ASCII diagrams, and markdown tables for tabular data.\" Keep it to one line.\n- Add an **on-demand skill** (e.g. `halicarnassus:diagrams`, contributed by `hal.diagrams`'s manifest) with the exact subset that's supported, look tips (keep labels short, use subgraphs for subsystems, `click` with `file:` links to source files), Vega-Lite examples, and what falls back to source.\n- Check that Codex and Local get the line too, and that the skill text matches what the parsers accept.\n- Try it: ask each provider for an architecture diagram and a chart, and compare against the ASCII version.",
+  "id": "T-8tbg",
+  "labels": [
+    "diagrams"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Diagrams: teach every provider to draw (one-line note + skill)",
+  "updated": 1795617764
+}

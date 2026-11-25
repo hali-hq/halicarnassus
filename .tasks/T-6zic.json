@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-8nk0"
+  ],
+  "comments": [],
+  "created": 1795617759,
+  "description": "From a diagram's header and from the expanded overlay, copy the drawn diagram or chart to the clipboard as a PNG at 2×. Theme colors are resolved, and the background is opaque, in the theme's surface color.\n\nThis likely needs a host call that rasterizes a vector scene (text included) to PNG off screen, e.g. scene → SVG → resvg, and an image clipboard item. Additive WIT only.",
+  "id": "T-6zic",
+  "labels": [
+    "diagrams"
+  ],
+  "priority": 4,
+  "size": "m",
+  "status": "todo",
+  "title": "Diagrams: copy as PNG",
+  "updated": 1795617759
+}

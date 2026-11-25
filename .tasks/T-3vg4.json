@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-8nk0"
+  ],
+  "comments": [],
+  "created": 1795617743,
+  "description": "In `hal.diagrams` (see T-8nk0), parse and draw Mermaid `flowchart` / `graph` blocks natively. This covers the architecture diagrams that came out as ASCII art in a code review.\n\n- **Syntax:**\n  - Directions TB/TD/BT/LR/RL.\n  - Node shapes: rect, round, stadium, subroutine, cylinder, circle, rhombus, hexagon, parallelogram.\n  - Edge kinds `-->`, `---`, `-.->`, `==>`, with `|labels|` and `-- text -->`, plus chains (`A --> B --> C`) and `&`.\n  - `subgraph … end`, nested, each with its own `direction`.\n  - `classDef`, `class`, `:::`, `style`, `linkStyle`.\n  - `click X href \"…\"` and `click X call …`: links that open `file:` / `thread:` references in the app and URLs in the browser.\n  - Markdown-ish labels in quotes, `<br>`, and comments (`%%`).\n- **Layout:** layered (Sugiyama): rank assignment, crossing reduction, coordinate assignment. Edges are routed as smooth curves with arrowheads, and their labels sit on a background. Subgraphs are laid out as nested clusters with a title. Labels are sized with `measure-text`.\n- **Look:** quiet and theme-tinted by default. Rounded boxes in surface colors with hairline borders, groups as soft tinted containers, thin edges, the accent kept for highlights. Explicit colors from `style`/`classDef` win.\n- Anything it can't parse falls back to source plus a note (the skeleton's fallback). Never panic on bad input.\n- Test against real model output, for example a Mermaid version of a real architecture diagram, plus the parse and layout unit tests.",
+  "id": "T-3vg4",
+  "labels": [
+    "diagrams"
+  ],
+  "priority": 2,
+  "size": "l",
+  "status": "todo",
+  "title": "Diagrams: Mermaid flowcharts (layered layout, subgraphs, classDef/style, click links)",
+  "updated": 1795617743
+}

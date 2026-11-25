@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795617757,
+  "description": "Upgrade every GFM table the host's markdown renderer draws (`src/ui/markdown.rs`), so the tables any model writes look native and good. No new syntax, and old transcripts improve too. The user chose this over a separate ```table block on 2026-11-25.\n\n- Honor GFM column alignment (`:--`, `:-:`, `--:`), and right-align columns that are all numbers (currency, %, units), in tabular figures if the font has them.\n- Header row visually distinct. Subtle zebra striping or row dividers, cell padding, no wrapping of short cells, wrapping long text cells at a sensible max width.\n- Wide tables scroll horizontally inside the message instead of squeezing. Tall ones keep the header visible (sticky) while they're scrolled.\n- Click a header to sort by that column (asc → desc → original), numeric-aware. The sort lives in view state, not the text.\n- Copy the table as TSV/CSV (a hover button, like code blocks have), and as markdown.\n- Selection keeps working.\n- Measure draws for a transcript with large tables (AGENTS.md, Performance).",
+  "id": "T-a2zg",
+  "labels": [
+    "diagrams"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Richer markdown tables: number alignment, sticky header, horizontal scroll, sort, copy as CSV",
+  "updated": 1795617757
+}
