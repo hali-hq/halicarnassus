@@ -386,9 +386,7 @@ impl Plugin for Sidebar {
                     .flex_row()
                     .gap(4.)
                     .child(footer_button("sliders", "Settings", "settings"))
-                    .child(footer_button("archive", "Archived", "archived"))
-                    .child(div().flex_1())
-                    .child(footer_button("command", "Commands  ⌘K", "palette")),
+                    .child(footer_button("archive", "Archived", "archived")),
             )
     }
 
@@ -712,7 +710,6 @@ impl Plugin for Sidebar {
                 }
             }
             "settings" => open_settings(None),
-            "palette" => host::run_command("hal.palette/open"),
             "focus" => {
                 self.focus();
             }
@@ -1825,20 +1822,16 @@ fn small_button(label: &str, color: &str, act: String) -> El {
         .child(label.to_owned())
 }
 
+/// An icon in the footer, named by its tooltip.
 fn footer_button(icon_name: &str, label: &str, act: &str) -> El {
     div()
-        .flex_row()
-        .items_center()
-        .gap(6.)
-        .px(8.)
-        .py(4.)
+        .p(6.)
         .rounded(6.)
-        .text_xs()
         .text_color("text-faint")
         .hover(|s| s.bg("surface-hover").text_color("text"))
+        .tooltip(label)
         .on_click(act)
         .child(icon(icon_name).size(13.))
-        .child(label)
 }
 
 export_plugin!(Sidebar);
