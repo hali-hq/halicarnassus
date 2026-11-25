@@ -5,6 +5,10 @@
 //! Paths, not image attachments: every provider gets the same message (the
 //! local model can't see images), a new day's first message carries them,
 //! and an escalation hands them on with the question.
+//!
+//! Pasted images are copies the host stored under made-up names, so a file
+//! keeps the name it came with: on its line as `<file name="…">path</file>`
+//! when that isn't the path's own.
 
 use std::fmt::Write as _;
 
@@ -14,15 +18,91 @@ use crate::flow;
 
 const OPEN: &str = "<attached-files";
 const CLOSE: &str = "</attached-files>";
+const FILE_OPEN: &str = "<file name=\"";
+const FILE_CLOSE: &str = "</file>";
 
 /// For a task, on Claude Code and Codex.
 const ON_A_TASK: &str =
     "To put one on a task: `--file <path>` on `hal call tasks create` or `comment`.";
 
-/// `question` with `paths` after it, for a model on `provider`.
-pub fn append(question: &str, paths: &[String], provider: &str) -> String {
-    let paths: Vec<&String> = paths.iter().filter(|p| !p.is_empty() && !p.contains('\n')).collect();
-    if paths.is_empty() {
+/// An attached file: where it is, and what to call it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct File {
+    pub path: String,
+    pub name: String,
+}
+
+impl File {
+    /// A file called by its path's name.
+    pub fn at(path: &str) -> File {
+        File { path: path.to_owned(), name: file_name(path).to_owned() }
+    }
+
+    /// `path`, called `name` (its own name if that's empty). None for a
+    /// path that can't go on a line of its own.
+    pub fn named(path: &str, name: &str) -> Option<File> {
+        if path.is_empty() || path.contains(['\n', '\r']) {
+            return None;
+        }
+        // Kept to one line, and out of the way of the quotes around it.
+        let name: String = name
+            .chars()
+            .map(|c| match c {
+                '"' => '\'',
+                c if c.is_control() => ' ',
+                c => c,
+            })
+            .collect();
+        let name = name.trim();
+        Some(if name.is_empty() {
+            File::at(path)
+        } else {
+            File { path: path.to_owned(), name: name.to_owned() }
+        })
+    }
+
+    /// Whether the window can draw it as a thumbnail.
+    pub fn is_image(&self) -> bool {
+        file_name(&self.path).rsplit_once('.').is_some_and(|(_, ext)| {
+            ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.to_ascii_lowercase().as_str())
+        })
+    }
+
+    /// Its line in the block.
+    fn line(&self) -> String {
+        if self.name == file_name(&self.path) {
+            self.path.clone()
+        } else {
+            format!("{FILE_OPEN}{}\">{}{FILE_CLOSE}", self.name, self.path)
+        }
+    }
+
+    /// A line of the block, back.
+    fn parse(line: &str) -> Option<File> {
+        let named = line
+            .strip_prefix(FILE_OPEN)
+            .and_then(|rest| rest.strip_suffix(FILE_CLOSE))
+            .and_then(|rest| rest.split_once("\">"));
+        match named {
+            Some((name, path)) => File::named(path, name),
+            None => File::named(line, ""),
+        }
+    }
+
+    /// How the session keeps it: a line.
+    pub fn to_saved(&self) -> String {
+        format!("{}\t{}", self.name.replace('\t', " "), self.path)
+    }
+
+    pub fn from_saved(line: &str) -> Option<File> {
+        let (name, path) = line.split_once('\t')?;
+        File::named(path, name)
+    }
+}
+
+/// `question` with `files` after it, for a model on `provider`.
+pub fn append(question: &str, files: &[File], provider: &str) -> String {
+    if files.is_empty() {
         return question.to_owned();
     }
     let hint = match provider {
@@ -43,16 +123,15 @@ pub fn append(question: &str, paths: &[String], provider: &str) -> String {
         out.push_str("\n\n");
     }
     let _ = writeln!(out, "{OPEN} hint=\"{hint}\">");
-    for path in paths {
-        out.push_str(path);
-        out.push('\n');
+    for file in files {
+        let _ = writeln!(out, "{}", file.line());
     }
     out.push_str(CLOSE);
     out
 }
 
 /// A message's question and the files [`append`]ed to it.
-pub fn split(text: &str) -> (String, Vec<String>) {
+pub fn split(text: &str) -> (String, Vec<File>) {
     let at = if text.starts_with(OPEN) {
         Some(0)
     } else {
@@ -64,26 +143,14 @@ pub fn split(text: &str) -> (String, Vec<String>) {
     else {
         return (text.to_owned(), Vec::new());
     };
-    let paths = block
-        .lines()
-        .skip(1)
-        .take_while(|line| *line != CLOSE)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect();
-    (question.trim_end().to_owned(), paths)
+    let files =
+        block.lines().skip(1).take_while(|line| *line != CLOSE).filter_map(File::parse).collect();
+    (question.trim_end().to_owned(), files)
 }
 
-/// What a chip calls a file: its name.
-pub fn name(path: &str) -> &str {
+/// The last part of `path`.
+fn file_name(path: &str) -> &str {
     path.rsplit('/').find(|part| !part.is_empty()).unwrap_or(path)
-}
-
-/// Whether the window can draw `path` as a thumbnail.
-pub fn is_image(path: &str) -> bool {
-    name(path).rsplit_once('.').is_some_and(|(_, ext)| {
-        ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.to_ascii_lowercase().as_str())
-    })
 }
 
 #[cfg(test)]
@@ -92,16 +159,30 @@ mod tests {
 
     #[test]
     fn files_go_after_the_question_and_come_back_out() {
-        let paths = vec!["/tmp/shot.png".to_owned(), "/Users/me/a b.pdf".to_owned()];
-        let sent = append("What's this?", &paths, CLAUDE);
+        let files = vec![File::at("/tmp/shot.png"), File::at("/Users/me/a b.pdf")];
+        let sent = append("What's this?", &files, CLAUDE);
         assert!(sent.starts_with("What's this?\n\n<attached-files hint=\""));
         assert!(sent.contains("with Read"));
         assert!(sent.ends_with("/tmp/shot.png\n/Users/me/a b.pdf\n</attached-files>"));
-        assert_eq!(split(&sent), ("What's this?".to_owned(), paths.clone()));
+        assert_eq!(split(&sent), ("What's this?".to_owned(), files.clone()));
         // Files alone.
-        let alone = append("", &paths, flow::LOCAL);
+        let alone = append("", &files, flow::LOCAL);
         assert!(alone.starts_with("<attached-files") && alone.contains("create_task"));
-        assert_eq!(split(&alone), (String::new(), paths));
+        assert_eq!(split(&alone), (String::new(), files));
+    }
+
+    #[test]
+    fn stored_copies_keep_their_names() {
+        let copy = File::named("/data/attachments/7c06.png", "Screen \"Shot\".png").unwrap();
+        assert_eq!(copy.name, "Screen 'Shot'.png");
+        let sent = append("file it", std::slice::from_ref(&copy), CLAUDE);
+        assert!(
+            sent.contains("\n<file name=\"Screen 'Shot'.png\">/data/attachments/7c06.png</file>\n")
+        );
+        assert_eq!(split(&sent).1, [copy.clone()]);
+        assert_eq!(File::from_saved(&copy.to_saved()), Some(copy));
+        // No name: the path's own.
+        assert_eq!(File::named("/a/b.log", " "), Some(File::at("/a/b.log")));
     }
 
     #[test]
@@ -111,16 +192,16 @@ mod tests {
         // Quoted, not at the end: not a block of ours.
         let quoted = "what does <attached-files> mean?\nthanks";
         assert_eq!(split(quoted), (quoted.to_owned(), Vec::new()));
-        // A path with a newline can't be sent on a line of its own.
-        assert_eq!(append("hi", &["/a\nb".to_owned()], CLAUDE), "hi");
+        // A path with a newline can't go on a line of its own.
+        assert_eq!(File::named("/a\nb", "x"), None);
     }
 
     #[test]
-    fn chips_name_files() {
-        assert_eq!(name("/Users/me/Shot 1.PNG"), "Shot 1.PNG");
-        assert_eq!(name("/Users/me/folder/"), "folder");
-        assert!(is_image("/a/Shot.PNG"));
-        assert!(!is_image("/a/clip.mov"));
-        assert!(!is_image("/a/png"));
+    fn files_are_named_and_drawn() {
+        assert_eq!(File::at("/Users/me/Shot 1.PNG").name, "Shot 1.PNG");
+        assert_eq!(File::at("/Users/me/folder/").name, "folder");
+        assert!(File::at("/a/Shot.PNG").is_image());
+        assert!(!File::at("/a/clip.mov").is_image());
+        assert!(!File::at("/a/png").is_image());
     }
 }

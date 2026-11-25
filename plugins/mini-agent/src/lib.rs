@@ -44,6 +44,7 @@ mod policy;
 
 use std::collections::{BTreeMap, HashMap};
 
+use files::File;
 use hal_sdk::{
     interests::{self, Interest, Topic},
     models::CLAUDE,
@@ -85,8 +86,8 @@ const DEFAULT_EFFORT: &str = "low";
 const LOCAL_EFFORT: &str = "thinking";
 /// `session`: what's typed in the window.
 const DRAFT_KEY: &str = "draft";
-/// The session key of the files waiting to go with the next question (a
-/// path a line).
+/// The session key of the files waiting to go with the next question (one
+/// a line, [`File::to_saved`]).
 const FILES_KEY: &str = "files";
 /// Days the sidebar section lists before "Show more".
 const SHOWN_DAYS: usize = 5;
@@ -125,9 +126,8 @@ struct MiniAgent {
     days: BTreeMap<String, String>,
     /// What's typed in the window.
     draft: String,
-    /// Files to go with the next question (absolute paths), in the order
-    /// they came.
-    files: Vec<String>,
+    /// Files to go with the next question, in the order they came.
+    files: Vec<File>,
     /// Exchanges the window shows, counting back from the latest (≥ 1).
     shown: usize,
     /// The model for the next question only (⌥M).
@@ -162,7 +162,7 @@ struct MiniAgent {
 enum Part {
     /// The question, the `<focused-thread …/>` line sent with it, and the
     /// files attached to it.
-    Question(String, Option<String>, Vec<String>),
+    Question(String, Option<String>, Vec<File>),
     Answer(String),
     Step {
         line: String,
@@ -211,8 +211,8 @@ struct Exchange {
     question: String,
     /// The `<focused-thread …/>` line sent with the question.
     context: Option<String>,
-    /// The files attached to the question (absolute paths).
-    files: Vec<String>,
+    /// The files attached to the question.
+    files: Vec<File>,
     /// A local model's escalation, answered by Claude: shown without the
     /// question, under the exchange that escalated.
     escalated: bool,
@@ -263,7 +263,7 @@ impl Plugin for MiniAgent {
         self.flow = flow::restore(host::kv_get(FLOW_KEY));
         self.draft = session::get(DRAFT_KEY).unwrap_or_default();
         self.files = session::get(FILES_KEY)
-            .map(|files| files.lines().map(str::to_owned).collect())
+            .map(|files| files.lines().filter_map(File::from_saved).collect())
             .unwrap_or_default();
         self.shown = 1;
         self.cli = hal_cli(&host::app_info().app_path);
@@ -311,11 +311,14 @@ impl Plugin for MiniAgent {
             // Images pasted (the host stored them), and files copied in
             // Finder and pasted (images among them are stored copies too).
             UiEvent::InputAttachments((id, attachments)) if id == INPUT => {
-                self.attach(attachments.into_iter().map(|a| a.path).collect());
+                let files = attachments.iter().filter_map(|a| File::named(&a.path, &a.name));
+                self.attach(files.collect());
             }
-            UiEvent::InputPaths((id, paths)) if id == INPUT => self.attach(paths),
+            UiEvent::InputPaths((id, paths)) if id == INPUT => {
+                self.attach(paths.iter().filter_map(|p| File::named(p, "")).collect());
+            }
             UiEvent::FilesDropped((action, paths)) if action == DROP => {
-                self.attach(paths);
+                self.attach(paths.iter().filter_map(|p| File::named(p, "")).collect());
                 host::focus_input(INPUT);
             }
             UiEvent::Action(a) => self.action(&a),
@@ -499,11 +502,11 @@ impl MiniAgent {
 
     /// Files to go with the next question, after the ones there already
     /// (each once).
-    fn attach(&mut self, paths: Vec<String>) {
+    fn attach(&mut self, files: Vec<File>) {
         let before = self.files.len();
-        for path in paths {
-            if !path.is_empty() && !path.contains('\n') && !self.files.contains(&path) {
-                self.files.push(path);
+        for file in files {
+            if !self.files.iter().any(|f| f.path == file.path) {
+                self.files.push(file);
             }
         }
         if self.files.len() != before {
@@ -515,7 +518,8 @@ impl MiniAgent {
         if self.files.is_empty() {
             session::remove(FILES_KEY);
         } else {
-            session::set(FILES_KEY, &self.files.join("\n"));
+            let saved: Vec<String> = self.files.iter().map(File::to_saved).collect();
+            session::set(FILES_KEY, &saved.join("\n"));
         }
     }
 
@@ -1802,7 +1806,8 @@ fn render_exchange(exchange: &Exchange) -> El {
         );
     }
     if !exchange.escalated && !exchange.files.is_empty() {
-        let names: Vec<&str> = exchange.files.iter().map(|f| files::name(f)).collect();
+        let names: Vec<&str> = exchange.files.iter().map(|f| f.name.as_str()).collect();
+        let paths: Vec<&str> = exchange.files.iter().map(|f| f.path.as_str()).collect();
         col = col.child(
             div()
                 .flex_row()
@@ -1811,7 +1816,7 @@ fn render_exchange(exchange: &Exchange) -> El {
                 .pl(16.)
                 .text_xs()
                 .text_color("text-faint")
-                .tooltip(exchange.files.join("\n"))
+                .tooltip(paths.join("\n"))
                 .child(icon("paperclip").size(11.))
                 .child(div().flex_1().min_w_0().truncate().child(names.join(", "))),
         );
@@ -1866,7 +1871,7 @@ fn render_exchange(exchange: &Exchange) -> El {
 
 /// The files waiting to go with the next question, as chips: a thumbnail
 /// for an image, else an icon, the name, and × to take it off.
-fn render_files(paths: &[String]) -> El {
+fn render_files(files: &[File]) -> El {
     div()
         .flex_row()
         .flex_wrap()
@@ -1875,14 +1880,14 @@ fn render_files(paths: &[String]) -> El {
         .py(8.)
         .border_b(1.)
         .border_color("border")
-        .children(paths.iter().enumerate().map(|(ix, path)| {
-            let preview = if files::is_image(path) {
+        .children(files.iter().enumerate().map(|(ix, file)| {
+            let preview = if file.is_image() {
                 div()
                     .size(20.)
                     .rounded(4.)
                     .overflow_hidden()
                     .flex_none()
-                    .child(image(path.clone()).size_full().object_cover())
+                    .child(image(file.path.clone()).size_full().object_cover())
             } else {
                 div().flex_none().child(icon("file").size(13.).text_color("text-faint"))
             };
@@ -1899,9 +1904,9 @@ fn render_files(paths: &[String]) -> El {
                 .border_1()
                 .border_color("border-strong")
                 .text_xs()
-                .tooltip(path.clone())
+                .tooltip(file.path.clone())
                 .child(preview)
-                .child(div().flex_1().min_w_0().truncate().child(files::name(path).to_owned()))
+                .child(div().flex_1().min_w_0().truncate().child(file.name.clone()))
                 .child(
                     div()
                         .flex_none()
@@ -1920,12 +1925,22 @@ fn render_files(paths: &[String]) -> El {
         }))
 }
 
-/// A hand-off's message: `text`, then the files attached, by path.
-fn with_files(text: &str, paths: &[String]) -> String {
-    if paths.is_empty() {
+/// A hand-off's message: `text`, then the files attached, by path (and
+/// name, for a stored copy).
+fn with_files(text: &str, files: &[File]) -> String {
+    if files.is_empty() {
         return text.to_owned();
     }
-    let list: Vec<String> = paths.iter().map(|p| format!("- {p}")).collect();
+    let list: Vec<String> = files
+        .iter()
+        .map(|f| {
+            if f.path.ends_with(&format!("/{}", f.name)) {
+                format!("- {}", f.path)
+            } else {
+                format!("- {} ({})", f.path, f.name)
+            }
+        })
+        .collect();
     let files = format!("Attached files:\n{}", list.join("\n"));
     if text.is_empty() { files } else { format!("{text}\n\n{files}") }
 }
@@ -2148,12 +2163,12 @@ mod tests {
     #[test]
     fn escalations_take_the_files_along() {
         let mut e = exchange("what's in this?");
-        e.files = vec!["/tmp/shot.png".into()];
+        e.files = vec![File::at("/tmp/shot.png")];
         e.escalations = vec![("e1".into(), "an image".into())];
         let out = to_forward(&[e], &[], CLAUDE);
         let (question, files) = files::split(&out[0].1);
         assert!(question.ends_with("handed this question to you: an image)"), "{question}");
-        assert_eq!(files, ["/tmp/shot.png"]);
+        assert_eq!(files, [File::at("/tmp/shot.png")]);
         assert!(out[0].1.contains("with Read"), "the hint is for the hand-over model");
     }
 
@@ -2161,7 +2176,7 @@ mod tests {
     fn questions_show_without_their_files() {
         let sent = files::append(
             &format!("{CONTEXT_TAG} id=\"a\" />\nfile this"),
-            &["/tmp/shot.png".into()],
+            &[File::at("/tmp/shot.png")],
             flow::LOCAL,
         );
         let Part::Question(question, context, files) =
@@ -2171,9 +2186,9 @@ mod tests {
         };
         assert_eq!(question, "file this");
         assert_eq!(context.as_deref(), Some("<focused-thread id=\"a\" />"));
-        assert_eq!(files, ["/tmp/shot.png"]);
+        assert_eq!(files, [File::at("/tmp/shot.png")]);
         // Files alone still count as a question.
-        let alone = files::append("", &["/tmp/a.pdf".into()], CLAUDE);
+        let alone = files::append("", &[File::at("/tmp/a.pdf")], CLAUDE);
         let exchanges = group(vec![to_part(Item::User((alone, Vec::new())), None, "t")]);
         assert!(exchanges[0].is_question());
         assert!(!Exchange::default().is_question());
@@ -2183,10 +2198,11 @@ mod tests {
     fn hand_offs_list_the_files() {
         assert_eq!(with_files("look", &[]), "look");
         assert_eq!(
-            with_files("look", &["/a.png".into(), "/b.pdf".into()]),
+            with_files("look", &[File::at("/a.png"), File::at("/b.pdf")]),
             "look\n\nAttached files:\n- /a.png\n- /b.pdf"
         );
-        assert_eq!(with_files("", &["/a.png".into()]), "Attached files:\n- /a.png");
+        let copy = File::named("/d/7c06.png", "Pasted image").unwrap();
+        assert_eq!(with_files("", &[copy]), "Attached files:\n- /d/7c06.png (Pasted image)");
     }
 
     #[test]
