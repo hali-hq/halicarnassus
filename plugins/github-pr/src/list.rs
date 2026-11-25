@@ -54,6 +54,12 @@ impl ListTab {
     pub(crate) fn parse(s: &str) -> Option<ListTab> {
         ListTab::ALL.into_iter().find(|t| t.name() == s)
     }
+
+    /// The tab `by` along from this one, round the end.
+    fn step(self, by: isize) -> ListTab {
+        let at = ListTab::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        ListTab::ALL[at.saturating_add_signed(by + 3) % 3]
+    }
 }
 
 /// What a tab searches for in a scope (`None`: all of GitHub). `None` when
@@ -323,6 +329,12 @@ impl Prs {
             "summary" => self.list_action(view, "list-tab", ListTab::Mine.name()),
             "timeline" => self.list_action(view, "list-tab", ListTab::Review.name()),
             "code" => self.list_action(view, "list-tab", ListTab::Open.name()),
+            "next-tab" | "prev-tab" => {
+                let by = if name == "next-tab" { 1 } else { -1 };
+                if let Some(tab) = self.ask(view).map(|a| a.tab.step(by)) {
+                    self.list_action(view, "list-tab", tab.name());
+                }
+            }
             "next-file" | "list-down" => self.step(view, 1),
             "prev-file" | "list-up" => self.step(view, -1),
             "show-file" => self.open_selected(view, false),
@@ -365,6 +377,13 @@ impl Prs {
     /// A key typed in a list view's box (it takes ↑↓, ↩ and Esc).
     pub(crate) fn list_input_key(&mut self, view: &ViewInfo, key: &str, text: &str) {
         let text = text.trim();
+        let keys = self.keys.as_deref().unwrap_or_default();
+        for name in ["next-tab", "prev-tab"] {
+            if keys_of(keys, name).iter().any(|k| k == key) {
+                self.list_key(view.id, name);
+                return;
+            }
+        }
         match key {
             "down" => self.step(view.id, 1),
             "up" => self.step(view.id, -1),
@@ -421,7 +440,11 @@ fn draw(
     keys: &[(&'static str, Vec<String>)],
 ) -> El {
     let (scope, scopes) = (place.scope, place.scopes);
-    let key = |name: &str| keys_of(keys, name).first().cloned().unwrap_or_default();
+    let key = |name: &str| match keys_of(keys, name).first().map(String::as_str) {
+        Some("tab") => "⇥".to_owned(),
+        Some(k) => k.to_owned(),
+        None => String::new(),
+    };
     let scope_button = div()
         .flex_none()
         .flex_row()
@@ -468,38 +491,43 @@ fn draw(
         .child(if refreshing {
             div().size(24.).flex_row().items_center().justify_center().child(spinner())
         } else {
-            icon_button("refresh").tooltip("Ask GitHub again").on_click("list-refresh")
+            icon_button("refresh")
+                .tooltip(format!("Refresh ({})", key("refresh")))
+                .on_click("list-refresh")
         });
     let placeholder = if ask.picking {
         "owner/repo to list, or a pull request to open"
     } else {
         "Open: a URL, owner/repo#123, a number or a branch"
     };
-    let field = div()
-        .flex_none()
-        .flex_row()
-        .items_center()
-        .gap(8.)
-        .px(10.)
-        .py(6.)
-        .rounded(8.)
-        .bg("surface")
-        .border_1()
-        .border_color("border-strong")
-        .child(icon("search").size(14.).text_color("text-faint"))
-        .child(
-            div().flex_1().min_w_0().text_sm().child(
-                text_input(input_id(view), placeholder)
-                    .max_lines(1)
-                    .intercept(&["enter", "escape", "up", "down"]),
-            ),
-        );
+    // The box takes ↑↓ ↩ Esc, and the tab keys, so Tab switches tabs there too.
+    let tab_keys = [keys_of(keys, "next-tab"), keys_of(keys, "prev-tab")].concat();
+    let intercepted: Vec<&str> = ["enter", "escape", "up", "down"]
+        .into_iter()
+        .chain(tab_keys.iter().map(String::as_str))
+        .collect();
+    let field =
+        div()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .px(10.)
+            .py(6.)
+            .rounded(8.)
+            .bg("surface")
+            .border_1()
+            .border_color("border-strong")
+            .child(icon("search").size(14.).text_color("text-faint"))
+            .child(div().flex_1().min_w_0().text_sm().child(
+                text_input(input_id(view), placeholder).max_lines(1).intercept(&intercepted),
+            ));
     let status = if place.waiting {
         Some(("Waiting for you to let Pull requests run gh.".to_owned(), "warning", false))
     } else if ask.looking {
         Some(("Looking for this branch's pull request…".to_owned(), "text-muted", true))
     } else if ask.resolving {
-        Some(("Asking GitHub…".to_owned(), "text-muted", true))
+        Some(("Looking it up…".to_owned(), "text-muted", true))
     } else if let Some(error) = &ask.error {
         Some((error.clone(), "danger", false))
     } else {
@@ -542,10 +570,11 @@ fn draw(
         (Some(_), Some(list)) => rows(view, ask, list),
     };
     let hints = format!(
-        "↑↓ {} {}  ·  ↩ open  ·  {} search  ·  {} {} {} tabs  ·  {} repository  ·  {} GitHub  ·  {} refresh{}",
+        "↑↓ {} {}  ·  ↩ open  ·  {} search  ·  {} or {} {} {} tabs  ·  {} repository  ·  {} GitHub  ·  {} refresh{}",
         key("next-file"),
         key("prev-file"),
         key("other"),
+        key("next-tab"),
         key("summary"),
         key("timeline"),
         key("code"),

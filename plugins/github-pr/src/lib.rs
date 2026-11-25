@@ -90,7 +90,7 @@ const MAX_DIFF_LINES: usize = 20_000;
 
 /// Keys taken while a pull request view has the keyboard: (name, title,
 /// defaults). The arrows are left to scroll the view.
-const KEYS: [(&str, &str, &[&str]); 17] = [
+const KEYS: [(&str, &str, &[&str]); 19] = [
     ("summary", "Pull request: Summary tab (in the list: Mine)", &["1"]),
     ("timeline", "Pull request: Timeline tab (in the list: Review requested)", &["2"]),
     ("code", "Pull request: Code tab (in the list: Open)", &["3"]),
@@ -101,7 +101,9 @@ const KEYS: [(&str, &str, &[&str]); 17] = [
     ("back", "Pull request: Back to the changed files", &["h", "backspace"]),
     ("checks", "Pull request: Show or hide the checks", &["c"]),
     ("description", "Pull request: Fold or unfold the description", &["d"]),
-    ("refresh", "Pull request: Ask GitHub again", &["r"]),
+    ("refresh", "Pull request: Refresh", &["r"]),
+    ("next-tab", "Pull request: Next tab (in the list: Mine, Review requested, Open)", &["tab"]),
+    ("prev-tab", "Pull request: Previous tab", &["shift-tab"]),
     ("web", "Pull request: Open it on GitHub", &["o"]),
     ("copy-checkout", "Pull request: Copy its `gh pr checkout` command", &["y"]),
     ("other", "Pull request: The list of pull requests (in the list: search)", &["/"]),
@@ -136,6 +138,12 @@ impl Tab {
 
     fn parse(s: &str) -> Option<Tab> {
         Tab::ALL.iter().map(|(t, _)| *t).find(|t| t.name() == s)
+    }
+
+    /// The tab `by` along from this one, round the end.
+    fn step(self, by: isize) -> Tab {
+        let at = Tab::ALL.iter().position(|(t, _)| *t == self).unwrap_or(0);
+        Tab::ALL[at.saturating_add_signed(by + 3) % 3].0
     }
 }
 
@@ -1474,6 +1482,8 @@ impl Prs {
         }
         let action = match *name {
             "summary" | "timeline" | "code" => format!("tab:{name}"),
+            "next-tab" => "tab-step:1".into(),
+            "prev-tab" => "tab-step:-1".into(),
             "next-file" => "step:1".into(),
             "prev-file" => "step:-1".into(),
             other => other.to_owned(),
@@ -1552,6 +1562,7 @@ impl Prs {
                     ui.tab = tab;
                 }
             }
+            "tab-step" => ui.tab = ui.tab.step(arg.parse().unwrap_or(1)),
             "checks" => ui.checks_open = !ui.checks_open,
             "description" => ui.body_folded = !ui.body_folded,
             "web" => host::open_url(&key.url()),

@@ -120,7 +120,7 @@ fn header(key: &Key, pr: &Pr, st: &PrState) -> El {
     let refresh = if st.asked {
         div().size(24.).flex_row().items_center().justify_center().child(spinner())
     } else {
-        icon_button("refresh").tooltip("Ask GitHub again").on_click("refresh")
+        icon_button("refresh").tooltip("Refresh (r)").on_click("refresh")
     };
     let top = div()
         .flex_row()
@@ -765,7 +765,13 @@ pub fn diff_row(line: &DiffLine) -> El {
 fn hints(tab: Tab, keys: &Keys) -> El {
     let key = |name: &str| keys_of(keys, name).first().map(|k| key_label(k)).unwrap_or_default();
     let mut parts = vec![
-        format!("{} {} {} tabs", key("summary"), key("timeline"), key("code")),
+        format!(
+            "{} or {} {} {} tabs",
+            key("next-tab"),
+            key("summary"),
+            key("timeline"),
+            key("code")
+        ),
         format!("{} checks", key("checks")),
     ];
     if tab == Tab::Code {
@@ -791,6 +797,7 @@ fn hints(tab: Tab, keys: &Keys) -> El {
 fn key_label(key: &str) -> String {
     match key {
         "enter" => "↩".into(),
+        "tab" => "⇥".into(),
         "backspace" => "⌫".into(),
         other => other.to_owned(),
     }
