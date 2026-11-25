@@ -1059,4 +1059,15 @@ mod tests {
         let g = graph("graph LR\nA --oé\nB o-é\nC --x|ü| D");
         assert!(g.edges.len() >= 2);
     }
+
+    #[test]
+    fn rgb_colors_in_styles_stay_whole() {
+        let g = graph(
+            "graph TD\nA\nB\nstyle A fill:rgb(255,200,200),stroke:#333\n\
+             classDef c fill:rgba(0, 0, 0, 0.5),color:#fff\nclass B c",
+        );
+        assert!(matches!(g.nodes[0].style.fill, Some(Color::Rgba(0xffc8c8ff))));
+        assert!(matches!(g.nodes[0].style.stroke, Some(Color::Rgba(0x333333ff))));
+        assert!(matches!(g.nodes[1].style.color, Some(Color::Rgba(0xffffffff))));
+    }
 }

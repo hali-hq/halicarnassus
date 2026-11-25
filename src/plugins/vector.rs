@@ -968,18 +968,34 @@ fn paint_highlight(spot: &Spot, window: &mut Window) {
 fn paint_tooltip(spot: &Spot, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
     const SIZE: f32 = 12.;
     const PAD: (f32, f32) = (8., 4.);
-    let text: SharedString = spot.tooltip.clone().into();
-    let run = TextRun {
-        len: text.len(),
-        font: font(theme::UI_FONT),
-        color: theme::text(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let shaped = window.text_system().shape_line(text, px(SIZE), &[run], None);
+    /// A tooltip shows at most this many lines (`\n` breaks them)…
+    const MAX_LINES: usize = 12;
     let line_h = SIZE * LINE_HEIGHT;
-    let (w, h) = (f32::from(shaped.width) + PAD.0 * 2., line_h + PAD.1 * 2.);
+    // …and no more than fit in the box (the scene's clip would cut them off);
+    // an ellipsis says some were left out.
+    let fits = ((f32::from(bounds.size.height) - PAD.1 * 2.) / line_h).floor().max(1.) as usize;
+    let room = fits.min(MAX_LINES);
+    let mut lines: Vec<&str> = spot.tooltip.lines().collect();
+    if lines.len() > room {
+        lines.truncate(room - 1);
+        lines.push("…");
+    }
+    let shaped: Vec<_> = lines
+        .into_iter()
+        .map(|line| {
+            let run = TextRun {
+                len: line.len(),
+                font: font(theme::UI_FONT),
+                color: theme::text(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            window.text_system().shape_line(line.to_owned().into(), px(SIZE), &[run], None)
+        })
+        .collect();
+    let widest = shaped.iter().map(|l| f32::from(l.width)).fold(0., f32::max);
+    let (w, h) = (widest + PAD.0 * 2., line_h * shaped.len() as f32 + PAD.1 * 2.);
     let ((bx, by), (bw, bh)) = box_of(bounds);
     let below = spot.max.1 + 6.;
     let y = if below + h <= by + bh { below } else { (spot.min.1 - 6. - h).max(by) };
@@ -991,9 +1007,11 @@ fn paint_tooltip(spot: &Spot, bounds: Bounds<Pixels>, window: &mut Window, cx: &
             .border_widths(px(1.))
             .border_color(theme::border_strong()),
     );
-    let at = point(px(x + PAD.0), px(y + PAD.1));
-    // As for labels: only a glyph that can't be rasterized fails.
-    let _ = shaped.paint(at, px(line_h), TextAlign::Left, None, window, cx);
+    for (i, line) in shaped.iter().enumerate() {
+        let at = point(px(x + PAD.0), px(y + PAD.1 + line_h * i as f32));
+        // As for labels: only a glyph that can't be rasterized fails.
+        let _ = line.paint(at, px(line_h), TextAlign::Left, None, window, cx);
+    }
 }
 
 // ---- Geometry, in px ----------------------------------------------------------------

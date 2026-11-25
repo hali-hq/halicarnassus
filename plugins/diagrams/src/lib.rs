@@ -37,8 +37,16 @@ const FENCE: &str = "fence";
 const EXPANDED: &str = "expanded";
 /// Blocks kept drawn. A long thread's worth; the oldest go first.
 const CACHE: usize = 96;
-/// An inline drawing is no taller than this: a tall one shows narrower.
+/// An inline drawing is no taller than this: a tall one shows narrower…
 const MAX_INLINE_HEIGHT: f32 = 800.;
+/// …but never smaller than this share of actual size, where text gets hard
+/// to read: one too wide for the message scrolls sideways instead, and one
+/// too tall is taller than `MAX_INLINE_HEIGHT`.
+const MIN_INLINE_SCALE: f32 = 0.75;
+/// Space around an inline drawing.
+const INLINE_PAD: f32 = 12.;
+/// A block's frame (`block`).
+const BORDER: f32 = 1.;
 
 /// The window's keys: (name, title, defaults).
 const KEYS: [(&str, &str, &[&str]); 8] = [
@@ -80,7 +88,14 @@ impl Plugin for Diagrams {
             .window(EXPANDED, "Diagram", WindowSize::Dialog)
             .fence("mermaid", FENCE)
             .fence("vega-lite", FENCE)
-            .fence("vegalite", FENCE);
+            .fence("vegalite", FENCE)
+            .skill(
+                "diagrams",
+                "Use before drawing a diagram or chart in a reply: which ```mermaid \
+                 (flowchart, sequenceDiagram) and ```vega-lite features this app draws natively \
+                 in the conversation, and how to write them so they read well.",
+                include_str!("skill.md"),
+            );
         KEYS.iter()
             .fold(manifest, |m, (name, title, defaults)| m.key(name, title, defaults))
             .build()
@@ -144,15 +159,29 @@ impl Diagrams {
         let header = header(entry, key);
         let body = match &entry.drawn {
             Ok(d) => {
-                let (w, h) = (d.scene.width, d.scene.height);
-                // As wide as the message allows, no wider than actual size,
-                // and no taller than `MAX_INLINE_HEIGHT`.
-                let max_w = w.min(w * MAX_INLINE_HEIGHT / h.max(1.));
-                let picture = vector(&scene_name(key, false), &d.scene)
-                    .w_full()
-                    .max_w(max_w)
-                    .aspect_ratio(w / h);
-                div().w_full().p(12.).flex_row().justify_center().child(picture)
+                let (w, h) = (d.scene.width.max(1.), d.scene.height.max(1.));
+                let picture = vector(&scene_name(key, false), &d.scene);
+                // Inside the block's frame and padding.
+                let room = view.width - (INLINE_PAD + BORDER) * 2.;
+                if room <= 0. {
+                    // Not laid out yet: as wide as the message, at most actual size.
+                    let max_w = w.min(w * MAX_INLINE_HEIGHT / h);
+                    let picture = picture.w_full().max_w(max_w).aspect_ratio(w / h);
+                    div().w_full().p(INLINE_PAD).flex_row().justify_center().child(picture)
+                } else {
+                    let scale = inline_scale(w, h, room);
+                    let picture = picture.w(w * scale).h(h * scale).flex_none();
+                    if w * scale <= room + 0.5 {
+                        div().w_full().p(INLINE_PAD).flex_row().justify_center().child(picture)
+                    } else {
+                        // Wider than the message: scrolls sideways.
+                        div()
+                            .id(format!("wide-{key:016x}"))
+                            .w_full()
+                            .scroll_x_only()
+                            .child(div().p(INLINE_PAD).flex_row().child(picture))
+                    }
+                }
             }
             Err(why) => not_drawn(&entry.source, why),
         };
@@ -298,6 +327,14 @@ impl Diagrams {
     }
 }
 
+/// How big a `w` x `h` drawing shows in a message `room` px wide, as a share
+/// of actual size: as wide as the message, no taller than
+/// `MAX_INLINE_HEIGHT`, never above actual size, never below
+/// `MIN_INLINE_SCALE`.
+fn inline_scale(w: f32, h: f32, room: f32) -> f32 {
+    (room / w).min(MAX_INLINE_HEIGHT / h).clamp(MIN_INLINE_SCALE, 1.)
+}
+
 /// Draw a block in `lang`.
 pub fn draw(lang: &str, source: &str, m: &mut dyn Measure) -> Drawn {
     match lang.to_ascii_lowercase().as_str() {
@@ -341,7 +378,7 @@ fn block() -> El {
         .w_full()
         .flex_col()
         .rounded(8.)
-        .border(1.)
+        .border(BORDER)
         .border_color("border")
         .bg("code-bg")
         .overflow_hidden()
@@ -393,7 +430,7 @@ fn not_drawn(source: &str, why: &str) -> El {
                 .text_size(12.5)
                 .line_height(1.5)
                 .text_color("text")
-                .scroll_x()
+                .scroll_x_only()
                 .id("source")
                 .child(sel_text(source.to_owned()).nowrap()),
         )
@@ -410,3 +447,21 @@ fn not_drawn(source: &str, why: &str) -> El {
 }
 
 export_plugin!(Diagrams);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_drawings_fit_the_message_but_stay_readable() {
+        // Small: actual size, never blown up.
+        assert_eq!(inline_scale(300., 200., 800.), 1.);
+        // Wider than the message: shrunk to fit it…
+        assert_eq!(inline_scale(1000., 200., 800.), 0.8);
+        // …but not below the floor, so it scrolls sideways instead.
+        assert_eq!(inline_scale(3000., 200., 800.), MIN_INLINE_SCALE);
+        // Tall: no taller than the cap, but not below the floor either.
+        assert_eq!(inline_scale(300., 1000., 800.), 0.8);
+        assert_eq!(inline_scale(300., 4000., 800.), MIN_INLINE_SCALE);
+    }
+}
