@@ -783,7 +783,8 @@ impl PluginView {
 
     // ---- Building elements -------------------------------------------------------
 
-    /// Build node `ix`, the `pos`-th child of its parent (0 for a root).
+    /// Build node `ix`, the `pos`-th child of its parent (0 for a view's
+    /// root, its index for a list's row).
     #[expect(
         clippy::too_many_arguments,
         reason = "the build context is threaded through the recursion"
@@ -2290,7 +2291,11 @@ impl PluginView {
         let mut sel = SelCtx::new(self.selection.clone(), base + row + 1);
         let list = self.lists.get(list_id).map(|entry| Scroller::List(entry.state.clone()));
         let outer = std::mem::replace(&mut self.scroller, list);
-        let row = self.build(&tree, tree.root(), 0, &mut sel, &Inherited::default(), window, cx);
+        // The row's root is the list's `row`-th child. GPUI's list doesn't
+        // scope its rows' ids, so with 0 for every row their elements would
+        // all have the same ids, and share one state: hovering one row would
+        // light them all, and only the last row's pointer would count.
+        let row = self.build(&tree, tree.root(), row, &mut sel, &Inherited::default(), window, cx);
         self.scroller = outer;
         row
     }
