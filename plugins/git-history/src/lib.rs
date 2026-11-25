@@ -1203,14 +1203,18 @@ impl History {
             format!("{} copy hash", key_label(self.keys_of("copy"))),
             format!("{} mention", key_label(self.keys_of("mention"))),
         ];
+        // A click gives the view the keyboard, but not one on the toolbar:
+        // a click into the search box would bubble up to it and take the
+        // keyboard straight back from the box, so typing ran the keys.
+        let focus = action("focus", view.id);
         div()
             .size_full()
             .flex_col()
-            .on_click(action("focus", view.id))
             .child(toolbar)
-            .child(div().flex_1().min_h_0().child(body))
+            .child(div().flex_1().min_h_0().on_click(focus.clone()).child(body))
             .child(
                 div()
+                    .on_click(focus)
                     .flex_none()
                     .px(12.)
                     .py(4.)
