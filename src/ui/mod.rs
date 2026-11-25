@@ -6,6 +6,7 @@ pub mod backdrop;
 pub mod file_view;
 pub mod icons;
 pub mod markdown;
+pub mod motion;
 pub mod selection;
 pub mod terminal;
 pub mod text_input;

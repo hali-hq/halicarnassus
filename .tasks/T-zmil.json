@@ -1,0 +1,18 @@
+{
+  "comments": [
+    {
+      "at": 1795567283,
+      "by": "Paulius Imbrasas",
+      "text": "Windows (⌘K, mini-agent, Settings, About, Import; fullscreen preview fades only) now fade/rise in over 160 ms and fade out over 110 ms, drawn by the host's modal layer (src/plugins/root.rs), so every plugin window gets it. Switch: Settings → Appearance → Motion (Off / Windows / Windows and panes), default Windows; macOS Reduce motion turns all motion off (and GPUI's spinner pulse). Cost: 10–14 frames of ~1.3–3 ms per open/close, nothing when idle. Keyboard returns to where it was after the fade. Next surfaces proposed in T-a8yl (toasts, ⌘P ghost, ⌘B, tab switches). Branch worktree-animation-toggles-and-pane-drag-motion; numbers in docs/history/2026-11-24.md.",
+      "thread": "Animation toggles and pane drag motion"
+    }
+  ],
+  "created": 1795545568,
+  "description": "Add optional, user-switchable animations to the app, starting with the Cmd+K palette and the mini-agent panel opening and closing. Keep them off-by-default or easy to disable, and respect the reduced-motion setting. Propose which surfaces get animation first.",
+  "id": "T-zmil",
+  "labels": [],
+  "priority": 0,
+  "status": "done",
+  "title": "Add optional animations, e.g. for opening Cmd+K and the mini-agent",
+  "updated": 1795567283
+}

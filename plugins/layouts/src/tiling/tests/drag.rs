@@ -222,6 +222,7 @@ fn while_something_is_dragged_the_panes_take_no_drops_of_their_own() {
         widths: Vec::new(),
         bare: false,
         numbered: Vec::new(),
+        workspace: 0,
         dragging,
     };
     let drops = |dragging| {

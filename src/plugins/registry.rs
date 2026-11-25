@@ -68,6 +68,9 @@ pub struct PluginEntry {
     /// Its drags drawn as small windows (`drag-cards`). Cleared when it
     /// reloads.
     pub drag_cards: Vec<t::DragCard>,
+    /// Id prefixes of its nodes that glide to where a drag moves them
+    /// (`glide-nodes`). Cleared when it reloads.
+    pub glide_nodes: Vec<String>,
     /// What a click on one of its splits' dividers sends, before the
     /// dividers it names (`divider-clicks`); empty: nothing. Cleared when
     /// it reloads.
@@ -167,6 +170,7 @@ impl PluginEntry {
             list_drops: Vec::new(),
             watch_drags: None,
             drag_cards: Vec::new(),
+            glide_nodes: Vec::new(),
             divider_clicks: String::new(),
             sliders: Vec::new(),
             mentions: Vec::new(),
@@ -625,6 +629,14 @@ impl PluginRegistry {
         let entry = self.entries.iter().find(|e| e.instance.is_some() && e.id() == Some(plugin))?;
         let watch = entry.watch_drags.as_ref()?;
         watch.prefixes.iter().any(|p| payload.starts_with(p.as_str())).then_some(watch)
+    }
+
+    /// The id prefixes of `plugin`'s nodes that glide (`glide-nodes`).
+    pub fn glide_nodes(&self, plugin: &str) -> &[String] {
+        self.entries
+            .iter()
+            .find(|e| e.instance.is_some() && e.id() == Some(plugin))
+            .map_or(&[], |e| e.glide_nodes.as_slice())
     }
 
     /// How `plugin`'s drag with the `drag` action `payload` looks as a
@@ -1549,6 +1561,10 @@ fn reach(effect: &Effect) -> Reach {
         // as panes resize, every frame of a window resize.
         | Effect::DragCards(_)
         | Effect::WatchDrags(_)
+        // Read as nodes are built, and set in `init`; motion only changes
+        // how the next change looks.
+        | Effect::GlideNodes(_)
+        | Effect::SetMotion { .. }
         // The approval card is the root's (it observes the requests); a
         // plugin without the capability asks again each time it renders.
         | Effect::RequestCapability(..)
@@ -1823,6 +1839,12 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                     entry.drag_cards.clone_from(&cards);
                 }
             }),
+            Effect::GlideNodes(prefixes) => cx.update_global::<PluginRegistry, _>(|registry, _| {
+                for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+                    entry.glide_nodes.clone_from(&prefixes);
+                }
+            }),
+            Effect::SetMotion { windows, panes } => crate::ui::motion::set(windows, panes),
             Effect::DividerClicks(action) => {
                 cx.update_global::<PluginRegistry, _>(|registry, _| {
                     for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
@@ -2239,6 +2261,8 @@ pub(crate) mod tests {
             Effect::WebviewShow("page".into(), Some(1)),
             Effect::ScrollToChild("rows".into(), 3),
             Effect::DragCards(Vec::new()),
+            Effect::GlideNodes(vec!["tile-pane-".into()]),
+            Effect::SetMotion { windows: true, panes: false },
             Effect::WatchDrags(DragWatch {
                 prefixes: vec!["pane:".into()],
                 drawn: vec!["tile-drop".into()],

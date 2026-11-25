@@ -21,7 +21,7 @@ use gpui::{
 
 use super::{
     by_node::ByNode,
-    dividers, inputs, interests,
+    dividers, glide, inputs, interests,
     registry::{self, RenderEpoch},
     runtime::{HostState, t},
     screen::{self, ViewRecord},
@@ -350,6 +350,15 @@ pub struct PluginView {
     /// Never takes the keyboard or becomes the focused view, even when
     /// pressed (the modifier hint, which goes away on any press).
     pub passive: bool,
+    /// Draws what it last drew, without asking its plugin again: a window
+    /// fading out as it closes, whose plugin may have moved on (a palette
+    /// that cleared its query).
+    pub frozen: bool,
+    /// Where its gliding nodes were (`glide-nodes`), the id prefixes that
+    /// glide, and whether they may glide now: as of this render.
+    glides: glide::Tracks,
+    glide_prefixes: Vec<String>,
+    gliding: bool,
     /// Drawn in a box whose size the layout sets (the window, a pane): the
     /// views its own slots mount in boxes it sizes can be cached.
     pub sized: bool,
@@ -514,6 +523,10 @@ impl PluginView {
             reference: mount.reference,
             fit_height: false,
             passive: false,
+            frozen: false,
+            glides: glide::Tracks::default(),
+            glide_prefixes: Vec::new(),
+            gliding: false,
             sized: false,
             view_id,
             tree: None,
@@ -586,6 +599,9 @@ impl PluginView {
     /// Whether what the view draws changed: its nodes, its error, or the
     /// plugin's build.
     fn refresh(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.frozen {
+            return false;
+        }
         let epoch = cx.try_global::<RenderEpoch>().map_or(0, |e| e.0);
         let generation = registry::generation(&self.plugin, cx);
         // Nothing it cares about changed since (see `interests`).
@@ -949,7 +965,20 @@ impl PluginView {
         if let Some(highlight) = self.drop_highlight(node, cx) {
             el = el.child(highlight);
         }
-        el.into_any_element()
+        match node
+            .id
+            .as_ref()
+            .filter(|id| self.glide_prefixes.iter().any(|prefix| id.starts_with(prefix.as_str())))
+        {
+            Some(id) => glide::Glide::new(
+                el.into_any_element(),
+                id.clone(),
+                self.glides.clone(),
+                self.gliding,
+            )
+            .into_any_element(),
+            None => el.into_any_element(),
+        }
     }
 
     /// A box with the node's styles, hover styles and event handlers (those
@@ -2391,6 +2420,13 @@ impl Render for PluginView {
             list.drawn = false;
         }
         self.drawn_splits.clear();
+        self.glide_prefixes = cx
+            .try_global::<registry::PluginRegistry>()
+            .map(|r| r.glide_nodes(&self.plugin).to_vec())
+            .unwrap_or_default();
+        self.gliding = !self.glide_prefixes.is_empty()
+            && glide::may_glide(&self.plugin, following(&self.plugin, cx).is_some(), cx);
+        glide::prune(&self.glides, self.gliding);
         self.selection.borrow_mut().begin_frame();
         let backdrops_before = std::mem::take(&mut self.backdrops);
         let content = match (&self.error, self.tree.clone()) {
@@ -3024,8 +3060,8 @@ impl FollowedDrag {
     /// once it ends. GPUI lets go of the ghost when the drag ends, dropped
     /// or not, so its release is the end.
     fn start(drag: FollowedDrag, ghost: &Entity<DragGhost>, cx: &mut App) {
-        let (view, action, alive) =
-            (drag.view.clone(), drag.watch.action.clone(), drag.alive.clone());
+        let (view, action, alive, plugin) =
+            (drag.view.clone(), drag.watch.action.clone(), drag.alive.clone(), drag.plugin.clone());
         cx.set_global(FollowedDrags(Some(drag)));
         cx.defer({
             let (view, action) = (view.clone(), action.clone());
@@ -3038,6 +3074,7 @@ impl FollowedDrag {
                 .is_some_and(|d| d.alive.ptr_eq(&alive));
             if this_one {
                 cx.set_global(FollowedDrags(None));
+                glide::drag_ended(plugin.clone(), cx);
                 Self::tell(&view, action, cx);
             }
         })

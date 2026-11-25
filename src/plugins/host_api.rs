@@ -800,6 +800,10 @@ impl Host for HostState {
         self.effects.push(Effect::DragCards(cards));
     }
 
+    fn glide_nodes(&mut self, prefixes: Vec<String>) {
+        self.effects.push(Effect::GlideNodes(prefixes));
+    }
+
     fn divider_clicks(&mut self, action: String) {
         self.effects.push(Effect::DividerClicks(action));
     }
@@ -1205,6 +1209,9 @@ impl Host for HostState {
     }
     fn set_blur(&mut self, radius: f32) {
         self.effects.push(Effect::SetBlur(radius));
+    }
+    fn set_motion(&mut self, windows: bool, panes: bool) {
+        self.effects.push(Effect::SetMotion { windows, panes });
     }
     fn backdrop_blur(&mut self, id: String, spec: Option<t::BackdropSpec>) {
         self.effects.push(Effect::BackdropBlur(id, spec));

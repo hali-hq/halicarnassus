@@ -30,6 +30,11 @@
 //!   floating above other apps' windows without taking the keyboard: a test
 //!   instance keeps drawing (a covered window draws nothing) while the user
 //!   goes on typing elsewhere, for measuring frames
+//! - `HAL_PUMP_FRAMES=1`               before a screenshot (`hal screenshot`), play out what's
+//!   moving (motion, anything that asked for the next frame) as the display would, a
+//!   frame every 8 ms, and log how long each draw took: for measuring a window that
+//!   gets no frames (the screen locked, the window covered). A second at most. Also
+//!   after each of the frames `hal` draws to let a command settle
 //! - `HAL_NO_VIEW_CACHE=1`             draw every plugin view on every frame, as before
 //!   views were cached (see `plugins::view::fill`): a view that draws stale only
 //!   with caching is missing an invalidation
@@ -378,10 +383,39 @@ pub fn render_window(
     window
         .update(cx, |_, window, cx| {
             window.draw(cx).clear(cx);
+            pump_frames(window, cx);
             window.render_to_image()
         })
         .map_err(|_| "The window is gone.".to_owned())?
         .map_err(|err| format!("Couldn't render the window: {err:#}"))
+}
+
+/// `HAL_PUMP_FRAMES`: draw the frames that were asked for, as the display
+/// would, logging each one's time (see the module docs).
+#[cfg(feature = "window-capture")]
+pub fn pump_frames(window: &mut gpui::Window, cx: &mut App) {
+    if std::env::var_os("HAL_PUMP_FRAMES").is_none_or(|v| v != "1") {
+        return;
+    }
+    let mut times = Vec::new();
+    for _ in 0..125 {
+        std::thread::sleep(Duration::from_millis(8));
+        if window.simulate_next_frame(cx) == 0 {
+            break;
+        }
+        let start = std::time::Instant::now();
+        window.draw(cx).clear(cx);
+        times.push(start.elapsed());
+    }
+    if times.is_empty() {
+        return;
+    }
+    let ms = |d: &Duration| format!("{:.2}", d.as_secs_f64() * 1000.);
+    eprintln!(
+        "[pump] {} frames: {}",
+        times.len(),
+        times.iter().map(ms).collect::<Vec<_>>().join(" ")
+    );
 }
 
 #[cfg(not(feature = "window-capture"))]

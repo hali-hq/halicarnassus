@@ -1,0 +1,18 @@
+{
+  "comments": [
+    {
+      "at": 1795567286,
+      "by": "Paulius Imbrasas",
+      "text": "Built it: panes glide (place only, 180 ms) to make room while a pane or tab is dragged, via a new contract call glide-nodes(prefixes) and a host Glide element (src/plugins/glide.rs); the layout names panes tile-pane-<ws>-<pane>. Measured (release, 1280×840, 5 panes incl. a 3,600-line file): 12–17 frames of 1.4–6.7 ms per change of drop target vs 1 frame without; moving panes miss their view cache each frame. Too close to the 8 ms frame on a 5K window to be default: opt in with Settings → Appearance → Motion → Windows and panes. Rejected: animating sizes (every plugin in a moving pane would render each step) and easing the drag card (feels laggy). Branch worktree-animation-toggles-and-pane-drag-motion.",
+      "thread": "Animation toggles and pane drag motion"
+    }
+  ],
+  "created": 1795545487,
+  "description": "Dragging a pane currently moves it without animation. Investigate adding motion while dragging panes (e.g. the pane easing toward the cursor, or animating into its drop position), accepting some performance cost. Measure the cost on a realistic layout with several panes, and propose an approach with a way to turn it off if it's too heavy.",
+  "id": "T-eoty",
+  "labels": [],
+  "priority": 0,
+  "status": "done",
+  "title": "Investigate animating pane drag, despite performance costs",
+  "updated": 1795567286
+}

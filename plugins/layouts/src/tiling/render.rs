@@ -32,6 +32,8 @@ pub(super) struct Ctx {
     /// ⌃ is held: the panes ⌃-digit goes to, in order, each showing its
     /// digit. Empty otherwise.
     pub(super) numbered: Vec<u32>,
+    /// The workspace's id, which names its panes' nodes (`GLIDE_PREFIX`).
+    pub(super) workspace: u32,
     /// What's being dragged (see `drag`): the panes are drawn as the drop
     /// would leave it, and take no drops themselves (the zones over them
     /// do). Their tab strips still take a tab.
@@ -99,12 +101,13 @@ impl Tiling {
     /// dragging each pane and tab looks (see [`Tiling::drag_cards`]).
     /// `titlebar`: its top row doubles as the window's title bar (nothing
     /// is drawn above it). `numbered`: ⌃ is held, so each pane shows the
-    /// digit that goes to it.
+    /// digit that goes to it. `workspace`: the id of the workspace it is.
     pub fn render(
         &self,
         (width, height): (f32, f32),
         titlebar: bool,
         numbered: bool,
+        workspace: u32,
     ) -> (El, Vec<DragCard>) {
         // The accent marks where ⌘D and ⌘W go.
         let mut cx = Ctx {
@@ -121,6 +124,7 @@ impl Tiling {
             bare: false,
             numbered: Vec::new(),
             dragging: None,
+            workspace,
         };
         let cards = self.drag_cards(&cx.catalog, width, height);
         if self.ghost.is_none()
@@ -250,7 +254,11 @@ impl Tiling {
             .when_some(cx.numbered.iter().position(|p| *p == id), |d, n| {
                 d.child(number_badge(n, cx.focused == id))
             });
-        div().size_full().p(ISLAND_GAP / 2.).child(el)
+        div()
+            .id(format!("{GLIDE_PREFIX}{}-{id}", cx.workspace))
+            .size_full()
+            .p(ISLAND_GAP / 2.)
+            .child(el)
     }
 
     /// A pane's tabs: click one to show it, right-click for its menu (its
