@@ -187,7 +187,8 @@ impl Plugin for Sidebar {
         if view.surface == "header" {
             // Two fixed buttons: nothing the list hears about changes them.
             interests::subscribe_view(view.id, &[]);
-            return header_buttons();
+            let line = prop(view, "line").and_then(|h| h.parse().ok()).unwrap_or(34.);
+            return header_buttons(line);
         }
         // Ages count in minutes, in the list and the archive alike: draw
         // them again once a minute, since nothing else needs to while the
@@ -1836,14 +1837,31 @@ fn new_buttons() -> El {
 
 /// The `header` panel: New thread and Open folder as icons, for the
 /// layout to put in the sidebar pane's header (it then mounts the list with
-/// a `header` prop, so the list leaves its own out).
-fn header_buttons() -> El {
+/// a `header` prop, so the list leaves its own out). Its `line` prop is the
+/// header's height.
+fn header_buttons(line: f32) -> El {
+    // A bit larger than the pane's own buttons: these are the sidebar's
+    // main actions. `line` is the header's height, so they sit on its middle.
+    let button = |name: &str, tip: &str, act: &str| {
+        div()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .size(28.)
+            .rounded(6.)
+            .text_color("text-muted")
+            .hover(|s| s.bg("surface-hover").text_color("text"))
+            .tooltip(tip)
+            .on_click(act)
+            .child(icon(name).size(17.))
+    };
     div()
+        .h(line)
         .flex_row()
         .items_center()
-        .gap(2.)
-        .child(icon_button("plus").tooltip("New thread").on_click("new-thread"))
-        .child(icon_button("folder-open").tooltip("Open folder (⌘O)").on_click("open-folder"))
+        .gap(4.)
+        .child(button("plus", "New thread", "new-thread"))
+        .child(button("folder-open", "Open folder (⌘O)", "open-folder"))
 }
 
 /// An icon in the footer, named by its tooltip.

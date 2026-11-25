@@ -545,7 +545,8 @@ impl Tiling {
                 div().flex_1().min_w_0().h(height).flex_row().items_center().child(mount(
                     Ref::panel(SIDEBAR_HEADER),
                     "sidebar/header",
-                    "{}",
+                    // Its height: the buttons sit on its middle.
+                    props(&[("line", &height.to_string())]),
                 ))
             }
             // Click the title to change what the pane shows. It looks like
