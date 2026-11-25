@@ -488,6 +488,15 @@ impl Plugin for Conversation {
     ) -> Result<String, String> {
         match method {
             "reveal" => self.reveal(&args),
+            // `follow <thread>`: back to the transcript's end, following it
+            // again (the composer calls it once it has sent a message).
+            "follow" => {
+                let [thread] = args.as_slice() else {
+                    return Err("Usage: follow <thread>".into());
+                };
+                host::scroll_to_child(&transcript_list(thread), u32::MAX);
+                Ok(String::new())
+            }
             _ => Err(format!("The conversation has no method \"{method}\".")),
         }
     }

@@ -2806,6 +2806,8 @@ interface host {
     /// takes to show its `child`-th child (0-based), when it next draws. For
     /// lists navigated with the keyboard: call it when the highlight moves.
     /// Also takes a `list` (by its `list-spec.id`): `child` is then a row.
+    /// A row past the last one goes to the list's end, and a `follow-tail`
+    /// list follows it again (after the user sends a message, say).
     scroll-to-child: func(id: string, child: u32);
     /// Scroll the `list` row or `scroll-y` box your node `id` is in the
     /// least it takes to show that node, when it next draws (its top, if
