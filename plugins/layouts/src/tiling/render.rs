@@ -149,10 +149,20 @@ impl Tiling {
         // Dragging a pane by its header, or a tab: the panes as the drop
         // would leave them, under drop zones laid out as they are without it.
         let dragged = if chosen.is_none() { self.dragged() } else { None };
-        let zones = dragged
-            .as_ref()
-            .zip(self.shown_drag())
-            .and_then(|(_, d)| self.drag_zones(d.source, titlebar));
+        // A thread dragged in from elsewhere, anywhere over the panes: the
+        // zones take it the whole time, its header included, whether or not
+        // anything is previewed. The panes moving under it (a preview, or
+        // gliding back as it goes over a header) never take it, so the
+        // split preview and the header's tab can't take turns.
+        let referencing = chosen.is_none() && self.drag.is_none() && self.ref_hover.is_some();
+        let zones = if referencing {
+            Some(self.reference_zones(&self.root, titlebar))
+        } else {
+            dragged
+                .as_ref()
+                .zip(self.shown_drag())
+                .and_then(|(_, d)| self.drag_zones(d.source, titlebar))
+        };
         let tree = match (&chosen, &dragged) {
             (Some(chosen), _) => {
                 cx.ghost = Some(chosen.pane);
@@ -163,7 +173,12 @@ impl Tiling {
                 cx.dragging = self.shown_drag().map(|d| d.source);
                 &dragged.tree
             }
-            (None, None) => &self.root,
+            (None, None) => {
+                if referencing {
+                    cx.dragging = Some(Source::Reference);
+                }
+                &self.root
+            }
         };
         // One pane has nothing to choose between.
         if numbered && cx.ghost.is_none() && cx.dragging.is_none() {
