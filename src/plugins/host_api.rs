@@ -268,8 +268,14 @@ impl Host for HostState {
             description: m.description.clone(),
             effort_levels: m.effort_levels.clone(),
         };
-        // Claude's by version ("Opus 5.5"), as the CLI's list has only families.
-        let claude = cx.try_global::<ModelCatalog>().into_iter().flat_map(|c| &c.models);
+        // Claude's by version ("Opus 5.5"), as the CLI's list has only families;
+        // none while it's turned off.
+        let claude_on = !crate::settings::get(|s| s.claude_off);
+        let claude = cx
+            .try_global::<ModelCatalog>()
+            .filter(|_| claude_on)
+            .into_iter()
+            .flat_map(|c| &c.models);
         let mut models: Vec<t::ModelInfo> =
             claude.map(|m| model(&m.clone().versioned(), m.value.clone())).collect();
         // Other providers' models, qualified so a pick says whose it is.
@@ -282,11 +288,14 @@ impl Host for HostState {
     fn providers(&mut self) -> Vec<t::ProviderInfo> {
         self.reads("providers", &[Topic::Models], Read::List);
         let cx = self.app();
+        let installed = crate::claude::session::find_claude_binary().is_some();
         let claude = t::ProviderInfo {
             id: agent::CLAUDE.into(),
             name: "Claude Code".into(),
-            available: crate::claude::session::find_claude_binary().is_some(),
+            available: installed,
             note: String::new(),
+            enabled: !crate::settings::get(|s| s.claude_off),
+            installed: Some(installed),
         };
         std::iter::once(claude)
             .chain(agent::plugins::providers(cx).into_iter().map(|(id, info)| t::ProviderInfo {
@@ -294,8 +303,24 @@ impl Host for HostState {
                 name: info.name,
                 available: info.available,
                 note: info.note,
+                enabled: !info.off,
+                installed: info.installed,
             }))
             .collect()
+    }
+
+    fn set_claude_enabled(&mut self, on: bool) -> Result<(), String> {
+        if !on && !agent::plugins::providers(self.app()).iter().any(|(_, info)| !info.off) {
+            return Err("Turn on another provider first: one has to stay on.".to_owned());
+        }
+        crate::settings::update(|s| s.claude_off = !on)?;
+        // The picker's models, every plugin that lists providers, and Settings.
+        self.effects.push(Effect::Changed(Topics::of(Topic::Models).with(Topic::Settings)));
+        Ok(())
+    }
+
+    fn first_run(&mut self) -> bool {
+        crate::store::first_run()
     }
 
     fn thread_provider(&mut self, thread: String) -> Option<String> {
@@ -757,6 +782,9 @@ impl Host for HostState {
     }
     fn open_fullscreen(&mut self, panel: String, props: String) {
         self.effects.push(Effect::OpenFullscreen(panel, props));
+    }
+    fn open_blocking(&mut self, panel: String, props: String) {
+        self.effects.push(Effect::OpenBlocking(panel, props));
     }
     fn close_modal(&mut self) {
         self.effects.push(Effect::CloseModal);

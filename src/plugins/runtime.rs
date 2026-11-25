@@ -158,6 +158,8 @@ pub enum Effect {
     OpenModal(String, String),
     /// `open-fullscreen`: (panel, props).
     OpenFullscreen(String, String),
+    /// `open-blocking`: (panel, props).
+    OpenBlocking(String, String),
     CloseModal,
     /// `set-modifier-hint`: (panel, delay in ms).
     SetModifierHint(Option<String>, u32),

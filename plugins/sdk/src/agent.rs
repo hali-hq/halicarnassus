@@ -65,8 +65,15 @@ pub struct ProviderInfo {
     /// ([`Event::UserEcho`]): a message sent mid-turn then joins the
     /// transcript where the agent took it in, not when it was sent.
     pub echoes: bool,
+    /// The user turned you off: offer no models then. Onboarding and
+    /// Settings count the providers that are on, so the last one can't go.
+    pub off: bool,
+    /// Whether your CLI (or server) is there, when you know, even while
+    /// you're off: onboarding offers to turn on the ones that are. Answer
+    /// `provider.detect` by finding out and saying so again.
+    pub installed: Option<bool>,
 }
-persist!(ProviderInfo { name, available, note, models, echoes });
+persist!(ProviderInfo { name, available, note, models, echoes, off, installed });
 
 /// A model you offer.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -86,6 +93,22 @@ persist!(Model { value, display_name, description, effort_levels });
 pub fn provide(info: &ProviderInfo) -> Result<(), String> {
     host::agent_provide(&info.to_json().to_string())
 }
+
+/// `call` method: find out whether your CLI (or server) is there, even while
+/// you're off, and say so with [`provide`] (`installed`). Onboarding asks.
+pub const DETECT: &str = "provider.detect";
+/// `call` method, with `on` or `off`: turn yourself on or off, as your
+/// Settings switch does. Refuse `off` when no other provider is on
+/// ([`others_on`]).
+pub const SET_ENABLED: &str = "provider.set-enabled";
+
+/// Whether a provider other than `me` is on: the last one on can't go off.
+pub fn others_on(me: &str) -> bool {
+    host::providers().iter().any(|p| p.id != me && p.enabled)
+}
+
+/// What to say when turning the last provider off is refused.
+pub const LAST_ONE: &str = "Turn on another provider first: one has to stay on.";
 
 // ---- What the host asks -------------------------------------------------------------
 

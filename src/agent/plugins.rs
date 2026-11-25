@@ -239,6 +239,25 @@ pub fn provider_of(value: &str) -> Option<String> {
     lock(&PROVIDERS).contains_key(id).then(|| id.to_owned())
 }
 
+/// Whether the user turned `provider` off (`None`: Claude Code, whose switch
+/// is a setting).
+pub fn is_off(provider: Option<&str>) -> bool {
+    match provider {
+        None | Some(super::CLAUDE) => crate::settings::get(|s| s.claude_off),
+        Some(id) => lock(&PROVIDERS).get(id).is_some_and(|info| info.off),
+    }
+}
+
+/// The first model a provider plugin that's on and ready offers, qualified:
+/// what a new thread runs on when the one it would have used, and Claude
+/// Code, are off.
+pub fn first_model_on(cx: &App) -> Option<String> {
+    providers(cx)
+        .into_iter()
+        .filter(|(_, info)| !info.off && info.available)
+        .find_map(|(id, info)| info.models.first().map(|m| format!("{id}:{}", m.value)))
+}
+
 /// A provider plugin's model, by its qualified value.
 pub fn model(value: &str) -> Option<ModelInfo> {
     let (id, bare) = value.split_once(':')?;

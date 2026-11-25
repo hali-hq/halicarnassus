@@ -479,6 +479,12 @@ pub struct ProviderInfo {
     /// ([`AgentEvent::UserEcho`]), so a message sent mid-turn joins the
     /// transcript where the agent took it in.
     pub echoes: bool,
+    /// The user turned it off: it offers no models then, and doesn't count
+    /// as one of the providers that are on.
+    pub off: bool,
+    /// Whether its CLI (or server) is there, when it knows, even while it's
+    /// off: onboarding offers to turn on the ones that are. `None`: not known.
+    pub installed: Option<bool>,
 }
 
 /// How a provider plugin is asked to start a thread's agent (`agent.start`).
