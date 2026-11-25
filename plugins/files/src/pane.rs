@@ -19,6 +19,7 @@ use hal_sdk::{
 };
 
 use crate::git::{self, Mark, Worktree};
+use crate::listing::{self, Listed};
 use crate::{
     CHANGES, Dir, Job, LAYOUTS, MAX_FILES, MAX_MATCHES, PANEL, ROW_H, Row, TREE_KEYS, empty_state,
     file_url, fingerprint, flatten, folder_gone, gone_state, list_dir, menu_box, menu_heading,
@@ -93,9 +94,17 @@ pub struct Shared {
     pub last_thread: Option<String>,
     /// Threads' folders, and when they were asked for.
     cwds: BTreeMap<String, (String, u64)>,
+    /// The listing worker failed: list here from now on.
+    pub worker_failed: bool,
 }
 
 impl Shared {
+    /// List folders in the worker (see `listing`): only once reading is
+    /// allowed, since a worker can't ask for it, and while it works.
+    pub fn use_worker(&self) -> bool {
+        !self.worker_failed && host::capability("read-files") == CapabilityState::Allowed
+    }
+
     /// What a new pane opens on, or one following shows: what the workspace
     /// you're in is about (`workspace::here`), never another workspace's
     /// thread. A layout without workspaces doesn't say: then the thread you
@@ -262,6 +271,9 @@ pub struct Pane {
     pub worktrees_stale: bool,
     /// The folder shown doesn't exist anymore.
     gone: bool,
+    /// The last listing asked of the worker (see `listing`): older answers
+    /// are dropped.
+    list_seq: u64,
 }
 
 impl Pane {
@@ -515,14 +527,15 @@ impl Pane {
         self.fetches = self.fetches.saturating_add(1);
         // The index keeps listing a folder for a while after it's removed (a
         // worktree cleaned up after merging), so look for it, unless the
-        // pane follows the thread you're in.
-        if !(self.saved.follow && self.saved.pinned.is_none())
-            && self.listed
-            && host::read_folder(&root).is_err()
-            && folder_gone(&root)
-        {
-            self.gone = true;
-            return;
+        // pane follows the thread you're in. The worker's listing says so
+        // off the main thread; else read it here.
+        if !(self.saved.follow && self.saved.pinned.is_none()) && self.listed {
+            if sh.use_worker() {
+                self.relist = true;
+            } else if host::read_folder(&root).is_err() && folder_gone(&root) {
+                self.gone = true;
+                return;
+            }
         }
         let files = host::search_files(&root, "", MAX_FILES);
         let fingerprint = fingerprint(&files);
@@ -556,14 +569,18 @@ impl Pane {
         }
         let empty = BTreeSet::new();
         let expanded = self.saved.expanded.get(&root).unwrap_or(&empty);
-        match list_dir(&root, "", expanded, sh.show_ignored) {
-            Ok(tree) => {
-                if !self.listed || tree != self.tree {
-                    self.tree = tree;
-                    self.listed = true;
-                    self.rows_dirty = true;
-                }
+        // Off the main thread when we may read files: the answer comes back
+        // as a `worker-message` (see `listing`).
+        if sh.use_worker() {
+            self.list_seq += 1;
+            let request =
+                listing::request(&self.key, self.list_seq, &root, expanded, sh.show_ignored);
+            if worker::post(listing::WORKER, &request).is_ok() {
+                return;
             }
+        }
+        match list_dir(&root, "", expanded, sh.show_ignored) {
+            Ok(tree) => self.take_tree(tree),
             Err(_) => {
                 match host::capability("read-files") {
                     CapabilityState::Waiting | CapabilityState::Unasked => sh.waiting = true,
@@ -571,12 +588,44 @@ impl Pane {
                     CapabilityState::Allowed => self.gone = folder_gone(&root),
                     CapabilityState::Unavailable => {}
                 }
-                if self.listed {
-                    self.listed = false;
-                    self.tree = Dir::build(&self.files);
-                    self.rows_dirty = true;
-                }
+                self.lose_tree();
             }
+        }
+    }
+
+    /// The worker's listing is back: show it, if it's the latest one asked
+    /// for the folder shown.
+    pub fn listed(&mut self, answer: listing::Answer) {
+        if answer.seq != self.list_seq || self.root.as_deref() != Some(answer.root.as_str()) {
+            return;
+        }
+        match answer.listed {
+            Listed::Tree(tree) => self.take_tree(tree),
+            Listed::Failed => {
+                self.gone = false;
+                self.lose_tree();
+            }
+            Listed::Gone => {
+                self.gone = true;
+                self.lose_tree();
+            }
+        }
+    }
+
+    fn take_tree(&mut self, tree: Dir) {
+        if !self.listed || tree != self.tree {
+            self.tree = tree;
+            self.listed = true;
+            self.rows_dirty = true;
+        }
+    }
+
+    /// The folder couldn't be listed: back to the index's tree.
+    fn lose_tree(&mut self) {
+        if self.listed {
+            self.listed = false;
+            self.tree = Dir::build(&self.files);
+            self.rows_dirty = true;
         }
     }
 

@@ -14,6 +14,7 @@
 //!   ↵ imports (or opens one imported already), ⇥ switches app. Every key
 //!   can be rebound in Settings.
 
+mod background;
 mod sources;
 mod time;
 mod transcript;
@@ -105,13 +106,31 @@ struct Import {
     open_after: Option<(String, String)>,
     /// Why the last import couldn't start.
     error: Option<String>,
+
+    // The worker (see `background`).
+    /// It failed: work here from now on.
+    worker_failed: bool,
+    /// Offers it was asked to load and hasn't delivered yet.
+    worker_loads: Vec<String>,
 }
 
 impl Import {
     // ---- The importer ----------------------------------------------------------------
 
+    /// Read files in the worker: once reading is allowed (a worker can't
+    /// ask), and while it works.
+    fn use_worker(&self) -> bool {
+        !self.worker_failed && host::capability("read-files") == CapabilityState::Allowed
+    }
+
     fn list(&mut self) -> Result<(), String> {
         let places = Places::find();
+        if self.use_worker() && worker::post(background::WORKER, &background::scan(&places)).is_ok()
+        {
+            self.retry_scan = false;
+            self.start_t3(&places);
+            return Ok(());
+        }
         if let Err(err) = self.scanner.start(&places) {
             self.retry_scan = true;
             return Err(err);
@@ -163,6 +182,12 @@ impl Import {
     fn t3_done(&mut self) {
         let json = Output::new(T3_PROCESS).read_string();
         process::forget(T3_PROCESS);
+        if self.use_worker() {
+            self.scanner.t3_running = false;
+            if worker::post(background::WORKER, &background::t3(&json)).is_ok() {
+                return;
+            }
+        }
         self.scanner.t3_rows(&json);
         self.scanner.step(0);
         self.offer();
@@ -184,6 +209,15 @@ impl Import {
     }
 
     fn load(&mut self, id: String) -> Result<(), String> {
+        if self.use_worker() {
+            if self.worker_loads.contains(&id) {
+                return Ok(());
+            }
+            if worker::post(background::WORKER, &background::load(&id)).is_ok() {
+                self.worker_loads.push(id);
+                return Ok(());
+            }
+        }
         let session = self
             .scanner
             .session(&id)
@@ -211,7 +245,8 @@ impl Import {
                     return;
                 }
                 if let Some(loading) = self.loads.pop_front() {
-                    let conversation = self.conversation(loading.session, loading.reader);
+                    let conversation =
+                        Self::conversation(&self.scanner, loading.session, loading.reader);
                     if let Err(err) =
                         import::deliver(&loading.id, conversation.as_ref().map_err(Clone::clone))
                     {
@@ -232,10 +267,56 @@ impl Import {
         }
     }
 
-    /// A transcript, read, as the conversation to deliver.
-    fn conversation(&self, session: Session, reader: Reader) -> Result<Conversation, String> {
+    /// What the worker sent back: offers and conversations pass to the host
+    /// as they came (see `background`).
+    fn worker_answered(&mut self, message: &str) {
+        match background::Answer::parse(message) {
+            Some(background::Answer::Offers(json, done)) => {
+                let complete = done && !self.scanner.t3_running;
+                if let Err(err) = host::import_offer(json, complete) {
+                    host::log(&format!("[import] offer: {err}"));
+                }
+            }
+            Some(background::Answer::Blocked(err)) => {
+                host::log(&format!("[import] listing: {err}"));
+                self.retry_scan = true;
+            }
+            Some(background::Answer::Deliver(id, conversation)) => {
+                self.worker_loads.retain(|l| l != id);
+                if let Err(err) = host::import_deliver(id, conversation) {
+                    host::log(&format!("[import] deliver {id}: {err}"));
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// The worker failed: carry on here. The imports it had fail (the
+    /// next try reads here), and the listing starts over here, since what
+    /// the worker found went with it.
+    fn worker_failed(&mut self, error: &str) {
+        host::log(&format!("[import] the worker failed: {error}"));
+        self.worker_failed = true;
+        for id in std::mem::take(&mut self.worker_loads) {
+            let err = format!("Reading it failed ({error}). Try again.");
+            if let Err(err) = import::deliver(&id, Err(err)) {
+                host::log(&format!("[import] deliver {id}: {err}"));
+            }
+        }
+        if let Err(err) = self.list() {
+            host::log(&format!("[import] listing: {err}"));
+        }
+    }
+
+    /// A transcript, read, as the conversation to deliver (here, or in the
+    /// worker).
+    fn conversation(
+        scanner: &Scanner,
+        session: Session,
+        reader: Reader,
+    ) -> Result<Conversation, String> {
         let read = reader.finish();
-        let record = self.scanner.records.get(&session.id);
+        let record = scanner.records.get(&session.id);
         if session.cwd.is_empty() {
             return Err("The transcript doesn't say which folder it ran in.".into());
         }
@@ -795,6 +876,12 @@ impl Plugin for Import {
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
             HostEvent::ProcessExited((id, _)) if id == T3_PROCESS => self.t3_done(),
+            HostEvent::WorkerMessage((name, message)) if name == background::WORKER => {
+                self.worker_answered(&message);
+            }
+            HostEvent::WorkerError((name, error)) if name == background::WORKER => {
+                self.worker_failed(&error);
+            }
             // The user answered a capability question: look again.
             HostEvent::PluginsChanged if self.retry_scan => {
                 if let Err(err) = self.list() {
@@ -845,4 +932,4 @@ impl Plugin for Import {
     }
 }
 
-export_plugin!(Import);
+export_plugin!(Import, worker: background::Background);
