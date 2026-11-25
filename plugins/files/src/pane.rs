@@ -282,6 +282,9 @@ pub struct Pane {
     listing_since: Option<u64>,
     /// Asked to list again while one was out: list once it's back.
     list_again: bool,
+    /// The worker couldn't list the folder (macOS keeps it private, say):
+    /// polls while the host indexes don't ask again, only a change does.
+    list_failed: bool,
 }
 
 impl Pane {
@@ -420,6 +423,7 @@ impl Pane {
         if root != self.root {
             let first = self.root.is_none() && self.files.is_empty();
             self.root = root;
+            self.list_failed = false;
             self.files.clear();
             self.fingerprint = 0;
             self.tree = Dir::default();
@@ -562,7 +566,10 @@ impl Pane {
             self.files = files;
             self.rows_dirty = true;
         }
-        if changed || !self.listed || self.relist {
+        if changed || asked || self.relist {
+            self.list_failed = false;
+        }
+        if changed || (!self.listed && !self.list_failed) || self.relist {
             self.relist = false;
             self.list_tree(sh);
         }
@@ -626,9 +633,13 @@ impl Pane {
             return;
         }
         match answer.listed {
-            Listed::Tree(tree) => self.take_tree(tree),
+            Listed::Tree(tree) => {
+                self.list_failed = false;
+                self.take_tree(tree);
+            }
             Listed::Failed => {
                 self.gone = false;
+                self.list_failed = true;
                 self.lose_tree();
             }
             Listed::Gone => {
