@@ -41,7 +41,7 @@ const KEYS: [(&str, &str, &[&str]); 12] = [
     ("rename", "Sidebar: Rename the thread", &["r"]),
     ("fork", "Sidebar: Fork the thread", &["f"]),
     ("move", "Sidebar: Move the thread to another project", &["m"]),
-    ("archive", "Sidebar: Archive the thread (on a project: remove it)", &["backspace", "delete"]),
+    ("archive", "Sidebar: Archive the thread or project", &["backspace", "delete"]),
     ("leave", "Sidebar: Back to the active thread", &["escape"]),
 ];
 
@@ -93,7 +93,7 @@ struct Sidebar {
 /// A project header's right-click menu.
 struct ProjectMenu {
     path: String,
-    /// "Remove from sidebar" was chosen: it asks before archiving the
+    /// "Archive project" was chosen: it asks before archiving the
     /// project's threads.
     confirm: bool,
 }
@@ -1484,9 +1484,9 @@ fn row_menu(thread: &ThreadSummary) -> El {
         .child(item("Archive", "", action("archive", id)))
 }
 
-/// Right-click on a project's header: a new thread there, or take it out
-/// of the sidebar. `confirm`: removing was chosen, so it says what that
-/// does (its threads are archived, running ones stop) and asks.
+/// Right-click on a project's header: a new thread there, or archive the
+/// project (its threads, and it leaves the list). `confirm`: archiving was
+/// chosen, so it says what that does (running threads stop) and asks.
 fn project_menu(project: &Project, confirm: bool, threads: &[ThreadSummary]) -> El {
     let path = &project.path;
     let menu = overlay(OverlayAnchor::BelowLeft)
@@ -1505,7 +1505,7 @@ fn project_menu(project: &Project, confirm: bool, threads: &[ThreadSummary]) -> 
         return menu
             .child(menu_item("New thread", "", action("new-in", path)))
             .child(div().h(1.).my(4.).bg("border"))
-            .child(menu_item("Remove from sidebar", "", action("remove-project", path)));
+            .child(menu_item("Archive project", "", action("remove-project", path)));
     }
     let count = project.threads.len();
     let running = threads
@@ -1523,7 +1523,7 @@ fn project_menu(project: &Project, confirm: bool, threads: &[ThreadSummary]) -> 
             .gap(6.)
             .px(10.)
             .py(6.)
-            .child(div().text_sm().text_color("text").child(format!("Remove {}?", project.name)))
+            .child(div().text_sm().text_color("text").child(format!("Archive {}?", project.name)))
             .child(div().text_xs().text_color("text-muted").child(note))
             .child(
                 div()
@@ -1532,7 +1532,7 @@ fn project_menu(project: &Project, confirm: bool, threads: &[ThreadSummary]) -> 
                     .justify_end()
                     .child(small_button("Cancel", "text-muted", "close-project-menu".to_owned()))
                     .child(small_button(
-                        "Remove",
+                        "Archive",
                         "danger",
                         action("remove-project-confirmed", path),
                     )),
