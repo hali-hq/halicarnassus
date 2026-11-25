@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795570359,
+      "by": "Paulius Imbrasas",
+      "text": "Done, merged f171e4c (branch worktree-git-panels-on-files-changed, commit 95e0a70). A Changes pane has the host index its checkout (search_files) and scans again on files-changed (settled by SETTLE_MS as before); STALE_SECS, the stale timer and scanned_at are gone (plugins/changes/src/lib.rs, pane.rs). Measured with Changes and Git history open on a test repo: 18 git runs and 52 epochs per 40 s idle before, 0 and 28 after; an outside edit shows within seconds. A pane on a folder the host can't watch (home, /) no longer refreshes on its own.",
+      "thread": "Pick up T-n1kp"
+    }
+  ],
   "created": 1795542258,
   "description": "The Changes panel (`plugins/changes`) asks `git` again for every checkout on screen once its scan is 10 s old (`STALE_SECS`), so changes made outside a thread show up. Since T-kzmu the host says `files-changed(root)` when files in an indexed folder change or its repository's state moves (commit, checkout, staging, branch moving). Listen to that instead (the checkout's folder must be indexed: `search_files` on it, as Files does) and drop the 10 s rescan, keeping the edit-driven settle timer if still useful. Measure idle epochs and `git` runs before and after with Changes open.",
   "id": "T-80xj",
@@ -8,7 +15,7 @@
   ],
   "priority": 3,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Changes panel: refresh on files-changed, not a 10 s rescan",
-  "updated": 1795542258
+  "updated": 1795570359
 }
