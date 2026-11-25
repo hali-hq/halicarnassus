@@ -2234,6 +2234,17 @@ impl PluginView {
         }
     }
 
+    /// Whether the plugin is showing a drag as it goes (`watch-drags`, or a
+    /// reference over a target it draws, `watch-reference-drops`): its
+    /// nodes glide meanwhile.
+    fn drag_shown(&self, cx: &App) -> bool {
+        following(&self.plugin, cx).is_some()
+            || cx
+                .try_global::<HoveredReferences>()
+                .and_then(|h| h.0.as_ref())
+                .is_some_and(|h| h.plugin == self.plugin)
+    }
+
     /// Whether a split's divider is drawn lit (see `hovered_dividers`).
     fn divider_lit(&self, split: &str, ix: usize) -> bool {
         let is = |(s, i): &(String, usize)| s == split && *i == ix;
@@ -2609,7 +2620,7 @@ impl Render for PluginView {
             .map(|r| r.glide_nodes(&self.plugin).to_vec())
             .unwrap_or_default();
         self.gliding = !self.glide_prefixes.is_empty()
-            && glide::may_glide(&self.plugin, following(&self.plugin, cx).is_some(), cx);
+            && glide::may_glide(&self.plugin, self.drag_shown(cx), cx);
         glide::prune(&self.glides, self.gliding);
         self.selection.borrow_mut().begin_frame();
         let backdrops_before = std::mem::take(&mut self.backdrops);
@@ -3268,6 +3279,18 @@ fn dragged_node(cx: &App) -> Option<(&str, &str)> {
         .then_some((plugin.as_str(), payload.as_str()))
 }
 
+/// Esc: give up the node drag under way, if there's one. Nothing gets the
+/// drop; GPUI lets go of the drag's ghost, so whoever followed it hears it
+/// ended (`watch-drags`, `watch-reference-drops`). Returns whether it did.
+pub(super) fn cancel_drag(window: &mut Window, cx: &mut App) -> bool {
+    if dragged_node(cx).is_none() {
+        return false;
+    }
+    cx.set_global(DraggedNode(None));
+    cx.set_global(DropState::default());
+    cx.stop_active_drag(window)
+}
+
 /// Whether `plugin`'s node with the drag action `payload` is being dragged.
 fn is_dragged(plugin: &str, payload: &str, cx: &App) -> bool {
     dragged_node(cx) == Some((plugin, payload))
@@ -3404,8 +3427,16 @@ impl HoveredReference {
             return;
         }
         let left = before.map(|h| (h.view_id, h.view.clone(), h.action.clone()));
+        // Gone from the plugin's targets: its nodes glide back, or to where
+        // the drop put them.
+        let ended = before
+            .map(|h| h.plugin.clone())
+            .filter(|p| now.as_ref().is_none_or(|n| n.plugin != *p));
         let entered = now.as_ref().map(|h| (h.view_id, h.view.clone(), h.action.clone()));
         cx.set_global(HoveredReferences(now));
+        if let Some(plugin) = ended {
+            glide::drag_ended(plugin, cx);
+        }
         if let Some((id, view, action)) = left
             && entered.as_ref().is_none_or(|(now_id, ..)| *now_id != id)
         {

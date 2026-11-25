@@ -31,8 +31,10 @@ pub const DRAG_PREFIXES: [&str; 2] = ["pane:", "tab:"];
 /// over a tab strip or header, moves or goes (`watch-reference-drops`).
 pub const REF_HOVER: &str = "tile-ref-hover";
 
-/// The drop targets that show the tab a dragged reference would become.
-pub const REF_DRAWN: [&str; 1] = ["tab-strip"];
+/// The drop targets that show what a dragged reference would become: a
+/// tab (a strip or header), or a pane (the rest of one, where the panes
+/// make room for it).
+pub const REF_DRAWN: [&str; 2] = ["tab-strip", "tile-drop"];
 
 /// The glass over a dragged pane's new place.
 pub(super) const DRAG_GLASS: &str = "tile-drag-glass";
@@ -65,6 +67,44 @@ pub(super) enum Source {
     Pane(u32),
     /// Tab `ix` of a pane, by itself.
     Tab(u32, usize),
+    /// Something dragged in from elsewhere (a thread from the sidebar):
+    /// `Tiling::ref_hover` says what.
+    Reference,
+}
+
+/// A reference dragged in from elsewhere, over one of our panes.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RefHover {
+    pub(super) reference: String,
+    pub(super) over: RefOver,
+}
+
+/// Where on a pane a reference dragged in is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum RefOver {
+    /// Its tab strip or header: it would become a tab.
+    Strip(u32),
+    /// The rest of it: a pane of its own beside it, or (the centre) shown
+    /// in it.
+    Pane(u32, DropEdge),
+}
+
+impl RefHover {
+    /// What the host says is dragged over which of our targets
+    /// (`hovered_reference`), if it's one of the panes'.
+    pub(super) fn from_host(hover: ReferenceHover) -> Option<Self> {
+        let pane = |prefix: &str| hover.over.strip_prefix(prefix)?.parse().ok();
+        let over = match pane("tab-strip:") {
+            Some(id) => RefOver::Strip(id),
+            None => RefOver::Pane(pane("tile-drop:")?, hover.edge),
+        };
+        Some(RefHover { reference: hover.reference, over })
+    }
+
+    /// Whether it shows where it would go by moving the panes.
+    pub(super) fn previews(hover: Option<&Self>) -> bool {
+        hover.is_some_and(|h| matches!(h.over, RefOver::Pane(..)))
+    }
 }
 
 /// Where what's dragged would land.
@@ -95,6 +135,34 @@ pub(super) fn split_of(edge: DropEdge) -> Option<(Axis, bool)> {
         DropEdge::Right => Some((Axis::Horizontal, false)),
         DropEdge::Top => Some((Axis::Vertical, true)),
         DropEdge::Bottom => Some((Axis::Vertical, false)),
+    }
+}
+
+/// `reference` dropped on pane `target`'s `edge`, in `tree`: a pane of its
+/// own beside it, or (the centre) shown in it. The sidebar shows nothing
+/// else. Returns the pane it's in, or none if nothing changes.
+pub(super) fn put_reference(
+    tree: &mut Tile,
+    next_id: &mut u32,
+    reference: &str,
+    target: u32,
+    edge: DropEdge,
+) -> Option<u32> {
+    let pane = tree.pane(target)?;
+    match split_of(edge) {
+        None => {
+            if pane.show == SIDEBAR || pane.show == reference {
+                return None;
+            }
+            tree.pane_mut(target)?.navigate(reference);
+            Some(target)
+        }
+        Some((axis, before)) => {
+            let new = Pane::new(*next_id, reference);
+            *next_id += 1;
+            let id = new.id;
+            tree.insert(target, new, axis, before, next_id).then_some(id)
+        }
     }
 }
 
@@ -143,17 +211,44 @@ impl Tiling {
         }
         let next = state.and_then(|state| self.mouse_drag(&state));
         if next.is_some() && self.drag.is_none() {
-            // Glass over its new place, rimmed like ⌘P's ghost.
-            host::backdrop_blur(
-                DRAG_GLASS,
-                Some(&BackdropSpec {
-                    radius: GHOST_RADIUS,
-                    rim: Some(faded("accent", 0.7)),
-                    ..Default::default()
-                }),
-            );
+            Self::show_drag_glass();
         }
         std::mem::replace(&mut self.drag, next) != next
+    }
+
+    /// A reference dragged in from elsewhere came over one of our panes,
+    /// moved, or went (`hover`, from `host::hovered_reference`).
+    pub(super) fn follow_reference(&mut self, hover: Option<RefHover>) {
+        if hover.is_some() && self.ref_hover.is_none() {
+            self.drop_ghost();
+        }
+        if RefHover::previews(hover.as_ref()) && !RefHover::previews(self.ref_hover.as_ref()) {
+            Self::show_drag_glass();
+        }
+        self.ref_hover = hover;
+    }
+
+    /// Glass over a dragged pane's new place, rimmed like ⌘P's ghost.
+    fn show_drag_glass() {
+        host::backdrop_blur(
+            DRAG_GLASS,
+            Some(&BackdropSpec {
+                radius: GHOST_RADIUS,
+                rim: Some(faded("accent", 0.7)),
+                ..Default::default()
+            }),
+        );
+    }
+
+    /// The drag the panes show: a pane or tab of ours, or a reference
+    /// dragged in over the body of a pane.
+    pub(super) fn shown_drag(&self) -> Option<MouseDrag> {
+        self.drag.or_else(|| match self.ref_hover.as_ref()?.over {
+            RefOver::Pane(target, edge) => {
+                Some(MouseDrag { source: Source::Reference, over: Over::Pane(target, edge) })
+            }
+            RefOver::Strip(_) => None,
+        })
     }
 
     /// `state` as a drag in this tree, if it's one that can move anything:
@@ -185,7 +280,7 @@ impl Tiling {
             }
             (_, Some((target, edge))) => Over::Pane(target, edge),
             // A tab over a strip, or nothing: where it is.
-            (Source::Tab(..), None) => Over::Home,
+            (Source::Tab(..) | Source::Reference, None) => Over::Home,
             // A pane over another target of ours (a workspace's tab): out
             // of this layout.
             (Source::Pane(_), None) if state.over.is_some() => Over::Nothing,
@@ -208,7 +303,7 @@ impl Tiling {
     /// out from `root` each time, the way the drop would do it
     /// ([`Tiling::drop_pane`], [`move_tab_out`]).
     pub(super) fn dragged(&self) -> Option<Dragged> {
-        let MouseDrag { source, over } = self.drag?;
+        let MouseDrag { source, over } = self.shown_drag()?;
         let home = Dragged { tree: self.root.clone(), glass: None };
         let (target, edge) = match over {
             Over::Home => {
@@ -216,14 +311,14 @@ impl Tiling {
                 // (a strip shows where in it it would go).
                 let glass = match source {
                     Source::Pane(pane) => Some(pane),
-                    Source::Tab(..) => None,
+                    Source::Tab(..) | Source::Reference => None,
                 };
                 return Some(Dragged { glass, ..home });
             }
             Over::Nothing => {
                 return match source {
                     Source::Pane(pane) => Some(Dragged { tree: self.lifted(pane)?, glass: None }),
-                    Source::Tab(..) => Some(home),
+                    Source::Tab(..) | Source::Reference => Some(home),
                 };
             }
             Over::Pane(target, edge) => (target, edge),
@@ -237,6 +332,13 @@ impl Tiling {
                     Some(pane) => Dragged { tree, glass: Some(pane) },
                     None => home,
                 });
+            }
+            // As `drop_reference` would put it; nothing to show where
+            // nothing would change (the sidebar's centre).
+            Source::Reference => {
+                let reference = &self.ref_hover.as_ref()?.reference;
+                let pane = put_reference(&mut tree, &mut next_id, reference, target, edge)?;
+                return Some(Dragged { tree, glass: Some(pane) });
             }
             Source::Pane(pane) => pane,
         };
@@ -312,16 +414,18 @@ impl Tiling {
     /// there would add a tab (rather than bring one forward). The pane draws
     /// it as that tab.
     pub(super) fn incoming_tab(&self, pane: &Pane) -> Option<&str> {
-        let (over, reference) = self.ref_hover.as_ref()?;
-        (*over == pane.id && reference != SIDEBAR && pane.tab_showing(reference).is_none())
-            .then_some(reference.as_str())
+        let RefHover { reference, over } = self.ref_hover.as_ref()?;
+        (*over == RefOver::Strip(pane.id)
+            && reference != SIDEBAR
+            && pane.tab_showing(reference).is_none())
+        .then_some(reference.as_str())
     }
 
     /// The tab of `pane` that already shows the reference dragged over it:
     /// dropping brings it forward.
     pub(super) fn landing_tab(&self, pane: &Pane) -> Option<usize> {
-        let (over, reference) = self.ref_hover.as_ref()?;
-        (*over == pane.id).then(|| pane.tab_showing(reference))?
+        let RefHover { reference, over } = self.ref_hover.as_ref()?;
+        (*over == RefOver::Strip(pane.id)).then(|| pane.tab_showing(reference))?
     }
 
     /// The drop zones over the layout while something's dragged: one per
@@ -333,13 +437,14 @@ impl Tiling {
         let (pane, lifted) = match source {
             Source::Pane(pane) => (pane, self.lifted(pane)?),
             Source::Tab(pane, _) => (pane, self.root.clone()),
+            Source::Reference => return Some(self.reference_zones(&self.root, titlebar)),
         };
         let (_, [x0, y0, x1, y1]) = self.root.rects().into_iter().find(|(id, _)| *id == pane)?;
         // A pane's home is where it was; a tab's, its strip (the pane's
         // island gap and frame, then the strip).
         let home = |row: El| match source {
             Source::Pane(_) => row.h_frac(y1 - y0),
-            Source::Tab(..) => {
+            Source::Tab(..) | Source::Reference => {
                 let strip = if titlebar && y0 <= 0. { TITLEBAR_H } else { TAB_STRIP_H };
                 row.h(ISLAND_GAP / 2. + 1. + strip)
             }
@@ -351,6 +456,55 @@ impl Tiling {
                 .child(div().flex_none().w_frac(x1 - x0).h_full().drop_target(HOME_DROP)),
         );
         Some(div().size_full().relative().child(Self::drop_zones(&lifted)).child(home))
+    }
+
+    /// The zones while a reference dragged in shows where it would go: one
+    /// per pane of `tile` as they are, each taking it as the pane would
+    /// (its header, where it becomes a tab; the rest, where it splits the
+    /// pane or replaces what it shows). The panes' own targets are off
+    /// meanwhile, as they move. `top`: the tile is in the layout's top row,
+    /// and that's the window's title bar.
+    fn reference_zones(&self, tile: &Tile, top: bool) -> El {
+        match tile {
+            Tile::Pane(pane) => {
+                let id = pane.id;
+                let strip = match top {
+                    true => TITLEBAR_H,
+                    false => TAB_STRIP_H,
+                };
+                // The strip and the header under it, or the header alone
+                // (as tall as the title bar in the top row).
+                let header = match (pane.tab_count() > 1, top) {
+                    (true, _) => strip + PANE_HEADER_H,
+                    (false, true) => TITLEBAR_H,
+                    (false, false) => PANE_HEADER_H,
+                };
+                // Inset as the pane is, then its frame.
+                div().size_full().p(ISLAND_GAP / 2.).child(
+                    div()
+                        .size_full()
+                        .relative()
+                        .reference_drop_target(action("tile-drop", id))
+                        .child(
+                            div()
+                                .absolute()
+                                .top(0.)
+                                .left(0.)
+                                .w_full()
+                                .h(header + 1.)
+                                .reference_drop_target(action("tab-strip", id)),
+                        ),
+                )
+            }
+            Tile::Split { id, axis, sizes, children } => {
+                split(format!("tile-ref-zones-{id}"), *axis, sizes.clone())
+                    .min_size(MIN_PANE)
+                    .children(children.iter().enumerate().map(|(ix, child)| {
+                        let top = top && (*axis == Axis::Horizontal || ix == 0);
+                        self.reference_zones(child, top)
+                    }))
+            }
+        }
     }
 
     /// One zone per pane of `tile`, laid out like the panes.

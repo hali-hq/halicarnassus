@@ -473,9 +473,10 @@ pub struct Tiling {
     /// `drag`). Not saved.
     drag: Option<MouseDrag>,
     /// A reference dragged in from elsewhere (a thread from the sidebar)
-    /// over a pane's tab strip or header: (the pane, the reference). The
-    /// pane shows the tab it would become. Not saved.
-    ref_hover: Option<(u32, String)>,
+    /// over a pane: over its strip or header the pane shows the tab it would
+    /// become; over the rest, the panes show where it would go (see
+    /// `drag`). Not saved.
+    ref_hover: Option<RefHover>,
 }
 
 struct Added {

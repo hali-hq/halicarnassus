@@ -241,3 +241,35 @@ fn while_something_is_dragged_the_panes_take_no_drops_of_their_own() {
     // A tab still lands in a strip.
     assert_eq!(drops(Some(Source::Tab(11, 0))), 3);
 }
+
+#[test]
+fn a_thread_dragged_in_previews_where_it_would_go() {
+    let mut t = Tiling::default();
+    *t.root.pane_mut(3).unwrap() = conv(3);
+    let over = |t: &mut Tiling, target, edge| {
+        t.ref_hover =
+            Some(RefHover { reference: "thread:b".into(), over: RefOver::Pane(target, edge) });
+    };
+    // An edge: a new pane beside it, under glass, as the drop would put it.
+    over(&mut t, 3, DropEdge::Right);
+    let dragged = t.dragged().expect("a preview");
+    let glass = dragged.glass.expect("glass");
+    assert_eq!(dragged.tree.pane(glass).unwrap().show, "thread:b");
+    let mut order = Vec::new();
+    dragged.tree.pane_ids(&mut order);
+    assert_eq!(order, vec![2, 3, glass], "right of the pane it's over");
+    assert_eq!(ids(&t), vec![2, 3], "only a preview");
+    // The centre: the pane shows it, under glass.
+    over(&mut t, 3, DropEdge::Center);
+    let dragged = t.dragged().expect("a preview");
+    assert_eq!((dragged.glass, dragged.tree.pane(3).unwrap().show.as_str()), (Some(3), "thread:b"));
+    // The sidebar's centre, or a pane showing it already: nothing to show.
+    over(&mut t, 2, DropEdge::Center);
+    assert!(t.dragged().is_none());
+    t.ref_hover =
+        Some(RefHover { reference: "thread:t3".into(), over: RefOver::Pane(3, DropEdge::Center) });
+    assert!(t.dragged().is_none());
+    // Over a header it becomes a tab instead: the panes stay put.
+    t.ref_hover = Some(RefHover { reference: "thread:b".into(), over: RefOver::Strip(3) });
+    assert!(t.dragged().is_none());
+}
