@@ -97,17 +97,13 @@ fn watch(mut ping: futures::channel::mpsc::Sender<()>) {
     }
 }
 
-/// Sample this process into a new report, and drop the oldest ones.
-fn report(quiet: Duration) {
-    let Some(dir) = crate::log::disk_path().parent().map(Path::to_path_buf) else {
-        return;
-    };
+/// Where a new report called `<prefix>-<time>.<ext>` goes: beside `app.log`
+/// (made if need be). `None`, logged, if the folder can't be made.
+pub fn report_path(prefix: &str, ext: &str) -> Option<PathBuf> {
+    let dir = crate::log::disk_path().parent().map(Path::to_path_buf)?;
     if let Err(err) = std::fs::create_dir_all(&dir) {
-        log!(
-            "[stall] the main thread hasn't answered for {} s; couldn't save a sample: {err}",
-            quiet.as_secs()
-        );
-        return;
+        log!("[{prefix}] couldn't make {} for a report: {err}", dir.display());
+        return None;
     }
     // "2026-11-24 14:07:33.123" → "2026-11-24-140733": sorts by time.
     let stamp: String = crate::log::clock(crate::log::now_ms(), true)
@@ -116,7 +112,14 @@ fn report(quiet: Duration) {
         .filter(|c| *c != ':')
         .map(|c| if c == ' ' { '-' } else { c })
         .collect();
-    let path = dir.join(format!("stall-{stamp}.txt"));
+    Some(dir.join(format!("{prefix}-{stamp}.{ext}")))
+}
+
+/// Sample this process into a new report, and drop the oldest ones.
+fn report(quiet: Duration) {
+    let Some(path) = report_path("stall", "txt") else {
+        return;
+    };
     log!(
         "[stall] the main thread hasn't answered for {} s: sampling it to {}",
         quiet.as_secs(),
@@ -134,11 +137,18 @@ fn report(quiet: Duration) {
         Ok(status) => log!("[stall] sample failed ({status})"),
         Err(err) => log!("[stall] couldn't run sample: {err}"),
     }
-    prune(&dir);
+    prune(&path);
 }
 
-/// Keep the newest [`KEEP`] reports in `dir`.
-fn prune(dir: &Path) {
+/// Keep the newest [`KEEP`] reports like `newest` (same folder, prefix and
+/// extension).
+pub fn prune(newest: &Path) {
+    let (Some(dir), Some(name)) = (newest.parent(), newest.file_name().and_then(|n| n.to_str()))
+    else {
+        return;
+    };
+    let prefix = name.split('-').next().unwrap_or_default();
+    let ext = newest.extension().and_then(|e| e.to_str()).unwrap_or_default();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -146,9 +156,10 @@ fn prune(dir: &Path) {
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("stall-") && n.ends_with(".txt"))
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('-'))
+                    && n.ends_with(&format!(".{ext}"))
+            })
         })
         .collect();
     // The names sort by time.
@@ -157,7 +168,7 @@ fn prune(dir: &Path) {
     for old in &reports[..excess] {
         // It stays, and the next report tries again.
         if let Err(err) = std::fs::remove_file(old) {
-            log!("[stall] couldn't remove the old report {}: {err}", old.display());
+            log!("[{prefix}] couldn't remove the old report {}: {err}", old.display());
         }
     }
 }

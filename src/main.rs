@@ -13,6 +13,7 @@ mod background;
 mod claude;
 mod data_folder;
 mod dev;
+mod frames;
 mod git;
 mod handoff;
 mod highlight;
@@ -135,6 +136,7 @@ fn main() {
         if focus {
             cx.activate(true);
         }
+        frames::start(window.into(), cx);
         dev::install(window, cx);
         updater::start(cx);
     });

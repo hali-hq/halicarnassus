@@ -24,6 +24,8 @@
 //!   `HAL_APPROVE_AT`, `HAL_INTERRUPT_AT` and `HAL_EXPAND_TOOLS_AT` start over,
 //!   counted from the restart (see `ONE_SHOT_HOOKS` in `handoff.rs`)
 //! - `HAL_EXIT_AFTER="20"`             quit after N seconds
+//! - `HAL_FRAMES_TEST_AT="25"`         act as if the window had stopped drawing then: the
+//!   frame watchdog (`frames`) saves its report and restarts drawing
 //! - `HAL_STALL_AT="25"`               block the main thread for 10 seconds then, as a
 //!   frozen app would: the stall watchdog (`stall`) saves a sample of it
 //! - `HAL_FLOAT=1`                     open the window in the screen's bottom right corner,
@@ -204,6 +206,9 @@ pub fn install(window: WindowHandle<Root>, cx: &mut App) {
     if let Some(secs) = env_secs("HAL_STALL_AT") {
         timeline.push((secs, Step::Stall));
     }
+    if let Some(secs) = env_secs("HAL_FRAMES_TEST_AT") {
+        timeline.push((secs, Step::FramesTest));
+    }
     if timeline.is_empty() {
         return;
     }
@@ -238,6 +243,7 @@ enum Step {
     Restart,
     Exit,
     Stall,
+    FramesTest,
 }
 
 fn run_step(step: Step, window: WindowHandle<Root>, cx: &mut AsyncApp) {
@@ -282,6 +288,7 @@ fn run_step(step: Step, window: WindowHandle<Root>, cx: &mut AsyncApp) {
         Step::Exit => cx.update(|cx| cx.quit()),
         // On the main thread, on purpose: what the watchdog is for.
         Step::Stall => std::thread::sleep(Duration::from_secs(10)),
+        Step::FramesTest => cx.update(|cx| crate::frames::test(window.into(), cx)),
     }
 }
 
