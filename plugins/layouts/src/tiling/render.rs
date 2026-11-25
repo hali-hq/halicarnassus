@@ -567,7 +567,7 @@ impl Tiling {
         // after it. What the header holds stays mounted under it, unseen.
         let title = match self.incoming_tab(pane).filter(|_| pane.tab_count() < 2) {
             Some(show) => {
-                let shown = !pane.show.is_empty() && !is_launcher(&pane.show);
+                let shown = is_place(&pane.show);
                 let current = pane.shown_name().map_or_else(|| cx.title(&pane.show), str::to_owned);
                 div().flex_1().min_w_0().flex_row().relative().child(title.opacity(0.)).child(
                     div().absolute().inset(0.).child(

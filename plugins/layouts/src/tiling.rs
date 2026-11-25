@@ -233,6 +233,12 @@ impl Pane {
     }
 
     /// The tab showing `reference`, if one does.
+    /// Whether the sidebar is in it, in front or in a tab: it takes no other
+    /// tabs.
+    pub(super) fn holds_sidebar(&self) -> bool {
+        self.tab_showing(SIDEBAR).is_some()
+    }
+
     pub(super) fn tab_showing(&self, reference: &str) -> Option<usize> {
         self.tab_shows().iter().position(|s| *s == reference)
     }

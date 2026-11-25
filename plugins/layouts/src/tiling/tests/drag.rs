@@ -259,16 +259,29 @@ fn a_thread_dragged_in_previews_where_it_would_go() {
     dragged.tree.pane_ids(&mut order);
     assert_eq!(order, vec![2, 3, glass], "right of the pane it's over");
     assert_eq!(ids(&t), vec![2, 3], "only a preview");
-    // The centre: the pane shows it, under glass.
-    over(&mut t, 3, DropEdge::Center);
-    let dragged = t.dragged().expect("a preview");
-    assert_eq!((dragged.glass, dragged.tree.pane(3).unwrap().show.as_str()), (Some(3), "thread:b"));
-    // The sidebar's centre, or a pane showing it already: nothing to show.
-    over(&mut t, 2, DropEdge::Center);
+    // The centre becomes a tab, as over the header (`from_host` says so):
+    // the panes stay put.
+    let hover = |over: &str, edge| {
+        RefHover::from_host(ReferenceHover {
+            reference: "thread:b".into(),
+            over: over.into(),
+            edge,
+        })
+    };
+    let centre = hover("tile-drop:3", DropEdge::Center).unwrap();
+    assert_eq!(centre.over, RefOver::Strip(3));
+    assert_eq!(
+        hover("tile-drop:3", DropEdge::Left).unwrap().over,
+        RefOver::Pane(3, DropEdge::Left)
+    );
+    assert_eq!(hover("tab-strip:3", DropEdge::Bottom).unwrap().over, RefOver::Strip(3));
+    t.ref_hover = Some(centre);
     assert!(t.dragged().is_none());
-    t.ref_hover =
-        Some(RefHover { reference: "thread:t3".into(), over: RefOver::Pane(3, DropEdge::Center) });
-    assert!(t.dragged().is_none());
+    assert_eq!(t.incoming_tab(t.root.pane(3).unwrap()), Some("thread:b"));
+    // The sidebar takes no tab.
+    t.ref_hover = Some(RefHover { reference: "thread:b".into(), over: RefOver::Strip(2) });
+    assert_eq!(t.incoming_tab(t.root.pane(2).unwrap()), None);
+    assert!(!t.put_dropped(2, "thread:b", None));
     // Over a header it becomes a tab instead: the panes stay put.
     t.ref_hover = Some(RefHover { reference: "thread:b".into(), over: RefOver::Strip(3) });
     assert!(t.dragged().is_none());

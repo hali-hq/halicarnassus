@@ -88,10 +88,9 @@ pub(super) struct RefHover {
 /// Where on a pane a reference dragged in is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum RefOver {
-    /// Its tab strip or header: it would become a tab.
+    /// Its tab strip, header or centre: it would become a tab.
     Strip(u32),
-    /// The rest of it: a pane of its own beside it, or (the centre) shown
-    /// in it.
+    /// One of its edges: a pane of its own beside it.
     Pane(u32, DropEdge),
 }
 
@@ -100,9 +99,12 @@ impl RefHover {
     /// (`hovered_reference`), if it's one of the panes'.
     pub(super) fn from_host(hover: ReferenceHover) -> Option<Self> {
         let pane = |prefix: &str| hover.over.strip_prefix(prefix)?.parse().ok();
-        let over = match pane("tab-strip:") {
-            Some(id) => RefOver::Strip(id),
-            None => RefOver::Pane(pane("tile-drop:")?, hover.edge),
+        // A pane's centre takes it as a tab, as its header does: only its
+        // edges split it.
+        let over = match (pane("tab-strip:"), hover.edge) {
+            (Some(id), _) => RefOver::Strip(id),
+            (None, DropEdge::Center) => RefOver::Strip(pane("tile-drop:")?),
+            (None, edge) => RefOver::Pane(pane("tile-drop:")?, edge),
         };
         Some(RefHover { reference: hover.reference, over })
     }
@@ -145,8 +147,8 @@ pub(super) fn split_of(edge: DropEdge) -> Option<(Axis, bool)> {
 }
 
 /// `reference` dropped on pane `target`'s `edge`, in `tree`: a pane of its
-/// own beside it, or (the centre) shown in it. The sidebar shows nothing
-/// else. Returns the pane it's in, or none if nothing changes.
+/// own beside it. Returns that pane, or none for the centre (a tab, see
+/// [`Tiling::put_dropped`]) or a pane that's gone.
 pub(super) fn put_reference(
     tree: &mut Tile,
     next_id: &mut u32,
@@ -154,22 +156,12 @@ pub(super) fn put_reference(
     target: u32,
     edge: DropEdge,
 ) -> Option<u32> {
-    let pane = tree.pane(target)?;
-    match split_of(edge) {
-        None => {
-            if pane.show == SIDEBAR || pane.show == reference {
-                return None;
-            }
-            tree.pane_mut(target)?.navigate(reference);
-            Some(target)
-        }
-        Some((axis, before)) => {
-            let new = Pane::new(*next_id, reference);
-            *next_id += 1;
-            let id = new.id;
-            tree.insert(target, new, axis, before, next_id).then_some(id)
-        }
-    }
+    let (axis, before) = split_of(edge)?;
+    tree.pane(target)?;
+    let new = Pane::new(*next_id, reference);
+    *next_id += 1;
+    let id = new.id;
+    tree.insert(target, new, axis, before, next_id).then_some(id)
 }
 
 /// Tab `ix` of pane `from` dropped on pane `target`'s `edge`, in `tree`: a
@@ -339,8 +331,7 @@ impl Tiling {
                     None => home,
                 });
             }
-            // As `drop_reference` would put it; nothing to show where
-            // nothing would change (the sidebar's centre).
+            // As `drop_reference` would put it.
             Source::Reference => {
                 let reference = &self.ref_hover.as_ref()?.reference;
                 let pane = put_reference(&mut tree, &mut next_id, reference, target, edge)?;
@@ -423,6 +414,7 @@ impl Tiling {
         let RefHover { reference, over } = self.ref_hover.as_ref()?;
         (*over == RefOver::Strip(pane.id)
             && reference != SIDEBAR
+            && !pane.holds_sidebar()
             && pane.tab_showing(reference).is_none())
         .then_some(reference.as_str())
     }
