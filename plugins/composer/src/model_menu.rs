@@ -192,11 +192,11 @@ impl Composer {
         };
 
         menu_frame("model-menu")
-            .w(280.)
+            .w(320.)
             .gap(4.)
             .child(
                 div().px(6.).py(4.).text_sm().child(
-                    text_input(filter_id(thread), "Find a model…")
+                    text_input(filter_id(thread), "Find a model · ←→ effort")
                         .max_lines(1)
                         .intercept(&["up", "down", "left", "right", "enter", "escape"]),
                 ),
@@ -219,8 +219,8 @@ fn effort_row(info: &ThreadInfo, models: &[ModelInfo]) -> El {
     if levels.is_empty() {
         return row.text_color("text-muted").child("No effort levels for this model");
     }
-    row.child(text("Effort").text_color("text-faint").flex_none().mr(2.))
-        .children(levels.iter().map(|level| {
+    row.child(text("Effort").text_color("text-faint").flex_none().mr(2.)).children(
+        levels.iter().map(|level| {
             let selected = effort.as_deref() == Some(level.as_str());
             div()
                 .px(6.)
@@ -231,9 +231,8 @@ fn effort_row(info: &ThreadInfo, models: &[ModelInfo]) -> El {
                 .when(!selected, |d| d.text_color("text-muted").hover(|s| s.bg("surface-hover")))
                 .on_click(action("effort", level))
                 .child(effort_label(level))
-        }))
-        .child(div().flex_1())
-        .child(text("←→").text_color("text-faint").flex_none())
+        }),
+    )
 }
 
 #[cfg(test)]

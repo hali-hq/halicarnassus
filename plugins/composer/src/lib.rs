@@ -2189,7 +2189,8 @@ fn menu_trigger(
         .on_click(format!("menu:{which}:{thread}"))
         .child(icon(icon_name).size(14.).text_color(color).flex_none())
         .when(!label.is_empty(), |d| d.child(text(label).nowrap().truncate().min_w_0()))
-        .when_some(suffix, |d, s| d.child(text(s).nowrap().flex_none()))
+        // Closer to the label than the gap: one name ("Opus 5.5 · High").
+        .when_some(suffix, |d, s| d.child(text(s).nowrap().flex_none().ml(-2.)))
         .child(icon("chevron-down").size(12.).text_color("text-faint").flex_none())
         .when(is_open, |d| d.child(panel))
 }
