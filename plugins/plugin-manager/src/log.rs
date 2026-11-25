@@ -40,6 +40,17 @@ fn log_of(view: &ViewInfo) -> Option<Option<String>> {
     Some(id.and_then(|id| id.strip_prefix("log/").map(str::to_owned)))
 }
 
+/// The key in [`Logs::shown`] of the log a pane's or view's `reference`
+/// shows: `panel:hal.plugins/log` is the app's, like `hal.plugins:log`.
+fn shown_key(reference: &str) -> Option<String> {
+    let r = Ref::parse(reference)?;
+    if r.id_of(Ref::PANEL) == Some(format!("{ID}/{PANEL}").as_str()) {
+        return Some(self::reference(None));
+    }
+    let id = r.id_of(ID)?;
+    (id == "log" || id.starts_with("log/")).then(|| Ref::new(ID, id).as_string())
+}
+
 #[derive(Default)]
 pub struct Logs {
     /// What each open log has, by reference.
@@ -77,6 +88,8 @@ impl Logs {
             self.publish();
         }
         if self.ticking.is_none() {
+            // Back on screen (polling stops while no log is): catch up first.
+            self.fetch();
             self.arm();
         }
         let shown = &self.shown[&key];
@@ -223,25 +236,30 @@ impl Logs {
     }
 
     /// Ask every open log for its new lines; keep asking while any is on
-    /// screen. `token`: the timer's (one an earlier instance armed is dropped).
+    /// screen. Logs in background tabs keep their lines but aren't asked
+    /// until they're drawn again. `token`: the timer's (one an earlier
+    /// instance armed is dropped).
     pub fn tick(&mut self, token: &str) {
         if self.ticking.as_deref() != Some(token) {
             return;
         }
         self.ticking = None;
-        let views = host::views();
-        let offscreen = host::offscreen();
+        let on_screen: Vec<String> = host::views()
+            .iter()
+            .filter(|v| v.plugin == ID)
+            .filter_map(|v| shown_key(&v.reference))
+            .collect();
+        let offscreen: Vec<String> =
+            host::offscreen().iter().filter_map(|r| shown_key(r)).collect();
         let before = self.shown.len();
-        self.shown.retain(|reference, _| {
-            views.iter().any(|v| v.reference == *reference) || offscreen.contains(reference)
-        });
+        self.shown.retain(|key, _| on_screen.contains(key) || offscreen.contains(key));
         if self.shown.len() != before {
             self.publish();
         }
         if self.fetch() {
             host::request_render();
         }
-        if !self.shown.is_empty() {
+        if !on_screen.is_empty() {
             self.arm();
         }
     }
@@ -428,5 +446,18 @@ mod tests {
         let mut logs = Logs::default();
         logs.tick("log-tick:1f");
         assert!(logs.ticking.is_none());
+    }
+
+    #[test]
+    fn panes_and_views_map_to_the_logs_they_show() {
+        assert_eq!(shown_key("panel:hal.plugins/log").as_deref(), Some("hal.plugins:log"));
+        assert_eq!(shown_key("hal.plugins:log").as_deref(), Some("hal.plugins:log"));
+        assert_eq!(
+            shown_key("hal.plugins:log/hal.files").as_deref(),
+            Some("hal.plugins:log/hal.files")
+        );
+        assert_eq!(shown_key("panel:hal.plugins/plugins"), None);
+        assert_eq!(shown_key("hal.plugins:plugins"), None);
+        assert_eq!(shown_key("thread:abc"), None);
     }
 }
