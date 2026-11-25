@@ -351,6 +351,7 @@ mod tests {
             keys: None,
             plugin_name: String::new(),
             on,
+            keywords: Vec::new(),
         }
     }
 

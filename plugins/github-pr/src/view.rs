@@ -4,7 +4,7 @@
 use hal_sdk::*;
 
 use crate::{
-    Ask, Loaded, Patch, PrState, Tab,
+    Loaded, Patch, PrState, Tab,
     gh::{
         CheckState, DiffLine, Event, FileChange, InlineComment, Key, LineKind, Mergeable, Pr,
         State, Verdict,
@@ -19,10 +19,6 @@ const FILES_W: f32 = 320.;
 const PAD: f32 = 16.;
 
 type Keys = [(&'static str, Vec<String>)];
-
-pub fn ask_input(view: u64) -> String {
-    format!("which-{view}")
-}
 
 pub fn files_list(name: &str) -> String {
     format!("files:{name}")
@@ -47,58 +43,6 @@ fn loading(what: &str) -> El {
         .gap(8.)
         .child(spinner())
         .child(text(what.to_owned()).text_sm().text_color("text-muted"))
-}
-
-// ---- Asking which ------------------------------------------------------------------
-
-pub fn ask(view: u64, ask: &Ask, showing: Option<&str>) -> El {
-    let hint = match &ask.folder {
-        Some(folder) => format!("A URL, owner/repo#123, or a number or branch of {folder}."),
-        None => "A URL or owner/repo#123.".to_owned(),
-    };
-    let field = div()
-        .flex_row()
-        .items_center()
-        .gap(8.)
-        .px(10.)
-        .py(6.)
-        .rounded(8.)
-        .bg("surface")
-        .border_1()
-        .border_color("border-strong")
-        .child(icon("git-branch").size(14.).text_color("text-faint"))
-        .child(
-            div().flex_1().min_w_0().text_sm().child(
-                text_input(ask_input(view), "Which pull request?")
-                    .max_lines(1)
-                    .intercept(&["enter", "escape"]),
-            ),
-        );
-    div()
-        .size_full()
-        .flex_col()
-        .gap(10.)
-        .p(20.)
-        .max_w(640.)
-        .child(text("Open a pull request").text_base().semibold())
-        .child(field)
-        .child(text(hint).text_xs().text_color("text-faint"))
-        .when(ask.resolving, |d| {
-            d.child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(8.)
-                    .child(spinner())
-                    .child(text("Asking GitHub…").text_xs().text_color("text-muted")),
-            )
-        })
-        .when_some(ask.error.as_deref(), |d, error| {
-            d.child(sel_text(error.to_owned()).text_xs().text_color("danger"))
-        })
-        .when_some(showing, |d, pr| {
-            d.child(text(format!("Esc goes back to {pr}.")).text_xs().text_color("text-faint"))
-        })
 }
 
 // ---- The pull request -----------------------------------------------------------

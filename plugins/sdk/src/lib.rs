@@ -280,6 +280,7 @@ pub fn manifest(id: &str, name: &str) -> ManifestBuilder {
         app_wide: false,
         keys: Vec::new(),
         fences: Vec::new(),
+        links: Vec::new(),
     })
 }
 
@@ -389,7 +390,19 @@ impl ManifestBuilder {
             name: name.into(),
             title: title.into(),
             keys: keys.map(Into::into),
+            keywords: Vec::new(),
         });
+        self
+    }
+    /// More words to find your command `name` by in ⌘K, beside its title:
+    /// what people call it (`&["github", "pr"]`). Declare the command first.
+    pub fn command_keywords(mut self, name: &str, keywords: &[&str]) -> Self {
+        match self.0.commands.iter_mut().find(|c| c.name == name) {
+            Some(command) => command.keywords.extend(keywords.iter().map(|k| (*k).to_owned())),
+            None => crate::host::log(&format!(
+                "command_keywords: no command \"{name}\" declared before it; declare the command first"
+            )),
+        }
         self
     }
     /// Override a theme token, e.g. `.theme("accent", 0x7dd3fcff)`. To change
@@ -440,6 +453,15 @@ impl ManifestBuilder {
     /// props `{"lang", "source"}`, once the block is closed.
     pub fn fence(mut self, language: &str, panel: &str) -> Self {
         self.0.fences.push(FenceInfo { language: language.into(), panel: panel.into() });
+        self
+    }
+    /// Show web links matching `pattern` yourself, as `<kind>:<link>` for
+    /// your viewer of `kind`, instead of the app's browser: e.g.
+    /// `.link("https://github.com/*/*/pull/*", "my.plugin")`. `*` is one
+    /// path segment; the link may go on past the pattern with `/`, `?` or
+    /// `#`. ⌘- and ⌥-clicks still go to the default browser.
+    pub fn link(mut self, pattern: &str, kind: &str) -> Self {
+        self.0.links.push(LinkInfo { pattern: pattern.into(), kind: kind.into() });
         self
     }
     /// For a plugin in a project's `.halicarnassus/plugins/`: work in every
@@ -507,8 +529,24 @@ impl Default for SendOptions {
     }
 }
 
+/// `CommandRef { id: …, title: …, ..Default::default() }`: no keys, plugin
+/// name or keywords, not an on/off command. For tests and fakes; the host
+/// lists the real ones (`host::commands`).
+impl Default for CommandRef {
+    fn default() -> Self {
+        CommandRef {
+            id: String::new(),
+            title: String::new(),
+            keys: None,
+            plugin_name: String::new(),
+            on: None,
+            keywords: Vec::new(),
+        }
+    }
+}
+
 /// `CatalogEntry { reference: …, title: …, ..Default::default() }`: no icon,
-/// detail or status, not busy.
+/// detail, status or keywords, not busy.
 impl Default for CatalogEntry {
     fn default() -> Self {
         CatalogEntry {
@@ -518,6 +556,7 @@ impl Default for CatalogEntry {
             detail: None,
             busy: false,
             status: None,
+            keywords: Vec::new(),
         }
     }
 }

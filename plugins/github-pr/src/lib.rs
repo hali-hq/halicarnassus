@@ -4,21 +4,33 @@
 //! commits, comments and reviews, newest first; Code its changed files,
 //! and the diff of the file picked there.
 //!
-//! *Pull request* (⌥⌘P, ⌘K, or a new pane's launcher `hal.github-pr:new`)
-//! opens the pull request of the branch checked out in the workspace you're
-//! in, or asks which one to open (a URL, `owner/repo#123`, or a number or
-//! branch of that checkout). `/` in a pull request asks for another. Claude
-//! opens one with `hal call github-pr open <which>`.
+//! *GitHub pull request* (⌥⌘P, ⌘K, or a new pane's launcher
+//! `hal.github-pr:new`) opens the pull request of the branch checked out in
+//! the workspace you're in, and shows the list of pull requests while `gh`
+//! looks, or if there's none ([`list`]: yours, those waiting on your
+//! review, a repository's; a box there opens one by URL, `owner/repo#123`,
+//! number or branch). `/` in a pull request shows the list. Claude opens one
+//! with `hal call github-pr open <which>`. Links to pull requests on
+//! github.com open here too (`manifest.links`).
 //!
 //! GitHub's `gh` CLI does the talking, run as the user, so the plugin needs
 //! the "process" capability (see [`gh`] for what it asks). A pull request
-//! is read when it's shown, then every minute while it's on screen, every
-//! 15 s while checks run; `r` reads it now. Nothing is read while it's
-//! hidden: the timer only asks for a render, and only a drawn view reads.
-//! Changed files are read when the Code tab is first shown, and again when
-//! the head commit moves; a file's patch when it's picked.
+//! is read when it's shown. While an open one is on screen, `gh event
+//! listen` follows it, and it's read again a moment after GitHub says it
+//! changed: a review, a push, a state change, a conflict, a check suite
+//! finishing ([`gh::EVENTS`]), or the stream (re)attaching, which may have
+//! missed some. GitHub sends no event for comments, labels or reviewers
+//! asked for, so a pull request is also read when its pane gets the keyboard
+//! (if it's [`FOCUS_STALE_SECS`] old), and `r` reads it now. Where `gh` can't
+//! listen (an older `gh`, events not enabled for the account, GitHub
+//! Enterprise), it's read every minute instead, every 15 s while checks
+//! run. Nothing is read or followed while it's hidden: the listener stops
+//! when no pane shows it, the timer only asks for a render, and only a
+//! drawn view reads. Changed files are read when the Code tab is first
+//! shown, and again when the head commit moves; a file's patch when it's
+//! picked.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
@@ -28,7 +40,10 @@ use hal_sdk::{
 };
 
 mod gh;
+mod list;
 mod view;
+
+use list::{Ask, List};
 
 use gh::{DiffLine, FileChange, Key, Pr};
 
@@ -39,10 +54,24 @@ const PANE: &str = "pr";
 /// request, or asks which to show.
 const LAUNCHER: &str = "new";
 /// The command's title and the launcher's, so ⌘K lists them as one row.
-const TITLE: &str = "Pull request";
-/// How often a pull request on screen is read again, and while checks run.
+const TITLE: &str = "GitHub pull request";
+/// What the pane and its command are found by in ⌘K and a new pane's picker.
+const KEYWORDS: [&str; 5] = ["github", "pr", "pull request", "review", "gh"];
+/// GitHub pull request links, which open here instead of in the browser.
+const LINKS: &str = "https://github.com/*/*/pull/*";
+/// How often a pull request on screen is read again where `gh` can't listen
+/// for its events, and while checks run.
 const REFRESH_SECS: u64 = 60;
 const REFRESH_RUNNING_SECS: u64 = 15;
+/// How long after an event the pull request is read, so a burst of them
+/// (check suites finishing together) costs one read.
+const SETTLE_MS: u32 = 1500;
+/// A pane getting the keyboard reads its pull request if it was read longer
+/// ago than this: GitHub sends no event for comments.
+const FOCUS_STALE_SECS: u64 = 30;
+/// A listener that exits sooner than this after starting, however it exits,
+/// isn't started again: it would loop.
+const LISTEN_MIN_SECS: u64 = 10;
 /// A read of the pull request that hasn't answered in this long is given up.
 const GIVE_UP_SECS: u64 = 60;
 /// Lines of one file's diff shown at most.
@@ -50,13 +79,14 @@ const MAX_DIFF_LINES: usize = 20_000;
 
 /// Keys taken while a pull request view has the keyboard: (name, title,
 /// defaults). The arrows are left to scroll the view.
-const KEYS: [(&str, &str, &[&str]); 13] = [
-    ("summary", "Pull request: Summary tab", &["1"]),
-    ("timeline", "Pull request: Timeline tab", &["2"]),
-    ("code", "Pull request: Code tab", &["3"]),
-    ("next-file", "Pull request: Next changed file", &["j", "]"]),
-    ("prev-file", "Pull request: Previous changed file", &["k", "["]),
-    ("show-file", "Pull request: Show the file's diff", &["enter", "l"]),
+const KEYS: [(&str, &str, &[&str]); 14] = [
+    ("summary", "Pull request: Summary tab (in the list: Mine)", &["1"]),
+    ("timeline", "Pull request: Timeline tab (in the list: Review requested)", &["2"]),
+    ("code", "Pull request: Code tab (in the list: Open)", &["3"]),
+    ("next-file", "Pull request: Next changed file (in the list: next one)", &["j", "]"]),
+    ("prev-file", "Pull request: Previous changed file (in the list: previous one)", &["k", "["]),
+    ("show-file", "Pull request: Show the file's diff (in the list: open it)", &["enter", "l"]),
+    ("scope", "Pull requests: Pick the repository the list shows", &["s"]),
     ("back", "Pull request: Back to the changed files", &["h", "backspace"]),
     ("checks", "Pull request: Show or hide the checks", &["c"]),
     ("description", "Pull request: Fold or unfold the description", &["d"]),
@@ -138,6 +168,22 @@ struct PrState {
     /// Bumped when the pull request read differs, so the timeline's rows
     /// are drawn again.
     timeline_rev: u64,
+    /// `gh event listen` following it while it's on screen.
+    listener: Option<Listener>,
+    /// `gh` couldn't listen for its events: it's read on a timer instead.
+    no_events: bool,
+    /// An event said it changed: read it once the burst settles.
+    stale: bool,
+}
+
+/// A `gh event listen` process following a pull request.
+struct Listener {
+    id: String,
+    lines: process::Lines,
+    /// When it started (Unix seconds).
+    started: u64,
+    /// It has said it's listening (and says so again when it reconnects).
+    attached: bool,
 }
 
 impl PrState {
@@ -149,16 +195,6 @@ impl PrState {
     }
 }
 
-/// A view asking which pull request to show: the launcher, or `/`.
-#[derive(Default)]
-struct Ask {
-    /// `gh` is looking for the one asked for (or the branch's).
-    resolving: bool,
-    error: Option<String>,
-    /// The folder numbers and branches are looked up in.
-    folder: Option<String>,
-}
-
 enum Job {
     Pr(String),
     /// The files of a pull request, for its files' generation.
@@ -166,8 +202,13 @@ enum Job {
     /// A file's patch: the pull request, its files' generation, the path.
     Patch(String, u64, String),
     /// Find a pull request's URL; show it in this view (by its id and what
-    /// it shows), or open it where the layout likes.
-    Resolve(Option<(u64, String)>),
+    /// it shows), or open it where the layout likes. `true`: the branch's
+    /// (the launcher looking), which may well have none.
+    Resolve(Option<(u64, String)>, bool),
+    /// A list's search.
+    List(String),
+    /// Which repository a checkout is.
+    Repo,
 }
 
 #[derive(Default)]
@@ -178,7 +219,7 @@ struct Prs {
     next: u64,
     /// A diff's rev → (pull request, path).
     revs: HashMap<u64, (String, String)>,
-    /// Views asking which pull request to show.
+    /// Views showing the list of pull requests (the launcher, or `/`).
     asks: HashMap<u64, Ask>,
     /// Running programs waits for the user to allow it.
     waiting: bool,
@@ -189,8 +230,29 @@ struct Prs {
     focus_next: Option<String>,
     /// The pending render tick: (token, when it fires in Unix seconds).
     ticking: Option<(String, u64)>,
+    /// The pending settle timer's token, after an event.
+    settling: Option<String>,
     /// What the catalog lists now.
     published: Option<Vec<(String, String)>>,
+    /// Views showing a pull request by its link that were asked once to
+    /// show it by its name instead.
+    redirected: HashSet<u64>,
+    /// Lists, by their search.
+    lists: HashMap<String, List>,
+    /// The repository lists search (`None`: all of GitHub), and those the
+    /// picker offers.
+    scope: Option<String>,
+    scopes: Vec<String>,
+    /// Checkouts whose repository `gh` was asked for (it goes in `scopes`).
+    repo_folders: HashSet<String>,
+}
+
+/// The pull requests `references` show (by name or by link).
+fn shown_names<'a>(references: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
+    references
+        .into_iter()
+        .filter_map(|r| Ref::parse(r)?.id_of(ID).and_then(Key::parse).map(|k| k.to_string()))
+        .collect()
 }
 
 impl Plugin for Prs {
@@ -199,7 +261,9 @@ impl Plugin for Prs {
             .description("A GitHub pull request in a pane: its summary, timeline, checks and changed files")
             .panel(PANE, TITLE)
             .viewer(ID, PANE)
+            .link(LINKS, ID)
             .command("open", TITLE, Some("alt-cmd-p"))
+            .command_keywords("open", &KEYWORDS)
             .capability("process")
             .skill(
                 "github-pr",
@@ -213,6 +277,7 @@ impl Plugin for Prs {
     }
 
     fn init(&mut self, previous: Option<String>) {
+        self.load_scope();
         // The tab each pull request showed, kept over a reload.
         if let Some(json::Value::Object(tabs)) = previous.as_deref().and_then(json::Value::parse) {
             for (name, tab) in tabs {
@@ -255,9 +320,9 @@ impl Plugin for Prs {
         if shows == LAUNCHER && !self.asks.contains_key(&view.id) {
             self.launch(view);
         }
-        if let Some(ask) = self.asks.get(&view.id) {
-            let pr = (shows != LAUNCHER).then_some(shows.as_str());
-            return view::ask(view.id, ask, pr);
+        if self.asks.contains_key(&view.id) {
+            let pr = (shows != LAUNCHER).then(|| shows.clone());
+            return self.render_list(view, pr.as_deref());
         }
         let Some(key) = Key::parse(&shows) else {
             return view::message(
@@ -266,6 +331,15 @@ impl Plugin for Prs {
             );
         };
         let name = key.to_string();
+        if shows != name && self.redirected.insert(view.id) {
+            // A link (`hal.github-pr:https://github.com/…/pull/7/files`): ask
+            // once to show it by its name, so every pane of it is the same
+            // thing. If the layout can't (another pane shows it, another
+            // layout), this view goes on showing it, by the same state.
+            let link = Ref::new(ID, shows.clone()).as_string();
+            let named = Ref::new(ID, name.clone()).as_string();
+            host::call_plugin("hal.layouts", "show-instead", &[link, named]);
+        }
         if self.focus_next.as_ref() == Some(&name) {
             self.focus_next = None;
             host::focus_view_itself(view.id);
@@ -325,6 +399,9 @@ impl Plugin for Prs {
                 if self.ticking.as_ref().is_some_and(|(t, _)| *t == token) {
                     self.ticking = None;
                     host::request_render();
+                } else if self.settling.as_ref() == Some(&token) {
+                    self.settling = None;
+                    self.read_stale();
                 }
             }
             UiEvent::Command(command) if command == "open" => {
@@ -339,13 +416,8 @@ impl Plugin for Prs {
             UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),
             UiEvent::InputKey((input, key)) => {
                 let Some(view) = view else { return };
-                if input.id != view::ask_input(view.id) {
-                    return;
-                }
-                match key.as_str() {
-                    "enter" => self.ask_for(view, input.text.trim()),
-                    "escape" => self.stop_asking(view),
-                    _ => {}
+                if input.id == list::input_id(view.id) {
+                    self.list_input_key(view, &key, &input.text);
                 }
             }
             _ => {}
@@ -354,13 +426,20 @@ impl Plugin for Prs {
 
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
+            HostEvent::ProcessOutput((id, _)) => self.heard(&id),
+            HostEvent::ProcessExited((id, code)) if id.starts_with(LISTEN_PREFIX) => {
+                self.stopped_listening(&id, code);
+            }
             HostEvent::ProcessExited((id, code)) => self.finished(&id, code),
+            HostEvent::FocusChanged(Some(view)) => self.focused(view),
             HostEvent::PluginsChanged if self.waiting => {
                 // The user answered whether we may run programs: try again.
                 self.waiting = false;
                 for st in self.prs.values_mut() {
                     st.fetched = 0;
+                    st.no_events = false;
                 }
+                self.repo_folders.clear();
                 self.asks.clear();
                 host::request_render();
             }
@@ -381,10 +460,10 @@ impl Plugin for Prs {
                     return Err(NOT_A_PR.into());
                 }
                 if let Some(key) = which.and_then(Key::parse) {
-                    self.open(&key);
+                    self.open(&key, false);
                     return Ok(format!("Showing {key}."));
                 }
-                self.spawn(gh::resolve_args(which), &caller.cwd, Job::Resolve(None))?;
+                self.spawn(gh::resolve_args(which), &caller.cwd, Job::Resolve(None, false))?;
                 Ok(match which {
                     Some(w) => format!(
                         "Looking up pull request {w} in {}; it opens once found.",
@@ -400,6 +479,9 @@ impl Plugin for Prs {
         }
     }
 }
+
+/// Listener processes' ids start with this (other `gh` runs are `gh-…`).
+const LISTEN_PREFIX: &str = "listen-";
 
 const NOT_A_PR: &str =
     "That isn't a pull request: give a URL, owner/repo#123, or a number or branch.";
@@ -471,6 +553,17 @@ impl Prs {
         if self.waiting {
             return;
         }
+        if !st.no_events && st.pr.as_ref().is_none_or(|pr| pr.state.is_open()) {
+            // GitHub says when it changes: no timer.
+            if st.listener.is_none() {
+                self.listen(key);
+            }
+            if self.prs.get(&name).is_some_and(|st| st.fetched == 0) {
+                self.fetch(key);
+                self.tick_at(now + GIVE_UP_SECS);
+            }
+            return;
+        }
         let running = st.pr.as_ref().is_some_and(|pr| pr.check_counts().0 > 0);
         let every = if running { REFRESH_RUNNING_SECS } else { REFRESH_SECS };
         let due = st.fetched + every;
@@ -481,6 +574,144 @@ impl Prs {
             }
         } else {
             self.tick_at(due);
+        }
+    }
+
+    /// Follow a pull request's events with `gh event listen`.
+    fn listen(&mut self, key: &Key) {
+        let name = key.to_string();
+        self.next += 1;
+        let id = format!("{LISTEN_PREFIX}{}", self.next);
+        // Not through `gh::quiet`: its status lines (stderr, merged into the
+        // output) say when it's attached.
+        match Spawn::new(gh::listen_args(key)).start(&id) {
+            Ok(()) => {
+                if let Some(st) = self.prs.get_mut(&name) {
+                    let lines = process::Lines::from_offset(&id, 0);
+                    st.listener =
+                        Some(Listener { id, lines, started: host::now(), attached: false });
+                }
+            }
+            Err(_)
+                if matches!(
+                    host::capability("process"),
+                    CapabilityState::Waiting | CapabilityState::Unasked
+                ) =>
+            {
+                // The user's answer (`PluginsChanged`) renders, which listens.
+                self.waiting = true;
+            }
+            Err(err) => {
+                host::log(&format!("can't follow {name}'s events, reading it on a timer: {err}"));
+                if let Some(st) = self.prs.get_mut(&name) {
+                    st.no_events = true;
+                }
+            }
+        }
+    }
+
+    /// A listener said something: an event, or that it's (re)attached.
+    fn heard(&mut self, id: &str) {
+        let mut any = false;
+        for st in self.prs.values_mut() {
+            let Some(listener) = st.listener.as_mut().filter(|l| l.id == id) else { continue };
+            for line in listener.lines.read() {
+                if line.starts_with(gh::EVENT_LINE) {
+                    st.stale = true;
+                } else if line.starts_with(gh::LISTENING) {
+                    // Events from before aren't sent. On the first attach, a
+                    // read that ended after the listener started covers them;
+                    // on a reconnect, some may have been lost.
+                    let covered = !listener.attached && st.fetched >= listener.started;
+                    listener.attached = true;
+                    st.stale |= !covered && st.reading.is_none();
+                }
+            }
+            any |= st.stale;
+        }
+        if any {
+            self.settle();
+        }
+    }
+
+    /// Read what events said changed, once they settle.
+    fn settle(&mut self) {
+        if self.settling.is_none() {
+            let token = timer_token("settle");
+            host::set_timer(SETTLE_MS, &token);
+            self.settling = Some(token);
+        }
+    }
+
+    /// The settle timer: read the pull requests events said changed (those
+    /// being read already are read again when that ends).
+    fn read_stale(&mut self) {
+        let shown = shown_names(host::views().iter().map(|v| v.reference.as_str()));
+        let due: Vec<String> = self
+            .prs
+            .iter()
+            .filter(|(name, st)| st.stale && st.reading.is_none() && shown.contains(*name))
+            .map(|(name, _)| name.clone())
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        for name in due {
+            let Some(key) = Key::parse(&name) else { continue };
+            if let Some(st) = self.prs.get_mut(&name) {
+                st.stale = false;
+            }
+            self.fetch(&key);
+        }
+        self.tick_at(host::now() + GIVE_UP_SECS);
+    }
+
+    /// A listener stopped. Killed (hidden, or a reload): nothing to do. Failed
+    /// (an older `gh` without `event`, events not enabled for the account,
+    /// GitHub Enterprise) or gone at once: read that pull request on a timer.
+    fn stopped_listening(&mut self, id: &str, code: Option<i32>) {
+        let mut output = Output::new(id);
+        let out = output.read_string();
+        process::forget(id);
+        let now = host::now();
+        for (name, st) in &mut self.prs {
+            if st.listener.as_ref().is_none_or(|l| l.id != id) {
+                continue;
+            }
+            let Some(listener) = st.listener.take() else { continue };
+            // Our own kills never get here (the listener is taken first), so
+            // a signal is someone else's: `gh` crashing, say. Either way, one
+            // that ends soon after starting would only start again.
+            if code != Some(0) || now < listener.started + LISTEN_MIN_SECS {
+                host::log(&format!(
+                    "stopped following {name}'s events, reading it on a timer: {}",
+                    gh::failure(&out)
+                ));
+                st.no_events = true;
+            }
+            host::request_render();
+        }
+    }
+
+    /// A pane got the keyboard: read its pull request if it's a while since
+    /// (comments send no event).
+    fn focused(&mut self, view: u64) {
+        if self.asks.contains_key(&view) {
+            self.list_focused(view);
+            return;
+        }
+        let Some(shown) = host::views().into_iter().find(|v| v.id == view) else { return };
+        let Some(key) = Ref::parse(&shown.reference).and_then(|r| r.id_of(ID).and_then(Key::parse))
+        else {
+            return;
+        };
+        let now = host::now();
+        let due = self.prs.get(&key.to_string()).is_some_and(|st| {
+            st.reading.is_none() && st.fetched > 0 && now >= st.fetched + FOCUS_STALE_SECS
+        });
+        if due {
+            self.fetch(&key);
+            self.tick_at(now + GIVE_UP_SECS);
         }
     }
 
@@ -566,8 +797,17 @@ impl Prs {
                 // A refresh that changed nothing draws nothing (but the
                 // header's spinner, if the user asked for it).
                 let mut changed = std::mem::take(&mut st.asked);
+                let reread = st.stale;
                 match gh::parse_pr(&out) {
                     Ok(pr) => {
+                        // Merged or closed: nothing more to follow (a
+                        // reopen shows when it's next drawn and read).
+                        if !pr.state.is_open()
+                            && let Some(listener) = st.listener.take()
+                        {
+                            process::kill(&listener.id);
+                            process::forget(&listener.id);
+                        }
                         if st.pr.as_ref().is_some_and(|old| old.head_oid != pr.head_oid) {
                             // New commits: the files and patches read are out of date.
                             st.forget_files();
@@ -586,6 +826,10 @@ impl Prs {
                     }
                 }
                 self.publish();
+                if reread {
+                    // An event came while it was being read.
+                    self.settle();
+                }
                 if !changed {
                     return;
                 }
@@ -631,19 +875,38 @@ impl Prs {
                     self.revs.remove(&old.rev);
                 }
             }
-            Job::Resolve(target) => {
+            Job::List(query) => self.listed(id, &query, &out, ok),
+            Job::Repo => self.repo_found(&out, ok),
+            Job::Resolve(target, branch) => {
                 let key = out.lines().rev().find_map(Key::parse).filter(|_| ok);
                 match (key, target) {
+                    // The branch's, after the user picked or typed another
+                    // meanwhile (or left the list): theirs wins.
+                    (Some(_), Some((view, _)))
+                        if branch
+                            && !self.asks.get(&view).is_some_and(|a| a.looking && !a.resolving) => {
+                    }
                     (Some(key), Some((view, shown))) => {
                         self.asks.remove(&view);
-                        self.show_instead(&shown, &key);
+                        // The keyboard only if it's still in that pane: the
+                        // user may have gone on while gh looked.
+                        let keep = host::focused_view() == Some(view);
+                        self.show_instead(&shown, &key, keep);
                     }
-                    (Some(key), None) => self.open(&key),
+                    // Claude asked (`call`): don't take the user's keyboard.
+                    (Some(key), None) => self.open(&key, false),
+                    // The branch has none: the list is what's wanted.
+                    (None, Some((view, _))) if branch => {
+                        if let Some(ask) = self.asks.get_mut(&view) {
+                            ask.looking = false;
+                            ask.note = Some(fail(&out));
+                        }
+                    }
                     (None, Some((view, _))) => {
                         if let Some(ask) = self.asks.get_mut(&view) {
                             ask.resolving = false;
                             ask.error = Some(fail(&out));
-                            host::focus_input(&view::ask_input(view));
+                            host::focus_input(&list::input_id(view));
                         }
                     }
                     (None, None) => notify_error("Couldn't find the pull request", &fail(&out)),
@@ -659,15 +922,20 @@ impl Prs {
     }
 
     /// Show a pull request where the layout likes, with the keyboard.
-    fn open(&mut self, key: &Key) {
-        self.focus_next = Some(key.to_string());
+    /// Show a pull request where the layout likes; `focus`: with the keyboard.
+    fn open(&mut self, key: &Key, focus: bool) {
+        if focus {
+            self.focus_next = Some(key.to_string());
+        }
         host::open(&Ref::new(ID, key.to_string()).as_string(), Placement::Auto);
         host::request_render();
     }
 
     /// Show a pull request in the pane that shows `shown` now.
-    fn show_instead(&mut self, shown: &str, key: &Key) {
-        self.focus_next = Some(key.to_string());
+    fn show_instead(&mut self, shown: &str, key: &Key, focus: bool) {
+        if focus {
+            self.focus_next = Some(key.to_string());
+        }
         let new = Ref::new(ID, key.to_string()).as_string();
         host::call_plugin("hal.layouts", "show-instead", &[shown.to_owned(), new]);
         host::request_render();
@@ -680,13 +948,14 @@ impl Prs {
         let mut ask = Ask { folder: folder.clone(), ..Ask::default() };
         if let Some(dir) = &folder {
             let shown = Ref::of(view).map(|r| r.as_string()).unwrap_or_default();
-            match self.spawn(gh::resolve_args(None), dir, Job::Resolve(Some((view.id, shown)))) {
-                Ok(_) => ask.resolving = true,
+            let job = Job::Resolve(Some((view.id, shown)), true);
+            match self.spawn(gh::resolve_args(None), dir, job) {
+                Ok(_) => ask.looking = true,
                 Err(err) => ask.error = Some(err),
             }
         }
         self.asks.insert(view.id, ask);
-        host::focus_input(&view::ask_input(view.id));
+        host::focus_input(&list::input_id(view.id));
     }
 
     /// The user typed which pull request to show in `view`.
@@ -701,10 +970,13 @@ impl Prs {
             }
             return;
         }
+        if let Some(ask) = self.asks.get_mut(&view.id) {
+            ask.looking = false;
+        }
         let shown = Ref::of(view).map(|r| r.as_string()).unwrap_or_default();
         if let Some(key) = Key::parse(which) {
             self.asks.remove(&view.id);
-            self.show_instead(&shown, &key);
+            self.show_instead(&shown, &key, true);
             return;
         }
         let Some(ask) = self.asks.get(&view.id) else { return };
@@ -721,7 +993,7 @@ impl Prs {
         let result = self.spawn(
             gh::resolve_args(Some(which)),
             &folder,
-            Job::Resolve(Some((view.id, shown))),
+            Job::Resolve(Some((view.id, shown)), false),
         );
         if let Some(ask) = self.asks.get_mut(&view.id) {
             match result {
@@ -739,20 +1011,32 @@ impl Prs {
         let is_launcher = Ref::of(view).is_some_and(|r| r.id_of(ID) == Some(LAUNCHER));
         if !is_launcher {
             self.asks.remove(&view.id);
-            host::focus_view_itself(view.id);
         }
+        // The list's keys (j/k, 1 2 3, s) work once the view has the keyboard.
+        host::focus_view_itself(view.id);
+        host::request_render();
     }
 
-    /// Stop following pull requests no pane shows any more.
+    /// Stop following pull requests no pane shows any more, and stop
+    /// listening for the events of those not on screen (behind a tab, say):
+    /// drawing one again starts it again.
     fn forget_closed(&mut self) {
         let views = host::views();
         self.asks.retain(|id, _| views.iter().any(|v| v.id == *id));
+        self.redirected.retain(|id| views.iter().any(|v| v.id == *id));
+        let shown = shown_names(views.iter().map(|v| v.reference.as_str()));
+        for (name, st) in &mut self.prs {
+            if !shown.contains(name)
+                && let Some(listener) = st.listener.take()
+            {
+                process::kill(&listener.id);
+                process::forget(&listener.id);
+            }
+        }
         let offscreen = host::offscreen();
+        let behind = shown_names(offscreen.iter().map(String::as_str));
         let before = self.prs.len();
-        self.prs.retain(|name, _| {
-            let reference = Ref::new(ID, name.clone()).as_string();
-            views.iter().any(|v| v.reference == reference) || offscreen.contains(&reference)
-        });
+        self.prs.retain(|name, _| shown.contains(name) || behind.contains(name));
         if self.prs.len() != before {
             self.publish();
         }
@@ -775,7 +1059,8 @@ impl Prs {
             reference: Ref::new(ID, LAUNCHER).as_string(),
             title: TITLE.into(),
             icon: Some("git-branch".into()),
-            detail: Some("The pull request of the branch you're on, or one you name".into()),
+            detail: Some("The PR of the branch you're on, or a list of yours".into()),
+            keywords: KEYWORDS.map(str::to_owned).to_vec(),
             ..Default::default()
         };
         let entries: Vec<CatalogEntry> = std::iter::once(launcher)
@@ -790,6 +1075,7 @@ impl Prs {
                     },
                     icon: Some("git-branch".into()),
                     detail: Some(name.clone()),
+                    keywords: KEYWORDS.map(str::to_owned).to_vec(),
                     ..Default::default()
                 }
             }))
@@ -818,6 +1104,12 @@ impl Prs {
         let Some((name, _)) = keys.iter().find(|(_, k)| k.iter().any(|k| k == key)) else {
             return;
         };
+        if let Some((view, _)) = self.view
+            && self.asks.contains_key(&view)
+        {
+            self.list_key(view, name);
+            return;
+        }
         let action = match *name {
             "summary" | "timeline" | "code" => format!("tab:{name}"),
             "next-file" => "step:1".into(),
@@ -842,8 +1134,17 @@ impl Prs {
             let Some((view_id, _)) = self.view else { return };
             let folder = workspace::here().or_active_thread().folder();
             self.asks.insert(view_id, Ask { folder, ..Ask::default() });
-            host::focus_input(&view::ask_input(view_id));
+            host::focus_input(&list::input_id(view_id));
             host::request_render();
+            return;
+        }
+        if matches!(verb, "list-tab" | "list-pick" | "scope" | "scope-set" | "list-refresh") {
+            // Only in a list (`s` is a key in a pull request's view too).
+            if let Some((view_id, _)) = self.view
+                && self.asks.contains_key(&view_id)
+            {
+                self.list_action(view_id, verb, arg);
+            }
             return;
         }
         let Some(key) = self.current() else { return };

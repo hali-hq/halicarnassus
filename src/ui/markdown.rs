@@ -660,6 +660,7 @@ pub fn opens_itself(url: &str) -> bool {
 /// the app's browser if a plugin shows them (⌘- or ⌥-click: the default
 /// browser), anything else with `on_link`, or outside the app without one.
 pub fn follow_link(url: &str, on_link: Option<&LinkHandler>, window: &mut Window, cx: &mut App) {
+    let plain = !(window.modifiers().platform || window.modifiers().alt);
     if app_reference(url).is_some() {
         crate::plugins::registry::open_link(url, cx)
     } else if routed(url) {
@@ -668,8 +669,9 @@ pub fn follow_link(url: &str, on_link: Option<&LinkHandler>, window: &mut Window
             None => cx.open_url(url),
         }
     } else if is_web(url)
-        && !(window.modifiers().platform || window.modifiers().alt)
-        && crate::plugins::registry::resolve_reference(url, cx).is_ok()
+        && plain
+        && (crate::plugins::registry::claimed_link(url, cx).is_some()
+            || crate::plugins::registry::resolve_reference(url, cx).is_ok())
     {
         crate::plugins::registry::open_link(url, cx)
     } else {

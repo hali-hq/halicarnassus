@@ -2,7 +2,14 @@
   "blocked-by": [
     "T-jujm"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795644893,
+      "by": "Paulius Imbrasas",
+      "text": "The list is done on branch worktree-github-pr-events: Mine / Review requested / Open, a repository picker (s, kept in kv), ↑↓↩ in the box, the branch's PR still opened directly when there is one. Still to do: the drawer section in the conversation (linking PRs to threads by branch and transcript URLs), the linked-thread column in the list, and \"Review in new thread\".",
+      "thread": "GitHub PR Plugin Design Brainstorm"
+    }
+  ],
   "created": 1795640506,
   "description": "Step 3 of the GitHub PR plugin.\n\n- **Inbox** (the pane's home): Mine / Review requested / Open. All of GitHub by default (`gh search prs`); a scope picker in the pane header narrows it to repos. Rows: repo, number, title, author, checks, review state, linked thread.\n- **Linking a PR to a thread:** the PR whose head branch is checked out in the thread's cwd/worktree, and PR URLs / `gh pr create` / `gh pr checkout` output in the thread's transcript.\n- **Drawer section** in the conversation (`hal.conversation/drawer`): `#4321 · 3/9 checks · conflicts`, with a header summary; clicking opens the PR in the pane.\n- **Review in new thread** on a PR with no thread: starts a worktree thread that runs `gh pr checkout N`.",
   "id": "T-w0wx",
@@ -13,5 +20,5 @@
   "size": "l",
   "status": "todo",
   "title": "GitHub PRs: inbox, drawer section and Review in new thread",
-  "updated": 1795640518
+  "updated": 1795644893
 }
