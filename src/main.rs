@@ -63,7 +63,6 @@ fn main() {
     }
     // After a restart in place, carry on where we were (not in a new thread).
     let explicit = if handoff::restarted() { None } else { explicit_project() };
-    let fallback = default_project();
 
     handoff::mark("main");
     application().with_assets(Assets).run(move |cx: &mut App| {
@@ -72,7 +71,7 @@ fn main() {
         set_dock_icon();
         highlight::warm_up();
         watcher::init(cx);
-        let state = cx.new(|cx| app_state::AppState::new(explicit, fallback, cx));
+        let state = cx.new(|cx| app_state::AppState::new(explicit, cx));
         handoff::mark("threads loaded");
         cx.set_global(app_state::AppStateHandle(state.clone()));
         // The model picker works at once: the list saved last time, then a
@@ -161,15 +160,6 @@ fn corner_bounds(cx: &App) -> Bounds<gpui::Pixels> {
 fn explicit_project() -> Option<PathBuf> {
     let path = PathBuf::from(std::env::args().nth(1)?).canonicalize().ok()?;
     path.is_dir().then_some(path)
-}
-
-/// Where to start when there's no saved state: the current directory, or
-/// $HOME when launched from Finder (where the cwd is `/`).
-fn default_project() -> PathBuf {
-    match std::env::current_dir() {
-        Ok(dir) if dir != std::path::Path::new("/") => dir,
-        _ => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into()),
-    }
 }
 
 /// Quit, saying why, when another copy already runs on this data folder (it

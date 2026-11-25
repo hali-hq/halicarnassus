@@ -756,6 +756,9 @@ Rules:
   `host::open_modal(panel, props)`. `host::open_fullscreen(panel, props)` instead gives the
   panel the whole window over the app dimmed nearly to black, with no frame (it draws
   everything, and handles clicks on its background itself); Esc still closes it.
+  `host::open_blocking(panel, props)` is that for something the user must finish (onboarding,
+  `hal.onboarding`): Esc doesn't close it, other modals wait, and only your own
+  `host::close_modal()` does.
 - To show a file full size (images, video, audio, PDFs), don't build a viewer: call
   `host::call_plugin("hal.preview", "show-at", &[index, path, path, …])` (or `"show"` with just
   the paths), which ← and → step through. `hal.preview` is the example of `open_fullscreen`.

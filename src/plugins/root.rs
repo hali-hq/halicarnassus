@@ -63,18 +63,66 @@ struct Opened {
     props: String,
     /// The whole window, with no frame (`open-fullscreen`).
     fullscreen: bool,
+    /// Only its own plugin closes it (`open-blocking`): not Esc, a click or
+    /// another modal.
+    blocking: bool,
 }
 
 pub fn open_modal(panel: String, props: String, cx: &mut App) {
-    cx.set_global(Modal(Some(Opened { panel, props, fullscreen: false })));
+    open(Opened { panel, props, fullscreen: false, blocking: false }, cx);
 }
 
 /// `open_modal`, filling the window with no frame: the panel draws it all.
 pub fn open_fullscreen(panel: String, props: String, cx: &mut App) {
-    cx.set_global(Modal(Some(Opened { panel, props, fullscreen: true })));
+    open(Opened { panel, props, fullscreen: true, blocking: false }, cx);
 }
 
+/// `open_fullscreen` for something the user must finish (onboarding): only
+/// `close_modal_from` its own plugin closes it.
+pub fn open_blocking(panel: String, props: String, cx: &mut App) {
+    open(Opened { panel, props, fullscreen: true, blocking: true }, cx);
+}
+
+/// Show `opened`, unless a blocking modal of another panel is up.
+fn open(opened: Opened, cx: &mut App) {
+    if let Some(panel) = blocking_panel(cx)
+        && panel != opened.panel
+    {
+        log!("[modal] {} waits: {panel} is open and must be finished first", opened.panel);
+        return;
+    }
+    cx.set_global(Modal(Some(opened)));
+}
+
+/// The blocking modal's panel, while one is up and its plugin can still
+/// close it (loaded and not crashed: a broken one mustn't trap the window).
+fn blocking_panel(cx: &App) -> Option<String> {
+    let opened = cx.try_global::<Modal>()?.0.as_ref().filter(|o| o.blocking)?;
+    let (plugin, _) = registry::split_qualified(&opened.panel)?;
+    let working = registry::has_surface(&opened.panel, cx)
+        && registry::instance(plugin, cx)
+            .is_some_and(|i| i.try_borrow().map_or(true, |i| i.poisoned().is_none()));
+    working.then(|| opened.panel.clone())
+}
+
+/// Close the modal, as Esc or a click outside it does: not a blocking one.
 pub fn close_modal(cx: &mut App) {
+    if blocking_panel(cx).is_none() {
+        force_close(cx);
+    }
+}
+
+/// `close-modal` from `plugin`: a blocking modal only if it's that plugin's.
+pub fn close_modal_from(plugin: &str, cx: &mut App) {
+    let theirs = blocking_panel(cx).is_none_or(|panel| {
+        registry::split_qualified(&panel).is_some_and(|(owner, _)| owner == plugin)
+    });
+    if theirs {
+        force_close(cx);
+    }
+}
+
+fn force_close(cx: &mut App) {
     // A shortcut being recorded in it is abandoned.
     super::keys::end_capture(cx);
     cx.set_global(Modal(None));

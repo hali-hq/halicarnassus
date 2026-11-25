@@ -105,6 +105,9 @@ const RUNNING_CONTEXT: &str = "running-context";
 /// `host::kv`: `on` when Halicarnassus runs Ollama ([`Local::managed`]).
 /// Unset: the user runs it (Start is a one-off).
 const MANAGED_KEY: &str = "managed";
+/// `host::kv_*`: `on` once the user turned local models off (Settings, or
+/// onboarding). Unset: on, as before there was a switch.
+const OFF_KEY: &str = "off";
 /// Switch between Halicarnassus running Ollama and the user running it.
 const TOGGLE_MANAGED: &str = "toggle-managed";
 /// Timer tokens start with this while a managed Ollama waits to start again.
@@ -143,6 +146,8 @@ struct Local {
     down: bool,
     /// The `ollama` binary, if it's installed ([`server::find`]).
     ollama: Option<String>,
+    /// [`server::find`] has answered, so `ollama` is known.
+    ollama_known: bool,
     /// Waiting for a server we started to answer: the timer's token and the
     /// looks left.
     starting: Option<(String, u32)>,
@@ -165,6 +170,8 @@ struct Local {
     /// "Find the best model…" opened a new thread: its prompt, for that
     /// thread's composer once it's the active one.
     finding: Option<String>,
+    /// Why turning local models off was refused (the last provider on).
+    refused: Option<String>,
 }
 
 impl Local {
@@ -303,6 +310,8 @@ impl Local {
         self.failures = 0;
         if let Err(err) = server::find() {
             host::log(&format!("[local] looking for ollama: {err}"));
+            // Not found, as far as anyone will know.
+            self.ollama_known = true;
         }
         self.look();
     }
@@ -466,6 +475,11 @@ impl Local {
     fn server_process_ended(&mut self, id: &str, code: Option<i32>) {
         if id == server::FIND {
             self.ollama = server::found(code);
+            self.ollama_known = true;
+            // Whether it's installed may have just become known.
+            if let Some(status) = self.status.clone() {
+                self.report(status);
+            }
             self.keep_running();
         } else {
             self.starting = None;
@@ -499,6 +513,21 @@ impl Local {
             Status::Ready(ids) => (ids.clone(), String::new()),
             Status::Unavailable(why) => (Vec::new(), why.clone()),
         };
+        let off = Self::off();
+        // Installed: a server answered with models, or Ollama is there to
+        // start. Not known until both the server and the search for Ollama
+        // have answered (onboarding switches on the first answer).
+        let installed = match (&status, ids.is_empty()) {
+            (Status::Ready(_), false) => Some(true),
+            (Status::Looking, _) => None,
+            _ => self.ollama_known.then_some(self.ollama.is_some()),
+        };
+        // Off, it offers nothing.
+        let (ids, note) = if off {
+            (Vec::new(), "Off: turn it on in Settings › Providers › Local models.".to_owned())
+        } else {
+            (ids, note)
+        };
         let available = !ids.is_empty();
         // The default first: the picker, and the mini-agent, take it from there.
         let default = pick_default(&ids, host::kv_get(DEFAULT_MODEL_KEY).as_deref());
@@ -508,7 +537,15 @@ impl Local {
             .collect();
         // Echoes: the loop says when it reads each message, so one sent mid-turn
         // joins the transcript where the model took it in.
-        let info = ProviderInfo { name: NAME.into(), available, note, models, echoes: true };
+        let info = ProviderInfo {
+            name: NAME.into(),
+            available,
+            note,
+            models,
+            echoes: true,
+            off,
+            installed,
+        };
         if let Err(err) = agent::provide(&info) {
             host::log(&format!("[local] {err}"));
         }
@@ -516,6 +553,26 @@ impl Local {
         if !(status == Status::Looking && available) {
             self.status = Some(status);
         }
+    }
+
+    fn off() -> bool {
+        host::kv_get(OFF_KEY).is_some_and(|v| v == "on")
+    }
+
+    /// Turn local models on or off. Off is refused while no other provider
+    /// is on.
+    fn set_enabled(&mut self, on: bool) -> Result<(), String> {
+        self.refused = None;
+        if on != Self::off() {
+            return Ok(());
+        }
+        if !on && !agent::others_on(ID) {
+            self.refused = Some(agent::LAST_ONE.to_owned());
+            return Err(agent::LAST_ONE.to_owned());
+        }
+        host::kv_set(OFF_KEY, (!on).then_some("on"));
+        self.look();
+        Ok(())
     }
 
     fn set_url(&mut self, url: &str) {
@@ -971,6 +1028,11 @@ impl Plugin for Local {
             .capability("process")
             .capability("threads")
             .settings(SETTINGS, NAME, "cpu")
+            .setting(
+                "enabled",
+                "Use local models",
+                "local models provider enable disable turn on off",
+            )
             .setting("server", "Model server", "local ollama lm studio llama mlx server url models")
             .setting(
                 "managed",
@@ -1028,6 +1090,8 @@ impl Plugin for Local {
         self.look();
         if let Err(err) = server::find() {
             host::log(&format!("[local] looking for ollama: {err}"));
+            // Not found, as far as anyone will know.
+            self.ollama_known = true;
         }
         // What happened while no instance was running: jobs that ended, and
         // model calls whose streaming state went with the last instance.
@@ -1077,6 +1141,8 @@ impl Plugin for Local {
                 (RESTART_SERVER, _) => self.restart_server(),
                 ("context", n) => host::kv_set(CONTEXT_KEY, Some(n)),
                 ("managed", on) => self.set_managed(on == "on"),
+                // A refusal (the last provider on) shows in Settings.
+                ("enabled", on) => drop(self.set_enabled(on == "on")),
                 ("use-url", _) => {
                     let draft = self.url_draft.clone();
                     self.set_url(&draft);
@@ -1147,7 +1213,12 @@ impl Plugin for Local {
             Some(Ok(Request::Stop { session })) => self.stop(&session),
             Some(Err(err)) => return Err(err),
             // `hal call local refresh`: ask the server for its models again.
-            None if method == "refresh" => self.look(),
+            None if method == "refresh" || method == agent::DETECT => self.look(),
+            None if method == agent::SET_ENABLED => match args.first().map(String::as_str) {
+                Some("on") => self.set_enabled(true)?,
+                Some("off") => self.set_enabled(false)?,
+                _ => return Err("Say `on` or `off`.".into()),
+            },
             // `hal call local prompt [<project folder>]`: what the model is
             // given, as JSON (`scripts/local-models/bench_provider.py` runs
             // it). Without a folder, as for a thread above every project (the
@@ -1236,6 +1307,25 @@ impl Local {
             .p(18.)
             .flex_col()
             .gap(10.)
+            .child(settings_heading("Use local models", hl == Some("enabled")))
+            .child(
+                div()
+                    .flex_row()
+                    .gap(6.)
+                    .child(
+                        choice(Self::off(), action("enabled", "off"))
+                            .flex_1()
+                            .child(text("Off").text_sm()),
+                    )
+                    .child(
+                        choice(!Self::off(), action("enabled", "on"))
+                            .flex_1()
+                            .child(text("On").text_sm()),
+                    ),
+            )
+            .when_some(self.refused.clone(), |d, why| {
+                d.child(text(why).text_xs().text_color("warning"))
+            })
             .child(settings_heading("Model server", hl == Some("server")))
             .child(note(
                 "Run threads on small models served on this machine: Ollama, LM Studio, llama.cpp or \

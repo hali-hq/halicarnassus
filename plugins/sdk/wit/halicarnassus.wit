@@ -1458,6 +1458,13 @@ interface types {
         available: bool,
         /// Why it isn't, or anything else to tell the user; empty if nothing.
         note: string,
+        /// The user hasn't turned it off. Off, it offers no models; threads
+        /// already on it keep working.
+        enabled: bool,
+        /// Whether its CLI (or server) is there, when known, even while it's
+        /// off. A provider plugin finds out when called with
+        /// `provider.detect`. None: not known.
+        installed: option<bool>,
     }
 
     record slash-command {
@@ -1936,6 +1943,13 @@ interface host {
     models: func() -> list<model-info>;
     /// Claude Code first, then the provider plugins.
     providers: func() -> list<provider-info>;
+    /// Turn Claude Code on or off as a provider: off, its models leave
+    /// `models` and new threads run on another provider (threads already on
+    /// it keep working). Turning it off fails while no other provider is on.
+    set-claude-enabled: func(on: bool) -> result<_, string>;
+    /// The app started with no saved state: this is its first run on this
+    /// data folder. Stays true until it quits.
+    first-run: func() -> bool;
     /// The provider a thread runs on (`hal.claude`: Claude Code).
     thread-provider: func(thread: string) -> option<string>;
     cli-version: func() -> option<string>;
@@ -2153,6 +2167,10 @@ interface host {
     /// to close). Esc and `close-modal` close it, as any modal. For
     /// previews of images, video and the like.
     open-fullscreen: func(panel: string, props: string);
+    /// `open-fullscreen` for something the user must finish (onboarding):
+    /// Esc doesn't close it, other modals can't replace it, and only your
+    /// own `close-modal` does.
+    open-blocking: func(panel: string, props: string);
     close-modal: func();
     /// Show your panel `panel` (unqualified) at the bottom of the window
     /// while the user holds modifier keys and nothing else, e.g. to list the

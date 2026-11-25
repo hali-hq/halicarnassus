@@ -42,6 +42,8 @@ const ID: &str = "hal.codex";
 const SESSIONS: &str = "sessions";
 /// The short-lived app-server that lists models.
 const PROBE: &str = "probe";
+/// `codex --version`, run while Codex is off to tell whether it's installed.
+const DETECT: &str = "detect";
 /// Our Settings section, a tab in Settings › Providers.
 const SETTINGS: &str = "settings";
 /// `host::kv_*`: `on` once the user turned Codex on. Unset: off.
@@ -184,6 +186,11 @@ struct Codex {
     /// The user turned Codex on (in Settings).
     enabled: bool,
     status: Status,
+    /// Whether `codex` is installed, once a probe or `provider.detect`
+    /// found out.
+    installed: Option<bool>,
+    /// Why turning Codex off was refused (it's the last provider on).
+    refused: Option<String>,
 }
 
 fn emit(session: &str, events: &[Event]) {
@@ -194,9 +201,22 @@ fn emit(session: &str, events: &[Event]) {
     }
 }
 
-fn provide(available: bool, note: &str, models: Vec<agent::Model>) {
-    let info =
-        ProviderInfo { name: "Codex".into(), available, note: note.into(), models, echoes: false };
+fn provide(
+    available: bool,
+    note: &str,
+    models: Vec<agent::Model>,
+    off: bool,
+    installed: Option<bool>,
+) {
+    let info = ProviderInfo {
+        name: "Codex".into(),
+        available,
+        note: note.into(),
+        models,
+        echoes: false,
+        off,
+        installed,
+    };
     if let Err(err) = agent::provide(&info) {
         host::log(&format!("[codex] {err}"));
     }
@@ -706,13 +726,22 @@ impl Codex {
             Status::Ready(_) => String::new(),
             Status::Unavailable(why) => why.clone(),
         };
-        provide(matches!(status, Status::Ready(_)), &note, models);
+        if matches!(status, Status::Ready(_)) {
+            self.installed = Some(true);
+        }
+        provide(matches!(status, Status::Ready(_)), &note, models, !self.enabled, self.installed);
         self.status = status;
     }
 
-    fn set_enabled(&mut self, on: bool) {
+    /// Turn Codex on or off. Off is refused while no other provider is on.
+    fn set_enabled(&mut self, on: bool) -> Result<(), String> {
+        self.refused = None;
         if on == self.enabled {
-            return;
+            return Ok(());
+        }
+        if !on && !agent::others_on(ID) {
+            self.refused = Some(agent::LAST_ONE.to_owned());
+            return Err(agent::LAST_ONE.to_owned());
         }
         self.enabled = on;
         host::kv_set(ENABLED_KEY, on.then_some("on"));
@@ -720,6 +749,30 @@ impl Codex {
             self.look();
         } else {
             self.stop_probe();
+            self.report(Status::Off, Vec::new());
+        }
+        Ok(())
+    }
+
+    /// `provider.detect`: on, look for Codex and its models again; off, run
+    /// only `codex --version`, to say whether it's installed.
+    fn detect(&mut self) {
+        if self.enabled {
+            return self.look();
+        }
+        process::kill(DETECT);
+        process::forget(DETECT);
+        if let Err(err) = Spawn::new(["/usr/bin/env", "codex", "--version"]).start(DETECT) {
+            host::log(&format!("[codex] detect: {err}"));
+            self.installed = Some(false);
+            self.report(Status::Off, Vec::new());
+        }
+    }
+
+    fn detected(&mut self, code: Option<i32>) {
+        process::forget(DETECT);
+        self.installed = Some(code == Some(0));
+        if !self.enabled {
             self.report(Status::Off, Vec::new());
         }
     }
@@ -800,6 +853,7 @@ impl Codex {
         if let Some((_, said)) = self.probe.take() {
             let said = said.last().cloned().unwrap_or_default();
             let why = if said.contains("No such file") {
+                self.installed = Some(false);
                 format!("Codex isn't installed: get it from {INSTALL_URL}")
             } else {
                 format!("Codex didn't start: {said}")
@@ -843,7 +897,7 @@ impl Plugin for Codex {
         }
         // What happened while no instance was running (a crash, a reload).
         for info in process::list() {
-            if info.id == PROBE {
+            if info.id == PROBE || info.id == DETECT {
                 continue;
             }
             if !self.sessions.contains_key(&info.id) {
@@ -868,10 +922,11 @@ impl Plugin for Codex {
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         match event {
-            UiEvent::Command(c) if c == TOGGLE => self.set_enabled(!self.enabled),
+            // A refusal (the last provider on) shows in Settings.
+            UiEvent::Command(c) if c == TOGGLE => drop(self.set_enabled(!self.enabled)),
             UiEvent::Action(a) => match a.as_str() {
-                "enabled:on" => self.set_enabled(true),
-                "enabled:off" => self.set_enabled(false),
+                "enabled:on" => drop(self.set_enabled(true)),
+                "enabled:off" => drop(self.set_enabled(false)),
                 "look-again" => self.look(),
                 _ => {}
             },
@@ -883,6 +938,7 @@ impl Plugin for Codex {
         match event {
             HostEvent::ProcessOutput((id, _)) if id == PROBE => self.probe_output(),
             HostEvent::ProcessExited((id, _)) if id == PROBE => self.probe_exited(),
+            HostEvent::ProcessExited((id, code)) if id == DETECT => self.detected(code),
             HostEvent::ProcessOutput((id, _)) if self.sessions.contains_key(&id) => self.read(&id),
             HostEvent::ProcessExited((id, code)) if self.sessions.contains_key(&id) => {
                 self.read(&id);
@@ -905,6 +961,12 @@ impl Plugin for Codex {
             Some(Ok(Request::Command { session, command })) => self.command(&session, command)?,
             Some(Ok(Request::Stop { session })) => self.stop(&session),
             Some(Err(err)) => return Err(err),
+            None if method == agent::DETECT => self.detect(),
+            None if method == agent::SET_ENABLED => match args.first().map(String::as_str) {
+                Some("on") => self.set_enabled(true)?,
+                Some("off") => self.set_enabled(false)?,
+                _ => return Err("Say `on` or `off`.".into()),
+            },
             // `hal call codex refresh`: look for Codex and its models again.
             None if method == "refresh" => {
                 if !self.enabled {
@@ -949,6 +1011,9 @@ impl Codex {
                             .child(text("On").text_sm()),
                     ),
             )
+            .when_some(self.refused.clone(), |d, why| {
+                d.child(text(why).text_xs().text_color("warning"))
+            })
             .when(self.enabled, |d| d.child(div().h(6.)).child(self.status_row()))
             // Which models the picker lists: the composer's panel, which
             // keeps that choice for every provider.

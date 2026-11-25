@@ -99,6 +99,8 @@ struct Settings {
     claude_dir_error: Option<String>,
     /// Why the last prompt cache change wasn't saved.
     cache_error: Option<String>,
+    /// Why turning Claude Code off was refused (the last provider on).
+    claude_off_error: Option<String>,
     /// Why the last idle-session change wasn't saved.
     idle_error: Option<String>,
     /// The idle-session slider is at "custom" though the timeout is a
@@ -126,6 +128,7 @@ impl Plugin for Settings {
             .window("settings", "Settings", WindowSize::Dialog)
             .settings("providers", "Providers", "bot")
             .settings("claude", "Claude", "sparkle")
+            .setting("enabled", "Use Claude Code", "claude provider enable disable turn on off")
             .setting(
                 "config-dir",
                 "Claude config folder",
@@ -301,6 +304,9 @@ impl Plugin for Settings {
                 }
             }
             "prompt-cache" => self.cache_error = host::set_prompt_cache_1h(arg == "1h").err(),
+            "claude-enabled" => {
+                self.claude_off_error = host::set_claude_enabled(arg == "on").err();
+            }
             IDLE_SLIDER => {
                 let Ok(stop) = arg.parse::<u32>() else { return };
                 if stop == IDLE_CUSTOM {
@@ -610,6 +616,8 @@ impl Settings {
                 .child(text(dir.clone()).flex_1().min_w_0().truncate().text_sm().mono())
                 .when(is_default, |d| d.child(text("default").text_xs().text_color("text-faint")))
         });
+        let claude_on =
+            host::providers().iter().find(|p| p.id == "hal.claude").is_none_or(|p| p.enabled);
         let one_hour = host::prompt_cache_1h();
         let idle = host::idle_session_minutes();
         let idle_at = idle_stop(idle, self.idle_custom);
@@ -619,9 +627,33 @@ impl Settings {
             .p(18.)
             .flex_col()
             .gap(10.)
-            // First, where a "new model" notification opens Settings (there's
+            .child(settings_heading("Use Claude Code", hl == Some("enabled")))
+            .child(note(
+                "Run threads on Claude Code. Off, its models leave the picker and new threads \
+                 run on another provider. Threads already on Claude Code keep working.",
+            ))
+            .child(
+                div()
+                    .flex_row()
+                    .gap(6.)
+                    .child(
+                        choice(!claude_on, action("claude-enabled", "off"))
+                            .flex_1()
+                            .child(text("Off").text_sm()),
+                    )
+                    .child(
+                        choice(claude_on, action("claude-enabled", "on"))
+                            .flex_1()
+                            .child(text("On").text_sm()),
+                    ),
+            )
+            .when_some(self.claude_off_error.clone(), |d, err| {
+                d.child(text(err).text_xs().text_color("warning"))
+            })
+            .child(div().h(6.))
+            // Then where a "new model" notification opens Settings (there's
             // no scrolling to a setting).
-            .when(loaded(COMPOSER), |d| {
+            .when(loaded(COMPOSER) && claude_on, |d| {
                 let props =
                     props(&[("provider", "hal.claude"), ("setting", hl.unwrap_or_default())]);
                 let panel = Ref::panel(format!("{COMPOSER}/models")).as_string();
