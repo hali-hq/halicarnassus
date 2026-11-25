@@ -2,7 +2,7 @@
 //! `set-fonts`): one for the interface, one for code and terminals. And how
 //! big text is (`set-text-size`): every text size the app and its plugins ask
 //! for is scaled by it, but not spacing, icons or the terminal (which has its
-//! own size).
+//! own size). Interface text and code text each have their own size.
 //!
 //! The app bundles a few open-licensed families (`assets/fonts`, each with
 //! its OFL) and loads macOS's SF Mono, so the Themes panel can offer them
@@ -18,9 +18,10 @@ use gpui::{App, Pixels, SharedString, px};
 /// The app's own families, used until a plugin picks others.
 pub const DEFAULT_UI: &str = ".SystemUIFont";
 pub const DEFAULT_MONO: &str = "Menlo";
-/// The app's own text size in px (most of the interface's text): the size
-/// `set-text-size` is measured against.
+/// The app's own text sizes in px, which `set-text-size` is measured against:
+/// most of the interface's text, and code's (code blocks, file views).
 pub const DEFAULT_TEXT_SIZE: f32 = 13.;
+pub const DEFAULT_MONO_SIZE: f32 = 12.5;
 /// The text sizes `set-text-size` takes, in px; others are clamped to them.
 pub const TEXT_SIZES: std::ops::RangeInclusive<f32> = 9.0..=24.0;
 
@@ -28,8 +29,9 @@ thread_local! {
     static UI: RefCell<SharedString> = const { RefCell::new(SharedString::new_static(DEFAULT_UI)) };
     static MONO: RefCell<SharedString> = const { RefCell::new(SharedString::new_static(DEFAULT_MONO)) };
     static GENERATION: Cell<u64> = const { Cell::new(0) };
-    /// The text size over `DEFAULT_TEXT_SIZE`.
-    static SCALE: Cell<f32> = const { Cell::new(1.) };
+    /// The text sizes picked, in px.
+    static SIZE: Cell<f32> = const { Cell::new(DEFAULT_TEXT_SIZE) };
+    static MONO_SIZE: Cell<f32> = const { Cell::new(DEFAULT_MONO_SIZE) };
 }
 
 macro_rules! bundled {
@@ -106,24 +108,32 @@ pub fn mono() -> SharedString {
     MONO.with_borrow(Clone::clone)
 }
 
-/// `size` px of text, scaled to the text size picked.
+/// `size` px of interface text, scaled to the text size picked.
 pub fn scaled(size: f32) -> Pixels {
-    px(size * SCALE.get())
+    px(size * SIZE.get() / DEFAULT_TEXT_SIZE)
 }
 
-/// `set-text-size`: text `size` px where the app's own is 13 px. Not a number:
-/// the app's own. Whether anything changed.
-pub fn set_text_size(size: f32) -> bool {
-    let size = if size.is_finite() {
-        size.clamp(*TEXT_SIZES.start(), *TEXT_SIZES.end())
-    } else {
-        DEFAULT_TEXT_SIZE
+/// `size` px of code text, scaled to the code text size picked.
+pub fn scaled_mono(size: f32) -> Pixels {
+    px(size * MONO_SIZE.get() / DEFAULT_MONO_SIZE)
+}
+
+/// `set-text-size`: interface text `ui` px where the app's own is 13, code
+/// text `mono` px where it's 12.5. Not a number: the app's own. Whether
+/// anything changed.
+pub fn set_text_sizes(ui: f32, mono: f32) -> bool {
+    let pick = |size: f32, default: f32| {
+        if size.is_finite() { size.clamp(*TEXT_SIZES.start(), *TEXT_SIZES.end()) } else { default }
     };
-    let scale = size / DEFAULT_TEXT_SIZE;
-    if (SCALE.get() - scale).abs() < f32::EPSILON {
+    let (ui, mono) = (pick(ui, DEFAULT_TEXT_SIZE), pick(mono, DEFAULT_MONO_SIZE));
+    let same = |cell: &'static std::thread::LocalKey<Cell<f32>>, v: f32| {
+        (cell.get() - v).abs() < f32::EPSILON
+    };
+    if same(&SIZE, ui) && same(&MONO_SIZE, mono) {
         return false;
     }
-    SCALE.set(scale);
+    SIZE.set(ui);
+    MONO_SIZE.set(mono);
     GENERATION.set(GENERATION.get() + 1);
     true
 }
@@ -166,14 +176,17 @@ mod tests {
     }
 
     #[test]
-    fn text_sizes_scale_from_13_px_and_are_clamped() {
-        assert!(set_text_size(26.));
+    fn text_sizes_scale_from_the_apps_own_and_are_clamped() {
+        assert!(set_text_sizes(26., DEFAULT_MONO_SIZE));
         assert_eq!(scaled(13.), px(24.));
-        assert!(!set_text_size(30.));
-        assert!(set_text_size(f32::NAN));
+        assert_eq!(scaled_mono(12.5), px(12.5));
+        assert!(!set_text_sizes(30., DEFAULT_MONO_SIZE));
+        assert!(set_text_sizes(f32::NAN, 15.));
         assert_eq!(scaled(13.), px(13.));
-        assert!(set_text_size(6.5));
+        assert_eq!(scaled_mono(12.5), px(15.));
+        assert!(set_text_sizes(6.5, 6.25));
         assert_eq!(scaled(26.), px(18.));
-        set_text_size(DEFAULT_TEXT_SIZE);
+        assert_eq!(scaled_mono(25.), px(18.));
+        set_text_sizes(DEFAULT_TEXT_SIZE, DEFAULT_MONO_SIZE);
     }
 }

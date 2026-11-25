@@ -17,14 +17,10 @@ const BLUR_KEY: &str = "blur";
 const MOTION_KEY: &str = "motion";
 const UI_FONT_KEY: &str = "font-ui";
 const MONO_FONT_KEY: &str = "font-mono";
-const TEXT_SIZE_KEY: &str = "text-size";
-/// The text size field (Settings → Appearance → Fonts).
-const TEXT_SIZE_INPUT: &str = "text-size";
-/// Text size in px: the app's own, and what the host takes (`set-text-size`).
-const TEXT_SIZE_DEFAULT: f32 = 13.;
+/// Text sizes in px that the host takes (`set-text-size`).
 const TEXT_SIZE_MIN: f32 = 9.;
 const TEXT_SIZE_MAX: f32 = 24.;
-/// Where Appearance is shown: its field gets the saved size as it opens.
+/// Where Appearance is shown: its size fields get the saved sizes as it opens.
 const PANEL: &str = "panel:hal.themes/themes";
 
 /// A font on offer: (the family `set-fonts` gets, "" for the app's own;
@@ -83,6 +79,30 @@ impl Slot {
         match self {
             Slot::Ui => UI_FONT_KEY,
             Slot::Mono => MONO_FONT_KEY,
+        }
+    }
+
+    /// Where its text size is saved, and its field's id.
+    fn size_key(self) -> &'static str {
+        match self {
+            Slot::Ui => "text-size",
+            Slot::Mono => "code-text-size",
+        }
+    }
+
+    /// The app's own text size in px: most interface text, and code's.
+    fn default_size(self) -> f32 {
+        match self {
+            Slot::Ui => 13.,
+            Slot::Mono => 12.5,
+        }
+    }
+
+    /// Its text size's ⌘K commands start with this.
+    fn size_command(self) -> &'static str {
+        match self {
+            Slot::Ui => "Text size",
+            Slot::Mono => "Code text size",
         }
     }
 }
@@ -283,9 +303,11 @@ struct Themes {
     mono_font: String,
     /// The font picker that's open.
     open: Option<Slot>,
-    /// Text size in px (`TEXT_SIZE_DEFAULT` for the app's own).
-    text_size: f32,
-    /// Whether Appearance was on screen, to fill its field as it opens.
+    /// Text sizes in px, interface and code (`Slot::default_size` for the
+    /// app's own).
+    ui_size: f32,
+    mono_size: f32,
+    /// Whether Appearance was on screen, to fill its fields as it opens.
     shown: bool,
 }
 
@@ -384,56 +406,64 @@ impl Themes {
         host::set_fonts(&self.ui_font, &self.mono_font);
     }
 
-    /// Set the text size, save it and tell the host.
-    fn set_text_size(&mut self, size: f32) {
+    fn size(&self, slot: Slot) -> f32 {
+        match slot {
+            Slot::Ui => self.ui_size,
+            Slot::Mono => self.mono_size,
+        }
+    }
+
+    /// Set `slot`'s text size, save it and tell the host.
+    fn set_size(&mut self, slot: Slot, size: f32) {
         let size = size.clamp(TEXT_SIZE_MIN, TEXT_SIZE_MAX);
-        self.text_size = size;
-        let saved = (size != TEXT_SIZE_DEFAULT).then(|| size_text(size));
-        host::kv_set(TEXT_SIZE_KEY, saved.as_deref());
-        host::set_text_size(size);
+        match slot {
+            Slot::Ui => self.ui_size = size,
+            Slot::Mono => self.mono_size = size,
+        }
+        let saved = (size != slot.default_size()).then(|| size_text(size));
+        host::kv_set(slot.size_key(), saved.as_deref());
+        host::set_text_size(self.ui_size, self.mono_size);
     }
 
-    /// Step the text size by `by` px from a command, and show it in the field.
-    fn step_text_size(&mut self, by: f32) {
-        self.set_text_size(self.text_size + by);
-        host::set_input_text(TEXT_SIZE_INPUT, &size_text(self.text_size));
+    /// Set `slot`'s text size from a command, and show it in its field.
+    fn command_size(&mut self, slot: Slot, size: f32) {
+        self.set_size(slot, size);
+        host::set_input_text(slot.size_key(), &size_text(self.size(slot)));
     }
 
-    /// The text size field: px, applied as soon as it holds a size the host
-    /// takes, with a way back to the app's own.
-    fn text_size_row(&self) -> El {
+    /// Put the saved sizes in their fields (they start empty).
+    fn fill_size_fields(&self) {
+        for slot in [Slot::Ui, Slot::Mono] {
+            host::set_input_text(slot.size_key(), &size_text(self.size(slot)));
+        }
+    }
+
+    /// A text size field, in px: it applies as soon as it holds a size the
+    /// host takes. Empty, it shows the app's own.
+    fn size_field(slot: Slot) -> El {
         div()
             .flex_row()
             .items_center()
-            .gap(10.)
-            .child(div().w(150.).child(text("Text size").text_xs().text_color("text-muted")))
+            .gap(6.)
             .child(
                 div()
-                    .w(64.)
+                    .w(56.)
                     .px(8.)
-                    .py(3.)
+                    .py(4.)
                     .rounded(8.)
                     .bg("surface")
                     .border(1.)
                     .border_color("border")
                     .text_sm()
-                    .child(text_input(TEXT_SIZE_INPUT, size_text(TEXT_SIZE_DEFAULT)).max_lines(1)),
+                    .tooltip(format!(
+                        "{} in px, {TEXT_SIZE_MIN}–{TEXT_SIZE_MAX}",
+                        slot.size_command()
+                    ))
+                    .child(
+                        text_input(slot.size_key(), size_text(slot.default_size())).max_lines(1),
+                    ),
             )
             .child(text("px").text_xs().text_color("text-muted"))
-            .when(self.text_size != TEXT_SIZE_DEFAULT, |d| {
-                d.child(
-                    div()
-                        .px(8.)
-                        .py(3.)
-                        .rounded(6.)
-                        .text_xs()
-                        .text_color("text-muted")
-                        .cursor_pointer()
-                        .hover(|s| s.bg("surface-hover").text_color("text"))
-                        .on_click("text-size-reset")
-                        .child("Reset to 13"),
-                )
-            })
     }
 
     /// A font picker: the current font, named in itself, that opens a list
@@ -497,6 +527,7 @@ impl Themes {
             .gap(10.)
             .child(div().w(150.).child(text(label.to_owned()).text_xs().text_color("text-muted")))
             .child(div().child(field).when(open, |d| d.child(menu())))
+            .child(Self::size_field(slot))
     }
 
     /// The app icon picker: each icon as a tile, the one in use marked.
@@ -640,7 +671,7 @@ impl Plugin for Themes {
                 "fonts",
                 "Fonts",
                 "font typeface interface code terminal monospace inter geist jetbrains plex sf \
-                 text size bigger smaller larger zoom accessibility",
+                 text size code size bigger smaller larger zoom accessibility",
             )
             .setting("app-icon", "App icon", "icon dock logo blueprint blue original")
             .command("settings", "Appearance…", None);
@@ -662,10 +693,19 @@ impl Plugin for Themes {
         for (name, label) in APP_ICONS {
             m = m.command(&format!("app-icon-{name}"), &format!("App icon: {label}"), None);
         }
-        m.command("text-larger", "Text size: larger", None)
-            .command("text-smaller", "Text size: smaller", None)
-            .command("text-reset", "Text size: reset to 13 px", None)
-            .command("clearer", "Appearance: more see-through", None)
+        for slot in [Slot::Ui, Slot::Mono] {
+            let (name, what) = (slot.name(), slot.size_command());
+            let own = size_text(slot.default_size());
+            m = m
+                .command(&format!("size-{name}-larger"), &format!("{what}: larger"), None)
+                .command(&format!("size-{name}-smaller"), &format!("{what}: smaller"), None)
+                .command(
+                    &format!("size-{name}-reset"),
+                    &format!("{what}: reset to {own} px"),
+                    None,
+                );
+        }
+        m.command("clearer", "Appearance: more see-through", None)
             .command("frostier", "Appearance: less see-through", None)
             .command("more-blur", "Appearance: more blur", None)
             .command("less-blur", "Appearance: less blur", None)
@@ -677,11 +717,16 @@ impl Plugin for Themes {
         // size as it opens (inputs start empty).
         interests::subscribe(&[Interest::all(Topic::Views)]);
         self.shown = shown(PANEL);
-        self.text_size =
-            host::kv_get(TEXT_SIZE_KEY).and_then(|s| parse_size(&s)).unwrap_or(TEXT_SIZE_DEFAULT);
-        host::set_text_size(self.text_size);
+        let saved = |slot: Slot| {
+            host::kv_get(slot.size_key())
+                .and_then(|s| parse_size(&s))
+                .unwrap_or(slot.default_size())
+        };
+        self.ui_size = saved(Slot::Ui);
+        self.mono_size = saved(Slot::Mono);
+        host::set_text_size(self.ui_size, self.mono_size);
         if self.shown {
-            host::set_input_text(TEXT_SIZE_INPUT, &size_text(self.text_size));
+            self.fill_size_fields();
         }
         let saved = |key: &str, len: usize| {
             host::kv_get(key).and_then(|s| s.parse().ok()).filter(|l: &usize| *l < len)
@@ -720,16 +765,6 @@ impl Plugin for Themes {
             .child(div().pt(8.).child(settings_heading("Fonts", hl == Some("fonts"))))
             .child(self.font_picker("Interface", Slot::Ui))
             .child(self.font_picker("Code and terminal", Slot::Mono))
-            .child(self.text_size_row())
-            .child(
-                text(
-                    "Code and terminal covers code blocks, diffs, files and terminals. \
-                     The app brings all of these but the system's own. Text size scales all \
-                     text, 9 to 24 px; terminals keep their own (Settings → Terminal).",
-                )
-                .text_xs()
-                .text_color("text-faint"),
-            )
             .child(div().pt(8.).child(settings_heading("Appearance", matches!(hl, Some("see-through" | "blur")))))
             .child(Self::levels(
                 "See-through",
@@ -764,17 +799,26 @@ impl Plugin for Themes {
             UiEvent::Command(id) if id == "more-blur" => self.set_blur(self.blur + 1),
             UiEvent::Command(id) if id == "less-blur" => self.set_blur(self.blur.saturating_sub(1)),
             UiEvent::Command(id) if id == "settings" => open_settings(Some("hal.themes/themes")),
-            UiEvent::Command(id) if id == "text-larger" => self.step_text_size(1.),
-            UiEvent::Command(id) if id == "text-smaller" => self.step_text_size(-1.),
-            UiEvent::Command(id) if id == "text-reset" => {
-                self.step_text_size(TEXT_SIZE_DEFAULT - self.text_size);
+            UiEvent::Command(id) if id.starts_with("size-") => {
+                let Some((slot, step)) = id.trim_start_matches("size-").split_once('-') else {
+                    return;
+                };
+                let Some(slot) = Slot::parse(slot) else { return };
+                let size = match step {
+                    "larger" => self.size(slot) + 1.,
+                    "smaller" => self.size(slot) - 1.,
+                    _ => slot.default_size(),
+                };
+                self.command_size(slot, size);
             }
-            UiEvent::InputChanged(state) if state.id == TEXT_SIZE_INPUT => {
+            UiEvent::InputChanged(state) => {
+                let slot = [Slot::Ui, Slot::Mono].into_iter().find(|s| s.size_key() == state.id);
                 // Half-typed ("1" on the way to "16") isn't a size yet.
-                if let Some(size) = parse_size(&state.text)
-                    && size != self.text_size
+                if let Some(slot) = slot
+                    && let Some(size) = parse_size(&state.text)
+                    && size != self.size(slot)
                 {
-                    self.set_text_size(size);
+                    self.set_size(slot, size);
                 }
             }
             UiEvent::Command(id) if id.starts_with("motion-") => {
@@ -796,9 +840,7 @@ impl Plugin for Themes {
             }
             UiEvent::Command(id) => self.pick(&id),
             UiEvent::Action(a) => {
-                if a == "text-size-reset" {
-                    self.step_text_size(TEXT_SIZE_DEFAULT - self.text_size);
-                } else if a == "font-close" {
+                if a == "font-close" {
                     self.open = None;
                 } else if let Some(slot) = a.strip_prefix("font-open:").and_then(Slot::parse) {
                     self.open = if self.open == Some(slot) { None } else { Some(slot) };
@@ -838,7 +880,7 @@ impl Themes {
     fn on_views_changed(&mut self) {
         let now = shown(PANEL);
         if now && !self.shown {
-            host::set_input_text(TEXT_SIZE_INPUT, &size_text(self.text_size));
+            self.fill_size_fields();
         }
         self.shown = now;
     }

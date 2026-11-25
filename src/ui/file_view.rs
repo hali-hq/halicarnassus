@@ -176,8 +176,9 @@ pub fn element(plugin: &str, spec: &t::FileViewSpec, cx: &mut App) -> AnyElement
             view
         }
     };
-    let font_size =
-        f32::from(fonts::scaled(spec.font_size.filter(|s| *s >= 4.).unwrap_or(DEFAULT_FONT_SIZE)));
+    let font_size = f32::from(fonts::scaled_mono(
+        spec.font_size.filter(|s| *s >= 4.).unwrap_or(DEFAULT_FONT_SIZE),
+    ));
     let line_numbers = spec.line_numbers;
     view.update(cx, |v, cx| {
         if v.font_size != font_size || v.line_numbers != line_numbers {
