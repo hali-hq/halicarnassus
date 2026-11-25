@@ -25,7 +25,9 @@
 //!   counted from the restart (see `ONE_SHOT_HOOKS` in `handoff.rs`)
 //! - `HAL_EXIT_AFTER="20"`             quit after N seconds
 //! - `HAL_FRAMES_TEST_AT="25"`         act as if the window had stopped drawing then: the
-//!   frame watchdog (`frames`) saves its report and restarts drawing
+//!   frame watchdog (`frames`) tries its remedies and saves its report.
+//!   `HAL_FRAMES_TEST_MISSES="4"` counts that many probes as missed (default 1:
+//!   the first remedy then works), so every remedy runs
 //! - `HAL_STALL_AT="25"`               block the main thread for 10 seconds then, as a
 //!   frozen app would: the stall watchdog (`stall`) saves a sample of it
 //! - `HAL_FLOAT=1`                     open the window in the screen's bottom right corner,
@@ -288,7 +290,13 @@ fn run_step(step: Step, window: WindowHandle<Root>, cx: &mut AsyncApp) {
         Step::Exit => cx.update(|cx| cx.quit()),
         // On the main thread, on purpose: what the watchdog is for.
         Step::Stall => std::thread::sleep(Duration::from_secs(10)),
-        Step::FramesTest => cx.update(|cx| crate::frames::test(window.into(), cx)),
+        Step::FramesTest => {
+            let misses = std::env::var("HAL_FRAMES_TEST_MISSES")
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(1);
+            cx.update(|cx| crate::frames::test(window.into(), misses, cx));
+        }
     }
 }
 
