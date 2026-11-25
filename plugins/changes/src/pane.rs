@@ -10,9 +10,11 @@
 //! `hal.changes.pane:new`) opens one on the thread you're in, or on the
 //! workspace's project.
 //!
-//! A checkout on screen is scanned when it's first drawn, a moment after a
-//! thread working in it changes something, and when it's drawn and its
-//! scan is older than [`STALE_SECS`](crate::STALE_SECS).
+//! A checkout on screen is scanned when it's first drawn, and a moment
+//! after a thread working in it changes something or the host says files
+//! in it changed (`files-changed`: edits made anywhere, a commit, a
+//! checkout, staging). The host says that for folders it indexes, so a
+//! pane has it index its checkout.
 
 use hal_sdk::{
     workspace::{self, Here},
@@ -20,8 +22,8 @@ use hal_sdk::{
 };
 
 use crate::{
-    Changes, LAYOUTS, PANE_KIND, PANE_TITLE, SETTLE_MS, STALE_SECS, STALE_TIMER, Scanned,
-    file_name, key_label, message, no_changes_hint, tick, what_it_is,
+    Changes, LAYOUTS, PANE_KIND, PANE_TITLE, Scanned, file_name, key_label, message,
+    no_changes_hint, tick, what_it_is,
 };
 
 /// The launcher's id: a new pane's picker and ⌘K list it.
@@ -171,7 +173,7 @@ impl Changes {
             Err(why) => message("Nothing to show.", Some(*why)),
             Ok(folder) => {
                 self.track(folder);
-                self.refresh_if_stale(folder);
+                self.index(folder);
                 self.pane_body(view, folder)
             }
         };
@@ -186,26 +188,13 @@ impl Changes {
             .child(self.pane_hints())
     }
 
-    /// Ask again about a checkout whose scan is old, now that it's drawn.
-    /// Nothing else draws the pane while threads are quiet, so a timer
-    /// draws it again once the scan goes stale.
-    fn refresh_if_stale(&mut self, folder: &str) {
-        let Some(state) = self.subjects.get_mut(folder) else { return };
-        let age = host::now().saturating_sub(state.scanned_at);
-        let ready = state.scan.is_some() && !state.running && !state.dirty;
-        // When to draw again: when this scan goes stale, or (a scan is
-        // coming) a full interval after it starts.
-        let mut due_ms = u32::try_from(STALE_SECS * 1000).unwrap_or(u32::MAX) + SETTLE_MS;
-        if ready && age >= STALE_SECS {
-            state.dirty = true;
-            self.settle();
-        } else if ready {
-            due_ms = u32::try_from((STALE_SECS - age) * 1000).unwrap_or(u32::MAX);
-        }
-        if self.stale_timer.is_none() && !self.waiting {
-            let token = timer_token(STALE_TIMER);
-            host::set_timer(due_ms, &token);
-            self.stale_timer = Some(token);
+    /// Have the host index `folder`, once, so it says `files-changed` when
+    /// files in it change: the pane then scans it again, whoever changed
+    /// them. The list itself isn't wanted.
+    fn index(&mut self, folder: &str) {
+        if self.indexed.insert(folder.to_owned()) {
+            host::search_files(folder, "", 1);
+            self.declare(None);
         }
     }
 

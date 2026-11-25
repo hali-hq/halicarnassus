@@ -515,7 +515,8 @@ can open text files of any size and list folders:
   `host::watch(path, true)` sends `HostEvent::PathChanged(path)` when the file, or anything
   under the folder, changes (from the OS's file events, once per burst of changes; no need to
   poll). A project's files: `host::search_files(cwd, query, limit)` reads the host's index,
-  and `HostEvent::FilesChanged(cwd)` says when files under `cwd` (or its git state) changed.
+  and `HostEvent::FilesChanged(cwd)` says when files under `cwd` (or its git state) changed;
+  `HostEvent::GitChanged(cwd)` only when its repository's state moved (commit, checkout, staging).
 
 ## Web pages
 
