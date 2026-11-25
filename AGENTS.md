@@ -146,8 +146,8 @@ So waste turns into lag, not just into heat.
   Count draws and sample the main thread before and after, on a test instance, and put
   the numbers in the history entry. A covered window draws nothing, so counting draws
   needs `HAL_FLOAT=1`, which puts the window in front of the user's work: ask the user
-  first, and keep it brief. Sampling the main thread (`sample <pid>`) and timing draws with
-  `HAL_PUMP_FRAMES=1` work on a window in the background.
+  first, and keep it brief. A window in the background measures only what you drive (input,
+  or the frames `HAL_PUMP_FRAMES=1` plays before a screenshot); its idle numbers mean nothing.
   - **With the panel you changed on screen,** and the ones it affects: a loop shows only
     while its view draws. The viewer rendered itself 30 times a second for as long as a
     file was open, unnoticed until someone measured with one.

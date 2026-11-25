@@ -176,8 +176,8 @@ Measure before and after any change to rendering or invalidation, and put the nu
 history entry. Do it on a test instance (`HAL_DATA_DIR=/tmp/<name>`). Counting draws needs
 `HAL_FLOAT=1`: its window floats in the screen's corner above other apps without taking
 the keyboard, so it keeps drawing, but it sits over the user's work, so ask the user first
-and keep it brief. Otherwise launch with `HAL_BACKGROUND=1` (behind everything; `sample`
-and `HAL_PUMP_FRAMES=1` work there). A covered window draws nothing and
+and keep it brief. A `HAL_BACKGROUND=1` window (behind everything) measures only what you
+drive: input, or the frames `HAL_PUMP_FRAMES=1` plays before a screenshot. A covered window draws nothing and
 would measure as perfect, and bringing a window to the front steals the user's keystrokes.
 For a "before" on the same build, add `HAL_NO_VIEW_CACHE=1`.
 
