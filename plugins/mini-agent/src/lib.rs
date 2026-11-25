@@ -28,12 +28,17 @@
 //!   the window closed, the app's own "needs you" toast says one waits.
 //! - **Model:** Settings › Mini-agent (automatic: local, else Haiku at low
 //!   effort; or any provider's); ⌥M picks another for the next question only.
+//! - **Files:** dropped on the window or pasted into its input, they wait
+//!   as chips under it and go with the next question as paths ([`files`]),
+//!   which the model opens or puts on a task. ⌫ in an empty input takes off
+//!   the last one.
 //! - **Hand-off:** ⌘↵ picks a project and starts a normal thread there with
 //!   the question and the answer so far.
 //! - **Sidebar:** a section of its own (`hal.sidebar/sections`) listing the
 //!   days; the sidebar leaves its threads out of the project lists.
 
 mod day;
+mod files;
 mod flow;
 mod policy;
 
@@ -80,6 +85,9 @@ const DEFAULT_EFFORT: &str = "low";
 const LOCAL_EFFORT: &str = "thinking";
 /// `session`: what's typed in the window.
 const DRAFT_KEY: &str = "draft";
+/// The session key of the files waiting to go with the next question (a
+/// path a line).
+const FILES_KEY: &str = "files";
 /// Days the sidebar section lists before "Show more".
 const SHOWN_DAYS: usize = 5;
 /// Days whose questions the flow keeps (today's and yesterday's are shown).
@@ -93,12 +101,16 @@ const MAX_H: f32 = 560.;
 
 /// Keys the window's input takes: (name, title, defaults). Enter asks (or
 /// allows a card when nothing's typed) and Esc skips a card or closes.
-const KEYS: [(&str, &str, &[&str]); 4] = [
+const KEYS: [(&str, &str, &[&str]); 5] = [
     ("model", "Mini-agent: Another model for the next question", &["alt-m"]),
     ("handoff", "Mini-agent: Hand off to a full thread", &["cmd-enter"]),
     ("earlier", "Mini-agent: Show an earlier exchange", &["up"]),
     ("later", "Mini-agent: Show fewer exchanges", &["down"]),
+    ("unattach", "Mini-agent: Take off the last attached file", &["backspace"]),
 ];
+
+/// The window's drop target's action.
+const DROP: &str = "drop";
 
 /// The local provider's escalation tool, as its transcript shows it.
 const ESCALATE_TOOL: &str = "escalate";
@@ -113,6 +125,9 @@ struct MiniAgent {
     days: BTreeMap<String, String>,
     /// What's typed in the window.
     draft: String,
+    /// Files to go with the next question (absolute paths), in the order
+    /// they came.
+    files: Vec<String>,
     /// Exchanges the window shows, counting back from the latest (≥ 1).
     shown: usize,
     /// The model for the next question only (⌥M).
@@ -145,8 +160,9 @@ struct MiniAgent {
 /// a render copies little and parses nothing it parsed before.
 #[derive(Clone)]
 enum Part {
-    /// The question, and the `<focused-thread …/>` line sent with it.
-    Question(String, Option<String>),
+    /// The question, the `<focused-thread …/>` line sent with it, and the
+    /// files attached to it.
+    Question(String, Option<String>, Vec<String>),
     Answer(String),
     Step {
         line: String,
@@ -195,6 +211,8 @@ struct Exchange {
     question: String,
     /// The `<focused-thread …/>` line sent with the question.
     context: Option<String>,
+    /// The files attached to the question (absolute paths).
+    files: Vec<String>,
     /// A local model's escalation, answered by Claude: shown without the
     /// question, under the exchange that escalated.
     escalated: bool,
@@ -214,6 +232,14 @@ struct Exchange {
     ended: bool,
     /// Its thread is working on it now.
     busy: bool,
+}
+
+impl Exchange {
+    /// It starts with something the user asked (text, files or both), not
+    /// with what came before the first question.
+    fn is_question(&self) -> bool {
+        !self.question.is_empty() || !self.files.is_empty()
+    }
 }
 
 impl Plugin for MiniAgent {
@@ -236,6 +262,9 @@ impl Plugin for MiniAgent {
         self.days = util::restore(host::kv_get(DAYS_KEY)).unwrap_or_default();
         self.flow = flow::restore(host::kv_get(FLOW_KEY));
         self.draft = session::get(DRAFT_KEY).unwrap_or_default();
+        self.files = session::get(FILES_KEY)
+            .map(|files| files.lines().map(str::to_owned).collect())
+            .unwrap_or_default();
         self.shown = 1;
         self.cli = hal_cli(&host::app_info().app_path);
         host::extend(&[Extension {
@@ -279,6 +308,16 @@ impl Plugin for MiniAgent {
                 self.submit();
             }
             UiEvent::InputKey((state, key)) if state.id == INPUT => self.key(&key),
+            // Images pasted (the host stored them), and files copied in
+            // Finder and pasted (images among them are stored copies too).
+            UiEvent::InputAttachments((id, attachments)) if id == INPUT => {
+                self.attach(attachments.into_iter().map(|a| a.path).collect());
+            }
+            UiEvent::InputPaths((id, paths)) if id == INPUT => self.attach(paths),
+            UiEvent::FilesDropped((action, paths)) if action == DROP => {
+                self.attach(paths);
+                host::focus_input(INPUT);
+            }
             UiEvent::Action(a) => self.action(&a),
             _ => {}
         }
@@ -427,7 +466,7 @@ impl MiniAgent {
                 .exchanges(&thread, usize::MAX)
                 .0
                 .into_iter()
-                .filter(|e| !e.question.is_empty())
+                .filter(Exchange::is_question)
                 .enumerate()
                 .map(|(ix, e)| flow::Asked {
                     provider: CLAUDE.to_owned(),
@@ -457,6 +496,28 @@ impl MiniAgent {
     }
 
     // ---- The window ---------------------------------------------------------
+
+    /// Files to go with the next question, after the ones there already
+    /// (each once).
+    fn attach(&mut self, paths: Vec<String>) {
+        let before = self.files.len();
+        for path in paths {
+            if !path.is_empty() && !path.contains('\n') && !self.files.contains(&path) {
+                self.files.push(path);
+            }
+        }
+        if self.files.len() != before {
+            self.save_files();
+        }
+    }
+
+    fn save_files(&self) {
+        if self.files.is_empty() {
+            session::remove(FILES_KEY);
+        } else {
+            session::set(FILES_KEY, &self.files.join("\n"));
+        }
+    }
 
     fn toggle(&mut self) {
         if shown(&window_ref()) {
@@ -498,6 +559,9 @@ impl MiniAgent {
         } else if self.draft.is_empty() {
             keys.extend(self.keys_of("earlier").iter().map(String::as_str));
             keys.extend(self.keys_of("later").iter().map(String::as_str));
+            if !self.files.is_empty() {
+                keys.extend(self.keys_of("unattach").iter().map(String::as_str));
+            }
         }
         keys
     }
@@ -539,6 +603,10 @@ impl MiniAgent {
                 host::scroll_to_child(BODY, 0);
             }
             "later" => self.shown = self.shown.saturating_sub(1).max(1),
+            "unattach" if self.draft.is_empty() => {
+                self.files.pop();
+                self.save_files();
+            }
             _ => {}
         }
     }
@@ -567,6 +635,15 @@ impl MiniAgent {
             "set-model" => host::kv_set(MODEL_KEY, Some(arg)),
             "auto-model" => host::kv_set(MODEL_KEY, None),
             "set-effort" => host::kv_set(EFFORT_KEY, Some(arg)),
+            "unattach" => {
+                if let Ok(ix) = arg.parse::<usize>()
+                    && ix < self.files.len()
+                {
+                    self.files.remove(ix);
+                    self.save_files();
+                }
+                host::focus_input(INPUT);
+            }
             _ => {}
         }
     }
@@ -577,14 +654,15 @@ impl MiniAgent {
             return self.key("enter");
         }
         let text = self.draft.trim().to_owned();
-        if text.is_empty() {
+        if text.is_empty() && self.files.is_empty() {
             if let Some(card) = self.card() {
                 host::answer_permission(&card.thread, &card.tool, true, false);
             }
             return;
         }
-        let message = self.compose(&text);
         let (model, effort) = self.model_for_next();
+        let provider = provider_of(model.as_deref(), &models::Providers::load());
+        let message = files::append(&self.compose(&text), &self.files, &provider);
         let result = self.ask(&message, &text, model, effort, false);
         match result {
             Ok(()) => {
@@ -593,6 +671,8 @@ impl MiniAgent {
                 self.shown = 1;
                 self.draft.clear();
                 session::remove(DRAFT_KEY);
+                self.files.clear();
+                self.save_files();
                 host::set_input_text(INPUT, "");
             }
             Err(why) => self.error = Some(why),
@@ -619,7 +699,7 @@ impl MiniAgent {
         let index = match day.thread(&provider).cloned() {
             Some(thread) => {
                 let there = self.exchanges(&thread, usize::MAX).0;
-                let there = there.iter().filter(|e| !e.question.is_empty()).count();
+                let there = there.iter().filter(|e| e.is_question()).count();
                 there.max(day.next_index(&provider))
             }
             None => 0,
@@ -711,12 +791,14 @@ impl MiniAgent {
         let key = self.window_day();
         let Some(local) = self.day(&key).thread(flow::LOCAL).cloned() else { return };
         let (recent, _) = self.exchanges(&local, 2);
-        for (tool, message, question) in to_forward(&recent, &self.day(&key).forwarded) {
+        let (model, effort) = handover_model();
+        let provider = provider_of(model.as_deref(), &models::Providers::load());
+        for (tool, message, question) in to_forward(&recent, &self.day(&key).forwarded, &provider) {
             // Noted first, so nothing sends it twice.
             let mut noted = self.day(&key);
             noted.forwarded.push(tool);
             self.put_day(&key, noted);
-            let (model, effort) = handover_model();
+            let (model, effort) = (model.clone(), effort.clone());
             if let Err(why) = self.ask(&message, &question, model, effort, true) {
                 self.error = Some(format!("Couldn't hand it over: {why}"));
             }
@@ -884,7 +966,7 @@ answers about the user's threads.{earlier}",
     /// you pick.
     fn start_handoff(&mut self) {
         let typed = self.draft.trim();
-        let text = if typed.is_empty() {
+        let text = if typed.is_empty() && self.files.is_empty() {
             let (mut shown, _) = self.window_exchanges(2);
             let Some(mut last) = shown.pop() else { return };
             // Claude's answer to an escalation: the question is the one before.
@@ -892,18 +974,19 @@ answers about the user's threads.{earlier}",
                 && let Some(before) = shown.pop()
             {
                 last.question = before.question;
+                last.files = before.files;
             }
+            let question = with_files(&last.question, &last.files);
             let answer = last.answers.join("\n\n");
             if answer.is_empty() {
-                last.question
+                question
             } else {
                 format!(
-                    "{}\n\n---\nHanded over from the mini-agent, which answered:\n\n{answer}",
-                    last.question
+                    "{question}\n\n---\nHanded over from the mini-agent, which answered:\n\n{answer}"
                 )
             }
         } else {
-            typed.to_owned()
+            with_files(typed, &self.files)
         };
         // Start on the project of the thread you were in.
         let here = self.focused.as_deref().and_then(host::thread).map(|t| t.cwd);
@@ -919,6 +1002,8 @@ answers about the user's threads.{earlier}",
         self.pending_send = Some(handoff.text);
         self.draft.clear();
         session::remove(DRAFT_KEY);
+        self.files.clear();
+        self.save_files();
         host::close_modal();
         host::new_pane_thread(Some(&project.path));
     }
@@ -1068,8 +1153,10 @@ answers about the user's threads.{earlier}",
         let (_, model_name) = models::selected_model_name(model.as_deref(), &models, &providers);
         let placeholder = if has_card {
             "↵ allow · esc skip · or type a reply"
+        } else if self.files.is_empty() {
+            "Ask about Hal or your threads… (drop or paste files)"
         } else {
-            "Ask about Hal or your threads…"
+            "Ask about these files…"
         };
         let input_row =
             div()
@@ -1131,7 +1218,9 @@ answers about the user's threads.{earlier}",
             .w_full()
             .max_h(MAX_H)
             .flex_col()
+            .on_drop(DROP)
             .child(input_row)
+            .when(!self.files.is_empty(), |d| d.child(render_files(&self.files)))
             .child(body)
             .child(self.hints(has_card))
     }
@@ -1302,8 +1391,13 @@ fn arrange(
 }
 
 /// The local model's escalations in `exchanges` not yet `forwarded`: (tool
-/// id, the message for the hand-over model, the question).
-fn to_forward(exchanges: &[Exchange], forwarded: &[String]) -> Vec<(String, String, String)> {
+/// id, the message for the hand-over model on `provider`, the question).
+/// Files attached to the question go on with it.
+fn to_forward(
+    exchanges: &[Exchange],
+    forwarded: &[String],
+    provider: &str,
+) -> Vec<(String, String, String)> {
     let mut out: Vec<(String, String, String)> = Vec::new();
     for exchange in exchanges {
         for (tool, reason) in &exchange.escalations {
@@ -1315,6 +1409,7 @@ fn to_forward(exchanges: &[Exchange], forwarded: &[String]) -> Vec<(String, Stri
                 exchange.context.as_ref().map(|c| format!("{c}\n")).unwrap_or_default(),
                 exchange.question
             );
+            let message = files::append(&message, &exchange.files, provider);
             out.push((tool.clone(), message, exchange.question.clone()));
         }
     }
@@ -1583,7 +1678,8 @@ fn to_part(item: Item, reads: Option<&str>, thread: &str) -> Part {
                 .map(|(first, _)| first)
                 .filter(|first| first.starts_with(CONTEXT_TAG))
                 .map(str::to_owned);
-            Part::Question(strip_context(&text), context)
+            let (question, files) = files::split(&strip_context(&text));
+            Part::Question(question, context, files)
         }
         Item::Assistant((text, _)) if !text.trim().is_empty() => Part::Answer(text),
         Item::Tool(call) => {
@@ -1630,8 +1726,8 @@ fn to_part(item: Item, reads: Option<&str>, thread: &str) -> Part {
 fn group(parts: Vec<Part>) -> Vec<Exchange> {
     let mut out: Vec<Exchange> = Vec::new();
     for part in parts {
-        if let Part::Question(question, context) = part {
-            out.push(Exchange { question, context, ..Default::default() });
+        if let Part::Question(question, context, files) = part {
+            out.push(Exchange { question, context, files, ..Default::default() });
             continue;
         }
         if out.is_empty() {
@@ -1705,6 +1801,21 @@ fn render_exchange(exchange: &Exchange) -> El {
                 .child(div().flex_1().min_w_0().child(sel_text(exchange.question.clone()))),
         );
     }
+    if !exchange.escalated && !exchange.files.is_empty() {
+        let names: Vec<&str> = exchange.files.iter().map(|f| files::name(f)).collect();
+        col = col.child(
+            div()
+                .flex_row()
+                .items_center()
+                .gap(6.)
+                .pl(16.)
+                .text_xs()
+                .text_color("text-faint")
+                .tooltip(exchange.files.join("\n"))
+                .child(icon("paperclip").size(11.))
+                .child(div().flex_1().min_w_0().truncate().child(names.join(", "))),
+        );
+    }
     let busy = exchange.busy && exchange.card.is_none();
     if !exchange.steps.is_empty() || busy {
         let label = match (busy, exchange.steps.last()) {
@@ -1751,6 +1862,72 @@ fn render_exchange(exchange: &Exchange) -> El {
         col = col.child(render_card(card));
     }
     col
+}
+
+/// The files waiting to go with the next question, as chips: a thumbnail
+/// for an image, else an icon, the name, and × to take it off.
+fn render_files(paths: &[String]) -> El {
+    div()
+        .flex_row()
+        .flex_wrap()
+        .gap(6.)
+        .px(16.)
+        .py(8.)
+        .border_b(1.)
+        .border_color("border")
+        .children(paths.iter().enumerate().map(|(ix, path)| {
+            let preview = if files::is_image(path) {
+                div()
+                    .size(20.)
+                    .rounded(4.)
+                    .overflow_hidden()
+                    .flex_none()
+                    .child(image(path.clone()).size_full().object_cover())
+            } else {
+                div().flex_none().child(icon("file").size(13.).text_color("text-faint"))
+            };
+            div()
+                .id(format!("file-{ix}"))
+                .flex_row()
+                .items_center()
+                .gap(6.)
+                .max_w(240.)
+                .pl(4.)
+                .pr(2.)
+                .py(2.)
+                .rounded(6.)
+                .border_1()
+                .border_color("border-strong")
+                .text_xs()
+                .tooltip(path.clone())
+                .child(preview)
+                .child(div().flex_1().min_w_0().truncate().child(files::name(path).to_owned()))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(16.)
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .rounded(4.)
+                        .text_color("text-faint")
+                        .hover(|s| s.bg("surface-hover").text_color("text"))
+                        .cursor_pointer()
+                        .tooltip("Remove")
+                        .on_click(format!("unattach:{ix}"))
+                        .child(icon("x").size(10.)),
+                )
+        }))
+}
+
+/// A hand-off's message: `text`, then the files attached, by path.
+fn with_files(text: &str, paths: &[String]) -> String {
+    if paths.is_empty() {
+        return text.to_owned();
+    }
+    let list: Vec<String> = paths.iter().map(|p| format!("- {p}")).collect();
+    let files = format!("Attached files:\n{}", list.join("\n"));
+    if text.is_empty() { files } else { format!("{text}\n\n{files}") }
 }
 
 fn render_card(card: &Card) -> El {
@@ -1961,11 +2138,55 @@ mod tests {
         let mut e = exchange("refactor it");
         e.context = Some(format!("{CONTEXT_TAG} id=\"t\" />"));
         e.escalations = vec![("e1".into(), "big".into()), ("e1".into(), "big".into())];
-        let out = to_forward(std::slice::from_ref(&e), &[]);
+        let out = to_forward(std::slice::from_ref(&e), &[], CLAUDE);
         assert_eq!(out.len(), 1);
         assert!(out[0].1.starts_with("<focused-thread id=\"t\" />\nrefactor it"), "{}", out[0].1);
         assert!(out[0].1.ends_with("handed this question to you: big)"));
-        assert!(to_forward(&[e], &["e1".into()]).is_empty());
+        assert!(to_forward(&[e], &["e1".into()], CLAUDE).is_empty());
+    }
+
+    #[test]
+    fn escalations_take_the_files_along() {
+        let mut e = exchange("what's in this?");
+        e.files = vec!["/tmp/shot.png".into()];
+        e.escalations = vec![("e1".into(), "an image".into())];
+        let out = to_forward(&[e], &[], CLAUDE);
+        let (question, files) = files::split(&out[0].1);
+        assert!(question.ends_with("handed this question to you: an image)"), "{question}");
+        assert_eq!(files, ["/tmp/shot.png"]);
+        assert!(out[0].1.contains("with Read"), "the hint is for the hand-over model");
+    }
+
+    #[test]
+    fn questions_show_without_their_files() {
+        let sent = files::append(
+            &format!("{CONTEXT_TAG} id=\"a\" />\nfile this"),
+            &["/tmp/shot.png".into()],
+            flow::LOCAL,
+        );
+        let Part::Question(question, context, files) =
+            to_part(Item::User((sent, Vec::new())), None, "t")
+        else {
+            panic!("not a question")
+        };
+        assert_eq!(question, "file this");
+        assert_eq!(context.as_deref(), Some("<focused-thread id=\"a\" />"));
+        assert_eq!(files, ["/tmp/shot.png"]);
+        // Files alone still count as a question.
+        let alone = files::append("", &["/tmp/a.pdf".into()], CLAUDE);
+        let exchanges = group(vec![to_part(Item::User((alone, Vec::new())), None, "t")]);
+        assert!(exchanges[0].is_question());
+        assert!(!Exchange::default().is_question());
+    }
+
+    #[test]
+    fn hand_offs_list_the_files() {
+        assert_eq!(with_files("look", &[]), "look");
+        assert_eq!(
+            with_files("look", &["/a.png".into(), "/b.pdf".into()]),
+            "look\n\nAttached files:\n- /a.png\n- /b.pdf"
+        );
+        assert_eq!(with_files("", &["/a.png".into()]), "Attached files:\n- /a.png");
     }
 
     #[test]

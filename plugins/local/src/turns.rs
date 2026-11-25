@@ -1030,8 +1030,8 @@ mod tests {
         fn resolve(&mut self, _sess: &Sess, call: &Call) -> Result<Job, String> {
             Ok(match call.clone() {
                 Call::ReadFile { path, offset } => Job::Read { path, offset },
-                Call::CreateTask { title, description, .. } => {
-                    Job::CreateTask { dir: "/p".into(), title, description }
+                Call::CreateTask { title, description, files, .. } => {
+                    Job::CreateTask { dir: "/p".into(), title, description, files }
                 }
                 Call::SendToThread { id, text } => Job::Send { thread: id, text },
                 Call::Escalate { reason } => Job::Escalate { reason },

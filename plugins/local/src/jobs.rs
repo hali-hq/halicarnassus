@@ -137,10 +137,11 @@ pub fn resolve(sess: &Sess, call: &Call, no_project: bool) -> Result<Job, String
         Call::Tasks { project, id } => {
             Job::Tasks { dir: project_for(sess, project, no_project, &projects)?, id }
         }
-        Call::CreateTask { project, title, description } => Job::CreateTask {
+        Call::CreateTask { project, title, description, files } => Job::CreateTask {
             dir: project_for(sess, project, no_project, &projects)?,
             title,
             description,
+            files: files.iter().map(|f| absolute(f, &sess.cwd)).collect(),
         },
         Call::SendToThread { id, text } => Job::Send { thread: thread_id(&id)?, text },
         Call::Escalate { reason } => Job::Escalate { reason },
