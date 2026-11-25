@@ -85,45 +85,32 @@ Layout (details in `README.md`):
 - **Plugin release builds use `panic = "abort"`** and `opt-level = "s"`, so a panic can't be
   caught inside the plugin.
 
-## Plugin workers
+## Asynchronous requests from plugins
 
-A plugin that posts to a worker (`hal_sdk::worker`) has turned a synchronous call into a
-conversation. Check each of these; all were real bugs in Files and Import's first
-versions (2026-11-24).
+When a plugin asks for something whose answer comes later (a worker message, a process's
+output, an HTTP request, a timer), a synchronous call has become a conversation. Check:
 
-- **No echo across frames.** Every worker answer redraws the plugin's views. If `render`
-  (or what it calls: a fetch, a poll, a sync) can post again, the plugin talks to its worker
-  at frame rate. The host's loop guard only sees one pass, so nothing logs it. Files
-  re-listed every frame while the host indexed a folder, and again for a folder it couldn't
-  read. Post from events and real changes, and remember a failure so a poll doesn't retry
-  it. **must fix.**
-- **Answers match their request.** Tag each request (a sequence number from one counter, not
-  per view or pane: a new view can reuse a key) and drop answers that aren't the latest, or
-  that are for another root, folder or thread than the one shown now. **should fix.**
-- **One request in flight.** Asks that come in meanwhile set a flag and post once the answer
-  is back, instead of queueing work whose answers will all be thrown away. **should fix.**
-- **Don't wait forever.** Turning a plugin off stops its workers without telling it, so an
-  in-flight flag can stick for good. Give it an age after which it counts as lost (Tasks,
-  Files and Import use 10–60 s), or don't keep one. **should fix.**
-- **`WorkerError` stops the worker.** After a crash, messages already queued run in a fresh
-  instance and still answer, with empty state ("no session found" for an import the user had
-  retried meanwhile). The handler calls `worker::stop(name)`, runs once, and puts only the
-  error's first line in front of the user (the whole text is in the log). **should fix.**
-- **What the worker learns, the worker says.** A flag that depends on work done in the worker
-  (Import's "the list is complete", which waits on T3 Code's rows) is sent by the worker,
-  not guessed by the plugin from its own copy, which is wrong while messages are queued.
-  **should fix.**
-- **The text encoding round-trips every value.** Split on `'\n'`, never `lines()`: it drops a
-  `\r` that ends a line, and macOS names a hidden file `Icon\r`. Escape the separators a
-  value can contain (file names can hold a newline). Test the encoding with those values.
-  **should fix.**
-- **The capability path stays.** A worker can't ask for a capability, so a plugin falls back
-  to its synchronous path while the capability isn't `Allowed`: that's how the user gets
-  asked. Check that the fallback still runs after a `WorkerError`. **should fix.**
-- **The worker pays.** Ask for the numbers (`HAL_SLOW_CALLS` on a release build) and check
-  that decoding the answer on the main thread costs well under the work it replaced. An
-  answer as big as the input, especially as JSON, can cost more than doing the work
-  (see The plugin runtime). **consider**, or **should fix** if the numbers show no gain.
+- **Nothing re-asks from the redraw its own answer causes.** An answer that arrives redraws
+  the plugin's views. If `render`, or a poll it runs, can post the request again, the plugin
+  and its worker (or process) talk to each other at frame rate. Nothing logs it: the host's
+  loop guard only sees one pass. It shows up only in a state where the poll keeps running,
+  such as a folder still being indexed or one that can't be read, so ask what makes the
+  poll stop. Requests come from events and real changes; a failure isn't retried on every
+  poll. **must fix.**
+- **An answer is matched to the request and state it was for.** Tag requests and drop
+  answers that are out of date, or that are for something no longer shown. **should fix.**
+- **Requests are bounded.** One in flight per thing; asks made meanwhile are coalesced into
+  one more; one that never answers is given up after a while (disabling a plugin stops its
+  workers without telling it). **should fix.**
+- **Failure paths leave nothing behind.** Flags are reset, and nothing already queued
+  answers later from a fresh start (on `WorkerError`, stop the worker). **should fix.**
+- **What crosses as text round-trips every value it can hold.** Separators and line endings
+  a value may contain are escaped or survive the split (`lines()` drops a trailing `\r`).
+  Test the encoding with such values. **should fix.**
+- **Workers:** a worker can't ask for a capability, so the synchronous path that asks must
+  still run while it isn't granted, and after the worker fails. And a worker must pay: ask
+  for numbers (`HAL_SLOW_CALLS`, release build) showing that decoding its answer costs well
+  under the work it moved (see The plugin runtime).
 
 ## Persisted state and outside formats
 

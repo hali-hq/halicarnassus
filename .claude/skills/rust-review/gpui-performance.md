@@ -152,9 +152,9 @@ on every display refresh (see `docs/history/2026-11-24.md`).
   - **should fix:** a plugin call that does I/O over many files, or compute measured over a
     few ms on a release build, on the main thread where a worker would cut it. Check that
     decoding the worker's answer doesn't cost as much as the work (see `project.md`, The
-    plugin runtime), and go through `project.md`'s Plugin workers checklist: a worker
-    answer redraws the plugin, so one that can post again from `render` loops at frame
-    rate.
+    plugin runtime), and go through `project.md`'s Asynchronous requests from
+    plugins: an answer redraws the plugin, so one that can ask again from `render` loops
+    at frame rate.
   - **must fix:** new host code that reads or writes files on the main thread per event,
     per render or per plugin call.
 
