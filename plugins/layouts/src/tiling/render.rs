@@ -840,11 +840,24 @@ fn island(r: [f32; 4], (width, height): (f32, f32)) -> [f32; 4] {
 /// corners. As `at` can be a pixel off, the rings start a pixel inside the
 /// pane, under it, so no sliver of window shows between the pane and its
 /// light.
+///
+/// It's cut off a gap out from the pane, where the panes beside it start:
+/// with a see-through theme the panes don't hide what's under them, and
+/// the light would show through them.
 fn focus_glow(at: [f32; 4]) -> El {
-    let glow = div().absolute().left(at[0]).top(at[1]).w(at[2] - at[0]).h(at[3] - at[1]);
-    (-1..=GLOW_REACH).fold(glow, |glow, out| {
+    let (w, h) = (at[2] - at[0], at[3] - at[1]);
+    let glow = div().absolute().left(ISLAND_GAP).top(ISLAND_GAP).w(w).h(h);
+    let glow = (-1..=GLOW_REACH).fold(glow, |glow, out| {
         glow.child(glow_ring(out).inset(-(out as f32)).rounded(ISLAND_RADIUS + out as f32))
-    })
+    });
+    div()
+        .absolute()
+        .left(at[0] - ISLAND_GAP)
+        .top(at[1] - ISLAND_GAP)
+        .w(w + 2. * ISLAND_GAP)
+        .h(h + 2. * ISLAND_GAP)
+        .overflow_hidden()
+        .child(glow)
 }
 
 /// How far the focused pane's light reaches, in px (one ring each): twice
@@ -891,7 +904,7 @@ fn corners(
         if left { el.left(-out - 1.) } else { el.right(-out - 1.) }
     };
     // Only near the glow do its rings cross a corner.
-    let reach = GLOW_REACH as f32 + ISLAND_RADIUS;
+    let reach = ISLAND_GAP + ISLAND_RADIUS;
     let glow = here.zip(glow).filter(|(h, g)| {
         h[0] - reach < g[2] && g[0] < h[2] + reach && h[1] - reach < g[3] && g[1] < h[3] + reach
     });
@@ -910,7 +923,7 @@ fn corners(
                 // The corner's box, in the layout: inside the frame.
                 let x = if left { h[0] + 1. } else { h[2] - 1. - ISLAND_RADIUS };
                 let y = if top { h[1] + 1. } else { h[3] - 1. - ISLAND_RADIUS };
-                for out in 1..=GLOW_REACH {
+                for out in 1..=ISLAND_GAP as i32 {
                     let o = out as f32;
                     cap = cap.child(
                         glow_ring(out)
