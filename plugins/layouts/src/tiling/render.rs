@@ -238,12 +238,18 @@ impl Tiling {
                 self.empty_pane(pane, cx)
             } else {
                 // Tell what it shows that it's in an island, so it can
-                // frame its insides to match (the conversation's drawer, a card).
-                div().flex_1().min_h_0().child(mount(
-                    pane.show.as_str(),
-                    slot_of(pane),
-                    ISLAND_PROPS,
-                ))
+                // frame its insides to match (the conversation's drawer, a
+                // card). A thread is told which pane it's in too, as its
+                // header is, so they pair up. Only a thread: the sidebar
+                // keeps one slot everywhere (`slot_of`), and a view is kept
+                // only while its props stay the same, but its pane's id
+                // changes as it's hidden and shown and between workspaces.
+                let id = pane.id.to_string();
+                let props = match pane.show.starts_with("thread:") {
+                    true => props(&[("chrome", "islands"), ("pane", &id)]),
+                    false => props(&[("chrome", "islands")]),
+                };
+                div().flex_1().min_h_0().child(mount(pane.show.as_str(), slot_of(pane), props))
             })
             // The pane being moved (or carried in, or dragged), in its new
             // place under the glass.
@@ -475,6 +481,9 @@ impl Tiling {
                                     ("thread", thread),
                                     ("line", &height.to_string()),
                                     ("untitled", "1"),
+                                    // Which pane's: the conversation in it is
+                                    // told too, so they pair up.
+                                    ("pane", &id.to_string()),
                                 ])
                             },
                         )),

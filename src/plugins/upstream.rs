@@ -243,7 +243,7 @@ fn as_user_copy(mut files: Files, sdk: &Path) -> Files {
 
 /// A copy of the SDK that builds on its own (no workspace fields): what user
 /// plugins build against in the installed app, and project plugins always
-/// (through their `.halicarnassus/sdk` link).
+/// (through `manager::project_build_tree`).
 pub fn standalone_sdk_dir() -> PathBuf {
     store::data_dir().join("sdk")
 }
