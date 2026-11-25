@@ -35,6 +35,7 @@ and watch the window update while you keep working.
 │  hal.key-helper  hold ⌘, ⌥, ⌃ or ⇧ to see the shortcuts they start        │
 │  hal.claude    runs threads on Claude Code (an agent provider)            │
 │  hal.codex     runs threads on OpenAI's Codex (`codex app-server`)        │
+│  hal.antigravity  runs threads on Google's Antigravity (`agy acp`)        │
 │  hal.local     runs threads on small models on this Mac (Ollama, …),      │
 │                handing real work to Claude                                │
 │  hal.diagrams  ```mermaid / ```vega-lite blocks drawn natively wherever   │
