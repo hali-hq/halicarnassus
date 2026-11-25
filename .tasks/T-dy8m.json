@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795573187,
+  "description": "Found reviewing T-ss6o. The conversation's sender chips and sent-thread chips (`plugins/conversation/src/lib.rs`, around the `From thread …` row) and mention resolving (`host::threads()`) read other threads' state. Neither the plugin-wide `subscribe` nor the per-view `subscribe_view` lists those threads, so a chip can stay clickable (or keep an old title) after its thread is deleted or renamed. Fix: list the threads a view's transcript names (senders, mentions) in its `subscribe_view`, or read them in a way the debug read check sees. Check with a debug build: the `[interests]` log should name these reads.",
+  "id": "T-dy8m",
+  "labels": [
+    "conversation",
+    "performance"
+  ],
+  "priority": 4,
+  "size": "s",
+  "status": "backlog",
+  "title": "Conversation: sender chips and mentions read other threads no interest covers",
+  "updated": 1795573187
+}
