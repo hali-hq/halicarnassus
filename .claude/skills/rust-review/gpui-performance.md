@@ -173,9 +173,11 @@ on every display refresh (see `docs/history/2026-11-24.md`).
 ## Measuring
 
 Measure before and after any change to rendering or invalidation, and put the numbers in the
-history entry. Do it on a test instance (`HAL_DATA_DIR=/tmp/<name>`) launched with
-`HAL_FLOAT=1`. Its window floats in the screen's corner above other apps without taking
-the keyboard, so it keeps drawing while the user works. A covered window draws nothing and
+history entry. Do it on a test instance (`HAL_DATA_DIR=/tmp/<name>`). Counting draws needs
+`HAL_FLOAT=1`: its window floats in the screen's corner above other apps without taking
+the keyboard, so it keeps drawing, but it sits over the user's work, so ask the user first
+and keep it brief. Otherwise launch with `HAL_BACKGROUND=1` (behind everything; `sample`
+and `HAL_PUMP_FRAMES=1` work there). A covered window draws nothing and
 would measure as perfect, and bringing a window to the front steals the user's keystrokes.
 For a "before" on the same build, add `HAL_NO_VIEW_CACHE=1`.
 

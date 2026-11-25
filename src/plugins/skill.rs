@@ -384,8 +384,11 @@ Driving the user's own window works, but it clicks and types in front of them, s
 small checks. For anything longer, or anything that sends messages, use a separate instance
 with its own data folder, socket and plugin folder:
 
-- Start it as a background shell command, with a time limit so it quits even if you forget:
-  `HAL_DATA_DIR=/tmp/<name> HAL_EXIT_AFTER=1800 {app}`. Talk to it with
+- Only start one when you can't check the change any other way. Start it as a background
+  shell command, behind the user's windows and with a time limit so it quits even if you
+  forget: `HAL_DATA_DIR=/tmp/<name> HAL_BACKGROUND=1 HAL_EXIT_AFTER=1800 {app}`. Never open
+  it in front of the user's work (without `HAL_BACKGROUND=1`) unless they agree. Screenshots
+  (`hal screenshot`) and driving it work from behind. Talk to it with
   `HAL_DATA_DIR=/tmp/<name> {hal} …` (the CLI, not the tool: the tool talks to this window).
 - Add `HAL_GRANT_ALL=1` to test sending messages or switching modes with `hal` through the
   composer: otherwise built-ins refuse to do that for `hal` input, as in the user's window.
