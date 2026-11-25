@@ -201,8 +201,13 @@ For a "before" on the same build, add `HAL_NO_VIEW_CACHE=1`.
   call, a loop of effects) or a wait on the system (Metal, the window server). macOS's own
   hang reports, when it writes one, are in `/Library/Logs/DiagnosticReports/`.
   `HAL_STALL_AT=<secs>` stalls a test instance on purpose.
-- **CPU:** `top -l 3 -s 2 -pid <pid> -stats pid,cpu`. Use it as a quick cross-check, not as
-  proof.
+- **CPU and wake-ups:** `ps -o cputime= -p <pid>` before and after a minute idle, and
+  `top -c d -l 2 -s 60 -pid <pid> -stats pid,cpu,idlew,csw` (the second sample). Without
+  `-c d`, `top`'s IDLEW and CSW count from launch, not per interval.
+- **Measuring moves timers.** `hal ui` and `hal screenshot` draw a frame, so a timer re-armed
+  from `render` ticks once per call: don't poll with them while counting timers. A window
+  that gets no frames (covered, the display asleep) stops those timers altogether; a panel
+  that looks frozen then isn't a bug.
 
 ## What to report
 

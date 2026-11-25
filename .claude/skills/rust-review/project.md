@@ -65,6 +65,13 @@ Layout (details in `README.md`):
 - **Effects re-render every plugin view.** An effect that doesn't change what's drawn mustn't
   bump the epoch (see `apply_effects`), or a plugin that repeats it in `render` loops forever.
   Timers outlive hot reloads: a plugin that re-arms on render needs its own token per arm.
+  - **A new `Effect` gets its `reach` on purpose.** If its handler notifies what it changes
+    itself, or only stores state, it's `Reach::Nothing`. Anything a plugin may call from
+    `render` must be. `FileViewWrap` was `Own` though its handler redraws the file view, and
+    the viewer, setting it from `render`, rendered 30 times a second.
+- **Replacing a poll with events:** list what the poll read and name the event that says
+  each value changed. One that changes with no event (a thread's context size arrives after
+  `turn-finished`, with none) is read when it matters, or the poll stays for it.
 - **Logic two plugins need goes in the SDK.** Copies drift (mention parsing and model names
   did), and the drifted copy is the bug.
 - **Hot reload carries state:** `save_state` hands it to `init(previous)`. `init` must accept an

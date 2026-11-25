@@ -100,6 +100,9 @@ to apply blindly. [project.md](project.md) overrides anything here.
 - **Locks are held briefly.** Never across `.await`, I/O or a callback that might take the same
   lock. A lock that guards one value means one lock call per access.
 - **Channels:** the sender or receiver going away is handled, not unwrapped.
+- **"Wait for the next change" takes what the caller saw last** (a version or counter, checked
+  under the lock that bumps it). Otherwise a change between two waits is lost until the one
+  after it.
 - **`Send`/`Sync` come from the types,** not from `unsafe impl` (C-SEND-SYNC, M-TYPES-SEND).
 - **Ordering assumptions are written down:** "this runs after X because …"
 

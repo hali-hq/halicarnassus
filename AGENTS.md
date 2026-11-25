@@ -128,6 +128,12 @@ So waste turns into lag, not just into heat.
   `project.md`). That includes file reads and writes on every event or plugin call:
   after the Mac wakes, its security checks can make each one slow, and the window froze
   for a minute that way once.
+- **Don't poll for what the app can hear about.** A thread waking on a tick, a view checking
+  every half second or a plugin timer re-reading state all wake the app while nothing
+  changes. Files and folders: the app's watcher (`src/watcher.rs`). Another thread's work: a
+  condvar or channel it signals. Plugins: a host event (a new event case is fine). A timer is
+  for time shown on screen (a countdown, "3 min ago"), a settle or debounce, or a bounded
+  retry. Arm it from `render`, so it stops when nothing draws.
 - **Plugins mustn't answer their own echo.** An effect that causes an event the same
   plugin (or another) answers with that effect again loops without the window getting a
   turn. The host breaks it up and logs "host events in one pass, a loop?"; treat that
@@ -137,6 +143,13 @@ So waste turns into lag, not just into heat.
   Count draws and sample the main thread before and after, on a test instance launched with
   `HAL_FLOAT=1`. Its window stays visible without taking the user's keyboard; a covered
   window draws nothing. Put the numbers in the history entry.
+  - **With the panel you changed on screen,** and the ones it affects: a loop shows only
+    while its view draws. The viewer rendered itself 30 times a second for as long as a
+    file was open, unnoticed until someone measured with one.
+  - **Build the "before" first.** Editing while it builds leaks your changes into it. Once
+    you've started, build the base from a clean copy (`git archive <base> | tar -x -C
+    /tmp/<name>`, with its own `CARGO_TARGET_DIR`), and give it its own data dir: plugins
+    rebuilt against a changed WIT won't load in the old host.
   `.claude/skills/rust-review/gpui-performance.md` explains how GPUI frames work, how to
   measure, and what reviews flag.
 
