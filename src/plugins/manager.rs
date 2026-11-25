@@ -14,13 +14,18 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{LazyLock, Mutex, PoisonError},
     time::{Duration, SystemTime},
 };
 
+use futures::{
+    StreamExt as _,
+    channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
+    future::{Either, select},
+};
 use gpui::{App, AppContext as _, AsyncApp, BorrowAppContext as _};
 
 use super::{
@@ -31,10 +36,18 @@ use super::{
     toolchain::{self, Toolchain},
     upstream::{self, Outcome},
 };
-use crate::{app_state, processes::grants::ProjectPlugins, store};
+use crate::{
+    app_state,
+    processes::grants::ProjectPlugins,
+    store,
+    watcher::{self, Scope, WatchId},
+};
 
 const WASM_TARGET: &str = "wasm32-wasip2";
-const WATCH_EVERY: Duration = Duration::from_millis(700);
+/// How soon [`watch`] looks again at what was still settling after a change
+/// (a plugin found gone, a `.wasm` too fresh to read, a build under way),
+/// and how often it rescans if the file watcher isn't running.
+const RECHECK_AFTER: Duration = Duration::from_millis(700);
 
 // ---- Restarting in place (see `crate::handoff`) ------------------------------------
 
@@ -446,12 +459,16 @@ fn sdk_for(origin: Origin) -> Option<PathBuf> {
 
 // ---- Build info ------------------------------------------------------------------------
 
-const PROBE_EVERY: Duration = Duration::from_secs(2);
+/// How often [`probe_sources`] looks even when nothing woke it: the folders
+/// watched don't cover the git state of every plugin's checkout (a user's or
+/// a project's plugin), and `git status` is redone this often anyway.
+const PROBE_BACKSTOP: Duration = Duration::from_secs(60);
 
 /// Keep each plugin's source info (newest file, git checkout) current for
-/// `hal status` and the Plugins panel. Off the main thread; git runs only
-/// when something changed (see `build_info`).
-async fn probe_sources(cx: &mut AsyncApp) {
+/// `hal status` and the Plugins panel: now, then whenever `wake` says a
+/// plugin folder changed or the plugins did. Off the main thread; git runs
+/// only when something changed (see `build_info`).
+async fn probe_sources(mut wake: UnboundedReceiver<()>, cx: &mut AsyncApp) {
     let mut prober = build_info::Prober::default();
     loop {
         let targets: Vec<(String, Origin, PathBuf)> = cx.update(|cx| {
@@ -494,7 +511,9 @@ async fn probe_sources(cx: &mut AsyncApp) {
                 registry::bump_epoch(cx);
             }
         });
-        cx.background_executor().timer(PROBE_EVERY).await;
+        if let Woken::Closed = woken(&mut wake, Some(PROBE_BACKSTOP), cx).await {
+            return;
+        }
     }
 }
 
@@ -643,7 +662,10 @@ pub fn start(cx: &mut App) {
     }
     cx.update_global::<PluginRegistry, _>(|r, _| r.entries = entries);
     registry::update_active_cwd(cx);
-    cx.spawn(async move |cx| probe_sources(cx).await).detach();
+    let (probe_tx, probe_rx) = unbounded();
+    let (pass_tx, pass_rx) = unbounded();
+    observe_inputs(&pass_tx, cx);
+    cx.spawn(async move |cx| probe_sources(probe_rx, cx).await).detach();
     cx.spawn(async move |cx| {
         ask_about_projects(unasked, cx).await;
         let keys: Vec<(String, Origin)> = cx.update(|cx| {
@@ -672,7 +694,8 @@ pub fn start(cx: &mut App) {
         })
         .detach();
         check_updates(cx).await;
-        watch(projects_seen, cx).await;
+        let wakes = Wakes { pass: pass_tx, probe: probe_tx };
+        watch(projects_seen, pass_rx, wakes, cx).await;
     })
     .detach();
 }
@@ -1118,23 +1141,192 @@ fn set_error(key: &str, origin: Origin, error: Option<String>, cx: &mut App) {
     registry::bump_epoch(cx);
 }
 
+/// Where [`watch`] and [`probe_sources`] hear that something changed.
+struct Wakes {
+    /// [`watch`]'s own: a plugin folder changed, or what decides which
+    /// plugins there are ([`observe_inputs`]).
+    pass: UnboundedSender<()>,
+    /// [`probe_sources`]': a plugin folder changed, or plugins came or went.
+    probe: UnboundedSender<()>,
+}
+
+/// How a wait in [`woken`] ended.
+enum Woken {
+    /// Something sent a wake-up, or the timeout passed.
+    Go,
+    /// Nothing can send one any more.
+    Closed,
+}
+
+/// Wait for a wake-up, or at most `timeout`. Takes every wake-up queued by
+/// then, so a burst makes one pass.
+async fn woken(
+    wake: &mut UnboundedReceiver<()>,
+    timeout: Option<Duration>,
+    cx: &AsyncApp,
+) -> Woken {
+    let got = match timeout {
+        None => wake.next().await,
+        Some(after) => match select(cx.background_executor().timer(after), wake.next()).await {
+            Either::Left(_) => Some(()),
+            Either::Right((got, _)) => got,
+        },
+    };
+    if got.is_none() {
+        return Woken::Closed;
+    }
+    while wake.try_recv().is_ok() {}
+    Woken::Go
+}
+
+/// What decides which plugins there are, other than the disk: the projects
+/// (trusted, and not asked about yet) and whose live reload is on.
+type Inputs = (Vec<PathBuf>, Vec<PathBuf>, BTreeSet<String>);
+
+fn inputs(cx: &App) -> Inputs {
+    let (trusted, unasked) = project_folders(cx);
+    let live = cx.try_global::<UiConfig>().map(|c| c.live_reload.clone()).unwrap_or_default();
+    (trusted, unasked, live)
+}
+
+/// Wake [`watch`] when [`inputs`] change: a project opened or trusted, live
+/// reload turned on. They live in the app's state and the UI config, so
+/// those are observed (cheap to compare on each change).
+fn observe_inputs(wake: &UnboundedSender<()>, cx: &mut App) {
+    let last = RefCell::new(inputs(cx));
+    let wake = wake.clone();
+    let check = Rc::new(move |cx: &mut App| {
+        let now = inputs(cx);
+        if *last.borrow() != now {
+            *last.borrow_mut() = now;
+            let _ = wake.unbounded_send(());
+        }
+    });
+    let on_config = check.clone();
+    cx.observe_global::<UiConfig>(move |cx| on_config(cx)).detach();
+    cx.observe(&app_state::get(cx), move |_, cx| check(cx)).detach();
+}
+
+/// The file watches [`watch`] holds, by path.
+#[derive(Default)]
+struct FolderWatches(HashMap<PathBuf, WatchId>);
+
+impl FolderWatches {
+    /// Watch what's `wanted`, and stop watching the rest. False if the file
+    /// watcher isn't running, so nothing will say when files change.
+    fn sync(&mut self, wanted: Vec<(PathBuf, Scope)>, wakes: &Wakes, cx: &mut App) -> bool {
+        self.0.retain(|path, id| {
+            let keep = wanted.iter().any(|(p, _)| p == path);
+            if !keep {
+                watcher::unwatch(*id, cx);
+            }
+            keep
+        });
+        let mut running = true;
+        for (path, scope) in wanted {
+            if self.0.contains_key(&path) {
+                continue;
+            }
+            let (pass, probe) = (wakes.pass.clone(), wakes.probe.clone());
+            let shown = path.display().to_string();
+            let handler: watcher::Handler = Rc::new(move |change, _| match change {
+                Ok(change) => {
+                    // A commit or checkout elsewhere in the repository moves
+                    // only what the probe shows (branch, commit).
+                    if !change.paths.is_empty() || change.rescan {
+                        let _ = pass.unbounded_send(());
+                    }
+                    let _ = probe.unbounded_send(());
+                }
+                // Not tried again (it could fail on every pass): changes
+                // there show on the next pass something else starts.
+                Err(err) => log!("[plugins] can't watch {shown} for changes: {err}"),
+            });
+            match watcher::watch(&path, scope, handler, cx) {
+                Ok(id) => {
+                    self.0.insert(path, id);
+                }
+                Err(_) => running = false,
+            }
+        }
+        running
+    }
+}
+
+/// What [`watch`] watches: the folders plugins are found in, the SDKs they
+/// build against, and the `.wasm` of each plugin that loads unasked when it
+/// changes (see [`changed_on_disk`]). `projects`: those whose plugins are
+/// listed or may be asked about.
+fn wanted_watches(projects: &[PathBuf], cx: &App) -> Vec<(PathBuf, Scope)> {
+    let mut wanted = Vec::new();
+    // A bundled built-in never changes. In the source tree, a project
+    // watch skips what git ignores, so building into `plugins/target`
+    // wakes nothing (the SDK is in there too).
+    if let Some(root) = dev_root() {
+        wanted.push((root.to_owned(), Scope::Project));
+    } else if let Some(sdk) = upstream::user_sdk_dir() {
+        wanted.push((sdk, Scope::Path));
+    }
+    let user = user_dir();
+    wanted.push((user.clone(), Scope::Path));
+    wanted.push((upstream::standalone_sdk_dir(), Scope::Path));
+    for root in projects {
+        wanted.push((root.join(".halicarnassus/plugins"), Scope::Path));
+    }
+    let registry = cx.global::<PluginRegistry>();
+    let config = cx.global::<UiConfig>();
+    for entry in &registry.entries {
+        let loads_unasked = entry.source_dir.is_none() || live(entry, registry, config);
+        // A prebuilt plugin's `.wasm` is in the user's folder, watched already.
+        if loads_unasked && !entry.bundled() && !entry.wasm_path.starts_with(&user) {
+            wanted.push((entry.wasm_path.clone(), Scope::Path));
+        }
+    }
+    wanted.sort_by(|a, b| a.0.cmp(&b.0));
+    wanted.dedup_by(|a, b| a.0 == b.0);
+    wanted
+}
+
 /// Keep up with the plugin folders: drop plugins whose files are gone, list
 /// new ones, rebuild and reload those with live reload on, and load builds
 /// of prebuilt plugins that were replaced. Edits to other plugins wait to be
 /// published.
 ///
+/// A pass runs when the file watcher says a plugin folder changed, or when
+/// the projects, their trust or live reload do ([`observe_inputs`]). While
+/// something is settling it runs again after [`RECHECK_AFTER`].
+///
 /// `projects_seen`: the trusted projects whose plugins are listed already.
 /// Plugins of a project trusted (or opened) after that load: the user just
 /// asked for them. New plugin folders elsewhere wait to be published.
-async fn watch(mut projects_seen: Vec<PathBuf>, cx: &mut AsyncApp) {
-    // Plugins found gone last tick: removed once they're still gone, so a
+async fn watch(
+    mut projects_seen: Vec<PathBuf>,
+    mut wake: UnboundedReceiver<()>,
+    wakes: Wakes,
+    cx: &mut AsyncApp,
+) {
+    // Plugins found gone last pass: removed once they're still gone, so a
     // file being saved or checked out doesn't count.
     let mut missing: Vec<(String, Origin)> = Vec::new();
+    let mut watches = FolderWatches::default();
+    // A first pass right away: things may have changed while plugins loaded.
+    let mut again = Some(Duration::ZERO);
     loop {
-        cx.background_executor().timer(WATCH_EVERY).await;
+        // Watched before looking, so a change made meanwhile wakes us again.
+        let watching = cx.update(|cx| {
+            let (trusted, unasked) = project_folders(cx);
+            let projects: Vec<PathBuf> = trusted.into_iter().chain(unasked).collect();
+            watches.sync(wanted_watches(&projects, cx), &wakes, cx)
+        });
+        let timeout = if watching { again } else { Some(RECHECK_AFTER) };
+        if let Woken::Closed = woken(&mut wake, timeout, cx).await {
+            return;
+        }
         let now_missing = gone_from_disk(cx).await;
+        let mut removed = false;
         for (key, origin) in now_missing.iter().filter(|e| missing.contains(e)) {
             cx.update(|cx| remove(key, *origin, cx));
+            removed = true;
         }
         missing = now_missing;
         // New plugin folders (created by hand or by Claude) join in.
@@ -1175,6 +1367,9 @@ async fn watch(mut projects_seen: Vec<PathBuf>, cx: &mut AsyncApp) {
             .filter(|(_, _, dir, _)| dir.is_none())
             .map(|(key, origin, ..)| (key.clone(), *origin))
             .collect();
+        if removed || !fresh.is_empty() {
+            let _ = wakes.probe.unbounded_send(());
+        }
         if !fresh.is_empty() {
             cx.update(|cx| {
                 cx.update_global::<PluginRegistry, _>(|r, _| {
@@ -1192,12 +1387,18 @@ async fn watch(mut projects_seen: Vec<PathBuf>, cx: &mut AsyncApp) {
             to_load.push((key, origin));
         }
         to_load.extend(rebuild_stale(cx, Which::Live).await);
-        to_load.extend(changed_on_disk(cx).await);
+        let (changed, unsettled) = changed_on_disk(cx).await;
+        to_load.extend(changed);
         to_load.sort();
         to_load.dedup();
         for (key, origin) in to_load {
             load(&key, origin, cx).await;
         }
+        // A build that ends wakes nothing: look again until none is left
+        // (plugins building were skipped above).
+        let building =
+            cx.update(|cx| cx.global::<PluginRegistry>().entries.iter().any(|e| e.building));
+        again = (!missing.is_empty() || unsettled || building).then_some(RECHECK_AFTER);
     }
 }
 
@@ -1206,8 +1407,9 @@ async fn watch(mut projects_seen: Vec<PathBuf>, cx: &mut AsyncApp) {
 /// reload on (built by another window or a terminal). The `.wasm` of any
 /// other plugin with source changes whenever something builds it (`cargo
 /// build`, `scripts/bundle.sh`) from whatever edits are on disk, so it
-/// waits to be published like the edits themselves.
-async fn changed_on_disk(cx: &mut AsyncApp) -> Vec<(String, Origin)> {
+/// waits to be published like the edits themselves. And whether one changed
+/// too recently to read yet.
+async fn changed_on_disk(cx: &mut AsyncApp) -> (Vec<(String, Origin)>, bool) {
     let candidates: Vec<(String, Origin, PathBuf, Option<SystemTime>)> = cx.update(|cx| {
         let registry = cx.global::<PluginRegistry>();
         let config = cx.global::<UiConfig>();
@@ -1220,17 +1422,21 @@ async fn changed_on_disk(cx: &mut AsyncApp) -> Vec<(String, Origin)> {
             .collect()
     });
     cx.background_spawn(async move {
-        candidates
+        let mut unsettled = false;
+        let changed = candidates
             .into_iter()
             .filter(|(_, _, wasm, loaded)| {
+                let Some(m) = mtime(wasm).filter(|m| Some(*m) != *loaded) else {
+                    return false;
+                };
                 // Settled for a moment, so we don't read a half-written file.
-                mtime(wasm).is_some_and(|m| {
-                    Some(m) != *loaded
-                        && m.elapsed().is_ok_and(|age| age > Duration::from_millis(400))
-                })
+                let settled = m.elapsed().is_ok_and(|age| age > Duration::from_millis(400));
+                unsettled |= !settled;
+                settled
             })
             .map(|(key, origin, ..)| (key, origin))
-            .collect()
+            .collect();
+        (changed, unsettled)
     })
     .await
 }
