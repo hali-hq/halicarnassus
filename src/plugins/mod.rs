@@ -36,6 +36,7 @@ pub mod drive;
 pub mod fs;
 mod glide;
 pub mod hal_rules;
+mod halo;
 pub mod hint;
 mod host_api;
 pub mod inputs;

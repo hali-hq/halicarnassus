@@ -24,8 +24,8 @@
 //! app icon, drawn in its own colors (`text_color` doesn't tint it).
 
 use crate::{
-    Align, Axis, Color, CursorStyle, EventKind, FileViewSpec, Handler, InputSpec, Justify, Length,
-    LinearGradient, ListSpec, Node, NodeKind, OverlayAnchor, SlotSpec, SplitSpec, Style,
+    Align, Axis, Color, CursorStyle, EventKind, FileViewSpec, Halo, Handler, InputSpec, Justify,
+    Length, LinearGradient, ListSpec, Node, NodeKind, OverlayAnchor, SlotSpec, SplitSpec, Style,
     TerminalSpec, TextSpec, Weight,
 };
 
@@ -965,5 +965,12 @@ pub trait Styled: Sized {
     /// it (see [`crate::host::vector_zoom`] for keys).
     fn pan_zoom(self) -> Self {
         self.with(Style::PanZoom)
+    }
+    /// Make this node a soft light around the node with id `target`,
+    /// drawn by the host where `target` is laid out in the same frame (see
+    /// [`Halo`]). It draws nothing else and takes no room; put it before the
+    /// nodes it should go under.
+    fn halo(self, halo: Halo) -> Self {
+        self.with(Style::Halo(halo))
     }
 }
