@@ -183,7 +183,10 @@ pub fn withdraw(source: &str, key: &str, cx: &mut App) {
 }
 
 pub fn dismiss(id: u64, cx: &mut App) {
-    if cx.default_global::<Notifications>().take(id).is_some() {
+    if let Some(notification) = cx.default_global::<Notifications>().take(id) {
+        if notification.source == HAL {
+            super::held::dismissed(&notification.key, cx);
+        }
         changed(cx);
     }
 }
@@ -201,9 +204,13 @@ pub fn activate(id: u64, action: Option<String>, cx: &mut App) {
         open(reference, &notification.source, cx);
     }
     if notification.source == HAL {
-        // The app's own: the update toast's buttons.
+        // The app's own: a window a thread asked for, the update toast's buttons.
         let (key, action) = (notification.key, action);
-        cx.defer(move |cx| crate::updater::activated(&key, action.as_deref(), cx));
+        cx.defer(move |cx| {
+            if !super::held::activated(&key, cx) {
+                crate::updater::activated(&key, action.as_deref(), cx);
+            }
+        });
         return;
     }
     if registry::instance(&notification.source, cx).is_some() {
