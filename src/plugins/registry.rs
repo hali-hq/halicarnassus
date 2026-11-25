@@ -1752,6 +1752,7 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::SetMotion { .. }
         // Its handler redraws every window itself, and only on a change.
         | Effect::SetFonts { .. }
+        | Effect::SetTextSize(_)
         // The approval card is the root's (it observes the requests); a
         // plugin without the capability asks again each time it renders.
         | Effect::RequestCapability(..)
@@ -2146,6 +2147,11 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::SetMotion { windows, panes } => crate::ui::motion::set(windows, panes),
             Effect::SetFonts { ui, mono } => {
                 if crate::ui::fonts::set(&ui, &mono) {
+                    cx.refresh_windows();
+                }
+            }
+            Effect::SetTextSize(size) => {
+                if crate::ui::fonts::set_text_size(size) {
                     cx.refresh_windows();
                 }
             }

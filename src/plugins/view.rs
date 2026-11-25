@@ -3038,7 +3038,7 @@ fn apply_styles<E: Styled>(mut e: E, styles: &[t::Style]) -> E {
             S::Shadow => e.shadow_lg(),
             S::Opacity(o) => e.opacity(*o),
             S::TextColor(c) => e.text_color(resolve_color(c)),
-            S::TextSize(v) => e.text_size(px(*v)),
+            S::TextSize(v) => e.text_size(fonts::scaled(*v)),
             S::FontWeight(w) => e.font_weight(font_weight(*w)),
             S::Mono => e.font_family(fonts::mono()),
             S::FontFamily(family) => e.font_family(SharedString::from(family.clone())),

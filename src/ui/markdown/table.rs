@@ -14,15 +14,15 @@ use std::{
 };
 
 use gpui::{
-    AbsoluteLength, AnyElement, App, Bounds, ClickEvent, ClipboardItem, Div, ElementId, Font,
-    FontFeatures, FontWeight, GlobalElementId, InspectorElementId, LayoutId, MouseButton, Pixels,
-    Position, Style, Transformation, Window, div, point, prelude::*, px, radians, rems,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Div, ElementId, Font, FontFeatures,
+    FontWeight, GlobalElementId, InspectorElementId, LayoutId, MouseButton, Pixels, Position,
+    Style, Transformation, Window, div, point, prelude::*, px, radians,
 };
 use pulldown_cmark::Alignment;
 
 use super::{Ctx, Inline, render_inline_with, text_runs};
 use crate::ui::{
-    Tooltip,
+    Tooltip, fonts,
     icons::Icon,
     selection::{BlockKey, SelectionState, SharedSelection},
     theme,
@@ -41,8 +41,10 @@ const ARROW_ROOM: Pixels = px(16.);
 /// What the last column leaves on its right for the header's copy button.
 const COPY_ROOM: Pixels = px(24.);
 
-/// The size of a table's text (`text_sm`).
-const TEXT_SIZE: AbsoluteLength = AbsoluteLength::Rems(rems(0.875));
+/// The size of a table's text: 14 px, scaled to the text size picked.
+fn text_size() -> Pixels {
+    fonts::scaled(14.)
+}
 
 /// The hover group of a table and its copy button.
 const GROUP: &str = "md-table";
@@ -193,7 +195,7 @@ impl Table {
     /// drawing the table lays out plain rows rather than sizing a grid
     /// every frame. A header leaves room for its sort arrow.
     fn widths(&self, window: &Window) -> Rc<[Width]> {
-        let size = TEXT_SIZE.to_pixels(window.rem_size());
+        let size = text_size();
         if let Some((measured_at, widths)) = &*self.widths.borrow()
             && *measured_at == size
         {
@@ -561,7 +563,7 @@ pub(super) fn render(table: &Rc<Table>, ctx: &mut Ctx<'_>) -> AnyElement {
         .border_1()
         .border_color(theme::border())
         .rounded_md()
-        .text_size(TEXT_SIZE)
+        .text_size(text_size())
         .child(body);
     div().group(GROUP).w(width + px(2.)).max_w_full().child(scroller).into_any_element()
 }
