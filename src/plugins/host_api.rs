@@ -637,9 +637,18 @@ impl Host for HostState {
     fn request_render(&mut self) {
         self.effects.push(Effect::RequestRender);
     }
-    // Vector scenes (T-9mhv): placeholders until the vector node lands.
-    fn set_vector_scene(&mut self, _name: String, _scene: t::VectorScene) {}
-    fn clear_vector_scene(&mut self, _name: String) {}
+    // Kept here rather than applied as an effect: a scene set while rendering
+    // is drawn in that frame. The effect only redraws views showing it.
+    fn set_vector_scene(&mut self, name: String, scene: t::VectorScene) {
+        if self.vector_scenes.set(&name, scene) {
+            self.effects.push(Effect::VectorScene(name));
+        }
+    }
+    fn clear_vector_scene(&mut self, name: String) {
+        if self.vector_scenes.clear(&name) {
+            self.effects.push(Effect::VectorScene(name));
+        }
+    }
     fn subscribe(&mut self, interests: Vec<h::Interest>) {
         // Check renders against this from now on, this one's rest included:
         // the registry has it once the call returns.

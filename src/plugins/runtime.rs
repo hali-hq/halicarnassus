@@ -141,6 +141,9 @@ pub enum Effect {
     Copy(String),
     OpenUrl(String),
     RequestRender,
+    /// `set-vector-scene` or `clear-vector-scene` changed this scene (the
+    /// plugin's state has it already): redraw the views showing it.
+    VectorScene(String),
     SetTimer(u32, String),
     OpenModal(String, String),
     /// `open-fullscreen`: (panel, props).
@@ -306,6 +309,8 @@ pub struct HostState {
     pub last_declared: Option<std::sync::Arc<super::interests::Declared>>,
     /// The reads it was told about already (see `HostState::reads`).
     pub warned_reads: std::collections::HashSet<&'static str>,
+    /// Its vector scenes (`set-vector-scene`), drawn by `image("vector:…")`.
+    pub vector_scenes: super::vector::Scenes,
 }
 
 /// What one plugin instance has cost: its WebAssembly memory and the time
@@ -499,6 +504,7 @@ impl Runtime {
                 render_check: None,
                 last_declared: None,
                 warned_reads: Default::default(),
+                vector_scenes: Default::default(),
             },
         );
         store.limiter(|state| &mut state.usage);
@@ -531,6 +537,11 @@ pub struct Instance {
 impl Instance {
     pub fn state(&mut self) -> &mut HostState {
         self.store.data_mut()
+    }
+
+    /// Its vector scene `name`, if it set one.
+    pub fn vector_scene(&self, name: &str) -> Option<std::sync::Arc<super::vector::Stored>> {
+        self.store.data().vector_scenes.get(name)
     }
 
     pub fn poisoned(&self) -> Option<&str> {

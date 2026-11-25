@@ -116,12 +116,14 @@ pub mod process;
 mod reference;
 pub mod session;
 pub mod util;
+mod vector;
 pub mod workspace;
 
 pub use bindings::hal::plugin::host;
 pub use bindings::hal::plugin::types::*;
 pub use el::*;
 pub use reference::Ref;
+pub use vector::vector;
 
 /// Implement this for your plugin type (which must also be `Default`) and
 /// register it with [`export_plugin!`].

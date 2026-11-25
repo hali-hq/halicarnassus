@@ -413,6 +413,8 @@ pub struct PluginView {
     /// The frame (`screen::frame`) it last rendered in. A view drawn in a
     /// frame without rendering in it was reused from the frame before.
     rendered_in: u64,
+    /// The vector scenes it has shown, by name, and what it painted of each.
+    vectors: super::vector::Shown,
 }
 
 /// A panel a slot mounted. Its view's record says what the slot asked for
@@ -542,6 +544,7 @@ impl PluginView {
             focusables: Vec::new(),
             popups: Vec::new(),
             rendered_in: 0,
+            vectors: HashMap::new(),
         }
     }
 
@@ -567,6 +570,12 @@ impl PluginView {
     /// The popups its last render drew, in drawing order.
     pub(super) fn drawn_popups(&self) -> &[screen::Popup] {
         &self.popups
+    }
+
+    /// The version of its vector scene `name` it last painted, if it shows one
+    /// by that name (see `vector::scene_changed`).
+    pub(super) fn painted_vector(&self, name: &str) -> Option<u64> {
+        self.vectors.get(name).map(|p| p.version())
     }
 
     /// The frame (`screen::frame`) it last rendered in.
@@ -853,23 +862,40 @@ impl PluginView {
                 el = el.child(markdown::render("md", doc, sel, on_link));
             }
             t::NodeKind::Image(path) => {
-                let fit = if node.style.iter().any(|s| matches!(s, t::Style::ObjectCover)) {
-                    gpui::ObjectFit::Cover
+                if let Some(name) = path.strip_prefix(super::vector::PREFIX) {
+                    // A vector scene fills the node's box, whatever its shape
+                    // (the plugin gives it a size).
+                    let painted = match self.vectors.get(name) {
+                        Some(painted) => painted.clone(),
+                        None => {
+                            let painted = Rc::<super::vector::Painted>::default();
+                            self.vectors.insert(name.to_owned(), painted.clone());
+                            painted
+                        }
+                    };
+                    painted.mark_drawn();
+                    let scene = super::vector::lookup(&self.plugin, name, cx);
+                    let vector = super::vector::element(scene, painted);
+                    el = el.relative().child(div().absolute().inset_0().child(vector));
                 } else {
-                    gpui::ObjectFit::Contain
-                };
-                // In a box with a height, the image covers the box exactly
-                // (absolutely positioned, so its size resolves against the
-                // box's). As a normal child its 100% height doesn't resolve
-                // in block layout, so the picture's own aspect ratio sets it:
-                // a square picture in a wide box came out square and was
-                // cropped rather than fitted.
-                let image = img(std::path::PathBuf::from(path)).object_fit(fit);
-                el = if node.style.iter().any(|s| matches!(s, t::Style::H(_))) {
-                    el.relative().child(image.absolute().top_0().left_0().size_full())
-                } else {
-                    el.child(image.size_full())
-                };
+                    let fit = if node.style.iter().any(|s| matches!(s, t::Style::ObjectCover)) {
+                        gpui::ObjectFit::Cover
+                    } else {
+                        gpui::ObjectFit::Contain
+                    };
+                    // In a box with a height, the image covers the box exactly
+                    // (absolutely positioned, so its size resolves against the
+                    // box's). As a normal child its 100% height doesn't resolve
+                    // in block layout, so the picture's own aspect ratio sets it:
+                    // a square picture in a wide box came out square and was
+                    // cropped rather than fitted.
+                    let image = img(std::path::PathBuf::from(path)).object_fit(fit);
+                    el = if node.style.iter().any(|s| matches!(s, t::Style::H(_))) {
+                        el.relative().child(image.absolute().top_0().left_0().size_full())
+                    } else {
+                        el.child(image.size_full())
+                    };
+                }
             }
             t::NodeKind::Spinner => {
                 el = el.child(spinner());
@@ -2374,6 +2400,9 @@ impl Render for PluginView {
         }
         // List rows, built while laying out, add theirs after this.
         self.focusables.clear();
+        // Forget the scenes no node showed since the last render (rows
+        // included): their changes needn't redraw this view.
+        self.vectors.retain(|_, painted| painted.take_drawn());
         self.popups.clear();
         self.focused_slider = self
             .sliders
