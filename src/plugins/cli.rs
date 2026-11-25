@@ -850,7 +850,7 @@ impl How {
 }
 
 /// `hal open`'s arguments.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct OpenArgs {
     pub reference: String,
     /// None: reveal it, else show it in the pane.
@@ -918,6 +918,15 @@ impl OpenArgs {
 /// [`registry::open_near`]). Otherwise it goes where `host::open` puts
 /// things. Returns what to say.
 pub(super) fn open(opts: &OpenArgs, thread: Option<&str>, cx: &mut App) -> Result<String, String> {
+    // A web link a plugin shows itself (a GitHub pull request, say).
+    let claimed;
+    let opts = match registry::claimed_link(&opts.reference, cx) {
+        Some(reference) => {
+            claimed = OpenArgs { reference, ..opts.clone() };
+            &claimed
+        }
+        None => opts,
+    };
     let reference = &opts.reference;
     let panel = registry::resolve_reference(reference, cx)?;
     if registry::window_of(&panel, cx).is_some() {

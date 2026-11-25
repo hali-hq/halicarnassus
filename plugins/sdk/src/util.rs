@@ -173,33 +173,132 @@ pub fn recency_bonus(rank: Option<usize>) -> i32 {
     rank.map_or(0, |r| i32::try_from(RECENT_DEPTH.saturating_sub(r) * 20).unwrap_or(0))
 }
 
-/// Fuzzy match score (higher is better), `None` if `query` isn't a subsequence.
+/// Fuzzy match score (higher is better), `None` if `query` doesn't match.
+///
+/// A query matches when its letters appear in order (a subsequence), with
+/// more for letters next to each other and at the starts of words. It also
+/// matches, and ranks above, as the first letters of words in a row ("pr"
+/// for "Pull request", "gh" for "Git history"), and above that again as a
+/// whole word of the candidate ("pr" in "… github pr", a keyword). A query of 4 letters or more
+/// that matches neither way still matches, lower, with one letter left out
+/// of it (a typo or a slip of the finger: "pulk" for "Pull").
 pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
     }
     let cand: Vec<char> = candidate.to_lowercase().chars().collect();
+    let query: Vec<char> = query.to_lowercase().chars().collect();
+    let len = i32::try_from(cand.len()).unwrap_or(i32::MAX);
+    let word = word_score(&query, &cand);
+    let initials = initials_score(&query, &cand);
+    let subsequence = subsequence_score(&query, &cand);
+    if let Some(best) = word.max(initials).max(subsequence) {
+        return Some(best * 100 - len);
+    }
+    if query.iter().filter(|c| !c.is_whitespace()).count() < TYPO_MIN {
+        return None;
+    }
+    // One letter left out: the best of those, a step below.
+    let typo = (0..query.len())
+        .filter_map(|skip| {
+            let shorter: Vec<char> =
+                query.iter().enumerate().filter(|(i, _)| *i != skip).map(|(_, c)| *c).collect();
+            subsequence_score(&shorter, &cand)
+        })
+        .max()?;
+    Some((typo - TYPO_PENALTY) * 100 - len)
+}
+
+/// Queries this long or longer (not counting spaces) forgive one letter.
+const TYPO_MIN: usize = 4;
+/// What a forgiven letter costs, in the units of [`subsequence_score`].
+const TYPO_PENALTY: i32 = 6;
+
+/// Whether a character ends a word, for matching at word starts.
+fn is_break(c: char) -> bool {
+    !c.is_alphanumeric()
+}
+
+/// `query`'s letters in order in `cand`, scored: 1 a letter, 5 more next to
+/// the last, 4 more at a word's start.
+fn subsequence_score(query: &[char], cand: &[char]) -> Option<i32> {
     let mut score = 0;
     let mut ci = 0;
     let mut prev: Option<usize> = None;
-    for qc in query.to_lowercase().chars() {
+    for &qc in query {
         let found = (ci..cand.len()).find(|&i| cand[i] == qc)?;
         score += 1;
         if prev.is_some_and(|p| p + 1 == found) {
             score += 5;
         }
-        if found == 0 || matches!(cand[found - 1], ' ' | '/' | '-' | '_' | '.') {
+        if found == 0 || is_break(cand[found - 1]) {
             score += 4;
         }
         prev = Some(found);
         ci = found + 1;
     }
-    Some(score * 100 - cand.len() as i32)
+    Some(score)
+}
+
+/// `query` as a whole word (or words) of `cand`, scored above its initials.
+fn word_score(query: &[char], cand: &[char]) -> Option<i32> {
+    let query: Vec<char> = query.iter().copied().skip_while(|c| c.is_whitespace()).collect();
+    let end = query.iter().rposition(|c| !c.is_whitespace())? + 1;
+    let query = &query[..end];
+    let found = (0..cand.len()).any(|i| {
+        cand[i..].starts_with(query)
+            && (i == 0 || is_break(cand[i - 1]))
+            && cand.get(i + query.len()).is_none_or(|c| is_break(*c))
+    });
+    let n = i32::try_from(query.len()).unwrap_or(i32::MAX);
+    found.then_some(n * 10 + 40)
+}
+
+/// `query` (2 letters or more, spaces ignored) as the first letters of words
+/// in a row in `cand`, scored above any subsequence of the same length.
+fn initials_score(query: &[char], cand: &[char]) -> Option<i32> {
+    let query: Vec<char> = query.iter().copied().filter(|c| !c.is_whitespace()).collect();
+    if query.len() < 2 {
+        return None;
+    }
+    let starts: Vec<char> = cand
+        .iter()
+        .enumerate()
+        .filter(|&(i, c)| !is_break(*c) && (i == 0 || is_break(cand[i - 1])))
+        .map(|(_, c)| *c)
+        .collect();
+    let n = i32::try_from(query.len()).unwrap_or(i32::MAX);
+    starts.windows(query.len()).any(|w| w == query.as_slice()).then_some(n * 10 + 10)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fuzzy_matches_letters_initials_and_one_typo() {
+        let score = |q: &str, c: &str| fuzzy_score(q, c);
+        // Letters in order.
+        assert!(score("hist", "Git history").is_some());
+        assert!(score("xyz", "Git history").is_none());
+        // Initials beat a plain subsequence of the same letters.
+        let pr = score("pr", "Pull request").unwrap();
+        assert!(pr > score("pr", "Pane: Previous tab").unwrap());
+        assert!(score("gh", "Git history").unwrap() > score("gh", "Toggle highlights").unwrap());
+        assert!(score("p r", "Pull request").unwrap() >= pr);
+        // A whole word (a keyword, say) beats initials elsewhere.
+        assert!(
+            score("pr", "GitHub pull request github pr").unwrap()
+                > score("pr", "Pane: Rename tab").unwrap()
+        );
+        assert!(score("prr", "x pr").is_none());
+        // One letter forgiven in longer queries, ranked below a clean match.
+        let typo = score("pulk", "Pull request").unwrap();
+        assert!(typo < score("pull", "Pull request").unwrap());
+        assert!(score("hsitory", "Git history").is_some());
+        assert!(score("pulkx", "Pull request").is_none());
+        assert!(score("abz", "abc").is_none());
+    }
 
     #[test]
     fn ago_reads_like_speech() {

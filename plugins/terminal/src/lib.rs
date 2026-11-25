@@ -362,6 +362,7 @@ impl Terminal {
                 detail: Some(tab.cwd.clone()),
                 busy: exited.is_none(),
                 status: exited.map(exit_status),
+                keywords: Vec::new(),
             }))
             .collect();
         host::publish_catalog(&entries);

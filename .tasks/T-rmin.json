@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795643065,
+  "description": "Asked for by the user on 2026-11-25, after searching ⌘K and the new-pane picker for \"PR\" and \"GitHub\" found nothing for the Pull request pane.\n\nGo through every built-in plugin's command titles, catalog entries (pane launchers) and their details:\n- Make the wording clear and consistent: what a person would search for, the same verb for the same action, the plugin's area first where it helps (\"Pane: …\", \"Viewer: …\").\n- Add search keywords (the `keywords` field on commands and catalog entries, landing with branch `worktree-github-pr-events`): synonyms, acronyms, the product names people type (\"github\", \"pr\", \"diff\", \"git\", \"shell\", \"console\"…).\n\nDepends on the keywords field being merged. Check ⌘K and a new pane's picker with real searches afterwards.",
+  "id": "T-rmin",
+  "labels": [
+    "search"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Wording and search keywords pass over every built-in's commands and panes",
+  "updated": 1795643065
+}

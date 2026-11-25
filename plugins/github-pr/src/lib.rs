@@ -48,7 +48,11 @@ const PANE: &str = "pr";
 /// request, or asks which to show.
 const LAUNCHER: &str = "new";
 /// The command's title and the launcher's, so ⌘K lists them as one row.
-const TITLE: &str = "Pull request";
+const TITLE: &str = "GitHub pull request";
+/// What the pane and its command are found by in ⌘K and a new pane's picker.
+const KEYWORDS: [&str; 5] = ["github", "pr", "pull request", "review", "gh"];
+/// GitHub pull request links, which open here instead of in the browser.
+const LINKS: &str = "https://github.com/*/*/pull/*";
 /// How often a pull request on screen is read again where `gh` can't listen
 /// for its events, and while checks run.
 const REFRESH_SECS: u64 = 60;
@@ -236,7 +240,9 @@ impl Plugin for Prs {
             .description("A GitHub pull request in a pane: its summary, timeline, checks and changed files")
             .panel(PANE, TITLE)
             .viewer(ID, PANE)
+            .link(LINKS, ID)
             .command("open", TITLE, Some("alt-cmd-p"))
+            .command_keywords("open", &KEYWORDS)
             .capability("process")
             .skill(
                 "github-pr",
@@ -303,6 +309,12 @@ impl Plugin for Prs {
             );
         };
         let name = key.to_string();
+        if shows != name {
+            // A link (`hal.github-pr:https://github.com/…/pull/7/files`):
+            // show it by its name, so every pane of it is the same thing.
+            self.show_instead(&Ref::new(ID, shows.clone()).as_string(), &key);
+            return view::message("Opening the pull request…", None);
+        }
         if self.focus_next.as_ref() == Some(&name) {
             self.focus_next = None;
             host::focus_view_itself(view.id);
@@ -976,7 +988,8 @@ impl Prs {
             reference: Ref::new(ID, LAUNCHER).as_string(),
             title: TITLE.into(),
             icon: Some("git-branch".into()),
-            detail: Some("The pull request of the branch you're on, or one you name".into()),
+            detail: Some("The PR of the branch you're on, or one you name".into()),
+            keywords: KEYWORDS.map(str::to_owned).to_vec(),
             ..Default::default()
         };
         let entries: Vec<CatalogEntry> = std::iter::once(launcher)
@@ -991,6 +1004,7 @@ impl Prs {
                     },
                     icon: Some("git-branch".into()),
                     detail: Some(name.clone()),
+                    keywords: KEYWORDS.map(str::to_owned).to_vec(),
                     ..Default::default()
                 }
             }))

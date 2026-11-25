@@ -543,6 +543,28 @@ impl PluginRegistry {
         self.active_entries(config).filter_map(|e| e.id().map(str::to_owned)).collect()
     }
 
+    /// What a web link opens as when a plugin shows such links itself
+    /// (`manifest.links`): `<kind>:<link>`, for that plugin's viewer of
+    /// `kind`. A plugin of the user's wins over a built-in, else the first
+    /// loaded.
+    pub fn link_reference(&self, url: &str, config: &UiConfig) -> Option<String> {
+        let mut found: Option<(&PluginEntry, String)> = None;
+        for entry in self.active_entries(config) {
+            let Some(m) = &entry.manifest else { continue };
+            let claim = m.links.iter().find(|l| {
+                link_matches(&l.pattern, url) && m.viewers.iter().any(|v| v.kind == l.kind)
+            });
+            let Some(link) = claim else { continue };
+            if found
+                .as_ref()
+                .is_none_or(|(f, _)| f.origin == Origin::Builtin && entry.origin == Origin::User)
+            {
+                found = Some((entry, format!("{}:{url}", link.kind)));
+            }
+        }
+        found.map(|(_, reference)| reference)
+    }
+
     /// The panel ("<plugin-id>/<panel>") that shows references of `kind`:
     /// a plugin of the user's wins over a built-in, else the first loaded.
     pub fn viewer_for(&self, kind: &str, config: &UiConfig) -> Option<String> {
@@ -749,7 +771,14 @@ impl PluginRegistry {
                 // The first of what it's bound to now (the user may have changed it).
                 let keys = super::keys::effective(&id, &defaults, config).into_iter().next();
                 let (title, on) = entry.command_now(c);
-                out.push(t::CommandRef { id, title, keys, plugin_name: m.name.clone(), on });
+                out.push(t::CommandRef {
+                    id,
+                    title,
+                    keys,
+                    plugin_name: m.name.clone(),
+                    on,
+                    keywords: c.keywords.clone(),
+                });
             }
         }
         out
@@ -1085,6 +1114,40 @@ fn host_caller() -> t::Caller {
 const OPEN_CHOOSING: &str = "open-choosing";
 const OPEN_IN_TAB: &str = "open-in-tab";
 
+/// Whether `url` matches a `link-info` pattern: a URL whose `*`s each
+/// stand for one non-empty path segment. The link may go on past the
+/// pattern with more segments, a query or a fragment. The scheme and host
+/// match without case.
+pub fn link_matches(pattern: &str, url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let mut have = path.split('/');
+    for (ix, want) in pattern.split('/').enumerate() {
+        let Some(got) = have.next() else { return false };
+        let ok = match want {
+            "*" => !got.is_empty(),
+            // "https:", "", "github.com"
+            _ if ix < 3 => want.eq_ignore_ascii_case(got),
+            _ => want == got,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// What a web link opens as when a plugin that's loaded shows such links
+/// itself (`manifest.links`), e.g. `hal.github-pr:https://github.com/…`.
+pub fn claimed_link(reference: &str, cx: &App) -> Option<String> {
+    let web = reference.starts_with("https:") || reference.starts_with("http:");
+    if !web {
+        return None;
+    }
+    cx.global::<PluginRegistry>()
+        .link_reference(reference, cx.global::<UiConfig>())
+        .filter(|r| resolve_reference(r, cx).is_ok())
+}
+
 /// A markdown link to a `thread:`, `file:` or web reference was clicked: show it.
 /// A thread goes where `open` puts it; a file opens beside the pane last
 /// used, unless it's on screen already, so the transcript stays in view.
@@ -1092,6 +1155,10 @@ const OPEN_IN_TAB: &str = "open-in-tab";
 /// A web page (`http:`/`https:`) loads in a pane that shows one already, like
 /// a browser's window, else beside.
 pub fn open_link(reference: &str, cx: &mut App) {
+    if let Some(claimed) = claimed_link(reference, cx) {
+        open(claimed, t::Placement::Auto, "hal", cx);
+        return;
+    }
     let shown = cx
         .try_global::<super::screen::Screen>()
         .is_some_and(|s| s.views.iter().any(|v| v.reference == reference));
@@ -2429,6 +2496,7 @@ pub(crate) mod tests {
             app_wide,
             keys: Vec::new(),
             fences: Vec::new(),
+            links: Vec::new(),
         });
         entry
     }
@@ -2613,12 +2681,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn link_patterns_match_segments() {
+        let pr = "https://github.com/*/*/pull/*";
+        assert!(link_matches(pr, "https://github.com/o/r/pull/7"));
+        assert!(link_matches(pr, "https://GitHub.com/o/r/pull/7/files#diff-1"));
+        assert!(link_matches(pr, "https://github.com/o/r/pull/7?w=1"));
+        assert!(!link_matches(pr, "https://github.com/o/r/pull/"));
+        assert!(!link_matches(pr, "https://github.com/o/r/issues/7"));
+        assert!(!link_matches(pr, "https://github.com/o/r"));
+        assert!(!link_matches(pr, "https://gitlab.com/o/r/pull/7"));
+        assert!(!link_matches(pr, "http://github.com/o/r/pull/7"));
+    }
+
+    #[test]
     fn a_commands_state_changes_what_it_says_until_it_says_otherwise() {
         let mut e = project_entry(false);
         let c = t::CommandInfo {
             name: "focus".into(),
             title: "Enter or exit focus".into(),
             keys: None,
+            keywords: Vec::new(),
         };
         e.manifest.as_mut().expect("a manifest").commands = vec![c.clone()];
         assert_eq!(

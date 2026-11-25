@@ -280,6 +280,7 @@ pub fn manifest(id: &str, name: &str) -> ManifestBuilder {
         app_wide: false,
         keys: Vec::new(),
         fences: Vec::new(),
+        links: Vec::new(),
     })
 }
 
@@ -389,7 +390,16 @@ impl ManifestBuilder {
             name: name.into(),
             title: title.into(),
             keys: keys.map(Into::into),
+            keywords: Vec::new(),
         });
+        self
+    }
+    /// More words to find your command `name` by in ⌘K, beside its title:
+    /// what people call it (`&["github", "pr"]`). Declare the command first.
+    pub fn command_keywords(mut self, name: &str, keywords: &[&str]) -> Self {
+        if let Some(command) = self.0.commands.iter_mut().find(|c| c.name == name) {
+            command.keywords.extend(keywords.iter().map(|k| (*k).to_owned()));
+        }
         self
     }
     /// Override a theme token, e.g. `.theme("accent", 0x7dd3fcff)`. To change
@@ -440,6 +450,15 @@ impl ManifestBuilder {
     /// props `{"lang", "source"}`, once the block is closed.
     pub fn fence(mut self, language: &str, panel: &str) -> Self {
         self.0.fences.push(FenceInfo { language: language.into(), panel: panel.into() });
+        self
+    }
+    /// Show web links matching `pattern` yourself, as `<kind>:<link>` for
+    /// your viewer of `kind`, instead of the app's browser: e.g.
+    /// `.link("https://github.com/*/*/pull/*", "my.plugin")`. `*` is one
+    /// path segment; the link may go on past the pattern with `/`, `?` or
+    /// `#`. ⌘- and ⌥-clicks still go to the default browser.
+    pub fn link(mut self, pattern: &str, kind: &str) -> Self {
+        self.0.links.push(LinkInfo { pattern: pattern.into(), kind: kind.into() });
         self
     }
     /// For a plugin in a project's `.halicarnassus/plugins/`: work in every
@@ -508,7 +527,7 @@ impl Default for SendOptions {
 }
 
 /// `CatalogEntry { reference: …, title: …, ..Default::default() }`: no icon,
-/// detail or status, not busy.
+/// detail, status or keywords, not busy.
 impl Default for CatalogEntry {
     fn default() -> Self {
         CatalogEntry {
@@ -518,6 +537,7 @@ impl Default for CatalogEntry {
             detail: None,
             busy: false,
             status: None,
+            keywords: Vec::new(),
         }
     }
 }

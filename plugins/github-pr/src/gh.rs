@@ -708,6 +708,14 @@ pub fn failure(out: &str) -> String {
     if lower.contains("command not found") || lower.contains("no such file or directory: gh") {
         return NO_GH.to_owned();
     }
+    // `gh pr view` on a branch with none: no pull request found for branch "main"
+    if let Some(at) = lower.find("no pull requests found for branch") {
+        let branch = out[at..].split('"').nth(1).unwrap_or_default();
+        return format!(
+            "No pull request is open for the branch “{branch}” here. Give a number, a URL or \
+             owner/repo#123."
+        );
+    }
     if lower.contains("gh auth login") {
         return "gh isn't logged in to GitHub: run `gh auth login` in a terminal, then refresh (r)."
             .to_owned();
@@ -826,6 +834,11 @@ mod tests {
             Err("Could not resolve".into())
         );
         assert_eq!(parse_pr("sh: gh: command not found"), Err(NO_GH.into()));
+        assert_eq!(
+            failure("no pull requests found for branch \"main\""),
+            "No pull request is open for the branch “main” here. Give a number, a URL or \
+             owner/repo#123."
+        );
         // On failure, the answer and gh's error run together.
         assert_eq!(
             parse_pr(r#"{"data":null,"errors":[{"message":"No PR 9002."}]}gh: No PR 9002."#),

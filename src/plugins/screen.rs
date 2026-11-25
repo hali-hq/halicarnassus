@@ -795,6 +795,7 @@ pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
             detail: Some(project.to_string()),
             busy: thread.is_running(),
             status: thread_status(thread),
+            keywords: Vec::new(),
         }));
     }
     let registry = cx.global::<PluginRegistry>();
@@ -821,6 +822,7 @@ pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
                 detail: None,
                 busy: false,
                 status: None,
+                keywords: Vec::new(),
             }));
         }
     }

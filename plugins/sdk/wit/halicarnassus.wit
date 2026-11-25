@@ -739,6 +739,10 @@ interface types {
         /// listed (⌘K, a new pane's picker…). The host's threads say
         /// "Working" and "Waiting for you"; publish your own for yours.
         status: option<entry-status>,
+        /// More words to find it by in ⌘K and a new pane's picker, beside
+        /// its title and detail: what people call it ("github", "pr").
+        /// Not shown.
+        keywords: list<string>,
     }
 
     /// How a catalog entry's status looks.
@@ -968,6 +972,25 @@ interface types {
         /// Default keybinding, e.g. "cmd-k", "escape", "cmd-shift-p", or a
         /// chord, "cmd-k cmd-s". The user can change it in Settings.
         keys: option<string>,
+        /// More words to find it by in ⌘K, beside its title: what people
+        /// call it ("github", "pr"). Not shown.
+        keywords: list<string>,
+    }
+
+    /// A web page address your plugin shows itself, in place of the app's
+    /// browser: a click on a link that matches `pattern` (in a message, a
+    /// file, anywhere the app opens web links) opens `<kind>:<the link>`,
+    /// for your viewer of `kind`. ⌘- and ⌥-clicks still go to the default
+    /// browser. `pattern` is a URL where `*` stands for one path segment;
+    /// the link may go on past it with `/`, `?` or `#`:
+    /// `https://github.com/*/*/pull/*` matches
+    /// `https://github.com/o/r/pull/7/files`. When two plugins claim a
+    /// link, a plugin of the user's wins over a built-in, else the first
+    /// loaded.
+    record link-info {
+        pattern: string,
+        /// One of your `viewers` kinds.
+        kind: string,
     }
 
     /// A key your plugin handles itself rather than a command, e.g. the
@@ -1043,6 +1066,8 @@ interface types {
         keys: list<key-info>,
         /// Fenced code blocks you draw in markdown (see `fence-info`).
         fences: list<fence-info>,
+        /// Web links you show yourself (see `link-info`).
+        links: list<link-info>,
     }
 
     /// A kind of fenced code block your panel draws wherever markdown shows
@@ -1893,6 +1918,8 @@ interface types {
         /// For a command that turns something on and off: whether it's on
         /// now (`command-state.on`). None: it isn't one.
         on: option<bool>,
+        /// Its manifest's `keywords`, for search.
+        keywords: list<string>,
     }
 
     /// What one of your commands says now, when that depends on state

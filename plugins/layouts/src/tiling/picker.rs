@@ -576,6 +576,10 @@ pub(super) fn picker_items<'a>(
             haystack.push_str(&i.entry.title);
             haystack.push(' ');
             haystack.push_str(i.entry.detail.as_deref().unwrap_or(""));
+            for keyword in &i.entry.keywords {
+                haystack.push(' ');
+                haystack.push_str(keyword);
+            }
             let score = util::fuzzy_score(query, &haystack)?;
             let bonus = util::recency_bonus(ranking.rank(&i.entry.reference));
             Some((score + bonus, PickRow { pick: Pick::Item(i), section: section_of(i) }))

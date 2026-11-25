@@ -145,6 +145,8 @@ struct Entry {
     look: Look,
     target: Target,
     recent: bool,
+    /// More words it's found by (its `keywords`), not shown.
+    keywords: String,
 }
 
 impl Entry {
@@ -158,6 +160,7 @@ impl Entry {
             look: Look { title, detail, keys: None, icon: icon.into(), status: None, on: false },
             target,
             recent: false,
+            keywords: String::new(),
         }
     }
 }
@@ -209,6 +212,7 @@ impl Palette {
             );
             entry.look.keys = command.keys;
             entry.look.on = command.on == Some(true);
+            entry.keywords = command.keywords.join(" ");
             all.push(entry);
         }
         let current = host::current_layout();
@@ -256,7 +260,8 @@ impl Palette {
             {
                 continue;
             }
-            let CatalogEntry { reference, title, icon, detail, status, .. } = item.entry;
+            let CatalogEntry { reference, title, icon, detail, status, keywords, .. } = item.entry;
+            let keywords = keywords.join(" ");
             let icon: Cow<'static, str> = icon.map_or(Cow::Borrowed("layout"), Cow::Owned);
             // A launcher (`<kind>:new`, "New web page"): listed as itself, or
             // as its plugin's command of the same title, which keeps its keys.
@@ -271,10 +276,16 @@ impl Palette {
                         let Target::Command(id) = &entry.target else { continue };
                         entry.target = Target::Launch { command: Some(id.clone()), reference };
                         entry.look.icon = icon;
+                        if !keywords.is_empty() {
+                            entry.keywords.push(' ');
+                            entry.keywords.push_str(&keywords);
+                        }
                     }
                     None => {
                         let target = Target::Launch { command: None, reference };
-                        all.push(Entry::new(target, title, detail.unwrap_or_default(), icon));
+                        let mut entry = Entry::new(target, title, detail.unwrap_or_default(), icon);
+                        entry.keywords = keywords;
+                        all.push(entry);
                     }
                 }
                 continue;
@@ -286,6 +297,7 @@ impl Palette {
                 icon,
             );
             entry.look.status = status;
+            entry.keywords = keywords;
             all.push(entry);
         }
         // While something is typed: the active thread's project files that
@@ -382,6 +394,10 @@ impl Palette {
                 haystack.push_str(&e.look.title);
                 haystack.push(' ');
                 haystack.push_str(&e.look.detail);
+                if !e.keywords.is_empty() {
+                    haystack.push(' ');
+                    haystack.push_str(&e.keywords);
+                }
                 let score = util::fuzzy_score(query, &haystack)?;
                 Some((score + util::recency_bonus(rank(&e)), e))
             })
@@ -414,7 +430,7 @@ impl Palette {
         entries
             .into_iter()
             .take(MAX_ROWS)
-            .map(|Entry { look, target, recent }| {
+            .map(|Entry { look, target, recent, .. }| {
                 self.shown.push(target);
                 self.shown_recent.push(recent);
                 (look, recent)
