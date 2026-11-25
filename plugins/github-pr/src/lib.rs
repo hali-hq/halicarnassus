@@ -37,7 +37,10 @@ use hal_sdk::{
 };
 
 mod gh;
+mod list;
 mod view;
+
+use list::{Ask, List};
 
 use gh::{DiffLine, FileChange, Key, Pr};
 
@@ -73,13 +76,14 @@ const MAX_DIFF_LINES: usize = 20_000;
 
 /// Keys taken while a pull request view has the keyboard: (name, title,
 /// defaults). The arrows are left to scroll the view.
-const KEYS: [(&str, &str, &[&str]); 13] = [
-    ("summary", "Pull request: Summary tab", &["1"]),
-    ("timeline", "Pull request: Timeline tab", &["2"]),
-    ("code", "Pull request: Code tab", &["3"]),
-    ("next-file", "Pull request: Next changed file", &["j", "]"]),
-    ("prev-file", "Pull request: Previous changed file", &["k", "["]),
-    ("show-file", "Pull request: Show the file's diff", &["enter", "l"]),
+const KEYS: [(&str, &str, &[&str]); 14] = [
+    ("summary", "Pull request: Summary tab (in the list: Mine)", &["1"]),
+    ("timeline", "Pull request: Timeline tab (in the list: Review requested)", &["2"]),
+    ("code", "Pull request: Code tab (in the list: Open)", &["3"]),
+    ("next-file", "Pull request: Next changed file (in the list: next one)", &["j", "]"]),
+    ("prev-file", "Pull request: Previous changed file (in the list: previous one)", &["k", "["]),
+    ("show-file", "Pull request: Show the file's diff (in the list: open it)", &["enter", "l"]),
+    ("scope", "Pull requests: Pick the repository the list shows", &["s"]),
     ("back", "Pull request: Back to the changed files", &["h", "backspace"]),
     ("checks", "Pull request: Show or hide the checks", &["c"]),
     ("description", "Pull request: Fold or unfold the description", &["d"]),
@@ -188,16 +192,6 @@ impl PrState {
     }
 }
 
-/// A view asking which pull request to show: the launcher, or `/`.
-#[derive(Default)]
-struct Ask {
-    /// `gh` is looking for the one asked for (or the branch's).
-    resolving: bool,
-    error: Option<String>,
-    /// The folder numbers and branches are looked up in.
-    folder: Option<String>,
-}
-
 enum Job {
     Pr(String),
     /// The files of a pull request, for its files' generation.
@@ -205,8 +199,13 @@ enum Job {
     /// A file's patch: the pull request, its files' generation, the path.
     Patch(String, u64, String),
     /// Find a pull request's URL; show it in this view (by its id and what
-    /// it shows), or open it where the layout likes.
-    Resolve(Option<(u64, String)>),
+    /// it shows), or open it where the layout likes. `true`: the branch's
+    /// (the launcher looking), which may well have none.
+    Resolve(Option<(u64, String)>, bool),
+    /// A list's search.
+    List(String),
+    /// Which repository a checkout is.
+    Repo(String),
 }
 
 #[derive(Default)]
@@ -235,6 +234,14 @@ struct Prs {
     /// Views showing a pull request by its link that were asked once to
     /// show it by its name instead.
     redirected: HashSet<u64>,
+    /// Lists, by their search.
+    lists: HashMap<String, List>,
+    /// The repository lists search (`None`: all of GitHub), and those the
+    /// picker offers.
+    scope: Option<String>,
+    scopes: Vec<String>,
+    /// Checkouts' repositories (empty while `gh` looks).
+    folder_repos: HashMap<String, String>,
 }
 
 /// The pull requests `references` show (by name or by link).
@@ -267,6 +274,7 @@ impl Plugin for Prs {
     }
 
     fn init(&mut self, previous: Option<String>) {
+        self.load_scope();
         // The tab each pull request showed, kept over a reload.
         if let Some(json::Value::Object(tabs)) = previous.as_deref().and_then(json::Value::parse) {
             for (name, tab) in tabs {
@@ -309,9 +317,9 @@ impl Plugin for Prs {
         if shows == LAUNCHER && !self.asks.contains_key(&view.id) {
             self.launch(view);
         }
-        if let Some(ask) = self.asks.get(&view.id) {
-            let pr = (shows != LAUNCHER).then_some(shows.as_str());
-            return view::ask(view.id, ask, pr);
+        if self.asks.contains_key(&view.id) {
+            let pr = (shows != LAUNCHER).then(|| shows.clone());
+            return self.render_list(view, pr.as_deref());
         }
         let Some(key) = Key::parse(&shows) else {
             return view::message(
@@ -405,13 +413,8 @@ impl Plugin for Prs {
             UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),
             UiEvent::InputKey((input, key)) => {
                 let Some(view) = view else { return };
-                if input.id != view::ask_input(view.id) {
-                    return;
-                }
-                match key.as_str() {
-                    "enter" => self.ask_for(view, input.text.trim()),
-                    "escape" => self.stop_asking(view),
-                    _ => {}
+                if input.id == list::input_id(view.id) {
+                    self.list_input_key(view, &key, &input.text);
                 }
             }
             _ => {}
@@ -456,7 +459,7 @@ impl Plugin for Prs {
                     self.open(&key, false);
                     return Ok(format!("Showing {key}."));
                 }
-                self.spawn(gh::resolve_args(which), &caller.cwd, Job::Resolve(None))?;
+                self.spawn(gh::resolve_args(which), &caller.cwd, Job::Resolve(None, false))?;
                 Ok(match which {
                     Some(w) => format!(
                         "Looking up pull request {w} in {}; it opens once found.",
@@ -689,6 +692,10 @@ impl Prs {
     /// A pane got the keyboard: read its pull request if it's a while since
     /// (comments send no event).
     fn focused(&mut self, view: u64) {
+        if self.asks.contains_key(&view) {
+            self.list_focused(view);
+            return;
+        }
         let Some(shown) = host::views().into_iter().find(|v| v.id == view) else { return };
         let Some(key) = Ref::parse(&shown.reference).and_then(|r| r.id_of(ID).and_then(Key::parse))
         else {
@@ -864,7 +871,9 @@ impl Prs {
                     self.revs.remove(&old.rev);
                 }
             }
-            Job::Resolve(target) => {
+            Job::List(query) => self.listed(id, &query, &out, ok),
+            Job::Repo(folder) => self.repo_found(&folder, &out, ok),
+            Job::Resolve(target, branch) => {
                 let key = out.lines().rev().find_map(Key::parse).filter(|_| ok);
                 match (key, target) {
                     (Some(key), Some((view, shown))) => {
@@ -876,11 +885,18 @@ impl Prs {
                     }
                     // Claude asked (`call`): don't take the user's keyboard.
                     (Some(key), None) => self.open(&key, false),
+                    // The branch has none: the list is what's wanted.
+                    (None, Some((view, _))) if branch => {
+                        if let Some(ask) = self.asks.get_mut(&view) {
+                            ask.looking = false;
+                            ask.note = Some(fail(&out));
+                        }
+                    }
                     (None, Some((view, _))) => {
                         if let Some(ask) = self.asks.get_mut(&view) {
                             ask.resolving = false;
                             ask.error = Some(fail(&out));
-                            host::focus_input(&view::ask_input(view));
+                            host::focus_input(&list::input_id(view));
                         }
                     }
                     (None, None) => notify_error("Couldn't find the pull request", &fail(&out)),
@@ -922,13 +938,14 @@ impl Prs {
         let mut ask = Ask { folder: folder.clone(), ..Ask::default() };
         if let Some(dir) = &folder {
             let shown = Ref::of(view).map(|r| r.as_string()).unwrap_or_default();
-            match self.spawn(gh::resolve_args(None), dir, Job::Resolve(Some((view.id, shown)))) {
-                Ok(_) => ask.resolving = true,
+            let job = Job::Resolve(Some((view.id, shown)), true);
+            match self.spawn(gh::resolve_args(None), dir, job) {
+                Ok(_) => ask.looking = true,
                 Err(err) => ask.error = Some(err),
             }
         }
         self.asks.insert(view.id, ask);
-        host::focus_input(&view::ask_input(view.id));
+        host::focus_input(&list::input_id(view.id));
     }
 
     /// The user typed which pull request to show in `view`.
@@ -963,7 +980,7 @@ impl Prs {
         let result = self.spawn(
             gh::resolve_args(Some(which)),
             &folder,
-            Job::Resolve(Some((view.id, shown))),
+            Job::Resolve(Some((view.id, shown)), false),
         );
         if let Some(ask) = self.asks.get_mut(&view.id) {
             match result {
@@ -981,8 +998,10 @@ impl Prs {
         let is_launcher = Ref::of(view).is_some_and(|r| r.id_of(ID) == Some(LAUNCHER));
         if !is_launcher {
             self.asks.remove(&view.id);
-            host::focus_view_itself(view.id);
         }
+        // The list's keys (j/k, 1 2 3, s) work once the view has the keyboard.
+        host::focus_view_itself(view.id);
+        host::request_render();
     }
 
     /// Stop following pull requests no pane shows any more, and stop
@@ -1072,6 +1091,12 @@ impl Prs {
         let Some((name, _)) = keys.iter().find(|(_, k)| k.iter().any(|k| k == key)) else {
             return;
         };
+        if let Some((view, _)) = self.view
+            && self.asks.contains_key(&view)
+        {
+            self.list_key(view, name);
+            return;
+        }
         let action = match *name {
             "summary" | "timeline" | "code" => format!("tab:{name}"),
             "next-file" => "step:1".into(),
@@ -1096,8 +1121,14 @@ impl Prs {
             let Some((view_id, _)) = self.view else { return };
             let folder = workspace::here().or_active_thread().folder();
             self.asks.insert(view_id, Ask { folder, ..Ask::default() });
-            host::focus_input(&view::ask_input(view_id));
+            host::focus_input(&list::input_id(view_id));
             host::request_render();
+            return;
+        }
+        if matches!(verb, "list-tab" | "list-pick" | "scope" | "scope-set" | "list-refresh") {
+            if let Some((view_id, _)) = self.view {
+                self.list_action(view_id, verb, arg);
+            }
             return;
         }
         let Some(key) = self.current() else { return };

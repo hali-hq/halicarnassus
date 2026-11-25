@@ -681,6 +681,110 @@ pub fn listen_args(key: &Key) -> Vec<String> {
     ]
 }
 
+// ---- Lists of pull requests -------------------------------------------------------
+
+/// One search for the list: open pull requests, newest activity first.
+pub const SEARCH: &str = "\
+query($q: String!) {
+  search(query: $q, type: ISSUE, first: 50) {
+    issueCount
+    nodes { ... on PullRequest {
+      number title url isDraft updatedAt reviewDecision
+      author { login }
+      commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+    } }
+  }
+}";
+
+/// `gh` arguments that run the search `q` ([`SEARCH`], [`parse_search`]).
+pub fn search_args(q: &str) -> Vec<String> {
+    vec![
+        "gh".into(),
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("q={q}"),
+        "-f".into(),
+        format!("query={SEARCH}"),
+    ]
+}
+
+/// A pull request in a list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub key: Key,
+    pub title: String,
+    pub author: String,
+    pub updated: u64,
+    pub draft: bool,
+    /// Its checks, all told (none: it has none).
+    pub checks: Option<CheckState>,
+    /// What its reviews add up to (none: no review needed).
+    pub review: Option<Verdict>,
+}
+
+/// Read [`SEARCH`]'s answer: the rows, and how many matched in all.
+pub fn parse_search(out: &str) -> Result<(Vec<Row>, u64), String> {
+    let json = match (out.find('{'), out.rfind('}')) {
+        (Some(start), Some(end)) if start < end => Value::parse(&out[start..=end]),
+        _ => None,
+    };
+    let Some(json) = json else { return Err(failure(out)) };
+    if let Some(message) = json
+        .get("errors")
+        .and_then(Value::as_array)
+        .and_then(|e| e.first())
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+    {
+        return Err(message.to_owned());
+    }
+    let search = json.get("data").and_then(|d| d.get("search")).ok_or_else(|| failure(out))?;
+    let rows = nodes_of(search)
+        .filter_map(|n| {
+            let key = Key::parse(&str_at(n, &["url"]))?;
+            let checks = n
+                .get("commits")
+                .and_then(|c| nodes_of(c).last())
+                .map(|c| str_at(c, &["commit", "statusCheckRollup", "state"]))
+                .and_then(|state| match state.as_str() {
+                    "SUCCESS" => Some(CheckState::Passed),
+                    "FAILURE" | "ERROR" => Some(CheckState::Failed),
+                    "PENDING" | "EXPECTED" => Some(CheckState::Running),
+                    _ => None,
+                });
+            let review = match str_at(n, &["reviewDecision"]).as_str() {
+                "APPROVED" => Some(Verdict::Approved),
+                "CHANGES_REQUESTED" => Some(Verdict::ChangesRequested),
+                "REVIEW_REQUIRED" => Some(Verdict::Requested),
+                _ => None,
+            };
+            Some(Row {
+                key,
+                title: str_at(n, &["title"]),
+                author: str_at(n, &["author", "login"]),
+                updated: time_at(n, "updatedAt"),
+                draft: bool_at(n, "isDraft"),
+                checks,
+                review,
+            })
+        })
+        .collect();
+    Ok((rows, num_at(search, "issueCount")))
+}
+
+/// `gh` arguments that print the `owner/repo` of the checkout they run in.
+pub fn repo_args() -> Vec<String> {
+    ["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]
+        .map(str::to_owned)
+        .to_vec()
+}
+
+/// Whether `s` is an `owner/repo`.
+pub fn is_repo(s: &str) -> bool {
+    Key::parse(&format!("{s}#1")).is_some_and(|k| k.slug() == s)
+}
+
 /// `gh` arguments that print the URL of the pull request `which` names (a
 /// number, URL or branch; none: the checked-out branch's), run in a checkout.
 pub fn resolve_args(which: Option<&str>) -> Vec<String> {
@@ -852,6 +956,28 @@ mod tests {
         );
         let merged = ANSWER.replace(r#""state":"OPEN""#, r#""state":"MERGED""#);
         assert_eq!(parse_pr(&merged).unwrap().state, State::Merged);
+    }
+
+    #[test]
+    fn reads_a_list() {
+        let answer = r#"{"data":{"search":{"issueCount":117,"nodes":[
+            {"number":1,"title":"Events","url":"https://github.com/o/r/pull/1","isDraft":false,
+             "updatedAt":"2024-04-25T14:33:55Z","reviewDecision":"APPROVED","author":{"login":"me"},
+             "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"PENDING"}}}]}},
+            {"number":2,"title":"Draft","url":"https://github.com/o/r/pull/2","isDraft":true,
+             "updatedAt":"2024-04-25T14:33:55Z","reviewDecision":null,"author":{"login":"ann"},
+             "commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}},
+            {}
+        ]}}}"#;
+        let (rows, total) = parse_search(answer).unwrap();
+        assert_eq!(total, 117);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].key.to_string(), "o/r#1");
+        assert_eq!(rows[0].checks, Some(CheckState::Running));
+        assert_eq!(rows[0].review, Some(Verdict::Approved));
+        assert!(rows[1].draft && rows[1].checks.is_none() && rows[1].review.is_none());
+        assert!(parse_search("gh: Bad credentials (HTTP 401)").is_err());
+        assert!(is_repo("CremboC/halicarnassus") && !is_repo("feature/x y") && !is_repo("main"));
     }
 
     #[test]
