@@ -19,7 +19,7 @@ use super::{
     TerminalView, colors,
     state::{Listener, TermSize},
 };
-use crate::ui::theme;
+use crate::ui::fonts;
 
 /// Line height as a multiple of the font size.
 const LINE_HEIGHT: f32 = 1.3;
@@ -47,7 +47,7 @@ impl Metrics {
 
 pub fn font() -> Font {
     Font {
-        family: theme::MONO_FONT.into(),
+        family: fonts::mono(),
         features: FontFeatures::disable_ligatures(),
         fallbacks: None,
         weight: FontWeight::NORMAL,

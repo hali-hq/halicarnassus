@@ -157,9 +157,6 @@ colors! {
     ansi_15 = rgb(0xfafafa);
 }
 
-pub const UI_FONT: &str = ".SystemUIFont";
-pub const MONO_FONT: &str = "Menlo";
-
 #[cfg(test)]
 mod tests {
     use super::*;

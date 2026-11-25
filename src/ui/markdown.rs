@@ -21,7 +21,7 @@ use gpui::{
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::ui::{
-    Tooltip,
+    Tooltip, fonts,
     icons::Icon,
     selection::{InlineIcon, SelCtx},
     theme,
@@ -711,7 +711,7 @@ fn render_inline_with(
 fn text_runs(inline: &Inline, color: Hsla, adjust: &dyn Fn(&mut Font)) -> Vec<TextRun> {
     let mut runs = Vec::with_capacity(inline.spans.len());
     for &(len, style) in &inline.spans {
-        let mut f = font(if style.code { theme::MONO_FONT } else { theme::UI_FONT });
+        let mut f = font(if style.code { fonts::mono() } else { fonts::ui() });
         if style.bold {
             f.weight = FontWeight::SEMIBOLD;
         }
@@ -836,7 +836,7 @@ fn render_code(lang: Option<&str>, text: &SharedString, ctx: &mut Ctx<'_>) -> An
                 .restrict_scroll_to_axis()
                 .px_3()
                 .py_2()
-                .font_family(theme::MONO_FONT)
+                .font_family(fonts::mono())
                 .text_size(px(12.5))
                 .line_height(relative(1.5))
                 .text_color(theme::text())

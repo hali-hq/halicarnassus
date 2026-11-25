@@ -42,7 +42,7 @@ use gpui::{
 };
 
 use super::runtime::t;
-use crate::ui::theme;
+use crate::ui::{fonts, theme};
 
 /// What an `image` node's string starts with to show a scene.
 pub const PREFIX: &str = "vector:";
@@ -802,7 +802,7 @@ pub fn labels_in(scene: &t::VectorScene, frame: &Frame, rooms: &[Vec<f32>]) -> V
 }
 
 fn label_font(weight: t::Weight, mono: bool) -> Font {
-    let mut f = font(if mono { theme::MONO_FONT } else { theme::UI_FONT });
+    let mut f = font(if mono { fonts::mono() } else { fonts::ui() });
     f.weight = super::view::font_weight(weight);
     f
 }
@@ -985,7 +985,7 @@ fn paint_tooltip(spot: &Spot, bounds: Bounds<Pixels>, window: &mut Window, cx: &
         .map(|line| {
             let run = TextRun {
                 len: line.len(),
-                font: font(theme::UI_FONT),
+                font: font(fonts::ui()),
                 color: theme::text(),
                 background_color: None,
                 underline: None,

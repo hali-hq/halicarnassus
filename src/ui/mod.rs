@@ -4,6 +4,7 @@
 #[cfg(target_os = "macos")]
 pub mod backdrop;
 pub mod file_view;
+pub mod fonts;
 pub mod icons;
 pub mod markdown;
 pub mod motion;

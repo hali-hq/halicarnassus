@@ -43,7 +43,7 @@ use crate::{
     highlight::{FileHighlights, Language, Spans, expand_tabs},
     plugins::{keys, runtime::t},
     textfiles::{self, Find, STRIDE, TextFile},
-    ui::{text_input, theme},
+    ui::{fonts, text_input, theme},
 };
 
 /// The app's mono size (code blocks and terminals use it too).
@@ -350,7 +350,7 @@ fn verb_for(plugin: &str, keystroke: &str, cx: &App) -> Option<Verb> {
 
 fn font() -> Font {
     Font {
-        family: theme::MONO_FONT.into(),
+        family: fonts::mono(),
         features: FontFeatures::disable_ligatures(),
         fallbacks: None,
         weight: FontWeight::NORMAL,
@@ -1043,7 +1043,7 @@ impl Render for FileView {
             .relative()
             .overflow_hidden()
             .bg(theme::code_bg())
-            .font_family(theme::MONO_FONT)
+            .font_family(fonts::mono())
             .text_size(font_size)
             .line_height(px(self.line_h))
             .text_color(theme::text())

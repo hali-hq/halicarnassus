@@ -180,6 +180,10 @@ interface types {
         /// The node then draws nothing else and takes no room: its other
         /// styles and its children are left out.
         halo(halo),
+        /// Text in this font family (inherited), e.g. to preview a font in a
+        /// picker. Prefer `mono` and the app's own font otherwise: they follow
+        /// Settings → Appearance → Fonts.
+        font-family(string),
     }
 
     // ---- Nodes --------------------------------------------------------------
@@ -2865,6 +2869,13 @@ interface host {
     /// and panes don't; neither moves while macOS's Reduce motion is on. For everyone;
     /// the Themes panel sets it (Settings → Appearance → Motion).
     set-motion: func(windows: bool, panes: bool);
+    /// The font families text is drawn in: `ui` for everything but code,
+    /// `mono` for code, diffs, file views and terminals. "" keeps the
+    /// app's own (the system font, Menlo). Any installed family works; the
+    /// app also bundles Inter, Geist, Geist Mono, JetBrains Mono, CommitMono,
+    /// IBM Plex Sans and IBM Plex Mono, and loads ".SF NS Mono" (SF Mono).
+    /// For everyone; the Themes panel sets it (Settings → Appearance → Fonts).
+    set-fonts: func(ui: string, mono: string);
     /// Close a file you're done with. Until then the host keeps watching
     /// it for growth (a thread per open file), so close what isn't shown.
     file-close: func(handle: u32);

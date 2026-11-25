@@ -1372,6 +1372,9 @@ impl Host for HostState {
     fn set_motion(&mut self, windows: bool, panes: bool) {
         self.effects.push(Effect::SetMotion { windows, panes });
     }
+    fn set_fonts(&mut self, ui: String, mono: String) {
+        self.effects.push(Effect::SetFonts { ui, mono });
+    }
     fn backdrop_blur(&mut self, id: String, spec: Option<t::BackdropSpec>) {
         self.effects.push(Effect::BackdropBlur(id, spec));
     }
