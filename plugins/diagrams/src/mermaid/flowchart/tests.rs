@@ -98,12 +98,43 @@ const GROUP_LINKS: &str = "flowchart LR
   web --> svc
   svc --> db[(Database)]";
 
-const SAMPLES: [(&str, &str); 5] = [
+/// What models write when they explain a request's path: long labels,
+/// a loop to itself, a cache miss going back up.
+const REQUEST: &str = "graph TD
+    A[Client] -->|HTTP request| B(Load Balancer)
+    B --> C{Route}
+    C -->|/api| D[API Server handles authentication, validation and the business logic for every call]
+    C -->|/static| E[CDN]
+    D --> F[(Database)]
+    D --> G[(Cache)]
+    G -.->|miss| F
+    D -->|retry| D
+    F --> H>Audit log]
+    E --> A";
+
+/// Bottom to top, with groups an edge crosses and one nobody does.
+const UPWARDS: &str = "flowchart BT
+    subgraph infra [Infrastructure]
+        k8s[Kubernetes] --> nodes[Node pool]
+    end
+    subgraph apps [Applications]
+        web[Web app] --> api[API]
+    end
+    subgraph tools [Tooling]
+        ci[CI] ~~~ cd[CD]
+    end
+    nodes --> web
+    nodes --> api
+    api --> db[(Postgres)]";
+
+const SAMPLES: [(&str, &str); 7] = [
     ("upload", UPLOAD_FLOW),
     ("pipeline", PIPELINE),
     ("decisions", DECISIONS),
     ("nested", NESTED),
     ("group-links", GROUP_LINKS),
+    ("request", REQUEST),
+    ("upwards", UPWARDS),
 ];
 
 fn placed(src: &str) -> (Graph, Placed) {
@@ -372,10 +403,27 @@ fn biggest_allowed_stays_quick() {
     for i in 0..1000 {
         src += &format!("n{} --> n{}\n", (i * 7) % 400, (i * 13 + 1) % 400);
     }
-    let started = std::time::Instant::now();
-    let _ = draw(&src, &mut Estimate);
-    println!("biggest: {:?}", started.elapsed());
-    assert!(started.elapsed().as_secs_f32() < 20., "{:?}", started.elapsed());
+    // And without groups: random links, a ladder of long edges, a wide fan.
+    let random = (0..1000)
+        .map(|i| format!("n{} --> n{}", (i * 7) % 400, (i * 13 + 1) % 400))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ladder = (0..399)
+        .map(|i| format!("n{i} --> n{}\nn{i} --> n{}", i + 1, (i + 9).min(399)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let fan = (1..400).map(|i| format!("n0 -->|go| n{i}")).collect::<Vec<_>>().join("\n");
+    for (name, src) in [
+        ("nested", src),
+        ("random", format!("graph TD\n{random}")),
+        ("ladder", format!("graph LR\n{ladder}")),
+        ("fan", format!("graph TD\n{fan}")),
+    ] {
+        let started = std::time::Instant::now();
+        let drawn = draw(&src, &mut Estimate);
+        println!("{name}: {:?}, drawn: {}", started.elapsed(), drawn.is_ok());
+        assert!(started.elapsed().as_secs_f32() < 20., "{:?}", started.elapsed());
+    }
 }
 
 #[test]

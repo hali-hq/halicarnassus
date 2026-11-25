@@ -28,6 +28,7 @@ pub(super) fn parse(source: &str) -> Result<Graph, String> {
         classes: Vec::new(),
         clicks: Vec::new(),
         link_styles: Vec::new(),
+        edge_ids: Default::default(),
         in_block_comment: false,
         too_big: false,
     };
@@ -57,6 +58,9 @@ struct Parser {
     clicks: Vec<(String, String, String)>,
     /// `linkStyle 0,2 …` (None: `default`).
     link_styles: Vec<(Option<Vec<usize>>, String)>,
+    /// Edges' ids (`A e1@--> B`), whose `e1@{ … }` configures an edge, not
+    /// a node.
+    edge_ids: std::collections::HashSet<String>,
     /// Inside `accDescr { … }`.
     in_block_comment: bool,
     /// Past `MAX_EDGES` or `MAX_GROUPS`: stop.
@@ -110,6 +114,8 @@ impl Parser {
                 self.link_styles.push((which, style.to_owned()));
             }
             "click" => self.click(rest),
+            _ if line.split_once("@{").is_some_and(|(id, _)| self.edge_ids.contains(id.trim())) => {
+            }
             _ if word.starts_with("accTitle") || word.starts_with("accDescr") => {
                 self.in_block_comment = line.ends_with('{');
             }
@@ -180,6 +186,9 @@ impl Parser {
         loop {
             s.skip_space();
             let Some(op) = s.edge() else { break };
+            if let Some(id) = &op.id {
+                self.edge_ids.insert(id.clone());
+            }
             let right = self.nodes(&mut s);
             if right.is_empty() {
                 break;
@@ -391,6 +400,8 @@ fn inside(groups: &[Group], a: usize, b: usize) -> bool {
 
 /// An edge as written between two nodes.
 struct EdgeOp {
+    /// `e1` in `A e1@--> B`.
+    id: Option<String>,
     line: Line,
     head: Tip,
     tail: Tip,
@@ -533,6 +544,20 @@ impl Scan<'_> {
     /// longer for more ranks (`--->`), with a `|label|` after it, or written
     /// in it (`-- text -->`).
     fn edge(&mut self) -> Option<EdgeOp> {
+        // An edge's id: `e1@-->`.
+        let named: usize = self
+            .rest()
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+            .map(char::len_utf8)
+            .sum();
+        let after_id = &self.rest()[named..];
+        let id = (named > 0
+            && ["@-", "@=", "@.", "@~", "@<"].iter().any(|p| after_id.starts_with(p)))
+        .then(|| self.rest()[..named].to_owned());
+        if let Some(id) = &id {
+            self.at += id.len() + 1;
+        }
         let rest = self.rest();
         let marker = |c: char| match c {
             'o' => Some(Tip::Circle),
@@ -626,7 +651,14 @@ impl Scan<'_> {
             Line::Solid => count('-').saturating_sub(if head == Tip::None { 2 } else { 1 }),
             Line::Invisible => count('~').saturating_sub(2),
         };
-        Some(EdgeOp { line, head, tail, label: clean_label(&label), minlen: minlen.clamp(1, 8) })
+        Some(EdgeOp {
+            id,
+            line,
+            head,
+            tail,
+            label: clean_label(&label),
+            minlen: minlen.clamp(1, 8),
+        })
     }
 }
 
@@ -915,6 +947,14 @@ mod tests {
         assert_eq!(labels, ["re-run", "maybe", "sure", "text", "orders"]);
         assert_eq!(g.edges[1].line, Line::Dotted);
         assert_eq!(g.edges[2].line, Line::Thick);
+    }
+
+    #[test]
+    fn edge_ids_name_edges_not_nodes() {
+        let g = graph("graph LR\nA e1@--> B\ne1@{ animate: true }\nB e2@==> C");
+        assert_eq!(labels(&g), ["A", "B", "C"]);
+        assert_eq!(g.edges.len(), 2);
+        assert_eq!(g.edges[1].line, Line::Thick);
     }
 
     #[test]

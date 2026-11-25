@@ -48,7 +48,7 @@ const LANE_GAP: f32 = 10.;
 const MIXED_GAP: f32 = 16.;
 /// Half the gap between ranks (they're doubled), along the ranks.
 const HALF_GAP: f32 = 26.;
-const HALF_GAP_ACROSS: f32 = 30.;
+const HALF_GAP_ACROSS: f32 = 24.;
 /// Around a label in a node, and its least height.
 const NODE_PAD: (f32, f32) = (16., 9.);
 const MIN_H: f32 = 36.;
@@ -535,7 +535,7 @@ fn level(
     }
     kinds.sort_by_key(|(first, _)| *first);
     let mut inner: HashMap<usize, Local> = HashMap::new();
-    let mut lay = Lay::new(g, s, Frame(dir));
+    let mut items: Vec<(Kind, (f32, f32))> = Vec::new();
     for &(_, kind) in &kinds {
         let size = match kind {
             Kind::Node(n) => s.node[n],
@@ -557,10 +557,88 @@ fn level(
             }
             Kind::Lane | Kind::Label(_) => (0., 0.),
         };
-        lay.push(kind, size, 0, Vec::new());
+        items.push((kind, size));
     }
-    if lay.kind.is_empty() {
-        return Ok(Local::default());
+
+    // Parts nothing links (edges, or a cluster around both) are laid out
+    // apart, side by side: a tall one doesn't stretch the others' ranks.
+    let mut part: Vec<usize> = (0..items.len()).collect();
+    fn root(part: &mut [usize], mut i: usize) -> usize {
+        while part[i] != i {
+            part[i] = part[part[i]];
+            i = part[i];
+        }
+        i
+    }
+    let index: HashMap<Kind, usize> = items.iter().enumerate().map(|(i, (k, _))| (*k, i)).collect();
+    // Each item with the clusters (subgraphs of this level edges cross)
+    // around it; a cluster's id links to its first item.
+    let mut first_in: HashMap<usize, usize> = HashMap::new();
+    for (i, (kind, _)) in items.iter().enumerate() {
+        let around = match *kind {
+            Kind::Node(n) => t.node_chain(g, n),
+            Kind::Block(h) => t.up[h].clone(),
+            Kind::Lane | Kind::Label(_) => Vec::new(),
+        };
+        for h in around.into_iter().take_while(|&h| Some(h) != at) {
+            let first = *first_in.entry(h).or_insert(i);
+            let (a, b) = (root(&mut part, first), root(&mut part, i));
+            part[a] = b;
+        }
+    }
+    let item_of = |end: End| match end {
+        End::Node(n) => index.get(&Kind::Node(n)).copied(),
+        End::Group(h) => index.get(&Kind::Block(h)).or_else(|| first_in.get(&h)).copied(),
+    };
+    for e in &g.edges {
+        if let (Some(a), Some(b)) = (item_of(e.from), item_of(e.to)) {
+            let (a, b) = (root(&mut part, a), root(&mut part, b));
+            part[a] = b;
+        }
+    }
+    let mut parts: Vec<Vec<(Kind, (f32, f32))>> = Vec::new();
+    let mut part_of: HashMap<usize, usize> = HashMap::new();
+    for (i, item) in items.iter().enumerate() {
+        let r = root(&mut part, i);
+        let k = *part_of.entry(r).or_insert_with(|| {
+            parts.push(Vec::new());
+            parts.len() - 1
+        });
+        parts[k].push(*item);
+    }
+    let mut out = Local::default();
+    let mut along = 0.;
+    for items in parts {
+        let placed = place(g, s, t, at, dir, items, &mut inner, budget)?;
+        // Side by side across the ranks, lined up where the ranks start.
+        let (w, h) = (placed.w, placed.h);
+        let (dx, dy) = match dir {
+            Dir::Down => (along, 0.),
+            Dir::Up => (along, -h),
+            Dir::Right => (0., along),
+            Dir::Left => (-w, along),
+        };
+        along += if dir.across() { h } else { w } + NODE_GAP;
+        out.absorb(placed.moved(dx, dy));
+    }
+    Ok(out.fitted())
+}
+
+/// Lay out one part of a level: `items` that edges or clusters link.
+#[allow(clippy::too_many_arguments)]
+fn place(
+    g: &Graph,
+    s: &Sizes,
+    t: &Tree,
+    at: Option<usize>,
+    dir: Dir,
+    items: Vec<(Kind, (f32, f32))>,
+    inner: &mut HashMap<usize, Local>,
+    budget: &mut usize,
+) -> Result<Local, String> {
+    let mut lay = Lay::new(g, s, Frame(dir));
+    for (kind, size) in items {
+        lay.push(kind, size, 0, Vec::new());
     }
 
     // Clusters: the subgraphs edges cross, laid out with this level.
@@ -1316,15 +1394,27 @@ impl<'a> Lay<'a> {
     }
 
     /// From a cluster's side to what's first inside it, in rank `r`.
-    fn open_pad(&self, c: usize, r: usize) -> f32 {
+    /// `next` is the item right after the side, if it is one: its ports
+    /// are already that far in, so the title needs that much less room.
+    fn open_pad(&self, c: usize, r: usize, next: Option<usize>) -> f32 {
         let title = if self.f.0.across() {
             TITLE
         } else if self.reserve[c] && self.title_rank(c) == Some(r) {
-            self.s.title[self.group[c]] + TITLE_X + 6.
+            let inset = next.map_or(0., |i| self.port_inset(i));
+            (self.s.title[self.group[c]] + TITLE_X + 6. - PAD - inset).max(0.)
         } else {
             0.
         };
         PAD + title
+    }
+
+    /// How far in from its side an item's nearest port can be.
+    fn port_inset(&self, i: usize) -> f32 {
+        match self.kind[i] {
+            Kind::Node(n) => self.half[i] * (1. - port_share(self.g.nodes[n].shape)),
+            Kind::Block(_) => 10.,
+            Kind::Lane | Kind::Label(_) => 0.,
+        }
     }
 
     /// Centre to centre, `a` then `b` in rank `r`, with the cluster sides
@@ -1333,7 +1423,12 @@ impl<'a> Lay<'a> {
         let (ca, cb) = (&self.chain[a], &self.chain[b]);
         let shared = ca.iter().zip(cb).take_while(|(x, y)| x == y).count();
         let closes = (ca.len() - shared) as f32 * PAD;
-        let opens: f32 = cb[shared..].iter().map(|&c| self.open_pad(c, r)).sum();
+        let opened = &cb[shared..];
+        let opens: f32 = opened
+            .iter()
+            .enumerate()
+            .map(|(k, &c)| self.open_pad(c, r, (k + 1 == opened.len()).then_some(b)))
+            .sum();
         self.hi[a] + closes + self.gap(a, b) + opens + self.lo[b]
     }
 
@@ -1343,9 +1438,9 @@ impl<'a> Lay<'a> {
             (Tok::Item(a), Tok::Item(b)) => self.hi[a] + self.gap(a, b) + self.lo[b],
             (Tok::Item(a), Tok::Close(_)) => self.hi[a] + PAD,
             (Tok::Item(a), Tok::Open(_)) => self.hi[a] + outside(a),
-            (Tok::Open(c), Tok::Item(b)) => self.open_pad(c, r) + self.lo[b],
-            (Tok::Open(c), Tok::Open(_)) => self.open_pad(c, r),
-            (Tok::Open(c), Tok::Close(_)) => self.open_pad(c, r) + PAD,
+            (Tok::Open(c), Tok::Item(b)) => self.open_pad(c, r, Some(b)) + self.lo[b],
+            (Tok::Open(c), Tok::Open(_)) => self.open_pad(c, r, None),
+            (Tok::Open(c), Tok::Close(_)) => self.open_pad(c, r, None) + PAD,
             (Tok::Close(_), Tok::Close(_)) => PAD,
             (Tok::Close(_), Tok::Item(b)) => outside(b) + self.lo[b],
             (Tok::Close(_), Tok::Open(_)) => NODE_GAP,
@@ -1464,9 +1559,16 @@ impl<'a> Lay<'a> {
     fn cluster_boxes(&self, bands: &Bands, sides: &[(f32, f32)]) -> Vec<Option<GroupBox>> {
         (0..self.group.len())
             .map(|c| {
-                let (a, b) = self.span[c]?;
-                let (mut lo, mut hi) =
-                    (bands.top[a] - bands.start[c], bands.bottom[b] + bands.end[c]);
+                self.span[c]?;
+                // Around its members, not their ranks' whole bands: a tall
+                // neighbour shouldn't stretch it.
+                let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+                for i in (0..self.kind.len()).filter(|&i| self.chain[i].contains(&c)) {
+                    let mid = bands.mid(self.rank[i]);
+                    lo = lo.min(mid - self.main_len[i] / 2.);
+                    hi = hi.max(mid + self.main_len[i] / 2.);
+                }
+                let (mut lo, mut hi) = (lo - bands.start[c], hi + bands.end[c]);
                 if self.f.0.across() {
                     // The title runs along the ranks: room for it.
                     let need = self.s.title[self.group[c]] + TITLE_X * 2. - (hi - lo);
@@ -1591,11 +1693,7 @@ impl<'a> Lay<'a> {
             Kind::Node(n) => {
                 let along =
                     if matches!(side, Side::Top | Side::Bottom) { rect.w } else { rect.h } / 2.;
-                let share = match self.g.nodes[n].shape {
-                    Shape::Rhombus => 0.4,
-                    Shape::Circle | Shape::DoubleCircle => 0.55,
-                    _ => 0.7,
-                };
+                let share = port_share(self.g.nodes[n].shape);
                 (-along * share, along * share)
             }
             Kind::Lane | Kind::Label(_) => (0., 0.),
@@ -1757,6 +1855,15 @@ fn flat_route(lay: &Lay, e: &LevelEdge, rects: &[Rect]) -> Route {
         start: f.xy(ma, sa),
         segs: vec![Seg::Cubic(f.xy(ma, mid), f.xy(mb, mid), f.xy(mb, sb))],
         label: None,
+    }
+}
+
+/// How much of a node's side (either way from its middle) ports spread over.
+fn port_share(shape: Shape) -> f32 {
+    match shape {
+        Shape::Rhombus => 0.4,
+        Shape::Circle | Shape::DoubleCircle => 0.55,
+        _ => 0.7,
     }
 }
 
