@@ -71,6 +71,9 @@ const ONE_SHOT_HOOKS: &[&str] = &[
     "HAL_CREATE",
     "HAL_INSTALL_TOOLCHAIN_AT",
     "HAL_RESTART_AT",
+    // The frames test can restart in place itself: again after it, for ever.
+    "HAL_FRAMES_TEST_AT",
+    "HAL_STALL_AT",
 ];
 
 #[derive(Default, Serialize, Deserialize)]

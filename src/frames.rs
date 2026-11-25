@@ -11,18 +11,25 @@
 //! attached, unpaused and asked for a frame, yet silent, even one made two
 //! minutes after the wake: not a link GPUI forgot to start.
 //!
+//! It's GPUI's bug, not ours: its frame pacing moved to `CAMetalDisplayLink`
+//! on 2026-10-29 (zed-industries/zed#65472), and Zed's own windows freeze
+//! the same way after a wake (#67004, open). Resizing or hiding the window
+//! doesn't bring it back there; restarting does. Until upstream fixes it
+//! (T-gz74), this restarts the app in place, which keeps every conversation
+//! and terminal running.
+//!
 //! So after a wake, a change of displays, or the window becoming visible, a
 //! probe asks for a frame every [`EVERY`] for [`WATCH`]. When one hasn't come
 //! in [`WAIT`] and AppKit says the window is visible, drawing has stopped:
 //! - GPUI's account of the app (`App::debug_state`: the displays, the
 //!   window's screen and scale, its frame source and whether it's attached;
 //!   window titles left out) is kept for the report;
-//! - each [`Remedy`] is tried in turn, gentlest first, until frames come
-//!   again: a new display link, new drawables (a point wider and back), the
-//!   window hidden and shown. A remedy's own frame doesn't count: the check
-//!   waits [`SETTLE`] and asks for one the link must deliver;
-//! - what each did, and GPUI's account after it, go in `frames-<time>.json`
-//!   beside `app.log`, and the log says which one worked.
+//! - GPUI's view is marked as needing display: AppKit has it draw at once,
+//!   and GPUI makes a new display link. That frame doesn't count: the check
+//!   waits [`SETTLE`] and asks for one the new link must deliver;
+//! - if none comes, the report goes to `frames-<time>.json` beside
+//!   `app.log`, and the app restarts in place. Not in its first
+//!   [`GRACE`]: a fresh start that's frozen too would restart for ever.
 //!
 //! Probes run only for a while after those events: nothing polls while the
 //! displays stay as they are.
@@ -30,11 +37,12 @@
 use std::{
     cell::Cell,
     rc::Rc,
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
 use gpui::{AnyWindowHandle, App, AsyncApp, Global, Window};
-use objc2_app_kit::{NSView, NSWindowOcclusionState};
+use objc2_app_kit::NSWindowOcclusionState;
 
 /// How often a probe asks for a frame.
 const EVERY: Duration = Duration::from_secs(2);
@@ -42,8 +50,13 @@ const EVERY: Duration = Duration::from_secs(2);
 const WAIT: Duration = Duration::from_secs(2);
 /// How long after a wake or display change the probes go on.
 const WATCH: Duration = Duration::from_secs(60);
-/// The most restarts in one watch.
-const RESTARTS: u32 = 3;
+/// How long after a new display link before checking for frames: the
+/// frame AppKit draws there and then doesn't show the link works.
+const SETTLE: Duration = Duration::from_millis(500);
+/// No restart this soon after the app started (or restarted).
+const GRACE: Duration = Duration::from_secs(3 * 60);
+
+static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 #[derive(Default)]
 struct Watching {
@@ -53,6 +66,8 @@ struct Watching {
     why: &'static str,
     /// `HAL_FRAMES_TEST_AT`: how many probes still to count as missed.
     pretend_misses: u32,
+    /// `HAL_FRAMES_TEST_AT`: restart even within [`GRACE`].
+    test: bool,
 }
 
 impl Global for Watching {}
@@ -60,6 +75,7 @@ impl Global for Watching {}
 /// Watch `window` after wakes, display changes and the window becoming
 /// visible.
 pub fn start(window: AnyWindowHandle, cx: &mut App) {
+    LazyLock::force(&STARTED);
     cx.on_system_wake(move |cx| watch(window, "the Mac woke", cx)).detach();
     cx.observe_displays(move |_, cx| watch(window, "the displays changed", cx)).detach();
     let observed = window.update(cx, |_, w, _| {
@@ -76,10 +92,12 @@ pub fn start(window: AnyWindowHandle, cx: &mut App) {
 }
 
 /// `HAL_FRAMES_TEST_AT`: watch now, and count the next `misses` probes as
-/// missed, to try the report and that many remedies (the first probe, then
-/// one per remedy).
+/// missed: 1 for a new link that works, 2 for one that doesn't, and so a
+/// restart in place (allowed in a test however soon after starting).
 pub fn test(window: AnyWindowHandle, misses: u32, cx: &mut App) {
-    cx.default_global::<Watching>().pretend_misses = misses;
+    let watching = cx.default_global::<Watching>();
+    watching.pretend_misses = misses;
+    watching.test = true;
     watch(window, "a test (HAL_FRAMES_TEST)", cx);
 }
 
@@ -99,22 +117,20 @@ fn watch(window: AnyWindowHandle, why: &'static str, cx: &mut App) {
 }
 
 async fn probe_until_done(window: AnyWindowHandle, cx: &mut AsyncApp) {
-    // A window that drew again may stop again; one nothing fixed stays
-    // reported. At most [`RESTARTS`] a watch.
-    let mut restarts = 0;
-    let mut gave_up = false;
+    // A window a new link fixed may stop again; once the app is
+    // restarting, or nothing more can be done, there's no point probing.
     loop {
         let until = cx.update(|cx| cx.global::<Watching>().until);
         if until.is_none_or(|until| Instant::now() >= until) {
             return;
         }
         match frame(window, cx).await {
-            Frame::Missed if !gave_up && restarts < RESTARTS => {
-                restarts += 1;
-                gave_up = !restart(window, cx).await;
+            Frame::Missed => {
+                if !recover(window, cx).await {
+                    return;
+                }
             }
-            // Drawing, can't be seen, or already reported.
-            Frame::Came | Frame::Hidden | Frame::Missed => {}
+            Frame::Came | Frame::Hidden => {}
             Frame::Closed => return,
         }
         cx.background_executor().timer(EVERY).await;
@@ -161,122 +177,78 @@ async fn frame(window: AnyWindowHandle, cx: &mut AsyncApp) -> Frame {
     }
 }
 
-/// A way to get a silent window drawing again, gentlest first.
-#[derive(Clone, Copy, Debug)]
-enum Remedy {
-    /// Mark GPUI's view as needing display: AppKit has it draw at once and
-    /// GPUI replaces its display link with a new one.
-    Relink,
-    /// Make the window a point wider and back: the layer's drawables are
-    /// made anew at the new size, should the old ones be stuck.
-    Resize,
-    /// Take the window off screen and put it back: AppKit tells GPUI it's
-    /// hidden and visible again, which stops and starts its link.
-    Reorder,
-}
-
-impl Remedy {
-    const ALL: [Self; 3] = [Self::Relink, Self::Resize, Self::Reorder];
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Relink => "a new display link",
-            Self::Resize => "resizing by a point",
-            Self::Reorder => "hiding and showing the window",
-        }
-    }
-
-    /// Apply it to GPUI's view. AppKit calls back into GPUI while it does,
-    /// so this runs outside any window update.
-    fn apply(self, view: &NSView) {
-        match self {
-            Self::Relink => view.setNeedsDisplay(true),
-            Self::Resize => {
-                if let Some(window) = view.window() {
-                    let frame = window.frame();
-                    let mut wider = frame;
-                    wider.size.width += 1.;
-                    window.setFrame_display(wider, true);
-                    window.setFrame_display(frame, true);
-                }
-            }
-            Self::Reorder => {
-                if let Some(window) = view.window() {
-                    let key = window.isKeyWindow();
-                    window.orderOut(None);
-                    if key {
-                        window.makeKeyAndOrderFront(None);
-                    } else {
-                        window.orderFront(None);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// How long after a remedy before checking for frames: the frame AppKit
-/// draws there and then doesn't show the link works.
-const SETTLE: Duration = Duration::from_millis(500);
-
-/// Drawing stopped: save GPUI's account of it, then try each [`Remedy`]
-/// until frames come again, noting what each did. Whether one worked.
-async fn restart(window: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
+/// Drawing stopped: try a new display link, and if that doesn't bring
+/// frames back, save the report and restart in place. Whether the window
+/// is drawing again (`false`: restarting, or nothing more to do).
+async fn recover(window: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
     let (why, before) = cx.update(|cx| (cx.global::<Watching>().why, state(cx)));
-    log!("[frames] the window stopped drawing after {why}: trying to restart it");
-    let mut tried = Vec::new();
-    let mut fixed_by = None;
-    for remedy in Remedy::ALL {
-        let Ok(Some(view)) = window.update(cx, |_, w, _| crate::ui::backdrop::container(w)) else {
-            log!("[frames] couldn't reach the window's view");
-            break;
-        };
-        remedy.apply(&view.1);
-        drop(view);
-        cx.background_executor().timer(SETTLE).await;
-        let result = frame(window, cx).await;
-        let drawing = result == Frame::Came;
-        tried.push(serde_json::json!({
-            "remedy": format!("{remedy:?}"),
-            "result": format!("{result:?}"),
-            "state": cx.update(state),
-        }));
-        if drawing {
-            fixed_by = Some(remedy);
-            break;
-        }
-        if result == Frame::Closed {
-            break;
-        }
-    }
-    match fixed_by {
-        Some(remedy) => log!("[frames] drawing again after {}", remedy.name()),
-        None => log!("[frames] nothing got the window drawing again"),
-    }
+    log!("[frames] the window stopped drawing after {why}: making a new display link");
+    let Ok(Some((_, view))) = window.update(cx, |_, w, _| crate::ui::backdrop::container(w)) else {
+        log!("[frames] couldn't reach the window's view");
+        return false;
+    };
+    // Outside any window update: AppKit calls back into GPUI.
+    view.setNeedsDisplay(true);
+    drop(view);
+    cx.background_executor().timer(SETTLE).await;
+    let relinked = frame(window, cx).await;
+    let after = cx.update(state);
+    let drawing = relinked == Frame::Came;
+    let may_restart = cx.update(|cx| cx.global::<Watching>().test) || STARTED.elapsed() >= GRACE;
+    let restart = !drawing && relinked != Frame::Closed && may_restart;
+    let outcome = if drawing {
+        "drawing again with a new display link"
+    } else if restart {
+        "still silent with a new display link: restarting in place"
+    } else if relinked == Frame::Closed {
+        "the window closed"
+    } else {
+        "still silent with a new display link, but the app only just started: not restarting"
+    };
+    log!("[frames] {outcome}");
     let report = serde_json::json!({
         "why": why,
-        "fixed_by": fixed_by.map(|r| format!("{r:?}")),
+        "outcome": outcome,
+        "relinked": format!("{relinked:?}"),
         "before": before,
-        "tried": tried,
+        "after": after,
     });
-    // Off the main thread: writing can be slow just after a wake.
-    let written = std::thread::Builder::new().name("frames-report".into()).spawn(move || {
-        let Some(path) = crate::stall::report_path("frames", "json") else {
-            return;
-        };
-        let text = serde_json::to_string_pretty(&report).unwrap_or_default();
-        match std::fs::write(&path, text) {
-            Ok(()) => {
-                log!("[frames] saved {}", path.display());
-                crate::stall::prune(&path);
-            }
-            Err(err) => log!("[frames] couldn't save {}: {err}", path.display()),
+    save(report).await;
+    if restart {
+        match cx.update(crate::handoff::restart) {
+            Ok(()) => return false,
+            Err(err) => log!("[frames] couldn't restart: {err}"),
         }
-    });
-    if let Err(err) = written {
-        log!("[frames] couldn't save the report: {err}");
     }
-    fixed_by.is_some()
+    drawing
+}
+
+/// Write `report` to a new `frames-<time>.json`, off the main thread (disks
+/// can be slow just after a wake), and wait until it's written: a restart
+/// may follow.
+async fn save(report: serde_json::Value) {
+    let (done, written) = futures::channel::oneshot::channel::<()>();
+    let spawned = std::thread::Builder::new().name("frames-report".into()).spawn(move || {
+        if let Some(path) = crate::stall::report_path("frames", "json") {
+            let text = serde_json::to_string_pretty(&report).unwrap_or_default();
+            match std::fs::write(&path, text) {
+                Ok(()) => {
+                    log!("[frames] saved {}", path.display());
+                    crate::stall::prune(&path);
+                }
+                Err(err) => log!("[frames] couldn't save {}: {err}", path.display()),
+            }
+        }
+        // Nobody waiting any more is fine.
+        done.send(()).ok();
+    });
+    match spawned {
+        Ok(_) => {
+            // A thread that died before sending: carry on all the same.
+            written.await.ok();
+        }
+        Err(err) => log!("[frames] couldn't save the report: {err}"),
+    }
 }
 
 /// GPUI's account of the app, without window titles (a thread's name can
