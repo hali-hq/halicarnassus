@@ -11,15 +11,14 @@
 //! again. Grants from before (keyed by id) carry over once; see
 //! [`adopt_legacy`].
 //!
-//! "threads" (driving Claude threads: sending, answering prompts, full
-//! access), "web" (opening web pages) and "local-network" (HTTP to local
-//! servers) are the exceptions: built-ins, and
-//! the user's own copies of them, have them without asking (see
-//! [`trusted_builtin`]). The composer, the conversation and the browser can't
-//! work without them, and they are the app's own UI; asking would only teach
-//! the user to click Allow. That's the user's own input, though: while
-//! `hal` input is handled (`hal click`, `keys`, `run`…), built-ins don't
-//! have "threads" (see `plugins::drive`).
+//! Built-ins, and the user's own copies of them, are the exception: they
+//! have what their manifest declares without asking, and "threads"
+//! (driving Claude threads), "web" and "local-network" even undeclared (see
+//! [`trusted_builtin`], [`builtins_have`]). They are the app's own UI;
+//! asking would only teach the user to click Allow. That's the user's own
+//! input, though: while `hal` input is handled (`hal click`, `keys`,
+//! `run`…), built-ins keep only "web" and "local-network" of those rights,
+//! plus what the user allowed themselves (see `plugins::drive`).
 //!
 //! The question is an in-app card the window root draws (src/plugins/root.rs)
 //! the first time the plugin tries to spawn: not a native sheet, which would
@@ -185,21 +184,42 @@ enum Standing {
 }
 
 /// Whether built-ins (and the user's copies of them) have `capability`
-/// without asking, given what their manifest declares: see
-/// [`trusted_builtin`].
-fn builtins_have(capability: &str, declared: &[String]) -> bool {
-    // Built-in agent providers run their agent CLI as the app runs Claude
-    // Code: asking first would hold up every thread.
-    let provider =
-        capability == CAPABILITY && declared.iter().any(|c| c == crate::agent::plugins::CAPABILITY);
-    capability == THREADS || capability == WEB || capability == LOCAL_NETWORK || provider
+/// without asking: see [`trusted_builtin`]. They ship with the app, so they have whatever the
+/// shipped built-in's manifest declares (`shipped`, see
+/// [`shipped_capabilities`]): asking would only teach the user to click
+/// Allow, and the cards covered every fresh data dir (test instances) as
+/// soon as the built-ins loaded. Only the shipped manifest counts, not a
+/// copy's: a capability added to the user's copy (which a thread can edit)
+/// is asked for like any plugin's. "threads", "web" and "local-network"
+/// hold even undeclared, so copies customized before those existed keep
+/// working.
+fn builtins_have(capability: &str, shipped: &[String]) -> bool {
+    capability == THREADS
+        || capability == WEB
+        || capability == LOCAL_NETWORK
+        || shipped.iter().any(|c| c == capability)
+}
+
+/// What the built-in crate `key`, as shipped with the app, declares in its
+/// manifest. Empty if it hasn't loaded (its manifest is unknown).
+fn shipped_capabilities<'a>(key: &str, cx: &'a App) -> &'a [String] {
+    cx.try_global::<PluginRegistry>()
+        .and_then(|r| r.entries.iter().find(|e| e.origin == Origin::Builtin && e.key == key))
+        .and_then(|e| e.manifest.as_ref())
+        .map_or(&[], |m| m.capabilities.as_slice())
 }
 
 fn standing(host: &HostState, capability: &str) -> Standing {
-    let builtin_right = builtins_have(capability, &host.capabilities)
-        && host.source.as_ref().is_some_and(|(origin, key)| {
-            trusted_builtin(&host.plugin_id, *origin, key, host.app())
-        });
+    let builtin_right = host.source.as_ref().is_some_and(|(origin, key)| {
+        // The built-in itself: its manifest is the shipped one, and the
+        // registry hasn't got it yet while `init` runs.
+        let shipped = match origin {
+            Origin::Builtin => &host.capabilities,
+            _ => shipped_capabilities(key, host.app()),
+        };
+        trusted_builtin(&host.plugin_id, *origin, key, host.app())
+            && builtins_have(capability, shipped)
+    });
     if !builtin_right {
         return granted(host, capability);
     }
@@ -344,16 +364,18 @@ pub fn trusted_builtin(id: &str, origin: Origin, key: &str, cx: &App) -> bool {
     })
 }
 
-/// [`trusted_builtin`] for the plugin serving `id` now (for `hal status`).
-pub fn active_is_trusted_builtin(id: &str, cx: &App) -> bool {
+/// Whether the plugin serving `id` now has `capability` as a built-in's
+/// own right, without asking (for `hal status`; see [`builtins_have`]).
+pub fn active_builtin_has(id: &str, capability: &str, cx: &App) -> bool {
     let (Some(registry), Some(config)) =
         (cx.try_global::<PluginRegistry>(), cx.try_global::<UiConfig>())
     else {
         return false;
     };
-    registry
-        .active(id, config)
-        .is_some_and(|entry| trusted_builtin(id, entry.origin, &entry.key, cx))
+    registry.active(id, config).is_some_and(|entry| {
+        trusted_builtin(id, entry.origin, &entry.key, cx)
+            && builtins_have(capability, shipped_capabilities(&entry.key, cx))
+    })
 }
 
 /// A project's plugins by crate name, each with the capabilities its source
@@ -507,12 +529,15 @@ pub fn request_approval(grantee: Grantee, id: &str, capability: &str, cx: &mut A
     let manifest = registry.and_then(|r| entries_of(&grantee, r).find_map(|e| e.manifest.as_ref()));
     let name = manifest.map_or_else(|| id.to_owned(), |m| m.name.clone());
     let declared = manifest.map(|m| m.capabilities.as_slice()).unwrap_or_default();
-    let builtin = matches!(grantee, Grantee::Builtin(_));
+    let shipped = match &grantee {
+        Grantee::Builtin(key) => Some(shipped_capabilities(key, cx)),
+        _ => None,
+    };
     let mut capabilities = vec![capability.to_owned()];
     for other in declared {
         if ASKED.contains(&other.as_str())
             && !capabilities.contains(other)
-            && !(builtin && builtins_have(other, declared))
+            && !shipped.is_some_and(|shipped| builtins_have(other, shipped))
             && is_allowed(&grantee, other, cx).is_none()
         {
             capabilities.push(other.clone());
@@ -729,6 +754,17 @@ mod tests {
     }
 
     #[test]
+    fn builtins_have_what_they_ship_declaring() {
+        let shipped = [crate::textfiles::CAPABILITY.to_owned(), CAPABILITY.to_owned()];
+        assert!(builtins_have(crate::textfiles::CAPABILITY, &shipped));
+        assert!(builtins_have(CAPABILITY, &shipped));
+        assert!(!builtins_have(crate::plugins::fs::WRITE, &shipped), "nothing undeclared");
+        for always in [THREADS, WEB, LOCAL_NETWORK] {
+            assert!(builtins_have(always, &[]), "{always} even undeclared");
+        }
+    }
+
+    #[test]
     fn grants_belong_to_where_a_plugin_came_from_not_its_id() {
         let r = registry(vec![
             entry("files", Origin::Builtin, "hal.files"),
@@ -831,23 +867,19 @@ mod tests {
 
     #[test]
     fn built_ins_are_not_asked_about_what_they_have_anyway() {
+        // Only the user's copies get asked, about what they declare beyond
+        // what the built-in ships with.
         let questions = questions_after(
             vec![
-                (
-                    entry("browser", Origin::Builtin, "hal.browser"),
-                    &["web", "threads", "read-files"],
-                ),
                 (entry("files", Origin::Builtin, "hal.files"), &["read-files", "process"]),
+                (
+                    entry("files", Origin::User, "hal.files"),
+                    &["read-files", "process", "write-files", "threads"],
+                ),
             ],
-            &[(0, "read-files"), (1, "process")],
+            &[(1, "write-files")],
         );
-        assert_eq!(
-            questions,
-            [
-                ("builtin:browser".to_owned(), vec!["read-files".to_owned()]),
-                ("builtin:files".to_owned(), vec!["process".to_owned(), "read-files".to_owned()]),
-            ],
-        );
+        assert_eq!(questions, [("builtin:files".to_owned(), vec!["write-files".to_owned()])]);
     }
 
     #[test]
