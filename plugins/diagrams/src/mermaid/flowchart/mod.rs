@@ -19,6 +19,26 @@ mod parse;
 mod solve;
 #[cfg(test)]
 mod svg;
+/// A style's `key:value` parts, split at `,` and `;` outside parentheses, so
+/// `fill:rgb(255,200,200)` stays whole.
+fn style_parts(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut start) = (0usize, 0);
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' | ';' if depth == 0 => {
+                parts.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -105,7 +125,7 @@ struct Style {
 impl Style {
     /// Add `fill:#f9f,stroke:#333,stroke-width:2px,color:#fff,stroke-dasharray:5 5`.
     fn apply(&mut self, text: &str) {
-        for part in text.trim_end_matches(';').split([',', ';']) {
+        for part in style_parts(text.trim_end_matches(';')) {
             let Some((key, value)) = part.split_once(':') else { continue };
             let value = value.trim().trim_end_matches("!important").trim();
             match key.trim() {
