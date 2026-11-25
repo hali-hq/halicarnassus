@@ -546,6 +546,38 @@ impl PluginRegistry {
         found.map(|(_, panel)| panel)
     }
 
+    /// The panel ("<plugin-id>/<panel>") that draws fenced blocks in
+    /// `language` (`fence-info`, matched without case): a plugin of the
+    /// user's wins over a built-in, else the first loaded.
+    /// Plugins that have crashed, and claims naming a panel the plugin
+    /// doesn't have, are passed over: the block shows as code instead.
+    pub fn fence_for(&self, language: &str, config: &UiConfig) -> Option<String> {
+        fn claim<'m>(m: &'m t::Manifest, language: &str) -> Option<&'m t::FenceInfo> {
+            m.fences.iter().find(|f| {
+                f.language.eq_ignore_ascii_case(language)
+                    && m.panels.iter().any(|p| p.name == f.panel)
+            })
+        }
+        let claims = |m| claim(m, language);
+        // Asked for every code block on every frame: most languages nobody
+        // claims, and this finds that out without the full search.
+        if !self.entries.iter().any(|e| e.manifest.as_ref().is_some_and(|m| claims(m).is_some())) {
+            return None;
+        }
+        let mut found: Option<(&PluginEntry, String)> = None;
+        for entry in self.active_entries(config).filter(|e| e.running()) {
+            let Some(m) = &entry.manifest else { continue };
+            let Some(fence) = claims(m) else { continue };
+            if found
+                .as_ref()
+                .is_none_or(|(f, _)| f.origin == Origin::Builtin && entry.origin == Origin::User)
+            {
+                found = Some((entry, format!("{}/{}", m.id, fence.panel)));
+            }
+        }
+        found.map(|(_, panel)| panel)
+    }
+
     /// Panels that show a kind of reference ("<plugin-id>/<panel>"): they
     /// need one, so they're not worth listing as panels on their own.
     pub fn viewer_panels(&self, config: &UiConfig) -> Vec<String> {
@@ -1583,6 +1615,8 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::LogToDiskChanged
         // Its handler redraws the views showing the scene, no others.
         | Effect::VectorScene(_)
+        // Its handler redraws the views showing the scene, no others.
+        | Effect::VectorZoom(..)
         // Its handler redraws the plugin's file view when wrapping changes.
         // The viewer sets it from `render`: as `Own`, each render asked for
         // the next, ~30 times a second while a file was on screen.
@@ -1961,6 +1995,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::OpenUrl(url) => cx.open_url(&url),
             Effect::RequestRender => {}
             Effect::VectorScene(name) => super::vector::scene_changed(plugin_id, &name, cx),
+            Effect::VectorZoom(name, op) => super::vector::zoom(plugin_id, &name, op, cx),
             Effect::SetTimer(ms, token) => {
                 let id = plugin_id.to_owned();
                 cx.spawn(async move |cx| {
@@ -2283,6 +2318,7 @@ pub(crate) mod tests {
             skills: Vec::new(),
             app_wide,
             keys: Vec::new(),
+            fences: Vec::new(),
         });
         entry
     }

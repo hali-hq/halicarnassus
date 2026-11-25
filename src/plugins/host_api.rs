@@ -713,6 +713,12 @@ impl Host for HostState {
             self.effects.push(Effect::VectorScene(name));
         }
     }
+    fn vector_zoom(&mut self, name: String, op: t::VectorZoomOp) {
+        self.effects.push(Effect::VectorZoom(name, op));
+    }
+    fn measure_text(&mut self, texts: Vec<t::TextMeasure>) -> Vec<(f32, f32)> {
+        super::vector::measure(&texts, self.app())
+    }
     fn subscribe(&mut self, interests: Vec<h::Interest>) {
         // Check renders against this from now on, this one's rest included:
         // the registry has it once the call returns.

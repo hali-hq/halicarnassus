@@ -37,6 +37,8 @@ and watch the window update while you keep working.
 │  hal.codex     runs threads on OpenAI's Codex (`codex app-server`)        │
 │  hal.local     runs threads on small models on this Mac (Ollama, …),      │
 │                handing real work to Claude                                │
+│  hal.diagrams  ```mermaid / ```vega-lite blocks drawn natively wherever   │
+│                markdown shows them; expand to pan and zoom   (window)     │
 │  hal.idle-compact  /compact idle Claude threads before the cache expires  │
 │  hal.task-manager  memory and CPU per thread, plugin, process  (panel)    │
 │  hal.notifications  toasts and their history (⇧⌘H): threads, plugins      │
