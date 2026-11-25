@@ -705,7 +705,8 @@ async fn new(
     }
     if targeted {
         show.reference = format!("thread:{id}");
-        match cx.update(|cx| super::cli::open(&show, cx)) {
+        // Aimed at a workspace or pane: the caller doesn't choose where.
+        match cx.update(|cx| super::cli::open(&show, None, cx)) {
             Ok(shown) => header = format!("{header}\n{shown}"),
             Err(err) => return fail(format!("{header}\nBut it isn't shown: {err}")),
         }

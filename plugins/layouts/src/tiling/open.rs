@@ -350,6 +350,29 @@ impl Tiling {
         landed
     }
 
+    /// Where [`Tiling::put`] puts `reference` for a thread's request (`near`
+    /// is the thread's reference), left to the layout: how, and in which
+    /// pane (`None`: where `put` would). Shown already: revealed there. A web
+    /// page: in a pane showing one, like a clicked link. Else beside `near`'s
+    /// pane, or the pane used last if it isn't shown here. Never in place of
+    /// what a pane shows, so the user's work and the thread stay in view.
+    pub fn spot_near(&self, reference: &str, near: &str) -> (How, Option<u32>) {
+        if self.shows(reference) {
+            return (How::Auto, None);
+        }
+        let web = |r: &str| r.starts_with("https:") || r.starts_with("http:");
+        if web(reference)
+            && let Some(page) = self
+                .pane_ids()
+                .into_iter()
+                .find(|id| self.root.pane(*id).is_some_and(|p| web(&p.show)))
+        {
+            return (How::Replace, Some(page));
+        }
+        let beside = self.showing(near).or_else(|| self.hidden_tab_showing(near).map(|(id, _)| id));
+        (How::Beside, beside)
+    }
+
     /// [`Tiling::put`], leaving the pane it lands in focused.
     pub(super) fn put_focusing(
         &mut self,

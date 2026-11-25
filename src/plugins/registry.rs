@@ -1040,6 +1040,41 @@ pub fn call_layout(method: &str, args: &[String], cx: &mut App) -> Result<String
     call(&plugin, cx, |p, s| p.call_call(s, method, args, &caller))?
 }
 
+/// Show `reference` for thread `thread` (its `hal open`, or a plugin it
+/// called): in the workspace showing that thread, beside it, without
+/// taking the user there or moving the focus, unless `focus`. A thread
+/// works while the user is elsewhere, so what it opens mustn't pull them
+/// away (the layout's `open-at --near`). `how`: `--beside`, `--replace` or
+/// `--tab`, else the layout picks. Returns where it landed; errs if there's
+/// no layout that can (the caller then opens it as usual) or it's a window.
+pub fn open_near(
+    reference: &str,
+    how: Option<&str>,
+    thread: &str,
+    focus: bool,
+    cx: &mut App,
+) -> Result<String, String> {
+    if window_panel(reference, cx).is_some() {
+        return Err(format!("{reference} opens in a window."));
+    }
+    let mut args = vec![reference.to_owned()];
+    args.extend(how.map(str::to_owned));
+    args.extend(["--near".to_owned(), format!("thread:{thread}")]);
+    if focus {
+        args.push("--focus".into());
+    }
+    let landed = call_layout("open-at", &args, cx)?;
+    bump_epoch(cx);
+    Ok(landed)
+}
+
+thread_local! {
+    /// The thread whose `hal call` is running (see [`call_method`]): what
+    /// the plugin opens meanwhile goes to that thread's workspace, quietly.
+    static CALLING_THREAD: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The host asking a plugin's `call` export, not a `hal call` from a thread.
 fn host_caller() -> t::Caller {
     t::Caller { thread: None, cwd: String::new() }
@@ -1197,7 +1232,8 @@ pub fn call<R>(
     }
     if !effects.is_empty() {
         let id = plugin_id.to_owned();
-        cx.defer(move |cx| apply_effects(&id, effects, cx));
+        let thread = CALLING_THREAD.with_borrow(Clone::clone);
+        cx.defer(move |cx| apply_effects_for(&id, effects, thread.as_deref(), cx));
     }
     result
 }
@@ -1255,7 +1291,10 @@ pub fn call_method(
             entry.project_root().map_or_else(String::new, |p| p.display().to_string())
         ));
     }
-    let result = call(&id, cx, |p, s| p.call_call(s, method, args, caller))?;
+    let outer = CALLING_THREAD.replace(caller.thread.clone());
+    let result = call(&id, cx, |p, s| p.call_call(s, method, args, caller));
+    CALLING_THREAD.set(outer);
+    let result = result?;
     interests::bump(Change::plugin(id), cx);
     result
 }
@@ -1742,6 +1781,12 @@ fn reach(effect: &Effect) -> Reach {
 }
 
 pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
+    apply_effects_for(plugin_id, effects, None, cx);
+}
+
+/// [`apply_effects`] for a plugin's `call` that thread `thread` made (`hal
+/// call`): what it opens goes to that thread's workspace (see [`open_near`]).
+fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>, cx: &mut App) {
     let mut change = Change::default();
     for effect in &effects {
         match reach(effect) {
@@ -2179,9 +2224,24 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 super::view::scroll_to_child(plugin_id, id, child, cx)
             }
             Effect::ScrollToNode(id) => super::view::scroll_to_node(plugin_id, id, cx),
-            Effect::Open(reference, placement) => open(reference, placement, plugin_id, cx),
+            Effect::Open(reference, placement) => {
+                let how = match placement {
+                    t::Placement::Auto => None,
+                    t::Placement::Beside => Some("--beside"),
+                    t::Placement::Replace => Some("--replace"),
+                };
+                let near = thread.map(|t| open_near(&reference, how, t, false, cx));
+                if !matches!(near, Some(Ok(_))) {
+                    open(reference, placement, plugin_id, cx);
+                }
+            }
             Effect::OpenChoosing(reference) => open_choosing(reference, plugin_id, cx),
-            Effect::OpenInTab(reference) => open_in_tab(reference, plugin_id, cx),
+            Effect::OpenInTab(reference) => {
+                let near = thread.map(|t| open_near(&reference, Some("--tab"), t, false, cx));
+                if !matches!(near, Some(Ok(_))) {
+                    open_in_tab(reference, plugin_id, cx);
+                }
+            }
             Effect::Close(reference) => close(reference, cx),
             Effect::PublishCatalog(entries) => super::screen::publish(plugin_id, entries, cx),
             Effect::SetOffscreen(references) => {
