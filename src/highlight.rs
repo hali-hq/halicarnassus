@@ -663,7 +663,7 @@ mod tests {
     }
 
     /// Wait for `f` to give something (indexing and highlighting are on
-    /// other threads; the file watch checks every half second).
+    /// other threads).
     fn eventually<T>(what: &str, f: impl Fn() -> Option<T>) -> T {
         for _ in 0..500 {
             if let Some(t) = f() {
@@ -703,7 +703,7 @@ mod tests {
         let path = temp("grow.rs", "fn a() {}\n/* open");
         let file = TextFile::open(&path).unwrap();
         eventually("indexing", || file.is_indexed().then_some(()));
-        let highlights = FileHighlights::new(Language::named("rust").unwrap(), file);
+        let highlights = FileHighlights::new(Language::named("rust").unwrap(), file.clone());
         let before = eventually("block 0", || highlights.block(0));
         assert_eq!(before.len(), 2);
         // The comment closes, and a line after it is code again.
@@ -713,6 +713,8 @@ mod tests {
             .unwrap()
             .write_all(b" ed */\nfn b() {}\n")
             .unwrap();
+        // The file watcher wakes it in the app.
+        file.wake();
         let after = eventually("the grown block", || highlights.block(0).filter(|b| b.len() == 3));
         assert_eq!(
             kinds_of(&after[1], "/* open ed */"),
