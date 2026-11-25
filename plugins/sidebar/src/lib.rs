@@ -1840,15 +1840,17 @@ fn new_buttons() -> El {
 /// a `header` prop, so the list leaves its own out). Its `line` prop is the
 /// header's height.
 fn header_buttons(line: f32) -> El {
-    // `line` is the header's height, so they sit on its middle. 7 px in,
-    // their icons line up with the projects' below.
+    const BUTTON_H: f32 = 24.;
+    // `line` is the header's height, so they sit on its middle. The row is
+    // pulled left by the layout's 10 px less the gap above a button, so a
+    // hovered button sits as far from the pane's left edge as from its top.
     let button = |name: &str, label: &str, act: &str| {
         div()
             .flex_row()
             .items_center()
             .gap(6.)
-            .h(26.)
-            .px(7.)
+            .h(BUTTON_H)
+            .px(10.)
             .min_w_0()
             .rounded(6.)
             .text_sm()
@@ -1858,8 +1860,12 @@ fn header_buttons(line: f32) -> El {
             .child(icon(name).size(15.).flex_none())
             .child(div().min_w_0().truncate().child(label.to_owned()))
     };
+    // What the header leaves above (and below) a button.
+    let gap = ((line - BUTTON_H) / 2.).max(0.);
     div()
         .h(line)
+        // The layout's header starts 10 px in.
+        .ml(gap - 10.)
         .min_w_0()
         .flex_row()
         .items_center()
