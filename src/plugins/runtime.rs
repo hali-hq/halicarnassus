@@ -321,6 +321,8 @@ pub struct HostState {
         std::collections::HashMap<u64, std::sync::Arc<super::interests::Declared>>,
     /// The view rendering now, while `render_check` is set.
     pub render_view: Option<u64>,
+    /// `render_check` is that view's own declaration, not its plugin's.
+    pub render_own: bool,
     /// The reads it was told about already (see `HostState::reads`).
     pub warned_reads: std::collections::HashSet<&'static str>,
     /// Its vector scenes (`set-vector-scene`), drawn by `image("vector:…")`.
@@ -519,6 +521,7 @@ impl Runtime {
                 last_declared: None,
                 last_declared_views: Default::default(),
                 render_view: None,
+                render_own: false,
                 warned_reads: Default::default(),
                 vector_scenes: Default::default(),
             },

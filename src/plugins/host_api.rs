@@ -702,7 +702,8 @@ impl Host for HostState {
         // the registry has it once the call returns.
         if cfg!(debug_assertions) {
             let declared = std::sync::Arc::new(Declared::new(&interests));
-            if self.render_check.is_some() {
+            // Unless the view rendering goes by its own declaration.
+            if self.render_check.is_some() && !self.render_own {
                 self.render_check = Some(declared.clone());
             }
             self.last_declared = Some(declared);
@@ -710,11 +711,17 @@ impl Host for HostState {
         self.effects.push(Effect::Subscribe(interests));
     }
     fn subscribe_view(&mut self, view: u64, interests: Vec<h::Interest>) {
-        // As `subscribe`, for that view's renders (and its rows').
-        if cfg!(debug_assertions) {
+        // As `subscribe`, for that view's renders (and its rows'), when
+        // views' declarations count at all.
+        if cfg!(debug_assertions) && super::interests::views_declare() {
             let declared = std::sync::Arc::new(Declared::new(&interests));
             if self.render_check.is_some() && self.render_view == Some(view) {
                 self.render_check = Some(declared.clone());
+                self.render_own = true;
+            }
+            // Closed views' entries go now and then; open ones say theirs again.
+            if self.last_declared_views.len() >= 256 {
+                self.last_declared_views.clear();
             }
             self.last_declared_views.insert(view, declared);
         }

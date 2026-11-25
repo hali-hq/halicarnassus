@@ -509,7 +509,8 @@ impl PluginView {
             registry.next_view_id += 1;
             registry.next_view_id
         };
-        // What it declared for itself (`subscribe-view`) goes with it.
+        // It may declare for itself (`subscribe-view`); that goes with it.
+        interests::view_mounted(view_id, &plugin, cx);
         cx.on_release(move |_, cx| interests::forget_view(view_id, cx)).detach();
         let record = ViewRecord {
             id: view_id,
@@ -2626,19 +2627,23 @@ fn with_read_check<R>(
     render: impl FnOnce(&mut wasmtime::Store<HostState>) -> R,
 ) -> R {
     let data = store.data_mut();
-    // What it declared last, which the registry may not have yet.
-    let declared = match (data.last_declared_views.get(&view), check) {
-        (Some(own), _) => own.clone(),
-        (None, Some((own, true))) => own,
-        (None, Some((plugin, false))) => data.last_declared.clone().unwrap_or(plugin),
+    // What it declared last, which the registry may not have yet. A view's
+    // own only once the registry goes by it (or on its first render, before
+    // the registry has anything), so the check follows what decides renders.
+    let own = data.last_declared_views.get(&view).cloned();
+    let (declared, own) = match (own, check) {
+        (Some(own), None | Some((_, true))) | (None, Some((own, true))) => (own, true),
+        (_, Some((plugin, false))) => (data.last_declared.clone().unwrap_or(plugin), false),
         (None, None) => return render(store),
     };
     data.render_check = Some(declared);
     data.render_view = Some(view);
+    data.render_own = own;
     let result = render(store);
     let data = store.data_mut();
     data.render_check = None;
     data.render_view = None;
+    data.render_own = false;
     result
 }
 
