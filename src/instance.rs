@@ -262,6 +262,23 @@ pub fn prompt() -> String {
     )
 }
 
+/// One line telling every provider what the conversation view draws, so a
+/// model draws a diagram instead of ASCII art (Claude Code assumes a
+/// terminal). None when no plugin draws ```` ```mermaid ```` blocks.
+pub fn drawing_note(cx: &gpui::App) -> Option<String> {
+    let registry = cx.try_global::<crate::plugins::registry::PluginRegistry>()?;
+    let config = cx.global::<crate::plugins::config::UiConfig>();
+    registry.fence_for("mermaid", config)?;
+    let charts = registry.fence_for("vega-lite", config).is_some();
+    Some(format!(
+        "This app's conversation view draws ```mermaid diagrams (flowchart, sequenceDiagram){} \
+         natively, and markdown tables as tables: when a diagram, chart or table would help, \
+         write one of those, never an ASCII-art diagram. In Claude Code, the \
+         `halicarnassus:diagrams` skill says exactly what's drawn.",
+        if charts { " and ```vega-lite charts" } else { "" },
+    ))
+}
+
 /// Environment for each thread's Claude Code process (and so its tools).
 pub fn env() -> Vec<(String, String)> {
     vec![

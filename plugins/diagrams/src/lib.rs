@@ -86,7 +86,14 @@ impl Plugin for Diagrams {
             .window(EXPANDED, "Diagram", WindowSize::Dialog)
             .fence("mermaid", FENCE)
             .fence("vega-lite", FENCE)
-            .fence("vegalite", FENCE);
+            .fence("vegalite", FENCE)
+            .skill(
+                "diagrams",
+                "Use before drawing a diagram, chart or table in a reply: which ```mermaid \
+                 (flowchart, sequenceDiagram) and ```vega-lite features this app draws natively \
+                 in the conversation, and how to write them so they read well.",
+                include_str!("skill.md"),
+            );
         KEYS.iter()
             .fold(manifest, |m, (name, title, defaults)| m.key(name, title, defaults))
             .build()
