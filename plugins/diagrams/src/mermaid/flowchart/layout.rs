@@ -1240,6 +1240,8 @@ impl<'a> Lay<'a> {
         let mut best = self.layers.clone();
         let mut fewest = self.crossings(&pos);
         let n = self.layers.len();
+        // Keys by item, written for one rank at a time and read only there.
+        let mut keys = vec![0f32; self.kind.len()];
         for sweep in 0..12 {
             if fewest == 0 {
                 break;
@@ -1248,7 +1250,6 @@ impl<'a> Lay<'a> {
             let order: Vec<usize> =
                 if down { (1..n).collect() } else { (0..n.saturating_sub(1)).rev().collect() };
             for r in order {
-                let mut keys = vec![0f32; self.kind.len()];
                 for (i, key) in self.layers[r].iter().map(|&i| {
                     let near = if down { &self.up[i] } else { &self.down[i] };
                     let key = if near.is_empty() {

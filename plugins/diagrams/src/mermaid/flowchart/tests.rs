@@ -202,59 +202,18 @@ fn edges_go_around_nodes_not_through_them() {
 #[test]
 fn nodes_do_not_overlap_and_groups_hold_their_own() {
     for (name, src) in SAMPLES {
-        let (g, p) = placed(src);
-        for a in 0..p.nodes.len() {
-            for b in a + 1..p.nodes.len() {
-                assert!(!overlaps(p.nodes[a], p.nodes[b]), "{name}: nodes {a} and {b} overlap");
-            }
-        }
-        let within = |n: usize, gi: usize| {
-            let mut at = g.nodes[n].group;
-            while let Some(h) = at {
-                if h == gi {
-                    return true;
-                }
-                at = g.groups[h].parent;
-            }
-            false
-        };
-        let nested = |a: usize, b: usize| {
-            let mut at = Some(a);
-            while let Some(h) = at {
-                if h == b {
-                    return true;
-                }
-                at = g.groups[h].parent;
-            }
-            false
-        };
-        for a in 0..p.groups.len() {
-            for b in a + 1..p.groups.len() {
-                if !nested(a, b) && !nested(b, a) {
-                    let (ra, rb) = (p.groups[a].unwrap().rect, p.groups[b].unwrap().rect);
-                    assert!(!overlaps(ra, rb), "{name}: groups {a} and {b} overlap");
-                }
-            }
-        }
-        for (gi, b) in p.groups.iter().enumerate() {
-            let b = b.expect("every group is drawn").rect;
-            for (n, r) in p.nodes.iter().enumerate() {
-                if within(n, gi) {
-                    assert!(
-                        inside(b, (r.x, r.y), 0.) && inside(b, (r.x + r.w, r.y + r.h), 0.),
-                        "{name}: node {n} is outside group {gi}"
-                    );
-                } else {
-                    assert!(!overlaps(b, *r), "{name}: node {n} is inside group {gi}");
-                }
-            }
-        }
+        check_boxes(name, src);
     }
 }
 
 /// Group boxes hold their nodes and keep apart, in chart `src`.
 fn check_boxes(name: &str, src: &str) {
     let (g, p) = placed(src);
+    for a in 0..p.nodes.len() {
+        for b in a + 1..p.nodes.len() {
+            assert!(!overlaps(p.nodes[a], p.nodes[b]), "{name}: nodes {a} and {b} overlap\n{src}");
+        }
+    }
     let within = |mut at: Option<usize>, gi: usize| {
         while let Some(h) = at {
             if h == gi {
@@ -316,13 +275,26 @@ fn random_clusters_stay_boxes() {
         let groups = 1 + next(5);
         let mut src = format!("graph {dir}\n");
         let mut nodes = Vec::new();
+        // Sometimes a group nests in the one before (its `end` waits).
+        let mut open = 0;
         for gi in 0..groups {
+            if gi > 0 && next(3) != 0 {
+                src += "end\n";
+                open -= 1;
+            }
             src += &format!("subgraph G{gi}\n");
+            open += 1;
             for k in 0..1 + next(3) {
                 src += &format!("n{gi}_{k}\n");
                 nodes.push(format!("n{gi}_{k}"));
             }
-            src += "end\n";
+        }
+        src += &"end\n".repeat(open);
+        // Links to groups' ids too.
+        for gi in 0..groups {
+            if next(4) == 0 {
+                nodes.push(format!("G{gi}"));
+            }
         }
         for k in 0..next(4) {
             src += &format!("free{k}\n");
@@ -333,6 +305,23 @@ fn random_clusters_stay_boxes() {
             src += &format!("{} --> {}\n", nodes[a], nodes[b]);
         }
         check_boxes(&format!("round {round}"), &src);
+    }
+}
+
+#[test]
+fn many_ranks_stay_quick() {
+    // Long edges (`-------->` spans 8 ranks) down a 300-node chain: about
+    // 4800 doubled ranks, many lanes; refused or laid out, quickly.
+    let chain =
+        (0..300).map(|i| format!("n{i} -------->n{}", i + 1)).collect::<Vec<_>>().join("\n");
+    for src in
+        [format!("graph TD\n{chain}"), format!("graph LR\nsubgraph S\n{chain}\nend\nx --> n5")]
+    {
+        let started = std::time::Instant::now();
+        let drawn = draw(&src, &mut Estimate);
+        println!("many ranks: {:?}, drawn: {}", started.elapsed(), drawn.is_ok());
+        let limit = if cfg!(debug_assertions) { 3. } else { 0.3 };
+        assert!(started.elapsed().as_secs_f32() < limit, "{:?}", started.elapsed());
     }
 }
 
