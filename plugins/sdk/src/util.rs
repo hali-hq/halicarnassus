@@ -180,8 +180,10 @@ pub fn recency_bonus(rank: Option<usize>) -> i32 {
 /// matches, and ranks above, as the first letters of words in a row ("pr"
 /// for "Pull request", "gh" for "Git history"), and above that again as a
 /// whole word of the candidate ("pr" in "… github pr", a keyword). A query of 4 letters or more
-/// that matches neither way still matches, lower, with one letter left out
-/// of it (a typo or a slip of the finger: "pulk" for "Pull").
+/// that matches none of these ways can still match with one letter left out
+/// or two neighbours swapped (a typo: "pulk" for "Pull", "hsitory"), if the
+/// rest lands on words (at their starts, or letter after letter, never
+/// picked from the middle of one). Those rank below every clean match.
 pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
@@ -191,28 +193,35 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     let len = i32::try_from(cand.len()).unwrap_or(i32::MAX);
     let word = word_score(&query, &cand);
     let initials = initials_score(&query, &cand);
-    let subsequence = subsequence_score(&query, &cand);
+    let subsequence = subsequence_score(query.iter().copied(), &cand, false);
     if let Some(best) = word.max(initials).max(subsequence) {
         return Some(best * 100 - len);
     }
     if query.iter().filter(|c| !c.is_whitespace()).count() < TYPO_MIN {
         return None;
     }
-    // One letter left out: the best of those, a step below.
-    let typo = (0..query.len())
-        .filter_map(|skip| {
-            let shorter: Vec<char> =
-                query.iter().enumerate().filter(|(i, _)| *i != skip).map(|(_, c)| *c).collect();
-            subsequence_score(&shorter, &cand)
-        })
-        .max()?;
-    Some((typo - TYPO_PENALTY) * 100 - len)
+    let n = query.len();
+    let query = &query;
+    let left_out = (0..n).filter_map(|skip| {
+        let rest = query.iter().enumerate().filter(move |(i, _)| *i != skip).map(|(_, c)| *c);
+        subsequence_score(rest, &cand, true)
+    });
+    let swapped = (0..n.saturating_sub(1)).filter_map(|j| {
+        let order = (0..n).map(move |k| match k {
+            _ if k == j => query[j + 1],
+            _ if k == j + 1 => query[j],
+            _ => query[k],
+        });
+        subsequence_score(order, &cand, true)
+    });
+    let typo = left_out.chain(swapped).max()?;
+    Some(typo * 100 - len - TYPO_TIER)
 }
 
 /// Queries this long or longer (not counting spaces) forgive one letter.
 const TYPO_MIN: usize = 4;
-/// What a forgiven letter costs, in the units of [`subsequence_score`].
-const TYPO_PENALTY: i32 = 6;
+/// Puts a forgiven typo below every clean match.
+const TYPO_TIER: i32 = 1_000_000;
 
 /// Whether a character ends a word, for matching at word starts.
 fn is_break(c: char) -> bool {
@@ -220,13 +229,21 @@ fn is_break(c: char) -> bool {
 }
 
 /// `query`'s letters in order in `cand`, scored: 1 a letter, 5 more next to
-/// the last, 4 more at a word's start.
-fn subsequence_score(query: &[char], cand: &[char]) -> Option<i32> {
+/// the last, 4 more at a word's start. `strict`: each letter only next to
+/// the last or at a word's start (no letters from the middle of a word).
+fn subsequence_score(
+    query: impl Iterator<Item = char>,
+    cand: &[char],
+    strict: bool,
+) -> Option<i32> {
     let mut score = 0;
     let mut ci = 0;
     let mut prev: Option<usize> = None;
-    for &qc in query {
-        let found = (ci..cand.len()).find(|&i| cand[i] == qc)?;
+    for qc in query {
+        let found = (ci..cand.len()).find(|&i| {
+            cand[i] == qc
+                && (!strict || prev.is_some_and(|p| p + 1 == i) || i == 0 || is_break(cand[i - 1]))
+        })?;
         score += 1;
         if prev.is_some_and(|p| p + 1 == found) {
             score += 5;
@@ -292,12 +309,16 @@ mod tests {
                 > score("pr", "Pane: Rename tab").unwrap()
         );
         assert!(score("prr", "x pr").is_none());
-        // One letter forgiven in longer queries, ranked below a clean match.
+        // One letter forgiven in longer queries, or two swapped, ranked
+        // below every clean match, however scattered.
         let typo = score("pulk", "Pull request").unwrap();
         assert!(typo < score("pull", "Pull request").unwrap());
+        assert!(typo < score("plrq", "Pull request").unwrap());
         assert!(score("hsitory", "Git history").is_some());
         assert!(score("pulkx", "Pull request").is_none());
         assert!(score("abz", "abc").is_none());
+        // Not from letters scattered through the middles of words.
+        assert!(score("abcz", "xaxbxcx").is_none());
     }
 
     #[test]

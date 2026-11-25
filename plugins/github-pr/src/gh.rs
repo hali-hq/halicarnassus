@@ -708,8 +708,10 @@ pub fn failure(out: &str) -> String {
     if lower.contains("command not found") || lower.contains("no such file or directory: gh") {
         return NO_GH.to_owned();
     }
-    // `gh pr view` on a branch with none: no pull request found for branch "main"
-    if let Some(at) = lower.find("no pull requests found for branch") {
+    // `gh pr view` on a branch with none: no pull requests found for branch
+    // "main". (Searched in `out` itself: it's lowercase, and an offset into
+    // `lower` needn't fall on a character of `out`.)
+    if let Some(at) = out.find("no pull requests found for branch") {
         let branch = out[at..].split('"').nth(1).unwrap_or_default();
         return format!(
             "No pull request is open for the branch “{branch}” here. Give a number, a URL or \

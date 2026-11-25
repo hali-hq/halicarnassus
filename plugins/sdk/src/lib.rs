@@ -397,8 +397,11 @@ impl ManifestBuilder {
     /// More words to find your command `name` by in ⌘K, beside its title:
     /// what people call it (`&["github", "pr"]`). Declare the command first.
     pub fn command_keywords(mut self, name: &str, keywords: &[&str]) -> Self {
-        if let Some(command) = self.0.commands.iter_mut().find(|c| c.name == name) {
-            command.keywords.extend(keywords.iter().map(|k| (*k).to_owned()));
+        match self.0.commands.iter_mut().find(|c| c.name == name) {
+            Some(command) => command.keywords.extend(keywords.iter().map(|k| (*k).to_owned())),
+            None => crate::host::log(&format!(
+                "command_keywords: no command \"{name}\" declared before it; declare the command first"
+            )),
         }
         self
     }
@@ -523,6 +526,22 @@ impl Default for NotificationSpec {
 impl Default for SendOptions {
     fn default() -> Self {
         SendOptions { as_plugin: false, quiet: false, meta: Vec::new() }
+    }
+}
+
+/// `CommandRef { id: …, title: …, ..Default::default() }`: no keys, plugin
+/// name or keywords, not an on/off command. For tests and fakes; the host
+/// lists the real ones (`host::commands`).
+impl Default for CommandRef {
+    fn default() -> Self {
+        CommandRef {
+            id: String::new(),
+            title: String::new(),
+            keys: None,
+            plugin_name: String::new(),
+            on: None,
+            keywords: Vec::new(),
+        }
     }
 }
 

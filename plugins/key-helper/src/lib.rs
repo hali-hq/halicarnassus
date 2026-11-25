@@ -383,6 +383,7 @@ mod tests {
             keys: None,
             plugin_name: String::new(),
             on: None,
+            keywords: Vec::new(),
         }
     }
 

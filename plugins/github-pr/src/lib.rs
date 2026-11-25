@@ -27,7 +27,7 @@
 //! shown, and again when the head commit moves; a file's patch when it's
 //! picked.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
@@ -232,6 +232,17 @@ struct Prs {
     settling: Option<String>,
     /// What the catalog lists now.
     published: Option<Vec<(String, String)>>,
+    /// Views showing a pull request by its link that were asked once to
+    /// show it by its name instead.
+    redirected: HashSet<u64>,
+}
+
+/// The pull requests `references` show (by name or by link).
+fn shown_names<'a>(references: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
+    references
+        .into_iter()
+        .filter_map(|r| Ref::parse(r)?.id_of(ID).and_then(Key::parse).map(|k| k.to_string()))
+        .collect()
 }
 
 impl Plugin for Prs {
@@ -309,11 +320,14 @@ impl Plugin for Prs {
             );
         };
         let name = key.to_string();
-        if shows != name {
-            // A link (`hal.github-pr:https://github.com/…/pull/7/files`):
-            // show it by its name, so every pane of it is the same thing.
-            self.show_instead(&Ref::new(ID, shows.clone()).as_string(), &key);
-            return view::message("Opening the pull request…", None);
+        if shows != name && self.redirected.insert(view.id) {
+            // A link (`hal.github-pr:https://github.com/…/pull/7/files`): ask
+            // once to show it by its name, so every pane of it is the same
+            // thing. If the layout can't (another pane shows it, another
+            // layout), this view goes on showing it, by the same state.
+            let link = Ref::new(ID, shows.clone()).as_string();
+            let named = Ref::new(ID, name.clone()).as_string();
+            host::call_plugin("hal.layouts", "show-instead", &[link, named]);
         }
         if self.focus_next.as_ref() == Some(&name) {
             self.focus_next = None;
@@ -417,6 +431,7 @@ impl Plugin for Prs {
                 self.waiting = false;
                 for st in self.prs.values_mut() {
                     st.fetched = 0;
+                    st.no_events = false;
                 }
                 self.asks.clear();
                 host::request_render();
@@ -438,7 +453,7 @@ impl Plugin for Prs {
                     return Err(NOT_A_PR.into());
                 }
                 if let Some(key) = which.and_then(Key::parse) {
-                    self.open(&key);
+                    self.open(&key, false);
                     return Ok(format!("Showing {key}."));
                 }
                 self.spawn(gh::resolve_args(which), &caller.cwd, Job::Resolve(None))?;
@@ -570,6 +585,15 @@ impl Prs {
                         Some(Listener { id, lines, started: host::now(), attached: false });
                 }
             }
+            Err(_)
+                if matches!(
+                    host::capability("process"),
+                    CapabilityState::Waiting | CapabilityState::Unasked
+                ) =>
+            {
+                // The user's answer (`PluginsChanged`) renders, which listens.
+                self.waiting = true;
+            }
             Err(err) => {
                 host::log(&format!("can't follow {name}'s events, reading it on a timer: {err}"));
                 if let Some(st) = self.prs.get_mut(&name) {
@@ -615,12 +639,16 @@ impl Prs {
     /// The settle timer: read the pull requests events said changed (those
     /// being read already are read again when that ends).
     fn read_stale(&mut self) {
+        let shown = shown_names(host::views().iter().map(|v| v.reference.as_str()));
         let due: Vec<String> = self
             .prs
             .iter()
-            .filter(|(_, st)| st.stale && st.reading.is_none())
+            .filter(|(name, st)| st.stale && st.reading.is_none() && shown.contains(*name))
             .map(|(name, _)| name.clone())
             .collect();
+        if due.is_empty() {
+            return;
+        }
         for name in due {
             let Some(key) = Key::parse(&name) else { continue };
             if let Some(st) = self.prs.get_mut(&name) {
@@ -644,7 +672,10 @@ impl Prs {
                 continue;
             }
             let Some(listener) = st.listener.take() else { continue };
-            if code.is_some() && (code != Some(0) || now < listener.started + LISTEN_MIN_SECS) {
+            // Our own kills never get here (the listener is taken first), so
+            // a signal is someone else's: `gh` crashing, say. Either way, one
+            // that ends soon after starting would only start again.
+            if code != Some(0) || now < listener.started + LISTEN_MIN_SECS {
                 host::log(&format!(
                     "stopped following {name}'s events, reading it on a timer: {}",
                     gh::failure(&out)
@@ -838,9 +869,13 @@ impl Prs {
                 match (key, target) {
                     (Some(key), Some((view, shown))) => {
                         self.asks.remove(&view);
-                        self.show_instead(&shown, &key);
+                        // The keyboard only if it's still in that pane: the
+                        // user may have gone on while gh looked.
+                        let keep = host::focused_view() == Some(view);
+                        self.show_instead(&shown, &key, keep);
                     }
-                    (Some(key), None) => self.open(&key),
+                    // Claude asked (`call`): don't take the user's keyboard.
+                    (Some(key), None) => self.open(&key, false),
                     (None, Some((view, _))) => {
                         if let Some(ask) = self.asks.get_mut(&view) {
                             ask.resolving = false;
@@ -861,15 +896,20 @@ impl Prs {
     }
 
     /// Show a pull request where the layout likes, with the keyboard.
-    fn open(&mut self, key: &Key) {
-        self.focus_next = Some(key.to_string());
+    /// Show a pull request where the layout likes; `focus`: with the keyboard.
+    fn open(&mut self, key: &Key, focus: bool) {
+        if focus {
+            self.focus_next = Some(key.to_string());
+        }
         host::open(&Ref::new(ID, key.to_string()).as_string(), Placement::Auto);
         host::request_render();
     }
 
     /// Show a pull request in the pane that shows `shown` now.
-    fn show_instead(&mut self, shown: &str, key: &Key) {
-        self.focus_next = Some(key.to_string());
+    fn show_instead(&mut self, shown: &str, key: &Key, focus: bool) {
+        if focus {
+            self.focus_next = Some(key.to_string());
+        }
         let new = Ref::new(ID, key.to_string()).as_string();
         host::call_plugin("hal.layouts", "show-instead", &[shown.to_owned(), new]);
         host::request_render();
@@ -906,7 +946,7 @@ impl Prs {
         let shown = Ref::of(view).map(|r| r.as_string()).unwrap_or_default();
         if let Some(key) = Key::parse(which) {
             self.asks.remove(&view.id);
-            self.show_instead(&shown, &key);
+            self.show_instead(&shown, &key, true);
             return;
         }
         let Some(ask) = self.asks.get(&view.id) else { return };
@@ -951,9 +991,10 @@ impl Prs {
     fn forget_closed(&mut self) {
         let views = host::views();
         self.asks.retain(|id, _| views.iter().any(|v| v.id == *id));
+        self.redirected.retain(|id| views.iter().any(|v| v.id == *id));
+        let shown = shown_names(views.iter().map(|v| v.reference.as_str()));
         for (name, st) in &mut self.prs {
-            let reference = Ref::new(ID, name.clone()).as_string();
-            if !views.iter().any(|v| v.reference == reference)
+            if !shown.contains(name)
                 && let Some(listener) = st.listener.take()
             {
                 process::kill(&listener.id);
@@ -961,11 +1002,9 @@ impl Prs {
             }
         }
         let offscreen = host::offscreen();
+        let behind = shown_names(offscreen.iter().map(String::as_str));
         let before = self.prs.len();
-        self.prs.retain(|name, _| {
-            let reference = Ref::new(ID, name.clone()).as_string();
-            views.iter().any(|v| v.reference == reference) || offscreen.contains(&reference)
-        });
+        self.prs.retain(|name, _| shown.contains(name) || behind.contains(name));
         if self.prs.len() != before {
             self.publish();
         }

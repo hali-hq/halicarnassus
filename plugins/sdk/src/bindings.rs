@@ -10419,9 +10419,12 @@ pub mod hal {
             /// browser. `pattern` is a URL where `*` stands for one path segment;
             /// the link may go on past it with `/`, `?` or `#`:
             /// `https://github.com/*/*/pull/*` matches
-            /// `https://github.com/o/r/pull/7/files`. When two plugins claim a
-            /// link, a plugin of the user's wins over a built-in, else the first
-            /// loaded.
+            /// `https://github.com/o/r/pull/7/files`. The pattern must name the
+            /// scheme (`http` or `https`) and the host itself, and have a path;
+            /// others are ignored. When two plugins claim a link, a plugin of the
+            /// user's wins over a built-in (and a project's), else the first loaded.
+            /// Only a click with ⌘ or ⌥ gets past a claim (to the default browser);
+            /// `hal open` and notifications follow it too.
             #[derive(Clone)]
             pub struct LinkInfo {
                 pub pattern: _rt::String,

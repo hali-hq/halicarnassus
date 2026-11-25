@@ -552,7 +552,9 @@ impl PluginRegistry {
         for entry in self.active_entries(config) {
             let Some(m) = &entry.manifest else { continue };
             let claim = m.links.iter().find(|l| {
-                link_matches(&l.pattern, url) && m.viewers.iter().any(|v| v.kind == l.kind)
+                link_pattern_ok(&l.pattern)
+                    && link_matches(&l.pattern, url)
+                    && m.viewers.iter().any(|v| v.kind == l.kind)
             });
             let Some(link) = claim else { continue };
             if found
@@ -1113,6 +1115,20 @@ fn host_caller() -> t::Caller {
 /// (see the WIT).
 const OPEN_CHOOSING: &str = "open-choosing";
 const OPEN_IN_TAB: &str = "open-in-tab";
+
+/// Whether a `link-info` pattern may claim links: `http(s)://`, a literal
+/// host and some path, so no plugin can take every link of a site, or
+/// every link. Others are ignored.
+pub fn link_pattern_ok(pattern: &str) -> bool {
+    let mut parts = pattern.split('/');
+    let scheme = parts.next().unwrap_or_default();
+    let (empty, host) = (parts.next(), parts.next().unwrap_or_default());
+    (scheme == "https:" || scheme == "http:")
+        && empty == Some("")
+        && !host.is_empty()
+        && !host.contains('*')
+        && parts.any(|segment| !segment.is_empty())
+}
 
 /// Whether `url` matches a `link-info` pattern: a URL whose `*`s each
 /// stand for one non-empty path segment. The link may go on past the
@@ -2691,6 +2707,12 @@ pub(crate) mod tests {
         assert!(!link_matches(pr, "https://github.com/o/r"));
         assert!(!link_matches(pr, "https://gitlab.com/o/r/pull/7"));
         assert!(!link_matches(pr, "http://github.com/o/r/pull/7"));
+        assert!(link_pattern_ok(pr));
+        for greedy in
+            ["https:", "https://*", "https://github.com", "https://github.com/", "*://a/b"]
+        {
+            assert!(!link_pattern_ok(greedy), "{greedy}");
+        }
     }
 
     #[test]
