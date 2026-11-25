@@ -1840,28 +1840,32 @@ fn new_buttons() -> El {
 /// a `header` prop, so the list leaves its own out). Its `line` prop is the
 /// header's height.
 fn header_buttons(line: f32) -> El {
-    // A bit larger than the pane's own buttons: these are the sidebar's
-    // main actions. `line` is the header's height, so they sit on its middle.
-    let button = |name: &str, tip: &str, act: &str| {
+    // `line` is the header's height, so they sit on its middle. 7 px in,
+    // their icons line up with the projects' below.
+    let button = |name: &str, label: &str, act: &str| {
         div()
             .flex_row()
             .items_center()
-            .justify_center()
-            .size(28.)
+            .gap(6.)
+            .h(26.)
+            .px(7.)
+            .min_w_0()
             .rounded(6.)
+            .text_sm()
             .text_color("text-muted")
             .hover(|s| s.bg("surface-hover").text_color("text"))
-            .tooltip(tip)
             .on_click(act)
-            .child(icon(name).size(17.))
+            .child(icon(name).size(15.).flex_none())
+            .child(div().min_w_0().truncate().child(label.to_owned()))
     };
     div()
         .h(line)
+        .min_w_0()
         .flex_row()
         .items_center()
-        .gap(4.)
+        .gap(2.)
         .child(button("plus", "New thread", "new-thread"))
-        .child(button("folder-open", "Open folder (⌘O)", "open-folder"))
+        .child(button("folder-open", "Open project", "open-folder").tooltip("⌘O"))
 }
 
 /// An icon in the footer, named by its tooltip.
