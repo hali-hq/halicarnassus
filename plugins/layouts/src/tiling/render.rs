@@ -211,7 +211,9 @@ impl Tiling {
             .size_full()
             .relative()
             .p(ISLAND_GAP / 2.)
-            .when_some(cx.glow.as_ref(), |d, at| d.child(focus_glow(at, Some(ISLAND_GAP))))
+            .when_some(cx.glow.as_ref(), |d, at| {
+                d.child(focus_glow(at, Some(glow_clip(tree, cx.focused))))
+            })
             .child(self.tile(tree, titlebar, true, &cx))
             .when_some(resizing, |d, overlay| d.child(overlay))
             .when_some(zones, |d, zones| {
@@ -850,6 +852,22 @@ fn island_id(workspace: u32, pane: u32) -> String {
 /// mostly faded by the time it's across it.
 const GLOW_REACH: f32 = 2. * ISLAND_GAP;
 
+/// Where the glow around pane `pane` is cut off: a gap out on the sides
+/// with panes beside it, where they start, or with a see-through theme it
+/// would show through them; its whole reach on the layout's own edges, so
+/// it fades out over the window (the workspace bar, above the top row).
+fn glow_clip(tree: &Tile, pane: u32) -> Sides {
+    let r =
+        tree.rects().into_iter().find(|(id, _)| *id == pane).map_or([0., 0., 1., 1.], |(_, r)| r);
+    let side = |at_edge: bool| if at_edge { GLOW_REACH } else { ISLAND_GAP };
+    Sides {
+        top: side(r[1] < 1e-3),
+        right: side(r[2] > 1. - 1e-3),
+        bottom: side(r[3] > 1. - 1e-3),
+        left: side(r[0] < 1e-3),
+    }
+}
+
 /// How bright the focused pane's light is right at its edge (its frame).
 const GLOW_PEAK: f32 = 0.14;
 
@@ -857,10 +875,9 @@ const GLOW_PEAK: f32 = 0.14;
 /// light in the accent color, fading out the way the `glow` icon behind the
 /// new-thread greeting does. The host draws it where the pane is laid out,
 /// so it keeps up with a divider being dragged. Put first, it's under the
-/// panes and shows only in the gaps around this one; `clip` cuts it off a
-/// gap out, where the panes beside it start, or with a see-through theme it
-/// would show through them.
-fn focus_glow(target: &str, clip: Option<f32>) -> El {
+/// panes and shows only in the gaps around this one; `clip` cuts it off
+/// ([`glow_clip`]).
+fn focus_glow(target: &str, clip: Option<Sides>) -> El {
     div().halo(Halo {
         target: target.to_owned(),
         color: faded("accent", GLOW_PEAK),
