@@ -53,6 +53,9 @@ const PANE: &str = "pr";
 /// list it; a pane asked to show it shows the workspace's branch's pull
 /// request, or asks which to show.
 const LAUNCHER: &str = "new";
+/// The list of pull requests (`hal.github-pr:list`), with a pane title of
+/// its own. `/` in a pull request shows it; Esc there goes back.
+const LIST: &str = "list";
 /// The command's title and the launcher's, so ⌘K lists them as one row.
 const TITLE: &str = "GitHub pull request";
 /// What the pane and its command are found by in ⌘K and a new pane's picker.
@@ -79,7 +82,7 @@ const MAX_DIFF_LINES: usize = 20_000;
 
 /// Keys taken while a pull request view has the keyboard: (name, title,
 /// defaults). The arrows are left to scroll the view.
-const KEYS: [(&str, &str, &[&str]); 14] = [
+const KEYS: [(&str, &str, &[&str]); 17] = [
     ("summary", "Pull request: Summary tab (in the list: Mine)", &["1"]),
     ("timeline", "Pull request: Timeline tab (in the list: Review requested)", &["2"]),
     ("code", "Pull request: Code tab (in the list: Open)", &["3"]),
@@ -93,8 +96,15 @@ const KEYS: [(&str, &str, &[&str]); 14] = [
     ("refresh", "Pull request: Ask GitHub again", &["r"]),
     ("web", "Pull request: Open it on GitHub", &["o"]),
     ("copy-checkout", "Pull request: Copy its `gh pr checkout` command", &["y"]),
-    ("other", "Pull request: Open another", &["/"]),
+    ("other", "Pull request: The list of pull requests (in the list: search)", &["/"]),
+    // Claimed only while a list has the keyboard: elsewhere they scroll.
+    ("list-down", "Pull requests: Next in the list", &["down"]),
+    ("list-up", "Pull requests: Previous in the list", &["up"]),
+    ("list-back", "Pull requests: Back to the pull request the list came from", &["escape"]),
 ];
+
+/// Keys a pull request view leaves alone (they scroll it, or close things).
+const LIST_ONLY_KEYS: [&str; 3] = ["list-down", "list-up", "list-back"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum Tab {
@@ -228,6 +238,13 @@ struct Prs {
     view: Option<(u64, Option<String>)>,
     /// Give the keyboard to the view of this pull request when it's next drawn.
     focus_next: Option<String>,
+    /// `/` asked for the list in place of this pull request: the list view
+    /// that's drawn new next takes it as where Esc goes back to, and the
+    /// keyboard.
+    to_list: Option<String>,
+    /// The view keys claimed now: (a list has the keyboard, it has a pull
+    /// request to go back to).
+    list_keys: Option<(bool, bool)>,
     /// The pending render tick: (token, when it fires in Unix seconds).
     ticking: Option<(String, u64)>,
     /// The pending settle timer's token, after an event.
@@ -320,9 +337,21 @@ impl Plugin for Prs {
         if shows == LAUNCHER && !self.asks.contains_key(&view.id) {
             self.launch(view);
         }
-        if self.asks.contains_key(&view.id) {
-            let pr = (shows != LAUNCHER).then(|| shows.clone());
-            return self.render_list(view, pr.as_deref());
+        if shows == LIST && !self.asks.contains_key(&view.id) {
+            let folder = workspace::here().or_active_thread().folder();
+            // Just swapped in for a pull request by `/`: back to it, with
+            // the keyboard (after this frame: the pane it replaced is still
+            // going away in it, and a focus asked for now is lost with it).
+            let back = self.to_list.take();
+            if back.is_some() {
+                focus_soon(view.id);
+            }
+            self.asks.insert(view.id, Ask { folder, back, ..Ask::default() });
+        }
+        self.sync_list_keys();
+        if let Some(ask) = self.asks.get(&view.id) {
+            let back = ask.back.clone();
+            return self.render_list(view, back.as_deref());
         }
         let Some(key) = Key::parse(&shows) else {
             return view::message(
@@ -342,7 +371,9 @@ impl Plugin for Prs {
         }
         if self.focus_next.as_ref() == Some(&name) {
             self.focus_next = None;
-            host::focus_view_itself(view.id);
+            // After this frame, as for the list: the pane this one replaced
+            // may still be going away in it.
+            focus_soon(view.id);
         }
         if !self.prs.contains_key(&name) {
             self.prs.insert(name.clone(), PrState::default());
@@ -402,6 +433,10 @@ impl Plugin for Prs {
                 } else if self.settling.as_ref() == Some(&token) {
                     self.settling = None;
                     self.read_stale();
+                } else if let Some(view) =
+                    token.strip_prefix(FOCUS_TIMER).and_then(|v| v.parse().ok())
+                {
+                    host::focus_view_itself(view);
                 }
             }
             UiEvent::Command(command) if command == "open" => {
@@ -431,7 +466,12 @@ impl Plugin for Prs {
                 self.stopped_listening(&id, code);
             }
             HostEvent::ProcessExited((id, code)) => self.finished(&id, code),
-            HostEvent::FocusChanged(Some(view)) => self.focused(view),
+            HostEvent::FocusChanged(view) => {
+                self.sync_list_keys();
+                if let Some(view) = view {
+                    self.focused(view);
+                }
+            }
             HostEvent::PluginsChanged if self.waiting => {
                 // The user answered whether we may run programs: try again.
                 self.waiting = false;
@@ -478,6 +518,19 @@ impl Plugin for Prs {
             _ => Err(format!("Pull requests have no method \"{method}\"; there's open [which].")),
         }
     }
+}
+
+/// The timer that gives a view just shown the keyboard: this, then its id.
+const FOCUS_TIMER: &str = "focus:";
+
+/// Give view `view` the keyboard just after this frame (see [`FOCUS_TIMER`]).
+fn focus_soon(view: u64) {
+    host::set_timer(0, &format!("{FOCUS_TIMER}{view}"));
+}
+
+/// What view `view` shows now.
+fn reference_of(view: u64) -> String {
+    host::views().into_iter().find(|v| v.id == view).map(|v| v.reference).unwrap_or_default()
 }
 
 /// Listener processes' ids start with this (other `gh` runs are `gh-…`).
@@ -955,7 +1008,8 @@ impl Prs {
             }
         }
         self.asks.insert(view.id, ask);
-        host::focus_input(&list::input_id(view.id));
+        // The pane, not the box: the list's keys work at once; `/` searches.
+        focus_soon(view.id);
     }
 
     /// The user typed which pull request to show in `view`.
@@ -1006,15 +1060,13 @@ impl Prs {
         }
     }
 
-    /// Esc in the box: a pull request view goes back to showing it.
-    fn stop_asking(&mut self, view: &ViewInfo) {
-        let is_launcher = Ref::of(view).is_some_and(|r| r.id_of(ID) == Some(LAUNCHER));
-        if !is_launcher {
-            self.asks.remove(&view.id);
-        }
-        // The list's keys (j/k, 1 2 3, s) work once the view has the keyboard.
-        host::focus_view_itself(view.id);
-        host::request_render();
+    /// Esc in the list: back to the pull request `/` left there, if any.
+    pub(crate) fn list_back(&mut self, view: u64) {
+        let is_list = Ref::parse(&reference_of(view)).is_some_and(|r| r.id_of(ID) == Some(LIST));
+        let back = self.asks.get(&view).and_then(|a| a.back.as_deref()).and_then(Key::parse);
+        let (true, Some(key)) = (is_list, back) else { return };
+        self.asks.remove(&view);
+        self.show_instead(&Ref::new(ID, LIST).as_string(), &key, true);
     }
 
     /// Stop following pull requests no pane shows any more, and stop
@@ -1040,6 +1092,7 @@ impl Prs {
         if self.prs.len() != before {
             self.publish();
         }
+        self.sync_list_keys();
     }
 
     /// Name the open pull requests in the catalog (their panes' titles).
@@ -1063,7 +1116,16 @@ impl Prs {
             keywords: KEYWORDS.map(str::to_owned).to_vec(),
             ..Default::default()
         };
-        let entries: Vec<CatalogEntry> = std::iter::once(launcher)
+        let list = CatalogEntry {
+            reference: Ref::new(ID, LIST).as_string(),
+            title: "Pull requests".into(),
+            icon: Some("list".into()),
+            detail: Some("Yours, those waiting on your review, a repository's".into()),
+            keywords: KEYWORDS.map(str::to_owned).to_vec(),
+            ..Default::default()
+        };
+        let entries: Vec<CatalogEntry> = [launcher, list]
+            .into_iter()
             .chain(open.iter().map(|(name, title)| {
                 let number = name.rsplit_once('#').map_or(name.as_str(), |(_, n)| n);
                 CatalogEntry {
@@ -1092,11 +1154,34 @@ impl Prs {
         if self.keys.is_none() {
             let keys: Vec<_> =
                 KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-            host::set_view_keys(
-                &keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>(),
-            );
             self.keys = Some(keys);
+            self.list_keys = None;
         }
+        self.sync_list_keys();
+    }
+
+    /// Claim the keys for whichever of our views has the keyboard: the
+    /// list's (arrows, Esc) only while a list has it, so the arrows still
+    /// scroll a pull request. The host keeps one claim for all our views.
+    fn sync_list_keys(&mut self) {
+        let Some(keys) = &self.keys else { return };
+        let focused = host::focused_view().and_then(|v| self.asks.get(&v));
+        let now = (focused.is_some(), focused.is_some_and(|a| a.back.is_some()));
+        if self.list_keys == Some(now) {
+            return;
+        }
+        let (list, back) = now;
+        // Esc only where it goes back somewhere; elsewhere it's the app's.
+        let claimed: Vec<String> = keys
+            .iter()
+            .filter(|(name, _)| match *name {
+                "list-back" => back,
+                name => list || !LIST_ONLY_KEYS.contains(&name),
+            })
+            .flat_map(|(_, k)| k.iter().cloned())
+            .collect();
+        host::set_view_keys(&claimed);
+        self.list_keys = Some(now);
     }
 
     fn key(&mut self, key: &str) {
@@ -1131,11 +1216,23 @@ impl Prs {
             return;
         }
         if verb == "other" {
-            let Some((view_id, _)) = self.view else { return };
-            let folder = workspace::here().or_active_thread().folder();
-            self.asks.insert(view_id, Ask { folder, ..Ask::default() });
-            host::focus_input(&list::input_id(view_id));
-            host::request_render();
+            let Some((view_id, name)) = self.view.clone() else { return };
+            if self.asks.contains_key(&view_id) {
+                // In the list already: search.
+                host::focus_input(&list::input_id(view_id));
+                return;
+            }
+            // From a pull request: the list in its place, Esc comes back.
+            let Some(name) = name else { return };
+            self.to_list = Some(name);
+            let list = Ref::new(ID, LIST).as_string();
+            host::call_plugin("hal.layouts", "show-instead", &[reference_of(view_id), list]);
+            return;
+        }
+        if verb == "list-back" {
+            if let Some((view_id, _)) = self.view {
+                self.list_back(view_id);
+            }
             return;
         }
         if matches!(verb, "list-tab" | "list-pick" | "scope" | "scope-set" | "list-refresh") {

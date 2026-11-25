@@ -94,6 +94,8 @@ pub(crate) struct Ask {
     /// The folder numbers and branches are looked up in.
     pub folder: Option<String>,
     pub tab: ListTab,
+    /// The pull request `/` left for this list, which Esc goes back to.
+    pub back: Option<String>,
     pub selected: usize,
     /// The repository picker is open.
     pub picking: bool,
@@ -306,13 +308,14 @@ impl Prs {
             "summary" => self.list_action(view, "list-tab", ListTab::Mine.name()),
             "timeline" => self.list_action(view, "list-tab", ListTab::Review.name()),
             "code" => self.list_action(view, "list-tab", ListTab::Open.name()),
-            "next-file" => self.step(view, 1),
-            "prev-file" => self.step(view, -1),
+            "next-file" | "list-down" => self.step(view, 1),
+            "prev-file" | "list-up" => self.step(view, -1),
             "show-file" => self.open_selected(view, false),
             "web" => self.open_selected(view, true),
             "refresh" => self.list_action(view, "list-refresh", ""),
             "scope" => self.list_action(view, "scope", ""),
             "other" => host::focus_input(&input_id(view)),
+            "list-back" => self.list_back(view),
             _ => {}
         }
     }
@@ -339,11 +342,7 @@ impl Prs {
             host::open_url(&row.key.url());
             return;
         }
-        let shown = host::views()
-            .into_iter()
-            .find(|v| v.id == view)
-            .map(|v| v.reference)
-            .unwrap_or_default();
+        let shown = reference_of(view);
         self.asks.remove(&view);
         self.show_instead(&shown, &row.key, true);
     }
@@ -369,7 +368,8 @@ impl Prs {
             "escape" if self.asks.get(&view.id).is_some_and(|a| a.picking) => {
                 self.list_action(view.id, "scope", "");
             }
-            "escape" => self.stop_asking(view),
+            // Out of the box: the list's keys (j/k, 1 2 3, s, Esc) work.
+            "escape" => host::focus_view_itself(view.id),
             _ => {}
         }
     }
@@ -413,11 +413,28 @@ fn draw(
         .child(scope.unwrap_or("All of GitHub").to_owned())
         .child(icon(if ask.picking { "chevron-down" } else { "chevron-right" }).size(11.));
     let refreshing = list.is_some_and(|l| l.reading.is_some());
+    let back = showing.map(|pr| {
+        div()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(4.)
+            .px(6.)
+            .py(3.)
+            .rounded(6.)
+            .text_sm()
+            .text_color("text-muted")
+            .hover(|s| s.bg("surface-hover").text_color("text"))
+            .tooltip(format!("Back to {pr} (Esc)"))
+            .on_click("list-back")
+            .child(format!("← #{}", pr.rsplit_once('#').map_or(pr, |(_, n)| n)))
+    });
     let head = div()
         .flex_none()
         .flex_row()
         .items_center()
         .gap(8.)
+        .when_some(back, El::child)
         .child(text("Pull requests").text_base().semibold())
         .child(div().flex_1())
         .child(scope_button)
@@ -498,9 +515,10 @@ fn draw(
         (Some(_), Some(list)) => rows(view, ask, list),
     };
     let hints = format!(
-        "↑↓ {} {}  ·  ↩ open  ·  {} {} {} tabs  ·  {} repository  ·  {} GitHub  ·  {} refresh{}",
+        "↑↓ {} {}  ·  ↩ open  ·  {} search  ·  {} {} {} tabs  ·  {} repository  ·  {} GitHub  ·  {} refresh{}",
         key("next-file"),
         key("prev-file"),
+        key("other"),
         key("summary"),
         key("timeline"),
         key("code"),

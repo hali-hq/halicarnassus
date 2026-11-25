@@ -116,6 +116,7 @@ fn header(key: &Key, pr: &Pr, st: &PrState) -> El {
                 .child(icon("alert").size(12.))
                 .child("Conflicts")
         });
+    let to_list = icon_button("list").tooltip("All pull requests (/)").on_click("other");
     let refresh = if st.asked {
         div().size(24.).flex_row().items_center().justify_center().child(spinner())
     } else {
@@ -128,7 +129,8 @@ fn header(key: &Key, pr: &Pr, st: &PrState) -> El {
         .child(div().flex_1().min_w_0().flex_row().child(repo))
         .when_some(conflicts, El::child)
         .child(state_pill(pr.state))
-        .child(refresh);
+        .child(refresh)
+        .child(to_list);
     let checkout = format!("gh pr checkout {}", key.number);
     let byline = div()
         .flex_row()
@@ -772,7 +774,7 @@ fn hints(tab: Tab, keys: &Keys) -> El {
     parts.extend([
         format!("{} refresh", key("refresh")),
         format!("{} GitHub", key("web")),
-        format!("{} another", key("other")),
+        format!("{} list", key("other")),
     ]);
     div()
         .flex_none()
