@@ -1,7 +1,8 @@
 //! One file watcher for the whole app, on the OS's file events (FSEvents on
-//! macOS, through `notify`): the project index ([`crate::project`]) and
-//! plugins' `watch` ([`crate::plugins::fs`]) hear about changes from it
-//! rather than polling.
+//! macOS, through `notify`): the project index ([`crate::project`]),
+//! plugins' `watch` ([`crate::plugins::fs`]) and the plugin folders
+//! ([`crate::plugins::manager`]) hear about changes from it rather than
+//! polling.
 //!
 //! The work happens on a thread of its own: it adds and removes the native
 //! watches, collects events, waits for a burst (a checkout, a build writing
