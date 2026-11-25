@@ -236,6 +236,8 @@ pub enum Effect {
         ui: String,
         mono: String,
     },
+    /// `set-text-size`: text size in px, against the app's own 13.
+    SetTextSize(f32),
     /// `webview-show`: (node id, the page, or none to stop).
     WebviewShow(String, Option<u32>),
     /// `select-input`: focus an input with its text selected.

@@ -577,12 +577,12 @@ fn render_block(block: &Block, ctx: &mut Ctx<'_>) -> AnyElement {
     match block {
         Block::Paragraph(inline) => render_inline(inline, ctx, theme::text()).into_any_element(),
         Block::Heading(level, inline) => {
-            let size = match level {
-                1 => px(20.),
-                2 => px(17.),
-                3 => px(15.),
-                _ => px(14.),
-            };
+            let size = fonts::scaled(match level {
+                1 => 20.,
+                2 => 17.,
+                3 => 15.,
+                _ => 14.,
+            });
             div()
                 .pt_1()
                 .text_size(size)
@@ -837,7 +837,7 @@ fn render_code(lang: Option<&str>, text: &SharedString, ctx: &mut Ctx<'_>) -> An
                 .px_3()
                 .py_2()
                 .font_family(fonts::mono())
-                .text_size(px(12.5))
+                .text_size(fonts::scaled(12.5))
                 .line_height(relative(1.5))
                 .text_color(theme::text())
                 // `flex_none` sizes the text to its longest line, so the scroll

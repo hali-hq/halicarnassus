@@ -1088,7 +1088,7 @@ impl Render for Root {
             .size_full()
             .bg(theme::app_bg())
             .text_color(theme::text())
-            .text_size(px(14.))
+            .text_size(fonts::scaled(14.))
             .font_family(fonts::ui())
             // Watching only, for the modifier hint: modifiers and presses go
             // on to do what they always do.
