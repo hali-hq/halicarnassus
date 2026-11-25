@@ -143,9 +143,11 @@ So waste turns into lag, not just into heat.
   line as a bug.
 - **Measure when you touch rendering or invalidation.** That covers render code, `notify`,
   `refresh`, timers, animations, the epoch and broadcasts, in the host or in a plugin.
-  Count draws and sample the main thread before and after, on a test instance launched with
-  `HAL_FLOAT=1`. Its window stays visible without taking the user's keyboard; a covered
-  window draws nothing. Put the numbers in the history entry.
+  Count draws and sample the main thread before and after, on a test instance, and put
+  the numbers in the history entry. A covered window draws nothing, so counting draws
+  needs `HAL_FLOAT=1`, which puts the window in front of the user's work: ask the user
+  first, and keep it brief. A window in the background measures only what you drive (input,
+  or the frames `HAL_PUMP_FRAMES=1` plays before a screenshot); its idle numbers mean nothing.
   - **With the panel you changed on screen,** and the ones it affects: a loop shows only
     while its view draws. The viewer rendered itself 30 times a second for as long as a
     file was open, unnoticed until someone measured with one.
@@ -159,8 +161,14 @@ So waste turns into lag, not just into heat.
 ## Testing changes
 
 - **Plugins:** `hal build <id>` builds and hot-swaps the plugin into the running app.
+- **Test instances stay behind the user's work.** Launch one only when a change can't be
+  checked any other way: unit tests first, and for plugin-only work, tests and `hal build`.
+  When you do, launch it with `HAL_BACKGROUND=1`: its window opens behind every other
+  window and never takes the keyboard. `hal screenshot`, `hal ui`, `click`, `keys` and
+  `mouse` still work on it. Never open one in front (no `HAL_FLOAT`, no plain launch)
+  unless the user agrees; a window popping up over their work is disruptive.
 - **Host changes:** test them on a separate instance first. Build the worktree and launch it
-  with `HAL_DATA_DIR=/tmp/<name>`, which gets its own data and its own `hal` socket. Reach it
+  with `HAL_DATA_DIR=/tmp/<name> HAL_BACKGROUND=1`, which gets its own data and its own `hal` socket. Reach it
   with the CLI, `HAL_DATA_DIR=/tmp/<name> "$HAL_CLI" …` in Bash (the tool only reaches the app
   you run in), which wins over the `HAL_SOCKET` your thread inherits from that app. The other `HAL_*` test hooks are documented at the top of
   `src/dev.rs`; `HAL_RESTART_AT` tests restarting in place.

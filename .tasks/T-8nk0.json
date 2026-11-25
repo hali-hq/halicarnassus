@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795620983,
+      "by": "Paulius Imbrasas",
+      "text": "Merged from worktree-visualization-tool-for-providers. WIT: manifest.fences (fence-info) lets a plugin draw closed fenced blocks wherever markdown shows them; vector scenes gain text and hotspot shapes, fit stretch|contain, styles pan-zoom and aspect-ratio, host calls vector-zoom and measure-text. Host: src/ui/markdown.rs (closed fences, fence handler), src/plugins/view.rs (fence slots, memoized), src/plugins/vector.rs (text, hotspots, pan/zoom in the host), registry fence_for. New plugin plugins/diagrams (hal.diagrams): mermaid + vega-lite claimed; a first Mermaid flowchart drawer; expand window with pinch/⌘-scroll/drag/keys; copy source; anything else shows its source with a note. Measured on a release test instance: idle draws 1/s with a diagram inline or expanded, the same as main with a code block; main thread idle 99.4%; frames under 0.9 ms.",
+      "thread": "Visualization tool for providers"
+    }
+  ],
   "created": 1795617734,
   "description": "The shared base for native diagrams and charts in messages (asked for in a code review thread, where a diagram came out as ASCII art in a code block). Decided with the user on 2026-11-25:\n\n- Models write **fenced blocks** in their replies: ```mermaid for diagrams, ```vega-lite for charts. That works with every provider (Claude, Codex, Local) and is saved with the transcript.\n- They're **drawn natively by a plugin**, `hal.diagrams`, not by the host or WebKit. Other plugins can claim their own languages later.\n- **Inline in the message**, scaled to the pane's width, with a button to **expand** into a full-window overlay (a dialog window, Esc closes). The overlay has **pan and zoom**.\n- Look: quiet and theme-tinted by default, honoring Mermaid `style`/`classDef` colors when the model sets them.\n\n## Contract\n\n- **Fence claims.** A plugin's manifest declares the fence languages it draws and the panel that draws them. When the markdown renderer (`src/ui/markdown.rs`) meets a *closed* fenced block in a claimed language, it mounts a slot of that panel with props `{lang, source}`. An unclosed block (still streaming) draws as code, so a block isn't laid out again on every token. This works for every `markdown` node: conversation, plans, viewer.\n- **Vector scenes** (`src/plugins/vector.rs`) gain:\n  - `text` shapes: content, size in scene units, weight, mono, color, alignment.\n  - Uniform scaling (keep the aspect ratio, so text isn't stretched).\n  - Per-shape links: a reference, URL or plugin action, plus a tooltip. The host hit-tests them and highlights on hover.\n  - Pan/zoom on an `image` node, done in the host with no plugin round trip: wheel, pinch, drag, double-click to reset, and ⌘= / ⌘- / ⌘0.\n- **`measure-text`**: a host call that returns sizes for a batch of label runs, so plugins can size boxes around their labels. It's main-thread only, so measure first, then post the layout to a worker.\n- Additive only: no source break for plugins. Hide new record fields behind SDK builders (see the `usage` plugin's scenes).\n\n## hal.diagrams skeleton\n\n- Claims `mermaid` and `vega-lite`. Each block gets a small header: its kind, expand, and copy source.\n- Fallback for anything it can't draw yet: the source as code plus a one-line \"not supported: …\" note.\n- Parsing and layout run in a worker for big inputs, cached by a hash of the source.\n- Modules have a common `parse → layout → scene` seam (`mermaid::flowchart`, `mermaid::sequence`, `vegalite`), so the follow-up issues can be built in parallel without conflicts.\n\nMeasure draws and main-thread time on a release test instance with a transcript holding several diagrams, scrolled and idle (AGENTS.md, Performance).",
   "id": "T-8nk0",
@@ -8,7 +15,7 @@
   ],
   "priority": 2,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Diagrams base: plugins draw fenced blocks; vector scenes get text, links, pan/zoom; hal.diagrams skeleton",
-  "updated": 1795617734
+  "updated": 1795620983
 }

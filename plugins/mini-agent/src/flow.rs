@@ -13,6 +13,8 @@ use hal_sdk::{
     persist,
 };
 
+use crate::files::File;
+
 /// The local provider plugin; its models' values start `hal.local:`.
 pub const LOCAL: &str = "hal.local";
 
@@ -35,8 +37,12 @@ pub struct Asked {
     /// Which of its thread's exchanges it is (from 0), as known when it was
     /// sent. `None` from before this was kept: see [`Day::nth`].
     pub index: Option<u64>,
+    /// The files sent with it: what the window shows until the thread has
+    /// it, and the only record of what the user attached that this plugin
+    /// trusts (a transcript's `<attached-files>` block could be anyone's).
+    pub files: Vec<File>,
 }
-persist!(Asked { provider, escalated, question, index });
+persist!(Asked { provider, escalated, question, index, files });
 
 /// A day's threads, and its questions in order.
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -1,5 +1,6 @@
 //! Vector scenes (`set-vector-scene`): shapes a plugin hands over once and an
-//! `image("vector:<name>")` node draws, stretched to fill its box.
+//! `image("vector:<name>")` node draws in its box, stretched to fill it or
+//! fitted inside it like a picture (`vector-fit`).
 //!
 //! A scene lives in the plugin instance's [`HostState`](super::runtime::HostState),
 //! so it goes with the instance: a reload starts without the old build's
@@ -11,10 +12,16 @@
 //! version ([`scene_changed`]), and setting the scene a plugin already has
 //! changes nothing.
 //!
-//! Geometry is worked out in px ([`pieces`]): scene units are stretched to the
-//! box, x and y apart, while stroke widths, dashes, corner and circle radii
-//! stay in px, so a stretched chart keeps thin lines and round dots. Colors
-//! are resolved as each frame paints, so they follow the theme.
+//! Geometry is worked out in px ([`pieces`]) through a [`Frame`]. A `stretch`
+//! scene's units are stretched to the box, x and y apart, while stroke widths,
+//! dashes, radii and text sizes stay in px, so a stretched chart keeps thin
+//! lines and round dots. A `contain` scene scales evenly, sizes included.
+//! Colors are resolved as each frame paints, so they follow the theme.
+//!
+//! Text is shaped as it paints, over the other shapes. Hotspots draw only
+//! while hovered. With `pan-zoom` the pointer pans and zooms the scene; that
+//! state is the view's ([`Painted`]), so moving about redraws that view
+//! alone, and never asks the plugin to render.
 
 use std::{
     cell::{Cell, RefCell},
@@ -27,11 +34,15 @@ use std::{
 };
 
 use gpui::{
-    App, Bounds, FillOptions, FillRule, IntoElement, LineCap, LineJoin, Path, PathBuilder,
-    PathStyle, Pixels, StrokeOptions, Styled, canvas, point, px,
+    AnyElement, App, Bounds, ContentMask, CursorStyle, DispatchPhase, EntityId, FillOptions,
+    FillRule, Font, Hitbox, HitboxBehavior, IntoElement, LineCap, LineJoin, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Path, PathBuilder, PathStyle, PinchEvent, Pixels,
+    Point, ScrollEvent, SharedString, StrokeOptions, Styled, TextAlign, TextRun, TextSystem,
+    Window, canvas, fill, font, point, px, size,
 };
 
 use super::runtime::t;
+use crate::ui::theme;
 
 /// What an `image` node's string starts with to show a scene.
 pub const PREFIX: &str = "vector:";
@@ -146,12 +157,29 @@ mod same {
             (t::VectorShape::Circle(a), t::VectorShape::Circle(b)) => {
                 pt((a.x, a.y), (b.x, b.y)) && f(a.radius, b.radius) && paint(&a.paint, &b.paint)
             }
+            (t::VectorShape::Text(a), t::VectorShape::Text(b)) => {
+                pt((a.x, a.y), (b.x, b.y))
+                    && f(a.size, b.size)
+                    && a.content == b.content
+                    && color(&a.color, &b.color)
+                    && a.weight == b.weight
+                    && a.mono == b.mono
+                    && a.align == b.align
+            }
+            (t::VectorShape::Hotspot(a), t::VectorShape::Hotspot(b)) => {
+                pt((a.x, a.y), (b.x, b.y))
+                    && pt((a.w, a.h), (b.w, b.h))
+                    && f(a.radius, b.radius)
+                    && a.action == b.action
+                    && a.tooltip == b.tooltip
+            }
             _ => false,
         }
     }
 
     pub fn scene(a: &t::VectorScene, b: &t::VectorScene) -> bool {
-        pt((a.width, a.height), (b.width, b.height))
+        a.fit == b.fit
+            && pt((a.width, a.height), (b.width, b.height))
             && a.shapes.len() == b.shapes.len()
             && a.shapes.iter().zip(&b.shapes).all(|(a, b)| shape(a, b))
     }
@@ -159,22 +187,47 @@ mod same {
 
 // ---- Redrawing what shows a scene --------------------------------------------------
 
-/// What one view painted under one name: the version, and the paths it made
-/// (kept while neither the scene nor the box changes).
+/// What one view painted under one name: the version, what it built (kept
+/// while neither the scene, the box nor the view of it changes), and where
+/// the user has moved about it.
 #[derive(Default)]
 pub struct Painted {
     version: Cell<u64>,
     /// A node built it since the view's last render (see [`Painted::take_drawn`]).
     drawn: Cell<bool>,
-    /// The paths built last, for up to two boxes: two nodes in one view can
+    /// What was built last, for up to two boxes: two nodes in one view can
     /// show the same scene at different sizes.
     cache: RefCell<Vec<Built>>,
+    /// Each text shape's lines' widths at the text's own size, as
+    /// `measure-text` gives them, for the scene version they're from: they
+    /// change with the scene, never with the box, zoom or pan.
+    rooms: RefCell<Option<(u64, Rooms)>>,
+    /// Where the user panned and zoomed to (`pan-zoom`).
+    view: Cell<View>,
+    /// The box it was painted in last, and the frame fitted to it: what
+    /// pointer events and `vector-zoom` work from.
+    placed: Cell<Option<(Bounds<Pixels>, Frame)>>,
+    /// The hotspot under the pointer, by its place among the scene's shapes.
+    hover: Cell<Option<usize>>,
+    /// The left button is down on it.
+    press: Cell<Option<Press>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Press {
+    /// Where it went down and where it is now, in window px.
+    start: Pt,
+    last: Pt,
+    /// It moved far enough to be a drag (panning), not a click.
+    dragged: bool,
 }
 
 struct Built {
     version: u64,
     bounds: Bounds<Pixels>,
+    view: View,
     paths: Rc<[(Path, t::Color)]>,
+    labels: Rc<[Label]>,
 }
 
 impl Painted {
@@ -194,6 +247,39 @@ impl Painted {
     /// render" covers those of the frame before.
     pub fn take_drawn(&self) -> bool {
         self.drawn.replace(false)
+    }
+
+    /// Do `op` (`vector-zoom`), as the pointer would. False when it changed
+    /// nothing, or the scene hasn't been painted yet.
+    pub fn apply(&self, op: t::VectorZoomOp) -> bool {
+        let Some((bounds, fitted)) = self.placed.get() else {
+            return false;
+        };
+        let ((x, y), (w, h)) = box_of(bounds);
+        let centre = (x + w / 2., y + h / 2.);
+        let view = self.view.get();
+        let next = match op {
+            t::VectorZoomOp::ZoomIn => view.zoom_at(ZOOM_STEP, centre, fitted.origin),
+            t::VectorZoomOp::ZoomOut => view.zoom_at(1. / ZOOM_STEP, centre, fitted.origin),
+            t::VectorZoomOp::Fit => View::default(),
+            // The arrow says which way you look: the scene moves the other way.
+            t::VectorZoomOp::PanLeft => view.pan_by((w * PAN_STEP, 0.)),
+            t::VectorZoomOp::PanRight => view.pan_by((-w * PAN_STEP, 0.)),
+            t::VectorZoomOp::PanUp => view.pan_by((0., h * PAN_STEP)),
+            t::VectorZoomOp::PanDown => view.pan_by((0., -h * PAN_STEP)),
+        };
+        self.move_to(next)
+    }
+
+    /// Show the scene moved to `view`. False when it was there already.
+    /// What's under the pointer is unknown until it moves again: a hotspot
+    /// that slid away from it isn't highlighted any more.
+    fn move_to(&self, view: View) -> bool {
+        if self.view.replace(view) == view {
+            return false;
+        }
+        self.hover.set(None);
+        true
     }
 }
 
@@ -216,44 +302,716 @@ pub fn scene_changed(plugin: &str, name: &str, cx: &mut App) {
     }
 }
 
-/// The element drawing `scene` (none: nothing) to fill its box.
-pub fn element(scene: Option<Arc<Stored>>, painted: Rc<Painted>) -> impl IntoElement {
-    canvas(
-        move |bounds, _, _| {
+/// `vector-zoom`: move about `plugin`'s scene `name` in each of its views
+/// that shows it.
+pub fn zoom(plugin: &str, name: &str, op: t::VectorZoomOp, cx: &mut App) {
+    for view in super::screen::drawn_views(cx) {
+        let moved = {
+            let view = view.read(cx);
+            view.plugin == plugin && view.vector_painted(name).is_some_and(|p| p.apply(op))
+        };
+        if moved {
+            view.update(cx, |_, cx| cx.notify());
+        }
+    }
+}
+
+/// What a node showing a scene does besides drawing it.
+pub struct Behavior {
+    /// `pan-zoom`: the pointer moves about it.
+    pub pan_zoom: bool,
+    /// The view it's in, redrawn when the pointer changes what it shows.
+    pub view: EntityId,
+    /// A click on a hotspot whose action isn't a link the app opens.
+    pub on_action: Rc<dyn Fn(&str, &mut Window, &mut App)>,
+}
+
+/// How far the pointer moves before a press is a drag, in px.
+const DRAG_SLOP: f32 = 3.;
+const MIN_ZOOM: f32 = 0.2;
+const MAX_ZOOM: f32 = 8.;
+/// One press of a zoom key.
+const ZOOM_STEP: f32 = 1.25;
+/// One press of a pan key, as a share of the box.
+const PAN_STEP: f32 = 0.15;
+
+/// What the canvas works out before painting.
+struct Prepared {
+    stored: Arc<Stored>,
+    frame: Frame,
+    paths: Rc<[(Path, t::Color)]>,
+    labels: Rc<[Label]>,
+    hitbox: Option<Hitbox>,
+}
+
+/// The element drawing `scene` (none: nothing) in its box, as its `fit`
+/// says: with its text, and its hotspots and `pan-zoom` answering the
+/// pointer.
+pub fn element(scene: Option<Arc<Stored>>, painted: Rc<Painted>, behavior: Behavior) -> AnyElement {
+    let interactive = behavior.pan_zoom
+        || scene.as_ref().is_some_and(|s| {
+            s.scene.shapes.iter().any(|shape| matches!(shape, t::VectorShape::Hotspot(_)))
+        });
+    let behavior = Rc::new(behavior);
+    let prepare = {
+        let painted = painted.clone();
+        move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
             let Some(stored) = scene else {
                 painted.version.set(0);
+                painted.placed.set(None);
                 return None;
             };
             painted.version.set(stored.version);
+            let (origin, size) = box_of(bounds);
+            let fitted = Frame::fit(&stored.scene, origin, size)?;
+            painted.placed.set(Some((bounds, fitted)));
+            let view = painted.view.get();
+            let frame = fitted.viewed(view);
             let mut cache = painted.cache.borrow_mut();
             cache.retain(|built| built.version == stored.version);
-            if let Some(built) = cache.iter().find(|built| built.bounds == bounds) {
-                return Some(built.paths.clone());
-            }
-            let paths = build(&stored.scene, bounds);
-            if cache.len() >= 2 {
-                cache.remove(0);
-            }
-            cache.push(Built { version: stored.version, bounds, paths: paths.clone() });
-            Some(paths)
-        },
-        |_, paths, window, _| {
-            for (path, color) in paths.iter().flat_map(|p| p.iter()) {
+            let (paths, labels) = match cache.iter().find(|b| b.bounds == bounds && b.view == view)
+            {
+                Some(built) => (built.paths.clone(), built.labels.clone()),
+                None => {
+                    let paths: Rc<[_]> = pieces_in(&stored.scene, &frame)
+                        .into_iter()
+                        .filter_map(|piece| Some((piece.to_path()?, piece.color)))
+                        .collect();
+                    let rooms = {
+                        let mut rooms = painted.rooms.borrow_mut();
+                        match &*rooms {
+                            Some((version, rooms)) if *version == stored.version => rooms.clone(),
+                            _ => {
+                                let made = text_rooms(&stored.scene, cx);
+                                *rooms = Some((stored.version, made.clone()));
+                                made
+                            }
+                        }
+                    };
+                    let labels: Rc<[_]> = labels_in(&stored.scene, &frame, &rooms).into();
+                    if cache.len() >= 2 {
+                        cache.remove(0);
+                    }
+                    cache.push(Built {
+                        version: stored.version,
+                        bounds,
+                        view,
+                        paths: paths.clone(),
+                        labels: labels.clone(),
+                    });
+                    (paths, labels)
+                }
+            };
+            let hitbox = interactive.then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal));
+            Some(Prepared { stored, frame, paths, labels, hitbox })
+        }
+    };
+    let paint = move |bounds: Bounds<Pixels>,
+                      prepared: Option<Prepared>,
+                      window: &mut Window,
+                      cx: &mut App| {
+        let Some(p) = prepared else { return };
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for (path, color) in p.paths.iter() {
                 window.paint_path(path.clone(), super::view::resolve_color(color));
             }
-        },
-    )
-    .size_full()
+            for label in p.labels.iter() {
+                paint_label(label, bounds, window, cx);
+            }
+            let Some(hitbox) = p.hitbox else { return };
+            let hovered = painted.hover.get().and_then(|ix| spot(&p.stored.scene, &p.frame, ix));
+            if let Some(spot) = hovered.as_ref().filter(|s| s.clickable) {
+                paint_highlight(spot, window);
+                window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
+            } else if painted.press.get().is_some_and(|press| press.dragged) {
+                window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+            }
+            if let Some(spot) = hovered.filter(|s| !s.tooltip.is_empty()) {
+                paint_tooltip(&spot, bounds, window, cx);
+            }
+            listen(&p.stored, &painted, &behavior, hitbox, window);
+        });
+    };
+    canvas(prepare, paint).size_full().into_any_element()
 }
 
-/// The scene's GPUI paths for a box, in paint order.
-fn build(scene: &t::VectorScene, bounds: Bounds<Pixels>) -> Rc<[(Path, t::Color)]> {
-    let origin = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
-    let size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-    pieces(scene, origin, size)
-        .into_iter()
-        .filter_map(|piece| Some((piece.to_path()?, piece.color)))
+/// A box's origin and size, in px.
+fn box_of(bounds: Bounds<Pixels>) -> (Pt, Pt) {
+    (
+        (f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
+        (f32::from(bounds.size.width), f32::from(bounds.size.height)),
+    )
+}
+
+fn pt_of(p: Point<Pixels>) -> Pt {
+    (f32::from(p.x), f32::from(p.y))
+}
+
+/// Where the scene is now, for the pointer's position.
+fn frame_of(painted: &Painted) -> Option<Frame> {
+    painted.placed.get().map(|(_, fitted)| fitted.viewed(painted.view.get()))
+}
+
+/// The pointer's work on a scene: hovering hotspots, clicking them, and with
+/// `pan-zoom`, dragging, scrolling and pinching. Each change redraws the
+/// view, not the plugin: the scene is the same.
+fn listen(
+    stored: &Arc<Stored>,
+    painted: &Rc<Painted>,
+    behavior: &Rc<Behavior>,
+    hitbox: Hitbox,
+    window: &mut Window,
+) {
+    let view = behavior.view;
+    let pan_zoom = behavior.pan_zoom;
+    {
+        let (stored, painted, hitbox) = (stored.clone(), painted.clone(), hitbox.clone());
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            let at = pt_of(e.position);
+            let mut changed = false;
+            if let Some(mut press) = painted.press.get() {
+                if e.pressed_button == Some(MouseButton::Left) {
+                    let moved = (at.0 - press.start.0).hypot(at.1 - press.start.1);
+                    if pan_zoom && (press.dragged || moved > DRAG_SLOP) {
+                        let to =
+                            painted.view.get().pan_by((at.0 - press.last.0, at.1 - press.last.1));
+                        painted.move_to(to);
+                        press.dragged = true;
+                        changed = true;
+                    }
+                    press.last = at;
+                    painted.press.set(Some(press));
+                } else {
+                    // Released somewhere we didn't hear about.
+                    painted.press.set(None);
+                }
+            }
+            let dragging = painted.press.get().is_some_and(|p| p.dragged);
+            let hover = match frame_of(&painted) {
+                Some(frame) if !dragging && hitbox.is_hovered(window) => {
+                    spot_at(&stored.scene, &frame, at)
+                }
+                _ => None,
+            };
+            if painted.hover.replace(hover) != hover {
+                changed = true;
+            }
+            if changed {
+                cx.notify(view);
+            }
+        });
+    }
+    {
+        let (painted, hitbox) = (painted.clone(), hitbox.clone());
+        window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble
+                || e.button != MouseButton::Left
+                || !hitbox.is_hovered(window)
+            {
+                return;
+            }
+            let at = pt_of(e.position);
+            if pan_zoom && e.click_count == 2 {
+                painted.press.set(None);
+                cx.stop_propagation();
+                if painted.move_to(View::default()) {
+                    cx.notify(view);
+                }
+                return;
+            }
+            painted.press.set(Some(Press { start: at, last: at, dragged: false }));
+            // Hotspots and panning are ours: not a selection, nor a parent's click.
+            if pan_zoom || painted.hover.get().is_some() {
+                cx.stop_propagation();
+            }
+        });
+    }
+    {
+        let (stored, painted, behavior, hitbox) =
+            (stored.clone(), painted.clone(), behavior.clone(), hitbox.clone());
+        window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble || e.button != MouseButton::Left {
+                return;
+            }
+            let Some(press) = painted.press.take() else { return };
+            if press.dragged {
+                cx.notify(view);
+                return;
+            }
+            if !hitbox.is_hovered(window) {
+                return;
+            }
+            let Some(frame) = frame_of(&painted) else { return };
+            let Some(ix) = spot_at(&stored.scene, &frame, pt_of(e.position)) else { return };
+            if let Some(t::VectorShape::Hotspot(spot)) = stored.scene.shapes.get(ix) {
+                cx.stop_propagation();
+                follow(&spot.action, &behavior, window, cx);
+            }
+        });
+    }
+    if !pan_zoom {
+        return;
+    }
+    {
+        let (painted, hitbox) = (painted.clone(), hitbox.clone());
+        window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
+                return;
+            }
+            let Some((_, fitted)) = painted.placed.get() else { return };
+            let delta = pt_of(e.delta.pixel_delta(px(16.)));
+            let now = painted.view.get();
+            let next = if e.modifiers.platform {
+                // ⌘-scroll zooms: away from you, in.
+                now.zoom_at((delta.1 / 200.).exp(), pt_of(e.position), fitted.origin)
+            } else {
+                now.pan_by(delta)
+            };
+            cx.stop_propagation();
+            if painted.move_to(next) {
+                cx.notify(view);
+            }
+        });
+    }
+    {
+        let painted = painted.clone();
+        window.on_mouse_event(move |e: &PinchEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
+                return;
+            }
+            let Some((_, fitted)) = painted.placed.get() else { return };
+            let now = painted.view.get();
+            let next = now.zoom_at(1. + e.delta, pt_of(e.position), fitted.origin);
+            cx.stop_propagation();
+            if painted.move_to(next) {
+                cx.notify(view);
+            }
+        });
+    }
+}
+
+/// A hotspot was clicked: open its app reference or web address, or hand
+/// its action to the plugin.
+fn follow(action: &str, behavior: &Behavior, window: &mut Window, cx: &mut App) {
+    if action.is_empty() {
+        return;
+    }
+    if crate::ui::markdown::opens_itself(action) {
+        crate::ui::markdown::follow_link(action, None, window, cx);
+    } else {
+        (behavior.on_action)(action, window, cx);
+    }
+}
+
+// ---- Moving about -------------------------------------------------------------------
+
+/// Where the user moved a `pan-zoom` scene: `zoom` times its fitted size,
+/// shifted `pan` px from where it fits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    pub zoom: f32,
+    pub pan: Pt,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        View { zoom: 1., pan: (0., 0.) }
+    }
+}
+
+impl View {
+    /// Zoomed by `factor` about `at` (window px), which stays where it is.
+    /// `origin` is where the fitted scene's (0, 0) is.
+    pub fn zoom_at(self, factor: f32, at: Pt, origin: Pt) -> View {
+        if !factor.is_finite() || factor <= 0. || !(at.0.is_finite() && at.1.is_finite()) {
+            return self;
+        }
+        let zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        let k = zoom / self.zoom;
+        let rel = (at.0 - origin.0, at.1 - origin.1);
+        View { zoom, pan: (rel.0 - (rel.0 - self.pan.0) * k, rel.1 - (rel.1 - self.pan.1) * k) }
+    }
+
+    /// Moved by `delta` px.
+    pub fn pan_by(self, delta: Pt) -> View {
+        if !(delta.0.is_finite() && delta.1.is_finite()) {
+            return self;
+        }
+        View { pan: (self.pan.0 + delta.0, self.pan.1 + delta.1), ..self }
+    }
+}
+
+/// How scene units land on the screen: where (0, 0) goes, px per unit
+/// along x and y, and px per unit of size (strokes, radii, text): 1 in a
+/// `stretch` scene, whose sizes are px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    pub origin: Pt,
+    pub sx: f32,
+    pub sy: f32,
+    pub unit: f32,
+    /// A `contain` scene: its sizes scale with zoom too.
+    contain: bool,
+}
+
+impl Frame {
+    /// The scene fitted to a box at `origin` of `size` px, as its `fit`
+    /// says. None for a scene or box with no area.
+    pub fn fit(scene: &t::VectorScene, origin: Pt, size: Pt) -> Option<Frame> {
+        let ok = |v: f32| v.is_finite() && v > 0.;
+        if !ok(scene.width) || !ok(scene.height) || !ok(size.0) || !ok(size.1) {
+            return None;
+        }
+        let (sx, sy) = (size.0 / scene.width, size.1 / scene.height);
+        Some(match scene.fit {
+            t::VectorFit::Stretch => Frame { origin, sx, sy, unit: 1., contain: false },
+            t::VectorFit::Contain => {
+                let s = sx.min(sy);
+                let origin = (
+                    origin.0 + (size.0 - scene.width * s) / 2.,
+                    origin.1 + (size.1 - scene.height * s) / 2.,
+                );
+                Frame { origin, sx: s, sy: s, unit: s, contain: true }
+            }
+        })
+    }
+
+    /// Moved about as `view` says.
+    fn viewed(self, view: View) -> Frame {
+        Frame {
+            origin: (self.origin.0 + view.pan.0, self.origin.1 + view.pan.1),
+            sx: self.sx * view.zoom,
+            sy: self.sy * view.zoom,
+            unit: if self.contain { self.unit * view.zoom } else { self.unit },
+            contain: self.contain,
+        }
+    }
+
+    fn map(&self, (x, y): Pt) -> Pt {
+        (self.origin.0 + x * self.sx, self.origin.1 + y * self.sy)
+    }
+}
+
+// ---- Text and hotspots --------------------------------------------------------------
+
+/// A text shape placed in px.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Label {
+    /// Where its lines start, centre or end (`align`); the middle of the block.
+    pub at: Pt,
+    /// Font size, px.
+    pub size: f32,
+    pub lines: Vec<SharedString>,
+    /// Each line's room, px: as wide as `measure-text` said it would be,
+    /// scaled with the scene. A line that shapes wider is drawn smaller to
+    /// fit, so text stays inside the box its plugin measured it for.
+    pub room: Vec<f32>,
+    pub color: t::Color,
+    pub weight: t::Weight,
+    pub mono: bool,
+    pub align: t::VectorAlign,
+}
+
+/// Lines are this many times the font size apart (as `measure-text` says).
+pub const LINE_HEIGHT: f32 = 1.25;
+
+/// The largest text drawn, in px: zoomed further, it stops growing.
+const MAX_TEXT: f32 = 256.;
+
+/// A text size in px rounded to one of twelve steps an octave (about 6%
+/// apart), so zooming shapes and rasterizes glyphs at a few dozen sizes, not
+/// a new one each frame. None for one too small to read or not a number.
+fn text_px(size: f32) -> Option<f32> {
+    if !(size >= 2. && size.is_finite()) {
+        return None;
+    }
+    Some(2f32.powf((size.min(MAX_TEXT).log2() * 12.).round() / 12.))
+}
+
+/// Each text shape's lines' widths at its own size, one entry per text shape.
+type Rooms = Rc<[Vec<f32>]>;
+
+/// Each text shape's lines' widths at the text's own size, as
+/// `measure-text` gives them: one entry per text shape, in order.
+fn text_rooms(scene: &t::VectorScene, cx: &App) -> Rooms {
+    let system = cx.text_system();
+    scene
+        .shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            t::VectorShape::Text(text) => {
+                let font = label_font(text.weight, text.mono);
+                Some(
+                    text.content.lines().map(|l| line_width(system, &font, text.size, l)).collect(),
+                )
+            }
+            _ => None,
+        })
         .collect()
+}
+
+/// The size to draw a line at when, shaped at `size`, it's `shaped` px wide
+/// but has only `room`: none when it fits. Wider than measured happens (the
+/// font runs wider at small sizes, the size rounded up a step); the smaller
+/// size is rounded *down* onto `text_px`'s steps, so zooming still meets
+/// only a few dozen sizes.
+fn fit_size(size: f32, room: f32, shaped: f32) -> Option<f32> {
+    if !(shaped > room + 0.5 && room > 0. && size.is_finite()) {
+        return None;
+    }
+    let want = size * room / shaped;
+    (want.is_finite() && want > 0.).then(|| 2f32.powf((want.log2() * 12.).floor() / 12.))
+}
+
+/// The scene's text, in px, in order. Leaves out what's too small to read
+/// (zoomed far out) and what isn't a number. `rooms` has each text shape's
+/// line widths at its own size (`text_rooms`).
+pub fn labels_in(scene: &t::VectorScene, frame: &Frame, rooms: &[Vec<f32>]) -> Vec<Label> {
+    let mut out = Vec::new();
+    let texts = scene.shapes.iter().filter_map(|shape| match shape {
+        t::VectorShape::Text(text) => Some(text),
+        _ => None,
+    });
+    for (nth, text) in texts.enumerate() {
+        let at = frame.map((text.x, text.y));
+        let Some(size) = text_px(text.size * frame.unit) else { continue };
+        if !(at.0.is_finite() && at.1.is_finite()) {
+            continue;
+        }
+        if text.content.trim().is_empty() {
+            continue;
+        }
+        let room = rooms
+            .get(nth)
+            .map_or_else(Vec::new, |widths| widths.iter().map(|w| w * frame.unit).collect());
+        out.push(Label {
+            at,
+            size,
+            room,
+            lines: text.content.lines().map(|l| SharedString::from(l.to_owned())).collect(),
+            color: text.color.clone(),
+            weight: text.weight,
+            mono: text.mono,
+            align: text.align,
+        });
+    }
+    out
+}
+
+fn label_font(weight: t::Weight, mono: bool) -> Font {
+    let mut f = font(if mono { theme::MONO_FONT } else { theme::UI_FONT });
+    f.weight = super::view::font_weight(weight);
+    f
+}
+
+fn paint_label(label: &Label, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    let line_h = label.size * LINE_HEIGHT;
+    let height = line_h * label.lines.len() as f32;
+    let top = label.at.1 - height / 2.;
+    // Off the box altogether (zoomed in): nothing to shape.
+    if top > f32::from(bounds.bottom()) || top + height < f32::from(bounds.origin.y) {
+        return;
+    }
+    let color = super::view::resolve_color(&label.color);
+    let font = label_font(label.weight, label.mono);
+    for (i, line) in label.lines.iter().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let run = TextRun {
+            len: line.len(),
+            font: font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let mut shaped = window.text_system().shape_line(
+            line.clone(),
+            px(label.size),
+            std::slice::from_ref(&run),
+            None,
+        );
+        let room = label.room.get(i).copied().unwrap_or(f32::INFINITY);
+        if let Some(size) = fit_size(label.size, room, f32::from(shaped.width)) {
+            shaped = window.text_system().shape_line(line.clone(), px(size), &[run], None);
+        }
+        let width = f32::from(shaped.width);
+        let x = match label.align {
+            t::VectorAlign::Start => label.at.0,
+            t::VectorAlign::Center => label.at.0 - width / 2.,
+            t::VectorAlign::End => label.at.0 - width,
+        };
+        let y = top + line_h * i as f32;
+        // Only fails when a glyph can't be rasterized; the rest still draws.
+        let _ = shaped.paint(point(px(x), px(y)), px(line_h), TextAlign::Left, None, window, cx);
+    }
+}
+
+/// `measure-text`: each text's (width, height) in px at actual size, laid
+/// out as `paint_label` lays it out. Widths add up each character's
+/// advance, so they can run a touch wider than the shaped line (kerning).
+/// Emoji and East Asian characters, which the UI font lacks and drawing
+/// takes from another font, count as wide as they'll be drawn.
+pub fn measure(texts: &[t::TextMeasure], cx: &App) -> Vec<(f32, f32)> {
+    let system = cx.text_system();
+    texts
+        .iter()
+        .map(|text| {
+            let font = label_font(text.weight, text.mono);
+            let lines: Vec<&str> = text.content.lines().collect();
+            let width = lines
+                .iter()
+                .map(|line| line_width(system, &font, text.size, line))
+                .fold(0., f32::max);
+            let size = if text.size.is_finite() && text.size > 0. { text.size } else { 0. };
+            (width, size * LINE_HEIGHT * lines.len().max(1) as f32)
+        })
+        .collect()
+}
+
+/// How wide one line of text is at `size` in `font`, as `measure-text` says.
+fn line_width(system: &TextSystem, font: &Font, size: f32, line: &str) -> f32 {
+    let size = if size.is_finite() && size > 0. { size } else { 0. };
+    let id = system.resolve_font(font);
+    line.chars()
+        .map(|ch| {
+            let own = system.advance(id, px(size), ch).ok().map(|a| f32::from(a.width));
+            match (wide(ch), own) {
+                (Some(em), own) => own.unwrap_or(0.).max(em * size),
+                (None, Some(own)) => own,
+                // A character the font can't measure: about an average one.
+                (None, None) => size * 0.6,
+            }
+        })
+        .sum()
+}
+
+/// How many ems wide a character drawn from a fallback font is, for the
+/// emoji and East Asian ranges; None for the rest.
+fn wide(ch: char) -> Option<f32> {
+    match u32::from(ch) {
+        // Emoji and pictographs, symbols and dingbats.
+        0x1F300..=0x1FAFF | 0x2600..=0x27BF | 0x2B00..=0x2BFF => Some(1.2),
+        // Hangul Jamo, CJK and kana, Hangul syllables, compatibility forms,
+        // fullwidth forms, and the supplementary ideographs.
+        0x1100..=0x115F
+        | 0x2E80..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x20000..=0x3FFFD => Some(1.),
+        _ => None,
+    }
+}
+
+/// A hotspot placed in px.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spot {
+    pub min: Pt,
+    pub max: Pt,
+    pub radius: f32,
+    pub tooltip: String,
+    /// It does something when clicked (its action isn't empty): highlighted
+    /// and given a pointing hand while hovered. Otherwise only its tooltip shows.
+    pub clickable: bool,
+}
+
+/// Shape `ix`, if it's a hotspot, placed.
+fn spot(scene: &t::VectorScene, frame: &Frame, ix: usize) -> Option<Spot> {
+    let t::VectorShape::Hotspot(h) = scene.shapes.get(ix)? else { return None };
+    let (a, b) = (frame.map((h.x, h.y)), frame.map((h.x + h.w, h.y + h.h)));
+    [a.0, a.1, b.0, b.1].iter().all(|v| v.is_finite()).then(|| Spot {
+        min: (a.0.min(b.0), a.1.min(b.1)),
+        max: (a.0.max(b.0), a.1.max(b.1)),
+        radius: (h.radius * frame.unit).max(0.),
+        tooltip: h.tooltip.clone(),
+        clickable: !h.action.is_empty(),
+    })
+}
+
+/// The topmost hotspot at `p` (px), by its place among the shapes.
+pub fn spot_at(scene: &t::VectorScene, frame: &Frame, p: Pt) -> Option<usize> {
+    (0..scene.shapes.len()).rev().find(|&ix| {
+        spot(scene, frame, ix)
+            .is_some_and(|s| p.0 >= s.min.0 && p.0 <= s.max.0 && p.1 >= s.min.1 && p.1 <= s.max.1)
+    })
+}
+
+fn paint_highlight(spot: &Spot, window: &mut Window) {
+    let r = spot.radius.min((spot.max.0 - spot.min.0).min(spot.max.1 - spot.min.1) / 2.);
+    let outline = rounded_rect(spot.min.0, spot.min.1, spot.max.0, spot.max.1, r);
+    let fill = Piece {
+        ink: Ink::Fill,
+        color: t::Color::Faded(("accent".into(), 0.10)),
+        cmds: outline.clone(),
+    };
+    let stroke = Piece {
+        ink: Ink::Stroke { width: 1.5, dash: None, round: false },
+        color: t::Color::Token("accent".into()),
+        cmds: outline,
+    };
+    for piece in [fill, stroke] {
+        if let Some(path) = piece.to_path() {
+            window.paint_path(path, super::view::resolve_color(&piece.color));
+        }
+    }
+}
+
+/// A hotspot's tooltip: under it, or over it when there's no room below,
+/// and inside the box (the scene's clip would cut it off).
+fn paint_tooltip(spot: &Spot, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    const SIZE: f32 = 12.;
+    const PAD: (f32, f32) = (8., 4.);
+    /// A tooltip shows at most this many lines (`\n` breaks them)…
+    const MAX_LINES: usize = 12;
+    let line_h = SIZE * LINE_HEIGHT;
+    // …and no more than fit in the box (the scene's clip would cut them off);
+    // an ellipsis says some were left out.
+    let fits = ((f32::from(bounds.size.height) - PAD.1 * 2.) / line_h).floor().max(1.) as usize;
+    let room = fits.min(MAX_LINES);
+    let mut lines: Vec<&str> = spot.tooltip.lines().collect();
+    if lines.len() > room {
+        lines.truncate(room - 1);
+        lines.push("…");
+    }
+    let shaped: Vec<_> = lines
+        .into_iter()
+        .map(|line| {
+            let run = TextRun {
+                len: line.len(),
+                font: font(theme::UI_FONT),
+                color: theme::text(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            window.text_system().shape_line(line.to_owned().into(), px(SIZE), &[run], None)
+        })
+        .collect();
+    let widest = shaped.iter().map(|l| f32::from(l.width)).fold(0., f32::max);
+    let (w, h) = (widest + PAD.0 * 2., line_h * shaped.len() as f32 + PAD.1 * 2.);
+    let ((bx, by), (bw, bh)) = box_of(bounds);
+    let below = spot.max.1 + 6.;
+    let y = if below + h <= by + bh { below } else { (spot.min.1 - 6. - h).max(by) };
+    let x = spot.min.0.clamp(bx, (bx + bw - w).max(bx));
+    let rect = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+    window.paint_quad(
+        fill(rect, theme::surface_raised())
+            .corner_radii(px(6.))
+            .border_widths(px(1.))
+            .border_color(theme::border_strong()),
+    );
+    for (i, line) in shaped.iter().enumerate() {
+        let at = point(px(x + PAD.0), px(y + PAD.1 + line_h * i as f32));
+        // As for labels: only a glyph that can't be rasterized fails.
+        let _ = line.paint(at, px(line_h), TextAlign::Left, None, window, cx);
+    }
 }
 
 // ---- Geometry, in px ----------------------------------------------------------------
@@ -331,21 +1089,24 @@ impl Piece {
 /// circle.
 const KAPPA: f32 = 0.552_284_8;
 
-/// The scene's pieces for a box at `origin` of `size` px, in paint order.
-/// Nothing for a scene with no area, and no shape with a coordinate that
-/// isn't a number.
+/// The scene's pieces for a box at `origin` of `size` px, fitted as its
+/// `fit` says, in paint order (text and hotspots are drawn apart). Nothing
+/// for a scene with no area, and no shape with a coordinate that isn't a
+/// number.
+#[cfg(test)]
 pub fn pieces(scene: &t::VectorScene, origin: Pt, size: Pt) -> Vec<Piece> {
-    let ok = |v: f32| v.is_finite() && v > 0.;
-    if !ok(scene.width) || !ok(scene.height) {
-        return Vec::new();
-    }
-    let (sx, sy) = (size.0 / scene.width, size.1 / scene.height);
-    let map = |(x, y): Pt| (origin.0 + x * sx, origin.1 + y * sy);
+    Frame::fit(scene, origin, size).map_or_else(Vec::new, |frame| pieces_in(scene, &frame))
+}
+
+/// The scene's pieces placed by `frame`.
+pub fn pieces_in(scene: &t::VectorScene, frame: &Frame) -> Vec<Piece> {
+    let map = |p: Pt| frame.map(p);
+    let unit = frame.unit;
     let mut out = Vec::new();
     for shape in &scene.shapes {
         let start = out.len();
         match shape {
-            t::VectorShape::Path(path) => push_path(path, map, &mut out),
+            t::VectorShape::Path(path) => push_path(path, map, unit, &mut out),
             t::VectorShape::Rect(rect) => {
                 let (x0, y0) = map((rect.x, rect.y));
                 let (x1, y1) = map((rect.x + rect.w, rect.y + rect.h));
@@ -356,18 +1117,18 @@ pub fn pieces(scene: &t::VectorScene, origin: Pt, size: Pt) -> Vec<Piece> {
                 let (x0, x1) = (x0.min(x1), x0.max(x1));
                 let (y0, y1) = (y0.min(y1), y0.max(y1));
                 // A NaN radius is 0 (`max` drops a NaN).
-                let r = rect.radius.max(0.).min((x1 - x0).min(y1 - y0) / 2.);
-                push_closed(rounded_rect(x0, y0, x1, y1, r), &rect.paint, &mut out);
+                let r = (rect.radius * unit).max(0.).min((x1 - x0).min(y1 - y0) / 2.);
+                push_closed(rounded_rect(x0, y0, x1, y1, r), &rect.paint, unit, &mut out);
             }
             t::VectorShape::Circle(circle) => {
-                if circle.radius > 0. {
-                    push_closed(
-                        ellipse(map((circle.x, circle.y)), circle.radius),
-                        &circle.paint,
-                        &mut out,
-                    );
+                let r = circle.radius * unit;
+                if r > 0. {
+                    let outline = ellipse(map((circle.x, circle.y)), r);
+                    push_closed(outline, &circle.paint, unit, &mut out);
                 }
             }
+            // Drawn apart: text over the shapes, hotspots only when hovered.
+            t::VectorShape::Text(_) | t::VectorShape::Hotspot(_) => {}
         }
         // A NaN would make the whole path fail to build; an infinity, worse.
         if out[start..].iter().any(|p| !p.cmds.iter().all(finite)) {
@@ -386,30 +1147,34 @@ fn finite(cmd: &Cmd) -> bool {
     }
 }
 
-/// The stroke, if it draws one: a color and a width over 0.
-fn stroke_of(paint: &t::VectorPaint) -> Option<(&t::Color, f32)> {
+/// The stroke, if it draws one: a color and a width over 0, in px (`unit`
+/// px to each unit of size).
+fn stroke_of(paint: &t::VectorPaint, unit: f32) -> Option<(&t::Color, f32)> {
     let color = paint.stroke.as_ref()?;
-    (paint.stroke_width > 0. && paint.stroke_width.is_finite())
-        .then_some((color, paint.stroke_width))
+    let width = paint.stroke_width * unit;
+    (width > 0. && width.is_finite()).then_some((color, width))
 }
 
-/// A dash pattern GPUI can draw: both lengths over 0.
-fn dash_of(paint: &t::VectorPaint) -> Option<(f32, f32)> {
-    paint.dash.filter(|&(on, off)| on > 0. && off > 0. && on.is_finite() && off.is_finite())
+/// A dash pattern GPUI can draw, in px: both lengths over 0.
+fn dash_of(paint: &t::VectorPaint, unit: f32) -> Option<(f32, f32)> {
+    paint
+        .dash
+        .map(|(on, off)| (on * unit, off * unit))
+        .filter(|&(on, off)| on > 0. && off > 0. && on.is_finite() && off.is_finite())
 }
 
 /// A closed outline: its fill, then its stroke.
-fn push_closed(cmds: Vec<Cmd>, paint: &t::VectorPaint, out: &mut Vec<Piece>) {
+fn push_closed(cmds: Vec<Cmd>, paint: &t::VectorPaint, unit: f32, out: &mut Vec<Piece>) {
     if let Some(color) = &paint.fill {
         out.push(Piece { ink: Ink::Fill, color: color.clone(), cmds: cmds.clone() });
     }
-    if let Some((color, width)) = stroke_of(paint) {
-        let ink = Ink::Stroke { width, dash: dash_of(paint), round: false };
+    if let Some((color, width)) = stroke_of(paint, unit) {
+        let ink = Ink::Stroke { width, dash: dash_of(paint, unit), round: false };
         out.push(Piece { ink, color: color.clone(), cmds });
     }
 }
 
-fn push_path(path: &t::VectorPath, map: impl Fn(Pt) -> Pt, out: &mut Vec<Piece>) {
+fn push_path(path: &t::VectorPath, map: impl Fn(Pt) -> Pt, unit: f32, out: &mut Vec<Piece>) {
     let mut cmds = vec![Cmd::Move(map(path.start))];
     cmds.extend(path.segments.iter().map(|seg| match *seg {
         t::VectorSegment::LineTo(p) => Cmd::Line(map(p)),
@@ -417,13 +1182,13 @@ fn push_path(path: &t::VectorPath, map: impl Fn(Pt) -> Pt, out: &mut Vec<Piece>)
     }));
     if path.closed {
         cmds.push(Cmd::Close);
-        return push_closed(cmds, &path.paint, out);
+        return push_closed(cmds, &path.paint, unit, out);
     }
-    let Some((color, width)) = stroke_of(&path.paint) else {
+    let Some((color, width)) = stroke_of(&path.paint, unit) else {
         return;
     };
     let head = if path.arrow { arrowhead(&mut cmds, width) } else { None };
-    let dash = dash_of(&path.paint);
+    let dash = dash_of(&path.paint, unit);
     // Dashes get butt ends, so they're as long as asked.
     let ink = Ink::Stroke { width, dash, round: dash.is_none() };
     out.push(Piece { ink, color: color.clone(), cmds });
@@ -531,7 +1296,7 @@ mod tests {
     }
 
     fn scene(shapes: Vec<t::VectorShape>) -> t::VectorScene {
-        t::VectorScene { width: 100., height: 10., shapes }
+        t::VectorScene { width: 100., height: 10., shapes, fit: t::VectorFit::Stretch }
     }
 
     fn line(points: &[Pt], paint: t::VectorPaint) -> t::VectorPath {
@@ -570,7 +1335,12 @@ mod tests {
         let shapes =
             vec![t::VectorShape::Path(line(&[(0., 0.), (1., 1.)], paint(Some("text"), None, 1.)))];
         for (width, height) in [(0., 10.), (10., -1.), (f32::NAN, 10.), (10., f32::INFINITY)] {
-            let s = t::VectorScene { width, height, shapes: shapes.clone() };
+            let s = t::VectorScene {
+                width,
+                height,
+                shapes: shapes.clone(),
+                fit: t::VectorFit::Stretch,
+            };
             assert!(pieces(&s, (0., 0.), (100., 100.)).is_empty());
         }
     }
@@ -651,7 +1421,7 @@ mod tests {
         assert_eq!(pieces[0].ink, Ink::Stroke { width: 1., dash: Some((4., 2.)), round: false });
         // A dash GPUI can't draw strokes solid.
         p.dash = Some((0., 2.));
-        assert_eq!(dash_of(&p), None);
+        assert_eq!(dash_of(&p, 1.), None);
     }
 
     #[test]
@@ -819,5 +1589,177 @@ mod tests {
         let pieces = pieces(&s, (0., 0.), (200., 50.));
         assert_eq!(pieces.len(), 6);
         assert!(pieces.iter().all(|p| p.to_path().is_some()));
+    }
+
+    fn contain(width: f32, height: f32, shapes: Vec<t::VectorShape>) -> t::VectorScene {
+        t::VectorScene { width, height, shapes, fit: t::VectorFit::Contain }
+    }
+
+    #[test]
+    fn a_contained_scene_scales_evenly_and_is_centred() {
+        let s = contain(100., 50., Vec::new());
+        // A box twice as wide as the scene's shape: fitted to its height.
+        let f = Frame::fit(&s, (10., 20.), (400., 100.)).unwrap();
+        assert_eq!((f.sx, f.sy, f.unit), (2., 2., 2.));
+        assert_eq!(f.origin, (10. + (400. - 200.) / 2., 20.));
+        // Strokes and radii scale with it.
+        let rect = t::VectorShape::Rect(t::VectorRect {
+            x: 0.,
+            y: 0.,
+            w: 100.,
+            h: 50.,
+            radius: 4.,
+            paint: paint(Some("border"), None, 1.5),
+        });
+        let pieces = pieces(&contain(100., 50., vec![rect]), (0., 0.), (200., 100.));
+        assert_eq!(pieces[0].ink, Ink::Stroke { width: 3., dash: None, round: false });
+        assert_eq!(pieces[0].cmds[0], Cmd::Move((8., 0.)));
+    }
+
+    #[test]
+    fn zooming_keeps_the_point_under_the_pointer_still() {
+        let s = contain(100., 100., Vec::new());
+        let fitted = Frame::fit(&s, (0., 0.), (100., 100.)).unwrap();
+        let at = (30., 70.);
+        let before = View::default();
+        let after = before.zoom_at(2., at, fitted.origin);
+        assert_eq!(after.zoom, 2.);
+        // The scene point under the pointer maps to the same px either way.
+        let q = (30., 70.);
+        let p = fitted.viewed(after).map(q);
+        assert!(near(p, at), "{p:?}");
+        // Sizes scale with zoom in a contained scene, but not a stretched one.
+        assert_eq!(fitted.viewed(after).unit, 2.);
+        let stretched = Frame::fit(&scene(Vec::new()), (0., 0.), (100., 10.)).unwrap();
+        assert_eq!(stretched.viewed(after).unit, 1.);
+        // Held between the limits, and a factor that isn't one is ignored.
+        assert_eq!(before.zoom_at(100., at, (0., 0.)).zoom, MAX_ZOOM);
+        assert_eq!(before.zoom_at(f32::NAN, at, (0., 0.)), before);
+        assert_eq!(before.pan_by((f32::INFINITY, 0.)), before);
+    }
+
+    #[test]
+    fn keys_move_about_a_painted_scene() {
+        let painted = Painted::default();
+        // Not painted yet: nothing to move.
+        assert!(!painted.apply(t::VectorZoomOp::ZoomIn));
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(200.), px(100.)));
+        let s = contain(200., 100., Vec::new());
+        painted.placed.set(Some((bounds, Frame::fit(&s, (0., 0.), (200., 100.)).unwrap())));
+        assert!(painted.apply(t::VectorZoomOp::ZoomIn));
+        assert_eq!(painted.view.get().zoom, ZOOM_STEP);
+        assert!(painted.apply(t::VectorZoomOp::PanLeft));
+        assert!(painted.apply(t::VectorZoomOp::Fit));
+        assert_eq!(painted.view.get(), View::default());
+        assert!(!painted.apply(t::VectorZoomOp::Fit));
+    }
+
+    #[test]
+    fn hotspots_are_hit_topmost_first_and_draw_no_pieces() {
+        let spot = |x: f32, action: &str| {
+            t::VectorShape::Hotspot(t::VectorHotspot {
+                x,
+                y: 0.,
+                w: 50.,
+                h: 50.,
+                radius: 4.,
+                action: action.into(),
+                tooltip: String::new(),
+            })
+        };
+        let s = contain(100., 50., vec![spot(0., "a"), spot(25., "b")]);
+        let f = Frame::fit(&s, (0., 0.), (200., 100.)).unwrap();
+        // (60, 50) px is (30, 25) in the scene: in both, and "b" is on top.
+        assert_eq!(spot_at(&s, &f, (60., 50.)), Some(1));
+        assert_eq!(spot_at(&s, &f, (20., 50.)), Some(0));
+        assert_eq!(spot_at(&s, &f, (190., 50.)), None);
+        assert!(pieces(&s, (0., 0.), (200., 100.)).is_empty());
+    }
+
+    #[test]
+    fn labels_scale_with_a_contained_scene_and_skip_what_is_unreadable() {
+        let text = |size: f32, content: &str| {
+            t::VectorShape::Text(t::VectorText {
+                x: 50.,
+                y: 10.,
+                content: content.into(),
+                size,
+                color: t::Color::Token("text".into()),
+                weight: t::Weight::Normal,
+                mono: false,
+                align: t::VectorAlign::Center,
+            })
+        };
+        let s = contain(100., 20., vec![text(12., "a\nb"), text(12., "  "), text(1., "tiny")]);
+        // Each character 6 units wide, whatever its size.
+        // The text shapes' lines, each 6 units a character, whatever its size.
+        let rooms = [vec![6., 6.], vec![12.], vec![24.]];
+        let labels = labels_in(&s, &Frame::fit(&s, (0., 0.), (50., 10.)).unwrap(), &rooms);
+        // Half size: 6 px, at the scene's (50, 10) halved.
+        assert_eq!(labels.len(), 1);
+        assert!((labels[0].size - 6.).abs() < 6. * 0.03, "{}", labels[0].size);
+        assert_eq!(labels[0].at, (25., 5.));
+        assert_eq!(labels[0].lines, vec![SharedString::from("a"), SharedString::from("b")]);
+        // Room scales with the scene: one character, half size.
+        assert_eq!(labels[0].room, vec![3., 3.]);
+    }
+
+    #[test]
+    fn a_scene_is_new_when_its_fit_or_text_changes() {
+        let mut scenes = Scenes::default();
+        let text = t::VectorShape::Text(t::VectorText {
+            x: 0.,
+            y: 0.,
+            content: "a".into(),
+            size: 12.,
+            color: t::Color::Token("text".into()),
+            weight: t::Weight::Normal,
+            mono: false,
+            align: t::VectorAlign::Start,
+        });
+        let s = scene(vec![text]);
+        assert!(scenes.set("d", s.clone()));
+        assert!(!scenes.set("d", s.clone()));
+        assert!(scenes.set("d", t::VectorScene { fit: t::VectorFit::Contain, ..s.clone() }));
+        let mut other = s;
+        if let t::VectorShape::Text(t) = &mut other.shapes[0] {
+            t.content = "b".into();
+        }
+        assert!(scenes.set("d", other));
+    }
+
+    #[test]
+    fn text_sizes_land_on_steps_and_stop_growing() {
+        assert_eq!(text_px(1.), None);
+        assert_eq!(text_px(f32::NAN), None);
+        assert_eq!(text_px(16.), Some(16.));
+        // Near sizes share a step; a far one doesn't.
+        assert_eq!(text_px(12.8), text_px(12.9));
+        assert_ne!(text_px(13.), text_px(14.));
+        assert!(text_px(1e6).unwrap() <= MAX_TEXT * 1.001);
+    }
+
+    #[test]
+    fn a_line_too_wide_shrinks_onto_a_lower_step() {
+        // Fits (or nearly): left as it is.
+        assert_eq!(fit_size(12., 100., 100.), None);
+        assert_eq!(fit_size(12., 100., 100.4), None);
+        // 8% too wide: below 12 / 1.08, on a step, and on the same step for
+        // nearby sizes (zooming meets few sizes).
+        let fitted = fit_size(12., 100., 108.).unwrap();
+        assert!(fitted <= 12. / 1.08, "{fitted}");
+        assert_eq!(text_px(fitted), Some(fitted));
+        assert_eq!(fit_size(12., 100., 108.), fit_size(12., 100., 108.3));
+        // Nonsense in: nothing.
+        assert_eq!(fit_size(12., 0., 50.), None);
+        assert_eq!(fit_size(f32::NAN, 10., 50.), None);
+    }
+
+    #[test]
+    fn emoji_and_cjk_count_wide() {
+        assert_eq!(wide('🚀'), Some(1.2));
+        assert_eq!(wide('漢'), Some(1.));
+        assert_eq!(wide('a'), None);
+        assert_eq!(wide('é'), None);
     }
 }

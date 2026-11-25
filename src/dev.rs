@@ -25,13 +25,21 @@
 //!   counted from the restart (see `ONE_SHOT_HOOKS` in `handoff.rs`)
 //! - `HAL_EXIT_AFTER="20"`             quit after N seconds
 //! - `HAL_FRAMES_TEST_AT="25"`         act as if the window had stopped drawing then: the
-//!   frame watchdog (`frames`) saves its report and restarts drawing
+//!   frame watchdog (`frames`) makes a new display link and saves its report.
+//!   `HAL_FRAMES_TEST_MISSES="2"` counts that many probes as missed (default 1:
+//!   the new link then works); with 2 the app restarts in place
 //! - `HAL_STALL_AT="25"`               block the main thread for 10 seconds then, as a
 //!   frozen app would: the stall watchdog (`stall`) saves a sample of it
+//! - `HAL_BACKGROUND=1`                open the window behind every other window, without
+//!   taking the keyboard or coming forward: the way to run a test instance.
+//!   `hal screenshot` still draws it, and `hal ui`/`click`/`keys`/`mouse` drive
+//!   it, but a covered window gets no frames of its own (add `HAL_PUMP_FRAMES=1`
+//!   for what moves)
 //! - `HAL_FLOAT=1`                     open the window in the screen's bottom right corner,
 //!   floating above other apps' windows without taking the keyboard: a test
 //!   instance keeps drawing (a covered window draws nothing) while the user
-//!   goes on typing elsewhere, for measuring frames
+//!   goes on typing elsewhere, for measuring frames. It sits over the user's
+//!   work, so only with their say-so
 //! - `HAL_PUMP_FRAMES=1`               before a screenshot (`hal screenshot`), play out what's
 //!   moving (motion, anything that asked for the next frame) as the display would, a
 //!   frame every 8 ms, and log how long each draw took: for measuring a window that
@@ -88,6 +96,28 @@ pub fn float() -> bool {
     std::env::var_os("HAL_FLOAT").is_some_and(|v| v == "1")
 }
 
+/// `HAL_BACKGROUND`: the window opens behind everything, out of the way.
+pub fn background() -> bool {
+    std::env::var_os("HAL_BACKGROUND").is_some_and(|v| v == "1")
+}
+
+/// `HAL_BACKGROUND`: send the window behind every other window, without
+/// activating the app.
+fn background_window(window: WindowHandle<Root>, cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    if let Err(err) = window.update(cx, |_, window, _| {
+        if let Some(ns_window) =
+            crate::ui::backdrop::container(window).and_then(|(_, view)| view.window())
+        {
+            ns_window.orderBack(None);
+        }
+    }) {
+        log!("[dev] HAL_BACKGROUND: couldn't send the window back: {err}");
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, cx);
+}
+
 /// `HAL_FLOAT`: raise the window above other apps' windows (AppKit's
 /// floating level) without activating the app.
 fn float_window(window: WindowHandle<Root>, cx: &mut App) {
@@ -130,6 +160,8 @@ fn with_active(
 pub fn install(window: WindowHandle<Root>, cx: &mut App) {
     if float() {
         float_window(window, cx);
+    } else if background() {
+        background_window(window, cx);
     }
     if let Ok(model) = std::env::var("HAL_MODEL") {
         with_active(cx, |t, cx| t.set_model(Some(model), cx));
@@ -288,7 +320,13 @@ fn run_step(step: Step, window: WindowHandle<Root>, cx: &mut AsyncApp) {
         Step::Exit => cx.update(|cx| cx.quit()),
         // On the main thread, on purpose: what the watchdog is for.
         Step::Stall => std::thread::sleep(Duration::from_secs(10)),
-        Step::FramesTest => cx.update(|cx| crate::frames::test(window.into(), cx)),
+        Step::FramesTest => {
+            let misses = std::env::var("HAL_FRAMES_TEST_MISSES")
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(1);
+            cx.update(|cx| crate::frames::test(window.into(), misses, cx));
+        }
     }
 }
 

@@ -780,9 +780,15 @@ pub trait Styled: Sized {
     fn scroll_y(self) -> Self {
         self.with(Style::ScrollY)
     }
-    /// Scroll horizontally. The element needs an `id`.
+    /// Scroll horizontally, a vertical wheel included (a tab strip). The
+    /// element needs an `id`.
     fn scroll_x(self) -> Self {
         self.with(Style::ScrollX)
+    }
+    /// Scroll horizontally only: a vertical wheel over it scrolls what's
+    /// around it (a wide block in a scrolling page). The element needs an `id`.
+    fn scroll_x_only(self) -> Self {
+        self.with(Style::ScrollXOnly)
     }
 
     // Look
@@ -949,5 +955,15 @@ pub trait Styled: Sized {
     /// For [`image`]: fill the box, cropping rather than letterboxing.
     fn object_cover(self) -> Self {
         self.with(Style::ObjectCover)
+    }
+    /// Keep the box `ratio` wide for each unit tall, its height following
+    /// its width.
+    fn aspect_ratio(self, ratio: f32) -> Self {
+        self.with(Style::AspectRatio(ratio))
+    }
+    /// For an [`image`] showing a vector scene: let the user pan and zoom
+    /// it (see [`crate::host::vector_zoom`] for keys).
+    fn pan_zoom(self) -> Self {
+        self.with(Style::PanZoom)
     }
 }

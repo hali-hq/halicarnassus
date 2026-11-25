@@ -102,7 +102,9 @@ fn main() {
         let (bounds, display_id, focus) = match restored {
             Some(w) => (w.bounds, w.display, w.active),
             // A test window out of the way, that leaves the keyboard alone.
-            None if dev::float() => (WindowBounds::Windowed(corner_bounds(cx)), None, false),
+            None if dev::float() || dev::background() => {
+                (WindowBounds::Windowed(corner_bounds(cx)), None, false)
+            }
             None => (
                 WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(840.)), cx)),
                 None,

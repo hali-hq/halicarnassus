@@ -844,7 +844,7 @@ mod tests {
     impl gpui::Render for Harness {
         fn render(&mut self, window: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
             let mut sel = crate::ui::selection::SelCtx::new(self.state.clone(), 1);
-            let md = super::super::render("md", &self.doc, &mut sel, None, window);
+            let md = super::super::render("md", &self.doc, &mut sel, None, None, window);
             div()
                 .size_full()
                 .overflow_hidden()

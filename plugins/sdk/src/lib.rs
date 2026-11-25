@@ -279,6 +279,7 @@ pub fn manifest(id: &str, name: &str) -> ManifestBuilder {
         skills: Vec::new(),
         app_wide: false,
         keys: Vec::new(),
+        fences: Vec::new(),
     })
 }
 
@@ -432,6 +433,13 @@ impl ManifestBuilder {
             description: description.into(),
             body: body.into(),
         });
+        self
+    }
+    /// Draw fenced code blocks in `language` (```` ```mermaid ````) wherever
+    /// markdown shows them: `panel` is mounted in the block's place with the
+    /// props `{"lang", "source"}`, once the block is closed.
+    pub fn fence(mut self, language: &str, panel: &str) -> Self {
+        self.0.fences.push(FenceInfo { language: language.into(), panel: panel.into() });
         self
     }
     /// For a plugin in a project's `.halicarnassus/plugins/`: work in every

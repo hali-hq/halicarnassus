@@ -170,6 +170,8 @@ pub enum Icon {
     CircleHalf,
     CircleCheck,
     CircleX,
+    /// Arrows out to two corners: show something bigger (a diagram).
+    Maximize,
 }
 
 impl Icon {
@@ -225,6 +227,7 @@ impl Icon {
             Icon::CircleHalf => "circle-half",
             Icon::CircleCheck => "circle-check",
             Icon::CircleX => "circle-x",
+            Icon::Maximize => "maximize",
         }
     }
 
@@ -348,6 +351,7 @@ impl Icon {
                 r#"<circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/>"#
             }
             Icon::CircleX => r#"<circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/>"#,
+            Icon::Maximize => r#"<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>"#,
             Icon::Glow => {
                 r#"<defs><radialGradient id="g"><stop offset="0" stop-opacity="1"/><stop offset=".2" stop-opacity=".82"/><stop offset=".4" stop-opacity=".5"/><stop offset=".6" stop-opacity=".22"/><stop offset=".8" stop-opacity=".06"/><stop offset="1" stop-opacity="0"/></radialGradient></defs><circle cx="12" cy="12" r="12" fill="url(#g)" stroke="none"/>"#
             }
@@ -367,7 +371,7 @@ impl Icon {
         Icon::ALL.iter().copied().find(|i| i.name() == name)
     }
 
-    const ALL: [Icon; 50] = [
+    const ALL: [Icon; 51] = [
         Icon::Plus,
         Icon::ArrowUp,
         Icon::Stop,
@@ -418,6 +422,7 @@ impl Icon {
         Icon::CircleHalf,
         Icon::CircleCheck,
         Icon::CircleX,
+        Icon::Maximize,
     ];
 }
 
