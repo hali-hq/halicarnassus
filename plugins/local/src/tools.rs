@@ -14,13 +14,36 @@ use crate::json::{count, object, string};
 /// A tool call as the model made it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Call {
-    ReadFile { path: String, offset: u64 },
-    Search { query: String, path: Option<String> },
-    ReadThread { id: String, last: u32 },
-    Tasks { project: Option<String>, id: Option<String> },
-    CreateTask { project: Option<String>, title: String, description: String },
-    SendToThread { id: String, text: String },
-    Escalate { reason: String },
+    ReadFile {
+        path: String,
+        offset: u64,
+    },
+    Search {
+        query: String,
+        path: Option<String>,
+    },
+    ReadThread {
+        id: String,
+        last: u32,
+    },
+    Tasks {
+        project: Option<String>,
+        id: Option<String>,
+    },
+    /// `files`: paths to attach to its first comment (`--file`).
+    CreateTask {
+        project: Option<String>,
+        title: String,
+        description: String,
+        files: Vec<String>,
+    },
+    SendToThread {
+        id: String,
+        text: String,
+    },
+    Escalate {
+        reason: String,
+    },
 }
 
 pub const ESCALATE: &str = "escalate";
@@ -42,6 +65,18 @@ impl Call {
             })
         };
         let need = |key: &str| text(key).ok_or_else(|| format!("{name} needs `{key}`."));
+        // A list of strings, or one string (a small model may send either).
+        let list = |key: &str| -> Vec<String> {
+            match args.get(key) {
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                _ => text(key).into_iter().collect(),
+            }
+        };
         let number = |key: &str| {
             args.get(key).and_then(|v| match v {
                 Value::Number(n) => Some(*n),
@@ -64,6 +99,7 @@ impl Call {
                 project: text("project"),
                 title: need("title")?,
                 description: text("description").unwrap_or_default(),
+                files: list("files"),
             },
             "send_to_thread" => Call::SendToThread { id: need("id")?, text: need("text")? },
             ESCALATE => Call::Escalate {
@@ -100,6 +136,8 @@ pub enum Job {
         dir: String,
         title: String,
         description: String,
+        /// Absolute paths, attached with `--file`.
+        files: Vec<String>,
     },
     Send {
         thread: String,
@@ -121,11 +159,15 @@ impl Job {
         let words: Vec<&str> = match self {
             Job::Tasks { id: None, .. } => vec!["call", "tasks", "list"],
             Job::Tasks { id: Some(id), .. } => vec!["call", "tasks", "show", id],
-            Job::CreateTask { title, description, .. } if description.is_empty() => {
-                vec!["call", "tasks", "create", title]
-            }
-            Job::CreateTask { title, description, .. } => {
-                vec!["call", "tasks", "create", title, "--description", description]
+            Job::CreateTask { title, description, files, .. } => {
+                let mut words = vec!["call", "tasks", "create", title];
+                if !description.is_empty() {
+                    words.extend(["--description", description]);
+                }
+                for file in files {
+                    words.extend(["--file", file]);
+                }
+                words
             }
             _ => return None,
         };
@@ -176,6 +218,7 @@ fn shell_word(word: &str) -> String {
 /// The tools, as the request's `tools`.
 pub fn definitions() -> Value {
     let s = || object([("type", string("string"))]);
+    let strings = || object([("type", string("array")), ("items", s())]);
     let n = || object([("type", string("integer"))]);
     let tool = |name: &str, description: &str, props: Vec<(&str, Value)>, required: &[&str]| {
         let props = Value::Object(props.into_iter().map(|(k, v)| (k.to_owned(), v)).collect());
@@ -226,8 +269,9 @@ pub fn definitions() -> Value {
         ),
         tool(
             "create_task",
-            "File a task in a project's tracker (the user approves first).",
-            vec![("project", s()), ("title", s()), ("description", s())],
+            "File a task in a project's tracker (the user approves first). `files`: paths to \
+             attach to it (screenshots, logs).",
+            vec![("project", s()), ("title", s()), ("description", s()), ("files", strings())],
             &["project", "title"],
         ),
         tool(
@@ -262,8 +306,24 @@ mod tests {
         );
         assert_eq!(
             Call::parse("create_task", r#"{"project":" ","title":"T"}"#),
-            Ok(Call::CreateTask { project: None, title: "T".into(), description: String::new() })
+            Ok(Call::CreateTask {
+                project: None,
+                title: "T".into(),
+                description: String::new(),
+                files: Vec::new()
+            })
         );
+        assert_eq!(
+            Call::parse("create_task", r#"{"project":"app","title":"T","files":["/a.png"," "]}"#),
+            Ok(Call::CreateTask {
+                project: Some("app".into()),
+                title: "T".into(),
+                description: String::new(),
+                files: vec!["/a.png".into()]
+            })
+        );
+        let one = Call::parse("create_task", r#"{"title":"T","files":"/a.png"}"#);
+        assert!(matches!(one, Ok(Call::CreateTask { files, .. }) if files == ["/a.png"]));
         assert!(Call::parse("send_to_thread", r#"{"id":"x"}"#).unwrap_err().contains("`text`"));
         assert!(Call::parse("rm", "{}").is_err());
         assert!(Call::parse("read_file", "{nope").is_err());
@@ -275,6 +335,7 @@ mod tests {
             dir: "/p/my app".into(),
             title: "Fix it".into(),
             description: "It's broken".into(),
+            files: Vec::new(),
         };
         let (name, input) = job.display();
         assert_eq!(name, "Bash");
@@ -285,6 +346,16 @@ mod tests {
             )
         );
         assert!(job.acts());
+        let with_files = Job::CreateTask {
+            dir: "/p".into(),
+            title: "Shot".into(),
+            description: String::new(),
+            files: vec!["/tmp/Screen Shot.png".into()],
+        };
+        assert_eq!(
+            with_files.display().1.get("command").and_then(Value::as_str),
+            Some("cd /p && hal call tasks create Shot --file '/tmp/Screen Shot.png'")
+        );
         let send = Job::Send { thread: "t1".into(), text: "hi".into() };
         assert_eq!(send.display().0, "mcp__hal__hal");
         assert!(!Job::Read { path: "/a".into(), offset: 0 }.acts());
