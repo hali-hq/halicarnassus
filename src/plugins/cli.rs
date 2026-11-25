@@ -1142,9 +1142,7 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
         let described: Vec<String> = asks
             .iter()
             .map(|c| match grantee.as_ref().and_then(|g| crate::processes::is_allowed(g, c, cx)) {
-                _ if c == crate::processes::grants::THREADS
-                    && crate::processes::grants::active_is_trusted_builtin(id, cx) =>
-                {
+                _ if crate::processes::grants::active_builtin_has(id, c, cx) => {
                     format!("{c} (built-in: always allowed)")
                 }
                 Some(true) => format!("{c} (allowed)"),

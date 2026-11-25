@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795632918,
+      "by": "Paulius Imbrasas",
+      "text": "Built-ins (and the user's copies) now have every capability the shipped built-in's manifest declares, without a card; a capability added only in a copy is still asked for. While `hal` drives the UI they still lose those rights (unchanged rule). `hal status` says \"built-in: always allowed\" for them. src/processes/grants.rs, src/plugins/cli.rs; branch worktree-fix-built-in-browser-pane.",
+      "thread": "Fix built-in browser pane"
+    }
+  ],
   "created": 1795625688,
   "description": "On a new data dir (a test instance with `HAL_DATA_DIR`), built-in plugins put up permission cards as soon as they load: `hal.changes` asks to use “process” and `hal.viewer` asks for “read-files”. Built-ins ship with the app, so they shouldn't need the user's say-so (or should be granted up front). The cards also cover the window, so screenshots of test instances come out dimmed behind them, and `hal keys` can't answer them (\"An approval card is waiting…\").\n\nSeen 2026-11-25 while testing the focused-pane glow. Log lines: `[processes] asking the user whether hal.changes (builtin:changes) may use “process”` and the same for `hal.viewer` with `read-files`. Workaround for now: `hal grant hal.changes process`, `hal grant hal.viewer read-files`.\n\nThe project-plugins card (\"Load plugins from …?\") on a thread whose project has `.halicarnassus/plugins` is expected; it's only the built-ins' cards that look wrong.",
   "id": "T-3s5p",
@@ -8,7 +15,7 @@
   ],
   "priority": 3,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Built-in plugins ask for permissions on a fresh data dir",
-  "updated": 1795625688
+  "updated": 1795632918
 }
