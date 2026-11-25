@@ -780,9 +780,15 @@ pub trait Styled: Sized {
     fn scroll_y(self) -> Self {
         self.with(Style::ScrollY)
     }
-    /// Scroll horizontally. The element needs an `id`.
+    /// Scroll horizontally, a vertical wheel included (a tab strip). The
+    /// element needs an `id`.
     fn scroll_x(self) -> Self {
         self.with(Style::ScrollX)
+    }
+    /// Scroll horizontally only: a vertical wheel over it scrolls what's
+    /// around it (a wide block in a scrolling page). The element needs an `id`.
+    fn scroll_x_only(self) -> Self {
+        self.with(Style::ScrollXOnly)
     }
 
     // Look

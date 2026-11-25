@@ -98,6 +98,8 @@ interface types {
         overflow-hidden,
         /// Scrolls vertically (the node needs an `id`).
         scroll-y,
+        /// Scrolls sideways (the node needs an `id`). A vertical wheel over
+        /// it scrolls it sideways too, as a tab strip wants.
         scroll-x,
         // Look
         bg(color),
@@ -135,6 +137,9 @@ interface types {
         /// its width (`w-full` and a `max-w`, say, for a picture that
         /// shrinks with its pane).
         aspect-ratio(f32),
+        /// Scrolls sideways only (the node needs an `id`): a vertical wheel
+        /// over it scrolls what's around it, as a wide block in a page wants.
+        scroll-x-only,
         /// On an `image` showing a vector scene: the user can move about it.
         /// Scrolling or dragging pans, a pinch or ⌘-scroll zooms around the
         /// pointer, a double-click fits it again; `vector-zoom` does the same

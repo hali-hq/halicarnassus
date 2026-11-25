@@ -968,12 +968,20 @@ fn paint_highlight(spot: &Spot, window: &mut Window) {
 fn paint_tooltip(spot: &Spot, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
     const SIZE: f32 = 12.;
     const PAD: (f32, f32) = (8., 4.);
-    /// A tooltip shows at most this many lines (`\n` breaks them).
+    /// A tooltip shows at most this many lines (`\n` breaks them)…
     const MAX_LINES: usize = 12;
-    let shaped: Vec<_> = spot
-        .tooltip
-        .lines()
-        .take(MAX_LINES)
+    let line_h = SIZE * LINE_HEIGHT;
+    // …and no more than fit in the box (the scene's clip would cut them off);
+    // an ellipsis says some were left out.
+    let fits = ((f32::from(bounds.size.height) - PAD.1 * 2.) / line_h).floor().max(1.) as usize;
+    let room = fits.min(MAX_LINES);
+    let mut lines: Vec<&str> = spot.tooltip.lines().collect();
+    if lines.len() > room {
+        lines.truncate(room - 1);
+        lines.push("…");
+    }
+    let shaped: Vec<_> = lines
+        .into_iter()
         .map(|line| {
             let run = TextRun {
                 len: line.len(),
@@ -986,7 +994,6 @@ fn paint_tooltip(spot: &Spot, bounds: Bounds<Pixels>, window: &mut Window, cx: &
             window.text_system().shape_line(line.to_owned().into(), px(SIZE), &[run], None)
         })
         .collect();
-    let line_h = SIZE * LINE_HEIGHT;
     let widest = shaped.iter().map(|l| f32::from(l.width)).fold(0., f32::max);
     let (w, h) = (widest + PAD.0 * 2., line_h * shaped.len() as f32 + PAD.1 * 2.);
     let ((bx, by), (bw, bh)) = box_of(bounds);

@@ -1107,7 +1107,9 @@ impl PluginView {
             el = el.relative();
         }
         let mut el = apply_styles(el, styles);
-        let scrolls = styles.iter().any(|s| matches!(s, t::Style::ScrollY | t::Style::ScrollX));
+        let scrolls = styles
+            .iter()
+            .any(|s| matches!(s, t::Style::ScrollY | t::Style::ScrollX | t::Style::ScrollXOnly));
         if scrolls && let Some(id) = &node.id {
             let scroll = match self.scrolls.get_mut(id) {
                 Some(scroll) => scroll,
@@ -1146,15 +1148,11 @@ impl PluginView {
         for style in styles {
             match style {
                 t::Style::ScrollY => el = el.overflow_y_scroll(),
-                t::Style::ScrollX => {
-                    el = el.overflow_x_scroll();
-                    // Only sideways: without this GPUI turns a vertical wheel
-                    // over it into a sideways scroll, so scrolling the page
-                    // past it would slide it (as code blocks found).
-                    if !styles.iter().any(|s| matches!(s, t::Style::ScrollY)) {
-                        el = el.restrict_scroll_to_axis();
-                    }
-                }
+                t::Style::ScrollX => el = el.overflow_x_scroll(),
+                // Without the restriction GPUI turns a vertical wheel over it
+                // into a sideways scroll, so scrolling the page past it would
+                // slide it (as code blocks found).
+                t::Style::ScrollXOnly => el = el.overflow_x_scroll().restrict_scroll_to_axis(),
                 t::Style::WindowDrag => {
                     el = el.on_mouse_down(MouseButton::Left, |event, window, _| {
                         if event.click_count == 2 {
@@ -2908,6 +2906,7 @@ fn apply_styles<E: Styled>(mut e: E, styles: &[t::Style]) -> E {
             // that isn't a positive number is left out.
             S::ScrollY
             | S::ScrollX
+            | S::ScrollXOnly
             | S::WindowDrag
             | S::ObjectCover
             | S::PanZoom

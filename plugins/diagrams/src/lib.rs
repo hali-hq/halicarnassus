@@ -45,6 +45,8 @@ const MAX_INLINE_HEIGHT: f32 = 800.;
 const MIN_INLINE_SCALE: f32 = 0.75;
 /// Space around an inline drawing.
 const INLINE_PAD: f32 = 12.;
+/// A block's frame (`block`).
+const BORDER: f32 = 1.;
 
 /// The window's keys: (name, title, defaults).
 const KEYS: [(&str, &str, &[&str]); 8] = [
@@ -159,7 +161,8 @@ impl Diagrams {
             Ok(d) => {
                 let (w, h) = (d.scene.width.max(1.), d.scene.height.max(1.));
                 let picture = vector(&scene_name(key, false), &d.scene);
-                let room = view.width - INLINE_PAD * 2.;
+                // Inside the block's frame and padding.
+                let room = view.width - (INLINE_PAD + BORDER) * 2.;
                 if room <= 0. {
                     // Not laid out yet: as wide as the message, at most actual size.
                     let max_w = w.min(w * MAX_INLINE_HEIGHT / h);
@@ -175,7 +178,7 @@ impl Diagrams {
                         div()
                             .id(format!("wide-{key:016x}"))
                             .w_full()
-                            .scroll_x()
+                            .scroll_x_only()
                             .child(div().p(INLINE_PAD).flex_row().child(picture))
                     }
                 }
@@ -375,7 +378,7 @@ fn block() -> El {
         .w_full()
         .flex_col()
         .rounded(8.)
-        .border(1.)
+        .border(BORDER)
         .border_color("border")
         .bg("code-bg")
         .overflow_hidden()
@@ -427,7 +430,7 @@ fn not_drawn(source: &str, why: &str) -> El {
                 .text_size(12.5)
                 .line_height(1.5)
                 .text_color("text")
-                .scroll_x()
+                .scroll_x_only()
                 .id("source")
                 .child(sel_text(source.to_owned()).nowrap()),
         )
