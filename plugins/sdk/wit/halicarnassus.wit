@@ -2876,12 +2876,14 @@ interface host {
     /// IBM Plex Sans and IBM Plex Mono, and loads ".SF NS Mono" (SF Mono).
     /// For everyone; the Themes panel sets it (Settings → Appearance → Fonts).
     set-fonts: func(ui: string, mono: string);
-    /// How big text is, as the size in px of the app's usual 13 px text:
-    /// every text size (yours included) scales by `px` / 13, from 9 to 24.
+    /// How big text is, in px, each from 9 to 24. `ui`: the size of the
+    /// app's usual 13 px text; every text size (yours included) scales by
+    /// `ui` / 13. `mono`: code's, against its usual 12.5 px; code blocks, file
+    /// views, and text you size in a `mono` node, scale by `mono` / 12.5.
     /// Spacing, icons and terminals (which have their own size) stay as they
     /// are. For everyone; the Themes panel sets it (Settings → Appearance →
-    /// Fonts → Text size).
-    set-text-size: func(px: f32);
+    /// Fonts).
+    set-text-size: func(ui: f32, mono: f32);
     /// Close a file you're done with. Until then the host keeps watching
     /// it for growth (a thread per open file), so close what isn't shown.
     file-close: func(handle: u32);

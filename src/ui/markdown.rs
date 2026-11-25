@@ -837,7 +837,7 @@ fn render_code(lang: Option<&str>, text: &SharedString, ctx: &mut Ctx<'_>) -> An
                 .px_3()
                 .py_2()
                 .font_family(fonts::mono())
-                .text_size(fonts::scaled(12.5))
+                .text_size(fonts::scaled_mono(12.5))
                 .line_height(relative(1.5))
                 .text_color(theme::text())
                 // `flex_none` sizes the text to its longest line, so the scroll

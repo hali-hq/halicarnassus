@@ -2922,6 +2922,9 @@ pub(super) fn font_weight(w: t::Weight) -> FontWeight {
 
 fn apply_styles<E: Styled>(mut e: E, styles: &[t::Style]) -> E {
     use t::Style as S;
+    // Code text (sized and set in mono on one node: diffs, hashes) follows
+    // the code text size.
+    let mono = styles.iter().any(|s| matches!(s, S::Mono));
     for style in styles {
         e = match style {
             S::FlexRow => e.flex().flex_row(),
@@ -3038,6 +3041,7 @@ fn apply_styles<E: Styled>(mut e: E, styles: &[t::Style]) -> E {
             S::Shadow => e.shadow_lg(),
             S::Opacity(o) => e.opacity(*o),
             S::TextColor(c) => e.text_color(resolve_color(c)),
+            S::TextSize(v) if mono => e.text_size(fonts::scaled_mono(*v)),
             S::TextSize(v) => e.text_size(fonts::scaled(*v)),
             S::FontWeight(w) => e.font_weight(font_weight(*w)),
             S::Mono => e.font_family(fonts::mono()),
