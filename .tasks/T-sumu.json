@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795575849,
+      "by": "Paulius Imbrasas",
+      "text": "Plugin workers landed on main (merge da754b6, branch worktree-plugin-workers). Web Worker-style, as the user chose: host `worker-post(name, msg)` / `worker-stop` / `worker-emit`, export `worker`, host events `worker-message` / `worker-error` (all additive; SDK `Worker` trait + `export_plugin!(P, worker: W)`). A worker is a second instance of the plugin's component on its own thread, linked with only app-state-free host functions (log, time, home-dir, read-file(-range), read-folder, process, process-read, capability, worker-emit); everything else traps. Capabilities are snapshotted at each post. Workers stop with their instance (reload, unload, quit) or on disable; 60 s per-message budget; deliveries ≤4 ms a frame with emit backpressure. Tasks now reads .tasks/ in a worker for background reloads: release, 218 issues, main-thread time per reload 17 ms → 2 ms cold, 6–9 ms → 1–2 ms warm. Code: src/plugins/worker.rs, plugins/sdk/src/worker.rs, .halicarnassus/plugins/tasks/src/scan.rs. Reviewed by an independent agent (two rounds, clean).",
+      "thread": "T-sumu: plugin workers"
+    }
+  ],
   "created": 1795388724,
   "description": "Plugins run on the main thread: `render` and `handle` are synchronous, and many host functions read live app state (`HostState::app()`), which is only reachable there. Each call has a time limit (epoch interruption), so a slow plugin is cut off rather than freezing the app, but anything heavy (parsing, indexing, big computations) would still stutter the UI.\n\nThe user asked (2026-11-22) whether plugins should run on worker threads by default so the main thread never locks up. Decided against making it the default: rendering a frame needs the plugin's tree synchronously, and moving every plugin off-thread turns each app-state read into a cross-thread round trip.\n\n**Idea instead: opt-in workers, like Web Workers.** A plugin starts a second instance of its own component on a background thread with a restricted host API (no app state; pure compute, files, processes, kv?), and the two talk by messages (`worker-post`, a `worker-message` event). The panel instance stays on the main thread and responsive; heavy work moves to the worker.\n\nOpen questions: which host functions a worker gets; whether workers survive reloads like processes do; message size limits; how errors and traps in a worker are shown.",
   "id": "T-sumu",
@@ -9,7 +16,7 @@
   ],
   "priority": 0,
   "size": "l",
-  "status": "backlog",
+  "status": "done",
   "title": "Plugin workers: run heavy plugin work on a background thread",
-  "updated": 1795575819
+  "updated": 1795575849
 }
