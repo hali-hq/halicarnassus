@@ -158,12 +158,16 @@ impl Tiling {
 
     /// [`Tiling::drop_tab`]'s change to the tree, without the host calls.
     pub(super) fn put_dropped(&mut self, pane: u32, reference: &str, ix: Option<usize>) -> bool {
-        let Some(p) = self.root.pane_mut(pane) else { return false };
+        // The sidebar shows nothing else, so it takes no tab.
+        let Some(p) = self.root.pane_mut(pane).filter(|p| !p.holds_sidebar()) else {
+            return false;
+        };
         match p.tab_showing(reference) {
             Some(at) => {
                 p.switch_tab(at);
             }
-            None if p.show.is_empty() || is_launcher(&p.show) => p.navigate(reference),
+            // Nothing there yet (a picker, a new thread's composer).
+            None if !is_place(&p.show) => p.navigate(reference),
             None => {
                 p.add_tab(reference);
                 let to = ix.unwrap_or(usize::MAX).min(p.tab_count() - 1);

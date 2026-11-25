@@ -185,22 +185,16 @@ impl Tiling {
     }
 
     /// Something dragged in from a plugin (a thread from the sidebar, a
-    /// terminal tab, a file): on a pane's center it replaces what the pane
-    /// shows (not the sidebar's), on an edge it gets a new pane there.
+    /// terminal tab, a file): on a pane's center it becomes a tab there (not
+    /// in the sidebar's), on an edge it gets a new pane there.
     pub(super) fn drop_reference(&mut self, reference: &str, target: u32, edge: DropEdge) -> bool {
         if Ref::parse(reference).is_none() || self.root.pane(target).is_none() {
             return false;
         }
+        // The centre: a tab, as on the header (the tab showing it already
+        // comes forward). To replace what the pane shows, close the other.
         let Some((axis, before)) = split_of(edge) else {
-            // As the drag showed it (`dragged`): the sidebar's centre and a
-            // pane showing it already change nothing.
-            let Some(pane) =
-                put_reference(&mut self.root, &mut self.next_id, reference, target, edge)
-            else {
-                return false;
-            };
-            self.focus(pane);
-            return true;
+            return self.drop_tab(target, reference, None);
         };
         let pane = Pane::new(self.next_id, reference);
         self.next_id += 1;

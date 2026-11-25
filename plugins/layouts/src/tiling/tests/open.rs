@@ -216,10 +216,12 @@ fn panels_never_replace_content() {
 }
 
 #[test]
-fn dropped_references_replace_or_split() {
+fn dropped_references_join_or_split() {
     let mut t = Tiling::default();
-    assert!(t.drop_reference("thread:x", 3, DropEdge::Center));
-    assert_eq!(t.root.pane(3).unwrap().show, "thread:x");
+    // The centre is a tab (`drop_tab`): in a pane with nothing in it yet
+    // (a new thread's composer), it's what the pane shows.
+    assert!(t.put_dropped(3, "thread:x", None));
+    assert_eq!(t.root.pane(3).unwrap().tab_shows(), ["thread:x"]);
     assert!(t.drop_reference("terminal:term-1", 3, DropEdge::Bottom));
     assert_eq!(ids(&t), vec![2, 3, t.focused]);
     assert_eq!(t.root.pane(t.focused).unwrap().show, "terminal:term-1");
