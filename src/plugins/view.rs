@@ -46,7 +46,18 @@ impl Global for ScrollRequests {}
 /// row) `child` when it next draws (whichever of the plugin's views has it).
 pub fn scroll_to_child(plugin: &str, id: String, child: u32, cx: &mut App) {
     cx.default_global::<ScrollRequests>().0.set(plugin, id, Some(child));
-    cx.refresh_windows();
+    notify_views_of(plugin, cx);
+}
+
+/// Draw the plugin's views on screen again, and only those: a scroll request
+/// is read while they build. `refresh_windows` would rebuild the whole window
+/// past every view cache, and the composer asks for one on every send.
+fn notify_views_of(plugin: &str, cx: &mut App) {
+    for view in screen::drawn_views(cx) {
+        if view.read(cx).plugin == plugin {
+            view.update(cx, |_, cx| cx.notify());
+        }
+    }
 }
 
 /// `scroll-to-node` requests waiting for their node to draw.
@@ -59,7 +70,7 @@ impl Global for NodeReveals {}
 /// row, a scrolling box) to show it, when it next draws.
 pub fn scroll_to_node(plugin: &str, id: String, cx: &mut App) {
     cx.default_global::<NodeReveals>().0.set(plugin, id, Some(()));
-    cx.refresh_windows();
+    notify_views_of(plugin, cx);
 }
 
 /// What scrolls the nodes being built: the list whose row they're in, or
