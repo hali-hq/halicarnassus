@@ -907,9 +907,23 @@ impl Tasks {
         );
         body = body.child(meta);
         if let Some(claim) = self.claims.get(&issue.id).filter(|_| !issue.status.closed()) {
-            let title = host::thread(&claim.thread)
-                .and_then(|t| t.title)
-                .unwrap_or_else(|| "a thread".into());
+            // A thread archived since (it finished and was put away): name
+            // it, and bring it back rather than open it.
+            let live = host::thread(&claim.thread);
+            let archived = live
+                .is_none()
+                .then(|| host::archived_threads().into_iter().find(|t| t.id == claim.thread))
+                .flatten();
+            let title = live.and_then(|t| t.title).or_else(|| archived.as_ref()?.title.clone());
+            let mut who = title.map_or_else(|| "a thread".to_owned(), |t| format!("“{t}”"));
+            if archived.is_some() {
+                who.push_str(" (archived)");
+            }
+            let (open, action) = if archived.is_some() {
+                ("Restore", format!("restore-thread:{}", claim.thread))
+            } else {
+                ("Open", format!("thread:{}", claim.thread))
+            };
             body = body.child(
                 div()
                     .flex_row()
@@ -918,13 +932,13 @@ impl Tasks {
                     .child(icon("bot").text_color("accent"))
                     .child(
                         text(if claim.finished {
-                            format!("Done on its branch by “{title}”: shows as done once merged")
+                            format!("Done on its branch by {who}: shows as done once merged")
                         } else {
-                            format!("Claimed by “{title}”")
+                            format!("Claimed by {who}")
                         })
                         .text_sm(),
                     )
-                    .child(ghost_button("Open").on_click(format!("thread:{}", claim.thread)))
+                    .child(ghost_button(open).on_click(action))
                     .child(ghost_button("Unclaim").on_click(format!("unclaim:{}", issue.id))),
             );
         }
@@ -1861,6 +1875,12 @@ impl Tasks {
                 self.act(result);
             }
             "thread" => host::open(&Ref::thread(arg).to_string(), Placement::Auto),
+            // An archived thread that claimed an issue: back in its project,
+            // and shown.
+            "restore-thread" => {
+                host::unarchive_thread(arg);
+                host::open(&Ref::thread(arg).to_string(), Placement::Auto);
+            }
             "file" => host::open(&Ref::file(arg).to_string(), Placement::Beside),
             _ => {}
         }
