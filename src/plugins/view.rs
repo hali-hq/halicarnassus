@@ -21,7 +21,7 @@ use gpui::{
 
 use super::{
     by_node::ByNode,
-    dividers, glide, inputs, interests,
+    dividers, glide, halo, inputs, interests,
     registry::{self, RenderEpoch},
     runtime::{HostState, t},
     screen::{self, ViewRecord},
@@ -229,6 +229,8 @@ pub struct Tree {
     pub nodes: Vec<t::Node>,
     /// By node index.
     prepared: Vec<Prepared>,
+    /// The ids its halos go around: those nodes note where they're laid out.
+    halo_targets: std::collections::HashSet<String>,
 }
 
 struct Prepared {
@@ -264,7 +266,15 @@ impl Tree {
                 },
             })
             .collect();
-        Ok(Some(Tree { nodes, prepared }))
+        let halo_targets = nodes
+            .iter()
+            .flat_map(|node| &node.style)
+            .filter_map(|s| match s {
+                t::Style::Halo(halo) => Some(halo.target.clone()),
+                _ => None,
+            })
+            .collect();
+        Ok(Some(Tree { nodes, prepared, halo_targets }))
     }
 
     fn root(&self) -> usize {
@@ -377,6 +387,8 @@ pub struct PluginView {
     glides: glide::Tracks,
     glide_prefixes: Vec<String>,
     gliding: bool,
+    /// Where its halos' targets were laid out (`halo`).
+    halos: halo::Places,
     /// Drawn in a box whose size the layout sets (the window, a pane): the
     /// views its own slots mount in boxes it sizes can be cached.
     pub sized: bool,
@@ -555,6 +567,7 @@ impl PluginView {
             glides: glide::Tracks::default(),
             glide_prefixes: Vec::new(),
             gliding: false,
+            halos: halo::Places::default(),
             sized: false,
             view_id,
             tree: None,
@@ -838,6 +851,14 @@ impl PluginView {
         let sized = sized_in(inherited.around, &node.style);
         inherited.around = Around::of(sized, &node.style);
 
+        if let Some(spec) = node.style.iter().find_map(|s| match s {
+            t::Style::Halo(halo) => Some(halo),
+            _ => None,
+        }) {
+            let color = resolve_color(&spec.color);
+            return halo::Halo::new(spec, color, self.halos.clone(), self.rendered_in)
+                .into_any_element();
+        }
         match &node.kind {
             t::NodeKind::Icon(name) => return self.build_icon(tree, ix, pos, name, &inherited, cx),
             t::NodeKind::Overlay(anchor) => {
@@ -1047,19 +1068,24 @@ impl PluginView {
         if let Some(highlight) = self.drop_highlight(node, cx) {
             el = el.child(highlight);
         }
-        match node
-            .id
-            .as_ref()
-            .filter(|id| self.glide_prefixes.iter().any(|prefix| id.starts_with(prefix.as_str())))
-        {
-            Some(id) => glide::Glide::new(
-                el.into_any_element(),
-                id.clone(),
-                self.glides.clone(),
-                self.gliding,
-            )
-            .into_any_element(),
-            None => el.into_any_element(),
+        let el =
+            match node.id.as_ref().filter(|id| {
+                self.glide_prefixes.iter().any(|prefix| id.starts_with(prefix.as_str()))
+            }) {
+                Some(id) => glide::Glide::new(
+                    el.into_any_element(),
+                    id.clone(),
+                    self.glides.clone(),
+                    self.gliding,
+                )
+                .into_any_element(),
+                None => el.into_any_element(),
+            };
+        // A halo goes around it: note where it's laid out.
+        match node.id.as_ref().filter(|id| tree.halo_targets.contains(*id)) {
+            Some(id) => halo::Place::new(el, id.clone(), self.halos.clone(), self.rendered_in)
+                .into_any_element(),
+            None => el,
         }
     }
 
@@ -2611,6 +2637,8 @@ impl Render for PluginView {
         self.gliding = !self.glide_prefixes.is_empty()
             && glide::may_glide(&self.plugin, following(&self.plugin, cx).is_some(), cx);
         glide::prune(&self.glides, self.gliding);
+        // This render's halo targets note themselves again as it's prepainted.
+        self.halos.borrow_mut().clear();
         self.selection.borrow_mut().begin_frame();
         let backdrops_before = std::mem::take(&mut self.backdrops);
         let content = match (&self.error, self.tree.clone()) {
@@ -2926,6 +2954,7 @@ fn apply_styles<E: Styled>(mut e: E, styles: &[t::Style]) -> E {
             | S::WindowDrag
             | S::ObjectCover
             | S::PanZoom
+            | S::Halo(_)
             | S::AspectRatio(_) => e,
             S::Bg(c) => e.bg(resolve_color(c)),
             // Plugin floats are untrusted: NaN survives `clamp`, so a

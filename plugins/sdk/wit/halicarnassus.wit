@@ -37,6 +37,28 @@ interface types {
         faded(tuple<string, f32>),
     }
 
+    /// A soft light around another node, drawn by the host (`style::halo`):
+    /// the focused pane's glow. It fades out from the node's edge, following
+    /// its rounded corners, like light on what's around it. The host paints it
+    /// in one go, with no nodes of yours per step.
+    record halo {
+        /// The `id` of the node it lights around, in the same view. It goes
+        /// where that node is laid out in the same frame, so it keeps up
+        /// with a split's divider while it's dragged (which your render
+        /// hears about only on release). Nothing shows while no node has it.
+        target: string,
+        /// Its color right at the node's edge.
+        color: color,
+        /// How far out it fades to nothing, in px.
+        reach: f32,
+        /// The target's corner radius, which it follows.
+        radius: f32,
+        /// Where it's cut off, in px out from the target's edge (the gap to
+        /// its neighbours, say); none to let it fade out. What this node's
+        /// ancestors clip it to applies too.
+        clip: option<f32>,
+    }
+
     /// A straight blend between two colors across a node's box. To fade
     /// something out, blend a token to the same token `faded` to 0.
     record linear-gradient {
@@ -145,6 +167,11 @@ interface types {
         /// pointer, a double-click fits it again; `vector-zoom` does the same
         /// from your keys. The host does it all, without a render of yours.
         pan-zoom,
+        /// Draw a halo (see the record) in this node's place in the drawing
+        /// order: under what's drawn after it, over what's drawn before.
+        /// The node then draws nothing else and takes no room: its other
+        /// styles and its children are left out.
+        halo(halo),
     }
 
     // ---- Nodes --------------------------------------------------------------
