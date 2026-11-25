@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795624462,
+  "description": "Vega-Lite charts can't rotate text, so the y-axis title sits horizontally above the axis and long x labels wrap or clip (labelAngle is ignored). Add an `angle` (degrees, about the anchor) to `vector-text`, drawn by the host (src/plugins/vector.rs paint_label) and measured consistently. Raised by the T-xmkb worker.",
+  "id": "T-7uel",
+  "labels": [
+    "diagrams"
+  ],
+  "priority": 4,
+  "size": "m",
+  "status": "backlog",
+  "title": "Vector scenes: rotated text (an angle on vector-text)",
+  "updated": 1795624462
+}

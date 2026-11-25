@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795624466,
+  "description": "Dark/OLED `series-*` tokens are pastel (OKLCH L 0.71–0.85), outside the dataviz skill's dark band; series-8 (slate) fails the chroma floor and series-2/series-5 (lime/green) are too close. Vega-Lite charts work around it by using them in the order 1,4,7,3,5,8,2,6. Re-pick them with the dataviz skill's validator, keeping Light's. Raised by the T-xmkb worker.",
+  "id": "T-w63t",
+  "labels": [
+    "diagrams"
+  ],
+  "priority": 4,
+  "size": "s",
+  "status": "backlog",
+  "title": "Themes: chart series colors that pass the dataviz checks in Dark and OLED",
+  "updated": 1795624466
+}
