@@ -1,0 +1,11 @@
+{
+  "comments": [],
+  "created": 1795545568,
+  "description": "Add optional, user-switchable animations to the app, starting with the Cmd+K palette and the mini-agent panel opening and closing. Keep them off-by-default or easy to disable, and respect the reduced-motion setting. Propose which surfaces get animation first.",
+  "id": "T-zmil",
+  "labels": [],
+  "priority": 0,
+  "status": "todo",
+  "title": "Add optional animations, e.g. for opening Cmd+K and the mini-agent",
+  "updated": 1795545568
+}

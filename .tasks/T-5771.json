@@ -1,0 +1,11 @@
+{
+  "comments": [],
+  "created": 1795545318,
+  "description": "Clicking the mouse wheel (middle button) on a tab should close that tab, as it does in browsers. Check it works for tabs in the tab bar, and that it doesn't conflict with existing click behaviour on tabs.",
+  "id": "T-5771",
+  "labels": [],
+  "priority": 0,
+  "status": "todo",
+  "title": "Close tabs with middle mouse button click, like browsers",
+  "updated": 1795545318
+}

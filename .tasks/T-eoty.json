@@ -1,0 +1,11 @@
+{
+  "comments": [],
+  "created": 1795545487,
+  "description": "Dragging a pane currently moves it without animation. Investigate adding motion while dragging panes (e.g. the pane easing toward the cursor, or animating into its drop position), accepting some performance cost. Measure the cost on a realistic layout with several panes, and propose an approach with a way to turn it off if it's too heavy.",
+  "id": "T-eoty",
+  "labels": [],
+  "priority": 0,
+  "status": "todo",
+  "title": "Investigate animating pane drag, despite performance costs",
+  "updated": 1795545487
+}

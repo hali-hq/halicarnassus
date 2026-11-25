@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795560434,
+  "description": "When threads are created via hal using the --pane argument, they immediately take focus. They shouldn't. Creating a thread in a pane should leave the user's current focus where it is.",
+  "id": "T-92d3",
+  "labels": [
+    "UX"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "hal --pane: new threads take focus, they shouldn't",
+  "updated": 1795560434
+}

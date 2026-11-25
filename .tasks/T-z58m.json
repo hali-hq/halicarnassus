@@ -1,0 +1,11 @@
+{
+  "comments": [],
+  "created": 1795560241,
+  "description": "The onboarding flow should let the user choose their providers. Right now it falls back to the home folder (~/) and creates a new project and thread there. That should not happen. Onboarding should ask for a real project folder, or leave the user with no project until they pick one.",
+  "id": "T-z58m",
+  "labels": [],
+  "priority": 0,
+  "status": "todo",
+  "title": "Onboarding: choose providers, and stop defaulting new projects to ~/",
+  "updated": 1795560241
+}
