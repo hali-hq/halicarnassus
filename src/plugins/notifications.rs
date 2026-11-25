@@ -207,7 +207,7 @@ pub fn activate(id: u64, action: Option<String>, cx: &mut App) {
         // The app's own: a window a thread asked for, the update toast's buttons.
         let (key, action) = (notification.key, action);
         cx.defer(move |cx| {
-            if !super::held::activated(&key, cx) {
+            if !super::held::activated(&key, action.as_deref(), cx) {
                 crate::updater::activated(&key, action.as_deref(), cx);
             }
         });
