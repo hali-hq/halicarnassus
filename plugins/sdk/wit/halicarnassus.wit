@@ -235,7 +235,9 @@ interface types {
 
     record text-spec {
         content: string,
-        /// Takes part in mouse selection / ⌘C.
+        /// Takes part in mouse selection / ⌘C even inside a node that's
+        /// pressed or dragged (`click`, `right-click`, `drag`…). Text
+        /// anywhere else does either way.
         selectable: bool,
     }
 

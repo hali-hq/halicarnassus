@@ -57,6 +57,10 @@ struct Entry {
     key: BlockKey,
     layout: TextLayout,
     bounds: Bounds<Pixels>,
+    /// The part of it that shows: `bounds` cut to what clips it. Only that
+    /// is hit: text a box clips (a folded message's, past its last shown
+    /// line) would take presses meant for what's drawn below it.
+    shown: Bounds<Pixels>,
 }
 
 #[derive(Default)]
@@ -119,7 +123,7 @@ impl SelectionState {
             .unwrap_or(0);
         let entry = self.frame[visible_from.min(self.frame.len())..]
             .iter()
-            .find(|e| e.bounds.contains(&position))?;
+            .find(|e| e.shown.contains(&position))?;
         Some(SelPoint { key: entry.key, offset: clamp_index(&entry.layout, position) })
     }
 
@@ -129,15 +133,16 @@ impl SelectionState {
             return Some(hit);
         }
         let mut best: Option<(Pixels, SelPoint)> = None;
-        for e in &self.frame {
-            let (dist, offset) = if position.y < e.bounds.top() {
-                (e.bounds.top() - position.y, 0)
-            } else if position.y > e.bounds.bottom() {
-                (position.y - e.bounds.bottom(), e.layout.len())
+        // Nothing of a fully clipped block shows to be nearest to.
+        for e in self.frame.iter().filter(|e| e.shown.size.height > px(0.)) {
+            let (dist, offset) = if position.y < e.shown.top() {
+                (e.shown.top() - position.y, 0)
+            } else if position.y > e.shown.bottom() {
+                (position.y - e.shown.bottom(), e.layout.len())
             } else {
                 // Beside the block on the same rows.
                 // (min/max, not clamp: empty blocks have zero width.)
-                let x = position.x.min(e.bounds.right() - px(1.)).max(e.bounds.left());
+                let x = position.x.min(e.shown.right() - px(1.)).max(e.shown.left());
                 (px(0.), clamp_index(&e.layout, point(x, position.y)))
             };
             if best.is_none_or(|(d, _)| dist < d) {
@@ -352,10 +357,12 @@ impl Element for Selectable {
         cx: &mut App,
     ) {
         self.inner.prepaint(window, cx);
+        let shown = bounds.intersect(&window.content_mask().bounds);
         self.state.borrow_mut().frame.push(Entry {
             key: self.key,
             layout: self.layout.clone(),
             bounds,
+            shown,
         });
     }
 
