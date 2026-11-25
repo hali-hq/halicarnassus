@@ -224,15 +224,19 @@ pub fn stop_all(host: &mut HostState) {
 }
 
 /// `worker-emit`: in a worker, send `message` to its plugin. Waits while
-/// [`MAX_PENDING`] of its events are undelivered; dropped once it's stopped.
-pub fn emit(host: &HostState, message: String) {
-    let Some(worker) = &host.worker else { return };
+/// [`MAX_PENDING`] of its events are undelivered, which doesn't count
+/// against its [`BUDGET`]; dropped once it's stopped.
+pub fn emit(host: &mut HostState, message: String) {
+    let Some(worker) = &mut host.worker else { return };
+    let waiting = Instant::now();
     while worker.pending.load(Ordering::Acquire) >= MAX_PENDING {
         if worker.stop.load(Ordering::Acquire) {
             return;
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+    // The plugin was slow taking messages in, not the worker.
+    worker.started += waiting.elapsed();
     if worker.stop.load(Ordering::Acquire) {
         return;
     }
@@ -434,8 +438,8 @@ fn define_allowed(functions: &mut LinkerInstance<'_, HostState>, name: &str) -> 
         "home-dir" => {
             functions.func_wrap(name, |mut cx: Cx<'_>, (): ()| Ok((cx.data_mut().home_dir(),)))?;
         }
-        "worker-emit" => functions.func_wrap(name, |cx: Cx<'_>, (message,): (String,)| {
-            emit(cx.data(), message);
+        "worker-emit" => functions.func_wrap(name, |mut cx: Cx<'_>, (message,): (String,)| {
+            emit(cx.data_mut(), message);
             Ok(())
         })?,
         "read-file" => functions.func_wrap(name, |mut cx: Cx<'_>, (path,): (String,)| {

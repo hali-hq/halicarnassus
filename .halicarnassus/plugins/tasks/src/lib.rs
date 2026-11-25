@@ -172,6 +172,12 @@ impl Tasks {
             }
             if worker::post(scan::WORKER, &scan::request(&self.shown().tasks())).is_ok() {
                 self.scanning = Some((now, self.reloads));
+                // Its worker may be stopped (the plugin turned off) with no
+                // answer: then this posts again.
+                host::set_timer(
+                    u32::try_from(SCAN_LOST_SECS * 1000).unwrap_or(u32::MAX),
+                    "scan-lost",
+                );
                 return;
             }
         }
@@ -1680,6 +1686,14 @@ impl Plugin for Tasks {
             },
             UiEvent::Action(a) => self.action(&a),
             UiEvent::Timer(t) if t == "sync" => self.sync_place(),
+            UiEvent::Timer(t) if t == "scan-lost" => {
+                if self
+                    .scanning
+                    .is_some_and(|(posted, _)| host::now().saturating_sub(posted) >= SCAN_LOST_SECS)
+                {
+                    self.reload();
+                }
+            }
             UiEvent::Timer(t) if t == "focus-filter" && self.open.is_none() => {
                 host::focus_input(FILTER)
             }
