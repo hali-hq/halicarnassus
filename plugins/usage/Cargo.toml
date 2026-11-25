@@ -1,0 +1,12 @@
+[package]
+name = "usage"
+description = "A thread's cost, tokens and prompt cache over time: a timeline pane and a summary in the conversation's drawer"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }

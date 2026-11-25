@@ -196,6 +196,11 @@ pub fn floating(thread: &str, picked: &str) -> El {
         .child(body(thread, picked))
 }
 
+/// Where a plugin extends the Session section with a summary of the
+/// thread's cost (Token usage, `hal.usage`, does): mounted in place of the
+/// Cost row, with props `{"thread": …}`.
+pub const SESSION_POINT: &str = "hal.conversation/session";
+
 /// The Session section: model, session, cost, folder.
 pub fn session(info: &ThreadInfo) -> El {
     let (id, model) = models::model_name(info, &host::models(), &models::Providers::load());
@@ -233,6 +238,14 @@ pub fn session(info: &ThreadInfo) -> El {
                 None => div().text_color("text-faint").child("Not started yet"),
             },
         ))
-        .child(row("Cost", sel_text(format!("${:.4}", info.total_cost))))
+        // Cost, what the cache saved and the subagents' share: a plugin's
+        // to work out and draw if one extends the point, else the plain cost.
+        .child(match host::extensions(SESSION_POINT).first() {
+            Some(cost) => {
+                mount(Ref::panel(cost.panel.clone()), "session-cost", thread_props(&info.id))
+                    .h_auto()
+            }
+            None => row("Cost", sel_text(format!("${:.4}", info.total_cost))),
+        })
         .child(row("Folder", faint_mono(info.cwd.clone())))
 }
