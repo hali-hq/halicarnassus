@@ -13,6 +13,8 @@ use hal_sdk::{
 const NAME_INPUT: &str = "new-plugin-name";
 const IDEA_INPUT: &str = "new-plugin-idea";
 const PLUGINS: &str = "hal.plugins/plugins";
+/// The timer that draws the plugins' ages again.
+const AGES_TIMER: &str = "ages";
 /// The tiling layout, and its panel of settings (shown under the layouts).
 
 #[derive(Default)]
@@ -28,6 +30,9 @@ struct Manager {
     took_prop: Option<u64>,
     /// The Log panes.
     logs: log::Logs,
+    /// The timer set to draw the plugins' ages ("built 5 min ago") again,
+    /// by token (see [`AGES_TIMER`]).
+    ages_timer: Option<String>,
 }
 persist!(Manager { creating, name, idea });
 
@@ -147,6 +152,14 @@ impl Plugin for Manager {
                 }
                 _ => return,
             },
+            UiEvent::Timer(t) if t.starts_with(AGES_TIMER) => {
+                // Rendering after this sets the next one. One a build
+                // before this one set is left to lapse.
+                if self.ages_timer.as_ref() == Some(&t) {
+                    self.ages_timer = None;
+                }
+                return;
+            }
             UiEvent::Timer(t) if t == "focus-name" => {
                 host::focus_input(NAME_INPUT);
                 return;
@@ -233,8 +246,24 @@ impl Manager {
         host::close_modal();
     }
 
-    fn plugins_tab(&self, hl: Option<&str>) -> El {
+    /// The list says how long ago each plugin was built, and nothing else
+    /// draws it again as time passes: a timer does, every minute, or every
+    /// 10 s while one was built under a minute ago ("40 s ago").
+    fn redraw_ages(&mut self, statuses: &[PluginStatus]) {
+        if self.ages_timer.is_some() {
+            return;
+        }
+        let now = host::now();
+        let built = statuses.iter().filter_map(|p| p.build.as_ref()?.built_at);
+        let Some(youngest) = built.map(|at| now.saturating_sub(at)).min() else { return };
+        let token = timer_token(AGES_TIMER);
+        host::set_timer(if youngest < 60 { 10_000 } else { 60_000 }, &token);
+        self.ages_timer = Some(token);
+    }
+
+    fn plugins_tab(&mut self, hl: Option<&str>) -> El {
         let mut statuses = host::plugins();
+        self.redraw_ages(&statuses);
         let sources = host::plugin_sources();
         let has_unpublished = |id: &str| sources.iter().any(|s| s.id == id && s.unpublished);
         // Anything that needs attention first, changes waiting to load included.
