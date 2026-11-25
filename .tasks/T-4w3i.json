@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795637650,
+  "description": "The \"N agent(s)\" button in a conversation's header opens the agents view, but clicking it again while that's open doesn't close it. It should toggle: a click when it's closed opens it, a click when it's open closes it.\n\nFiled from the mini-agent (user's request, 2026-11-25).",
+  "id": "T-4w3i",
+  "labels": [
+    "conversation",
+    "ux"
+  ],
+  "priority": 0,
+  "size": "s",
+  "status": "todo",
+  "title": "Conversation header: clicking the \"N agents\" button again closes what it opened",
+  "updated": 1795637650
+}
