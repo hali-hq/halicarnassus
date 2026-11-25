@@ -169,6 +169,9 @@ interface types {
         /// They're drawn as chips, like the app's references. Open the ones
         /// you don't handle with `host.open-url`.
         link,
+        /// A click with the middle button (the wheel), released over the
+        /// node: closing a tab, as browsers do.
+        middle-click,
     }
 
     record handler {

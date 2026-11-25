@@ -272,7 +272,8 @@ hal: drive the running Halicarnassus app.
   hal focus <plugin> <id>           focus an input
   hal mouse click <x> <y> [--fast] [--cmd]  a real press and release at window point x,y
                                     (hit-tested; --fast: press before the frame after arriving
-                                    is drawn; --cmd: with ⌘ held; --right: right button);
+                                    is drawn; --cmd: with ⌘ held; --right: right button;
+                                    --middle: middle button);
                                     keys `hal modifiers` holds are held for it too
   hal mouse drag <x1> <y1> <x2> <y2>  press, move there with the button held, release
   hal mouse down|up|move <x> <y>    one pointer event (move --pressed: with the button held)
@@ -333,7 +334,7 @@ fn known_options(command: &str) -> &'static [&'static str] {
     match command {
         "open" => &["--beside", "--replace", "--tab", "--workspace", "--pane", "--focus"],
         "ui" => &["--text"],
-        "mouse" => &["--fast", "--cmd", "--right", "--pressed"],
+        "mouse" => &["--fast", "--cmd", "--right", "--middle", "--pressed"],
         "browser" => &["--page"],
         "notify" => &["--body", "--level", "--open", "--key", "--kind", "--sticky"],
         // `--after` and `--cursor`: how `hal log --follow` asks for what's new.
@@ -586,15 +587,21 @@ async fn run(
             let fast = args.iter().any(|a| a == "--fast");
             // --cmd: with ⌘ held.
             let cmd = args.iter().any(|a| a == "--cmd");
-            // --right: the right button (click only).
-            let right = args.iter().any(|a| a == "--right");
+            // --right, --middle: another button (click only).
+            let button = if args.iter().any(|a| a == "--right") {
+                gpui::MouseButton::Right
+            } else if args.iter().any(|a| a == "--middle") {
+                gpui::MouseButton::Middle
+            } else {
+                gpui::MouseButton::Left
+            };
             let mut done = Vec::new();
             // Every step is sent even after one fails (a terminal refusing
             // the press): a press without its release leaves the window,
             // and what it pressed on, waiting for one.
             let mut failed = None;
             for (ix, (step, x, y, pressed)) in steps.into_iter().enumerate() {
-                match super::drive::input(cx, |cx| super::drive::mouse(step, x, y, pressed, cmd, right, cx)) {
+                match super::drive::input(cx, |cx| super::drive::mouse(step, x, y, pressed, cmd, button, cx)) {
                     Ok(line) => done.push(line),
                     Err(err) => {
                         failed.get_or_insert(err);

@@ -254,7 +254,7 @@ impl Tiling {
     }
 
     /// A pane's tabs: click one to show it, right-click for its menu (its
-    /// name), drag to reorder, drop something on the strip for a new tab.
+    /// name), middle-click to close it, drag to reorder, drop something on the strip for a new tab.
     /// Each says what's going on in it.
     pub(super) fn tab_strip(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
         let id = pane.id;
@@ -314,6 +314,7 @@ impl Tiling {
                     .tooltip(tooltip)
                     .on_click(format!("tab-go:{id}:{ix}"))
                     .on_right_click(format!("tab-menu:{id}:{ix}"))
+                    .on_middle_click(format!("tab-close:{id}:{ix}"))
                     .draggable(format!("tab:{id}:{ix}"))
                     // Not while a pane is dragged: it can't land in a strip.
                     .when(!matches!(cx.dragging, Some(Source::Pane(_))), |d| {

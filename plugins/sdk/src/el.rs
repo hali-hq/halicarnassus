@@ -154,6 +154,11 @@ impl El {
     pub fn on_right_click(self, action: impl Into<String>) -> Self {
         self.on(EventKind::RightClick, action)
     }
+    /// A middle-button click (the wheel) sends `UiEvent::Action(action)`:
+    /// closing a tab, as browsers do.
+    pub fn on_middle_click(self, action: impl Into<String>) -> Self {
+        self.on(EventKind::MiddleClick, action)
+    }
     /// Files dropped from Finder: you get `UiEvent::FilesDropped((action, paths))`.
     pub fn on_drop(self, action: impl Into<String>) -> Self {
         self.on(EventKind::DropFiles, action)
