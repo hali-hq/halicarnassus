@@ -136,6 +136,7 @@ impl Plugin for Agents {
     fn render(&mut self, view: &ViewInfo) -> El {
         let thread = prop(view, "thread").filter(|t| !t.is_empty());
         self.declare(thread.as_deref());
+        declare_view(view.id, thread.as_deref());
         let Some(thread) = thread else {
             return div();
         };
@@ -366,6 +367,21 @@ impl Agents {
         self.open.insert(thread.clone(), agents[next].call.item);
         host::scroll_to_child(ROWS, u32::try_from(next).unwrap_or(u32::MAX));
     }
+}
+
+/// What one section draws from: what's said in its own thread only, so it
+/// doesn't render again while another thread streams. The rest as in
+/// [`Agents::declare`].
+fn declare_view(view: u64, thread: Option<&str>) {
+    interests::subscribe_view(
+        view,
+        &[
+            Interest::all(Topic::Views),
+            Interest::threads(Topic::ThreadItems, thread),
+            Interest::all(Topic::Threads),
+            Interest::all(Topic::Keybindings),
+        ],
+    );
 }
 
 impl Agents {

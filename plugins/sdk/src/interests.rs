@@ -21,8 +21,12 @@
 //! show: it's cheap when nothing changed, and a view that now shows another
 //! thread declares it as it renders. A debug build of the app logs a render
 //! that reads a topic (or a thread) you didn't list.
+//!
+//! When several views show different threads (a conversation per pane), have
+//! each declare for itself too ([`subscribe_view`]): then only the view whose
+//! thread changed renders, not all of them.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::HashMap};
 
 pub use crate::host::{Interest, Topic};
 
@@ -83,6 +87,46 @@ pub fn subscribe(interests: &[Interest]) {
     }
     crate::host::subscribe(interests);
     DECLARED.with(|d| *d.borrow_mut() = Some(key));
+}
+
+thread_local! {
+    /// What each view declared last (`subscribe_view`), by view id.
+    static VIEWS: RefCell<HashMap<u64, Vec<Key>>> = RefCell::new(HashMap::new());
+}
+
+/// Views remembered at most: closed views' entries are dropped past this,
+/// and the views still open just say theirs once more.
+const MAX_VIEWS: usize = 256;
+
+/// Say what one of your views cares about (`view` is its `ViewInfo::id`),
+/// replacing what you said for it before (`host::subscribe_view`). That view
+/// then renders again only for what's listed here (or after you handled
+/// something), whatever [`subscribe`] says: list everything its render
+/// reads. Skips the call when it's what that view said last, so calling it
+/// from the view's `render` costs next to nothing.
+///
+/// ```ignore
+/// // In `render`: this conversation, not every one on screen.
+/// interests::subscribe_view(view.id, &[
+///     Interest::threads(Topic::Threads, [thread.as_str()]),
+///     Interest::threads(Topic::ThreadItems, [thread.as_str()]),
+///     Interest::all(Topic::Keybindings),
+/// ]);
+/// ```
+pub fn subscribe_view(view: u64, interests: &[Interest]) {
+    let key = key(interests);
+    let same = VIEWS.with(|v| v.borrow().get(&view) == Some(&key));
+    if same {
+        return;
+    }
+    crate::host::subscribe_view(view, interests);
+    VIEWS.with(|v| {
+        let mut views = v.borrow_mut();
+        if views.len() >= MAX_VIEWS {
+            views.clear();
+        }
+        views.insert(view, key);
+    });
 }
 
 #[cfg(test)]

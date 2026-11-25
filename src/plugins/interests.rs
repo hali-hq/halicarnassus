@@ -10,6 +10,12 @@
 //! `render` otherwise ([`changed_since`]), and host events of other topics
 //! aren't delivered to it ([`hears`]).
 //!
+//! A view can declare for itself too (`subscribe-view`, [`declare_view`]):
+//! it then renders again only for what it listed (or its plugin handling
+//! something), whatever the plugin declared. So of a plugin's conversations
+//! on screen, only the one whose thread streams renders. The plugin hears
+//! the host events of its own declaration and of its views'.
+//!
 //! `HAL_NO_INTERESTS=1` ignores declarations (see `src/dev.rs`): a view that
 //! goes stale only with them is missing an interest.
 
@@ -217,10 +223,87 @@ struct Interests(HashMap<String, PluginInterest>);
 
 impl Global for Interests {}
 
+/// One view's own declaration (`subscribe-view`).
+struct ViewInterest {
+    /// The view's plugin, which declared it.
+    plugin: String,
+    declared: Arc<Declared>,
+    /// The last epoch that brought it a change.
+    changed_at: u64,
+}
+
+/// Views' own declarations, by view id. Views that never declared for
+/// themselves go by their plugin's.
+#[derive(Default)]
+struct Views {
+    declared: HashMap<u64, ViewInterest>,
+    /// Each live view's plugin: a plugin declares only for its own views,
+    /// so it can't change how another plugin's views render, and nothing
+    /// outlives the view it's for.
+    owners: HashMap<u64, String>,
+}
+
+impl Global for Views {}
+
+impl Views {
+    fn mark(&mut self, change: &Change, epoch: u64) {
+        for v in self.declared.values_mut() {
+            if change.plugin.as_ref() == Some(&v.plugin) || v.declared.wants(change) {
+                v.changed_at = epoch;
+            }
+        }
+    }
+
+    /// `view`'s own declaration, if `plugin` made one for it.
+    fn of(&self, plugin: &str, view: u64) -> Option<&ViewInterest> {
+        self.declared.get(&view).filter(|v| v.plugin == plugin)
+    }
+
+    /// Record what `plugin` declared for `view`. False (and nothing kept)
+    /// when `view` isn't a live view of `plugin`'s.
+    fn declare(&mut self, plugin: &str, view: u64, declared: Declared, epoch: u64) -> bool {
+        if self.owners.get(&view).is_none_or(|owner| owner != plugin) {
+            return false;
+        }
+        match self.declared.get_mut(&view) {
+            Some(v) if *v.declared == declared => {}
+            Some(v) => {
+                v.declared = Arc::new(declared);
+                v.changed_at = epoch;
+            }
+            None => {
+                let declared = Arc::new(declared);
+                self.declared.insert(
+                    view,
+                    ViewInterest { plugin: plugin.to_owned(), declared, changed_at: epoch },
+                );
+            }
+        }
+        true
+    }
+
+    /// Whether any of `plugin`'s views listed what `change` is about.
+    fn want(&self, plugin: &str, change: &Change) -> bool {
+        self.declared.values().any(|v| v.plugin == plugin && v.declared.wants(change))
+    }
+}
+
 /// `HAL_NO_INTERESTS=1`: every plugin counts as caring about everything.
 fn ignored() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("HAL_NO_INTERESTS").is_some_and(|v| v == "1"))
+}
+
+/// `HAL_NO_VIEW_INTERESTS=1`: views go by their plugin's declaration.
+fn views_ignored() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HAL_NO_VIEW_INTERESTS").is_some_and(|v| v == "1"))
+}
+
+/// Whether views' own declarations count (neither `HAL_NO_INTERESTS` nor
+/// `HAL_NO_VIEW_INTERESTS`), for checking renders against them.
+pub fn views_declare() -> bool {
+    !ignored() && !views_ignored()
 }
 
 fn epoch(cx: &App) -> u64 {
@@ -247,12 +330,18 @@ pub fn bump(change: Change, cx: &mut App) {
             }
         }
     }
+    if cx.try_global::<Views>().is_some_and(|v| !v.declared.is_empty()) {
+        cx.global_mut::<Views>().mark(&change, next);
+    }
     cx.set_global(RenderEpoch(next));
 }
 
-/// Whether `plugin`'s views may draw something else than they did when they
-/// rendered at `epoch`.
-pub fn changed_since(plugin: &str, rendered: u64, cx: &App) -> bool {
+/// Whether `plugin`'s view `view` may draw something else than it did when
+/// it rendered at `epoch`.
+pub fn changed_since(plugin: &str, view: u64, rendered: u64, cx: &App) -> bool {
+    if let Some(v) = cx.try_global::<Views>().and_then(|v| v.of(plugin, view)) {
+        return v.changed_at > rendered;
+    }
     match cx.try_global::<Interests>().and_then(|i| i.0.get(plugin)) {
         Some(p) => p.changed_at > rendered,
         None => epoch(cx) > rendered,
@@ -283,26 +372,75 @@ pub fn declare(plugin: &str, interests: &[Interest], cx: &mut App) {
     }
 }
 
-/// A new build of `plugin` is in: it cares about everything until it says.
+/// `subscribe-view`: what `plugin`'s view `view` cares about from now on.
+/// Ignored (and logged once) for a view that isn't `plugin`'s.
+pub fn declare_view(plugin: &str, view: u64, interests: &[Interest], cx: &mut App) {
+    if !views_declare() {
+        return;
+    }
+    let epoch = epoch(cx);
+    let views = cx.default_global::<Views>();
+    if !views.declare(plugin, view, Declared::new(interests), epoch) {
+        static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !said.iter().any(|p| p == plugin) {
+            said.push(plugin.to_owned());
+            plugin_log!(
+                plugin,
+                "[interests] {plugin} declared for view {view}, which isn't one of its own"
+            );
+        }
+    }
+}
+
+/// `plugin`'s view `view` was made: it may declare for itself.
+pub fn view_mounted(view: u64, plugin: &str, cx: &mut App) {
+    cx.default_global::<Views>().owners.insert(view, plugin.to_owned());
+}
+
+/// A view went away: so does what it declared.
+pub fn forget_view(view: u64, cx: &mut App) {
+    if let Some(views) = cx.try_global::<Views>()
+        && (views.owners.contains_key(&view) || views.declared.contains_key(&view))
+    {
+        let views = cx.global_mut::<Views>();
+        views.owners.remove(&view);
+        views.declared.remove(&view);
+    }
+}
+
+/// A new build of `plugin` is in: it cares about everything until it says,
+/// and so do its views.
 pub fn forget(plugin: &str, cx: &mut App) {
     if cx.try_global::<Interests>().is_some_and(|i| i.0.contains_key(plugin)) {
         cx.global_mut::<Interests>().0.remove(plugin);
     }
+    if cx.try_global::<Views>().is_some_and(|v| v.declared.values().any(|v| v.plugin == plugin)) {
+        cx.global_mut::<Views>().declared.retain(|_, v| v.plugin != plugin);
+    }
 }
 
-/// What `plugin` declared, for checking its render's reads (debug builds
-/// only; `None` when it never declared).
-pub fn render_check(plugin: &str, cx: &App) -> Option<Arc<Declared>> {
+/// What `plugin`'s view `view` goes by, for checking its render's reads
+/// (debug builds only; `None` when neither declared), and whether that's
+/// the view's own declaration.
+pub fn render_check(plugin: &str, view: u64, cx: &App) -> Option<(Arc<Declared>, bool)> {
     if !cfg!(debug_assertions) {
         return None;
     }
-    cx.try_global::<Interests>()?.0.get(plugin).map(|p| p.declared.clone())
+    if let Some(v) = cx.try_global::<Views>().and_then(|v| v.of(plugin, view)) {
+        return Some((v.declared.clone(), true));
+    }
+    cx.try_global::<Interests>()?.0.get(plugin).map(|p| (p.declared.clone(), false))
 }
 
-/// Whether `plugin` hears a host event that makes `change`.
+/// Whether `plugin` hears a host event that makes `change`: what it
+/// declared, or one of its views did, lists it.
 pub fn hears(plugin: &str, change: &Change, cx: &App) -> bool {
     match cx.try_global::<Interests>().and_then(|i| i.0.get(plugin)) {
-        Some(p) => p.declared.wants(change),
+        Some(p) => {
+            p.declared.wants(change)
+                || cx.try_global::<Views>().is_some_and(|v| v.want(plugin, change))
+        }
         None => true,
     }
 }
@@ -396,6 +534,42 @@ mod tests {
         // A thread list on a topic without threads means all of it.
         let declared = Declared::new(&[interest(Topic::Views, Some(&[]))]);
         assert!(declared.wants(&Change::topic(Topic::Views)));
+    }
+
+    #[test]
+    fn a_view_goes_by_its_own_declaration() {
+        let mut views = Views::default();
+        views.owners.insert(1, "conv".into());
+        views.owners.insert(2, "conv".into());
+        views.owners.insert(3, "other".into());
+        let declare = |views: &mut Views, plugin, view, thread| {
+            let declared = Declared::new(&[interest(Topic::ThreadItems, Some(&[thread]))]);
+            views.declare(plugin, view, declared, 1)
+        };
+        assert!(declare(&mut views, "conv", 1, "a"));
+        assert!(declare(&mut views, "conv", 2, "b"));
+        views.mark(&Change::thread(Topic::ThreadItems, "a"), 2);
+        assert_eq!(views.of("conv", 1).map(|v| v.changed_at), Some(2), "its thread streamed");
+        assert_eq!(views.of("conv", 2).map(|v| v.changed_at), Some(1), "another thread's");
+        // Its plugin handling something reaches every view of it.
+        views.mark(&Change::plugin("conv"), 3);
+        assert_eq!(views.of("conv", 2).map(|v| v.changed_at), Some(3));
+        // Hearing goes by any of the plugin's views.
+        assert!(views.want("conv", &Change::thread(Topic::ThreadItems, "b")));
+        assert!(!views.want("conv", &Change::thread(Topic::ThreadItems, "c")));
+        assert!(!views.want("other", &Change::thread(Topic::ThreadItems, "a")));
+        // Only the plugin that declared it counts it, and a plugin declares
+        // only for its own live views.
+        assert!(views.of("other", 1).is_none());
+        assert!(!declare(&mut views, "other", 1, "x"), "another plugin's view");
+        assert!(!declare(&mut views, "other", 99, "x"), "no such view");
+        assert!(views.of("conv", 1).is_some() && !views.declared.contains_key(&99));
+        // Declaring the same again changes nothing; something else marks it.
+        assert!(declare(&mut views, "conv", 1, "a"));
+        assert_eq!(views.of("conv", 1).map(|v| v.changed_at), Some(3));
+        let declared = Declared::new(&[interest(Topic::ThreadItems, Some(&["c"]))]);
+        assert!(views.declare("conv", 1, declared, 4));
+        assert_eq!(views.of("conv", 1).map(|v| v.changed_at), Some(4));
     }
 
     #[test]

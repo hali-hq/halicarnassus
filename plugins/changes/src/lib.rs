@@ -369,6 +369,19 @@ impl Changes {
         let Some(thread) = thread_of(view).filter(|t| !t.is_empty()) else {
             return div();
         };
+        // A drawer's views show one thread: they render for it alone, not
+        // while another thread streams. (A pane follows any thread working
+        // in its checkout, so it goes by `declare`.)
+        interests::subscribe_view(
+            view.id,
+            &[
+                Interest::all(Topic::Views),
+                Interest::all(Topic::Keybindings),
+                Interest::all(Topic::Plugins),
+                Interest::threads(Topic::Threads, [thread.as_str()]),
+                Interest::threads(Topic::ThreadItems, [thread.as_str()]),
+            ],
+        );
         self.track(&thread);
         match view.surface.as_str() {
             SUMMARY => self.summary(&thread),
