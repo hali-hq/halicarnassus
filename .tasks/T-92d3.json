@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795572011,
+      "by": "Paulius Imbrasas",
+      "text": "Fixed in the composer (plugins/composer/src/lib.rs): `thread-created` only queues focus for the thread that's active when it arrives, i.e. one the user made. Threads from `hal thread new` (with --pane, or a plugin's start-thread) no longer take the keyboard when they draw; --focus still goes there through the layout. Merged in 4250281.",
+      "thread": "Focus-stealing fix for hal --pane"
+    }
+  ],
   "created": 1795560434,
   "description": "When threads are created via hal using the --pane argument, they immediately take focus. They shouldn't. Creating a thread in a pane should leave the user's current focus where it is.",
   "id": "T-92d3",
@@ -7,7 +14,7 @@
     "UX"
   ],
   "priority": 0,
-  "status": "todo",
+  "status": "done",
   "title": "hal --pane: new threads take focus, they shouldn't",
-  "updated": 1795560434
+  "updated": 1795572011
 }

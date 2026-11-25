@@ -929,6 +929,11 @@ impl PluginView {
                         .w_full()
                         .max_h(px(max_h))
                         .overflow_y_scroll()
+                        // A press in the input is the input's: without this an
+                        // ancestor's `click` fires on release too, and one that
+                        // focuses the view (`focus-view-itself`) takes the
+                        // keyboard straight back from the input.
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(input),
                 );
             }
