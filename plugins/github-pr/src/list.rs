@@ -144,14 +144,33 @@ impl Prs {
 
     /// Read a list: never read, or `force`d.
     fn fetch_list(&mut self, query: &str, force: bool) {
+        let now = host::now();
         let list = self.lists.entry(query.to_owned()).or_default();
-        if list.reading.is_some() || (list.fetched > 0 && !force) || self.waiting {
+        if let Some((id, started)) = list.reading.clone() {
+            if now < started + GIVE_UP_SECS {
+                self.tick_at(started + GIVE_UP_SECS);
+                return;
+            }
+            process::kill(&id);
+            process::forget(&id);
+            self.jobs.remove(&id);
+            list.reading = None;
+            list.fetched = now;
+            list.error = Some("GitHub didn't answer within a minute.".into());
+        }
+        // Stale: read again (`render_list` asks, so switching to an old tab
+        // or repository reads it; `fetched` bounds it).
+        let stale = list.fetched > 0 && now >= list.fetched + STALE_SECS;
+        if (list.fetched > 0 && !force && !stale) || self.waiting {
             return;
         }
         let result = self.spawn(gh::search_args(query), "", Job::List(query.to_owned()));
         let Some(list) = self.lists.get_mut(query) else { return };
         match result {
-            Ok(id) => list.reading = Some((id, host::now())),
+            Ok(id) => {
+                list.reading = Some((id, now));
+                self.tick_at(now + GIVE_UP_SECS);
+            }
             Err(_) if self.waiting => {}
             Err(err) => {
                 list.error = Some(err);
@@ -184,20 +203,23 @@ impl Prs {
                 self.scopes.push(repo);
             }
         }
+        let last = list.rows.len().saturating_sub(1);
+        let scope = self.scope.as_deref();
         for ask in self.asks.values_mut() {
-            ask.selected = ask.selected.min(list.rows.len().saturating_sub(1));
+            if search_query(ask.tab, scope).as_deref() == Some(query) {
+                ask.selected = ask.selected.min(last);
+            }
         }
     }
 
     /// `gh` said which repository a checkout is.
-    pub(crate) fn repo_found(&mut self, folder: &str, out: &str, ok: bool) {
+    pub(crate) fn repo_found(&mut self, out: &str, ok: bool) {
         let repo = out.lines().map(str::trim).find(|l| gh::is_repo(l)).filter(|_| ok);
-        if let Some(repo) = repo {
-            if !self.scopes.contains(&repo.to_owned()) {
-                self.scopes.insert(0, repo.to_owned());
-                self.scopes.truncate(MAX_SCOPES);
-            }
-            self.folder_repos.insert(folder.to_owned(), repo.to_owned());
+        if let Some(repo) = repo
+            && !self.scopes.iter().any(|s| s == repo)
+        {
+            self.scopes.insert(0, repo.to_owned());
+            self.scopes.truncate(MAX_SCOPES);
         }
     }
 
@@ -222,18 +244,23 @@ impl Prs {
         // The workspace's repository, offered first in the picker.
         let folder = self.asks.get(&view.id).and_then(|a| a.folder.clone());
         if let Some(folder) = folder
-            && !self.folder_repos.contains_key(&folder)
+            && !self.waiting
+            && !self.repo_folders.contains(&folder)
         {
-            self.folder_repos.insert(folder.clone(), String::new());
-            if let Err(err) = self.spawn(gh::repo_args(), &folder, Job::Repo(folder.clone())) {
-                host::log(&format!("can't tell {folder}'s repository: {err}"));
+            match self.spawn(gh::repo_args(), &folder, Job::Repo) {
+                Ok(_) => {
+                    self.repo_folders.insert(folder);
+                }
+                Err(err) => host::log(&format!("can't tell {folder}'s repository: {err}")),
             }
         }
         let Some(ask) = self.asks.get(&view.id) else { return div() };
         let query = search_query(ask.tab, self.scope.as_deref());
         let list = query.as_ref().and_then(|q| self.lists.get(q));
         let keys = self.keys.as_deref().unwrap_or_default();
-        draw(view.id, ask, list, self.scope.as_deref(), &self.scopes, showing, keys)
+        let place =
+            Place { scope: self.scope.as_deref(), scopes: &self.scopes, waiting: self.waiting };
+        draw(view.id, ask, list, &place, showing, keys)
     }
 
     /// An action from a list view.
@@ -315,7 +342,7 @@ impl Prs {
         let shown = host::views()
             .into_iter()
             .find(|v| v.id == view)
-            .map(|v| v.reference.to_string())
+            .map(|v| v.reference)
             .unwrap_or_default();
         self.asks.remove(&view);
         self.show_instead(&shown, &row.key, true);
@@ -350,16 +377,23 @@ impl Prs {
 
 // ---- Drawing ------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments, reason = "one flat builder, its inputs spelled out")]
+/// Where the lists stand, for drawing one.
+struct Place<'a> {
+    scope: Option<&'a str>,
+    scopes: &'a [String],
+    /// The user hasn't yet let the plugin run `gh`.
+    waiting: bool,
+}
+
 fn draw(
     view: u64,
     ask: &Ask,
     list: Option<&List>,
-    scope: Option<&str>,
-    scopes: &[String],
+    place: &Place<'_>,
     showing: Option<&str>,
     keys: &[(&'static str, Vec<String>)],
 ) -> El {
+    let (scope, scopes) = (place.scope, place.scopes);
     let key = |name: &str| keys_of(keys, name).first().cloned().unwrap_or_default();
     let scope_button = div()
         .flex_none()
@@ -416,7 +450,9 @@ fn draw(
                     .intercept(&["enter", "escape", "up", "down"]),
             ),
         );
-    let status = if ask.looking {
+    let status = if place.waiting {
+        Some(("Waiting for you to let Pull requests run gh.".to_owned(), "warning", false))
+    } else if ask.looking {
         Some(("Looking for this branch's pull request…".to_owned(), "text-muted", true))
     } else if ask.resolving {
         Some(("Asking GitHub…".to_owned(), "text-muted", true))
@@ -550,6 +586,14 @@ fn rows(view: u64, ask: &Ask, list: &List) -> El {
     {
         return view::message("Couldn't read the list.", Some(error));
     }
+    // A refresh that failed over rows read before: say so above them.
+    let failed = list.error.as_ref().map(|error| {
+        sel_text(format!("Couldn't read it again: {error}"))
+            .text_xs()
+            .text_color("danger")
+            .px(16.)
+            .py(6.)
+    });
     if list.rows.is_empty() {
         return if list.fetched == 0 {
             view::message("Reading the list…", None)
@@ -571,6 +615,7 @@ fn rows(view: u64, ask: &Ask, list: &List) -> El {
         .scroll_y()
         .py(4.)
         .flex_col()
+        .when_some(failed, El::child)
         .children(list.rows.iter().enumerate().map(|(ix, row)| row_el(ix, row, ix == ask.selected)))
         .when_some(more, El::child)
 }

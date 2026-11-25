@@ -4,11 +4,14 @@
 //! commits, comments and reviews, newest first; Code its changed files,
 //! and the diff of the file picked there.
 //!
-//! *Pull request* (⌥⌘P, ⌘K, or a new pane's launcher `hal.github-pr:new`)
-//! opens the pull request of the branch checked out in the workspace you're
-//! in, or asks which one to open (a URL, `owner/repo#123`, or a number or
-//! branch of that checkout). `/` in a pull request asks for another. Claude
-//! opens one with `hal call github-pr open <which>`.
+//! *GitHub pull request* (⌥⌘P, ⌘K, or a new pane's launcher
+//! `hal.github-pr:new`) opens the pull request of the branch checked out in
+//! the workspace you're in, and shows the list of pull requests while `gh`
+//! looks, or if there's none ([`list`]: yours, those waiting on your
+//! review, a repository's; a box there opens one by URL, `owner/repo#123`,
+//! number or branch). `/` in a pull request shows the list. Claude opens one
+//! with `hal call github-pr open <which>`. Links to pull requests on
+//! github.com open here too (`manifest.links`).
 //!
 //! GitHub's `gh` CLI does the talking, run as the user, so the plugin needs
 //! the "process" capability (see [`gh`] for what it asks). A pull request
@@ -205,7 +208,7 @@ enum Job {
     /// A list's search.
     List(String),
     /// Which repository a checkout is.
-    Repo(String),
+    Repo,
 }
 
 #[derive(Default)]
@@ -216,7 +219,7 @@ struct Prs {
     next: u64,
     /// A diff's rev → (pull request, path).
     revs: HashMap<u64, (String, String)>,
-    /// Views asking which pull request to show.
+    /// Views showing the list of pull requests (the launcher, or `/`).
     asks: HashMap<u64, Ask>,
     /// Running programs waits for the user to allow it.
     waiting: bool,
@@ -240,8 +243,8 @@ struct Prs {
     /// picker offers.
     scope: Option<String>,
     scopes: Vec<String>,
-    /// Checkouts' repositories (empty while `gh` looks).
-    folder_repos: HashMap<String, String>,
+    /// Checkouts whose repository `gh` was asked for (it goes in `scopes`).
+    repo_folders: HashSet<String>,
 }
 
 /// The pull requests `references` show (by name or by link).
@@ -436,6 +439,7 @@ impl Plugin for Prs {
                     st.fetched = 0;
                     st.no_events = false;
                 }
+                self.repo_folders.clear();
                 self.asks.clear();
                 host::request_render();
             }
@@ -872,10 +876,16 @@ impl Prs {
                 }
             }
             Job::List(query) => self.listed(id, &query, &out, ok),
-            Job::Repo(folder) => self.repo_found(&folder, &out, ok),
+            Job::Repo => self.repo_found(&out, ok),
             Job::Resolve(target, branch) => {
                 let key = out.lines().rev().find_map(Key::parse).filter(|_| ok);
                 match (key, target) {
+                    // The branch's, after the user picked or typed another
+                    // meanwhile (or left the list): theirs wins.
+                    (Some(_), Some((view, _)))
+                        if branch
+                            && !self.asks.get(&view).is_some_and(|a| a.looking && !a.resolving) => {
+                    }
                     (Some(key), Some((view, shown))) => {
                         self.asks.remove(&view);
                         // The keyboard only if it's still in that pane: the
@@ -959,6 +969,9 @@ impl Prs {
                 ask.error = Some(NOT_A_PR.into());
             }
             return;
+        }
+        if let Some(ask) = self.asks.get_mut(&view.id) {
+            ask.looking = false;
         }
         let shown = Ref::of(view).map(|r| r.as_string()).unwrap_or_default();
         if let Some(key) = Key::parse(which) {
@@ -1046,7 +1059,7 @@ impl Prs {
             reference: Ref::new(ID, LAUNCHER).as_string(),
             title: TITLE.into(),
             icon: Some("git-branch".into()),
-            detail: Some("The PR of the branch you're on, or one you name".into()),
+            detail: Some("The PR of the branch you're on, or a list of yours".into()),
             keywords: KEYWORDS.map(str::to_owned).to_vec(),
             ..Default::default()
         };
@@ -1126,7 +1139,10 @@ impl Prs {
             return;
         }
         if matches!(verb, "list-tab" | "list-pick" | "scope" | "scope-set" | "list-refresh") {
-            if let Some((view_id, _)) = self.view {
+            // Only in a list (`s` is a key in a pull request's view too).
+            if let Some((view_id, _)) = self.view
+                && self.asks.contains_key(&view_id)
+            {
                 self.list_action(view_id, verb, arg);
             }
             return;
