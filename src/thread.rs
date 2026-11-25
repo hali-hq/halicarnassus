@@ -70,6 +70,18 @@ impl ModelCatalog {
         cx.set_global(catalog);
     }
 
+    /// Ask the CLI for the list in `cwd` (no API request), for when there's
+    /// no project to probe: a first run, whose onboarding lists the models
+    /// to show. A project's probe (`project::ensure`) does this otherwise.
+    pub fn probe(cwd: PathBuf, cx: &mut App) {
+        let task = cx.background_spawn(async move { crate::claude::session::probe(&cwd) });
+        cx.spawn(async move |cx| match task.await {
+            Ok(init) => cx.update(|cx| Self::update(init.models, init.version, cx)),
+            Err(err) => log!("[models] couldn't ask Claude Code for its models: {err:#}"),
+        })
+        .detach();
+    }
+
     /// The list saved by an earlier run, until the CLI reports a fresh one.
     pub fn load_saved(cx: &mut App) {
         let Ok(bytes) = std::fs::read(Self::file()) else { return };

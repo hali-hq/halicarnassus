@@ -82,6 +82,10 @@ fn main() {
             front.or_else(|| state.read(cx).projects.first().map(|p| p.path.clone()))
         {
             project::ensure(&path, cx);
+        } else if cx.try_global::<thread::ModelCatalog>().is_none() {
+            // No project and no saved list (a first run): ask in the data
+            // folder, so onboarding can list Claude Code's models.
+            thread::ModelCatalog::probe(store::data_dir(), cx);
         }
         agent::plugins::init(cx);
         plugins::init(cx);
