@@ -1,0 +1,18 @@
+{
+  "comments": [
+    {
+      "at": 1795564682,
+      "by": "Paulius Imbrasas",
+      "text": "A terminal the user starts now gets the keyboard once a view draws it: ctrl-` / New terminal (own pane), the picker and ⌘K launcher (terminal:new), the closed pane's New terminal, and the tabbed panel's + and Toggle terminal. The plugin notes the new terminal (`focus_next`) and the view that first draws it calls host::focus_view after a 30 ms timer, once the node is mounted. plugins/terminal/src/lib.rs. Checked on a test instance: typed text reached the new shell, and didn't before.",
+      "thread": "T-hhzl: Composer reads views() and every shown thread on each render"
+    }
+  ],
+  "created": 1795550314,
+  "description": "When creating a new terminal via \"new terminal\" selection, the input should be focused. Currently it's not focused right now.",
+  "id": "T-f8va",
+  "labels": [],
+  "priority": 0,
+  "status": "done",
+  "title": "Terminal input focus on \"new terminal\" selection",
+  "updated": 1795564682
+}

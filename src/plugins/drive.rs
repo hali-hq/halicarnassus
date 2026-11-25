@@ -512,7 +512,7 @@ fn no_input(plugin: &str, id: &str) -> String {
 /// new inputs and slots get created). macOS rarely redraws a window that's
 /// behind others, and `hal ui` reads what was last drawn.
 /// Send the window a real pointer event at (`x`, `y`) in window points, as
-/// if the user did it: `down` or `up` with the left button, or `move` (with
+/// if the user did it: `down` or `up` with `button`, or `move` (with
 /// the left button held when `pressed`). Unlike `click`, this goes through
 /// hit testing, so it exercises what a real mouse does: focus, clicks that
 /// need the press and release on the same element, drags and drops. Keys
@@ -523,7 +523,7 @@ pub fn mouse(
     y: f32,
     pressed: bool,
     cmd: bool,
-    right: bool,
+    button: gpui::MouseButton,
     cx: &mut App,
 ) -> Result<String, String> {
     use gpui::{
@@ -536,7 +536,6 @@ pub fn mouse(
     // What `hal modifiers` holds comes along, as with a real mouse.
     let held = window.update(cx, |_, window, _| window.modifiers()).unwrap_or_default();
     let modifiers = Modifiers { platform: cmd || held.platform, ..held };
-    let button = if right { MouseButton::Right } else { MouseButton::Left };
     let event = match kind {
         "down" => PlatformInput::MouseDown(MouseDownEvent {
             button,

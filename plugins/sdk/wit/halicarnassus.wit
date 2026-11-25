@@ -37,6 +37,22 @@ interface types {
         faded(tuple<string, f32>),
     }
 
+    /// A straight blend between two colors across a node's box. To fade
+    /// something out, blend a token to the same token `faded` to 0.
+    record linear-gradient {
+        /// The direction it runs, in degrees, as in CSS: 0 runs bottom to
+        /// top, 90 left to right, 180 top to bottom.
+        angle: f32,
+        /// The color where it starts, and where along the way (0–1) the
+        /// blend begins.
+        start: color,
+        start-at: f32,
+        /// The color where it ends, and where along the way (0–1) the
+        /// blend is done.
+        end: color,
+        end-at: f32,
+    }
+
     variant length {
         px(f32),
         /// Fraction of the parent (1.0 = 100%).
@@ -85,6 +101,9 @@ interface types {
         scroll-x,
         // Look
         bg(color),
+        /// A background that blends from one color to another (in place of
+        /// `bg`; later wins).
+        bg-gradient(linear-gradient),
         border(f32),
         border-t(f32),
         border-r(f32),
@@ -150,6 +169,9 @@ interface types {
         /// They're drawn as chips, like the app's references. Open the ones
         /// you don't handle with `host.open-url`.
         link,
+        /// A click with the middle button (the wheel), released over the
+        /// node: closing a tab, as browsers do.
+        middle-click,
     }
 
     record handler {

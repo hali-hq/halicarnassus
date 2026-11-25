@@ -877,7 +877,7 @@ impl Workspaces {
     }
 
     /// Workspace `ix`'s tab: click to go there, right-click for its menu,
-    /// drag to reorder.
+    /// middle-click to close it, drag to reorder.
     fn tab(&self, ix: usize, catalog: &[CatalogItem], projects: &[Project]) -> El {
         let ws = &self.list[ix];
         let active = ix == self.active;
@@ -913,6 +913,7 @@ impl Workspaces {
             })
             .on_click(action("ws-go", ws.id))
             .on_right_click(action("ws-menu", ws.id))
+            .on_middle_click(action("ws-close", ws.id))
             .draggable(format!("ws:{}", ws.id))
             .drop_target(action("ws-drop", ws.id))
             .when_some(badge, |d, status| {

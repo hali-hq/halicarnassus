@@ -18,6 +18,9 @@ const PANEL: &str = "panel:hal.terminal/terminal";
 /// starts a shell and shows that instead.
 const LAUNCHER: &str = "terminal:new";
 const SETTINGS_PANEL: &str = "panel:hal.terminal/settings";
+/// Timer token, then a view id: give that view the keyboard, now that the
+/// terminal it draws is mounted.
+const FOCUS: &str = "focus:";
 /// Session-state key for the tab list.
 const STATE_KEY: &str = "tabs";
 /// Settings, saved with `host::kv_*`: the shell command (empty: the login
@@ -77,6 +80,10 @@ struct Terminal {
     font_size: f32,
     /// Whether Settings → Terminal was on screen at the last `views-changed`.
     settings_open: bool,
+    /// A terminal the user just started, to get the keyboard once a view
+    /// draws it: its id, and whether that's a pane of its own (`single`)
+    /// rather than the tabbed panel (which may draw it first, for a frame).
+    focus_next: Option<(String, bool)>,
 }
 persist!(Terminal { tabs, active, next, closing, pending });
 
@@ -134,6 +141,7 @@ impl Plugin for Terminal {
                     .and_then(|r| r.id_of(Ref::TERMINAL).map(str::to_owned))
                     .unwrap_or_default();
                 let id = if id == "new" { self.launch(view.id) } else { id };
+                self.take_focus(view.id, &id, true);
                 return self.single(&id);
             }
             "settings" => return self.settings(highlighted_setting(view).as_deref()),
@@ -141,6 +149,12 @@ impl Plugin for Terminal {
         }
         // Drawn before `views-changed` told us of it (or that was missed).
         self.panel_mounted(view.id);
+        if let Some(id) = self.active.clone()
+            && self.moving_out.as_deref() != Some(id.as_str())
+            && !Self::in_own_pane(&id)
+        {
+            self.take_focus(view.id, &id, false);
+        }
         div()
             .size_full()
             .flex_col()
@@ -187,6 +201,13 @@ impl Terminal {
                 );
                 return;
             }
+            // A new terminal is drawn now: give it the keyboard.
+            UiEvent::Timer(token) => {
+                if let Some(view) = token.strip_prefix(FOCUS).and_then(|v| v.parse().ok()) {
+                    host::focus_view(view);
+                }
+                return;
+            }
             _ => return,
         };
         let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
@@ -197,13 +218,14 @@ impl Terminal {
                     host::kv_set(FONT_KEY, Some(&size.to_string()));
                 }
             }
-            "new" => self.new_tab(),
+            "new" => self.new_tab_focused(),
             // A new shell in a pane of its own.
             "new-terminal" => {
                 let before = self.tabs.len();
                 self.new_tab();
                 match self.active.clone() {
                     Some(id) if self.tabs.len() > before => {
+                        self.focus_next = Some((id.clone(), true));
                         host::open(&Ref::terminal(id).as_string(), Placement::Beside)
                     }
                     // Waiting for permission, or it failed: the tabbed panel says so.
@@ -217,7 +239,7 @@ impl Terminal {
                 } else {
                     host::open(PANEL, Placement::Beside);
                     if self.tabs.is_empty() {
-                        self.new_tab();
+                        self.new_tab_focused();
                     }
                 }
             }
@@ -234,8 +256,10 @@ impl Terminal {
             }
             // A pane whose terminal was closed: a new one, in that pane.
             "new-here" => {
+                let before = self.tabs.len();
                 self.new_tab();
-                if let Some(id) = self.active.clone() {
+                if let Some(id) = self.active.clone().filter(|_| self.tabs.len() > before) {
+                    self.focus_next = Some((id.clone(), true));
                     host::open(&Ref::terminal(id).as_string(), Placement::Replace);
                 }
             }
@@ -389,6 +413,7 @@ impl Terminal {
                 return String::new();
             }
         };
+        self.focus_next = Some((id.clone(), true));
         host::call_plugin(
             "hal.layouts",
             "show-instead",
@@ -525,6 +550,25 @@ impl Terminal {
         self.open_tab(default_cwd());
     }
 
+    /// A new terminal in the tabbed panel, which gets the keyboard once drawn.
+    fn new_tab_focused(&mut self) {
+        let before = self.tabs.len();
+        self.new_tab();
+        if self.tabs.len() > before {
+            self.focus_next = self.active.clone().map(|id| (id, false));
+        }
+    }
+
+    /// View `view` draws terminal `id` (`single`: in a pane of its own): if
+    /// that's the one waiting for the keyboard (`focus_next`), give it the
+    /// keyboard once it's mounted (`FOCUS`).
+    fn take_focus(&mut self, view: u64, id: &str, single: bool) {
+        if self.focus_next.as_ref().is_some_and(|(next, s)| next == id && *s == single) {
+            self.focus_next = None;
+            host::set_timer(30, &format!("{FOCUS}{view}"));
+        }
+    }
+
     fn open_tab(&mut self, cwd: String) {
         if let Some(id) = self.spawn(&cwd) {
             self.tabs.push(Tab { id: id.clone(), title: None, cwd, exited: None });
@@ -610,6 +654,7 @@ impl Terminal {
             .when(!active, |d| d.text_color("text-muted"))
             .hover(|s| s.bg("surface-hover").text_color("text"))
             .on_click(action("select", &tab.id))
+            .on_middle_click(action("close", &tab.id))
             .tooltip(tab.cwd.clone())
             // Drag a tab onto a pane to show it there.
             .draggable_reference(Ref::terminal(tab.id.clone()))

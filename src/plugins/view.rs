@@ -1159,6 +1159,17 @@ impl PluginView {
                         }),
                     )
                 }
+                // Pressed and released on the node, as browsers close a tab
+                // (`aux-click`: GPUI's click for the other buttons).
+                t::EventKind::MiddleClick => {
+                    let at = at();
+                    el.on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        if event.is_middle_click() {
+                            cx.stop_propagation();
+                            this.fire(t::UiEvent::Action(at.action(h).to_owned()), cx)
+                        }
+                    }))
+                }
                 t::EventKind::ClickOutside => {
                     let at = at();
                     el.on_mouse_down_out(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
@@ -2713,6 +2724,14 @@ fn apply_styles<E: Styled>(mut e: E, styles: &[t::Style]) -> E {
             S::OverflowHidden => e.overflow_hidden(),
             S::ScrollY | S::ScrollX | S::WindowDrag | S::ObjectCover => e,
             S::Bg(c) => e.bg(resolve_color(c)),
+            // Plugin floats are untrusted: NaN survives `clamp`, so a
+            // gradient with one draws nothing rather than reaching the shader.
+            S::BgGradient(g) if ![g.angle, g.start_at, g.end_at].iter().all(|v| v.is_finite()) => e,
+            S::BgGradient(g) => e.bg(gpui::linear_gradient(
+                g.angle,
+                gpui::linear_color_stop(resolve_color(&g.start), g.start_at.clamp(0., 1.)),
+                gpui::linear_color_stop(resolve_color(&g.end), g.end_at.clamp(0., 1.)),
+            )),
             S::Border(v) => {
                 let w: gpui::AbsoluteLength = px(*v).into();
                 let st = e.style();

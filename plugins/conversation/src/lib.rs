@@ -38,6 +38,8 @@ const FOLDED_MESSAGE_LINES: usize = 6;
 const FOLDED_MESSAGE_CHARS: usize = 600;
 /// How much of a folded message shows (px): about `FOLDED_MESSAGE_LINES`.
 const FOLDED_MESSAGE_H: f32 = 132.;
+/// How much of a folded message's bottom fades out (px): about two lines.
+const FOLDED_FADE_H: f32 = 44.;
 
 #[derive(Default)]
 struct Conversation {
@@ -1407,11 +1409,16 @@ fn user_message(
     let at = host::item_time(thread, item);
     let folds = from && foldable(&body);
     let folded = folds && !unfolded;
-    let body_el = if folded {
-        div().max_h(FOLDED_MESSAGE_H).overflow_hidden().child(body_el)
-    } else {
-        body_el
-    };
+    // Folded, its last lines fade into the bubble, so it reads as text that
+    // runs on rather than a message that ends there.
+    let body_el =
+        if folded {
+            div().max_h(FOLDED_MESSAGE_H).overflow_hidden().relative().child(body_el).child(
+                fade("surface", FOLDED_FADE_H, false).absolute().bottom(0.).left(0.).right(0.),
+            )
+        } else {
+            body_el
+        };
     // Everything sits on the sender's side: the user's right, others' left.
     let side = if from { Justify::Start } else { Justify::End };
     div()
@@ -2763,30 +2770,36 @@ impl Conversation {
     }
 }
 
-/// How tall the fade at the transcript's top is (px), and in how many bands:
-/// half a px each, a device pixel on a Retina display, so each step is a
-/// few percent and no band shows. (2 px bands of 9 steps looked striped; the
-/// host's `shadow` is a faint black that vanishes on a dark theme.)
-const TOP_FADE_H: f32 = 20.;
-const TOP_FADE_STEPS: u16 = 40;
+/// How tall the fade at the transcript's top is (px).
+const TOP_FADE_H: f32 = 40.;
+
+/// A fade's opacity at the edges of its strips, from the solid end to the
+/// clear one: smoothstep at quarters. One linear gradient read as an edge
+/// where it began (20 px of it still looked abrupt); easing in and out
+/// leaves no edge at either end.
+const FADE_CURVE: [f32; 5] = [1., 0.84, 0.5, 0.16, 0.];
+/// How many strips that makes.
+const FADE_STRIPS: f32 = 4.;
+
+/// A strip `height` px tall that fades `token` (the color behind it) from
+/// solid to clear, downwards when `solid_at_top`, upwards otherwise: a few
+/// gradient strips, together a smooth curve. Lay it over what should fade;
+/// it takes no events, so clicks, selection and the wheel reach what's under.
+fn fade(token: &str, height: f32, solid_at_top: bool) -> El {
+    let mut curve = FADE_CURVE;
+    if !solid_at_top {
+        curve.reverse();
+    }
+    let strip = height / FADE_STRIPS;
+    div().h(height).flex_col().children(curve.windows(2).map(|pair| {
+        div().h(strip).flex_none().bg_gradient(180., faded(token, pair[0]), faded(token, pair[1]))
+    }))
+}
 
 /// The transcript's top edge fades into the pane, so text scrolls away
-/// under the header instead of being cut off by a hard line. The contract
-/// has no gradients, so it's thin bands of the pane's color, each fainter
-/// than the one above. Nothing animates: it's a few dozen quads, drawn only
-/// when the transcript is. It takes no events, so clicks, selection and the
-/// wheel reach the transcript under it.
+/// under the header instead of being cut off by a hard line.
 fn top_fade() -> El {
-    let band = TOP_FADE_H / f32::from(TOP_FADE_STEPS);
-    div().absolute().top(0.).left(0.).right(0.).h(TOP_FADE_H).flex_col().children(
-        (0..TOP_FADE_STEPS).map(|step| {
-            // Opaque at the header, clear at the bottom, easing in and out
-            // (smoothstep) so neither end shows an edge.
-            let t = (f32::from(step) + 0.5) / f32::from(TOP_FADE_STEPS);
-            let opacity = 1. - t * t * (3. - 2. * t);
-            div().h(band).flex_none().bg(faded("app-bg", opacity))
-        }),
-    )
+    fade("app-bg", TOP_FADE_H, true).absolute().top(0.).left(0.).right(0.)
 }
 
 /// The transcript's list: one per thread, so `scroll_to_child` reaches the
