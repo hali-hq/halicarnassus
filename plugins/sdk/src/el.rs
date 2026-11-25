@@ -306,7 +306,8 @@ pub fn icon(name: &str) -> El {
     El::new(NodeKind::Icon(name.into()))
 }
 
-/// An image file on disk.
+/// An image file on disk, or `"vector:<name>"` for a vector scene you set
+/// (see [`vector`](crate::vector())).
 pub fn image(path: impl Into<String>) -> El {
     El::new(NodeKind::Image(path.into()))
 }

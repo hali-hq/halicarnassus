@@ -120,6 +120,25 @@ pub struct Pending {
 }
 persist!(Pending { id, name, arguments, state, process, result, is_error, reported, approved });
 
+/// What a request used, in the agent protocol's terms. The server's prefix
+/// cache costs nothing to write: only reads count.
+fn request_tokens(usage: chat::Usage) -> agent::TokenCounts {
+    agent::TokenCounts {
+        input: usage.prompt.saturating_sub(usage.cached),
+        output: usage.completion,
+        cache_read: usage.cached,
+        ..Default::default()
+    }
+}
+
+/// A turn's usage, all on the one model, for before its result: none if
+/// no request reported any. Local models cost nothing we know of.
+fn turn_usage(turn: &Turn, model: String) -> Option<Event> {
+    (turn.tokens != agent::TokenCounts::default()).then(|| Event::TurnUsage {
+        models: vec![agent::ModelUsage { model, tokens: turn.tokens, cost_usd: None }],
+    })
+}
+
 /// A turn in progress.
 #[derive(Clone, Debug, Default)]
 pub struct Turn {
@@ -133,6 +152,8 @@ pub struct Turn {
     pub message_id: String,
     pub calls: Vec<Pending>,
     pub output_tokens: u64,
+    /// What its requests used, together.
+    pub tokens: agent::TokenCounts,
     /// The reason it was handed over, which ends it.
     pub escalated: Option<String>,
     /// Handed to the plugin that started the thread, not to a new thread.
@@ -155,6 +176,7 @@ persist!(Turn {
     message_id,
     calls,
     output_tokens,
+    tokens,
     escalated,
     to_parent,
     tried,
@@ -380,6 +402,13 @@ impl Sess {
     fn reply(&mut self, env: &mut dyn Env, id: &str, stream: Stream) {
         let Some(turn) = &mut self.turn else { return };
         turn.output_tokens += stream.usage.map_or(0, |u| u.completion);
+        if let Some(usage) = stream.usage {
+            let used = request_tokens(usage);
+            let t = &mut turn.tokens;
+            t.input = t.input.saturating_add(used.input);
+            t.output = t.output.saturating_add(used.output);
+            t.cache_read = t.cache_read.saturating_add(used.cache_read);
+        }
         turn.messages.push(stream.message());
         let mut blocks = Vec::new();
         if !stream.thinking.trim().is_empty() {
@@ -407,15 +436,22 @@ impl Sess {
             };
             blocks.push(ContentBlock::ToolUse { id: call.id.clone(), name, input });
         }
-        env.emit(
-            id,
-            &[Event::Assistant {
+        let mut events = vec![Event::Assistant {
+            message_id: stream.message_id.clone(),
+            parent_tool_use_id: None,
+            blocks,
+            cache: None,
+        }];
+        if let Some(usage) = stream.usage {
+            events.push(Event::Usage(agent::RequestUsage {
                 message_id: stream.message_id.clone(),
                 parent_tool_use_id: None,
-                blocks,
-                cache: None,
-            }],
-        );
+                model: Some(self.model(env)),
+                tokens: request_tokens(usage),
+                writes_unsplit: false,
+            }));
+        }
+        env.emit(id, &events);
         if calls.is_empty() {
             if !self.queued.is_empty() {
                 return self.ask_model(env, id);
@@ -836,6 +872,7 @@ impl Sess {
                 events.push(Event::PermissionWithdrawn { request_id: call.id.clone() });
             }
         }
+        events.extend(turn_usage(&turn, self.model(env)));
         events.push(Event::Result(TurnResult {
             is_error: true,
             subtype: "error_during_execution".into(),
@@ -863,6 +900,7 @@ impl Sess {
         if is_error && let Some(error) = &text {
             events.push(Event::CommandFailed { command: "send".into(), error: error.clone() });
         }
+        events.extend(turn_usage(&turn, self.model(env)));
         events.push(Event::Result(TurnResult {
             is_error,
             subtype: if is_error { "error" } else { "success" }.into(),
@@ -1087,6 +1125,19 @@ mod tests {
              one):\nSay hello"
         );
         assert!(matches!(env.events[0], Event::SessionInfo { .. }));
+        // The request's usage after its reply, the turn's before its result.
+        let ix = |pick: fn(&Event) -> bool| env.events.iter().position(pick).unwrap();
+        let reply = ix(|e| matches!(e, Event::Assistant { .. }));
+        let request = ix(|e| matches!(e, Event::Usage(_)));
+        let turn = ix(|e| matches!(e, Event::TurnUsage { .. }));
+        let end = ix(|e| matches!(e, Event::Result(_)));
+        assert!(reply < request && turn < end);
+        let tokens = agent::TokenCounts { input: 26, output: 6, ..Default::default() };
+        let Event::Usage(usage) = &env.events[request] else { unreachable!() };
+        assert_eq!(usage.tokens, tokens);
+        assert!(usage.model.is_some());
+        let Event::TurnUsage { models } = &env.events[turn] else { unreachable!() };
+        assert_eq!((models[0].tokens, models[0].cost_usd), (tokens, None));
     }
 
     #[test]

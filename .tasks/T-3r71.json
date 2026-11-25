@@ -1,7 +1,10 @@
 {
+  "blocked-by": [
+    "T-t8yv"
+  ],
   "comments": [],
   "created": 1795311135,
-  "description": "Raised 2026-11-21 while simplifying the conversation header. The idea is a separate plugin with\ngraphs of how cost and tokens change over time: per thread, per project, per day or per model.\nFun extras: cache hit rate, and what the cache saved. A per-thread sparkline could also sit in\nthe header's session details popover.\n- **Already exposed:** every `turn-end` item has that turn's cost (the host takes the\n  difference of the CLI's running total), its output tokens and its duration. A plugin can\n  walk `thread-items` across all threads today. Threads have `created-at`/`updated-at`.\n- **Missing:**\n  - **Timestamps:** items have none, so the plugin can plot cost per turn but not by time.\n    Record when each turn ends.\n  - **Full usage:** the per-request cache read/written figures are parsed in\n    `src/claude/protocol.rs` (for the cache expiry), but nothing keeps them per turn.\n  - **Per-turn model and input tokens:** not stored either.\n\n  All of this needs host and WIT changes. Turns saved before the change won't have it.\n  Claude Code's own session `.jsonl` files do have per-request usage and timestamps, but they\n  have no cost, and plugins can't read the disk.\n- **Drawing:** bar charts work with today's `div`s (`h`, `w_frac`). Line or area charts need\n  a vector node (a polyline or path) in the WIT, which other plugins could use too.\n- **Suggested first step:** start recording the turn timestamp and full usage on the host\n  now, before the plugin exists, so there's history to graph when it's built.\n\n_Moved from docs/planned.md (Ideas)._",
+  "description": "Graphs of how cost, tokens and cache use change over time **across threads**: per project, per day, per model, top threads. The per-thread timeline is T-t8yv; this is the separate, later idea (decided 2026-11-24). Raised 2026-11-21 while simplifying the conversation header.\n\n## Notes from the T-t8yv discussion (2026-11-24)\n- **Data:** T-t8yv records each request's usage, model and time on its assistant item, and each turn's per-model usage and cost on `turn-end`. That's everything this needs; items already have `at` timestamps. Turns from before T-t8yv have only cost and output tokens (and no time before `at` was recorded).\n- **Savings in dollars without a price table:** Claude Code's `result` line has `model_usage_since_last_result` with `costUSD` per model, so each model's input price falls out of the turn (see T-t8yv).\n- **Likely home:** a mode of the same Usage pane (\"this thread\" / \"all threads\"), not a new plugin. Same timeline vocabulary: bars for cost split into cache read/written/input/output, lines for cumulative cost (vector node, T-9mhv).\n- **Fun extras:** what the cache saved per day, what expired caches cost (rewrites after idle), whether the 1-hour cache and idle-compact (hal.idle-compact) pay for themselves, cost by model.\n- **Open:** reading every thread's items is heavy; the host may need a usage index (per thread, per day) kept as turns end, rather than plugins walking `thread-items` for all threads. Claude Code's own `.jsonl` session files have usage and timestamps but no cost, and plugins can't read the disk.",
   "id": "T-3r71",
   "labels": [
     "plugins",
@@ -10,6 +13,6 @@
   "priority": 0,
   "size": "l",
   "status": "backlog",
-  "title": "Cost and token tracking over time (a usage plugin)",
-  "updated": 1795318980
+  "title": "Usage across threads: cost, tokens and cache by day, project and model",
+  "updated": 1795559839
 }

@@ -1572,7 +1572,9 @@ fn reach(effect: &Effect) -> Reach {
         // the next changes concern.
         | Effect::Subscribe(_)
         // Its handler tells those who show it.
-        | Effect::LogToDiskChanged => Reach::Nothing,
+        | Effect::LogToDiskChanged
+        // Its handler redraws the views showing the scene, no others.
+        | Effect::VectorScene(_) => Reach::Nothing,
         Effect::RequestRender
         | Effect::SetInputText(..)
         | Effect::ReplaceInputRange(..)
@@ -1874,6 +1876,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             Effect::OpenUrl(url) => cx.open_url(&url),
             Effect::RequestRender => {}
+            Effect::VectorScene(name) => super::vector::scene_changed(plugin_id, &name, cx),
             Effect::SetTimer(ms, token) => {
                 let id = plugin_id.to_owned();
                 cx.spawn(async move |cx| {

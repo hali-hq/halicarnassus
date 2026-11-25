@@ -255,6 +255,10 @@ overlays, splits and drops (`layouts`), modals (`palette`), plugin management
 (`plugin-manager`), Settings sections from other plugins (`settings`), viewers and the catalog (`terminal`, `viewer`), switching the theme at
 runtime (`themes`).
 
+Charts and edges between boxes are vector scenes: `vector(name, &scene)` sets a
+`VectorScene` (paths with Béziers, arrowheads and dashes, rects, circles, in theme colors)
+and returns the node drawing it, stretched to fill its box with strokes and radii kept in px.
+
 ## Features
 
 - A **browser** in panes: the system's WebKit (no bundled engine), so it opens fast and costs
@@ -395,6 +399,7 @@ src/
     registry.rs        loaded plugins, events, effects, keybindings, theme
     manager.rs         discover · build · watch · hot-swap · customize · create
     view.rs            plugin nodes → GPUI elements (lists, slots, overlays, selection)
+    vector.rs          vector scenes plugins set, drawn as GPUI paths by `image("vector:…")`
     inputs.rs          native text inputs owned by plugins
     root.rs            window root: layout, modal, build splash, rescue screen
     config.rs          layout / disabled choices (ui.json), plugin storage

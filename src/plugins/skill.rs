@@ -418,6 +418,12 @@ Read these before writing code:
   `host::sliders` in `init`), `list()` (virtualized rows), `mount()` (another panel;
   `.h_auto()` makes it as tall as its content), `overlay()` (menus, popovers), buttons, and
   Tailwind-like styles. Theme tokens and icon names are listed at the top.
+- Charts, timelines and edges between boxes: `vector(name, &scene)` (in `{sdk}/src/vector.rs`)
+  draws a `VectorScene` of paths (lines, Béziers, arrowheads, dashes), rects and circles in
+  theme colors, stretched to fill the node (give it a size). Scene units stretch, stroke
+  widths and radii stay in px. Call it from `render`: an unchanged scene costs nothing.
+  A name is one scene across the plugin's views, kept until `host::clear_vector_scene`:
+  clear per-row scenes (`spark-{{id}}`) once their rows go.
 - Lists you move through with the keyboard: give the `scroll_y()` box an `id` and call
   `host::scroll_to_child(id, child)` when the highlight moves, so it stays in view (the
   palette and the tiling picker do this). A highlight inside one tall row of a `list()` (an

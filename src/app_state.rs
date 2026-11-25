@@ -420,13 +420,15 @@ impl AppState {
     /// Whether the thread's items changed.
     fn sync_revs(&mut self, thread: &Entity<Thread>, cx: &mut Context<Self>) -> bool {
         let tracked = |id: &str| self.revs.get(id).is_some_and(|r| r.status.is_some());
-        let (id, dirty, len, status, pending, unseen) = thread.update(cx, |t, _| {
+        let (id, dirty, len, status, pending, unseen, tokens) = thread.update(cx, |t, _| {
             let dirty = t.take_dirty();
+            let tokens = t.take_tokens_changed();
             // Only a change can add or settle a prompt, but a thread seen for
             // the first time may already be waiting (handed over by a
             // restart in place mid-prompt).
             let pending = (dirty.is_some() || !tracked(&t.id)).then(|| pending_prompts(t));
-            (t.id.clone(), dirty, t.items.len(), t.status.clone(), pending, t.finished_unseen())
+            let unseen = t.finished_unseen();
+            (t.id.clone(), dirty, t.items.len(), t.status.clone(), pending, unseen, tokens)
         });
         let entry = self.revs.entry(id.clone()).or_default();
         let first_sync = entry.status.is_none();
@@ -439,6 +441,9 @@ impl AppState {
             entry.revs.truncate(from.min(len));
             entry.revs.resize(len, rev);
         }
+        // Token usage comes with the items (`token-usage`), but no item
+        // changed: plugins hear of it, the transcript redraws nothing.
+        let items_changed = items_changed || tokens;
 
         let mut events = Vec::new();
         let had_input = !entry.pending.is_empty();
@@ -813,16 +818,7 @@ impl AppState {
         };
         let mut snapshot: store::ThreadSnapshot =
             serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
-        let now = store::now_unix();
-        snapshot.id = uuid::Uuid::new_v4().to_string();
-        snapshot.title = Some(format!("{title} (fork)"));
-        snapshot.created_at = now;
-        snapshot.updated_at = now;
-        snapshot.total_cost = 0.;
-        snapshot.outbox.clear();
-        snapshot.fork_pending = true;
-        // The original stands for the import; a fork is a thread of its own.
-        snapshot.imported = None;
+        as_fork(&mut snapshot, &title, store::now_unix());
         let fork = cx.new(|_| Thread::from_snapshot(snapshot));
         self.register_thread(&fork, cx);
         let project = self.projects.iter_mut().find(|p| p.threads.contains(&parent));
@@ -1593,6 +1589,21 @@ fn worktree_project_candidates(path: &Path) -> Vec<PathBuf> {
     candidates
 }
 
+/// Make a thread's saved state a fork of it: a thread of its own, from now
+/// on, whose cost and token use start at nothing (they're the original's).
+fn as_fork(snapshot: &mut store::ThreadSnapshot, title: &str, now: u64) {
+    snapshot.id = uuid::Uuid::new_v4().to_string();
+    snapshot.title = Some(format!("{title} (fork)"));
+    snapshot.created_at = now;
+    snapshot.updated_at = now;
+    snapshot.total_cost = 0.;
+    snapshot.tokens = crate::tokens::TokenLog::default();
+    snapshot.outbox.clear();
+    snapshot.fork_pending = true;
+    // The original stands for the import; a fork is a thread of its own.
+    snapshot.imported = None;
+}
+
 /// Whether two folders are the same, through symlinks (`/tmp` and
 /// `/private/tmp`) when they exist.
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -1606,6 +1617,20 @@ fn same_path(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fork_starts_without_the_originals_cost_and_tokens() {
+        let mut original = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        original.total_cost = 1.5;
+        original.tokens.turn(Vec::new(), 3, 10);
+        let bytes = store::encode_thread(&original.snapshot()).unwrap();
+        let mut fork: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
+        as_fork(&mut fork, "T", 20);
+        assert_ne!(fork.id, original.id);
+        assert_eq!((fork.title.as_deref(), fork.total_cost), (Some("T (fork)"), 0.));
+        assert!(fork.tokens.is_empty());
+        assert!(fork.fork_pending);
+    }
 
     #[test]
     fn unreadable_threads_go_before_the_next_thread_kept() {

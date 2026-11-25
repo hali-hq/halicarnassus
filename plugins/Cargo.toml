@@ -7,7 +7,7 @@
 [workspace]
 resolver = "3"
 exclude = ["sdk/gen"]
-members = ["sdk", "claude", "codex", "layouts", "sidebar", "conversation", "composer", "palette", "plugin-manager", "terminal", "files", "viewer", "themes", "settings", "key-helper", "idle-compact", "background", "browser", "task-manager", "changes", "agents", "notifications", "import", "preview", "git-history", "about", "menu-bar", "mini-agent", "local"]
+members = ["sdk", "claude", "codex", "layouts", "sidebar", "conversation", "composer", "palette", "plugin-manager", "terminal", "files", "viewer", "themes", "settings", "key-helper", "idle-compact", "background", "browser", "task-manager", "changes", "agents", "notifications", "import", "preview", "git-history", "about", "menu-bar", "mini-agent", "local", "usage"]
 
 [workspace.package]
 edition = "2024"

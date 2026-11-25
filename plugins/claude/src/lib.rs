@@ -240,12 +240,13 @@ impl Claude {
         let events: Vec<Event> = read
             .iter()
             .filter(|line| !line.trim().is_empty())
-            .filter_map(|line| match protocol::parse_line(line) {
-                Some(event) => Some(event),
-                // A message a thread doesn't need.
-                None if line.trim_start().starts_with('{') => None,
+            .flat_map(|line| match protocol::parse_events(line) {
                 // stderr shares the pipe: what isn't JSON is from there.
-                None => Some(Event::Stderr { line: line.to_owned() }),
+                events if events.is_empty() && !line.trim_start().starts_with('{') => {
+                    vec![Event::Stderr { line: line.to_owned() }]
+                }
+                // Nothing, for a message a thread doesn't need.
+                events => events,
             })
             .collect();
         emit(id, &events);

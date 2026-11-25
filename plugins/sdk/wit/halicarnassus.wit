@@ -377,7 +377,8 @@ interface types {
         markdown(string),
         /// A built-in icon by name (see the docs for the list).
         icon(string),
-        /// An image file on disk.
+        /// An image file on disk, or `vector:<name>`: a scene you set with
+        /// `set-vector-scene`, drawn as vectors to fill the node.
         image(string),
         /// The pulsing activity dot.
         spinner,
@@ -398,6 +399,67 @@ interface types {
         /// `ui-event::split-resized` on release: store the sizes and render
         /// them back (it's a controlled component).
         split(split-spec),
+    }
+
+    // ---- Vector scenes (`set-vector-scene`) ----------------------------------
+
+    /// How a shape is painted. Stroke widths are in px, whatever the scale.
+    record vector-paint {
+        fill: option<color>,
+        stroke: option<color>,
+        stroke-width: f32,
+        /// Dash and gap lengths in px; none for a solid stroke.
+        dash: option<tuple<f32, f32>>,
+    }
+
+    variant vector-segment {
+        line-to(tuple<f32, f32>),
+        /// Two control points, then the end point.
+        cubic-to(tuple<tuple<f32, f32>, tuple<f32, f32>, tuple<f32, f32>>),
+    }
+
+    record vector-path {
+        start: tuple<f32, f32>,
+        segments: list<vector-segment>,
+        /// Join the end back to the start (and fill the inside).
+        closed: bool,
+        /// Draw an arrowhead at the end, along the last segment.
+        arrow: bool,
+        paint: vector-paint,
+    }
+
+    record vector-rect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        /// Corner radius in px.
+        radius: f32,
+        paint: vector-paint,
+    }
+
+    record vector-circle {
+        /// The centre, in scene units.
+        x: f32,
+        y: f32,
+        /// In px, so dots stay round when the scene is stretched.
+        radius: f32,
+        paint: vector-paint,
+    }
+
+    variant vector-shape {
+        path(vector-path),
+        rect(vector-rect),
+        circle(vector-circle),
+    }
+
+    /// Shapes in a `width` x `height` coordinate space (y down), stretched to
+    /// fill the node that shows it, x and y independently: a timeline's
+    /// points can be (seconds, dollars). Later shapes draw over earlier ones.
+    record vector-scene {
+        width: f32,
+        height: f32,
+        shapes: list<vector-shape>,
     }
 
     record node {
@@ -1175,6 +1237,64 @@ interface types {
         output-tokens: option<u64>,
     }
 
+    /// What one API request used (`token-usage`). Token counts are the
+    /// provider's own: `input` is the uncached part of the prompt.
+    record request-tokens {
+        /// The first transcript item of the reply, to jump to; none if it
+        /// made none (or it's a subagent's, whose replies aren't items).
+        item: option<u64>,
+        /// When the reply started arriving (unix milliseconds).
+        at-ms: u64,
+        model: string,
+        /// The Agent/Task tool call (its tool use id) whose subagent made
+        /// the request; none for the thread's own requests.
+        subagent: option<string>,
+        input: u64,
+        /// For a subagent's request, a lower bound: Claude Code reports
+        /// only what it had generated when the reply started. The turn's
+        /// `model-tokens` have the real total.
+        output: u64,
+        cache-read: u64,
+        /// Cache written with the 5-minute lifetime (1.25x input price).
+        cache-written-5m: u64,
+        /// Cache written with the 1-hour lifetime (2x input price).
+        cache-written-1h: u64,
+    }
+
+    /// One model's share of a turn, as the provider billed it, subagents
+    /// included.
+    record model-tokens {
+        model: string,
+        input: u64,
+        output: u64,
+        cache-read: u64,
+        cache-written-5m: u64,
+        cache-written-1h: u64,
+        /// Dollars; none when the provider doesn't say (local models).
+        cost: option<f64>,
+    }
+
+    /// A turn's use, per model. When all are known, their costs add up to
+    /// its `turn-end`'s `cost`, everything billed included (a `/compact`'s
+    /// summary too).
+    /// Older turns that were the first of a resumed session may show a
+    /// larger `turn-end` cost (the whole session's so far, as Claude Code
+    /// restores it): trust the models' costs.
+    record turn-tokens {
+        /// The turn's `turn-end` item.
+        item: u64,
+        /// When it ended (unix milliseconds).
+        at-ms: u64,
+        models: list<model-tokens>,
+    }
+
+    /// A thread's token use, oldest first. Only what the app recorded:
+    /// turns from before it did (2026-11-24) have neither.
+    record thread-token-usage {
+        requests: list<request-tokens>,
+        turns: list<turn-tokens>,
+    }
+
     variant item {
         user(tuple<string, list<attachment>>),
         /// (text, still streaming)
@@ -1625,6 +1745,7 @@ interface host {
         input-span, input-chip, message-sender, work-location, mention-source, send-options,
         background-task, extension, extension-ref, axis, drag-state, drag-card,
         notification-spec, notification,
+        thread-token-usage, vector-scene,
     };
 
     /// A line in your log, as if printed (see `log-lines`).
@@ -1666,6 +1787,15 @@ interface host {
     /// Claude read it, a turn's end when the turn ended. None for items from
     /// before the app recorded times.
     item-time: func(thread: string, item: u64) -> option<u64>;
+    /// Tokens and cost per API request and per turn.
+    /// Changes come with the thread's items (re-read when they change).
+    /// It copies the whole log: call it only when `token-usage-revision`
+    /// changed.
+    token-usage: func(thread: string) -> thread-token-usage;
+    /// Changes whenever the thread's token log does (a request or turn
+    /// added or updated); cheap to call. Call `token-usage` only when this
+    /// changes. 0 for a thread that isn't there.
+    token-usage-revision: func(thread: string) -> u64;
     /// Every provider's models: Claude Code's, then each provider plugin's
     /// with values qualified as `<provider>:<model>`. Picking one for a new
     /// thread makes it run on that provider; a thread that has started keeps
@@ -1853,6 +1983,11 @@ interface host {
     open-url: func(url: string);
     /// Re-render all your views.
     request-render: func();
+    /// Set (or replace) a named vector scene: an `image("vector:<name>")`
+    /// node draws it. Scenes are yours alone and last until you clear them or
+    /// unload. Setting the scene it already has costs no redraw.
+    set-vector-scene: func(name: string, scene: vector-scene);
+    clear-vector-scene: func(name: string);
     /// Fire `ui-event::timer(token)` after `ms` milliseconds.
     set-timer: func(ms: u32, token: string);
     /// Show a panel ("<plugin-id>/<panel>") in a modal layer over everything,
