@@ -15,7 +15,7 @@
   ],
   "priority": 4,
   "size": "s",
-  "status": "todo",
+  "status": "backlog",
   "title": "Gate interrupt, archive and delete behind the threads capability",
-  "updated": 1795526214
+  "updated": 1795581065
 }
