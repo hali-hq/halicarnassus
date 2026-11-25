@@ -50,8 +50,8 @@ enum Figure {
 
 #[derive(Debug)]
 struct Participant {
-    /// As the source names it (tests read it; drawing needs only the label).
-    #[cfg_attr(not(test), expect(dead_code))]
+    /// As the source names it.
+    #[cfg_attr(not(test), expect(dead_code, reason = "tests read it; drawing needs the label"))]
     id: String,
     label: String,
     figure: Figure,
