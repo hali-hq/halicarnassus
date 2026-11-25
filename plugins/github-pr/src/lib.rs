@@ -746,6 +746,14 @@ impl Prs {
                 let reread = st.stale;
                 match gh::parse_pr(&out) {
                     Ok(pr) => {
+                        // Merged or closed: nothing more to follow (a
+                        // reopen shows when it's next drawn and read).
+                        if !pr.state.is_open()
+                            && let Some(listener) = st.listener.take()
+                        {
+                            process::kill(&listener.id);
+                            process::forget(&listener.id);
+                        }
                         if st.pr.as_ref().is_some_and(|old| old.head_oid != pr.head_oid) {
                             // New commits: the files and patches read are out of date.
                             st.forget_files();
