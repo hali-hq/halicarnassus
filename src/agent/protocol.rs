@@ -138,8 +138,10 @@ pub struct TurnResult {
     /// The agent's word for how it ended, e.g. `success` or `error_max_turns`.
     pub subtype: String,
     pub result: Option<String>,
-    /// What the agent's process has cost so far, in US dollars: a running
-    /// total since it started, not this turn's share.
+    /// What the agent has cost so far, in US dollars: a running total, not
+    /// this turn's share. Used only when [`AgentEvent::TurnUsage`] doesn't
+    /// give every model's cost; it may start from what a resumed session
+    /// cost before (Claude Code carries that over).
     pub cost_usd: Option<f64>,
     pub duration_ms: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -260,6 +262,15 @@ pub enum AgentEvent {
     /// Work the session runs on its own: background commands, monitors,
     /// subagents.
     Task(TaskEvent),
+    /// What an API request used. Send it after the request's
+    /// [`AgentEvent::Assistant`], and again whenever the figures grow: the
+    /// last one for a message counts.
+    Usage(RequestUsage),
+    /// What the turn used, per model, subagents included. Send it just
+    /// before the turn's [`AgentEvent::Result`].
+    TurnUsage {
+        models: Vec<ModelUsage>,
+    },
     /// The turn is over.
     Result(TurnResult),
     /// A line the agent's process wrote to stderr.
@@ -338,6 +349,50 @@ impl CacheUsage {
     pub fn used(&self) -> bool {
         self.read + self.written_5m + self.written_1h > 0
     }
+}
+
+/// Tokens a request (or a turn) used, as the provider counts them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TokenCounts {
+    /// The uncached part of the prompt.
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    /// Written to the cache with the 5-minute and the 1-hour lifetime.
+    pub written_5m: u64,
+    pub written_1h: u64,
+}
+
+/// What one API request used (see [`AgentEvent::Usage`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RequestUsage {
+    /// The message it made, as in [`AgentEvent::Assistant`]. Empty: the
+    /// agent's own message streaming now (the last
+    /// [`AgentEvent::MessageStart`]'s), for figures that come at the end of
+    /// its stream.
+    pub message_id: String,
+    /// Set when a subagent (that tool call) made the request.
+    pub parent_tool_use_id: Option<String>,
+    /// The model that answered; `None`: as reported before for the message.
+    pub model: Option<String>,
+    pub tokens: TokenCounts,
+    /// You knew only the total written to the cache: `written_5m` holds it
+    /// all, a guess. It doesn't replace a split reported before for the
+    /// message, unless it's more.
+    pub writes_unsplit: bool,
+}
+
+/// One model's share of a turn (see [`AgentEvent::TurnUsage`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelUsage {
+    pub model: String,
+    pub tokens: TokenCounts,
+    /// In US dollars; `None` when the provider doesn't say. When every
+    /// model's is set, their sum is the turn's cost: everything billed.
+    pub cost_usd: Option<f64>,
 }
 
 /// A message from another session (see [`AgentEvent::PeerMessage`]).
@@ -649,6 +704,21 @@ mod tests {
             json!({"type": "result", "is_error": false, "subtype": "success", "result": null, "cost_usd": 0.5,
                 "duration_ms": null, "output_tokens": null}),
         );
+        round_trip(
+            AgentEvent::Usage(RequestUsage {
+                message_id: String::new(),
+                parent_tool_use_id: None,
+                model: None,
+                tokens: TokenCounts { output: 7, ..Default::default() },
+                writes_unsplit: false,
+            }),
+            json!({"type": "usage", "message_id": "", "parent_tool_use_id": null, "model": null,
+                "tokens": {"input": 0, "output": 7, "cache_read": 0, "written_5m": 0, "written_1h": 0}, "writes_unsplit": false}),
+        );
+        round_trip(
+            AgentEvent::TurnUsage { models: vec![] },
+            json!({"type": "turn_usage", "models": []}),
+        );
         round_trip(AgentEvent::Stderr { line: "x".into() }, json!({"type": "stderr", "line": "x"}));
         round_trip(AgentEvent::Exited { code: Some(1) }, json!({"type": "exited", "code": 1}));
     }
@@ -831,6 +901,26 @@ mod tests {
                 tool_uses: Some(1),
                 last_tool: Some("Read".into()),
             }),
+            AgentEvent::Usage(RequestUsage {
+                message_id: "m1".into(),
+                parent_tool_use_id: Some("t".into()),
+                model: Some("opus".into()),
+                tokens: TokenCounts {
+                    input: 1,
+                    output: 2,
+                    cache_read: 3,
+                    written_5m: 4,
+                    written_1h: 5,
+                },
+                writes_unsplit: true,
+            }),
+            AgentEvent::TurnUsage {
+                models: vec![ModelUsage {
+                    model: "opus".into(),
+                    tokens: TokenCounts { input: 1, ..Default::default() },
+                    cost_usd: Some(0.5),
+                }],
+            },
             AgentEvent::Result(TurnResult {
                 is_error: false,
                 subtype: "success".into(),

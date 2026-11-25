@@ -29,6 +29,7 @@ mod stall;
 mod store;
 mod textfiles;
 mod thread;
+mod tokens;
 mod ui;
 mod updater;
 mod usage;

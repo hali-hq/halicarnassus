@@ -190,9 +190,57 @@ impl Host for HostState {
         }
     }
 
-    // Token usage (T-t8yv): a placeholder until the host records it.
-    fn token_usage(&mut self, _thread: String) -> t::ThreadTokenUsage {
-        t::ThreadTokenUsage { requests: Vec::new(), turns: Vec::new() }
+    fn token_usage_revision(&mut self, thread: String) -> u64 {
+        self.reads("token-usage-revision", &[Topic::ThreadItems], Read::Thread(&thread));
+        let cx = self.app();
+        let entity = app_state::get(cx).read(cx).thread(&thread, cx);
+        entity.map_or(0, |entity| entity.read(cx).tokens_revision)
+    }
+
+    fn token_usage(&mut self, thread: String) -> t::ThreadTokenUsage {
+        self.reads("token-usage", &[Topic::ThreadItems], Read::Thread(&thread));
+        let cx = self.app();
+        let Some(entity) = app_state::get(cx).read(cx).thread(&thread, cx) else {
+            return t::ThreadTokenUsage { requests: Vec::new(), turns: Vec::new() };
+        };
+        let log = &entity.read(cx).tokens;
+        let requests = log
+            .requests
+            .iter()
+            .map(|r| t::RequestTokens {
+                item: r.item,
+                at_ms: r.at_ms,
+                model: r.model.clone(),
+                subagent: r.subagent.clone(),
+                input: r.tokens.input,
+                output: r.tokens.output,
+                cache_read: r.tokens.cache_read,
+                cache_written_5m: r.tokens.written_5m,
+                cache_written_1h: r.tokens.written_1h,
+            })
+            .collect();
+        let turns = log
+            .turns
+            .iter()
+            .map(|turn| t::TurnTokens {
+                item: turn.item,
+                at_ms: turn.at_ms,
+                models: turn
+                    .models
+                    .iter()
+                    .map(|m| t::ModelTokens {
+                        model: m.model.clone(),
+                        input: m.tokens.input,
+                        output: m.tokens.output,
+                        cache_read: m.tokens.cache_read,
+                        cache_written_5m: m.tokens.written_5m,
+                        cache_written_1h: m.tokens.written_1h,
+                        cost: m.cost,
+                    })
+                    .collect(),
+            })
+            .collect();
+        t::ThreadTokenUsage { requests, turns }
     }
 
     fn item_time(&mut self, thread: String, item: u64) -> Option<u64> {

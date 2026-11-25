@@ -1221,13 +1221,16 @@ interface types {
         /// The first transcript item of the reply, to jump to; none if it
         /// made none (or it's a subagent's, whose replies aren't items).
         item: option<u64>,
-        /// When the reply arrived (unix milliseconds).
+        /// When the reply started arriving (unix milliseconds).
         at-ms: u64,
         model: string,
         /// The Agent/Task tool call (its tool use id) whose subagent made
         /// the request; none for the thread's own requests.
         subagent: option<string>,
         input: u64,
+        /// For a subagent's request, a lower bound: Claude Code reports
+        /// only what it had generated when the reply started. The turn's
+        /// `model-tokens` have the real total.
         output: u64,
         cache-read: u64,
         /// Cache written with the 5-minute lifetime (1.25x input price).
@@ -1249,6 +1252,12 @@ interface types {
         cost: option<f64>,
     }
 
+    /// A turn's use, per model. When all are known, their costs add up to
+    /// its `turn-end`'s `cost`, everything billed included (a `/compact`'s
+    /// summary too).
+    /// Older turns that were the first of a resumed session may show a
+    /// larger `turn-end` cost (the whole session's so far, as Claude Code
+    /// restores it): trust the models' costs.
     record turn-tokens {
         /// The turn's `turn-end` item.
         item: u64,
@@ -1758,7 +1767,13 @@ interface host {
     item-time: func(thread: string, item: u64) -> option<u64>;
     /// Tokens and cost per API request and per turn.
     /// Changes come with the thread's items (re-read when they change).
+    /// It copies the whole log: call it only when `token-usage-revision`
+    /// changed.
     token-usage: func(thread: string) -> thread-token-usage;
+    /// Changes whenever the thread's token log does (a request or turn
+    /// added or updated); cheap to call. Call `token-usage` only when this
+    /// changes. 0 for a thread that isn't there.
+    token-usage-revision: func(thread: string) -> u64;
     /// Every provider's models: Claude Code's, then each provider plugin's
     /// with values qualified as `<provider>:<model>`. Picking one for a new
     /// thread makes it run on that provider; a thread that has started keeps

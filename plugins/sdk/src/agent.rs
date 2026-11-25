@@ -434,6 +434,16 @@ pub enum Event {
     /// Work the agent runs beside the conversation (background commands,
     /// subagents, …).
     Task(TaskEvent),
+    /// What an API request used (for the Usage pane). Send
+    /// it after the request's [`Event::Assistant`], and again whenever the
+    /// figures grow: the last one for a message counts.
+    Usage(RequestUsage),
+    /// What the turn used, per model, subagents included. Send it just
+    /// before the turn's [`Event::Result`].
+    TurnUsage {
+        /// One per model the turn used.
+        models: Vec<ModelUsage>,
+    },
     /// The turn is over.
     Result(TurnResult),
     /// A line the agent wrote to stderr (shown if it exits unexpectedly).
@@ -538,6 +548,8 @@ impl Event {
             ),
             Event::ContextUsage(usage) => ("context_usage", usage.to_json()),
             Event::Task(task) => ("task", task.to_json()),
+            Event::Usage(usage) => ("usage", usage.to_json()),
+            Event::TurnUsage { models } => ("turn_usage", object([("models", models.to_json())])),
             Event::Result(result) => ("result", result.to_json()),
             Event::Stderr { line } => ("stderr", object([("line", line.to_json())])),
             Event::ProcessStarted { pid } => ("process_started", object([("pid", pid.to_json())])),
@@ -695,8 +707,11 @@ pub struct TurnResult {
     pub subtype: String,
     /// The agent's final text, or the error.
     pub result: Option<String>,
-    /// What the agent has cost so far, in US dollars: a running total since
-    /// its process started, not this turn's share.
+    /// What the agent has cost so far, in US dollars: a running total, not
+    /// this turn's share. The app takes the difference from the last one,
+    /// and only when [`Event::TurnUsage`] doesn't give every model's cost.
+    /// It may start from what a resumed session cost before (Claude Code
+    /// carries that over).
     pub cost_usd: Option<f64>,
     /// How long the turn took, in milliseconds.
     pub duration_ms: Option<u64>,
@@ -871,6 +886,58 @@ pub struct CacheUsage {
 }
 persist!(CacheUsage { read, written_5m, written_1h });
 
+/// Tokens a request (or a turn) used, as the provider counts them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TokenCounts {
+    /// The uncached part of the prompt.
+    pub input: u64,
+    /// Generated.
+    pub output: u64,
+    /// Read from the prompt cache.
+    pub cache_read: u64,
+    /// Written to the cache with the 5-minute lifetime.
+    pub written_5m: u64,
+    /// Written to the cache with the 1-hour lifetime.
+    pub written_1h: u64,
+}
+persist!(TokenCounts { input, output, cache_read, written_5m, written_1h });
+
+/// What one API request used (see [`Event::Usage`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RequestUsage {
+    /// The message it made, as in [`Event::Assistant`]. Empty: your own
+    /// message streaming now (the last [`Event::MessageStart`]'s), for
+    /// figures that come at the end of its stream.
+    pub message_id: String,
+    /// Set when a subagent (that tool call) made the request.
+    pub parent_tool_use_id: Option<String>,
+    /// The model that answered; `None`: as reported before for the message.
+    pub model: Option<String>,
+    /// What it used. If you can only say what a subagent's reply had
+    /// generated when it started (Claude Code), its output is a lower
+    /// bound; [`Event::TurnUsage`] has the real total.
+    pub tokens: TokenCounts,
+    /// You know only the total written to the cache: `written_5m` holds it
+    /// all, a guess. It doesn't replace a split you reported before for the
+    /// message, unless it's more.
+    pub writes_unsplit: bool,
+}
+persist!(RequestUsage { message_id, parent_tool_use_id, model, tokens, writes_unsplit });
+
+/// One model's share of a turn (see [`Event::TurnUsage`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelUsage {
+    /// The model, as the provider names it.
+    pub model: String,
+    /// What the turn used of it.
+    pub tokens: TokenCounts,
+    /// In US dollars; `None` when you don't know. When every model's is
+    /// set, their sum is the turn's cost, so include everything billed
+    /// (a compaction's summary, a subagent's requests).
+    pub cost_usd: Option<f64>,
+}
+persist!(ModelUsage { model, tokens, cost_usd });
+
 /// A message from another session.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PeerMessage {
@@ -1014,6 +1081,26 @@ mod tests {
                 tool_uses: Some(1),
                 last_tool: Some("Read".into()),
             }),
+            Event::Usage(RequestUsage {
+                message_id: "m1".into(),
+                parent_tool_use_id: Some("t".into()),
+                model: Some("opus".into()),
+                tokens: TokenCounts {
+                    input: 1,
+                    output: 2,
+                    cache_read: 3,
+                    written_5m: 4,
+                    written_1h: 5,
+                },
+                writes_unsplit: true,
+            }),
+            Event::TurnUsage {
+                models: vec![ModelUsage {
+                    model: "opus".into(),
+                    tokens: TokenCounts { input: 1, ..Default::default() },
+                    cost_usd: Some(0.5),
+                }],
+            },
             Event::Result(TurnResult {
                 is_error: false,
                 subtype: "success".into(),
