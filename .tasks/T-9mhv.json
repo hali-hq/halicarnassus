@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "Picked up 2026-11-24 for the Usage pane (T-t8yv): its context and cumulative-cost lines. First cut: the vector node (polylines, paths, rects, circles in theme colors), drawn by GPUI's path API. The pan/zoom canvas comes after, for the orchestrator graph, unless the timeline needs it sooner.",
       "thread": "Token and cache usage drawer"
+    },
+    {
+      "at": 1795567761,
+      "by": "Paulius Imbrasas",
+      "text": "Vector part done and merged to main (4e053c5, branch worktree-vector-scene): `set-vector-scene`/`clear-vector-scene` and `image(\"vector:<name>\")` draw paths (lines, cubics, arrowheads, dashes), rects and circles in theme colours with GPUI's path API. Scenes stretch to the node (x and y apart) while widths and radii stay in px. An identical scene costs nothing; a changed one redraws only the views showing it. SDK: `vector(name, &scene)` and shape builders in plugins/sdk/src/vector.rs. Left: the pan/zoom canvas for the orchestrator graph.",
+      "thread": "Token and cache usage drawer"
     }
   ],
   "created": 1795311062,
@@ -18,5 +24,5 @@
   "size": "l",
   "status": "todo",
   "title": "Vector node and pan/zoom canvas for graphs",
-  "updated": 1795559843
+  "updated": 1795567761
 }

@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795567646,
+  "description": "Found while testing hal.usage (T-t8yv) on a test instance: `g` in the Usage pane calls `hal call conversation reveal <thread> <item>` with the right item id, but the transcript didn't visibly scroll there, even when `reveal` was called directly. Check whether it's that test window (it may not have been drawing frames) or a real bug, e.g. with the item inside a folded group or far above. The drawer's \"go to the tool call\" uses the same call.",
+  "id": "T-3ig0",
+  "labels": [
+    "conversation"
+  ],
+  "priority": 0,
+  "size": "s",
+  "status": "todo",
+  "title": "Conversation: `reveal` doesn't scroll the transcript to the item",
+  "updated": 1795567646
+}

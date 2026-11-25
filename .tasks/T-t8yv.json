@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795567759,
+      "by": "Paulius Imbrasas",
+      "text": "Done, merged to main (4e053c5). hal.usage (plugins/usage): a Token usage pane (⌥⌘U, ⌘K, new pane, `hal.usage:<thread>`; follows the focused thread or stays on one) with totals, cost saved by cache in dollars, cache hit rate, subagents apart, one bar per turn expanding into its requests, a warm/cold cache band with rewrite costs, squeezed idle gaps, markers for messages, compactions and model switches, a subagent lane, and context and cumulative cost lines. Keys for everything. The drawer's Session section shows a summary through a new `hal.conversation/session` extension point (the plain Cost row when hal.usage is off). Host: each request's and turn's usage recorded from Claude Code's stream and from local models, kept in the thread file, served by `token-usage` and `token-usage-revision`. Also fixed: a resumed session's first turn was charged the whole session again (turn cost = the sum of its model costs). Branches worktree-usage-host, worktree-vector-scene, worktree-usage-plugin.",
+      "thread": "Token and cache usage drawer"
+    }
+  ],
   "created": 1795559831,
   "description": "A pane that shows how a thread's cost, tokens and prompt cache changed message by message, with what the cache saved. Decided with the user on 2026-11-24 (thread \"Token and cache usage drawer\").\n\n## Where it shows\n- **A pane of its own** (`hal.usage`), opened from new pane, ⌘K and a key, and from a button in the drawer's **Session** section. Session also gets a short summary: cost, saved by cache (in dollars), cache hit rate, subagents on their own line. Nothing in the header.\n- **Which thread:** starts on the focused thread; the user can pick another, like Changes and Files. Joins a pane group's subject once pane linking lands.\n\n## The timeline\n- Real-time axis; long idle gaps squeezed into a marker (\"idle 2h · cache expired\").\n- One bar per API request, stacked: cache read, cache written, uncached input, output. **Turns collapsed by default** (one bar per turn), expandable to their requests.\n- Lines (needs the vector node, T-9mhv): context size (compactions show as drops), cumulative cost.\n- A warm/cold cache band; the turn after an expiry is flagged with what rewriting the cache cost.\n- Markers for user messages (hover: the text), model switches, compactions. Subagents in a lane of their own, kept apart from the main totals.\n- Keyboard: ←/→ step, enter jumps to the message in the conversation, +/− zoom.\n\n## Savings, in dollars\nClaude prices cache reads at 0.1× input, 5-minute writes 1.25×, 1-hour writes 2×. saved = p × (0.9·read − 0.25·written_5m − 1.0·written_1h), negative on a turn that rewrites an expired cache. **No price table:** each `result` line has `model_usage_since_last_result`, per model: tokens, cache read, 5m/1h writes and `costUSD` (subagents included), so p = cost / (in + 0.1·read + 1.25·w5m + 2·w1h + 5·out). Checked against Haiku: $1/M.\n\n## Host work\n- Record each main-agent request's usage, model and time on its assistant item (dedupe by message id: Claude Code repeats a message per content block). Subagent requests on their Agent call.\n- Keep the turn's per-model usage and cost on `turn-end`. Add both to the WIT, additively. Turns from before have none.\n- Codex and local models report no cache usage: tokens only for now.",
   "id": "T-t8yv",
@@ -9,7 +16,7 @@
   ],
   "priority": 0,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Usage pane: a thread's cost, tokens and cache over time",
-  "updated": 1795559831
+  "updated": 1795567759
 }
