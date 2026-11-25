@@ -38,11 +38,17 @@ const CELL_PAD_X: Pixels = px(12.);
 /// the gap before it.
 const ARROW_ROOM: Pixels = px(16.);
 
+/// What the last header cell leaves beside its text for the copy button.
+const COPY_ROOM: Pixels = px(24.);
+
 /// The size of a table's text (`text_sm`).
 const TEXT_SIZE: AbsoluteLength = AbsoluteLength::Rems(rems(0.875));
 
-/// The hover group of a table and its copy buttons.
+/// The hover group of a table and its copy button.
 const GROUP: &str = "md-table";
+
+/// The hover group of a table's copy button and the choices it shows.
+const COPY_GROUP: &str = "md-table-copy";
 
 /// Tabular (fixed-width) figures, so numbers in a column line up digit for digit.
 static TABULAR: LazyLock<FontFeatures> =
@@ -199,7 +205,8 @@ impl Table {
         let text_system = window.text_system();
         // A cell's text on one line, and its longest word.
         let measure = |inline: &Inline, column: usize, header: bool| {
-            if inline.text.trim().is_empty() {
+            // (Not `is_blank`: an inline icon sits on a space, and has a width.)
+            if inline.text.is_empty() {
                 return (px(0.), px(0.));
             }
             // Cells are one line; text with a break in it wraps at the most.
@@ -212,17 +219,16 @@ impl Table {
             if self.numeric[column] && !header {
                 return (line.width, line.width);
             }
-            let longest_word = words(&inline.text)
-                .map(|word| line.x_for_index(word.end) - line.x_for_index(word.start))
-                .fold(px(0.), Pixels::max);
-            (line.width, longest_word)
+            (line.width, longest_word(&line, &inline.text))
         };
         // (Rounded up, so text exactly as wide as its column doesn't wrap.)
         let padded = |text: Pixels| text.min(CELL_MAX_TEXT).ceil() + px(1.) + CELL_PAD_X * 2.;
         let widths: Rc<[Width]> = (0..self.columns())
             .map(|column| {
                 let (line, word) = measure(&self.header[column], column, true);
-                let (mut widest, mut longest_word) = (line + ARROW_ROOM, word + ARROW_ROOM);
+                let room =
+                    ARROW_ROOM + if column + 1 == self.columns() { COPY_ROOM } else { px(0.) };
+                let (mut widest, mut longest_word) = (line + room, word + room);
                 for row in &self.rows {
                     let (line, word) = measure(&row[column], column, false);
                     widest = widest.max(line);
@@ -394,11 +400,17 @@ fn natural(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Where `text`'s words are: runs of anything but whitespace, by byte.
+/// Where `text`'s words are, by byte: what a line doesn't break inside.
+/// Runs of anything but whitespace, where the spaces that don't break a line
+/// (no-break, narrow no-break, figure) and the one an inline icon sits on
+/// (`ICON_SPACE`) count as part of a word.
 fn words(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let breaks = |c: char| {
+        c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{202f}' | '\u{2007}' | '\u{2003}')
+    };
     let mut start = None;
     let ends = text.char_indices().chain(std::iter::once((text.len(), ' ')));
-    ends.filter_map(move |(at, c)| match (c.is_whitespace(), start) {
+    ends.filter_map(move |(at, c)| match (breaks(c), start) {
         (true, Some(from)) => {
             start = None;
             Some(from..at)
@@ -409,6 +421,21 @@ fn words(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
         }
         _ => None,
     })
+}
+
+/// How wide `text`'s longest word is (`words`), as `line` (`text`,
+/// shaped) draws it. One pass over the glyphs, not one per word.
+fn longest_word(line: &gpui::LineLayout, text: &str) -> Pixels {
+    // Where each glyph starts, by its byte in `text`, in byte order.
+    let mut starts: Vec<(usize, Pixels)> =
+        line.runs.iter().flat_map(|run| &run.glyphs).map(|g| (g.index, g.position.x)).collect();
+    starts.sort_by_key(|&(index, _)| index);
+    // The x of the first glyph at or after `index` (`LineLayout::x_for_index`).
+    let x = |index: usize| {
+        let at = starts.partition_point(|&(start, _)| start < index);
+        starts.get(at).map_or(line.width, |&(_, x)| x)
+    };
+    words(text).map(|word| x(word.end) - x(word.start)).fold(px(0.), Pixels::max)
 }
 
 /// A cell that says nothing: empty, or a dash or "n/a" standing in for a value.
@@ -536,10 +563,10 @@ pub(super) fn render(table: &Rc<Table>, ctx: &mut Ctx<'_>) -> AnyElement {
         .rounded_md()
         .text_size(TEXT_SIZE)
         .child(body);
-    // The copy buttons float in the top right corner while the table is
-    // hovered, taking no room, and move down with its header when that's
-    // pinned.
-    let toolbar = toolbar(table, order.as_ref(), ctx).absolute().top_1().right_1();
+    // The copy button sits in the header's top right corner, in the room
+    // the last header cell leaves for it, and moves down with the header
+    // when that's pinned.
+    let toolbar = toolbar(table, order.as_ref(), ctx).absolute().top(px(5.)).right(px(5.));
     div()
         .group(GROUP)
         .relative()
@@ -559,11 +586,13 @@ pub(super) fn render(table: &Rc<Table>, ctx: &mut Ctx<'_>) -> AnyElement {
 fn cell(table: &Table, widths: &[Width], column: usize) -> Div {
     let Width { want, floor } = widths[column];
     let mut cell = div().flex_basis(want).flex_grow_0().min_w(floor).px(CELL_PAD_X).py_1p5();
-    // Shrink weighs by basis: this makes what each gives up proportional
-    // to the square of its slack, `want - floor`, so a column of long text
-    // gives up nearly all of it before a short header has to wrap.
+    // Flex shrink is weighed by the basis inside the padding: this makes
+    // what each column gives up proportional to the square of its slack,
+    // `want - floor`, so long text gives up nearly all of it before a short
+    // header has to wrap.
     let slack = f32::from(want - floor);
-    cell.style().flex_shrink = Some(slack * slack / f32::from(want).max(1.));
+    let inner = f32::from(want - CELL_PAD_X * 2.).max(1.);
+    cell.style().flex_shrink = Some(slack * slack / inner);
     cell.map(|d| match table.align(column) {
         Align::Left => d,
         Align::Center => d.flex().items_start().justify_center(),
@@ -604,18 +633,28 @@ fn header_cell(
             arrow.with_transformation(Transformation::rotate(radians(std::f32::consts::PI)))
         });
     // Numbers line up on the right, so the arrow goes on the text's left there.
-    let (before, after) =
-        if table.align(column) == Align::Right { (Some(arrow), None) } else { (None, Some(arrow)) };
+    // Centered, it's balanced by a space as wide on the other side, so the
+    // text centers where the cells' do.
+    let (before, after) = match table.align(column) {
+        Align::Right => (Some(arrow.into_any_element()), None),
+        Align::Left => (None, Some(arrow.into_any_element())),
+        Align::Center => {
+            let space = div().flex_none().size_3().into_any_element();
+            (Some(space), Some(arrow.into_any_element()))
+        }
+    };
     // `min_w_0`: beside the arrow, a word too long for the cell breaks
     // rather than spilling out.
     let text = div().min_w_0().child(cell_text(table, column, true, &table.header[column], ctx));
     let state = ctx.sel.state.clone();
     let fingerprint = table.fingerprint;
+    let last = column + 1 == table.columns();
     cell(table, widths, column)
         .id(ctx.next_id())
         .flex()
         .items_center()
         .gap_1()
+        .when(last, |d| d.pr(CELL_PAD_X + COPY_ROOM))
         .cursor_pointer()
         .hover(|s| s.bg(theme::surface_hover()))
         .children(before)
@@ -652,45 +691,61 @@ fn header_cell(
         .into_any_element()
 }
 
-/// The copy buttons on a table, shown while it's hovered.
+/// A table's copy button: shown while the table is hovered, in the room
+/// its last header cell leaves for it (`COPY_ROOM`), and offering TSV, CSV
+/// and markdown while it's hovered itself.
 fn toolbar(table: &Rc<Table>, order: Option<&Rc<[usize]>>, ctx: &mut Ctx<'_>) -> Div {
-    let buttons = [
+    let formats = [
         (CopyAs::Tsv, "TSV", "Copy as tab-separated values, which spreadsheets paste as cells"),
         (CopyAs::Csv, "CSV", "Copy as comma-separated values"),
         (CopyAs::Markdown, "MD", "Copy as markdown"),
     ];
-    div()
-        .flex()
+    let choices = div()
+        .hidden()
+        .group_hover(COPY_GROUP, |s| s.flex())
         .gap_0p5()
         .p_0p5()
         .rounded_md()
         .border_1()
         .border_color(theme::border())
         .bg(theme::surface_raised())
-        .invisible()
-        .group_hover(GROUP, |s| s.visible())
-        .children(buttons.map(|(format, label, tip)| {
+        .children(formats.map(|(format, label, tip)| {
             let (table, order) = (table.clone(), order.cloned());
             div()
                 .id(ctx.next_id())
-                .flex()
-                .items_center()
-                .gap_1()
                 .px_1p5()
                 .py_0p5()
                 .rounded_sm()
                 .cursor_pointer()
                 .text_xs()
-                .text_color(theme::text_faint())
+                .text_color(theme::text_muted())
                 .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
-                .child(Icon::Copy.svg().size_3().flex_none().text_color(theme::text_faint()))
                 .child(label)
                 .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.into())).into())
                 .on_click(move |_, _, cx| {
                     let text = table.copy(order.as_deref(), format);
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 })
-        }))
+        }));
+    let icon = div()
+        .flex_none()
+        .size(COPY_ROOM - px(4.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .group_hover(COPY_GROUP, |s| s.bg(theme::surface_hover()))
+        .child(Icon::Copy.svg().size_3().text_color(theme::text_muted()));
+    // Grows to the left as the choices show, over the header.
+    div()
+        .group(COPY_GROUP)
+        .flex()
+        .items_center()
+        .gap_0p5()
+        .invisible()
+        .group_hover(GROUP, |s| s.visible())
+        .child(choices)
+        .child(icon)
 }
 
 /// Moves its child down as far as its table's header was pinned (`shift`,
@@ -1000,12 +1055,24 @@ mod tests {
                 assert!(bounds.right() < width - px(1.), "{text:?} is cut off at {bounds:?}");
             }
         }
-        // Each column's cells line up: text on the left, numbers on the right.
-        for row in &rows[1..] {
-            assert_eq!(row[0].1.left(), rows[0][0].1.left());
-            assert_eq!(row[4].1.right(), rows[0][4].1.right());
-            assert_eq!(row[5].1.left(), rows[0][5].1.left());
-        }
+        // Each column's cells line up, as the column aligns them.
+        let t = table(markdown);
+        let lined_up = |rows: &[&[(String, Bounds<Pixels>)]]| {
+            for row in &rows[1..] {
+                for (column, (text, b)) in row.iter().enumerate() {
+                    let head = rows[0][column].1;
+                    // (An empty cell has nothing to line up.)
+                    let (cell, head) = match t.align(column) {
+                        _ if text.is_empty() => continue,
+                        Align::Left => (b.left(), head.left()),
+                        Align::Right => (b.right(), head.right()),
+                        Align::Center => (b.center().x, head.center().x),
+                    };
+                    assert!((cell - head).abs() <= px(1.), "{text:?} isn't lined up: {b:?}");
+                }
+            }
+        };
+        lined_up(&rows);
         // The notes wrap; the short cells don't.
         let line = rows[2][0].1.size.height;
         assert!(rows[1][5].1.size.height > line);
@@ -1019,6 +1086,48 @@ mod tests {
         let (cells, _) = draw_in(px(1400.), markdown, 0., None);
         let notes = cells.chunks(6).nth(1).unwrap()[5].1;
         assert!(notes.size.height > line && notes.size.width > CELL_MAX_TEXT - px(40.));
+
+        // Too narrow for even the longest words: the columns keep to them,
+        // lined up, and the table scrolls sideways instead.
+        let (cells, _) = draw_in(px(300.), markdown, 0., None);
+        let rows: Vec<&[(String, Bounds<Pixels>)]> = cells.chunks(6).collect();
+        lined_up(&rows);
+        assert!(rows[1][5].1.right() > px(300.));
+        let narrowest = rows[1..].iter().map(|row| row[5].1.size.width).fold(px(1e6), Pixels::min);
+        assert!(narrowest > px(60.), "the notes were squeezed past their words: {narrowest:?}");
+    }
+
+    /// A column of inline icons keeps room for them.
+    #[test]
+    fn icon_cells_have_their_width() {
+        let markdown = "| ok | x |\n|---|---|\n| ![](icon:check) | a |\n";
+        let t = table(markdown);
+        assert!(!t.rows[0][0].text.is_empty());
+        let (cells, _) = draw_in(px(100.), markdown, 0., None);
+        let (icon, next) = (cells[2].1, cells[3].1);
+        assert!(icon.size.width > px(8.), "{icon:?}");
+        assert!(icon.right() < next.left());
+    }
+
+    /// One pass over the glyphs measures words as `x_for_index` does.
+    #[test]
+    fn longest_word_matches_x_for_index() {
+        let mut app = gpui::TestAppContext::single();
+        let cx = app.add_empty_window();
+        cx.update(|window, _| {
+            let text = "a wide word, éclair\u{a0}ms and more";
+            let inline = parse(text, false);
+            let Some(Block::Paragraph(inline)) = inline.first() else { panic!() };
+            let runs = text_runs(inline, theme::text(), &|_| {});
+            let line = window.text_system().shape_line(inline.source(), px(14.), &runs, None);
+            let slow = words(&inline.text)
+                .map(|w| line.x_for_index(w.end) - line.x_for_index(w.start))
+                .fold(px(0.), Pixels::max);
+            assert_eq!(longest_word(&line, &inline.text), slow);
+            // "éclair ms" (a no-break space) is one word, the widest.
+            let joined = words(&inline.text).map(|w| &inline.text[w]).find(|w| w.contains('m'));
+            assert_eq!(joined, Some("éclair\u{a0}ms"));
+        });
     }
 
     #[test]
@@ -1195,7 +1304,8 @@ mod tests {
     fn words_by_byte() {
         let text = " Fronts\u{2003}é-x  every\tpub ";
         let found: Vec<&str> = words(text).map(|r| &text[r]).collect();
-        assert_eq!(found, ["Fronts", "é-x", "every", "pub"]);
+        // (An inline icon's space is part of its word.)
+        assert_eq!(found, ["Fronts\u{2003}é-x", "every", "pub"]);
         assert_eq!(words("").count(), 0);
     }
 
