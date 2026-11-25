@@ -1526,6 +1526,12 @@ enum Reach {
 /// Whose views must render again after `effect`. Plugins request some
 /// effects from `render`: a new epoch for those would render the views again,
 /// for nothing.
+///
+/// An effect a plugin may ask for on every render (rather than once, or only
+/// when what it says changes) must be [`Reach::Nothing`], with its handler
+/// redrawing what it changes itself: anything wider and each render asks for
+/// the next. `render_requests_are_quiet` in the tests lists those; add a new
+/// one there too. The match has no `_` arm, so a new effect can't skip this.
 fn reach(effect: &Effect) -> Reach {
     match effect {
         Effect::PublishCatalog(_)
@@ -1607,7 +1613,71 @@ fn reach(effect: &Effect) -> Reach {
         // `recent::visit` tells those who care.
         | Effect::Visit(_) => Reach::Own,
         Effect::Changed(topics) => Reach::Topics(*topics),
-        _ => Reach::Everything,
+        // No `_` arm: a new effect must be placed in one of these by hand.
+        Effect::ActivateNotification(..)
+        | Effect::AnswerPermission { .. }
+        | Effect::AnswerQuestion { .. }
+        | Effect::ArchiveThread(..)
+        | Effect::ClaudeConfigChanged
+        | Effect::Close(..)
+        | Effect::CloseModal
+        | Effect::CreatePlugin(..)
+        | Effect::CustomizePlugin(..)
+        | Effect::DeleteThread(..)
+        | Effect::Extend(..)
+        | Effect::FocusView(..)
+        | Effect::FocusViewItself(..)
+        | Effect::ForkThread(..)
+        | Effect::ImportCreate(..)
+        | Effect::ImportLoad(..)
+        | Effect::ImportRefresh
+        | Effect::ImportsChanged
+        | Effect::InstallToolchain
+        | Effect::Interrupt(..)
+        | Effect::MergePluginUpdate(..)
+        | Effect::MoveProject(..)
+        | Effect::MoveThread(..)
+        | Effect::MoveThreadToFolder(..)
+        | Effect::MoveToWorktree { .. }
+        | Effect::NewPaneThread(..)
+        | Effect::NewThread(..)
+        | Effect::Open(..)
+        | Effect::OpenChoosing(..)
+        | Effect::OpenFolder
+        | Effect::OpenFullscreen(..)
+        | Effect::OpenInTab(..)
+        | Effect::OpenModal(..)
+        | Effect::ProvidersChanged
+        | Effect::QueueMessage { .. }
+        | Effect::ReloadPlugin(..)
+        | Effect::RemoveToolchain
+        | Effect::RenameThread(..)
+        | Effect::ResetPlugin(..)
+        | Effect::RunCommand(..)
+        | Effect::ScopeCommands(..)
+        | Effect::SelectThread(..)
+        | Effect::Send { .. }
+        | Effect::SendQueued(..)
+        | Effect::SetAppIcon(..)
+        | Effect::SetBlur(..)
+        | Effect::SetCommandState(..)
+        | Effect::SetEffort(..)
+        | Effect::SetKeybinding(..)
+        | Effect::SetLayout(..)
+        | Effect::SetMode(..)
+        | Effect::SetModel(..)
+        | Effect::SetModifierHint(..)
+        | Effect::SetPluginEnabled(..)
+        | Effect::SetPluginLiveReload(..)
+        | Effect::SetTheme(..)
+        | Effect::SetToastPanel(..)
+        | Effect::SetWorkspaceContext(..)
+        | Effect::StartThread { .. }
+        | Effect::StopTask(..)
+        | Effect::ToggleExpanded(..)
+        | Effect::UnarchiveThread(..)
+        | Effect::Unqueue(..)
+        | Effect::WorktreeThread { .. } => Reach::Everything,
     }
 }
 
@@ -2277,25 +2347,7 @@ pub(crate) mod tests {
 
     #[test]
     fn effects_render_again_only_whom_they_concern() {
-        // Requested from `render`: these must not render any view again.
-        for quiet in [
-            Effect::PublishCatalog(Vec::new()),
-            Effect::SetOffscreen(Vec::new()),
-            Effect::WebviewShow("page".into(), Some(1)),
-            Effect::ScrollToChild("rows".into(), 3),
-            Effect::DragCards(Vec::new()),
-            Effect::GlideNodes(vec!["tile-pane-".into()]),
-            Effect::SetMotion { windows: true, panes: false },
-            Effect::WatchDrags(DragWatch {
-                prefixes: vec!["pane:".into()],
-                drawn: vec!["tile-drop".into()],
-                action: "tile-drag".into(),
-            }),
-            Effect::Subscribe(Vec::new()),
-            Effect::SubscribeView(1, Vec::new()),
-        ] {
-            assert!(matches!(reach(&quiet), Reach::Nothing), "{quiet:?}");
-        }
+        // What `render` asks for every time: `render_requests_are_quiet`.
         for own in [Effect::RequestRender, Effect::SetInputText("composer".into(), "hi".into())] {
             assert!(matches!(reach(&own), Reach::Own), "{own:?}");
         }
@@ -2307,6 +2359,57 @@ pub(crate) mod tests {
             [Effect::SelectThread("t".into()), Effect::SetLayout("hal.layouts/tiling".into())]
         {
             assert!(matches!(reach(&loud), Reach::Everything), "{loud:?}");
+        }
+    }
+
+    /// What the built-in plugins ask the host for on every `render` (or every
+    /// render of a helper it calls), host call by host call. Each must be
+    /// `Reach::Nothing`: as `Own` or wider, the render it causes asks again,
+    /// and the plugin renders ~30 times a second (`FileViewWrap` did that).
+    /// Calls `render` makes once, or only when their answer changed (focus,
+    /// `request_render` on a change, layouts' `set_command_state`), converge
+    /// and may reach further.
+    #[test]
+    fn render_requests_are_quiet() {
+        let every_render = [
+            // `subscribe` / `subscribe_view`, through the SDK's interests.
+            Effect::Subscribe(Vec::new()),
+            Effect::SubscribeView(1, Vec::new()),
+            // The viewer: `set_file_view_wrap` for each file it shows.
+            Effect::FileViewWrap(1, true),
+            // Files, git-history: `search_files`, `skills` and `slash_commands`
+            // ensure the project.
+            Effect::EnsureProject("/p".into()),
+            // `set_view_keys` from the panes' `sync_keys`.
+            Effect::SetViewKeys(Vec::new()),
+            // Sidebar, settings, composer, agents, notifications: timers.
+            Effect::SetTimer(1000, "tick".into()),
+            // Usage's charts: `set_vector_scene` / `clear_vector_scene`.
+            Effect::VectorScene("chart".into()),
+            // About: `app_info` refreshes what the host has changed.
+            Effect::RefreshHostChanges,
+            // Layouts: what's off screen, glides, drags, motion.
+            Effect::PublishCatalog(Vec::new()),
+            Effect::SetOffscreen(Vec::new()),
+            Effect::GlideNodes(vec!["tile-pane-".into()]),
+            Effect::DragCards(Vec::new()),
+            Effect::WatchDrags(DragWatch {
+                prefixes: vec!["pane:".into()],
+                drawn: vec!["tile-drop".into()],
+                action: "tile-drag".into(),
+            }),
+            Effect::SetMotion { windows: true, panes: false },
+            // Browser: `webview_show`; lists: `scroll_to_child`.
+            Effect::WebviewShow("page".into(), Some(1)),
+            Effect::ScrollToChild("rows".into(), 3),
+            // A plugin without a capability asks each render until granted.
+            Effect::RequestCapability(
+                crate::processes::grants::Grantee::User("p".into()),
+                "processes".into(),
+            ),
+        ];
+        for effect in every_render {
+            assert!(matches!(reach(&effect), Reach::Nothing), "{effect:?} would loop from render");
         }
     }
 
