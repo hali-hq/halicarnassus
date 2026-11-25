@@ -483,7 +483,10 @@ fn make_turn(
 ) -> Turn {
     let models: Vec<ModelIn> = end.map(|e| e.models.clone()).unwrap_or_default();
     let model_cost: Option<f64> = models.iter().filter_map(|m| m.cost).reduce(|a, b| a + b);
-    // The turn's cost: what its models say, else what its `turn-end` says.
+    // The turn's cost: what its models say (everything billed is in them),
+    // else what its `turn-end` says. Not the turn-end when there are
+    // models: older ones that resumed a session counted the session's
+    // earlier cost again.
     let cost = model_cost.or_else(|| end.and_then(|e| e.cost));
     // Price per token: per model where it has a cost, else the turn's average.
     let req_weight: f64 = reqs.iter().map(|r| r.tokens.weight()).sum();
@@ -518,7 +521,7 @@ fn make_turn(
         .collect();
 
     let recorded = !requests.is_empty() || !models.is_empty();
-    let (main, sub) = split(end, &requests, &models, cost, &price);
+    let (main, sub) = split(&requests, &models, cost, &price);
     let sub = Split {
         cost: sub.cost.filter(|c| *c > 1e-9 || !sub.tokens.is_empty()),
         saved: sub.saved.filter(|_| !sub.tokens.is_empty()),
@@ -558,11 +561,10 @@ fn make_turn(
 }
 
 /// A turn's cost and tokens, main agent and subagents apart: each
-/// request priced, then what the per-model figures and the turn-end add
-/// beyond the main requests given to the subagents (when the turn had any)
-/// or else the main agent.
+/// request priced, then what the per-model figures add beyond the main
+/// requests given to the subagents (when the turn had any) or else the
+/// main agent.
 fn split(
-    end: Option<&TurnIn>,
     requests: &[Request],
     models: &[ModelIn],
     cost: Option<f64>,
@@ -614,13 +616,6 @@ fn split(
     {
         main.cost = Some(total);
         sub.cost = None;
-    }
-    // The `turn-end` cost is what was billed: what it says beyond the
-    // models' figures is the main agent's too.
-    if let (Some(billed), Some(counted)) = (end.and_then(|e| e.cost), add_opt(main.cost, sub.cost))
-        && billed > counted + 1e-9
-    {
-        main.cost = Some(main.cost.unwrap_or(0.) + billed - counted);
     }
     (main, sub)
 }
@@ -939,7 +934,8 @@ mod tests {
             requests: vec![req(1000, main)],
             turns: vec![
                 // A request plus a compaction no request was recorded for,
-                // and a turn-end that billed more than the models say.
+                // and a turn-end that says more than the models (a resumed
+                // session's, counting earlier turns again): the models win.
                 TurnIn {
                     item: end_item(2000),
                     at_ms: Some(2000),
@@ -961,12 +957,12 @@ mod tests {
             users: vec![],
         };
         let usage = build(&input);
-        assert!(close(usage.turns[0].main.cost.unwrap(), 2.0));
+        assert!(close(usage.turns[0].main.cost.unwrap(), 1.6));
         assert_eq!(usage.turns[0].sub.cost, None);
         assert_eq!(usage.turns[0].main.tokens, both);
         assert!(close(usage.turns[1].main.cost.unwrap(), 0.5));
         assert_eq!(usage.sub.cost, None);
-        assert!(close(usage.cost().unwrap(), 2.5));
+        assert!(close(usage.cost().unwrap(), 2.1));
     }
 
     #[test]

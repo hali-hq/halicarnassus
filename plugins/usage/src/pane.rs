@@ -875,13 +875,15 @@ fn note(usage: &Usage) -> Option<String> {
     if usage.none_recorded() {
         return Some(
             "No usage recorded (turns from before 24 Nov, or a provider that doesn't report \
-             it): the bars show each turn's cost from the transcript."
+             it): the bars show each turn's cost from the transcript, where a turn that \
+             resumed a session may count that session's earlier cost again."
                 .into(),
         );
     }
     (usage.unrecorded > 0).then(|| {
         format!(
-            "{} turn{} {} only a cost (from before 24 Nov, or no usage reported).",
+            "{} turn{} {} only a cost (from before 24 Nov, or no usage reported). \
+             A turn that resumed a session may count that session's earlier cost again.",
             usage.unrecorded,
             if usage.unrecorded == 1 { "" } else { "s" },
             if usage.unrecorded == 1 { "has" } else { "have" }

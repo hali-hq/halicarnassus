@@ -395,6 +395,9 @@ impl UsagePlugin {
         let key = self.open_key.get_or_insert_with(|| command_key("open-pane")).clone();
         let data = self.data(thread);
         let (usage, fake) = (&data.usage, data.fake);
+        // The pane's figure: the thread's running total adds up turn-ends,
+        // and older ones that resumed a session counted it again.
+        let total = usage.cost().unwrap_or(total);
         let row = |label: &str, value: El| {
             div()
                 .flex_row()
