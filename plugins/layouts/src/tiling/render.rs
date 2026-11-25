@@ -451,7 +451,11 @@ impl Tiling {
 
     pub(super) fn header(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
         let id = pane.id;
-        let height = if top { TITLEBAR_H } else { PANE_HEADER_H };
+        let sidebar = pane.show == SIDEBAR;
+        // The sidebar's holds its search field and buttons
+        // (`SIDEBAR_HEADER`): as tall as the title bar, so they have room
+        // around them.
+        let height = if top || sidebar { TITLEBAR_H } else { PANE_HEADER_H };
         let thread = pane.show.strip_prefix("thread:");
         // Drag a pane by its header to move it, as you'd move a window by its
         // title bar. In the top row, where the header is the window's title
@@ -459,7 +463,7 @@ impl Tiling {
         // pane. (The sidebar has no name: it moves by keys.) The name drags
         // even inside a draggable header: it takes clicks, and the host stops
         // a clicked node's press, so the header's drag would never see it.
-        let whole = !top && pane.show != SIDEBAR;
+        let whole = !top && !sidebar;
         let name = || {
             div()
                 .min_w_0()
@@ -614,6 +618,8 @@ impl Tiling {
                 TRAFFIC_LIGHTS_W
             } else if sliver {
                 2.
+            } else if sidebar {
+                SIDEBAR_INSET
             } else {
                 10.
             })

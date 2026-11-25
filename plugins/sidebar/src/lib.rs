@@ -11,6 +11,8 @@ const RENAME: &str = "rename";
 const AGES_TIMER: &str = "ages";
 /// The archive's search field.
 const SEARCH: &str = "archive-search";
+/// The field in the header (`header` panel) that filters the list.
+const FILTER: &str = "filter";
 /// `host::kv_*`: how many top-level threads a project shows before "Show
 /// more" (a number; "0": all of them). Unset: [`DEFAULT_LIMIT`].
 const LIMIT_KEY: &str = "threads-per-project";
@@ -63,6 +65,9 @@ struct Sidebar {
     hovered: Option<String>,
     /// Projects the user folded away.
     collapsed: Vec<String>,
+    /// What the header's search field holds: the list shows only the
+    /// threads it matches (empty: all of them).
+    filter: String,
     /// How many top-level threads a project shows before "Show more"
     /// (`None`: all).
     limit: Option<usize>,
@@ -185,10 +190,11 @@ impl Plugin for Sidebar {
             return self.settings(highlighted_setting(view).as_deref());
         }
         if view.surface == "header" {
-            // Two fixed buttons: nothing the list hears about changes them.
+            // A field and two buttons: nothing the list hears about changes
+            // them (they draw again when this plugin handles something).
             interests::subscribe_view(view.id, &[]);
             let line = prop(view, "line").and_then(|h| h.parse().ok()).unwrap_or(34.);
-            return header_buttons(line);
+            return header_bar(line, !self.filter.is_empty());
         }
         // Ages count in minutes, in the list and the archive alike: draw
         // them again once a minute, since nothing else needs to while the
@@ -231,8 +237,14 @@ impl Plugin for Sidebar {
         let on = |entry: &Entry| cursor.as_ref() == Some(entry);
         let mut entries = Vec::new();
 
+        // The header's search: each word in the thread's title or its
+        // project's name. Sections (other plugins' lists) can't be
+        // searched, so they step aside while it's on.
+        let words: Vec<String> = self.filter.split_whitespace().map(str::to_lowercase).collect();
+        let searching = !words.is_empty();
         let mut list =
             div().id(LIST).flex_1().min_h_0().scroll_y().px(8.).pb(12.).flex_col().gap(10.);
+        let sections = if searching { Vec::new() } else { sections };
         for section in &sections {
             list = list.child(
                 mount(
@@ -248,11 +260,21 @@ impl Plugin for Sidebar {
         let mut group_ix = sections.len();
         for project in &projects {
             // In the user's order (drag them, or ⌃⌥↑/↓).
-            let rows = project_rows(project, &threads);
-            if !project_shown(project, &threads, &sections) {
+            let mut rows = project_rows(project, &threads);
+            if searching {
+                let name = project.name.to_lowercase();
+                rows.retain(|t| {
+                    let title = t.title.as_deref().unwrap_or("New thread").to_lowercase();
+                    words.iter().all(|w| title.contains(w.as_str()) || name.contains(w.as_str()))
+                });
+                if rows.is_empty() {
+                    continue;
+                }
+            } else if !project_shown(project, &threads, &sections) {
                 continue;
             }
-            let collapsed = self.collapsed.contains(&project.path);
+            // A search shows every match: nothing folded, no limit.
+            let collapsed = !searching && self.collapsed.contains(&project.path);
             let header = Entry::Project(project.path.clone());
             let header_on = on(&header);
             entries.push((header, group_ix));
@@ -303,8 +325,8 @@ impl Plugin for Sidebar {
                         || t.needs_input
                         || t.status == ThreadStatus::Running
                 };
-                let (shown, hidden) =
-                    limit_rows(nest(&rows), if expanded { None } else { self.limit }, keep);
+                let limit = if expanded || searching { None } else { self.limit };
+                let (shown, hidden) = limit_rows(nest(&rows), limit, keep);
                 for (thread, depth) in shown {
                     let active = active.as_deref() == Some(&thread.id);
                     let location = host::thread_location(&thread.id);
@@ -331,6 +353,11 @@ impl Plugin for Sidebar {
             }
             list = list.child(group);
             group_ix += 1;
+        }
+        if searching && entries.is_empty() {
+            list = list.child(
+                div().px(8.).py(6.).text_sm().text_color("text-faint").child("No threads match"),
+            );
         }
         self.entries = entries;
 
@@ -439,6 +466,37 @@ impl Plugin for Sidebar {
             }
             UiEvent::InputKey((state, key)) if state.id == SEARCH && key == "escape" => {
                 self.archive = None;
+                return;
+            }
+            UiEvent::InputChanged(state) if state.id == FILTER => {
+                self.filter = state.text;
+                self.cursor = None;
+                return;
+            }
+            // Esc clears it, then (when empty) goes back to the thread.
+            UiEvent::InputKey((state, key)) if state.id == FILTER && key == "escape" => {
+                if state.text.is_empty() {
+                    leave();
+                } else {
+                    self.clear_filter();
+                }
+                return;
+            }
+            // ↓ goes down into the list, on its first thread.
+            UiEvent::InputKey((state, key)) if state.id == FILTER && key == "down" => {
+                self.focus_first();
+                return;
+            }
+            // Enter opens the first thread it matches.
+            UiEvent::InputSubmit(state) if state.id == FILTER => {
+                let first = self.entries.iter().find_map(|(e, _)| match e {
+                    Entry::Thread(id) => Some(id.clone()),
+                    _ => None,
+                });
+                if let Some(id) = first {
+                    host::open(&Ref::thread(&id).as_string(), Placement::Auto);
+                    host::set_timer(30, "leave");
+                }
                 return;
             }
             UiEvent::InputChanged(state) if state.id == RENAME => {
@@ -554,6 +612,7 @@ impl Plugin for Sidebar {
                 }
             }
             "close-project-menu" => self.project_menu = None,
+            "clear-filter" => self.clear_filter(),
             // From the menu or the key: an empty project goes at once, one
             // with threads asks first (they're archived).
             "remove-project" => {
@@ -708,6 +767,30 @@ impl Sidebar {
     /// Give the thread list the keyboard, on the active thread's row.
     /// Give the thread list the keyboard, on the active thread. Whether the
     /// list is showing to take it.
+    /// Empty the search field, showing every thread again.
+    fn clear_filter(&mut self) {
+        self.filter.clear();
+        self.cursor = None;
+        host::set_input_text(FILTER, "");
+    }
+
+    /// Give the list the keyboard, on its first thread (from the search field).
+    fn focus_first(&mut self) {
+        let list = Ref::panel("hal.sidebar/threads").as_string();
+        let Some(view) = host::views().into_iter().find(|v| v.reference == list) else {
+            return;
+        };
+        self.cursor = self
+            .entries
+            .iter()
+            .map(|(e, _)| e)
+            .find(|e| matches!(e, Entry::Thread(_)))
+            .or_else(|| self.entries.first().map(|(e, _)| e))
+            .cloned();
+        self.scroll_to_cursor();
+        host::focus_view_itself(view.id);
+    }
+
     fn focus(&mut self) -> bool {
         let list = Ref::panel("hal.sidebar/threads").as_string();
         let Some(view) = host::views().into_iter().find(|v| v.reference == list) else {
@@ -1835,44 +1918,60 @@ fn new_buttons() -> El {
         )
 }
 
-/// The `header` panel: New thread and Open folder as icons, for the
-/// layout to put in the sidebar pane's header (it then mounts the list with
-/// a `header` prop, so the list leaves its own out). Its `line` prop is the
-/// header's height.
-fn header_buttons(line: f32) -> El {
-    const BUTTON_H: f32 = 24.;
-    // `line` is the header's height, so they sit on its middle. The row is
-    // pulled left by the layout's 10 px less the gap above a button, so a
-    // hovered button sits as far from the pane's left edge as from its top.
-    let button = |name: &str, label: &str, act: &str| {
+/// The `header` panel, for the layout to put in the sidebar pane's header:
+/// the search field that filters the list, then New thread and Open
+/// project. The layout mounts the list with a `header` prop, so the list
+/// leaves out its own buttons, and gives this panel the header's height as
+/// `line`; the layout pads the header by as much as the field leaves above
+/// and below it ([`FIELD_H`]), so it's inset evenly.
+fn header_bar(line: f32, filtering: bool) -> El {
+    let button = |name: &str, tip: &str, act: &str| {
         div()
             .flex_row()
             .items_center()
-            .gap(6.)
-            .h(BUTTON_H)
-            .px(10.)
-            .min_w_0()
-            .rounded(6.)
-            .text_sm()
+            .justify_center()
+            .flex_none()
+            .size(FIELD_H)
+            .rounded(8.)
             .text_color("text-muted")
             .hover(|s| s.bg("surface-hover").text_color("text"))
+            .tooltip(tip)
             .on_click(act)
-            .child(icon(name).size(15.).flex_none())
-            .child(div().min_w_0().truncate().child(label.to_owned()))
+            .child(icon(name).size(16.))
     };
-    // What the header leaves above (and below) a button.
-    let gap = ((line - BUTTON_H) / 2.).max(0.);
+    let field = div()
+        .flex_1()
+        .min_w_0()
+        .h(FIELD_H)
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .px(8.)
+        .rounded(8.)
+        .bg("surface")
+        .border_1()
+        .border_color("border")
+        .child(icon("search").size(13.).text_color("text-faint"))
+        .child(div().flex_1().min_w_0().child(
+            text_input(FILTER, "Search threads").max_lines(1).intercept(&["escape", "down"]),
+        ))
+        .when(filtering, |d| {
+            d.child(icon_button("x").size(18.).tooltip("Clear (Esc)").on_click("clear-filter"))
+        });
     div()
         .h(line)
-        // The layout's header starts 10 px in.
-        .ml(gap - 10.)
         .min_w_0()
         .flex_row()
         .items_center()
-        .gap(2.)
+        .gap(4.)
+        .child(field)
         .child(button("plus", "New thread", "new-thread"))
-        .child(button("folder-open", "Open project", "open-folder").tooltip("⌘O"))
+        .child(button("folder-open", "Open project (⌘O)", "open-folder"))
 }
+
+/// The header's search field and buttons are this tall. The layout's
+/// sidebar header leaves as much space beside them as above.
+const FIELD_H: f32 = 28.;
 
 /// An icon in the footer, named by its tooltip.
 fn footer_button(icon_name: &str, label: &str, act: &str) -> El {

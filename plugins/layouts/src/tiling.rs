@@ -69,6 +69,9 @@ pub use self::{
 const SIDEBAR: &str = "panel:hal.sidebar/threads";
 /// The sidebar's New thread and Open folder, mounted in its pane's header.
 const SIDEBAR_HEADER: &str = "hal.sidebar/header";
+/// The sidebar header's left padding: what its 44 px height leaves above
+/// the sidebar's 28 px search field, so the field is inset evenly.
+const SIDEBAR_INSET: f32 = (TITLEBAR_H - 28.) / 2.;
 
 /// The terminal plugin's tabbed panel, and the file tree, for the presets.
 const TERMINAL: &str = "panel:hal.terminal/terminal";
