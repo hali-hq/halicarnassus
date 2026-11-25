@@ -7,12 +7,12 @@
 use std::ops::Range;
 
 use gpui::{
-    App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    GlobalElementId, Hitbox, HitboxBehavior, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, SharedString, Style, TextAlign,
-    TextRun, TextStyle, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill,
-    point, prelude::*, px, relative, size,
+    App, AvailableSpace, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase,
+    ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
+    Focusable, GlobalElementId, Hitbox, HitboxBehavior, KeyBinding, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent,
+    SharedString, Style, TextAlign, TextRun, TextStyle, UTF16Selection, UnderlineStyle, Window,
+    WrappedLine, actions, div, fill, point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -223,7 +223,19 @@ pub struct TextInput {
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
     layout: Option<InputLayout>,
+    /// Where the whole text was last painted (window coordinates): above
+    /// the field's top by `scroll_top` when it's scrolled.
     last_bounds: Option<Bounds<Pixels>>,
+    /// How many lines the field grows to before it scrolls; 0 for no limit.
+    max_lines: u32,
+    /// How far the text is scrolled up inside the field.
+    scroll_top: Pixels,
+    /// How far it can scroll (as of the last paint).
+    max_scroll: Pixels,
+    /// The selection and text length the field last scrolled to show: when
+    /// either changes (typing, ⌘V, moving the caret), the caret is brought
+    /// into view again; scrolling by wheel changes neither, so it stays put.
+    revealed: Option<(Range<usize>, usize)>,
     is_selecting: bool,
     /// Remembered x for consecutive up/down moves.
     preferred_x: Option<Pixels>,
@@ -392,6 +404,10 @@ impl TextInput {
             marked_range: None,
             layout: None,
             last_bounds: None,
+            max_lines: 0,
+            scroll_top: px(0.),
+            max_scroll: px(0.),
+            revealed: None,
             is_selecting: false,
             preferred_x: None,
             intercept: Vec::new(),
@@ -475,15 +491,22 @@ impl TextInput {
         }
     }
 
-    /// Update the placeholder and intercepted keys (cheap when unchanged).
+    /// Update the placeholder, intercepted keys and how many lines the field
+    /// grows to before it scrolls (cheap when unchanged).
     pub fn configure(
         &mut self,
         placeholder: &str,
         intercept: &[String],
-        _max_lines: u32,
+        max_lines: u32,
         cx: &mut Context<Self>,
     ) {
+        // At least one line, as `max-lines` always was.
+        let max_lines = max_lines.max(1);
         let mut changed = false;
+        if self.max_lines != max_lines {
+            self.max_lines = max_lines;
+            changed = true;
+        }
         if self.placeholder.as_ref() != placeholder {
             self.placeholder = placeholder.to_owned().into();
             changed = true;
@@ -1397,6 +1420,11 @@ struct PrepaintState {
     selections: Vec<PaintQuad>,
     /// Clickable chips, for the pointing-hand cursor.
     chip_hitboxes: Vec<Hitbox>,
+    /// The field, for the scroll wheel.
+    hitbox: Hitbox,
+    /// Where the whole text is painted: the field's bounds, moved up by the
+    /// scroll and as tall as the text.
+    content: Bounds<Pixels>,
 }
 
 /// Font size and line height of the input's text.
@@ -1574,7 +1602,11 @@ impl Element for InputElement {
                     metrics,
                     window,
                 );
-                size(width.unwrap_or_default(), layout.height())
+                let height = match input.max_lines {
+                    0 => layout.height(),
+                    n => layout.height().min(layout.line_height * n as f32),
+                };
+                size(width.unwrap_or_default(), height)
             });
         (layout_id, ())
     }
@@ -1609,6 +1641,9 @@ impl Element for InputElement {
         let selected = input.selected_range.clone();
         let cursor_offset = if is_placeholder { 0 } else { input.cursor_offset() };
         let spans = if is_placeholder { Vec::new() } else { input.spans.clone() };
+        let shows = (input.selected_range.clone(), input.content.len());
+        let follow_caret = input.revealed.as_ref() != Some(&shows);
+        let scroll_top = input.scroll_top;
         // Where each chip is in the drawn text.
         let shown: Vec<Range<usize>> = spans
             .iter()
@@ -1624,21 +1659,41 @@ impl Element for InputElement {
             window,
         );
         let lh = layout.line_height;
-        let mut chip_hitboxes = Vec::new();
-        for (span, shown) in spans.iter().zip(&shown) {
-            for rect in chip_rows(&layout, &text, shown) {
-                if !span.action.is_empty() {
-                    let on_screen = Bounds::new(bounds.origin + rect.origin, rect.size);
-                    chip_hitboxes.push(window.insert_hitbox(on_screen, HitboxBehavior::Normal));
-                }
-                layout.chips.push(ChipRect { bounds: rect, range: span.range.clone() });
-            }
+        let caret = layout.position_for_offset(cursor_offset);
+        // Taller than `max_lines`, the text scrolls: an edit or a caret move
+        // brings the caret into view.
+        let max_scroll = (layout.height() - bounds.size.height).max(px(0.));
+        let scroll_top = if follow_caret {
+            reveal(scroll_top, caret.y, lh, bounds.size.height)
+        } else {
+            scroll_top
         }
-
-        let cursor = selected.is_empty().then(|| {
-            let p = layout.position_for_offset(cursor_offset);
-            fill(Bounds::new(bounds.origin + p, size(px(1.5), lh)), theme::accent())
+        .clamp(px(0.), max_scroll);
+        self.input.update(cx, |input, _| {
+            input.scroll_top = scroll_top;
+            input.max_scroll = max_scroll;
+            input.revealed = Some(shows);
         });
+        let origin = bounds.origin - point(px(0.), scroll_top);
+        let content = Bounds::new(origin, size(bounds.size.width, layout.height()));
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+
+        let mut chip_hitboxes = Vec::new();
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for (span, shown) in spans.iter().zip(&shown) {
+                for rect in chip_rows(&layout, &text, shown) {
+                    if !span.action.is_empty() {
+                        let on_screen = Bounds::new(origin + rect.origin, rect.size);
+                        chip_hitboxes.push(window.insert_hitbox(on_screen, HitboxBehavior::Normal));
+                    }
+                    layout.chips.push(ChipRect { bounds: rect, range: span.range.clone() });
+                }
+            }
+        });
+
+        let cursor = selected
+            .is_empty()
+            .then(|| fill(Bounds::new(origin + caret, size(px(1.5), lh)), theme::accent()));
 
         let mut selections = Vec::new();
         if !selected.is_empty() && !is_placeholder {
@@ -1648,8 +1703,8 @@ impl Element for InputElement {
             let row = |top: Pixels, left: Pixels, right: Pixels| {
                 fill(
                     Bounds::from_corners(
-                        bounds.origin + point(left, top),
-                        bounds.origin + point(right.max(left + px(4.)), top + lh),
+                        origin + point(left, top),
+                        origin + point(right.max(left + px(4.)), top + lh),
                     ),
                     sel_color,
                 )
@@ -1667,7 +1722,7 @@ impl Element for InputElement {
             }
         }
 
-        Some(PrepaintState { layout, cursor, selections, chip_hitboxes })
+        Some(PrepaintState { layout, cursor, selections, chip_hitboxes, hitbox, content })
     }
 
     fn paint(
@@ -1681,43 +1736,75 @@ impl Element for InputElement {
         cx: &mut App,
     ) {
         let Some(state) = prepaint.take() else { return };
+        let content = state.content;
         let focus_handle = self.input.read(cx).focus_handle.clone();
         window.handle_input(
             &focus_handle,
-            ElementInputHandler::new(bounds, self.input.clone()),
+            ElementInputHandler::new(content, self.input.clone()),
             cx,
         );
-        let chip_bg = theme::accent_soft();
-        for chip in &state.layout.chips {
-            let rect = Bounds::new(bounds.origin + chip.bounds.origin, chip.bounds.size);
-            window.paint_quad(fill(rect, chip_bg).corner_radii(CHIP_RADIUS));
-        }
-        for hitbox in &state.chip_hitboxes {
-            window.set_cursor_style(CursorStyle::PointingHand, hitbox);
-        }
-        for selection in state.selections {
-            window.paint_quad(selection);
-        }
         let lh = state.layout.line_height;
-        for line in &state.layout.lines {
-            let _ = line.wrapped.paint(
-                bounds.origin + point(px(0.), line.top),
-                lh,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-        }
-        if focus_handle.is_focused(window)
-            && let Some(cursor) = state.cursor
-        {
-            window.paint_quad(cursor);
-        }
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            let chip_bg = theme::accent_soft();
+            for chip in &state.layout.chips {
+                let rect = Bounds::new(content.origin + chip.bounds.origin, chip.bounds.size);
+                window.paint_quad(fill(rect, chip_bg).corner_radii(CHIP_RADIUS));
+            }
+            for hitbox in &state.chip_hitboxes {
+                window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+            }
+            for selection in state.selections {
+                window.paint_quad(selection);
+            }
+            for line in &state.layout.lines {
+                let _ = line.wrapped.paint(
+                    content.origin + point(px(0.), line.top),
+                    lh,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            if focus_handle.is_focused(window)
+                && let Some(cursor) = state.cursor
+            {
+                window.paint_quad(cursor);
+            }
+        });
+        // The wheel scrolls a field taller than its `max_lines`.
+        let input = self.input.clone();
+        let hitbox = state.hitbox;
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
+                return;
+            }
+            let dy = event.delta.pixel_delta(lh).y;
+            input.update(cx, |input, cx| {
+                let top = (input.scroll_top - dy).clamp(px(0.), input.max_scroll);
+                if top != input.scroll_top {
+                    input.scroll_top = top;
+                    cx.notify();
+                }
+            });
+        });
         self.input.update(cx, |input, _| {
             input.layout = Some(state.layout);
-            input.last_bounds = Some(bounds);
+            input.last_bounds = Some(content);
         });
+    }
+}
+
+/// How far to scroll a field `viewport` tall, now scrolled by `scroll_top`,
+/// to show the line of height `line_height` whose top is at `caret_top`:
+/// the least move that does it.
+fn reveal(scroll_top: Pixels, caret_top: Pixels, line_height: Pixels, viewport: Pixels) -> Pixels {
+    if caret_top < scroll_top {
+        caret_top
+    } else if caret_top + line_height > scroll_top + viewport {
+        caret_top + line_height - viewport
+    } else {
+        scroll_top
     }
 }
 
@@ -1744,6 +1831,20 @@ mod tests {
 
     #[test]
     #[expect(clippy::reversed_empty_ranges, reason = "reversed ranges are what's under test")]
+    fn the_field_scrolls_just_enough_to_show_the_caret() {
+        let (lh, view) = (px(20.), px(100.));
+        // Already in view: stays put.
+        assert_eq!(reveal(px(0.), px(40.), lh, view), px(0.));
+        assert_eq!(reveal(px(0.), px(80.), lh, view), px(0.));
+        // A new line below the bottom: scrolls down by one line.
+        assert_eq!(reveal(px(0.), px(100.), lh, view), px(20.));
+        // ⌘↓ to the end of a long text: its last line sits at the bottom.
+        assert_eq!(reveal(px(0.), px(480.), lh, view), px(400.));
+        // Above the top: that line comes to the top.
+        assert_eq!(reveal(px(200.), px(60.), lh, view), px(60.));
+    }
+
+    #[test]
     fn ranges_from_plugins_are_clamped_and_ordered() {
         let text = "héllo"; // é is two bytes: 1..3
         assert_eq!(clamp_range(text, 1..3), 1..3);
