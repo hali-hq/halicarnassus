@@ -135,6 +135,51 @@ pub fn by_provider<'m>(models: &'m [ModelInfo], providers: &Providers) -> Vec<Gr
     groups
 }
 
+/// The newest model of each family, in catalog order, plus `current` (an
+/// exact id, [`model_id`]) if it's an older one. Claude Code's `default`
+/// entry is left out. This is the list the composer's picker, and Settings'
+/// "Models in the picker", start from.
+pub fn latest<'m>(
+    models: &'m [ModelInfo],
+    current: Option<&str>,
+    providers: &Providers,
+) -> Vec<&'m ModelInfo> {
+    let named: Vec<&ModelInfo> = models.iter().filter(|m| m.value != "default").collect();
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<&ModelInfo> = Vec::new();
+    for m in &named {
+        let id = model_id(m, providers);
+        if seen.contains(&id) {
+            continue;
+        }
+        let newest = match family_version(m, providers) {
+            Some((family, version)) => !named
+                .iter()
+                .filter_map(|o| family_version(o, providers))
+                .any(|(f, v)| f == family && v > version),
+            None => true,
+        };
+        if newest || current == Some(id.as_str()) {
+            seen.push(id);
+            out.push(m);
+        }
+    }
+    out
+}
+
+/// `provider`'s models the user can show or hide in the picker ([`latest`],
+/// with no thread's own): what Settings and onboarding list, by exact id.
+pub fn picker_models<'m>(
+    models: &'m [ModelInfo],
+    provider: &str,
+    providers: &Providers,
+) -> Vec<&'m ModelInfo> {
+    latest(models, None, providers)
+        .into_iter()
+        .filter(|m| providers.provider_id(&m.value).unwrap_or(CLAUDE) == provider)
+        .collect()
+}
+
 /// A catalog entry's exact model id: its value when that's already an id
 /// (or a provider plugin's), else derived from its versioned name ("Opus
 /// 5.5" → "claude-opus-5-5").

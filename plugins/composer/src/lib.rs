@@ -478,6 +478,13 @@ impl Plugin for Composer {
             self.focus_loaded = true;
             return Ok(String::new());
         }
+        // Show or hide a model in the picker, as Settings' checklist does
+        // (`hal.onboarding`): `show-model <id>`, `hide-model <id>`.
+        if method == "show-model" || method == "hide-model" {
+            let [id] = args.as_slice() else { return Err(format!("Usage: {method} <model id>")) };
+            set_model_shown(id, method == "show-model");
+            return Ok(String::new());
+        }
         // The greeting's project name was clicked (`conversation`).
         if method == "project-menu" {
             let [thread] = args.as_slice() else {
@@ -930,14 +937,7 @@ impl Composer {
                 }
             }
             // Settings › Providers: "show-model:<value>", "hide-model:<value>".
-            "show-model" | "hide-model" => {
-                let mut hidden = hidden_models();
-                hidden.retain(|v| v != arg);
-                if name == "hide-model" {
-                    hidden.push(arg.to_owned());
-                }
-                set_hidden_models(&hidden);
-            }
+            "show-model" | "hide-model" => set_model_shown(arg, name == "show-model"),
             // A mention chip was clicked: "open:<reference>".
             "open" => open_mention(arg),
             // A plugin's mention chip: "call:<plugin>:<method>:<token>".
@@ -3470,6 +3470,15 @@ fn set_hidden_models(hidden: &[String]) {
     host::kv_set(HIDDEN_MODELS_KEY, saved.as_deref());
 }
 
+fn set_model_shown(id: &str, shown: bool) {
+    let mut hidden = hidden_models();
+    hidden.retain(|v| v != id);
+    if !shown {
+        hidden.push(id.to_owned());
+    }
+    set_hidden_models(&hidden);
+}
+
 /// The models the picker lists: all but the hidden ones, keeping the
 /// thread's own model (`current`). If that leaves none, all of them, so a
 /// thread always has something to pick.
@@ -3497,8 +3506,8 @@ fn filter_hidden<'a>(
 /// lists it. The last one ticked can't be unticked.
 fn models_section(provider: &str, highlighted: bool) -> El {
     let models = all_models();
-    let theirs = |m: &&ModelInfo| provider_of(&m.value) == provider;
-    let mine: Vec<&ModelInfo> = latest_models(&models, None).into_iter().filter(theirs).collect();
+    let mine: Vec<&ModelInfo> =
+        PROVIDERS.with(|p| models::picker_models(&models, provider, &p.borrow()));
     if mine.is_empty() {
         return div();
     }
@@ -3583,33 +3592,8 @@ fn model_id(m: &ModelInfo) -> String {
     PROVIDERS.with(|p| models::model_id(m, &p.borrow()))
 }
 
-/// "Opus 5.5" → ("Opus", [5, 5]) (see [`models::family_version`]).
-fn family_version(m: &ModelInfo) -> Option<(&str, Vec<u32>)> {
-    PROVIDERS.with(|p| models::family_version(m, &p.borrow()))
-}
-
 /// The newest model of each family, in catalog order, plus `current` if it's
 /// an older one.
 fn latest_models<'a>(models: &'a [ModelInfo], current: Option<&str>) -> Vec<&'a ModelInfo> {
-    let named: Vec<&ModelInfo> = models.iter().filter(|m| m.value != "default").collect();
-    let mut seen: Vec<String> = Vec::new();
-    let mut out: Vec<&ModelInfo> = Vec::new();
-    for m in &named {
-        let id = model_id(m);
-        if seen.contains(&id) {
-            continue;
-        }
-        let newest = match family_version(m) {
-            Some((family, version)) => !named
-                .iter()
-                .filter_map(|o| family_version(o))
-                .any(|(f, v)| f == family && v > version),
-            None => true,
-        };
-        if newest || current == Some(id.as_str()) {
-            seen.push(id);
-            out.push(m);
-        }
-    }
-    out
+    PROVIDERS.with(|p| models::latest(models, current, &p.borrow()))
 }
