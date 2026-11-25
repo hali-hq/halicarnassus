@@ -267,6 +267,35 @@ pub struct Rules {
 }
 persist!(Rules { allow, deny, ask });
 
+impl Rules {
+    /// Whether an ask rule covers `hal` commands: the `hal` tool
+    /// (`hal`, `mcp__hal__hal`, `hal(thread send)`) or the `hal` program run
+    /// in Bash, quoted or not, by any path. Agents that can't ask for some
+    /// `hal` commands and not others ask before all of them then: the
+    /// thread's owner (or the user) answers the rest.
+    pub fn asks_before_hal(&self) -> bool {
+        self.ask.iter().any(|rule| covers_hal(rule))
+    }
+}
+
+fn covers_hal(rule: &str) -> bool {
+    let rule = rule.trim();
+    let tool = rule.split('(').next().unwrap_or(rule);
+    matches!(tool, "hal" | "mcp__hal__hal")
+        || rule.strip_prefix("Bash(").is_some_and(|cmd| {
+            // The program, quoted or not, as the host reads it
+            // (`src/plugins/hal_rules.rs`).
+            let cmd = cmd.trim_start();
+            let quoted = ['\'', '"']
+                .into_iter()
+                .find_map(|q| cmd.strip_prefix(q).and_then(|c| c.split_once(q)))
+                .map(|(program, _)| program);
+            let program =
+                quoted.unwrap_or_else(|| cmd.split([' ', ':', ')']).next().unwrap_or_default());
+            program == "hal" || program.ends_with("/hal")
+        })
+}
+
 /// Something for the agent to do ([`Request::Command`]).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -1001,6 +1030,25 @@ persist!(PeerMessage { pid, from, name, body, handback });
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ask_rules_that_cover_hal() {
+        let asks = |rules: &[&str]| {
+            Rules { ask: rules.iter().map(|r| (*r).to_owned()).collect(), ..Rules::default() }
+                .asks_before_hal()
+        };
+        assert!(!asks(&[]));
+        assert!(!asks(&["Bash(git push:*)", "Edit"]));
+        assert!(asks(&["hal"]));
+        assert!(asks(&["mcp__hal__hal"]));
+        assert!(asks(&["hal(thread send)"]));
+        assert!(asks(&["Bash(hal thread send:*)"]));
+        assert!(asks(&["Bash(/Applications/X.app/Contents/MacOS/hal call:*)"]));
+        assert!(asks(&["Bash('/Applications/My Apps/X.app/Contents/MacOS/hal' thread send:*)"]));
+        assert!(asks(&["Bash(\"/opt/hal\" call:*)"]));
+        assert!(!asks(&["Bash('/opt/halt' x)"]));
+        assert!(!asks(&["halt"]));
+    }
 
     /// One of every event, as the host's test (`src/agent/protocol.rs`)
     /// builds them: both must match `tests/agent-events.json`.

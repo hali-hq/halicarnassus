@@ -161,3 +161,24 @@ The contract may only grow by adding things (no new record fields or variant cas
 5. **`hal.acp`**: one ACP client for Antigravity (`agy acp`) and Gemini CLI (`gemini --acp`).
    - Uses `session/new` with `mcpServers`, `session/load`, `session/prompt`, `session/cancel`
      and `session/request_permission`.
+   *Done (T-r8qn), as `hal.antigravity`:* Antigravity only. The user dropped Gemini CLI
+   (2026-11-25): it's deprecated. `plugins/antigravity`, one `agy acp` per session.
+   - `agy` refuses sessions until `authenticate` (`oauth-personal`) is sent, even when logged in.
+   - Sessions open with `session/new`, carrying the `hal` MCP server and the appended system
+     prompt (`_meta.antigravity.systemPrompt.append`). They resume with `session/resume`, which
+     doesn't replay history.
+   - Model, thinking level and mode are session config options (`session/set_config_option`).
+     The picker lists each model of the `model` option, with the effort levels its ids come in
+     (`gemini-3.8-flash-low`, …). A model probe at load opens a session in `/tmp` to read them.
+   - Modes: Ask → `default`, Accept edits → `accept-edits`, Auto → `auto`, Plan → `plan`.
+     Full access → `auto`, with the plugin allowing whatever is still asked.
+   - `hal` MCP calls go through unless the thread's rules ask before `hal` (now
+     `agent::Rules::asks_before_hal`, shared with Codex).
+   - ACP can't join a running turn. A message sent meanwhile waits in the plugin and starts the
+     next turn, Stop included, as Claude Code does. The provider says it `echoes`, and echoes
+     each prompt as it sends it, so the message joins the transcript there.
+   - Tools map by ACP `kind`: `execute` → `Bash`, `read` → `Read`, `edit` → `Edit`/`Write` (from
+     the diff), `fetch` → `WebFetch`/`WebSearch`, `mcp_<server>_<tool>` →
+     `mcp__<server>__<tool>`. A `plan` update becomes a `TodoWrite`.
+   - No fork: ACP has no `session/fork` here, so forking an Antigravity thread is refused.
+     Antigravity reports no cost.

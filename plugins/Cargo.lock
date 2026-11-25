@@ -17,6 +17,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "antigravity"
+version = "0.1.0"
+dependencies = [
+ "hal-sdk",
+]
+
+[[package]]
 name = "background"
 version = "0.1.0"
 dependencies = [

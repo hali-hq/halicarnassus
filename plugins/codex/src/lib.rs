@@ -254,29 +254,10 @@ fn command(config: &StartRequest) -> Vec<String> {
 }
 
 /// Codex's approval mode for the `hal` MCP server: `prompt` (ask before
-/// every call) when one of the thread's ask rules covers `hal` commands,
-/// else `approve`. Codex can't ask for some commands and not others, so a
-/// rule for some (`hal(thread send)`) asks for all: the thread's owner (or
-/// the user) answers the rest.
+/// every call) when the thread's ask rules cover `hal` commands
+/// ([`agent::Rules::asks_before_hal`]), else `approve`.
 fn hal_approval(rules: &agent::Rules) -> &'static str {
-    let covers_hal = |rule: &str| {
-        let rule = rule.trim();
-        let tool = rule.split('(').next().unwrap_or(rule);
-        matches!(tool, "hal" | "mcp__hal__hal")
-            || rule.strip_prefix("Bash(").is_some_and(|cmd| {
-                // The program, quoted or not, as the host reads it
-                // (`src/plugins/hal_rules.rs`).
-                let cmd = cmd.trim_start();
-                let quoted = ['\'', '"']
-                    .into_iter()
-                    .find_map(|q| cmd.strip_prefix(q).and_then(|c| c.split_once(q)))
-                    .map(|(program, _)| program);
-                let program =
-                    quoted.unwrap_or_else(|| cmd.split([' ', ':', ')']).next().unwrap_or_default());
-                program == "hal" || program.ends_with("/hal")
-            })
-    };
-    if rules.ask.iter().any(|r| covers_hal(r)) { "prompt" } else { "approve" }
+    if rules.asks_before_hal() { "prompt" } else { "approve" }
 }
 
 impl Codex {
@@ -1127,20 +1108,9 @@ mod tests {
                 ..agent::Rules::default()
             })
         };
+        // Which rules count is `Rules::asks_before_hal`'s, tested in the SDK.
         assert_eq!(ask(&[]), "approve");
-        assert_eq!(ask(&["Bash(git push:*)", "Edit"]), "approve");
-        assert_eq!(ask(&["hal"]), "prompt");
-        assert_eq!(ask(&["mcp__hal__hal"]), "prompt");
-        assert_eq!(ask(&["hal(thread send)"]), "prompt");
         assert_eq!(ask(&["Bash(hal thread send:*)"]), "prompt");
-        assert_eq!(ask(&["Bash(/Applications/X.app/Contents/MacOS/hal call:*)"]), "prompt");
-        assert_eq!(
-            ask(&["Bash('/Applications/My Apps/X.app/Contents/MacOS/hal' thread send:*)"]),
-            "prompt"
-        );
-        assert_eq!(ask(&["Bash(\"/opt/hal\" call:*)"]), "prompt");
-        assert_eq!(ask(&["Bash('/opt/halt' x)"]), "approve");
-        assert_eq!(ask(&["halt"]), "approve");
     }
 
     #[test]
