@@ -10,9 +10,7 @@
 //! keeps the name it came with: on its line as `<file name="…">path</file>`
 //! when that isn't the path's own.
 
-use std::fmt::Write as _;
-
-use hal_sdk::models::CLAUDE;
+use hal_sdk::{models::CLAUDE, persist};
 
 use crate::flow;
 
@@ -26,11 +24,12 @@ const ON_A_TASK: &str =
     "To put one on a task: `--file <path>` on `hal call tasks create` or `comment`.";
 
 /// An attached file: where it is, and what to call it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct File {
     pub path: String,
     pub name: String,
 }
+persist!(File { path, name });
 
 impl File {
     /// A file called by its path's name.
@@ -61,6 +60,12 @@ impl File {
         })
     }
 
+    /// Whether it's called something other than its path's name (a stored
+    /// copy).
+    pub fn renamed(&self) -> bool {
+        self.name != file_name(&self.path)
+    }
+
     /// Whether the window can draw it as a thumbnail.
     pub fn is_image(&self) -> bool {
         file_name(&self.path).rsplit_once('.').is_some_and(|(_, ext)| {
@@ -70,10 +75,10 @@ impl File {
 
     /// Its line in the block.
     fn line(&self) -> String {
-        if self.name == file_name(&self.path) {
-            self.path.clone()
-        } else {
+        if self.renamed() {
             format!("{FILE_OPEN}{}\">{}{FILE_CLOSE}", self.name, self.path)
+        } else {
+            self.path.clone()
         }
     }
 
@@ -87,16 +92,6 @@ impl File {
             Some((name, path)) => File::named(path, name),
             None => File::named(line, ""),
         }
-    }
-
-    /// How the session keeps it: a line.
-    pub fn to_saved(&self) -> String {
-        format!("{}\t{}", self.name.replace('\t', " "), self.path)
-    }
-
-    pub fn from_saved(line: &str) -> Option<File> {
-        let (name, path) = line.split_once('\t')?;
-        File::named(path, name)
     }
 }
 
@@ -122,9 +117,13 @@ pub fn append(question: &str, files: &[File], provider: &str) -> String {
     if !out.is_empty() {
         out.push_str("\n\n");
     }
-    let _ = writeln!(out, "{OPEN} hint=\"{hint}\">");
+    out.push_str(OPEN);
+    out.push_str(" hint=\"");
+    out.push_str(&hint);
+    out.push_str("\">\n");
     for file in files {
-        let _ = writeln!(out, "{}", file.line());
+        out.push_str(&file.line());
+        out.push('\n');
     }
     out.push_str(CLOSE);
     out
@@ -180,7 +179,7 @@ mod tests {
             sent.contains("\n<file name=\"Screen 'Shot'.png\">/data/attachments/7c06.png</file>\n")
         );
         assert_eq!(split(&sent).1, [copy.clone()]);
-        assert_eq!(File::from_saved(&copy.to_saved()), Some(copy));
+        assert!(copy.renamed() && !File::at("/a/folder/").renamed());
         // No name: the path's own.
         assert_eq!(File::named("/a/b.log", " "), Some(File::at("/a/b.log")));
     }

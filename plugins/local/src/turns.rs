@@ -621,10 +621,34 @@ impl Sess {
             Job::Send { thread, text } => hal(&["thread", "send", thread, text], false),
             Job::Tasks { .. } | Job::CreateTask { .. } => {
                 let words = job.tasks_args().unwrap_or_default();
-                rules::hal(&self.rules, &words, true, &resolve)
+                let verdict = rules::hal(&self.rules, &words, true, &resolve);
+                match job {
+                    Job::CreateTask { files, .. } if !files.is_empty() => {
+                        self.attach_verdict(env, files, verdict.as_ref())
+                    }
+                    _ => verdict,
+                }
             }
             Job::Escalate { .. } => None,
         }
+    }
+
+    /// What the rules say about a task that attaches `files`, given the
+    /// `hal` rules' `verdict` on the command. Attaching copies each file
+    /// into the project, so it's a read too: the `Read` rules and the
+    /// folders apply (a deny refuses, outside a folder asks), and no allow
+    /// rule runs it unasked (the card shows which files).
+    fn attach_verdict(
+        &self,
+        env: &dyn Env,
+        files: &[String],
+        verdict: Option<&Verdict>,
+    ) -> Option<Verdict> {
+        let reads: Vec<Verdict> =
+            files.iter().filter_map(|f| self.path_verdict(env, &["Read"], f)).collect();
+        let deny = reads.iter().chain(verdict).find(|v| matches!(v, Verdict::Deny(_)));
+        let ask = reads.iter().chain(verdict).find(|v| matches!(v, Verdict::Ask(_)));
+        deny.or(ask).cloned()
     }
 
     /// What the rules for `tools` and the folders say about `path`: also
@@ -1360,6 +1384,49 @@ data: [DONE]
         pump(&mut s, &mut env);
         assert!(card(&env).is_none());
         assert!(tool_result(&env).unwrap().is_error);
+    }
+
+    #[test]
+    fn attaching_files_to_a_task_is_a_read() {
+        let task = |files: &str| {
+            calling(
+                "create_task",
+                &format!(r#"{{\"project\":\"p\",\"title\":\"T\",\"files\":{files}}}"#),
+            )
+        };
+        let run = |files: &str, s: &mut Sess| {
+            let mut env = Fake {
+                transport: Replay::new([
+                    task(files),
+                    Recording::ok(include_str!("../tests/recorded/text.sse")),
+                ]),
+                ..Fake::default()
+            };
+            s.send(&mut env, "a", "File it".into());
+            pump(s, &mut env);
+            env
+        };
+        // A Read deny rule refuses it.
+        let mut s = rules_session(&[], &["Read(~/.ssh/**)"], &[]);
+        let env = run(r#"[\"/h/.ssh/id\"]"#, &mut s);
+        assert!(card(&env).is_none());
+        assert!(env.ran.is_empty());
+        assert!(tool_result(&env).unwrap().is_error);
+        // Outside the folders: asks, even with an allow rule for the command.
+        let mut s = rules_session(&["hal(call halicarnassus.tasks create)"], &[], &[]);
+        let env = run(r#"[\"/Users/pi/secret.txt\"]"#, &mut s);
+        assert!(card(&env).expect("a card").description.unwrap_or_default().contains("outside"));
+        assert!(env.ran.is_empty());
+        // An allow rule doesn't skip the card once it attaches files.
+        let mut s = rules_session(&["hal(call halicarnassus.tasks create)"], &[], &[]);
+        let env = run(r#"[\"/p/shot.png\"]"#, &mut s);
+        assert!(card(&env).is_some());
+        assert!(env.ran.is_empty());
+        // Without files, the allow rule runs it.
+        let mut s = rules_session(&["hal(call halicarnassus.tasks create)"], &[], &[]);
+        let env = run("[]", &mut s);
+        assert!(card(&env).is_none());
+        assert_eq!(env.ran.len(), 1);
     }
 
     #[test]
