@@ -850,7 +850,6 @@ impl MiniAgent {
     /// Code, whose tools it names; else on another agent, Codex's).
     fn instructions(&self, today: i64, claude_code: bool) -> String {
         let info = host::app_info();
-        let hal = hal_cli(&info.app_path);
         let docs = info.source_tree.map_or_else(String::new, |tree| {
             format!(
                 "\n- Hal's own docs, when the question is about Hal itself: `{tree}/README.md` \
@@ -908,14 +907,15 @@ entries (start small, read further only if you need to); also `views`, `status`,
 `notifications`, `log`. Threads titled \"Mini-agent · …\" are you: leave them out of answers \
 about the user's threads.
 - {files}{docs}
-- A project's tasks, with Bash: `cd <project folder> && {hal} call tasks list` (or `show <id>`, \
-`help`).{earlier}
+- A project's tasks, with the `hal` tool: `[\"call\", \"tasks\", \"list\", \"--project\", \
+\"<project>\"]` (or `show <id>`, `help`). `<project>` is its folder or its name as `thread list` \
+shows it; you have no project of your own, so always name one.{earlier}
 
 Anything that changes something (messaging, stopping or starting a thread, filing or editing a \
 task, opening panes, any other command) shows the user a card to allow or skip before it runs. \
 So don't ask in text first: make the call, and the card asks. If they skip it, stop or offer \
-something else. To file a task: `cd <project folder> && {hal} call tasks create \"<title>\" \
---description \"…\"`. To message a thread: the `hal` tool with `[\"thread\", \"send\", \"<id>\", \
+something else. To file a task: the `hal` tool with `[\"call\", \"tasks\", \"create\", \"<title>\", \
+\"--description\", \"…\", \"--project\", \"<project>\"]`. To message a thread: the `hal` tool with `[\"thread\", \"send\", \"<id>\", \
 \"<text>\"]`.
 
 Don't edit files and don't start subagents. When a request needs real work (code changes, a long \

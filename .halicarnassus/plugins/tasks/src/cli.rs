@@ -46,6 +46,11 @@ records who did what, and handles claims and screenshots.
 - `hal call tasks status <id> backlog|todo|in-progress|done|canceled`
 - `hal call tasks init`: start a tracker in this repo (makes `.tasks/`).
 
+Every method works on the repo you're in. To use another project's tracker, add
+`--project <folder>` to any of them: an absolute path, a `~/…` path, or a project's name (the
+name of the folder a thread is open in, such as `--project halicarnassus`). Relative `--file`
+paths are still read from where you are.
+
 Statuses: backlog, todo, in-progress, done, canceled. Priorities follow Linear: urgent, high,
 medium, low, or none.
 
@@ -121,6 +126,7 @@ impl Args {
     }
     /// Refuse options `method` doesn't take, rather than silently ignore
     /// them (as `create --file` once was).
+    /// `--project` goes with every method, so it isn't listed for each.
     fn check(&self, method: &str) -> Result<(), String> {
         let allowed: &[&str] = match method {
             "list" | "ls" => &["all", "status", "label", "ready", "sort", "json"],
@@ -151,7 +157,11 @@ impl Args {
                 return Err(format!("Unknown method “{other}”. `hal call tasks help` lists them."));
             }
         };
-        match self.options.iter().find(|(name, _)| !allowed.contains(&name.as_str())) {
+        let unknown = self
+            .options
+            .iter()
+            .find(|(name, _)| name != "project" && !allowed.contains(&name.as_str()));
+        match unknown {
             Some((name, _)) if allowed.is_empty() => {
                 Err(format!("`{method}` takes no options (got --{name})."))
             }
@@ -183,7 +193,13 @@ impl Args {
 pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
     let args = Args::parse(args)?;
     args.check(method)?;
-    let place = store::locate(&caller.cwd);
+    let project = args.get("project");
+    let place = match project {
+        Some(project) => {
+            store::locate(&resolve_project(project, &host::home_dir(), &projects(project))?)
+        }
+        None => store::locate(&caller.cwd),
+    };
     if method == "init" {
         if store::exists(&place) {
             return Ok(format!("{} already has a tracker.", place.checkout));
@@ -195,7 +211,11 @@ pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, S
         return Ok(SKILL.to_owned());
     }
     if !store::exists(&place) {
-        let hint = if place.is_worktree() && host::read_folder(&place.main_tasks()).is_ok() {
+        let data_dir = host::app_info().data_dir;
+        let in_data_dir = project.is_none() && within(&caller.cwd, &data_dir);
+        let hint = if in_data_dir {
+            " That's the app's data folder, not a project: name one with `--project <folder or name>`."
+        } else if place.is_worktree() && host::read_folder(&place.main_tasks()).is_ok() {
             " The main checkout has one: this worktree's branch was made before it; merge main in."
         } else {
             " Start one with `hal call tasks init`."
@@ -394,6 +414,66 @@ pub fn unclaim(place: &Place, id: &str) -> Result<(), String> {
         store::save_claims(place, &claims)?;
     }
     Ok(())
+}
+
+/// Whether `path` is `folder` or inside it.
+fn within(path: &str, folder: &str) -> bool {
+    let folder = folder.trim_end_matches('/');
+    !folder.is_empty()
+        && path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The projects threads are open in that could be called `name`: each
+/// one's main checkout, so a worktree thread counts as its repo. Only
+/// folders with `name` in their path are looked up, as each lookup reads
+/// files on the main thread.
+fn projects(name: &str) -> Vec<String> {
+    let mut cwds: Vec<String> = host::threads()
+        .into_iter()
+        .map(|t| t.cwd)
+        .filter(|cwd| cwd.split('/').any(|part| part == name))
+        .collect();
+    cwds.sort();
+    cwds.dedup();
+    let mut out: Vec<String> = cwds.iter().map(|cwd| store::locate(cwd).main).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The folder `--project` names: an absolute path, a `~/` path, or the
+/// name of exactly one of `projects` (the last part of its path).
+fn resolve_project(project: &str, home: &str, projects: &[String]) -> Result<String, String> {
+    let project = project.trim();
+    if project.starts_with('/') {
+        let trimmed = project.trim_end_matches('/');
+        return Ok(if trimmed.is_empty() { "/".to_owned() } else { trimmed.to_owned() });
+    }
+    if project == "~" {
+        return Ok(home.to_owned());
+    }
+    if let Some(rest) = project.strip_prefix("~/") {
+        return Ok(format!("{}/{rest}", home.trim_end_matches('/')));
+    }
+    if project.is_empty() || project.contains('/') {
+        return Err(format!(
+            "--project takes an absolute path, a ~/ path or a project's name, not “{project}”."
+        ));
+    }
+    let matches: Vec<&String> = projects
+        .iter()
+        .filter(|p| p.trim_end_matches('/').rsplit('/').next() == Some(project))
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => Err(format!(
+            "No thread is open in a project called “{project}”. Give its folder instead: --project /path/to/{project}."
+        )),
+        many => Err(format!(
+            "Several projects are called “{project}”: {}. Give the folder instead.",
+            many.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", ")
+        )),
+    }
 }
 
 /// Attach files and/or a screenshot to an issue; returns their paths
@@ -690,7 +770,7 @@ fn civil(days: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::Args;
+    use super::{Args, resolve_project, within};
 
     fn parse(args: &[&str]) -> Result<Args, String> {
         Args::parse(args.iter().map(|&a| a.to_owned()).collect())
@@ -727,6 +807,37 @@ mod tests {
         let err = parse(&["T-ab12", "--all"]).unwrap().check("show").unwrap_err();
         assert_eq!(err, "`show` takes no options (got --all).");
         assert!(parse(&[]).unwrap().check("init").is_ok());
+    }
+
+    #[test]
+    fn every_method_takes_project() {
+        for method in ["list", "show", "create", "edit", "status", "claim", "init", "help"] {
+            assert!(parse(&["--project", "x"]).unwrap().check(method).is_ok(), "{method}");
+        }
+        let err = parse(&["--project", "x", "--all"]).unwrap().check("show").unwrap_err();
+        assert_eq!(err, "`show` takes no options (got --all).");
+    }
+
+    #[test]
+    fn project_is_a_path_or_the_name_of_one_open_project() {
+        let projects = ["/u/git/hal".to_owned(), "/u/git/web".to_owned(), "/v/web".to_owned()];
+        let r = |p| resolve_project(p, "/u", &projects);
+        assert_eq!(r("/a/b/").unwrap(), "/a/b");
+        assert_eq!(r("/").unwrap(), "/");
+        assert_eq!(r("~/git/x").unwrap(), "/u/git/x");
+        assert_eq!(r("~").unwrap(), "/u");
+        assert_eq!(r("hal").unwrap(), "/u/git/hal");
+        assert!(r("web").unwrap_err().starts_with("Several projects are called “web”"));
+        assert!(r("nope").unwrap_err().starts_with("No thread is open in a project called"));
+        assert!(r("git/hal").unwrap_err().starts_with("--project takes"));
+    }
+
+    #[test]
+    fn within_means_the_folder_or_below_it() {
+        assert!(within("/data", "/data/"));
+        assert!(within("/data/x", "/data"));
+        assert!(!within("/database", "/data"));
+        assert!(!within("/x", ""));
     }
 
     #[test]
