@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795625213,
+  "description": "Richer markdown tables (T-a2zg) sort by clicking a header and copy as TSV/CSV/MD from hover buttons, with no keyboard path. Every mouse action should have a rebindable key (the user's standing rule): e.g. with the pointer or selection in a table, keys to cycle the sort on a column and to copy the table. Also from T-a2zg's notes: sorting ignores units (500 MB above 2 GB) and reads 1,5 as 15.",
+  "id": "T-f7qb",
+  "labels": [
+    "diagrams"
+  ],
+  "priority": 4,
+  "size": "s",
+  "status": "todo",
+  "title": "Markdown tables: keyboard sort and copy",
+  "updated": 1795625213
+}
