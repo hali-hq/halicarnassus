@@ -200,6 +200,19 @@ struct SliderDrag {
     sent: u32,
 }
 
+/// A fenced block a plugin draws (`PluginView::fence`), worked out once:
+/// the slot that shows it. Kept by its source's address, with the source
+/// itself, so that address isn't reused for other text while it's here.
+struct FenceMemo {
+    source: SharedString,
+    lang: String,
+    panel: String,
+    key: u64,
+    spec: Rc<t::SlotSpec>,
+    /// A frame drew it since the view's last render.
+    used: bool,
+}
+
 struct ScrollBox {
     handle: ScrollHandle,
     /// The last render drew it (`scrolls` keeps boxes that are gone too).
@@ -390,6 +403,8 @@ pub struct PluginView {
     /// Fenced blocks drawn by plugins this frame, by a hash of their props:
     /// how many of each, so a block shown twice gets a slot each.
     fences_seen: HashMap<u64, usize>,
+    /// Those blocks' slots, worked out once, by the address of their source.
+    fence_memo: HashMap<usize, FenceMemo>,
     /// Sizes of a split while its divider is being dragged (split id → sizes).
     /// Sent to the plugin on release.
     split_drag: HashMap<String, Vec<f32>>,
@@ -552,6 +567,7 @@ impl PluginView {
             slots: HashMap::new(),
             mounted_slots: Vec::new(),
             fences_seen: HashMap::new(),
+            fence_memo: HashMap::new(),
             split_drag: HashMap::new(),
             drawn_splits: Vec::new(),
             split_bounds: Rc::default(),
@@ -1787,13 +1803,11 @@ impl PluginView {
             .into_any_element()
     }
 
-    /// `sized`: the slot's box gets its size from the layout, so the view
-    /// in it can be cached (GPUI lays a cached view out from its style
-    /// alone, not from what it draws).
     /// A closed fenced block in `lang`, drawn by the plugin that claims the
     /// language (`fence-info`): its panel, mounted in a slot as tall as it
-    /// draws itself. None when nobody claims it, or when it's this view's
-    /// own plugin (whose own source shown as code would mount itself again).
+    /// draws itself. None (so it shows as code) when nobody running claims
+    /// it, or when it's this view's own plugin (whose own source shown as
+    /// code would mount itself again).
     fn fence(
         &mut self,
         lang: &str,
@@ -1805,21 +1819,51 @@ impl PluginView {
         if registry::split_qualified(&panel).is_some_and(|(plugin, _)| plugin == self.plugin) {
             return None;
         }
-        let props = serde_json::json!({ "lang": lang, "source": &**source }).to_string();
-        let key = {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            props.hash(&mut hasher);
-            hasher.finish()
-        };
+        // Worked out once per block, not on every frame: the props hold the
+        // whole source.
+        let at = source.as_ptr() as usize;
+        let fresh = self
+            .fence_memo
+            .get(&at)
+            .is_some_and(|m| m.lang == lang && m.panel == panel && m.source == *source);
+        if !fresh {
+            let props = serde_json::json!({ "lang": lang, "source": &**source }).to_string();
+            let key = {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                props.hash(&mut hasher);
+                hasher.finish()
+            };
+            let spec = t::SlotSpec {
+                show: format!("panel:{panel}"),
+                id: format!("fence:{key:016x}:0"),
+                props,
+            };
+            let memo = FenceMemo {
+                source: source.clone(),
+                lang: lang.to_owned(),
+                panel,
+                key,
+                spec: Rc::new(spec),
+                used: false,
+            };
+            self.fence_memo.insert(at, memo);
+        }
+        let memo = self.fence_memo.get_mut(&at)?;
+        memo.used = true;
+        let (key, mut spec) = (memo.key, memo.spec.clone());
         // The same block twice in the view gets a slot each.
         let seen = self.fences_seen.entry(key).or_default();
-        let id = format!("fence:{key:016x}:{seen}");
+        if *seen > 0 {
+            Rc::make_mut(&mut spec).id = format!("fence:{key:016x}:{seen}");
+        }
         *seen += 1;
-        let spec = t::SlotSpec { show: format!("panel:{panel}"), id, props };
         Some(self.build_slot(&spec, true, false, cx))
     }
 
+    /// `sized`: the slot's box gets its size from the layout, so the view
+    /// in it can be cached (GPUI lays a cached view out from its style
+    /// alone, not from what it draws).
     fn build_slot(
         &mut self,
         spec: &t::SlotSpec,
@@ -2531,6 +2575,8 @@ impl Render for PluginView {
         self.prune_slots(&offscreen, cx);
         self.mounted_slots.clear();
         self.fences_seen.clear();
+        // Forget the blocks nothing drew since the last render (rows included).
+        self.fence_memo.retain(|_, memo| std::mem::take(&mut memo.used));
         for scroll in self.scrolls.values_mut() {
             scroll.drawn = false;
         }
@@ -2851,10 +2897,15 @@ fn apply_styles<E: Styled>(mut e: E, styles: &[t::Style]) -> E {
             S::Left(v) => e.left(px(*v)),
             S::Inset(v) => e.inset(px(*v)),
             S::OverflowHidden => e.overflow_hidden(),
-            // Pan-zoom is the vector scene's (`NodeKind::Image`).
-            S::ScrollY | S::ScrollX | S::WindowDrag | S::ObjectCover | S::PanZoom => e,
             S::AspectRatio(r) if r.is_finite() && *r > 0. => e.aspect_ratio(*r),
-            S::AspectRatio(_) => e,
+            // Pan-zoom is the vector scene's (`NodeKind::Image`); a ratio
+            // that isn't a positive number is left out.
+            S::ScrollY
+            | S::ScrollX
+            | S::WindowDrag
+            | S::ObjectCover
+            | S::PanZoom
+            | S::AspectRatio(_) => e,
             S::Bg(c) => e.bg(resolve_color(c)),
             // Plugin floats are untrusted: NaN survives `clamp`, so a
             // gradient with one draws nothing rather than reaching the shader.

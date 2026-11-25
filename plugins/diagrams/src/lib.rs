@@ -87,8 +87,9 @@ impl Plugin for Diagrams {
     }
 
     fn init(&mut self, _previous: Option<String>) {
-        // What we draw is our own; the window's hints show its keys.
-        interests::subscribe(&[Interest::all(Topic::Keybindings), Interest::all(Topic::Views)]);
+        // What we draw is our own; the window's hints show its keys (the
+        // blocks in messages say for themselves that they need nothing).
+        interests::subscribe(&[Interest::all(Topic::Keybindings)]);
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -124,21 +125,17 @@ impl Plugin for Diagrams {
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
-        match event {
-            HostEvent::KeybindingsChanged => {
-                self.keys = None;
-                host::request_render();
-            }
-            HostEvent::ViewsChanged if self.expanded.is_some() && !is_open() => {
-                self.focused = None;
-            }
-            _ => {}
+        if let HostEvent::KeybindingsChanged = event {
+            self.keys = None;
+            host::request_render();
         }
     }
 }
 
 impl Diagrams {
     fn render_fence(&mut self, view: &ViewInfo) -> El {
+        // A block draws only from its props: nothing in the app re-renders it.
+        interests::subscribe_view(view.id, &[]);
         let Some((lang, source)) = props(&view.props) else {
             return div();
         };
@@ -329,10 +326,6 @@ fn key_of(lang: &str, source: &str) -> u64 {
 /// so zooming the window leaves the message alone.
 fn scene_name(key: u64, expanded: bool) -> String {
     format!("{}-{key:016x}", if expanded { "x" } else { "d" })
-}
-
-fn is_open() -> bool {
-    host::views().iter().any(|v| v.plugin == ID && v.surface == EXPANDED && v.slot == "modal")
 }
 
 fn kind_of(entry: &Entry) -> String {

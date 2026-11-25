@@ -18,19 +18,17 @@ use hal_sdk::{
 use super::statements;
 use crate::diagram::{Diagram, Drawn, Measure, css_color, faded, look, token};
 
-/// More than this is too much to lay out on the main thread, or to read.
+/// More than these is too much to lay out on the main thread, or to read.
+/// A model can write a lot of edges in one line (`a & b & … --> c & d & …`
+/// makes one for every pair), so they're counted as they're made.
 const MAX_NODES: usize = 400;
+const MAX_EDGES: usize = 1000;
+const MAX_GROUPS: usize = 100;
 
 pub fn draw(source: &str, m: &mut dyn Measure) -> Drawn {
     let graph = parse(source)?;
     if graph.nodes.is_empty() {
         return Err("There are no nodes to draw.".into());
-    }
-    if graph.nodes.len() > MAX_NODES {
-        return Err(format!(
-            "{} nodes is too many to draw (at most {MAX_NODES}).",
-            graph.nodes.len()
-        ));
     }
     Ok(Diagram { kind: "flowchart".into(), scene: layout(&graph, m) })
 }
@@ -172,9 +170,16 @@ fn parse(source: &str) -> Result<Graph, String> {
         ids: HashMap::new(),
         stack: Vec::new(),
         class_defs: HashMap::new(),
+        too_big: false,
     };
     for line in lines {
         p.statement(line);
+        if p.too_big || p.graph.nodes.len() > MAX_NODES {
+            return Err(format!(
+                "It's too big to draw: at most {MAX_NODES} nodes, {MAX_EDGES} links and \
+                 {MAX_GROUPS} subgraphs."
+            ));
+        }
     }
     // Class styles go under each node's own `style`.
     let Parser { mut graph, class_defs, .. } = p;
@@ -196,6 +201,8 @@ struct Parser {
     /// The subgraphs we're in, innermost last.
     stack: Vec<usize>,
     class_defs: HashMap<String, Style>,
+    /// Past `MAX_EDGES` or `MAX_GROUPS`: stop.
+    too_big: bool,
 }
 
 impl Parser {
@@ -237,6 +244,10 @@ impl Parser {
             Some(open) => unquote(rest[open + 1..].trim_end().trim_end_matches(']')),
             None => unquote(rest),
         };
+        if self.graph.groups.len() >= MAX_GROUPS {
+            self.too_big = true;
+            return;
+        }
         self.graph.groups.push(Group { title, parent: self.stack.last().copied() });
         self.stack.push(self.graph.groups.len() - 1);
     }
@@ -247,12 +258,18 @@ impl Parser {
         let rest = rest.trim();
         let rest = rest.strip_prefix("href").map(str::trim).unwrap_or(rest);
         let quoted: Vec<&str> = rest.split('"').skip(1).step_by(2).collect();
-        let (action, tooltip) = match quoted.as_slice() {
-            [url, tip, ..] => (url.to_string(), tip.to_string()),
-            [url] => (url.to_string(), String::new()),
-            // A callback: ours to hear about, as "node:<id>".
-            [] => (format!("node:{id}"), String::new()),
+        let (target, tooltip) = match quoted.as_slice() {
+            [url, tip, ..] => (*url, tip.to_string()),
+            [url] => (*url, String::new()),
+            [] => ("", String::new()),
         };
+        // Only what the app opens itself (its references, web pages) goes as
+        // it was written. Anything else, a callback included, comes back to
+        // us as "node:<id>", so a diagram can't reach the plugin's own actions.
+        let opens =
+            ["http://", "https://", "thread:", "file:/"].iter().any(|p| target.starts_with(p))
+                && !target.starts_with("file://");
+        let action = if opens { target.to_owned() } else { format!("node:{id}") };
         let ix = self.node(id);
         self.graph.nodes[ix].link = Some((action, tooltip));
     }
@@ -270,6 +287,10 @@ impl Parser {
             let right = self.nodes(&mut s);
             if right.is_empty() {
                 break;
+            }
+            if self.graph.edges.len() + left.len() * right.len() > MAX_EDGES {
+                self.too_big = true;
+                return;
             }
             for &from in &left {
                 for &to in &right {
@@ -570,7 +591,13 @@ fn layout(g: &Graph, m: &mut dyn Measure) -> VectorScene {
     for i in 0..n {
         layers[rank[i]].push(i);
     }
-    order(g, &mut layers, &rank);
+    // Each node's neighbours, built once: the sweeps below ask often.
+    let mut adjacent: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for e in g.edges.iter().filter(|e| e.from != e.to) {
+        adjacent[e.from].push(e.to);
+        adjacent[e.to].push(e.from);
+    }
+    order(g, &mut layers, &rank, &adjacent);
 
     // Cross positions (centres).
     let gap_between = |a: usize, b: usize| {
@@ -592,18 +619,7 @@ fn layout(g: &Graph, m: &mut dyn Measure) -> VectorScene {
         }
     }
     // Pull each node towards its neighbours, keeping order and gaps.
-    let neighbours: Vec<Vec<usize>> = (0..n)
-        .map(|i| {
-            g.edges
-                .iter()
-                .filter_map(|e| match (e.from == i, e.to == i) {
-                    (true, false) => Some(e.to),
-                    (false, true) => Some(e.from),
-                    _ => None,
-                })
-                .collect()
-        })
-        .collect();
+    let neighbours = &adjacent;
     for _ in 0..6 {
         for layer in &layers {
             let want: Vec<f32> = layer
@@ -872,7 +888,7 @@ fn ranks(g: &Graph) -> Vec<usize> {
 
 /// Order each rank to cross fewer edges: sweeps down and up by barycentre,
 /// each group's members kept together.
-fn order(g: &Graph, layers: &mut [Vec<usize>], rank: &[usize]) {
+fn order(g: &Graph, layers: &mut [Vec<usize>], rank: &[usize], adjacent: &[Vec<usize>]) {
     let n = g.nodes.len();
     let mut pos = vec![0f32; n];
     let set_pos = |layers: &[Vec<usize>], pos: &mut Vec<f32>| {
@@ -892,22 +908,11 @@ fn order(g: &Graph, layers: &mut [Vec<usize>], rank: &[usize]) {
         };
         for r in indices {
             let bary = |i: usize| {
-                let ns: Vec<f32> = g
-                    .edges
+                let (sum, count) = adjacent[i]
                     .iter()
-                    .filter_map(|e| {
-                        let other = if e.to == i {
-                            e.from
-                        } else if e.from == i {
-                            e.to
-                        } else {
-                            return None;
-                        };
-                        let toward = if down { rank[other] < r } else { rank[other] > r };
-                        toward.then_some(pos[other])
-                    })
-                    .collect();
-                if ns.is_empty() { pos[i] } else { ns.iter().sum::<f32>() / ns.len() as f32 }
+                    .filter(|&&other| if down { rank[other] < r } else { rank[other] > r })
+                    .fold((0f32, 0usize), |(sum, count), &other| (sum + pos[other], count + 1));
+                if count == 0 { pos[i] } else { sum / count as f32 }
             };
             let own: HashMap<usize, f32> = layers[r].iter().map(|&i| (i, bary(i))).collect();
             // A group sorts by its members' average, so they stay together.
@@ -1163,6 +1168,10 @@ mod tests {
         assert!(matches!(g.nodes[3].style.fill, Some(Color::Rgba(0xff9966ff))));
         assert!(matches!(g.nodes[0].style.color, Some(Color::Rgba(0xffffffff))));
         assert_eq!(g.nodes[0].link, Some(("file:/tmp/run.ts".into(), "Open run.ts".into())));
+        // What the app doesn't open comes back to us as the node, never as
+        // one of the plugin's own actions.
+        let other = graph("graph TD\nA\nclick A \"expand:00ff\"");
+        assert_eq!(other.nodes[0].link, Some(("node:A".into(), String::new())));
         assert_eq!(g.nodes[3].link, Some(("node:D".into(), String::new())));
     }
 
@@ -1213,5 +1222,29 @@ mod tests {
     #[test]
     fn nothing_to_draw_says_so() {
         assert!(draw("graph TD", &mut Estimate).is_err());
+    }
+
+    #[test]
+    fn too_big_says_so_instead_of_laying_out() {
+        // 200 × 200 links from one line.
+        let side = |p: &str| (0..200).map(|i| format!("{p}{i}")).collect::<Vec<_>>().join(" & ");
+        let bomb = format!("graph TD\n{} --> {}", side("a"), side("b"));
+        let err = draw(&bomb, &mut Estimate).err().unwrap();
+        assert!(err.contains("too big"), "{err}");
+        let groups =
+            (0..150).map(|i| format!("subgraph g{i}\nn{i}\nend")).collect::<Vec<_>>().join("\n");
+        assert!(draw(&format!("graph TD\n{groups}"), &mut Estimate).is_err());
+        let nodes = (0..500).map(|i| format!("n{i}")).collect::<Vec<_>>().join("\n");
+        assert!(draw(&format!("graph TD\n{nodes}"), &mut Estimate).is_err());
+    }
+
+    #[test]
+    fn multibyte_text_next_to_operators_and_brackets() {
+        let g =
+            graph("graph LR\nÄ-->B\nB[Ünïcödé 🚀]-.->|ラベル|Ç{«ok»}\nÇ -- é -->Ж((Ж))\nЖ---|ü|Ä");
+        assert_eq!(labels(&g), ["Ä", "Ünïcödé 🚀", "«ok»", "Ж"]);
+        let edges: Vec<&str> = g.edges.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(edges, ["", "ラベル", "é", "ü"]);
+        assert!(draw("graph TD\nA[\"→\"]-—>B", &mut Estimate).is_ok());
     }
 }

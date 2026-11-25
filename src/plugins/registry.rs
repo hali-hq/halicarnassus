@@ -549,14 +549,25 @@ impl PluginRegistry {
     /// The panel ("<plugin-id>/<panel>") that draws fenced blocks in
     /// `language` (`fence-info`, matched without case): a plugin of the
     /// user's wins over a built-in, else the first loaded.
+    /// Plugins that have crashed, and claims naming a panel the plugin
+    /// doesn't have, are passed over: the block shows as code instead.
     pub fn fence_for(&self, language: &str, config: &UiConfig) -> Option<String> {
+        fn claim<'m>(m: &'m t::Manifest, language: &str) -> Option<&'m t::FenceInfo> {
+            m.fences.iter().find(|f| {
+                f.language.eq_ignore_ascii_case(language)
+                    && m.panels.iter().any(|p| p.name == f.panel)
+            })
+        }
+        let claims = |m| claim(m, language);
+        // Asked for every code block on every frame: most languages nobody
+        // claims, and this finds that out without the full search.
+        if !self.entries.iter().any(|e| e.manifest.as_ref().is_some_and(|m| claims(m).is_some())) {
+            return None;
+        }
         let mut found: Option<(&PluginEntry, String)> = None;
-        for entry in self.active_entries(config) {
+        for entry in self.active_entries(config).filter(|e| e.running()) {
             let Some(m) = &entry.manifest else { continue };
-            let Some(fence) = m.fences.iter().find(|f| f.language.eq_ignore_ascii_case(language))
-            else {
-                continue;
-            };
+            let Some(fence) = claims(m) else { continue };
             if found
                 .as_ref()
                 .is_none_or(|(f, _)| f.origin == Origin::Builtin && entry.origin == Origin::User)

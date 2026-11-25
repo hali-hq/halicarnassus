@@ -405,7 +405,7 @@ pub fn element(scene: Option<Arc<Stored>>, painted: Rc<Painted>, behavior: Behav
             }
             let Some(hitbox) = p.hitbox else { return };
             let hovered = painted.hover.get().and_then(|ix| spot(&p.stored.scene, &p.frame, ix));
-            if let Some(spot) = &hovered {
+            if let Some(spot) = hovered.as_ref().filter(|s| s.clickable) {
                 paint_highlight(spot, window);
                 window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
             } else if painted.press.get().is_some_and(|press| press.dragged) {
@@ -501,6 +501,7 @@ fn listen(
             let at = pt_of(e.position);
             if pan_zoom && e.click_count == 2 {
                 painted.press.set(None);
+                cx.stop_propagation();
                 if painted.move_to(View::default()) {
                     cx.notify(view);
                 }
@@ -698,15 +699,28 @@ pub struct Label {
 /// Lines are this many times the font size apart (as `measure-text` says).
 pub const LINE_HEIGHT: f32 = 1.25;
 
+/// The largest text drawn, in px: zoomed further, it stops growing.
+const MAX_TEXT: f32 = 256.;
+
+/// A text size in px rounded to one of twelve steps an octave (about 6%
+/// apart), so zooming shapes and rasterizes glyphs at a few dozen sizes, not
+/// a new one each frame. None for one too small to read or not a number.
+fn text_px(size: f32) -> Option<f32> {
+    if !(size >= 2. && size.is_finite()) {
+        return None;
+    }
+    Some(2f32.powf((size.min(MAX_TEXT).log2() * 12.).round() / 12.))
+}
+
 /// The scene's text, in px, in order. Leaves out what's too small to read
 /// (zoomed far out) and what isn't a number.
 pub fn labels_in(scene: &t::VectorScene, frame: &Frame) -> Vec<Label> {
     let mut out = Vec::new();
     for shape in &scene.shapes {
         let t::VectorShape::Text(text) = shape else { continue };
-        let size = text.size * frame.unit;
         let at = frame.map((text.x, text.y));
-        if !(size >= 2. && size.is_finite() && at.0.is_finite() && at.1.is_finite()) {
+        let Some(size) = text_px(text.size * frame.unit) else { continue };
+        if !(at.0.is_finite() && at.1.is_finite()) {
             continue;
         }
         if text.content.trim().is_empty() {
@@ -769,6 +783,8 @@ fn paint_label(label: &Label, bounds: Bounds<Pixels>, window: &mut Window, cx: &
 /// `measure-text`: each text's (width, height) in px at actual size, laid
 /// out as `paint_label` lays it out. Widths add up each character's
 /// advance, so they can run a touch wider than the shaped line (kerning).
+/// Emoji and East Asian characters, which the UI font lacks and drawing
+/// takes from another font, count as wide as they'll be drawn.
 pub fn measure(texts: &[t::TextMeasure], cx: &App) -> Vec<(f32, f32)> {
     let system = cx.text_system();
     texts
@@ -776,17 +792,20 @@ pub fn measure(texts: &[t::TextMeasure], cx: &App) -> Vec<(f32, f32)> {
         .map(|text| {
             let size = if text.size.is_finite() && text.size > 0. { text.size } else { 0. };
             let id = system.resolve_font(&label_font(text.weight, text.mono));
-            // A character the font can't measure: about an average one.
-            let fallback = size * 0.6;
             let lines: Vec<&str> = text.content.lines().collect();
             let width = lines
                 .iter()
                 .map(|line| {
                     line.chars()
                         .map(|ch| {
-                            system
-                                .advance(id, px(size), ch)
-                                .map_or(fallback, |a| f32::from(a.width))
+                            let own =
+                                system.advance(id, px(size), ch).ok().map(|a| f32::from(a.width));
+                            match (wide(ch), own) {
+                                (Some(em), own) => own.unwrap_or(0.).max(em * size),
+                                (None, Some(own)) => own,
+                                // A character the font can't measure: about an average one.
+                                (None, None) => size * 0.6,
+                            }
                         })
                         .sum::<f32>()
                 })
@@ -796,6 +815,26 @@ pub fn measure(texts: &[t::TextMeasure], cx: &App) -> Vec<(f32, f32)> {
         .collect()
 }
 
+/// How many ems wide a character drawn from a fallback font is, for the
+/// emoji and East Asian ranges; None for the rest.
+fn wide(ch: char) -> Option<f32> {
+    match u32::from(ch) {
+        // Emoji and pictographs, symbols and dingbats.
+        0x1F300..=0x1FAFF | 0x2600..=0x27BF | 0x2B00..=0x2BFF => Some(1.2),
+        // Hangul Jamo, CJK and kana, Hangul syllables, compatibility forms,
+        // fullwidth forms, and the supplementary ideographs.
+        0x1100..=0x115F
+        | 0x2E80..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x20000..=0x3FFFD => Some(1.),
+        _ => None,
+    }
+}
+
 /// A hotspot placed in px.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spot {
@@ -803,6 +842,9 @@ pub struct Spot {
     pub max: Pt,
     pub radius: f32,
     pub tooltip: String,
+    /// It does something when clicked (its action isn't empty): highlighted
+    /// and given a pointing hand while hovered. Otherwise only its tooltip shows.
+    pub clickable: bool,
 }
 
 /// Shape `ix`, if it's a hotspot, placed.
@@ -814,6 +856,7 @@ fn spot(scene: &t::VectorScene, frame: &Frame, ix: usize) -> Option<Spot> {
         max: (a.0.max(b.0), a.1.max(b.1)),
         radius: (h.radius * frame.unit).max(0.),
         tooltip: h.tooltip.clone(),
+        clickable: !h.action.is_empty(),
     })
 }
 
@@ -874,6 +917,7 @@ fn paint_tooltip(spot: &Spot, bounds: Bounds<Pixels>, window: &mut Window, cx: &
             .border_color(theme::border_strong()),
     );
     let at = point(px(x + PAD.0), px(y + PAD.1));
+    // As for labels: only a glyph that can't be rasterized fails.
     let _ = shaped.paint(at, px(line_h), TextAlign::Left, None, window, cx);
 }
 
@@ -1557,7 +1601,7 @@ mod tests {
         let labels = labels_in(&s, &Frame::fit(&s, (0., 0.), (50., 10.)).unwrap());
         // Half size: 6 px, at the scene's (50, 10) halved.
         assert_eq!(labels.len(), 1);
-        assert_eq!(labels[0].size, 6.);
+        assert!((labels[0].size - 6.).abs() < 6. * 0.03, "{}", labels[0].size);
         assert_eq!(labels[0].at, (25., 5.));
         assert_eq!(labels[0].lines, vec![SharedString::from("a"), SharedString::from("b")]);
     }
@@ -1575,7 +1619,7 @@ mod tests {
             mono: false,
             align: t::VectorAlign::Start,
         });
-        let s = scene(vec![text.clone()]);
+        let s = scene(vec![text]);
         assert!(scenes.set("d", s.clone()));
         assert!(!scenes.set("d", s.clone()));
         assert!(scenes.set("d", t::VectorScene { fit: t::VectorFit::Contain, ..s.clone() }));
@@ -1584,5 +1628,24 @@ mod tests {
             t.content = "b".into();
         }
         assert!(scenes.set("d", other));
+    }
+
+    #[test]
+    fn text_sizes_land_on_steps_and_stop_growing() {
+        assert_eq!(text_px(1.), None);
+        assert_eq!(text_px(f32::NAN), None);
+        assert_eq!(text_px(16.), Some(16.));
+        // Near sizes share a step; a far one doesn't.
+        assert_eq!(text_px(12.8), text_px(12.9));
+        assert_ne!(text_px(13.), text_px(14.));
+        assert!(text_px(1e6).unwrap() <= MAX_TEXT * 1.001);
+    }
+
+    #[test]
+    fn emoji_and_cjk_count_wide() {
+        assert_eq!(wide('🚀'), Some(1.2));
+        assert_eq!(wide('漢'), Some(1.));
+        assert_eq!(wide('a'), None);
+        assert_eq!(wide('é'), None);
     }
 }

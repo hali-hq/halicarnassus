@@ -9713,8 +9713,11 @@ pub mod hal {
             /// the host mounts `panel` as tall as it draws itself, with the props
             /// `{"lang": "<language>", "source": "<the block's text>"}`. A block
             /// still being written (no closing fence yet) shows as code until it
-            /// closes, so you don't lay it out again for every word streamed in. When
-            /// two plugins claim a language, the first loaded wins.
+            /// closes, so you don't lay it out again for every word streamed in.
+            /// Languages match without case; `lang` is the block's own spelling.
+            /// When two plugins claim a language, a plugin of the user's wins over a
+            /// built-in, else the first loaded. While your plugin has crashed, or
+            /// `panel` isn't one of yours, blocks show as code.
             #[derive(Clone)]
             pub struct FenceInfo {
                 /// The info string's first word, lowercase, e.g. "mermaid".
