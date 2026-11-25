@@ -6,7 +6,12 @@
 //! The sort is the view's (`SelectionState::tables`), not the text's: the
 //! transcript keeps what the model wrote.
 
-use std::{cell::RefCell, cmp::Ordering, rc::Rc, sync::Arc, sync::LazyLock};
+use std::{
+    cell::{Cell, RefCell},
+    cmp::Ordering,
+    rc::Rc,
+    sync::{Arc, LazyLock},
+};
 
 use gpui::{
     AbsoluteLength, AnyElement, App, Bounds, ClickEvent, ClipboardItem, Div, ElementId, Font,
@@ -103,9 +108,20 @@ pub(super) struct Table {
     /// The row order of the last sort it was drawn with: sorting once when
     /// the sort changes, not on every frame.
     sorted: RefCell<Option<(TableSort, Rc<[usize]>)>>,
-    /// Each column's width (`Table::widths`), measured once for the text
+    /// Each column's widths (`Table::widths`), measured once for the text
     /// size it was measured at.
-    widths: RefCell<Option<(Pixels, Rc<[Pixels]>)>>,
+    widths: RefCell<Option<(Pixels, Rc<[Width]>)>>,
+}
+
+/// How wide a column is, padding included.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Width {
+    /// With room: its widest cell's text on one line, up to
+    /// `CELL_MAX_TEXT`, past which it wraps.
+    want: Pixels,
+    /// The least it shrinks to when its table doesn't fit: its longest word
+    /// (as a browser's table does), and no more than `want`.
+    floor: Pixels,
 }
 
 impl Table {
@@ -170,11 +186,10 @@ impl Table {
         }
     }
 
-    /// Each column's width, padding included: its widest cell's text (and
-    /// the header's, with room for the sort arrow), up to `CELL_MAX_TEXT`,
-    /// past which long text wraps. Measured once per text size, so drawing
-    /// the table lays out plain rows rather than sizing a grid every frame.
-    fn widths(&self, window: &Window) -> Rc<[Pixels]> {
+    /// Each column's widths (see `Width`), measured once per text size, so
+    /// drawing the table lays out plain rows rather than sizing a grid
+    /// every frame. A header leaves room for its sort arrow.
+    fn widths(&self, window: &Window) -> Rc<[Width]> {
         let size = TEXT_SIZE.to_pixels(window.rem_size());
         if let Some((measured_at, widths)) = &*self.widths.borrow()
             && *measured_at == size
@@ -182,27 +197,39 @@ impl Table {
             return widths.clone();
         }
         let text_system = window.text_system();
+        // A cell's text on one line, and its longest word.
         let measure = |inline: &Inline, column: usize, header: bool| {
-            if inline.text.is_empty() {
-                return px(0.);
+            if inline.text.trim().is_empty() {
+                return (px(0.), px(0.));
             }
             // Cells are one line; text with a break in it wraps at the most.
             if inline.text.contains('\n') {
-                return CELL_MAX_TEXT;
+                return (CELL_MAX_TEXT, CELL_MAX_TEXT);
             }
             let runs = text_runs(inline, theme::text(), &|f| self.font(column, header, f));
-            text_system.shape_line(inline.source(), size, &runs, None).width
+            let line = text_system.shape_line(inline.source(), size, &runs, None);
+            // A number keeps its unit beside it ("118 ms").
+            if self.numeric[column] && !header {
+                return (line.width, line.width);
+            }
+            let longest_word = words(&inline.text)
+                .map(|word| line.x_for_index(word.end) - line.x_for_index(word.start))
+                .fold(px(0.), Pixels::max);
+            (line.width, longest_word)
         };
-        let widths: Rc<[Pixels]> = (0..self.columns())
+        // (Rounded up, so text exactly as wide as its column doesn't wrap.)
+        let padded = |text: Pixels| text.min(CELL_MAX_TEXT).ceil() + px(1.) + CELL_PAD_X * 2.;
+        let widths: Rc<[Width]> = (0..self.columns())
             .map(|column| {
-                let header = measure(&self.header[column], column, true) + ARROW_ROOM;
-                let widest = self
-                    .rows
-                    .iter()
-                    .map(|row| measure(&row[column], column, false))
-                    .fold(header, |a, b| a.max(b));
-                // (Rounded up, so text exactly as wide as its column doesn't wrap.)
-                widest.min(CELL_MAX_TEXT).ceil() + px(1.) + CELL_PAD_X * 2.
+                let (line, word) = measure(&self.header[column], column, true);
+                let (mut widest, mut longest_word) = (line + ARROW_ROOM, word + ARROW_ROOM);
+                for row in &self.rows {
+                    let (line, word) = measure(&row[column], column, false);
+                    widest = widest.max(line);
+                    longest_word = longest_word.max(word);
+                }
+                let want = padded(widest);
+                Width { want, floor: padded(longest_word).min(want) }
             })
             .collect();
         *self.widths.borrow_mut() = Some((size, widths.clone()));
@@ -367,6 +394,23 @@ fn natural(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// Where `text`'s words are: runs of anything but whitespace, by byte.
+fn words(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut start = None;
+    let ends = text.char_indices().chain(std::iter::once((text.len(), ' ')));
+    ends.filter_map(move |(at, c)| match (c.is_whitespace(), start) {
+        (true, Some(from)) => {
+            start = None;
+            Some(from..at)
+        }
+        (false, None) => {
+            start = Some(at);
+            None
+        }
+        _ => None,
+    })
+}
+
 /// A cell that says nothing: empty, or a dash or "n/a" standing in for a value.
 fn blank(text: &str) -> bool {
     matches!(text, "" | "-" | "–" | "—" | "?" | "…" | "..." | "n/a" | "N/A")
@@ -450,6 +494,7 @@ pub(super) fn render(table: &Rc<Table>, ctx: &mut Ctx<'_>) -> AnyElement {
         .border_color(theme::border_strong())
         .children((0..columns).map(|column| header_cell(table, &widths, column, sort, key, ctx)));
     let pinned = Pinned::default();
+    let shift = Rc::new(Cell::new(px(0.)));
     let mut rows = Vec::with_capacity(table.rows.len() + 2);
     rows.push(
         HeaderSlot { header: Some(header.into_any_element()), pinned: pinned.clone() }
@@ -468,16 +513,21 @@ pub(super) fn render(table: &Rc<Table>, ctx: &mut Ctx<'_>) -> AnyElement {
         rows.push(row.into_any_element());
     }
     // Last, so the header is drawn over the rows it passes while it's pinned.
-    rows.push(HeaderPainter { pinned, selection: ctx.sel.state.clone() }.into_any_element());
-    // As wide as its columns, so the box around it has something to scroll.
-    // Saying so, rather than leaving it to the rows, saves sizing every row
-    // to its content before laying it out.
-    let width = widths.iter().fold(px(0.), |sum, &w| sum + w);
-    let body = div().flex().flex_col().flex_none().w(width).children(rows);
+    rows.push(
+        HeaderPainter { pinned, selection: ctx.sel.state.clone(), shift: shift.clone() }
+            .into_any_element(),
+    );
+    // As wide as its columns want, or the message, whichever is less: the
+    // columns shrink to fit (see `cell`), down to their floors, past which
+    // the box scrolls sideways. Saying the widths, rather than leaving them
+    // to the rows, also saves sizing every row to its content first.
+    let width = widths.iter().fold(px(0.), |sum, w| sum + w.want);
+    let floor = widths.iter().fold(px(0.), |sum, w| sum + w.floor);
+    let body = div().flex().flex_col().w_full().min_w(floor).children(rows);
     let scroller = div()
         .id(ctx.next_id())
         .flex()
-        .min_w_0()
+        .w_full()
         .overflow_x_scroll()
         // As for code blocks: a vertical wheel scrolls the conversation, not this.
         .restrict_scroll_to_axis()
@@ -486,28 +536,38 @@ pub(super) fn render(table: &Rc<Table>, ctx: &mut Ctx<'_>) -> AnyElement {
         .rounded_md()
         .text_size(TEXT_SIZE)
         .child(body);
-    // Clips the copy buttons, which follow a tall table down (`Sticky`), to
-    // its box: as tall as the table, or the buttons beside a shorter one.
+    // The copy buttons float in the top right corner while the table is
+    // hovered, taking no room, and move down with its header when that's
+    // pinned.
+    let toolbar = toolbar(table, order.as_ref(), ctx).absolute().top_1().right_1();
     div()
         .group(GROUP)
-        .flex()
-        .items_start()
-        .gap_1()
-        .w_full()
-        .overflow_hidden()
+        .relative()
+        .w(width + px(2.))
+        .max_w_full()
         .child(scroller)
-        .child(Sticky(toolbar(table, order.as_ref(), ctx).into_any_element()))
+        .child(Follows { child: toolbar.into_any_element(), shift })
         .into_any_element()
 }
 
-/// A cell's box, as wide as its column, its content lined up as the column is.
-/// (A left-aligned cell is a plain box, its text as wide as the cell: the
-/// fewest nodes to lay out, which counts with thousands of cells.)
-fn cell(table: &Table, widths: &[Pixels], column: usize) -> Div {
-    div().flex_none().w(widths[column]).px(CELL_PAD_X).py_1p5().map(|d| match table.align(column) {
+/// A cell's box, its content lined up as its column is. Its column's width,
+/// or less when the table doesn't fit: every row's cells have the same
+/// basis, floor and shrink, so the columns stay lined up row to row, and
+/// columns with the most room above their floor give up the most, so short
+/// columns keep their width while long text wraps. (A left-aligned cell is a plain box, its text as wide as the
+/// cell: the fewest nodes to lay out, which counts with thousands of cells.)
+fn cell(table: &Table, widths: &[Width], column: usize) -> Div {
+    let Width { want, floor } = widths[column];
+    let mut cell = div().flex_basis(want).flex_grow_0().min_w(floor).px(CELL_PAD_X).py_1p5();
+    // Shrink weighs by basis: this makes what each gives up proportional
+    // to the square of its slack, `want - floor`, so a column of long text
+    // gives up nearly all of it before a short header has to wrap.
+    let slack = f32::from(want - floor);
+    cell.style().flex_shrink = Some(slack * slack / f32::from(want).max(1.));
+    cell.map(|d| match table.align(column) {
         Align::Left => d,
-        Align::Center => d.flex().justify_center(),
-        Align::Right => d.flex().justify_end(),
+        Align::Center => d.flex().items_start().justify_center(),
+        Align::Right => d.flex().items_start().justify_end(),
     })
 }
 
@@ -525,7 +585,7 @@ fn cell_text(
 /// A header cell: sorts the table by its column when clicked.
 fn header_cell(
     table: &Table,
-    widths: &[Pixels],
+    widths: &[Width],
     column: usize,
     sort: Option<TableSort>,
     key: BlockKey,
@@ -592,7 +652,7 @@ fn header_cell(
         .into_any_element()
 }
 
-/// The copy buttons beside a table, shown while it's hovered.
+/// The copy buttons on a table, shown while it's hovered.
 fn toolbar(table: &Rc<Table>, order: Option<&Rc<[usize]>>, ctx: &mut Ctx<'_>) -> Div {
     let buttons = [
         (CopyAs::Tsv, "TSV", "Copy as tab-separated values, which spreadsheets paste as cells"),
@@ -600,10 +660,13 @@ fn toolbar(table: &Rc<Table>, order: Option<&Rc<[usize]>>, ctx: &mut Ctx<'_>) ->
         (CopyAs::Markdown, "MD", "Copy as markdown"),
     ];
     div()
-        .flex_none()
         .flex()
-        .flex_col()
         .gap_0p5()
+        .p_0p5()
+        .rounded_md()
+        .border_1()
+        .border_color(theme::border())
+        .bg(theme::surface_raised())
         .invisible()
         .group_hover(GROUP, |s| s.visible())
         .children(buttons.map(|(format, label, tip)| {
@@ -630,12 +693,14 @@ fn toolbar(table: &Rc<Table>, order: Option<&Rc<[usize]>>, ctx: &mut Ctx<'_>) ->
         }))
 }
 
-/// Keeps its child in view while the box clipping it (the content mask)
-/// scrolls past its top: moved down to the top of what's visible, but no
-/// further than the bottom of what clips it.
-struct Sticky(AnyElement);
+/// Moves its child down as far as its table's header was pinned (`shift`,
+/// which the table's `HeaderPainter` sets when it's drawn, before this).
+struct Follows {
+    child: AnyElement,
+    shift: Rc<Cell<Pixels>>,
+}
 
-impl Element for Sticky {
+impl Element for Follows {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
@@ -654,20 +719,20 @@ impl Element for Sticky {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
-        (self.0.request_layout(window, cx), ())
+        (self.child.request_layout(window, cx), ())
     }
 
     fn prepaint(
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
+        _: Bounds<Pixels>,
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
-        let shift = pin(bounds, window);
-        window.with_element_offset(point(px(0.), shift), |window| self.0.prepaint(window, cx));
+        let shift = self.shift.get();
+        window.with_element_offset(point(px(0.), shift), |window| self.child.prepaint(window, cx));
     }
 
     fn paint(
@@ -680,7 +745,7 @@ impl Element for Sticky {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.0.paint(window, cx);
+        self.child.paint(window, cx);
     }
 }
 
@@ -761,6 +826,8 @@ struct HeaderPainter {
     /// Told where the header covers the rows, so a press there can't
     /// select text hidden under it.
     selection: SharedSelection,
+    /// Set to how far the header was moved down, for what `Follows` it.
+    shift: Rc<Cell<Pixels>>,
 }
 
 impl Element for HeaderPainter {
@@ -799,6 +866,7 @@ impl Element for HeaderPainter {
         let (mut header, layout) = self.pinned.borrow_mut().take()?;
         let laid_out = window.layout_bounds(layout);
         let shift = pin(laid_out, window);
+        self.shift.set(shift);
         let drawn = Bounds { origin: laid_out.origin + point(px(0.), shift), ..laid_out };
         self.selection.borrow_mut().cover(drawn.intersect(&window.content_mask().bounds));
         window.with_element_offset(point(px(0.), shift), |window| header.prepaint(window, cx));
@@ -870,6 +938,16 @@ mod tests {
         scrolled: f32,
         saved: Option<(u64, TableSort)>,
     ) -> (Vec<(String, Bounds<Pixels>)>, SharedSelection) {
+        draw_in(px(800.), markdown, scrolled, saved)
+    }
+
+    /// `draw`, in a box `width` wide.
+    fn draw_in(
+        width: Pixels,
+        markdown: &str,
+        scrolled: f32,
+        saved: Option<(u64, TableSort)>,
+    ) -> (Vec<(String, Bounds<Pixels>)>, SharedSelection) {
         use gpui::{AvailableSpace, size};
         let mut app = gpui::TestAppContext::single();
         let cx = app.add_empty_window();
@@ -883,7 +961,7 @@ mod tests {
             scrolled: px(scrolled),
         };
         let view = cx.update(|_, cx| cx.new(|_| harness));
-        let space = size(AvailableSpace::Definite(px(800.)), AvailableSpace::Definite(px(200.)));
+        let space = size(AvailableSpace::Definite(width), AvailableSpace::Definite(px(200.)));
         cx.draw(point(px(0.), px(0.)), space, |_, _| div().size_full().child(view));
         let cells = {
             let state = state.borrow();
@@ -892,6 +970,55 @@ mod tests {
             drawn.into_iter().map(|(key, bounds)| (state.texts[&key].to_string(), bounds)).collect()
         };
         (cells, state)
+    }
+
+    /// A table wider than its message shrinks its long-text columns to fit
+    /// rather than cutting them off: every cell's text stays inside its own
+    /// column and inside the box, the columns still line up, and only the
+    /// long text wraps.
+    #[test]
+    fn a_table_too_wide_for_its_message_fits_by_wrapping_long_text() {
+        let markdown = "| Service | Region | p95 latency | Error rate | Monthly cost | Notes |\n\
+            |---|:-:|--:|--:|--:|---|\n\
+            | api-gateway | us-east-1 | 42 ms | 0.12% | $1,240 | Fronts every public request; retries idempotent calls once with jitter |\n\
+            | auth | eu-west-1 | 118 ms | 1.4% | $310 | Token refresh spikes after deploys |\n\
+            | search | us-east-1 | 9 ms | 0.01% | $4,980 | |\n\
+            | billing | us-west-2 | 260 ms | 3.2% | $720 | Slow under month-end load; see the capacity plan |\n";
+        let width = px(720.);
+        let (cells, _) = draw_in(width, markdown, 0., None);
+        // Rows of (text, bounds): the header, then each row, six cells each.
+        let rows: Vec<&[(String, Bounds<Pixels>)]> = cells.chunks(6).collect();
+        assert_eq!(rows.len(), 5);
+        for row in &rows {
+            for pair in row.windows(2) {
+                let ((a, left), (b, right)) = (&pair[0], &pair[1]);
+                if !a.is_empty() && !b.is_empty() {
+                    assert!(left.right() < right.left(), "{a:?} runs into {b:?}");
+                }
+            }
+            for (text, bounds) in row.iter() {
+                assert!(bounds.right() < width - px(1.), "{text:?} is cut off at {bounds:?}");
+            }
+        }
+        // Each column's cells line up: text on the left, numbers on the right.
+        for row in &rows[1..] {
+            assert_eq!(row[0].1.left(), rows[0][0].1.left());
+            assert_eq!(row[4].1.right(), rows[0][4].1.right());
+            assert_eq!(row[5].1.left(), rows[0][5].1.left());
+        }
+        // The notes wrap; the short cells don't.
+        let line = rows[2][0].1.size.height;
+        assert!(rows[1][5].1.size.height > line);
+        for row in &rows[1..] {
+            for (text, b) in &row[..5] {
+                assert_eq!(b.size.height, line, "{text:?} wraps: {b:?}");
+            }
+        }
+
+        // With room, nothing shrinks: the notes keep to their widest.
+        let (cells, _) = draw_in(px(1400.), markdown, 0., None);
+        let notes = cells.chunks(6).nth(1).unwrap()[5].1;
+        assert!(notes.size.height > line && notes.size.width > CELL_MAX_TEXT - px(40.));
     }
 
     #[test]
@@ -1062,6 +1189,14 @@ mod tests {
             t.copy(order.as_deref(), CopyAs::Markdown),
             "| name | note |\n| :-- | --: |\n| a | say \"hi\" \\| bye |\n| **b**, x | [link](https://x.y) |"
         );
+    }
+
+    #[test]
+    fn words_by_byte() {
+        let text = " Fronts\u{2003}é-x  every\tpub ";
+        let found: Vec<&str> = words(text).map(|r| &text[r]).collect();
+        assert_eq!(found, ["Fronts", "é-x", "every", "pub"]);
+        assert_eq!(words("").count(), 0);
     }
 
     #[test]
