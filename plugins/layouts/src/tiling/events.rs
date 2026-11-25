@@ -186,16 +186,20 @@ impl Tiling {
 
     /// Something dragged in from a plugin (a thread from the sidebar, a
     /// terminal tab, a file): on a pane's center it replaces what the pane
-    /// shows, on an edge it gets a new pane there.
+    /// shows (not the sidebar's), on an edge it gets a new pane there.
     pub(super) fn drop_reference(&mut self, reference: &str, target: u32, edge: DropEdge) -> bool {
         if Ref::parse(reference).is_none() || self.root.pane(target).is_none() {
             return false;
         }
         let Some((axis, before)) = split_of(edge) else {
-            if let Some(pane) = self.root.pane_mut(target) {
-                pane.navigate(reference);
-            }
-            self.focus(target);
+            // As the drag showed it (`dragged`): the sidebar's centre and a
+            // pane showing it already change nothing.
+            let Some(pane) =
+                put_reference(&mut self.root, &mut self.next_id, reference, target, edge)
+            else {
+                return false;
+            };
+            self.focus(pane);
             return true;
         };
         let pane = Pane::new(self.next_id, reference);
@@ -213,12 +217,9 @@ impl Tiling {
             self.follow_drag(host::current_drag());
             return false;
         }
-        // A reference dragged over a tab strip or header came, moved or went.
+        // A reference dragged over a pane came, moved or went.
         if action == REF_HOVER {
-            self.ref_hover = host::hovered_reference().and_then(|h| {
-                let pane = h.over.strip_prefix("tab-strip:")?.parse().ok()?;
-                Some((pane, h.reference))
-            });
+            self.follow_reference(host::hovered_reference().and_then(RefHover::from_host));
             return false;
         }
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));

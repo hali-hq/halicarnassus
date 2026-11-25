@@ -201,14 +201,18 @@ fn a_thread_dragged_over_a_pane_shows_the_tab_it_would_become() {
     let pane = |t: &Tiling| t.root.pane(3).unwrap().clone();
     assert_eq!(t.incoming_tab(&pane(&t)), None, "nothing dragged");
     // Over the pane: a new tab, as nothing in it shows that thread.
-    t.ref_hover = Some((3, "thread:b".into()));
+    over_strip(&mut t, 3, "thread:b");
     assert_eq!(t.incoming_tab(&pane(&t)), Some("thread:b"));
     assert_eq!(t.landing_tab(&pane(&t)), None);
     // Over another pane: not this one's.
-    t.ref_hover = Some((2, "thread:b".into()));
+    over_strip(&mut t, 2, "thread:b");
     assert_eq!(t.incoming_tab(&pane(&t)), None);
     // A thread it shows already: no new tab, its tab comes forward.
-    t.ref_hover = Some((3, "thread:t3".into()));
+    over_strip(&mut t, 3, "thread:t3");
     assert_eq!(t.incoming_tab(&pane(&t)), None);
     assert_eq!(t.landing_tab(&pane(&t)), Some(0));
+}
+
+fn over_strip(t: &mut Tiling, pane: u32, reference: &str) {
+    t.ref_hover = Some(RefHover { reference: reference.into(), over: RefOver::Strip(pane) });
 }

@@ -99,6 +99,14 @@ pub fn title_of(catalog: &[CatalogItem], reference: &str) -> String {
     }
 }
 
+impl Ctx {
+    /// A reference dragged in from elsewhere is showing where it would go:
+    /// the drop zones take it, not the panes as they move.
+    fn previewing_reference(&self) -> bool {
+        self.dragging == Some(Source::Reference)
+    }
+}
+
 impl Tiling {
     /// The layout, `width` × `height` px (0 until it's known), and how
     /// dragging each pane and tab looks (see [`Tiling::drag_cards`]).
@@ -142,8 +150,10 @@ impl Tiling {
         // Dragging a pane by its header, or a tab: the panes as the drop
         // would leave them, under drop zones laid out as they are without it.
         let dragged = if chosen.is_none() { self.dragged() } else { None };
-        let zones =
-            dragged.as_ref().zip(self.drag).and_then(|(_, d)| self.drag_zones(d.source, titlebar));
+        let zones = dragged
+            .as_ref()
+            .zip(self.shown_drag())
+            .and_then(|(_, d)| self.drag_zones(d.source, titlebar));
         let tree = match (&chosen, &dragged) {
             (Some(chosen), _) => {
                 cx.ghost = Some(chosen.pane);
@@ -151,7 +161,7 @@ impl Tiling {
             }
             (None, Some(dragged)) => {
                 cx.ghost = dragged.glass;
-                cx.dragging = self.drag.map(|d| d.source);
+                cx.dragging = self.shown_drag().map(|d| d.source);
                 &dragged.tree
             }
             (None, None) => &self.root,
@@ -241,7 +251,9 @@ impl Tiling {
             .when(sidebarish, |d| d.bg("sidebar-bg"))
             // While a pane is dragged, the zones over the panes take it.
             .when(cx.dragging.is_none(), |d| d.drop_target(action("tile-drop", id)))
-            .reference_drop_target(action("tile-drop", id))
+            // While a reference dragged in shows where it goes, the zones
+            // over the panes take it (see `reference_zones`).
+            .when(!cx.previewing_reference(), |d| d.reference_drop_target(action("tile-drop", id)))
             // With tabs, their strip is the top row (the title bar's, in the
             // top row of panes) and the header sits under it.
             .when(pane.tab_count() > 1, |d| d.child(self.tab_strip(pane, top, left, cx)))
@@ -298,7 +310,7 @@ impl Tiling {
             // No line under it, and no fill over the frame's corners.
             .overflow_hidden()
             .when(top, |d| d.window_drag())
-            .reference_drop_target(action("tab-strip", id));
+            .when(!cx.previewing_reference(), |d| d.reference_drop_target(action("tab-strip", id)));
         let menu = self.tab_menu_target();
         let landing = self.landing_tab(pane);
         for (ix, (show, name)) in pane.tab_shows().into_iter().zip(pane.tab_names()).enumerate() {
@@ -352,7 +364,9 @@ impl Tiling {
                     .when(!matches!(cx.dragging, Some(Source::Pane(_))), |d| {
                         d.drop_target(format!("tab-drop:{id}:{ix}"))
                     })
-                    .reference_drop_target(format!("tab-drop:{id}:{ix}"))
+                    .when(!cx.previewing_reference(), |d| {
+                        d.reference_drop_target(format!("tab-drop:{id}:{ix}"))
+                    })
                     .when_some(status.filter(|s| s.kind != StatusKind::Info), |d, status| {
                         d.child(
                             div().text_color(status_color(status.kind)).child(status_mark(&status)),
@@ -602,7 +616,7 @@ impl Tiling {
             // A thread (or anything) dropped on the header joins the pane as
             // a tab, as on a strip; without a strip, the header is where to
             // aim. Below it, the pane's own target replaces or splits.
-            .reference_drop_target(action("tab-strip", id))
+            .when(!cx.previewing_reference(), |d| d.reference_drop_target(action("tab-strip", id)))
     }
 
     pub(super) fn tools(&self, pane: &Pane, cx: &Ctx) -> El {

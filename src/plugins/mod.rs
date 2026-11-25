@@ -192,6 +192,13 @@ pub fn init(cx: &mut App) {
         // Settings recording a shortcut gets the keystroke first; it then
         // does nothing else.
         // An approval card covers everything: its keys come first.
+        // Esc gives up a drag (a pane, a tab, a thread from the sidebar):
+        // nothing lands, and what it previewed goes back. Before anything
+        // else that takes Esc, as the drag is what the user is doing.
+        if keys == "escape" && view::cancel_drag(window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if root::approval_key(&keys, cx)
             || keys::captured(&keys, cx)
             || inputs::intercept(&keys, window, cx)
