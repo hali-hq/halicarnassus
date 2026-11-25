@@ -117,7 +117,12 @@ fn heights_known(state: &ListState, row: usize) -> bool {
 
 /// Scroll a list the least it takes to show `row`, or, when it doesn't know
 /// the heights down to it ([`heights_known`]), put the row at the top.
+///
+/// A list following its tail stops following first: `scroll_to_reveal_item`
+/// (unlike `scroll_to`) leaves that on, and the next layout snapped the list
+/// back to its end. Following picks up again if the row is at the bottom.
 fn reveal_row(state: &ListState, row: usize, heights_known: bool) {
+    state.pause_following_tail();
     if heights_known {
         state.scroll_to_reveal_item(row);
     } else {
@@ -3419,6 +3424,18 @@ fn list_changes(old: &[String], new: &[String]) -> ListChanges {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revealing_a_row_stops_following_the_tail() {
+        // Following, the next layout put the list back at its end.
+        for known in [true, false] {
+            let state = ListState::new(20, ListAlignment::Top, px(800.));
+            state.set_follow_mode(gpui::FollowMode::Tail);
+            reveal_row(&state, 5, known);
+            assert!(!state.is_following_tail());
+            assert_eq!(state.logical_scroll_top().item_ix, 5);
+        }
+    }
 
     mod sizing {
         use super::super::{Around, Flow, sized_in, t};
