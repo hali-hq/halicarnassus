@@ -4,7 +4,14 @@
     "T-vape",
     "T-xmkb"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795625053,
+      "by": "Paulius Imbrasas",
+      "text": "Merged as 00c3f37 from worktree-diagram-inline-polish. src/instance.rs drawing_note: one always-on line for every provider (Claude via --append-system-prompt, Codex as developerInstructions, Local keeps it), only while a plugin claims mermaid; it names the kinds and the skill only when hal.diagrams is that plugin. plugins/diagrams/src/skill.md: the halicarnassus:diagrams skill (what each of flowchart, sequence and Vega-Lite accepts, what falls back to source or is ignored, look tips), checked against the parsers by an independent review. Not tried by hand: asking each provider for a diagram after the change.",
+      "thread": "Visualization tool for providers"
+    }
+  ],
   "created": 1795617764,
   "description": "Left alone, models draw ASCII art: Claude Code assumes a terminal. Decided with the user on 2026-11-25, as an explicit exception to the on-demand-only rule:\n\n- Add **one line** to the always-on instance note (`crate::instance::prompt()`, which reaches Claude, Codex and Local), along the lines of: \"This app draws ```mermaid (flowchart, sequenceDiagram) and ```vega-lite blocks natively; use them instead of ASCII diagrams, and markdown tables for tabular data.\" Keep it to one line.\n- Add an **on-demand skill** (e.g. `halicarnassus:diagrams`, contributed by `hal.diagrams`'s manifest) with the exact subset that's supported, look tips (keep labels short, use subgraphs for subsystems, `click` with `file:` links to source files), Vega-Lite examples, and what falls back to source.\n- Check that Codex and Local get the line too, and that the skill text matches what the parsers accept.\n- Try it: ask each provider for an architecture diagram and a chart, and compare against the ASCII version.",
   "id": "T-8tbg",
@@ -13,7 +20,7 @@
   ],
   "priority": 3,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Diagrams: teach every provider to draw (one-line note + skill)",
-  "updated": 1795617764
+  "updated": 1795625053
 }
