@@ -85,9 +85,11 @@ const SEE_THROUGH: [(&str, u8); 5] =
     [("Off", 0xff), ("Frosted", 0xe0), ("Smoky", 0xbe), ("Clear", 0x96), ("Crystal", 0x6c)];
 /// Glass is always see-through: "Off" means this level for it.
 const GLASS_SEE_THROUGH: usize = 2;
+/// New installs start on Frosted.
+const SEE_THROUGH_DEFAULT: usize = 1;
 /// How strongly what shows through is blurred (and ⌘P's glass): (name, radius).
 const BLUR: [(&str, f32); 4] = [("Off", 0.), ("Soft", 12.), ("Medium", 30.), ("Strong", 60.)];
-const BLUR_DEFAULT: usize = 2;
+const BLUR_DEFAULT: usize = 3;
 /// What moves (`host::set_motion`): (name, the command's, windows, panes).
 /// Windows fade and settle in and out as they open and close (⌘K, the
 /// mini-agent, Settings); panes glide to make room as one is dragged.
@@ -592,7 +594,7 @@ impl Plugin for Themes {
         let saved = |key: &str, len: usize| {
             host::kv_get(key).and_then(|s| s.parse().ok()).filter(|l: &usize| *l < len)
         };
-        self.see_through = saved(SEE_THROUGH_KEY, SEE_THROUGH.len()).unwrap_or(0);
+        self.see_through = saved(SEE_THROUGH_KEY, SEE_THROUGH.len()).unwrap_or(SEE_THROUGH_DEFAULT);
         self.blur = saved(BLUR_KEY, BLUR.len()).unwrap_or(BLUR_DEFAULT);
         host::set_blur(BLUR[self.blur].1);
         self.motion = saved(MOTION_KEY, MOTION.len()).unwrap_or(MOTION_DEFAULT);
@@ -642,22 +644,8 @@ impl Plugin for Themes {
                 "see-through",
             ))
             .child(Self::levels("Blur", &BLUR.map(|(name, _)| name), self.blur, "blur"))
-            .child(
-                text("For every theme: see-through panes show your desktop, blurred. Blur also frosts ⌘P's new pane.")
-                    .text_xs()
-                    .text_color("text-faint"),
-            )
             .child(div().pt(8.).child(settings_heading("Motion", hl == Some("motion"))))
             .child(Self::levels("Motion", &MOTION.map(|(name, ..)| name), self.motion, "motion"))
-            .child(
-                text(
-                    "Windows (⌘K, the mini-agent, Settings) fade in and out as they open and close. \
-                     With panes, they glide to make room as you drag one, which costs a little \
-                     smoothness on a big window. Nothing moves while macOS's Reduce motion is on.",
-                )
-                .text_xs()
-                .text_color("text-faint"),
-            )
             .child(div().pt(8.).child(settings_heading("App icon", hl == Some("app-icon"))))
             .child(Self::app_icons())
             .child(
