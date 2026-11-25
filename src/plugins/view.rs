@@ -387,6 +387,9 @@ pub struct PluginView {
     slots: HashMap<String, Vec<Slot>>,
     /// The views of the slots the last frame showed, in document order.
     mounted_slots: Vec<Entity<PluginView>>,
+    /// Fenced blocks drawn by plugins this frame, by a hash of their props:
+    /// how many of each, so a block shown twice gets a slot each.
+    fences_seen: HashMap<u64, usize>,
     /// Sizes of a split while its divider is being dragged (split id → sizes).
     /// Sent to the plugin on release.
     split_drag: HashMap<String, Vec<f32>>,
@@ -548,6 +551,7 @@ impl PluginView {
             list_generation: 0,
             slots: HashMap::new(),
             mounted_slots: Vec::new(),
+            fences_seen: HashMap::new(),
             split_drag: HashMap::new(),
             drawn_splits: Vec::new(),
             split_bounds: Rc::default(),
@@ -597,6 +601,11 @@ impl PluginView {
     /// by that name (see `vector::scene_changed`).
     pub(super) fn painted_vector(&self, name: &str) -> Option<u64> {
         self.vectors.get(name).map(|p| p.version())
+    }
+
+    /// What it painted under the scene name `name`, if it shows it.
+    pub(super) fn vector_painted(&self, name: &str) -> Option<&super::vector::Painted> {
+        self.vectors.get(name).map(|p| &**p)
     }
 
     /// The frame (`screen::frame`) it last rendered in.
@@ -884,7 +893,8 @@ impl PluginView {
                     }
                 };
                 // GPUI scopes ids by their parents: this one needn't say whose it is.
-                el = el.child(markdown::render("md", doc, sel, on_link));
+                let mut fences = |lang: &str, source: &SharedString| self.fence(lang, source, cx);
+                el = el.child(markdown::render("md", doc, sel, on_link, Some(&mut fences)));
             }
             t::NodeKind::Image(path) => {
                 if let Some(name) = path.strip_prefix(super::vector::PREFIX) {
@@ -900,7 +910,24 @@ impl PluginView {
                     };
                     painted.mark_drawn();
                     let scene = super::vector::lookup(&self.plugin, name, cx);
-                    let vector = super::vector::element(scene, painted);
+                    let weak = cx.entity().downgrade();
+                    let behavior = super::vector::Behavior {
+                        pan_zoom: node.style.iter().any(|s| matches!(s, t::Style::PanZoom)),
+                        view: cx.entity_id(),
+                        // A hotspot's own action comes back as the plugin's
+                        // `ui-event::action`, as a `link` handler's does.
+                        on_action: Rc::new(move |action, window, cx| {
+                            let modifiers = modifier_names(window.modifiers());
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |this, cx| {
+                                    cx.set_global(ClickModifiers(modifiers));
+                                    this.fire(t::UiEvent::Action(action.to_owned()), cx);
+                                    cx.set_global(ClickModifiers::default());
+                                });
+                            }
+                        }),
+                    };
+                    let vector = super::vector::element(scene, painted, behavior);
                     el = el.relative().child(div().absolute().inset_0().child(vector));
                 } else {
                     let fit = if node.style.iter().any(|s| matches!(s, t::Style::ObjectCover)) {
@@ -1763,6 +1790,36 @@ impl PluginView {
     /// `sized`: the slot's box gets its size from the layout, so the view
     /// in it can be cached (GPUI lays a cached view out from its style
     /// alone, not from what it draws).
+    /// A closed fenced block in `lang`, drawn by the plugin that claims the
+    /// language (`fence-info`): its panel, mounted in a slot as tall as it
+    /// draws itself. None when nobody claims it, or when it's this view's
+    /// own plugin (whose own source shown as code would mount itself again).
+    fn fence(
+        &mut self,
+        lang: &str,
+        source: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let registry = cx.try_global::<registry::PluginRegistry>()?;
+        let panel = registry.fence_for(lang, cx.global::<super::config::UiConfig>())?;
+        if registry::split_qualified(&panel).is_some_and(|(plugin, _)| plugin == self.plugin) {
+            return None;
+        }
+        let props = serde_json::json!({ "lang": lang, "source": &**source }).to_string();
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            props.hash(&mut hasher);
+            hasher.finish()
+        };
+        // The same block twice in the view gets a slot each.
+        let seen = self.fences_seen.entry(key).or_default();
+        let id = format!("fence:{key:016x}:{seen}");
+        *seen += 1;
+        let spec = t::SlotSpec { show: format!("panel:{panel}"), id, props };
+        Some(self.build_slot(&spec, true, false, cx))
+    }
+
     fn build_slot(
         &mut self,
         spec: &t::SlotSpec,
@@ -2473,6 +2530,7 @@ impl Render for PluginView {
         let offscreen = if self.slots.is_empty() { Vec::new() } else { screen::offscreen(cx) };
         self.prune_slots(&offscreen, cx);
         self.mounted_slots.clear();
+        self.fences_seen.clear();
         for scroll in self.scrolls.values_mut() {
             scroll.drawn = false;
         }
@@ -2715,6 +2773,16 @@ fn length(l: &t::Length) -> gpui::Length {
     }
 }
 
+pub(super) fn font_weight(w: t::Weight) -> FontWeight {
+    match w {
+        t::Weight::Light => FontWeight::LIGHT,
+        t::Weight::Normal => FontWeight::NORMAL,
+        t::Weight::Medium => FontWeight::MEDIUM,
+        t::Weight::Semibold => FontWeight::SEMIBOLD,
+        t::Weight::Bold => FontWeight::BOLD,
+    }
+}
+
 fn apply_styles<E: Styled>(mut e: E, styles: &[t::Style]) -> E {
     use t::Style as S;
     for style in styles {
@@ -2783,7 +2851,10 @@ fn apply_styles<E: Styled>(mut e: E, styles: &[t::Style]) -> E {
             S::Left(v) => e.left(px(*v)),
             S::Inset(v) => e.inset(px(*v)),
             S::OverflowHidden => e.overflow_hidden(),
-            S::ScrollY | S::ScrollX | S::WindowDrag | S::ObjectCover => e,
+            // Pan-zoom is the vector scene's (`NodeKind::Image`).
+            S::ScrollY | S::ScrollX | S::WindowDrag | S::ObjectCover | S::PanZoom => e,
+            S::AspectRatio(r) if r.is_finite() && *r > 0. => e.aspect_ratio(*r),
+            S::AspectRatio(_) => e,
             S::Bg(c) => e.bg(resolve_color(c)),
             // Plugin floats are untrusted: NaN survives `clamp`, so a
             // gradient with one draws nothing rather than reaching the shader.
@@ -2824,13 +2895,7 @@ fn apply_styles<E: Styled>(mut e: E, styles: &[t::Style]) -> E {
             S::Opacity(o) => e.opacity(*o),
             S::TextColor(c) => e.text_color(resolve_color(c)),
             S::TextSize(v) => e.text_size(px(*v)),
-            S::FontWeight(w) => e.font_weight(match w {
-                t::Weight::Light => FontWeight::LIGHT,
-                t::Weight::Normal => FontWeight::NORMAL,
-                t::Weight::Medium => FontWeight::MEDIUM,
-                t::Weight::Semibold => FontWeight::SEMIBOLD,
-                t::Weight::Bold => FontWeight::BOLD,
-            }),
+            S::FontWeight(w) => e.font_weight(font_weight(*w)),
             S::Mono => e.font_family(theme::MONO_FONT),
             S::Italic => e.italic(),
             S::LineHeight(m) => e.line_height(relative(*m)),

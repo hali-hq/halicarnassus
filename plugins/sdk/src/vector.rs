@@ -1,21 +1,24 @@
 //! Vector scenes: see [`vector`].
 
 use crate::{
-    Color, El, VectorCircle, VectorPaint, VectorPath, VectorRect, VectorScene, VectorSegment,
-    VectorShape, host, image,
+    Color, El, TextMeasure, VectorAlign, VectorCircle, VectorFit, VectorHotspot, VectorPaint,
+    VectorPath, VectorRect, VectorScene, VectorSegment, VectorShape, VectorText, Weight, host,
+    image,
 };
 
 /// Set the scene `name` and return a node drawing it, stretched to fill the
 /// node's box: give it a size (`w`/`h`, `size_full`, `grow`). The same as
 /// `host::set_vector_scene(name, scene)` and `image("vector:<name>")`.
 ///
-/// Scenes hold lines, curves with arrowheads, rects and dots, in theme
-/// colors, drawn by the host to fill a node.
+/// Scenes hold lines, curves with arrowheads, rects, dots, text and
+/// clickable hotspots, in theme colors, drawn by the host to fill a node.
 ///
 /// A scene has its own `width` x `height` coordinates (y down), stretched to
 /// the node's box, x and y apart: a timeline's points can be (seconds,
-/// dollars). Stroke widths, dashes, corner radii and circle radii are in px,
-/// so lines stay thin and dots round however it's stretched. Later shapes
+/// dollars). Stroke widths, dashes, corner radii, circle radii and text
+/// sizes are in px, so lines stay thin and dots round however it's
+/// stretched. A [`VectorScene::contain`] scene scales evenly instead, like a
+/// picture (a diagram): everything in it is in scene units. Later shapes
 /// draw over earlier ones.
 ///
 /// ```ignore
@@ -39,9 +42,17 @@ pub fn vector(name: &str, scene: &VectorScene) -> El {
 }
 
 impl VectorScene {
-    /// An empty scene `width` x `height` units across.
+    /// An empty scene `width` x `height` units across, stretched to its box.
     pub fn new(width: f32, height: f32) -> Self {
-        VectorScene { width, height, shapes: Vec::new() }
+        VectorScene { width, height, shapes: Vec::new(), fit: VectorFit::Stretch }
+    }
+
+    /// Scale it evenly to fit its box, centred, like a picture: strokes,
+    /// radii and text sizes are then scene units too, and scale with it.
+    /// Give the node `aspect_ratio(width / height)` so the box has its shape.
+    pub fn contain(mut self) -> Self {
+        self.fit = VectorFit::Contain;
+        self
     }
 
     /// Add a shape on top of the others.
@@ -212,5 +223,114 @@ impl From<VectorRect> for VectorShape {
 impl From<VectorCircle> for VectorShape {
     fn from(circle: VectorCircle) -> Self {
         VectorShape::Circle(circle)
+    }
+}
+
+impl From<VectorText> for VectorShape {
+    fn from(text: VectorText) -> Self {
+        VectorShape::Text(text)
+    }
+}
+
+impl From<VectorHotspot> for VectorShape {
+    fn from(hotspot: VectorHotspot) -> Self {
+        VectorShape::Hotspot(hotspot)
+    }
+}
+
+impl VectorText {
+    /// `content` starting at `x`, its lines centred on `y`, `size` high, in
+    /// the theme's text color and regular weight.
+    pub fn new(x: f32, y: f32, content: impl Into<String>, size: f32) -> Self {
+        VectorText {
+            x,
+            y,
+            content: content.into(),
+            size,
+            color: Color::Token("text".into()),
+            weight: Weight::Normal,
+            mono: false,
+            align: VectorAlign::Start,
+        }
+    }
+
+    /// Draw it in `color` (a theme token, usually).
+    pub fn color(mut self, color: impl Into<Color>) -> Self {
+        self.color = color.into();
+        self
+    }
+
+    /// Draw it at `weight`.
+    pub fn weight(mut self, weight: Weight) -> Self {
+        self.weight = weight;
+        self
+    }
+
+    /// In the app's monospace font.
+    pub fn mono(mut self) -> Self {
+        self.mono = true;
+        self
+    }
+
+    /// Centre the lines on `x`.
+    pub fn center(mut self) -> Self {
+        self.align = VectorAlign::Center;
+        self
+    }
+
+    /// End the lines at `x`.
+    pub fn end(mut self) -> Self {
+        self.align = VectorAlign::End;
+        self
+    }
+
+    /// What [`host::measure_text`] takes to measure it.
+    pub fn measure(&self) -> TextMeasure {
+        TextMeasure {
+            content: self.content.clone(),
+            size: self.size,
+            weight: self.weight,
+            mono: self.mono,
+        }
+    }
+}
+
+impl TextMeasure {
+    /// `content` at `size`, regular weight.
+    pub fn new(content: impl Into<String>, size: f32) -> Self {
+        TextMeasure { content: content.into(), size, weight: Weight::Normal, mono: false }
+    }
+
+    /// Draw it at `weight`.
+    pub fn weight(mut self, weight: Weight) -> Self {
+        self.weight = weight;
+        self
+    }
+
+    /// In the app's monospace font.
+    pub fn mono(mut self) -> Self {
+        self.mono = true;
+        self
+    }
+}
+
+impl VectorHotspot {
+    /// A `w` x `h` place at (`x`, `y`) that does `action` when clicked (see
+    /// the WIT's `vector-hotspot`): an app reference or web address opens,
+    /// anything else comes back to you as `ui-event::action`.
+    pub fn new(x: f32, y: f32, w: f32, h: f32, action: impl Into<String>) -> Self {
+        VectorHotspot { x, y, w, h, radius: 0., action: action.into(), tooltip: String::new() }
+    }
+
+    /// Round the highlight's corners.
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.radius = radius;
+        self
+    }
+
+    /// Shown while the pointer is over it.
+    pub fn tooltip(mut self, tooltip: impl Into<String>) -> Self {
+        self.tooltip = tooltip.into();
+        self
     }
 }

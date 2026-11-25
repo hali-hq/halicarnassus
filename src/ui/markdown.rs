@@ -38,6 +38,9 @@ enum Block {
     Code {
         lang: Option<String>,
         text: SharedString,
+        /// Its closing fence has been written (an indented block counts as
+        /// closed): a plugin may draw it (see `FenceHandler`).
+        closed: bool,
     },
     List {
         start: Option<u64>,
@@ -240,7 +243,7 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
     let mut stack = vec![Container::Root(Vec::new())];
     let mut inline: Option<Inline> = None;
     let mut heading: Option<u8> = None;
-    let mut code: Option<(Option<String>, String)> = None;
+    let mut code: Option<(Option<String>, String, bool)> = None;
     let mut table: Option<TableState> = None;
     let mut style = Style::default();
     let mut link_stack: Vec<(usize, String, String)> = Vec::new();
@@ -262,7 +265,7 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
         }
     }
 
-    for event in Parser::new_ext(text, options) {
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
         if in_icon {
             in_icon = !matches!(event, Event::End(TagEnd::Image));
             continue;
@@ -282,13 +285,14 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
                 }
                 Tag::CodeBlock(kind) => {
                     flush(&mut stack, &mut inline, &mut heading);
-                    let lang = match kind {
-                        CodeBlockKind::Fenced(lang) if !lang.is_empty() => {
-                            Some(lang.split_whitespace().next().unwrap_or("").to_owned())
+                    let (lang, closed) = match kind {
+                        CodeBlockKind::Fenced(lang) => {
+                            let lang = lang.split_whitespace().next().map(str::to_owned);
+                            (lang, fence_closed(text.get(range).unwrap_or_default()))
                         }
-                        _ => None,
+                        CodeBlockKind::Indented => (None, true),
                     };
-                    code = Some((lang, String::new()));
+                    code = Some((lang, String::new(), closed));
                 }
                 Tag::List(start) => {
                     flush(&mut stack, &mut inline, &mut heading);
@@ -345,15 +349,15 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
                     }
                 }
                 TagEnd::CodeBlock => {
-                    if let Some((lang, mut text)) = code.take() {
+                    if let Some((lang, mut text, closed)) = code.take() {
                         if text.ends_with('\n') {
                             text.pop();
                         }
-                        stack
-                            .last_mut()
-                            .unwrap()
-                            .blocks()
-                            .push(Block::Code { lang, text: text.into() });
+                        stack.last_mut().unwrap().blocks().push(Block::Code {
+                            lang,
+                            text: text.into(),
+                            closed,
+                        });
                     }
                 }
                 TagEnd::Item => {
@@ -419,7 +423,7 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
                 _ => {}
             },
             Event::Text(text) => {
-                if let Some((_, code)) = &mut code {
+                if let Some((_, code, _)) = &mut code {
                     code.push_str(&text);
                 } else {
                     inline.get_or_insert_default().push(&text, style);
@@ -454,13 +458,32 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
         };
         stack.last_mut().unwrap().blocks().push(block);
     }
-    if let Some((lang, text)) = code {
-        stack.last_mut().unwrap().blocks().push(Block::Code { lang, text: text.into() });
+    if let Some((lang, text, _)) = code {
+        let block = Block::Code { lang, text: text.into(), closed: false };
+        stack.last_mut().unwrap().blocks().push(block);
     }
     match stack.pop() {
         Some(Container::Root(blocks)) => blocks,
         _ => Vec::new(),
     }
+}
+
+/// Whether a fenced code block's source (fences included) has its closing
+/// fence: a last line of the opening fence's character, at least as many.
+/// Lines in a list or a quote keep their indent and `>`s, which are skipped.
+fn fence_closed(block: &str) -> bool {
+    fn strip(line: &str) -> &str {
+        line.trim_start_matches(|c: char| c == '>' || c.is_whitespace())
+    }
+    let mut lines = block.trim_end().lines();
+    let Some(open) = lines.next().map(strip) else { return false };
+    let Some(mark) = open.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+        return false;
+    };
+    let width = open.chars().take_while(|&c| c == mark).count();
+    let Some(close) = lines.last().map(strip) else { return false };
+    let run = close.chars().take_while(|&c| c == mark).count();
+    run >= width && close[run * mark.len_utf8()..].trim().is_empty()
 }
 
 fn heading_level(level: HeadingLevel) -> u8 {
@@ -476,11 +499,17 @@ fn heading_level(level: HeadingLevel) -> u8 {
 
 // ---- Rendering ----------------------------------------------------------------
 
+/// Draws a closed fenced block in a language someone claims (`fence-info`):
+/// given its language and text, the element to show in its place, or none
+/// to show it as code.
+pub type FenceHandler<'a> = &'a mut dyn FnMut(&str, &SharedString) -> Option<AnyElement>;
+
 struct Ctx<'a> {
     id: SharedString,
     counter: usize,
     sel: &'a mut SelCtx,
     on_link: Option<LinkHandler>,
+    fences: Option<FenceHandler<'a>>,
 }
 
 impl Ctx<'_> {
@@ -506,14 +535,16 @@ impl Document {
 /// id); all text is made selectable through `sel`. `on_link` gets clicks on
 /// the links the app doesn't open itself, which are drawn as chips when the
 /// document was parsed for it; without it they open outside the app.
-pub fn render(
+/// `fences` may draw closed fenced blocks its own way.
+pub fn render<'a>(
     id: impl Into<SharedString>,
     doc: &Document,
-    sel: &mut SelCtx,
+    sel: &'a mut SelCtx,
     on_link: Option<LinkHandler>,
+    fences: Option<FenceHandler<'a>>,
 ) -> AnyElement {
     let blocks = &doc.0;
-    let mut ctx = Ctx { id: id.into(), counter: 0, sel, on_link };
+    let mut ctx = Ctx { id: id.into(), counter: 0, sel, on_link, fences };
     div()
         .flex()
         .flex_col()
@@ -540,7 +571,13 @@ fn render_block(block: &Block, ctx: &mut Ctx<'_>) -> AnyElement {
                 .child(render_inline(inline, ctx, theme::text()))
                 .into_any_element()
         }
-        Block::Code { lang, text } => render_code(lang.as_deref(), text, ctx),
+        Block::Code { lang, text, closed } => {
+            let drawn = match (lang, *closed, ctx.fences.as_mut()) {
+                (Some(lang), true, Some(fences)) => fences(lang, text),
+                _ => None,
+            };
+            drawn.unwrap_or_else(|| render_code(lang.as_deref(), text, ctx))
+        }
         Block::List { start, items } => div()
             .flex()
             .flex_col()
@@ -630,6 +667,32 @@ fn app_reference(url: &str) -> Option<&str> {
     (thread || file).then_some(url)
 }
 
+/// A link the app opens without help: one of its references, or a web page.
+pub fn opens_itself(url: &str) -> bool {
+    app_reference(url).is_some() || is_web(url)
+}
+
+/// Open a link someone clicked: an app reference in the app, a web page in
+/// the app's browser if a plugin shows them (⌘- or ⌥-click: the default
+/// browser), anything else with `on_link`, or outside the app without one.
+pub fn follow_link(url: &str, on_link: Option<&LinkHandler>, window: &mut Window, cx: &mut App) {
+    if app_reference(url).is_some() {
+        crate::plugins::registry::open_link(url, cx)
+    } else if routed(url) {
+        match on_link {
+            Some(on_link) => on_link(url, window, cx),
+            None => cx.open_url(url),
+        }
+    } else if is_web(url)
+        && !(window.modifiers().platform || window.modifiers().alt)
+        && crate::plugins::registry::resolve_reference(url, cx).is_ok()
+    {
+        crate::plugins::registry::open_link(url, cx)
+    } else {
+        cx.open_url(url)
+    }
+}
+
 fn is_web(url: &str) -> bool {
     let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
@@ -710,25 +773,8 @@ fn render_inline(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla) -> AnyElement 
     let on_link = ctx.on_link.clone();
     let mut interactive =
         InteractiveText::new(ctx.next_id(), text).on_click(ranges, move |ix, window, cx| {
-            match urls.get(ix) {
-                Some(url) if app_reference(url).is_some() => {
-                    crate::plugins::registry::open_link(url, cx)
-                }
-                Some(url) if routed(url) => match &on_link {
-                    Some(on_link) => on_link(url, window, cx),
-                    None => cx.open_url(url),
-                },
-                // Web links open in the app's browser, if a plugin shows
-                // them; ⌘-click (or ⌥-click) opens them in the default browser.
-                Some(url)
-                    if is_web(url)
-                        && !(window.modifiers().platform || window.modifiers().alt)
-                        && crate::plugins::registry::resolve_reference(url, cx).is_ok() =>
-                {
-                    crate::plugins::registry::open_link(url, cx)
-                }
-                Some(url) => cx.open_url(url),
-                None => {}
+            if let Some(url) = urls.get(ix) {
+                follow_link(url, on_link.as_ref(), window, cx);
             }
         });
     if !titles.is_empty() {
@@ -893,7 +939,7 @@ mod tests {
         assert!(p.spans.iter().any(|(_, s)| s.bold));
         assert!(matches!(&blocks[2], Block::List { items, .. } if items.len() == 2));
         assert!(
-            matches!(&blocks[3], Block::Code { lang: Some(l), text } if l == "rust" && text == "fn x() {}")
+            matches!(&blocks[3], Block::Code { lang: Some(l), text, closed: true } if l == "rust" && text == "fn x() {}")
         );
     }
 
@@ -985,5 +1031,49 @@ mod tests {
         assert!(
             matches!(&blocks[0], Block::Table { header, rows } if header.len() == 2 && rows.len() == 1)
         );
+    }
+
+    /// Every code block's language and whether it's closed, nested ones too.
+    fn closed(text: &str) -> Vec<(Option<String>, bool)> {
+        fn walk(blocks: &[Block], out: &mut Vec<(Option<String>, bool)>) {
+            for block in blocks {
+                match block {
+                    Block::Code { lang, closed, .. } => out.push((lang.clone(), *closed)),
+                    Block::Quote(inner) => walk(inner, out),
+                    Block::List { items, .. } => items.iter().for_each(|item| walk(item, out)),
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&parse_plain(text), &mut out);
+        out
+    }
+
+    #[test]
+    fn a_fence_is_closed_once_its_closing_fence_is_written() {
+        let m = || Some("mermaid".to_owned());
+        assert_eq!(closed("```mermaid\ngraph TD\nA-->B\n```\n"), vec![(m(), true)]);
+        // Still streaming: no closing fence yet, or only part of one.
+        assert_eq!(closed("```mermaid\ngraph TD\nA-->B"), vec![(m(), false)]);
+        assert_eq!(closed("```mermaid\ngraph TD\n``"), vec![(m(), false)]);
+        assert_eq!(closed("```mermaid"), vec![(m(), false)]);
+        // A longer opening fence needs one as long to close.
+        assert_eq!(closed("````mermaid\nA\n```\nB\n````"), vec![(m(), true)]);
+        assert_eq!(closed("~~~mermaid\nA\n~~~"), vec![(m(), true)]);
+        // In a list and in a quote.
+        assert_eq!(closed("- x\n\n  ```mermaid\n  A\n  ```\n"), vec![(m(), true)]);
+        assert_eq!(closed("> ```mermaid\n> A\n> ```\n"), vec![(m(), true)]);
+        // Indented code has no fence to wait for.
+        assert_eq!(closed("para\n\n    code\n"), vec![(None, true)]);
+    }
+
+    #[test]
+    fn opens_itself_knows_references_and_web_pages() {
+        assert!(opens_itself("thread:abc"));
+        assert!(opens_itself("file:/etc/hosts"));
+        assert!(opens_itself("https://example.com"));
+        assert!(!opens_itself("node:A"));
+        assert!(!opens_itself("file:///etc/hosts"));
     }
 }

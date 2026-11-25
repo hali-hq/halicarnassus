@@ -152,6 +152,8 @@ pub enum Effect {
     /// `set-vector-scene` or `clear-vector-scene` changed this scene (the
     /// plugin's state has it already): redraw the views showing it.
     VectorScene(String),
+    /// `vector-zoom`: move about this scene where it's shown with `pan-zoom`.
+    VectorZoom(String, t::VectorZoomOp),
     SetTimer(u32, String),
     OpenModal(String, String),
     /// `open-fullscreen`: (panel, props).

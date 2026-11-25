@@ -1,0 +1,12 @@
+[package]
+name = "diagrams"
+description = "Diagrams and charts drawn natively where messages show ```mermaid and ```vega-lite blocks"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }

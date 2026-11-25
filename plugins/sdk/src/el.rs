@@ -950,4 +950,14 @@ pub trait Styled: Sized {
     fn object_cover(self) -> Self {
         self.with(Style::ObjectCover)
     }
+    /// Keep the box `ratio` wide for each unit tall, its height following
+    /// its width.
+    fn aspect_ratio(self, ratio: f32) -> Self {
+        self.with(Style::AspectRatio(ratio))
+    }
+    /// For an [`image`] showing a vector scene: let the user pan and zoom
+    /// it (see [`crate::host::vector_zoom`] for keys).
+    fn pan_zoom(self) -> Self {
+        self.with(Style::PanZoom)
+    }
 }

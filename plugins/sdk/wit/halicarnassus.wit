@@ -131,6 +131,15 @@ interface types {
         window-drag,
         /// Images: fill the box, cropping instead of letterboxing.
         object-cover,
+        /// Width over height: the box keeps this shape, its height following
+        /// its width (`w-full` and a `max-w`, say, for a picture that
+        /// shrinks with its pane).
+        aspect-ratio(f32),
+        /// On an `image` showing a vector scene: the user can move about it.
+        /// Scrolling or dragging pans, a pinch or ⌘-scroll zooms around the
+        /// pointer, a double-click fits it again; `vector-zoom` does the same
+        /// from your keys. The host does it all, without a render of yours.
+        pan-zoom,
     }
 
     // ---- Nodes --------------------------------------------------------------
@@ -447,20 +456,84 @@ interface types {
         paint: vector-paint,
     }
 
+    enum vector-align { start, center, end }
+
+    /// Text in a scene, drawn in the app's font (or its mono one). Lines
+    /// break at `\n` only. `x` is where the lines start, centre or end
+    /// (`align`); `y` is the middle of the block of lines. Lines are
+    /// `1.25 × size` apart, as `measure-text` measures them. Text draws over
+    /// the scene's other shapes, in its order among the texts.
+    record vector-text {
+        x: f32,
+        y: f32,
+        content: string,
+        /// The font size: px in a `stretch` scene, scene units in `contain`.
+        size: f32,
+        color: color,
+        weight: weight,
+        mono: bool,
+        align: vector-align,
+    }
+
+    /// A place in a scene that does something when clicked. It draws nothing
+    /// until the pointer is over it: then a highlight (an accent outline,
+    /// `radius` round), a pointing-hand cursor and its tooltip.
+    record vector-hotspot {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        /// Corner radius of the highlight, in the scene's units for size.
+        radius: f32,
+        /// What a click does: an app reference (`thread:<id>`, `file:/…`) or
+        /// a web address (`http:`, `https:`) opens; anything else comes back
+        /// to you as `ui-event::action` with this string.
+        action: string,
+        /// Shown while hovered. Empty: none.
+        tooltip: string,
+    }
+
     variant vector-shape {
         path(vector-path),
         rect(vector-rect),
         circle(vector-circle),
+        text(vector-text),
+        /// Drawn on top of everything else, whatever its place in the list.
+        hotspot(vector-hotspot),
     }
 
-    /// Shapes in a `width` x `height` coordinate space (y down), stretched to
-    /// fill the node that shows it, x and y independently: a timeline's
-    /// points can be (seconds, dollars). Later shapes draw over earlier ones.
+    /// How a scene meets the box that shows it.
+    enum vector-fit {
+        /// Stretched to fill it, x and y independently: a timeline's points
+        /// can be (seconds, dollars). Stroke widths, dashes, radii and text
+        /// sizes are px, so lines stay thin and dots round.
+        stretch,
+        /// Scaled evenly to fit inside it, centred, like a picture: a diagram.
+        /// Everything is in scene units and scales together, text and
+        /// strokes included; one unit is a px at actual size.
+        contain,
+    }
+
+    /// Shapes in a `width` x `height` coordinate space (y down), drawn to
+    /// the node that shows it as `fit` says. Later shapes draw over earlier
+    /// ones.
     record vector-scene {
         width: f32,
         height: f32,
         shapes: list<vector-shape>,
+        fit: vector-fit,
     }
+
+    /// Text to measure (`measure-text`), as a `vector-text` would draw it.
+    record text-measure {
+        content: string,
+        size: f32,
+        weight: weight,
+        mono: bool,
+    }
+
+    /// What `vector-zoom` does to the scenes shown with `pan-zoom`.
+    enum vector-zoom-op { zoom-in, zoom-out, fit, pan-left, pan-right, pan-up, pan-down }
 
     record node {
         kind: node-kind,
@@ -918,6 +991,22 @@ interface types {
         app-wide: bool,
         /// Keys you handle yourself (see `key-info`).
         keys: list<key-info>,
+        /// Fenced code blocks you draw in markdown (see `fence-info`).
+        fences: list<fence-info>,
+    }
+
+    /// A kind of fenced code block your panel draws wherever markdown shows
+    /// one (messages, plans, files): ```` ```mermaid ````, say. In its place
+    /// the host mounts `panel` as tall as it draws itself, with the props
+    /// `{"lang": "<language>", "source": "<the block's text>"}`. A block
+    /// still being written (no closing fence yet) shows as code until it
+    /// closes, so you don't lay it out again for every word streamed in. When
+    /// two plugins claim a language, the first loaded wins.
+    record fence-info {
+        /// The info string's first word, lowercase, e.g. "mermaid".
+        language: string,
+        /// One of your panels.
+        panel: string,
     }
 
     /// A skill your plugin teaches Claude. It's written into the app's
@@ -1771,7 +1860,7 @@ interface host {
         input-span, input-chip, message-sender, work-location, mention-source, send-options,
         background-task, extension, extension-ref, axis, drag-state, drag-card,
         notification-spec, notification,
-        thread-token-usage, vector-scene,
+        thread-token-usage, vector-scene, text-measure, vector-zoom-op,
     };
 
     /// A line in your log, as if printed (see `log-lines`).
@@ -2026,6 +2115,13 @@ interface host {
     /// unload. Setting the scene it already has costs no redraw.
     set-vector-scene: func(name: string, scene: vector-scene);
     clear-vector-scene: func(name: string);
+    /// Move about your scene `name` where it's shown with `pan-zoom`, as the
+    /// pointer would (for your keys: see `key-info`).
+    vector-zoom: func(name: string, op: vector-zoom-op);
+    /// How big each text would be in a vector scene at actual size: (width,
+    /// height) in px, the height `1.25 × size` per line. For laying out
+    /// boxes around labels. Main thread only (a worker can't call it).
+    measure-text: func(texts: list<text-measure>) -> list<tuple<f32, f32>>;
     /// Fire `ui-event::timer(token)` after `ms` milliseconds.
     set-timer: func(ms: u32, token: string);
     /// Show a panel ("<plugin-id>/<panel>") in a modal layer over everything,
