@@ -203,6 +203,8 @@ struct Card {
     thread: String,
     tool: String,
     what: String,
+    /// The file it would read, for a `Read`.
+    read: Option<String>,
 }
 
 /// A question and what came of it.
@@ -1017,12 +1019,17 @@ answers about the user's threads.{earlier}",
     /// One of our threads stopped at a permission prompt: answer reads, and
     /// leave the rest for a card. (With the window closed, the app's own
     /// "needs you" toast says so, as for any thread.)
-    fn prompted(&self, thread: &str, tool: &str, item: u64) {
-        if self.is_local(thread) {
-            return;
-        }
+    fn prompted(&mut self, thread: &str, tool: &str, item: u64) {
         let Some(Item::Tool(call)) = host::thread_item(thread, item) else { return };
         if call.id != tool {
+            return;
+        }
+        if self.is_local(thread) {
+            // The provider asks before reading outside its folders, and
+            // that waits for the user, unless it's a file they attached.
+            if read_path(&call.name, &call.input).is_some_and(|path| self.attached(thread, &path)) {
+                host::answer_permission(thread, tool, true, false);
+            }
             return;
         }
         if policy::reads(&call.name, &call.input, &self.cli) {
@@ -1032,6 +1039,12 @@ answers about the user's threads.{earlier}",
             // edit, say), and never may.
             host::answer_permission(thread, tool, false, false);
         }
+    }
+
+    /// Whether `path` is a file the user attached to a question in `thread`.
+    fn attached(&mut self, thread: &str, path: &str) -> bool {
+        let (exchanges, _) = self.exchanges(thread, usize::MAX);
+        exchanges.iter().any(|e| e.files.iter().any(|f| f.path == path))
     }
 
     /// Allow every read still waiting in the window's conversation: ones
@@ -1258,6 +1271,9 @@ answers about the user's threads.{earlier}",
         } else {
             row.child(hint("↵", "ask")).child(hint("esc", "close"))
         };
+        if !self.files.is_empty() {
+            row = row.child(hint(&pretty(self.keys_of("unattach")), "remove file"));
+        }
         row.child(hint(&pretty(self.keys_of("model")), "model, once"))
             .child(hint(&pretty(self.keys_of("handoff")), "hand off"))
             .child(hint(&pretty(self.keys_of("earlier")), "earlier"))
@@ -1700,6 +1716,7 @@ fn to_part(item: Item, reads: Option<&str>, thread: &str) -> Part {
                         thread: thread.to_owned(),
                         what: what(),
                         tool: call.id.clone(),
+                        read: read_path(&call.name, &call.input),
                     })
                 }
                 PermissionState::Denied => skipped = Some(what()),
@@ -1743,8 +1760,15 @@ fn group(parts: Vec<Part>) -> Vec<Exchange> {
             Part::Step { line, card, auto, skipped, escalate } => {
                 exchange.steps.push(line);
                 exchange.escalations.extend(escalate);
-                if card.is_some() {
-                    exchange.card = card;
+                match card {
+                    // A local model reading a file attached to this question.
+                    Some(Card { tool, read: Some(path), .. })
+                        if exchange.files.iter().any(|f| f.path == path) =>
+                    {
+                        exchange.auto.push(tool);
+                    }
+                    Some(card) => exchange.card = Some(card),
+                    None => {}
                 }
                 exchange.auto.extend(auto);
                 exchange.skipped.extend(skipped);
@@ -1758,6 +1782,13 @@ fn group(parts: Vec<Part>) -> Vec<Exchange> {
         }
     }
     out
+}
+
+/// The file a `Read` call reads.
+fn read_path(tool: &str, input: &str) -> Option<String> {
+    (tool == "Read")
+        .then(|| json::Value::parse(input)?.get("file_path")?.as_str().map(str::to_owned))
+        .flatten()
 }
 
 /// A tool call in one line.
@@ -2192,6 +2223,33 @@ mod tests {
         let exchanges = group(vec![to_part(Item::User((alone, Vec::new())), None, "t")]);
         assert!(exchanges[0].is_question());
         assert!(!Exchange::default().is_question());
+    }
+
+    #[test]
+    fn local_reads_of_attached_files_are_allowed() {
+        let question = files::append("what's this?", &[File::at("/tmp/a.log")], flow::LOCAL);
+        let card = |path: &str| Part::Step {
+            line: String::new(),
+            card: Some(Card {
+                thread: "t".into(),
+                tool: format!("read {path}"),
+                what: String::new(),
+                read: Some(path.into()),
+            }),
+            auto: None,
+            skipped: None,
+            escalate: None,
+        };
+        let parts = vec![
+            to_part(Item::User((question, Vec::new())), None, "t"),
+            card("/tmp/a.log"),
+            card("/etc/passwd"),
+        ];
+        let exchange = group(parts).pop().unwrap();
+        assert_eq!(exchange.auto, ["read /tmp/a.log"]);
+        assert_eq!(exchange.card.map(|c| c.tool).as_deref(), Some("read /etc/passwd"));
+        assert_eq!(read_path("Read", r#"{"file_path":"/x"}"#).as_deref(), Some("/x"));
+        assert_eq!(read_path("Grep", r#"{"file_path":"/x"}"#), None);
     }
 
     #[test]
