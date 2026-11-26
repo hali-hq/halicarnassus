@@ -1208,11 +1208,6 @@ impl Plugin for Codex {
             // A refusal (the last provider on) shows in Settings.
             UiEvent::Command(c) if c == TOGGLE => drop(self.set_enabled(!self.enabled)),
             UiEvent::Action(a) => match a.as_str() {
-                "open-rollout" => {
-                    if let Some(view) = view {
-                        self.drawer.open_rollout(view);
-                    }
-                }
                 "refresh-drawer" => {
                     if let Some(view) = view {
                         self.drawer.refresh(view);

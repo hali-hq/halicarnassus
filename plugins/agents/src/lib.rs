@@ -70,6 +70,7 @@ struct Transcript {
 #[derive(Default)]
 struct Agents {
     transcripts: HashMap<String, Transcript>,
+    saved: HashMap<String, (u64, SavedDetails)>,
     /// Per thread: the open agent's item. None is open until one is picked.
     open: HashMap<String, u64>,
     keys: Option<Vec<(&'static str, Vec<String>)>>,
@@ -83,6 +84,38 @@ struct Agents {
     /// again only when views come and go (`note_views`), not on every
     /// render: a streaming thread renders each view every frame.
     on_screen: Vec<String>,
+}
+
+struct SavedDetails {
+    profile: Option<String>,
+    path: Option<String>,
+    report: Option<String>,
+    steps: Vec<SubTool>,
+}
+
+impl SavedDetails {
+    fn from_json(data: &json::Value) -> Self {
+        let field = |name| data.get(name)?.as_str().map(str::to_owned);
+        let steps = data
+            .get("steps")
+            .and_then(json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|step| {
+                Some(SubTool {
+                    id: String::new(),
+                    name: step.get("name")?.as_str()?.to_owned(),
+                    summary: step.get("summary")?.as_str()?.to_owned(),
+                    status: match step.get("status")?.as_str()? {
+                        "failed" => SubStatus::Failed,
+                        "running" => SubStatus::Running,
+                        _ => SubStatus::Done,
+                    },
+                })
+            })
+            .collect();
+        Self { profile: field("profile"), path: field("path"), report: field("report"), steps }
+    }
 }
 
 /// A call with what the host knows of its task.
@@ -155,6 +188,27 @@ impl Plugin for Agents {
         }
     }
 
+    fn call(&mut self, method: &str, args: Vec<String>, _: &Caller) -> Result<String, String> {
+        let [thread, child, data] = args.as_slice() else {
+            return Err("Expected thread, child and details".into());
+        };
+        if method != "child-details" {
+            return Err(format!("Unknown method {method}"));
+        }
+        if let Some(&item) = self.open.get(thread)
+            && self
+                .transcripts
+                .get(thread)
+                .and_then(|t| t.seen.get(&item)?.1.as_ref()?.codex_child.as_ref())
+                == Some(child)
+        {
+            let value = json::Value::parse(data).ok_or("Invalid child details")?;
+            self.saved.insert(thread.clone(), (item, SavedDetails::from_json(&value)));
+            host::request_render();
+        }
+        Ok(String::new())
+    }
+
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         if let Some(view) = view
             && let Some(thread) = prop(view, "thread")
@@ -181,6 +235,7 @@ impl Plugin for Agents {
                 host::request_render();
             }
             HostEvent::ThreadDeleted(thread) => {
+                self.saved.remove(&thread);
                 self.transcripts.remove(&thread);
                 self.open.remove(&thread);
             }
@@ -264,8 +319,13 @@ impl Agents {
         let now = host::now();
         let rows = agents.iter().enumerate().map(|(ix, agent)| {
             let open = Some(ix) == open_ix;
-            let row = row(thread, agent, open, now);
-            if open { div().flex_col().child(row).child(detail(thread, agent)) } else { row }
+            let saved = self
+                .saved
+                .get(thread)
+                .filter(|(item, _)| *item == agent.call.item)
+                .map(|(_, data)| data);
+            let row = row(thread, agent, open, now, saved);
+            if open { div().flex_col().child(row).child(detail(thread, agent, saved)) } else { row }
         });
         let key = |name: &str| self.keys_of(name).first().map(|k| key_label(k)).unwrap_or_default();
         let hints = [
@@ -328,7 +388,9 @@ impl Agents {
                 &[thread.to_owned(), item.to_string()],
             ),
             "output" => {
-                if let Some(file) = task.and_then(|t| t.output_file) {
+                if let Some(file) = task.and_then(|t| t.output_file).or_else(|| {
+                    self.saved.get(thread).filter(|(id, _)| *id == item)?.1.path.clone()
+                }) {
                     workspace::open_in_thread_tab(
                         self.view.as_ref().map(|(v, _)| *v),
                         thread,
@@ -530,7 +592,7 @@ fn agent_metadata(agent: &Agent, status: &str, now: u64) -> Vec<String> {
     meta
 }
 
-fn row(thread: &str, agent: &Agent, open: bool, now: u64) -> El {
+fn row(thread: &str, agent: &Agent, open: bool, now: u64, saved: Option<&SavedDetails>) -> El {
     let call = &agent.call;
     let arg = format!("{thread}|{}", call.item);
     let (status, color) = match agent.status {
@@ -539,7 +601,12 @@ fn row(thread: &str, agent: &Agent, open: bool, now: u64) -> El {
         Status::Failed => ("Failed", "danger"),
         Status::Stopped => ("Stopped", "text-faint"),
     };
-    let meta = agent_metadata(agent, status, now);
+    let mut meta = agent_metadata(agent, status, now);
+    if call.model.is_empty()
+        && let Some(profile) = saved.and_then(|d| d.profile.as_deref())
+    {
+        meta.insert(1, profile.to_owned());
+    }
     // What it's doing now: its latest tool, while it works.
     let doing = (agent.status == Status::Running)
         .then(|| {
@@ -643,7 +710,7 @@ fn result_text(thread: &str, agent: &Agent) -> Option<String> {
 
 /// The open agent: its prompt, its latest steps, its result,
 /// and what you can do with it.
-fn detail(thread: &str, agent: &Agent) -> El {
+fn detail(thread: &str, agent: &Agent, saved: Option<&SavedDetails>) -> El {
     let call = &agent.call;
     let arg = format!("{thread}|{}", call.item);
     let heading =
@@ -656,6 +723,12 @@ fn detail(thread: &str, agent: &Agent) -> El {
             SubStep::Text(_) => None,
         })
         .collect();
+    let need_steps = tools.is_empty();
+    let tools = if need_steps {
+        saved.into_iter().flat_map(|details| &details.steps).collect()
+    } else {
+        tools
+    };
     let shown = &tools[tools.len().saturating_sub(STEPS_SHOWN)..];
     let steps = shown.iter().map(|t| {
         let (mark, color) = match t.status {
@@ -678,7 +751,14 @@ fn detail(thread: &str, agent: &Agent) -> El {
     // is the report it hands back.
     let result = result_text(thread, agent);
     let need_report = result.is_none() && agent.status != Status::Running;
-    let output_file = agent.task.as_ref().and_then(|t| t.output_file.clone());
+    let result = result.or_else(|| {
+        saved.filter(|_| need_report)?.report.as_deref().map(|r| clip(r, RESULT_CHARS))
+    });
+    let output_file = agent
+        .task
+        .as_ref()
+        .and_then(|t| t.output_file.as_deref())
+        .or_else(|| saved?.path.as_deref());
     let running_task = agent.task.as_ref().is_some_and(|t| t.status == "running");
     let button =
         |label: &str, act: &str| ghost_button(label.to_owned()).on_click(format!("{act}:{arg}"));
@@ -706,6 +786,10 @@ fn detail(thread: &str, agent: &Agent) -> El {
             }))
             .child(div().flex_col().gap(2.).children(steps))
         })
+        .when_some(result, |d, result| {
+            d.child(heading(if agent.status == Status::Failed { "Error" } else { "Result" }))
+                .child(div().text_xs().text_color("text").child(markdown(result)))
+        })
         .when_some(call.codex_child.as_deref(), |d, child| {
             d.child(mount(
                 Ref::panel("hal.codex/child-details"),
@@ -713,14 +797,10 @@ fn detail(thread: &str, agent: &Agent) -> El {
                 props(&[
                     ("session", child),
                     ("report", if need_report { "yes" } else { "no" }),
-                    ("steps", if shown.is_empty() { "yes" } else { "no" }),
+                    ("steps", if need_steps { "yes" } else { "no" }),
                     ("thread", thread),
                 ]),
             ))
-        })
-        .when_some(result, |d, result| {
-            d.child(heading(if agent.status == Status::Failed { "Error" } else { "Result" }))
-                .child(div().text_xs().text_color("text").child(markdown(result)))
         })
         .child(
             div()
