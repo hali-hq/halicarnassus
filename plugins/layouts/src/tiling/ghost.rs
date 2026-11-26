@@ -518,7 +518,7 @@ impl Tiling {
     /// Bottom-center floating HUD pill shared by New pane, Move pane, and Resize mode.
     pub(super) fn hud_pill(glyph: &str, title: &str, hints: &[(&str, &str)]) -> El {
         const PILL_ID: &str = "tile-hud-pill";
-        const PILL_RADIUS: f32 = 12.;
+        const PILL_RADIUS: f32 = 14.;
         let wash = div().absolute().inset(0.).rounded(PILL_RADIUS).bg_gradient(
             180.,
             faded("accent", 0.09),
@@ -529,9 +529,9 @@ impl Tiling {
             .relative()
             .flex_row()
             .items_center()
-            .gap(12.)
-            .px(14.)
-            .py(8.)
+            .gap(18.)
+            .px(22.)
+            .py(12.)
             .rounded(PILL_RADIUS)
             .bg("surface-raised")
             .border_1()
@@ -542,33 +542,37 @@ impl Tiling {
                 div()
                     .flex_row()
                     .items_center()
-                    .gap(6.)
-                    .child(icon(glyph).size(13.).text_color("accent"))
-                    .child(text(title.to_owned()).text_xs().semibold().text_color("text").nowrap()),
+                    .gap(8.)
+                    .child(icon(glyph).size(18.).text_color("accent"))
+                    .child(
+                        text(title.to_owned())
+                            .text_size(15.)
+                            .semibold()
+                            .text_color("text")
+                            .nowrap(),
+                    ),
             )
-            .child(div().w(1.).h(14.).bg("border-strong"));
+            .child(div().w(1.).h(20.).bg("border-strong"));
         for (keys, what) in hints {
             let cap = div()
                 .flex_none()
-                .px(6.)
-                .py(2.)
-                .rounded(5.)
+                .px(9.)
+                .py(4.)
+                .rounded(6.)
                 .bg("surface-hover")
                 .border_1()
                 .border_color("border-strong")
-                .text_xs()
+                .text_size(14.)
                 .medium()
                 .text_color("text")
                 .nowrap()
                 .child((*keys).to_owned());
             pill =
-                pill.child(
-                    div().flex_row().items_center().gap(5.).child(cap).child(
-                        text((*what).to_owned()).text_xs().text_color("text-muted").nowrap(),
-                    ),
-                );
+                pill.child(div().flex_row().items_center().gap(8.).child(cap).child(
+                    text((*what).to_owned()).text_size(14.).text_color("text-muted").nowrap(),
+                ));
         }
-        div().absolute().bottom(18.).left(0.).right(0.).flex_row().justify_center().child(
+        div().absolute().bottom(24.).left(0.).right(0.).flex_row().justify_center().child(
             div().relative().child(pill).child(div().halo(Halo {
                 target: PILL_ID.to_owned(),
                 color: faded("accent", 0.65),

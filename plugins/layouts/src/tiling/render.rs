@@ -259,7 +259,6 @@ impl Tiling {
             // The new pane: recessed illuminated cavity until Enter.
             return Self::ghost_new(self.ghost_title()).size_full();
         }
-        let lifted = ghost && cx.dragging.is_none();
         let sidebarish = pane.show == SIDEBAR;
         let lit = cx.panes > 1 && cx.focused == id && cx.ghost.is_none();
         let frame = Color::from("border");
@@ -271,8 +270,7 @@ impl Tiling {
             .rounded(ISLAND_RADIUS)
             .border_1()
             .border_color(frame.clone())
-            .when(lifted, |d| d.shadow())
-            .when(!lifted, |d| d.overflow_hidden())
+            .overflow_hidden()
             .when(sidebarish, |d| d.bg("sidebar-bg"))
             // Painted behind the header: it comes before the header and body,
             // so those carry their own ids — otherwise focusing the pane on
@@ -330,7 +328,7 @@ impl Tiling {
         div()
             .id(format!("{GLIDE_PREFIX}{}-{id}", cx.workspace))
             .size_full()
-            .p(if lifted { ISLAND_GAP / 2. + 6. } else { ISLAND_GAP / 2. })
+            .p(ISLAND_GAP / 2.)
             .child(el)
     }
 
