@@ -24,9 +24,7 @@ use gpui::{App, AppContext as _, BorrowAppContext as _, Global};
 
 use crate::{
     agent::CommandInfo,
-    claude::session,
     plugins::{registry, runtime::t},
-    thread::ModelCatalog,
     watcher::{self, Change, Scope},
 };
 
@@ -38,13 +36,10 @@ const REINDEX_AFTER: Duration = Duration::from_secs(15);
 pub struct ProjectInfo {
     /// Paths relative to the project root, `/`-separated, sorted.
     pub files: Arc<Vec<String>>,
-    pub commands: Vec<CommandInfo>,
-    /// The names of the commands that are skills.
-    pub skills: Vec<String>,
+    providers: HashMap<String, Completions>,
     indexed_at: Option<Instant>,
     /// The index is being built or updated (off the main thread).
     indexing: bool,
-    probed: bool,
     watch: Watch,
     /// Changes heard while `indexing`: applied once it's done.
     pending: Option<Change>,
@@ -79,132 +74,179 @@ pub fn info<'a>(path: &Path, cx: &'a App) -> Option<&'a ProjectInfo> {
     cx.try_global::<Projects>()?.0.get(path)
 }
 
-/// Make sure the project has a file index (kept up to date from then on)
-/// and a command list.
+/// Make sure the project has a file index, kept up to date from then on.
 pub fn ensure(path: &Path, cx: &mut App) {
     // Decide from a read-only look first: mutating the global notifies its
     // observers (the chat views), so only touch it when there's work to start.
-    let (needs_index, needs_probe) = match info(path, cx) {
-        Some(info) => (
-            !info.indexing
-                && info
-                    .indexed_at
-                    .is_none_or(|at| info.watch == Watch::Polled && at.elapsed() > REINDEX_AFTER),
-            !info.probed,
-        ),
-        None => (true, true),
-    };
-    if !needs_index && !needs_probe {
+    if info(path, cx).is_some_and(|p| {
+        p.indexing
+            || p.indexed_at
+                .is_some_and(|at| p.watch != Watch::Polled || at.elapsed() <= REINDEX_AFTER)
+    }) {
         return;
     }
     let info = cx.default_global::<Projects>().0.entry(path.to_owned()).or_default();
-    if needs_probe {
-        info.probed = true;
+    info.indexing = true;
+    // Watch before the walk: what changes while it runs is applied after it.
+    let start_watch = info.watch == Watch::Off && !too_broad(path);
+    if info.watch == Watch::Off {
+        info.watch = if start_watch { Watch::On } else { Watch::Polled };
     }
-
-    if needs_index {
-        info.indexing = true;
-        // Watch before the walk: what changes while it runs is applied after it.
-        let start_watch = info.watch == Watch::Off && !too_broad(path);
-        if info.watch == Watch::Off {
-            info.watch = if start_watch { Watch::On } else { Watch::Polled };
+    if start_watch {
+        let root = path.to_owned();
+        let handler: watcher::Handler = Rc::new(move |change, cx| changed(&root, change, cx));
+        if let Err(err) = watcher::watch(path, Scope::Project, handler, cx) {
+            watch_failed(path, &err, cx);
         }
-        if start_watch {
-            let root = path.to_owned();
-            let handler: watcher::Handler = Rc::new(move |change, cx| changed(&root, change, cx));
-            if let Err(err) = watcher::watch(path, Scope::Project, handler, cx) {
-                watch_failed(path, &err, cx);
+    }
+    let root = path.to_owned();
+    let task = cx.background_spawn(async move {
+        let files = index_files(&root);
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+        (
+            root,
+            Outcome {
+                files: Some(files),
+                canonical: Some(canonical),
+                walked: true,
+                relevant: false,
+                git: false,
+            },
+        )
+    });
+    cx.spawn(async move |cx| {
+        let (root, outcome) = task.await;
+        cx.update(|cx| indexed(&root, outcome, cx));
+    })
+    .detach();
+}
+
+#[derive(Default)]
+struct Completions {
+    commands: Vec<CommandInfo>,
+    skills: Vec<String>,
+    probe: Option<ProbeAttempt>,
+}
+
+/// One on-demand retry covers a project probe that failed, timed out, or
+/// never reported. No timer wakes the host. A fresh provider starts over.
+#[derive(Clone, Copy)]
+struct ProbeAttempt {
+    generation: u64,
+    retry_after: Option<Instant>,
+}
+
+impl ProbeAttempt {
+    fn next(previous: Option<Self>, generation: u64, now: Instant) -> Option<Self> {
+        match previous.filter(|previous| previous.generation == generation) {
+            None => Some(Self { generation, retry_after: Some(now + Duration::from_secs(30)) }),
+            Some(previous) if previous.retry_after.is_some_and(|after| now >= after) => {
+                Some(Self { generation, retry_after: None })
             }
+            _ => None,
         }
-        let root = path.to_owned();
-        let task = cx.background_spawn(async move {
-            let files = index_files(&root);
-            let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
-            (
-                root,
-                Outcome {
-                    files: Some(files),
-                    canonical: Some(canonical),
-                    walked: true,
-                    relevant: false,
-                    git: false,
-                },
-            )
-        });
-        cx.spawn(async move |cx| {
-            let (root, outcome) = task.await;
-            cx.update(|cx| indexed(&root, outcome, cx));
-        })
-        .detach();
-    }
-
-    if needs_probe {
-        let root = path.to_owned();
-        let task = cx.background_spawn(async move { session::probe(&root) });
-        let root = path.to_owned();
-        cx.spawn(async move |cx| {
-            let Ok(init) = task.await else { return };
-            cx.update(|cx| {
-                cx.update_global::<Projects, _>(|projects, _| {
-                    let info = projects.0.entry(root).or_default();
-                    info.commands = init.commands;
-                    // A live session's `system/init` may have said already,
-                    // and knows its plugins' skills too.
-                    if info.skills.is_empty() {
-                        info.skills = init.skills;
-                    }
-                });
-                // Fresher than the list saved by an earlier run.
-                ModelCatalog::update(init.models, init.version, cx);
-                cx.refresh_windows();
-                // Plugins list the commands and skills (no topic).
-                crate::plugins::registry::bump_epoch(cx);
-            });
-        })
-        .detach();
     }
 }
 
-/// The Claude config folder changed: models and slash commands (user skills
-/// and commands live there) are read again on the next `ensure`. The models
-/// shown meanwhile are the old folder's: close enough until then.
-pub fn forget_probes(cx: &mut App) {
+fn completions_mut<'a>(cwd: &Path, provider: &str, cx: &'a mut App) -> &'a mut Completions {
+    cx.default_global::<Projects>()
+        .0
+        .entry(cwd.to_owned())
+        .or_default()
+        .providers
+        .entry(provider.to_owned())
+        .or_default()
+}
+
+fn next_attempt(cwd: &Path, provider: &str, cx: &App) -> Option<ProbeAttempt> {
+    let previous = info(cwd, cx).and_then(|p| p.providers.get(provider)).and_then(|c| c.probe);
+    ProbeAttempt::next(previous, registry::generation(provider, cx), Instant::now())
+}
+
+pub fn needs_probe(cwd: &Path, provider: &str, cx: &App) -> bool {
+    next_attempt(cwd, provider, cx).is_some()
+}
+
+/// Request a provider's project-local completions on demand.
+pub fn probe_commands(cwd: PathBuf, provider: String, cx: &mut App) {
+    if !crate::agent::plugins::available(&provider, cx) {
+        return;
+    }
+    let Some(attempt) = next_attempt(&cwd, &provider, cx) else { return };
+    completions_mut(&cwd, &provider, cx).probe = Some(attempt);
+    let caller = t::Caller { thread: None, cwd: cwd.display().to_string() };
+    let _ = registry::call(&provider, cx, |p, s| {
+        p.call_call(s, "provider.probe-project", std::slice::from_ref(&caller.cwd), &caller)
+    });
+}
+
+pub fn forget_probes(provider: &str, cx: &mut App) {
     if let Some(projects) = cx.try_global::<Projects>()
-        && projects.0.values().any(|p| p.probed)
+        && projects.0.values().any(|p| p.providers.contains_key(provider))
     {
         cx.update_global::<Projects, _>(|projects, _| {
-            for info in projects.0.values_mut() {
-                info.probed = false;
+            for p in projects.0.values_mut() {
+                p.providers.remove(provider);
             }
         });
     }
 }
 
-/// Update the command list from a live session's `initialize` response.
-pub fn set_commands(path: &Path, commands: Vec<CommandInfo>, cx: &mut App) {
-    if commands.is_empty() {
-        return;
+pub fn set_commands(path: &Path, provider: &str, commands: Vec<CommandInfo>, cx: &mut App) {
+    if !commands.is_empty()
+        && !info(path, cx)
+            .and_then(|p| p.providers.get(provider))
+            .is_some_and(|c| c.commands == commands)
+    {
+        completions_mut(path, provider, cx).commands = commands;
     }
-    let info = cx.default_global::<Projects>().0.entry(path.to_owned()).or_default();
-    info.commands = commands;
-    info.probed = true;
 }
 
-/// Update which commands are skills from a live session's `system/init`.
-pub fn set_skills(path: &Path, skills: Vec<String>, cx: &mut App) {
-    if skills.is_empty() || info(path, cx).is_some_and(|info| info.skills == skills) {
-        return;
+pub fn set_skills(path: &Path, provider: &str, skills: Vec<String>, cx: &mut App) {
+    if !skills.is_empty()
+        && !info(path, cx)
+            .and_then(|p| p.providers.get(provider))
+            .is_some_and(|c| c.skills == skills)
+    {
+        completions_mut(path, provider, cx).skills = skills;
     }
-    cx.default_global::<Projects>().0.entry(path.to_owned()).or_default().skills = skills;
 }
 
-/// The project's skills as commands, in the CLI's order. A skill the command
-/// list doesn't have (yet) comes with only its name.
-pub fn skill_commands(info: &ProjectInfo) -> Vec<CommandInfo> {
-    info.skills
+pub fn reported_commands(
+    path: &Path,
+    provider: &str,
+    commands: Vec<CommandInfo>,
+    skills: Vec<String>,
+    cx: &mut App,
+) -> bool {
+    let generation = registry::generation(provider, cx);
+    let previous = info(path, cx).and_then(|p| p.providers.get(provider));
+    let changed = previous.map_or(!commands.is_empty() || !skills.is_empty(), |c| {
+        c.commands != commands || c.skills != skills
+    });
+    if changed
+        || !previous
+            .and_then(|c| c.probe)
+            .is_some_and(|p| p.generation == generation && p.retry_after.is_none())
+    {
+        *completions_mut(path, provider, cx) = Completions {
+            commands,
+            skills,
+            probe: Some(ProbeAttempt { generation, retry_after: None }),
+        };
+    }
+    changed
+}
+
+pub fn commands(path: &Path, provider: &str, skills: bool, cx: &App) -> Vec<CommandInfo> {
+    let Some(c) = info(path, cx).and_then(|p| p.providers.get(provider)) else { return vec![] };
+    if !skills {
+        return c.commands.clone();
+    }
+    c.skills
         .iter()
         .map(|name| {
-            info.commands.iter().find(|c| &c.name == name).cloned().unwrap_or_else(|| CommandInfo {
+            c.commands.iter().find(|i| &i.name == name).cloned().unwrap_or_else(|| CommandInfo {
                 name: name.clone(),
                 description: String::new(),
                 argument_hint: String::new(),
@@ -487,6 +529,36 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_probes_retry_once_on_demand_and_reset_on_reload() {
+        let now = Instant::now();
+        let first = ProbeAttempt::next(None, 1, now).unwrap();
+        assert!(ProbeAttempt::next(Some(first), 1, now).is_none());
+        let later = now + Duration::from_secs(30);
+        let last = ProbeAttempt::next(Some(first), 1, later).unwrap();
+        assert!(ProbeAttempt::next(Some(last), 1, later + Duration::from_secs(60)).is_none());
+        assert!(ProbeAttempt::next(Some(last), 2, now).is_some());
+    }
+
+    #[test]
+    fn completion_reports_only_change_visible_data_once() {
+        gpui::TestAppContext::single().update(|cx| {
+            let root = Path::new("/repo");
+            let provider = "test.completions";
+            let report =
+                |skills, cx: &mut App| reported_commands(root, provider, vec![], skills, cx);
+            assert!(needs_probe(root, provider, cx));
+            assert!(!report(vec![], cx));
+            assert!(!needs_probe(root, provider, cx));
+            assert!(report(vec!["search".into()], cx));
+            assert!(!report(vec!["search".into()], cx));
+            assert!(report(vec![], cx));
+            assert!(!report(vec![], cx));
+            forget_probes(provider, cx);
+            assert!(needs_probe(root, provider, cx));
+        });
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("hal-project-{name}-{}", std::process::id()));

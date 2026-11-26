@@ -705,25 +705,23 @@ impl AppState {
                 (t.model.clone(), t.effort.clone())
             })
             .unwrap_or_default();
-        let (model, effort, mode) = crate::settings::get(|s| {
+        let (model, configured_effort, mode) = crate::settings::get(|s| {
             (
                 s.new_thread_model.clone().or(model),
-                s.new_thread_effort.clone().or(effort),
+                s.new_thread_effort.clone(),
                 s.new_thread_mode.unwrap_or(self.last_mode),
             )
         });
-        // Its provider turned off: Claude Code's default if that's on, else
-        // the first model of a provider that is, if there's one.
-        use crate::agent::plugins::{first_model_on, is_off, provider_of};
-        if is_off(model.as_deref().and_then(provider_of).as_deref()) {
-            if !is_off(None) {
-                return (None, None, mode);
-            }
-            if let Some(other) = first_model_on(cx) {
-                return (Some(other), None, mode);
+        use crate::agent::plugins::{available, first_model_on, provider_of, qualify_model};
+        let model = model.map(qualify_model);
+        if model.as_deref().and_then(provider_of).is_some_and(|id| available(&id, cx)) {
+            (model, configured_effort.or(effort), mode)
+        } else {
+            match first_model_on(cx) {
+                Some(other) => (Some(other), configured_effort, mode),
+                None => (None, configured_effort.or(effort), mode),
             }
         }
-        (model, effort, mode)
     }
 
     /// A new thread in `cwd`'s project (added if needed), created in the
@@ -837,9 +835,7 @@ impl AppState {
                 return Err("It's still working; fork it once the turn ends.".into());
             }
             if p.session_id.is_none() {
-                return Err(
-                    "There's nothing to fork yet: it has no conversation with Claude.".into()
-                );
+                return Err("This thread needs a conversation before it can be forked.".into());
             }
             let bytes = store::encode_thread(&p.snapshot()).map_err(|err| format!("{err:#}"))?;
             (bytes, p.title.as_ref().map_or_else(|| "New thread".to_owned(), ToString::to_string))
@@ -1719,10 +1715,14 @@ fn live_folder(path: PathBuf, fallback: Option<&Path>) -> PathBuf {
 }
 
 /// The main checkout of the repository a gone folder was a worktree of:
-/// `path` was in `<main>/.claude/worktrees/`, and `main` is still a main
+/// `path` was in a current or legacy worktree folder, and `main` is still a main
 /// checkout.
 fn gone_worktree_main(path: &Path) -> Option<PathBuf> {
-    let main = path.ancestors().find(|a| a.ends_with(".claude/worktrees"))?.parent()?.parent()?;
+    let main = path
+        .ancestors()
+        .find(|a| a.ends_with(".hal/worktrees") || a.ends_with(".claude/worktrees"))?
+        .parent()?
+        .parent()?;
     git::checkout(main).filter(|c| c.root == main && !c.is_linked()).map(|_| main.to_path_buf())
 }
 
@@ -2024,7 +2024,7 @@ mod tests {
                 "x",
             ],
         );
-        let wt = main.join(".claude/worktrees/w");
+        let wt = main.join(".hal/worktrees/w");
         git(&main, &["worktree", "add", "-q", "-b", "w", wt.to_str().unwrap()]);
         let main_c = main.canonicalize().unwrap();
 
@@ -2060,7 +2060,7 @@ mod tests {
         assert_eq!(live_folder(outside.clone(), Some(&elsewhere)), elsewhere);
         assert_eq!(live_folder(outside.clone(), None), std::env::temp_dir());
         assert_eq!(gone_worktree_main(&outside), None);
-        // Only a folder under `.claude/worktrees/` of a main checkout folds.
+        assert_eq!(gone_worktree_main(&main.join(".hal/worktrees/merged/sub")), Some(main.clone()));
         assert_eq!(gone_worktree_main(&main.join("gone")), None);
         let _ = std::fs::remove_dir_all(&tmp);
     }

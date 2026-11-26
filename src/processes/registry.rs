@@ -387,7 +387,7 @@ impl Registry {
         // Only once nothing can fail: an error above leaves every descriptor
         // close-on-exec, as if this hadn't been called.
         for fd in out.iter().flat_map(ProcHandoff::fds) {
-            crate::claude::session::set_cloexec(fd, false);
+            crate::processes::set_cloexec(fd, false);
         }
         Ok(out)
     }
@@ -514,7 +514,7 @@ fn start(key: Key, serial: u64, opts: t::SpawnOptions, notify: Notifier) -> Resu
     }
 
     // The app's own environment already carries the login shell's PATH (see
-    // `claude::session::inherit_login_shell_path`, run at startup).
+    // `inherit_login_shell_path`, run at startup).
     let mut cmd = Command::new(&command[0]);
     cmd.args(&command[1..]).current_dir(&cwd);
     if opts.pty.is_some() {
@@ -637,7 +637,7 @@ fn adopt_one(key: Key, h: ProcHandoff, data: Vec<u8>, notify: Notifier) -> std::
         )
     };
     for fd in h.fds() {
-        crate::claude::session::set_cloexec(fd, true);
+        crate::processes::set_cloexec(fd, true);
     }
     let mut ring = Ring::new(BUFFER_BYTES);
     ring.restore(h.ring_start, &data);
@@ -864,7 +864,7 @@ fn read_output(mut output: std::fs::File, is_pty: bool, shared: &Shared, done: m
             }
             shared.parked.store(false, Ordering::Release);
         }
-        match crate::claude::session::readable(fd, 50) {
+        match crate::processes::readable(fd, 50) {
             Ok(false) => continue,
             Ok(true) => {}
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -1277,7 +1277,7 @@ mod tests {
         assert!(fds.iter().all(|&fd| !cloexec(fd)), "handed over: inheritable");
         // As `crate::handoff` does when the restart fails.
         for &fd in &fds {
-            crate::claude::session::set_cloexec(fd, true);
+            crate::processes::set_cloexec(fd, true);
         }
         let _ = std::fs::remove_dir_all(&dir);
         // Can't save the output: nothing is made inheritable.

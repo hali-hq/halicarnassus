@@ -118,6 +118,7 @@ pub mod process;
 mod reference;
 pub mod session;
 pub mod util;
+pub mod utility;
 mod vector;
 pub mod worker;
 pub mod workspace;

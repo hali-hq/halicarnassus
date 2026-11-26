@@ -1,10 +1,9 @@
-//! The agent a thread runs, independent of who provides it (Claude Code today;
-//! Codex, Antigravity and Gemini CLI through provider plugins next). See
-//! `docs/design/agent-providers.md`.
+//! Agent provider plugins, their session lifecycle and their shared protocol.
 
 pub mod plugins;
 pub mod protocol;
 pub mod session;
+pub mod utility;
 
 pub use protocol::{
     AgentCommand, AgentEvent, BlockKind, CommandInfo, ContentBlock, ContextKind, ContextUsage,

@@ -3,7 +3,7 @@ name = "halicarnassus"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-description = "A native desktop harness for Claude Code, built with GPUI"
+description = "A native desktop harness for coding agents, built with GPUI"
 publish = false
 
 [[bin]]

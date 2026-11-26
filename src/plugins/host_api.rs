@@ -21,9 +21,7 @@ use crate::{
     app_state,
     attachments::{self, Attachment},
     git, project,
-    thread::{
-        self, ItemKind, ModelCatalog, PermissionState, SubStatus, SubStep, Thread, ThreadStatus,
-    },
+    thread::{self, ItemKind, PermissionState, SubStatus, SubStep, Thread, ThreadStatus},
     ui::tool_summary,
 };
 
@@ -101,7 +99,8 @@ impl Host for HostState {
         self.reads("thread", &[Topic::Threads], Read::Thread(&id));
         let cx = self.app();
         let thread = app_state::get(cx).read(cx).thread(&id, cx)?;
-        Some(thread_info(thread.read(cx), cx))
+        let thread = thread.read(cx);
+        Some(thread_info(thread, thread.effective_model(cx)))
     }
 
     fn thread_location(&mut self, id: String) -> Option<t::WorkLocation> {
@@ -268,54 +267,49 @@ impl Host for HostState {
             description: m.description.clone(),
             effort_levels: m.effort_levels.clone(),
         };
-        // Claude's by version ("Opus 5.5"), as the CLI's list has only families;
-        // none while it's turned off.
-        let claude_on = !crate::settings::get(|s| s.claude_off);
-        let claude = cx
-            .try_global::<ModelCatalog>()
-            .filter(|_| claude_on)
+        agent::plugins::providers(cx)
             .into_iter()
-            .flat_map(|c| &c.models);
-        let mut models: Vec<t::ModelInfo> =
-            claude.map(|m| model(&m.clone().versioned(), m.value.clone())).collect();
-        // Other providers' models, qualified so a pick says whose it is.
-        for (id, info) in agent::plugins::providers(cx).iter().filter(|(_, info)| info.available) {
-            models.extend(info.models.iter().map(|m| model(m, format!("{id}:{}", m.value))));
-        }
-        models
+            .filter(|(_, info)| !info.off && info.available)
+            .flat_map(|(id, info)| {
+                info.models.into_iter().map(move |m| model(&m, format!("{id}:{}", m.value)))
+            })
+            .collect()
     }
 
     fn providers(&mut self) -> Vec<t::ProviderInfo> {
         self.reads("providers", &[Topic::Models], Read::List);
-        let cx = self.app();
-        let installed = crate::claude::session::find_claude_binary().is_some();
-        let claude = t::ProviderInfo {
-            id: agent::CLAUDE.into(),
-            name: "Claude Code".into(),
-            available: installed,
-            note: String::new(),
-            enabled: !crate::settings::get(|s| s.claude_off),
-            installed: Some(installed),
-        };
-        std::iter::once(claude)
-            .chain(agent::plugins::providers(cx).into_iter().map(|(id, info)| t::ProviderInfo {
+        agent::plugins::providers(self.app())
+            .into_iter()
+            .map(|(id, info)| t::ProviderInfo {
                 id,
                 name: info.name,
                 available: info.available,
                 note: info.note,
                 enabled: !info.off,
                 installed: info.installed,
-            }))
+            })
             .collect()
     }
 
+    fn provider_fast_model(&mut self, provider: String) -> Option<String> {
+        self.reads("provider-fast-model", &[Topic::Models], Read::List);
+        agent::plugins::fast_model(&provider, self.app())
+    }
+
     fn set_claude_enabled(&mut self, on: bool) -> Result<(), String> {
-        if !on && !agent::plugins::providers(self.app()).iter().any(|(_, info)| !info.off) {
+        // Compatibility with plugins built against the original switch.
+        if !on
+            && !agent::plugins::providers(self.app())
+                .iter()
+                .any(|(id, info)| id != agent::CLAUDE && !info.off)
+        {
             return Err("Turn on another provider first: one has to stay on.".to_owned());
         }
-        crate::settings::update(|s| s.claude_off = !on)?;
-        // The picker's models, every plugin that lists providers, and Settings.
-        self.effects.push(Effect::Changed(Topics::of(Topic::Models).with(Topic::Settings)));
+        self.effects.push(Effect::CallPlugin(
+            agent::CLAUDE.to_owned(),
+            "provider.set-enabled".to_owned(),
+            vec![if on { "on" } else { "off" }.to_owned()],
+        ));
         Ok(())
     }
 
@@ -327,13 +321,14 @@ impl Host for HostState {
         self.reads("thread-provider", &[Topic::Threads], Read::Thread(&thread));
         let cx = self.app();
         let thread = app_state::get(cx).read(cx).thread(&thread, cx)?;
-        Some(agent::session::provider_or_default(thread.read(cx).provider.as_deref()).to_owned())
+        thread.read(cx).effective_provider(cx)
     }
 
     fn agent_provide(&mut self, info: String) -> Result<(), String> {
         self.is_provider()?;
-        agent::plugins::provide(&self.plugin_id, &info)?;
-        self.effects.push(Effect::ProvidersChanged);
+        if let Some(readiness_changed) = agent::plugins::provide(&self.plugin_id, &info)? {
+            self.effects.push(Effect::ProvidersChanged { readiness_changed });
+        }
         Ok(())
     }
 
@@ -395,25 +390,50 @@ impl Host for HostState {
     fn cli_version(&mut self) -> Option<String> {
         self.reads("cli-version", &[Topic::Models], Read::List);
         let cx = self.app();
-        cx.try_global::<ModelCatalog>()?.cli_version.clone()
+        agent::plugins::providers(cx)
+            .into_iter()
+            .find(|(id, _)| id == agent::CLAUDE)
+            .map(|(_, info)| info.note)
+            .filter(|s| !s.is_empty())
     }
 
     fn slash_commands(&mut self, cwd: String) -> Vec<t::SlashCommand> {
-        let path = PathBuf::from(&cwd);
-        self.effects.push(Effect::EnsureProject(path.clone()));
-        let cx = self.app();
-        project::info(&path, cx)
-            .map(|info| info.commands.iter().map(slash_command).collect())
-            .unwrap_or_default()
+        self.project_commands(PathBuf::from(cwd), self.active_provider(), false)
     }
 
     fn skills(&mut self, cwd: String) -> Vec<t::SlashCommand> {
-        let path = PathBuf::from(&cwd);
-        self.effects.push(Effect::EnsureProject(path.clone()));
+        self.project_commands(PathBuf::from(cwd), self.active_provider(), true)
+    }
+
+    fn thread_commands(&mut self, thread: String, skills: bool) -> Vec<t::SlashCommand> {
         let cx = self.app();
-        project::info(&path, cx)
-            .map(|info| project::skill_commands(info).iter().map(slash_command).collect())
-            .unwrap_or_default()
+        let Some(t) = app_state::get(cx).read(cx).thread(&thread, cx) else { return vec![] };
+        let t = t.read(cx);
+        self.project_commands(t.cwd.clone(), t.effective_provider(cx), skills)
+    }
+
+    fn agent_project_commands(
+        &mut self,
+        cwd: String,
+        commands: Vec<t::SlashCommand>,
+        skills: Vec<String>,
+    ) -> Result<(), String> {
+        self.is_provider()?;
+        let generation = registry::generation(&self.plugin_id, self.app());
+        self.effects.push(Effect::ProjectCommands(
+            PathBuf::from(cwd),
+            generation,
+            commands
+                .into_iter()
+                .map(|c| agent::CommandInfo {
+                    name: c.name,
+                    description: c.description,
+                    argument_hint: c.argument_hint,
+                })
+                .collect(),
+            skills,
+        ));
+        Ok(())
     }
 
     fn search_files(&mut self, cwd: String, query: String, limit: u32) -> Vec<String> {
@@ -453,7 +473,7 @@ impl Host for HostState {
         self.effects.push(Effect::NewPaneThread(cwd));
     }
     fn delete_thread(&mut self, id: String) {
-        if self.drive_threads("delete Claude threads").is_err() {
+        if self.drive_threads("delete threads").is_err() {
             return;
         }
         self.effects.push(Effect::DeleteThread(id));
@@ -504,7 +524,7 @@ impl Host for HostState {
     }
     fn move_to_new_worktree(&mut self, thread: String, text: String) -> Result<String, String> {
         // Makes a git worktree and branch, and names them with a model.
-        self.drive_threads("move Claude threads into new worktrees")?;
+        self.drive_threads("move threads into new worktrees")?;
         let cx = self.app();
         let entity = app_state::get(cx)
             .read(cx)
@@ -529,7 +549,7 @@ impl Host for HostState {
         prompt: String,
     ) -> Result<String, String> {
         if !prompt.trim().is_empty() {
-            self.drive_threads("send messages to Claude threads")?;
+            self.drive_threads("send messages to threads")?;
         }
         let cwd = PathBuf::from(cwd);
         let name = name.trim().to_owned();
@@ -547,7 +567,7 @@ impl Host for HostState {
         Ok(id)
     }
     fn send(&mut self, thread: String, text: String, attachments: Vec<t::Attachment>) {
-        if self.drive_threads("send messages to Claude threads").is_err() {
+        if self.drive_threads("send messages to threads").is_err() {
             return;
         }
         let envelope = self.sender().into();
@@ -560,7 +580,7 @@ impl Host for HostState {
         attachments: Vec<t::Attachment>,
         options: t::SendOptions,
     ) {
-        if self.drive_threads("send messages to Claude threads").is_err() {
+        if self.drive_threads("send messages to threads").is_err() {
             return;
         }
         let (sender, trusted) = if options.as_plugin {
@@ -573,7 +593,7 @@ impl Host for HostState {
         self.effects.push(Effect::Send { thread, text, attachments, envelope });
     }
     fn queue_message(&mut self, thread: String, text: String, attachments: Vec<t::Attachment>) {
-        if self.drive_threads("send messages to Claude threads").is_err() {
+        if self.drive_threads("send messages to threads").is_err() {
             return;
         }
         let envelope = self.sender().into();
@@ -592,7 +612,7 @@ impl Host for HostState {
         Some((outgoing.text, outgoing.attachments.iter().map(to_wit_attachment).collect()))
     }
     fn send_queued(&mut self, thread: String, id: u64) {
-        if self.drive_threads("send messages to Claude threads").is_err() {
+        if self.drive_threads("send messages to threads").is_err() {
             return;
         }
         self.effects.push(Effect::SendQueued(thread, id));
@@ -633,19 +653,19 @@ impl Host for HostState {
     fn set_mode(&mut self, thread: String, mode: t::PermissionMode) {
         // Asking more often never needs permission.
         let tightens = matches!(mode, t::PermissionMode::Ask | t::PermissionMode::Plan);
-        if !tightens && self.drive_threads("change what Claude threads may do unasked").is_err() {
+        if !tightens && self.drive_threads("change what threads may do unasked").is_err() {
             return;
         }
         self.effects.push(Effect::SetMode(thread, mode));
     }
     fn answer_permission(&mut self, thread: String, tool_id: String, allow: bool, always: bool) {
-        if self.drive_threads("answer Claude's permission prompts").is_err() {
+        if self.drive_threads("answer thread permission prompts").is_err() {
             return;
         }
         self.effects.push(Effect::AnswerPermission { thread, tool: tool_id, allow, always });
     }
     fn answer_question(&mut self, thread: String, tool_id: String, answers: Vec<(String, String)>) {
-        if self.drive_threads("answer Claude's questions").is_err() {
+        if self.drive_threads("answer questions in threads").is_err() {
             return;
         }
         self.effects.push(Effect::AnswerQuestion { thread, tool: tool_id, answers });
@@ -1069,21 +1089,21 @@ impl Host for HostState {
         self.effects.push(Effect::SetTheme(overrides));
     }
     fn customize_plugin(&mut self, id: String) {
-        // Copies a built-in into the user's folder and starts a Claude thread.
+        // Copies a built-in into the user's folder and starts a thread.
         if self.builtin_only("customize plugins").is_err() {
             return;
         }
         self.effects.push(Effect::CustomizePlugin(id));
     }
     fn create_plugin(&mut self, name: String, idea: String) {
-        // Starts a Claude thread on `idea`, as `start_thread` would.
-        if self.drive_threads("start Claude threads").is_err() {
+        // Starts a thread on `idea`, as `start_thread` would.
+        if self.drive_threads("start threads").is_err() {
             return;
         }
         self.effects.push(Effect::CreatePlugin(name, idea));
     }
     fn merge_plugin_update(&mut self, id: String) {
-        // Rewrites the user's copy, then starts a Claude thread on it.
+        // Rewrites the user's copy, then starts a thread on it.
         if self.builtin_only("merge plugin updates").is_err() {
             return;
         }
@@ -1160,6 +1180,11 @@ impl Host for HostState {
             found: config_dir::found().iter().map(|p| show(p)).collect(),
         }
     }
+    fn legacy_claude_settings(&mut self) -> (bool, Option<String>) {
+        crate::settings::get(|s| {
+            (!s.claude_off, s.claude_config_dir.as_ref().map(|p| p.display().to_string()))
+        })
+    }
     fn set_claude_config_dir(&mut self, dir: Option<String>) -> Result<(), String> {
         // Claude runs the hooks in that folder's settings.json: as much as
         // running programs.
@@ -1169,7 +1194,15 @@ impl Host for HostState {
         } else {
             crate::processes::grants::gate(self, crate::processes::CAPABILITY, doing, true)?;
         }
-        if crate::claude::config_dir::set(dir.as_deref())? {
+        use crate::claude::config_dir;
+        let dir = config_dir::validate(dir.as_deref())?;
+        let before = config_dir::chosen();
+        self.save_claude_preference(
+            "config-dir",
+            dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+        )?;
+        if before != dir {
+            config_dir::set_active(dir);
             self.effects.push(Effect::ClaudeConfigChanged);
         }
         Ok(())
@@ -1177,11 +1210,19 @@ impl Host for HostState {
 
     fn prompt_cache_1h(&mut self) -> bool {
         self.reads("prompt-cache-1h", &[Topic::Settings], Read::List);
-        crate::settings::get(|s| s.prompt_cache_1h)
+        let pref = if self.plugin_id == agent::CLAUDE {
+            self.kv.get("cache-1h").cloned()
+        } else if let Some(instance) = registry::instance(agent::CLAUDE, self.app()) {
+            instance.try_borrow_mut().ok().and_then(|mut i| i.state().kv.get("cache-1h").cloned())
+        } else {
+            super::config::load_kv(agent::CLAUDE).remove("cache-1h")
+        };
+        pref.map_or_else(|| crate::settings::get(|s| s.prompt_cache_1h), |s| s == "on")
     }
     fn set_prompt_cache_1h(&mut self, on: bool) -> Result<(), String> {
+        self.save_claude_preference("cache-1h", if on { "on" } else { "off" }.into())?;
         self.effects.push(Effect::Changed(Topics::of(Topic::Settings)));
-        crate::settings::update(|s| s.prompt_cache_1h = on)
+        Ok(())
     }
     fn idle_session_minutes(&mut self) -> u32 {
         self.reads("idle-session-minutes", &[Topic::Settings], Read::List);
@@ -1191,10 +1232,26 @@ impl Host for HostState {
         self.effects.push(Effect::Changed(Topics::of(Topic::Settings)));
         crate::settings::update(|s| s.idle_session_minutes = minutes)
     }
+    fn mini_agent_model(&mut self, provider: Option<String>) -> (Option<String>, Option<String>) {
+        self.reads("mini-agent-model", &[Topic::Models, Topic::Settings], Read::List);
+        let choice = crate::settings::get(|s| s.mini_agent_model.clone());
+        let selected = agent::utility::select(choice.as_deref(), provider.as_deref(), self.app());
+        (choice, selected.map(|m| format!("{}:{}", m.provider, m.model)))
+    }
+
+    fn set_mini_agent_model(&mut self, choice: Option<String>) -> Result<(), String> {
+        if self.plugin_id != "hal.mini-agent" {
+            return Err("The mini-agent owns this setting.".into());
+        }
+        crate::settings::update(|s| s.mini_agent_model = choice)?;
+        self.effects.push(Effect::Changed(Topics::of(Topic::Settings)));
+        Ok(())
+    }
+
     fn new_thread_defaults(&mut self) -> t::ThreadDefaults {
         self.reads("new-thread-defaults", &[Topic::Settings], Read::List);
         crate::settings::get(|s| t::ThreadDefaults {
-            model: s.new_thread_model.clone(),
+            model: s.new_thread_model.clone().map(agent::plugins::qualify_model),
             effort: s.new_thread_effort.clone(),
             mode: s.new_thread_mode.map(to_wit_mode),
         })
@@ -1204,7 +1261,7 @@ impl Host for HostState {
         // As with `set_mode`: asking more often never needs permission.
         let old = crate::settings::get(|s| s.new_thread_mode);
         if loosens(old, defaults.mode.map(from_wit_mode)) {
-            self.drive_threads("change what new Claude threads may do unasked")?;
+            self.drive_threads("change what new threads may do unasked")?;
         }
         let blank = |v: Option<String>| v.filter(|v| !v.trim().is_empty());
         crate::settings::update(|s| {
@@ -1658,7 +1715,7 @@ impl Host for HostState {
         prompt: String,
         options: t::ThreadOptions,
     ) -> Result<String, String> {
-        self.drive_threads("start Claude threads")?;
+        self.drive_threads("start threads")?;
         let cwd = PathBuf::from(cwd);
         if !cwd.is_dir() {
             return Err(format!("{} isn't a folder.", cwd.display()));
@@ -1751,8 +1808,50 @@ impl HostState {
         thread::Sender::Plugin { id: self.plugin_id.clone(), name: self.plugin_name.clone() }
     }
 
-    /// The "threads" capability, for calls that drive threads. Calls that
-    /// can't return an error drop the request; the reason goes to the log.
+    /// Existing plugins may still invoke these settings on behalf of Claude.
+    /// Update the authoritative provider storage in memory if it is loaded.
+    fn save_claude_preference(&mut self, key: &str, value: String) -> Result<(), String> {
+        if self.plugin_id == agent::CLAUDE {
+            self.kv_set(key.to_owned(), Some(value));
+        } else if let Some(instance) = registry::instance(agent::CLAUDE, self.app()) {
+            let mut instance = instance
+                .try_borrow_mut()
+                .map_err(|err| format!("Claude settings are busy ({err})"))?;
+            let state = instance.state();
+            state.kv_set(key.to_owned(), Some(value));
+            state.save_kv(false);
+        } else {
+            let mut kv = super::config::load_kv(agent::CLAUDE);
+            kv.insert(key.to_owned(), value);
+            super::config::save_kv(agent::CLAUDE, &kv).map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn active_provider(&self) -> Option<String> {
+        let cx = self.app();
+        app_state::get(cx).read(cx).active.as_ref()?.read(cx).effective_provider(cx)
+    }
+
+    fn project_commands(
+        &mut self,
+        path: PathBuf,
+        provider: Option<String>,
+        skills: bool,
+    ) -> Vec<t::SlashCommand> {
+        self.reads("project-commands", &[Topic::Models], Read::List);
+        let Some(id) = provider else { return vec![] };
+        if !agent::plugins::available(&id, self.app()) {
+            return vec![];
+        }
+        let entries = project::commands(&path, &id, skills, self.app());
+        if project::needs_probe(&path, &id, self.app()) {
+            self.effects.push(Effect::ProbeCommands(path, id));
+        }
+        entries.iter().map(slash_command).collect()
+    }
+
+    /// Check the threads capability and log declined actions.
     fn drive_threads(&mut self, doing: &str) -> Result<(), String> {
         crate::processes::grants::gate(self, crate::processes::grants::THREADS, doing, true)
             .inspect_err(|err| {
@@ -1935,7 +2034,7 @@ fn background_tasks(thread: &Thread) -> Vec<t::BackgroundTask> {
 /// A hash of what the `threads` topic's reads say about `thread`: when it
 /// changes, so may what plugins draw of it. The running turn's elapsed time
 /// changes by itself, so only whether there is one counts.
-pub fn thread_signature(thread: &Thread, cx: &App) -> u64 {
+pub fn thread_signature(thread: &Thread) -> u64 {
     use std::{fmt::Write as _, hash::Hasher as _};
 
     /// Hashes what's written to it, without keeping it.
@@ -1947,7 +2046,9 @@ pub fn thread_signature(thread: &Thread, cx: &App) -> u64 {
         }
     }
 
-    let mut info = thread_info(thread, cx);
+    // Catalog and settings changes publish their own topics. This signature
+    // tracks the thread's stored selection.
+    let mut info = thread_info(thread, thread.model.clone());
     info.turn_elapsed_ms = info.turn_elapsed_ms.map(|_| 0);
     let reports: Vec<_> = thread.tasks.all().iter().map(|task| &task.report).collect();
     let mut hash = HashWriter(Default::default());
@@ -1963,17 +2064,17 @@ pub fn thread_signature(thread: &Thread, cx: &App) -> u64 {
     hash.0.finish()
 }
 
-fn thread_info(t: &Thread, cx: &App) -> t::ThreadInfo {
+fn thread_info(t: &Thread, model: Option<String>) -> t::ThreadInfo {
     t::ThreadInfo {
         id: t.id.clone(),
         title: t.title.as_ref().map(|s| s.to_string()),
         cwd: t.cwd.display().to_string(),
         status: status(&t.status),
-        model: t.model.clone(),
-        model_label: thread::model_label(t.model.as_deref(), cx).to_string(),
+        model_label: thread::model_label(model.as_deref()).to_string(),
         resolved_model: t.resolved_model.clone(),
         effort: t.effort.clone(),
-        effort_levels: thread::effort_levels(t.model.as_deref(), cx).unwrap_or_default(),
+        effort_levels: thread::effort_levels(model.as_deref()).unwrap_or_default(),
+        model,
         mode: to_wit_mode(t.mode),
         total_cost: t.total_cost,
         turn_elapsed_ms: t

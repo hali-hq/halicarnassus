@@ -80,7 +80,7 @@ const MODES: [(PermissionMode, &str, &str); 5] = [
     (PermissionMode::Ask, "Ask first", "Approve each edit and command"),
     (PermissionMode::AcceptEdits, "Accept edits", "Edits run automatically; commands still ask"),
     (PermissionMode::Plan, "Plan", "Read-only research, then propose a plan"),
-    (PermissionMode::FullAccess, "Full access", "Never ask — Claude runs everything"),
+    (PermissionMode::FullAccess, "Full access", "Run tools without asking"),
 ];
 
 // ---- State ---------------------------------------------------------------------
@@ -414,7 +414,7 @@ impl Plugin for Composer {
     fn manifest(&self) -> Manifest {
         manifest(ID, "Composer")
             .description(
-                "Write messages to Claude: @files, /commands, $skills, images, model and mode",
+                "Write messages to a thread: @files, /commands, $skills, images, model and mode",
             )
             .panel(COMPOSER_PANEL, "Composer")
             .settings("settings", "Composer", "message")
@@ -432,8 +432,8 @@ impl Plugin for Composer {
             // Mounted in each provider's tab in Settings › Providers.
             .panel(MODELS_PANEL, "Models in the picker")
             .command("focus", "Focus composer", Some("cmd-l"))
-            .key("send", "Send (steers while Claude works)", &["enter"])
-            .key("queue", "Queue until Claude is done", &["cmd-enter"])
+            .key("send", "Send (steers during a turn)", &["enter"])
+            .key("queue", "Queue for the next turn", &["cmd-enter"])
             .key("newline", "New line", &["shift-enter", "alt-enter"])
             .key("next-mode", "Next permission mode", &["shift-tab"])
             .key("model-menu", "Choose model and effort…", &["alt-p"])
@@ -569,7 +569,7 @@ impl Plugin for Composer {
         }
         if view.surface == MODELS_PANEL {
             self.subscribe(None);
-            let provider = prop(view, "provider").unwrap_or_else(|| CLAUDE.to_owned());
+            let provider = prop(view, "provider").unwrap_or_default();
             return models_section(
                 &provider,
                 highlighted_setting(view).as_deref() == Some("models"),
@@ -1520,9 +1520,11 @@ fn completion_items(
             items
         }
         CompletionKind::Command => {
-            command_items(&host::slash_commands(cwd), query, "slash", "Commands")
+            command_items(&host::thread_commands(thread, false), query, "slash", "Commands")
         }
-        CompletionKind::Skill => command_items(&host::skills(cwd), query, "sparkle", "Skills"),
+        CompletionKind::Skill => {
+            command_items(&host::thread_commands(thread, true), query, "sparkle", "Skills")
+        }
     }
 }
 
@@ -1768,7 +1770,7 @@ fn thread_context(id: &str) -> Option<String> {
                 Some(line)
             }
             Item::Assistant((text, _)) if !text.trim().is_empty() => {
-                Some(format!("Claude: {}", text.trim()))
+                Some(format!("Assistant: {}", text.trim()))
             }
             Item::Tool(tool) => {
                 let summary = tool.summary.lines().next().unwrap_or_default();
@@ -1941,7 +1943,7 @@ impl Composer {
                         .on_click(action("send", thread))
                 })
                 .when(!has_content, |d| d.bg("surface-hover"))
-                .when(running, |d| d.tooltip("Send now: Claude reads it at its next step (⏎). ⌘⏎ queues it for after this turn."))
+                .when(running, |d| d.tooltip("Send now: the agent reads it at its next step (⏎). ⌘⏎ queues it for after this turn."))
                 .child(icon("arrow-up").size(16.).text_color(if has_content { "app-bg" } else { "text-faint" }))
         });
 
@@ -2510,14 +2512,14 @@ fn outbox(thread: &str, outgoing: &[Outgoing]) -> El {
             .child(div().flex_none().text_xs().text_color("text-faint").child(if queued {
                 "Queued for after this turn"
             } else {
-                "Claude reads this at its next step"
+                "The agent reads this at its next step"
             }))
             .when(queued, |d| {
                 let id = format!("{thread}:{}", o.id);
                 d.child(small(
                     "Send now",
                     action("unqueue", format!("{id}:send")),
-                    "Send it now; Claude reads it at its next step",
+                    "Send now for the agent to read at its next step",
                 ))
                 .child(small(
                     "Edit",
@@ -2553,7 +2555,7 @@ impl CacheStatus {
             (format!("Cache {}:{:02}", left / 60, left % 60), color)
         };
         let about = format!(
-            "Claude caches this conversation for {lifetime} after each request. Sending before it \
+            "This conversation stays cached for {lifetime} after each request. Sending before it \
              expires is cheaper and faster; after, the whole context is sent again at full price."
         );
         CacheStatus { label, color, about, expired: left == 0 }
@@ -2946,7 +2948,7 @@ fn settings_section(hl: Option<&str>) -> El {
         )
         .child(group("Model", "default-model", model_options, defaults.model.as_deref().unwrap_or_default()))
         .when(models.is_empty(), |d| {
-            d.child(text("Models show up here once Claude has listed them (it does when a thread opens).").text_xs().text_color("text-faint"))
+            d.child(text("No enabled provider has listed any models yet.").text_xs().text_color("text-faint"))
         })
         .child(group("Effort", "default-effort", effort_options, defaults.effort.as_deref().unwrap_or_default()))
         .child(group("Permission mode", "default-mode", mode_options, &mode_value))
@@ -3276,7 +3278,7 @@ fn load_known() -> Known {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|v| v.as_str().map(str::to_owned))
+                .filter_map(|v| v.as_str().map(models::saved_model_id))
                 .collect();
             (provider.clone(), ids)
         })
@@ -3329,13 +3331,9 @@ fn notify_switch(info: &ThreadInfo, title: String) {
 }
 
 fn notify_new_model(provider: &str, m: &ModelInfo, id: &str) {
-    let tab = if provider == CLAUDE {
-        "Claude".to_owned()
-    } else {
-        PROVIDERS
-            .with(|p| p.borrow().name(provider).map(str::to_owned))
-            .unwrap_or_else(|| provider.to_owned())
-    };
+    let tab = PROVIDERS
+        .with(|p| p.borrow().name(provider).map(str::to_owned))
+        .unwrap_or_else(|| provider.to_owned());
     let about = m.description.trim();
     let about = if about.is_empty() { String::new() } else { format!("{about}\n") };
     let spec = NotificationSpec {
@@ -3358,14 +3356,9 @@ fn provider_of(value: &str) -> String {
     plugin_provider(value).map_or_else(|| CLAUDE.to_owned(), |(id, _)| id)
 }
 
-/// The Settings section with a provider's models: Claude's in
-/// `hal.settings`, a provider plugin's its own `settings` panel.
+/// The Settings section contributed by a provider.
 fn settings_section_of(provider: &str) -> String {
-    if provider == CLAUDE {
-        "hal.settings/claude".to_owned()
-    } else {
-        format!("{provider}/settings")
-    }
+    format!("{provider}/settings")
 }
 
 const CLAUDE: &str = models::CLAUDE;
@@ -3382,7 +3375,9 @@ fn hidden_models() -> Vec<String> {
     json::Value::parse(&saved)
         .as_ref()
         .and_then(json::Value::as_array)
-        .map(|values| values.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .map(|values| {
+            values.iter().filter_map(|v| v.as_str().map(models::saved_model_id)).collect()
+        })
         .unwrap_or_default()
 }
 
@@ -3496,12 +3491,15 @@ fn offered_models(info: &ThreadInfo, models: &[ModelInfo]) -> Vec<ModelInfo> {
     if info.session_id.is_none() {
         return models.to_vec();
     }
-    let provider = host::thread_provider(&info.id).filter(|p| p != CLAUDE);
-    models
-        .iter()
-        .filter(|m| plugin_provider(&m.value).map(|(id, _)| id) == provider)
-        .cloned()
-        .collect()
+    let provider = host::thread_provider(&info.id);
+    PROVIDERS.with(|known| {
+        let known = known.borrow();
+        models
+            .iter()
+            .filter(|m| known.provider_id(&m.value) == provider.as_deref())
+            .cloned()
+            .collect()
+    })
 }
 
 /// A newly created thread can have a qualified model before its provider is set.
@@ -3511,7 +3509,7 @@ fn model_icon(info: &ThreadInfo) -> &'static str {
     {
         return icon;
     }
-    models::provider_icon(host::thread_provider(&info.id).as_deref().unwrap_or(CLAUDE))
+    models::provider_icon(host::thread_provider(&info.id).as_deref().unwrap_or_default())
 }
 
 /// The model a thread runs (see [`models::model_name`]).

@@ -1,7 +1,7 @@
 //! Which Claude Code config folder (`CLAUDE_CONFIG_DIR`) sessions run against,
 //! and carrying a thread's session over when that changes.
 //!
-//! The choice is saved in `<data>/settings.json`. With nothing chosen, the CLI
+//! The provider saves its choice in its plugin storage. With nothing chosen, the CLI
 //! inherits the app's environment: `$CLAUDE_CONFIG_DIR` if it was set when the
 //! app started, else `~/.claude`.
 //!
@@ -11,10 +11,7 @@
 //! when it resumes under a different one, [`prepare_resume`] copies the session
 //! across first. The old folder keeps its copy.
 
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 
@@ -35,9 +32,26 @@ pub fn default_dir() -> PathBuf {
     std::env::var_os(ENV).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(cli_default)
 }
 
-/// The folder chosen in settings, if any.
+/// Read the provider's persisted folder for transcript lookup, including when
+/// the plugin is unloaded. Transitional installs still have it in settings.
+fn active_dir() -> &'static std::sync::Mutex<Option<PathBuf>> {
+    static DIR: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let kv = crate::plugins::config::load_kv(crate::agent::CLAUDE);
+        let dir = match kv.get("config-dir") {
+            Some(s) => (!s.is_empty()).then(|| PathBuf::from(s)),
+            None => crate::settings::get(|s| s.claude_config_dir.clone()),
+        };
+        std::sync::Mutex::new(dir)
+    })
+}
+
 pub fn chosen() -> Option<PathBuf> {
-    crate::settings::get(|s| s.claude_config_dir.clone())
+    active_dir().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+pub fn set_active(dir: Option<PathBuf>) {
+    *active_dir().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = dir;
 }
 
 /// The folder new and resumed sessions use.
@@ -45,25 +59,9 @@ pub fn current() -> PathBuf {
     chosen().unwrap_or_else(default_dir)
 }
 
-/// Point a CLI invocation at the chosen folder. `~/.claude` is chosen by
-/// unsetting the variable rather than setting it: with the variable set, the
-/// CLI keeps its global config and login somewhere else.
-pub fn apply_env(cmd: &mut Command) {
-    match chosen() {
-        None => {}
-        Some(dir) if dir == cli_default() => {
-            cmd.env_remove(ENV);
-        }
-        Some(dir) => {
-            cmd.env(ENV, dir);
-        }
-    }
-}
-
 /// Choose a folder (`None` or an empty string: the default). `~` is expanded.
 /// The folder must exist: a new one has no login, and sessions can't log in.
-/// Returns whether the folder in use changed.
-pub fn set(dir: Option<&str>) -> Result<bool, String> {
+pub fn validate(dir: Option<&str>) -> Result<Option<PathBuf>, String> {
     let dir = match dir.map(str::trim).filter(|d| !d.is_empty()) {
         None => None,
         Some(raw) => {
@@ -84,9 +82,7 @@ pub fn set(dir: Option<&str>) -> Result<bool, String> {
             (path != default_dir()).then_some(path)
         }
     };
-    let before = current();
-    crate::settings::update(|s| s.claude_config_dir = dir)?;
-    Ok(current() != before)
+    Ok(dir)
 }
 
 fn expand(raw: &str) -> PathBuf {

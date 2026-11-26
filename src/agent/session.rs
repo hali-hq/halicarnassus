@@ -16,13 +16,8 @@ use super::{
 };
 use crate::claude::{ClaudeSession, SessionHandoff};
 
-/// The provider of threads that don't name one: Claude Code.
+/// The provider used by legacy snapshots with a Claude session and no provider id.
 pub const CLAUDE: &str = "hal.claude";
-
-/// The provider a thread's `provider` field means (`None`: Claude Code).
-pub fn provider_or_default(provider: Option<&str>) -> &str {
-    provider.unwrap_or(CLAUDE)
-}
 
 /// A model value as its provider knows it: without the `<provider>:` that
 /// qualifies other providers' models in the app (`hal.codex:gpt-5.5`).
@@ -33,8 +28,8 @@ pub fn bare_model<'a>(provider: &str, value: &'a str) -> &'a str {
 /// What a provider needs to start (or resume) a thread's agent.
 #[derive(Clone, Debug)]
 pub struct StartConfig {
-    /// The provider's id; `None` is Claude Code.
-    pub provider: Option<String>,
+    /// The provider plugin that runs the session.
+    pub provider: String,
     pub cwd: PathBuf,
     /// The model, qualified as the app shows it (see [`bare_model`]).
     pub model: Option<String>,
@@ -58,8 +53,6 @@ pub struct StartConfig {
     pub env: Vec<(String, String)>,
     /// What the agent gets of the app itself.
     pub hal: HalIntegration,
-    /// Run Claude Code through its plugin (`hal.claude`) rather than natively.
-    pub claude_plugin: bool,
 }
 
 /// The app's own tools for a thread's agent: the `hal` MCP server, the
@@ -78,7 +71,12 @@ impl StartConfig {
         let skills = crate::plugins::skill::plugin_dir();
         StartRequest {
             cwd: self.cwd.display().to_string(),
-            model: self.model.as_deref().map(|m| bare_model(provider, m).to_owned()),
+            model: self
+                .model
+                .as_deref()
+                .map(|m| bare_model(provider, m))
+                .filter(|m| *m != "default")
+                .map(str::to_owned),
             effort: self.effort.clone(),
             permission_mode: self.permission_mode,
             resume: self.resume.clone(),
@@ -92,7 +90,8 @@ impl StartConfig {
                 mcp: crate::plugins::skill::hal_mcp_server(&self.hal.thread),
                 rules: self.hal.rules.clone(),
                 skills_dir: skills.exists().then(|| skills.display().to_string()),
-                claude_settings: Some(crate::plugins::skill::session_settings(&self.hal.rules)),
+                claude_settings: (provider == CLAUDE)
+                    .then(|| crate::claude::integration::session_settings(&self.hal.rules)),
             },
         }
     }
@@ -118,17 +117,9 @@ enum Inner {
 impl AgentSession {
     /// Start the provider's agent; its events arrive on the receiver.
     pub fn start(config: &StartConfig) -> Result<(Self, UnboundedReceiver<AgentEvent>)> {
-        let (inner, events) = match provider_or_default(config.provider.as_deref()) {
-            CLAUDE if !config.claude_plugin => {
-                let (session, events) = ClaudeSession::spawn(config)?;
-                (Inner::Claude(session), events)
-            }
-            plugin => {
-                let (session, events) = PluginSession::start(plugin, &config.request(plugin))?;
-                (Inner::Plugin(session), events)
-            }
-        };
-        Ok((Self { inner }, events))
+        let (session, events) =
+            PluginSession::start(&config.provider, &config.request(&config.provider))?;
+        Ok((Self { inner: Inner::Plugin(session) }, events))
     }
 
     /// Take over an agent an earlier build of the app was running (after an
@@ -160,6 +151,14 @@ impl AgentSession {
         match &self.inner {
             Inner::Claude(session) => Some(session.pid()),
             Inner::Plugin(session) => session.pid(),
+        }
+    }
+
+    /// Session handle known to the current provider plugin.
+    pub fn plugin_id_for_request(&self) -> Option<&str> {
+        match &self.inner {
+            Inner::Plugin(p) => Some(p.id()),
+            Inner::Claude(_) => None,
         }
     }
 

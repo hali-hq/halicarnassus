@@ -286,8 +286,8 @@ impl Manager {
                     .pb(4.)
                     .child(
                         text(
-                            "Everything in this window is a plugin. Customize one and Claude edits its \
-                             source; the window updates when Claude publishes the changes, or \
+                            "Everything in this window is a plugin. Customize one and an agent edits its \
+                             source; the window updates when the agent publishes the changes, or \
                              when you load them here.",
                         )
                         .flex_1()
@@ -392,7 +392,7 @@ impl Manager {
                             .when(p.has_source, |d| {
                                 d.child(
                                     primary_button("Customize")
-                                        .tooltip("Open a Claude thread on this plugin's source")
+                                        .tooltip("Open a thread on this plugin's source")
                                         .on_click(action("customize", &p.id)),
                                 )
                             })
@@ -499,7 +499,7 @@ impl Manager {
                 text(
                     "The app's log has what it said about builds, loads, crashes and errors. Each \
                      plugin's Log button shows what it printed, with the app's lines about it. \
-                     Claude reads them with `hal log`.",
+                     The agent can read them with `hal log`.",
                 )
                 .text_xs()
                 .text_color("text-muted"),
@@ -590,7 +590,7 @@ impl Manager {
             .child(
                 text(
                     "Describe what you want. Halicarnassus scaffolds a plugin, opens it in a pane, \
-                     and opens a Claude thread that builds it. The pane updates each time Claude \
+                     and opens a thread that builds it. The pane updates each time the agent \
                      publishes a round of changes.",
                 )
                 .text_sm()
@@ -608,7 +608,7 @@ impl Manager {
             ))
             .child(
                 div().flex_row().child(div().flex_1()).child(
-                    primary_button("Create with Claude")
+                    primary_button("Create with agent")
                         .when(self.idea.trim().is_empty(), |d| d.opacity(0.5))
                         .on_click("create"),
                 ),
@@ -709,7 +709,7 @@ fn update_card(id: &str, update: &PluginUpdate) -> El {
         )
         .child(
             text(format!(
-                "{detail} Your copy keeps running until it's merged. Claude can finish the merge: it \
+                "{detail} Your copy keeps running until it's merged. An agent can finish the merge: it \
                  keeps your changes, adopts the new version's, and makes it build. A backup of your \
                  copy is kept."
             ))
@@ -730,7 +730,7 @@ fn update_card(id: &str, update: &PluginUpdate) -> El {
         })
         .child(
             div().flex_row().child(
-                primary_button("Merge with Claude").on_click(action("merge-update", id)),
+                primary_button("Merge with agent").on_click(action("merge-update", id)),
             ),
         )
 }

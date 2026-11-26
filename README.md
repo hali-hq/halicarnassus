@@ -1,19 +1,19 @@
 # Halicarnassus
 
-A native desktop harness for [Claude Code](https://claude.com/claude-code), built in Rust with
+A native desktop harness for coding agents, built in Rust with
 [GPUI](https://gpui.rs) (Zed's GPU-accelerated UI framework). Inspired by T3 Code.
 
 **Everything you see in the window is a plugin.** The layout, the sidebar, the conversation,
 the composer, the ⌘K palette and Settings are WebAssembly components that the app
 loads at runtime, rebuilds when you publish a change to their source, and hot-swaps into the
-open window with their state intact. Ask Claude to change any part of the UI — or build a new panel from an idea —
+open window with their state intact. Ask your agent to change any part of the UI — or build a new panel from an idea —
 and watch the window update while you keep working.
 
 ## How it fits together
 
 ```
 ┌──────────────────────── native host (Rust + GPUI) ────────────────────────┐
-│  Claude Code engine: sessions over stream-json, threads, permissions,     │
+│  Provider sessions, threads, permissions,                                 │
 │  persistence, file index · primitives: text editing (IME), selectable     │
 │  markdown, virtual lists, overlays · wasmtime + the plugin manager        │
 └──────────────▲──────────────────────────────────────────▲─────────────────┘
@@ -25,7 +25,7 @@ and watch the window update while you keep working.
 │  hal.conversation  header + transcript          (panels, Esc)             │
 │  hal.composer  input, @/ completion, pickers    (panel, ⌘L)               │
 │  hal.palette   ⌘K over every plugin's commands  (window, compact)         │
-│  hal.settings  ⌘, Settings: sections any plugin adds; Claude section      │
+│  hal.settings  ⌘, Settings: sections contributed by plugins               │
 │  hal.plugins   Settings → Plugins (customize, create) and Layout          │
 │  hal.files     file tree                        (panel, ⌘⇧E)              │
 │  hal.viewer    shows file: references, any size (panes, ctrl-G)           │
@@ -37,7 +37,7 @@ and watch the window update while you keep working.
 │  hal.codex     runs threads on OpenAI's Codex (`codex app-server`)        │
 │  hal.antigravity  runs threads on Google's Antigravity (`agy acp`)        │
 │  hal.local     runs threads on small models on this Mac (Ollama, …),      │
-│                handing real work to Claude                                │
+│                with a configurable hand-over model                        │
 │  hal.diagrams  ```mermaid / ```vega-lite blocks drawn natively wherever   │
 │                markdown shows them; expand to pan and zoom   (window)     │
 │  hal.idle-compact  /compact idle Claude threads before the cache expires  │
@@ -47,9 +47,9 @@ and watch the window update while you keep working.
 │  hal.import    import conversations: Claude Code, Claude Desktop, T3 Code │
 │  hal.git-history  commit graph, messages, files, diffs  (panes, ⌥⌘G)      │
 │  hal.menu-bar  the menu bar: File, Edit, View, Window, Help (set-menus)   │
-│  hal.about     About: version, build, Claude Code  (window, Settings)     │
-│  hal.mini-agent  ⌘⇧K: a small model answers about Hal  (window): local    │
-│                first, Claude for what it hands over                       │
+│  hal.about     About: version and build            (window, Settings)     │
+│  hal.mini-agent  ⌘⇧K: a model answers about Hal (window)                  │
+│                uses the selected model or a provider’s fast model         │
 │  …your own                                                                │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
@@ -106,7 +106,7 @@ and watch the window update while you keep working.
   as it moves, to preview where it lands; `host::drag_cards` draws one as a small window;
   `host::glide_nodes` makes nodes glide to where it moves them rather than jump).
 - **Publish, then hot reload**: saving a plugin's source changes nothing that runs, so
-  half-done edits neither load nor pop up errors. Publishing does: `hal build <id>` (what Claude
+  half-done edits neither load nor pop up errors. Publishing does: `hal build <id>` (what an agent
   runs after a round of edits; compiler errors go back to it), or **Load changes** on the
   plugin's card in Settings → Plugins, which marks plugins with unpublished changes. Either runs
   `cargo build --target wasm32-wasip2` (well under a second for a small change), then swaps the
@@ -123,7 +123,7 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
 ## Customizing from inside the app
 
 - **Just ask, in any thread.** Every Claude session gets a session-only Claude Code plugin
-  (`--plugin-dir <data>/claude-plugin`) with one skill, `halicarnassus:ui-plugins`. Until a
+  (`--plugin-dir <data>/agent-skills`) with one skill, `halicarnassus:ui-plugins`. Until a
   conversation turns to changing the app, only its one-line description is in context, so threads
   in your other projects don't pay for it. Ask "add a panel that shows today's cost" in any
   project and Claude loads the skill, which explains the SDK, the reload loop, and the `hal`
@@ -136,8 +136,8 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
   Claude thread just before its cache expires, off by default), **Providers › Codex** (off by
   default: turning it on adds Codex's models to the picker, and it says whether Codex was
   found), **Providers › Local models** (a model server on this Mac at any OpenAI-compatible
-  URL, Ollama's by default, and whether it answers; whether handing over to Claude asks first,
-  and on which Claude model). Each provider's tab also lists its models to tick or untick for the model picker
+  URL, Ollama's by default, and whether it answers; whether to ask before handing over,
+  and which model handles the hand-over). Each provider's tab also lists its models to tick or untick for the model picker
   (the composer's `models` panel, mounted there; unticked ones are kept in its `host::kv`).
   Claude's models are named by version ("Opus 5.5"). A model the app hasn't seen before
   raises a notification that stays until dismissed; clicking it opens that list.
@@ -153,24 +153,24 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
   source (and its worktree, if it's in one) and uncommitted changes. A banner warns when the
   built-ins come from anywhere but the main checkout's default branch, since fixes on `main`
   won't reach the app then.
-  **Customize** opens a Claude thread on that plugin's source. When running from this repo,
+  **Customize** opens a thread on that plugin's source. When running from this repo,
   built-in plugins are edited in place under `plugins/`; from the installed app they're first
   copied to your plugin folder, where your copy replaces the built-in.
 - **New plugin** takes a name and an idea, scaffolds a crate in
   the data folder's `plugins/`, opens its panel in a pane, and
-  starts a Claude thread that builds it.
+  starts a thread that builds it.
 - Any crate dropped into that folder (or a prebuilt `.wasm`) is picked up automatically.
 
 ### The `hal` command
 
 `hal` (next to the app's binary: `Halicarnassus.app/Contents/MacOS/hal`) drives the running app
-over a socket in its data folder. Claude uses it from the skill; it works from your terminal too.
+over a socket in its data folder. Agents use it through their tools; it works from your terminal too.
 
 ```
 hal whoami                         this instance: version, build, app path, data dir, host behind its source?
 hal restart                        restart in place on the current binary (keeps conversations running)
 hal query [--format json|csv] '<SELECT …>'  query saved conversation history for summaries and charts
-hal thread new|send|show|wait|list  start Claude threads in the app, message them, read their replies
+hal thread new|send|show|wait|list  start threads in the app, message them, read their replies
 hal status [id]                    plugins: state, source, which build (when, git commit, worktree), errors
 hal panels                         layouts, panels, and the kinds of reference plugins show
 hal new <name> [idea…]             scaffold a plugin (opened in a pane)
@@ -183,7 +183,7 @@ hal browser list|read|eval|screenshot  the app's web pages: list them, read thei
 hal views                          what's on screen, where, which view has focus; every workspace's panes
 hal commands / hal run <command>   list and run plugin commands
 hal screenshot <file.png>          capture the window (macOS asks for Screen Recording once)
-hal merge <id>                     hand a pending update to a new Claude thread
+hal merge <id>                     hand a pending update to a new thread
 hal reset <id>                     drop your copy of a built-in (moved to a backup folder)
 hal processes [id]                 processes plugins started (pid, pty/pipe, exit code)
 hal log [id] [-n …] [--follow]     the app's log, or a plugin's: what it printed and what the app said about it
@@ -202,9 +202,9 @@ that base, the new version is merged into your copy, three-way:
 
 - **Clean, and it builds** (checked in a scratch folder first): applied silently and hot-swapped.
 - **Conflicts, or it doesn't build:** your copy is left alone and keeps running. The Plugins panel
-  shows the update with **Merge with Claude**. That writes the merge into your copy (diff3
+  shows the update with **Merge with agent**. That writes the merge into your copy (diff3
   conflict markers included), backs up your version and the old built-in under
-  `<data>/plugin-backups/`, and opens a Claude thread to finish the merge and make it build.
+  `<data>/plugin-backups/`, and opens a thread to finish the merge and make it build.
 - **Your copy doesn't load at all** (say the plugin contract changed): the built-in runs in its
   place and the panel marks the plugin *paused*, until you fix the copy or **Reset** it.
 
@@ -284,18 +284,17 @@ and returns the node drawing it, stretched to fill its box with strokes and radi
   schedule, with its own model, mode, permission rules and optionally a new git worktree. Runs
   are unattended; you get a toast only when one fails, waits on you, or starts its reply with
   `ALERT:`. Runs missed while the app was closed or the Mac asleep run once when it's back.
-  Claude can manage them too (`hal call schedules …`, the `halicarnassus:schedules` skill)
+  Agents can manage them too (`hal call schedules …`, the `halicarnassus:schedules` skill)
 - Composer with `@` file mentions, `/` slash commands, image attachments (paste or drop),
   model / effort / permission-mode pickers and a context-window meter
-- **Previews**: click an image in a conversation (one you attached, or one Claude read) or in
+- **Previews**: click an image in a conversation (one you attached, or one the agent read) or in
   the composer to see it full size over the window; ← and → step through a message's images,
   Space or Esc closes. Video, audio, PDFs, SVG and HEIC play in WebKit inside the preview.
-  Any plugin opens one (`call_plugin("hal.preview", "show", paths)`), and so can Claude:
+  Any plugin opens one (`call_plugin("hal.preview", "show", paths)`), and so can an agent:
   `hal call preview show <path>…`
 - Threads persist in the data folder (`~/Library/Application Support/Halicarnassus`, or
-  `Halicarnassium` for a copy built from source) and resume their Claude Code
-  session (`--resume`). The host stores the project index, thread metadata and ordered transcript
-  items in `conversations.sqlite` using embedded Turso. The first launch imports `index.json`
+  `Halicarnassium` for a copy built from source) and resume through their provider. The host stores
+  the project index, thread metadata and ordered transcript items in `conversations.sqlite` using embedded Turso. The first launch imports `index.json`
   and every `threads/*.json` together, checks the reconstructed documents and retains the originals.
   It also saves the verified import as `conversations.imported.sqlite` before opening the UI.
   This recovery copy reflects the moment of migration. Later saves go to `conversations.sqlite`.
@@ -311,7 +310,7 @@ and returns the node drawing it, stretched to fill its box with strokes and radi
   lines about it (builds and compiler errors, loads, crashes, refused calls); the app's own lines
   (everything it used to print to stderr) make the app log. They're kept in memory while the app
   runs (2000 lines of the app's, 1000 of each plugin's, carried over a restart in place), so
-  Claude can read them with `hal log [id]` even when the app was opened from Finder. Settings ›
+  agents can read them with `hal log [id]` even when the app was opened from Finder. Settings ›
   Plugins shows them: **App log**, and a **Log** button on each plugin's card, in a pane that
   follows new lines (c copies, x clears the pane). Nothing is written to disk unless asked for:
   **Write them to disk** there, or `hal log --disk [minutes]` once you allow it on the card it
@@ -325,7 +324,7 @@ and returns the node drawing it, stretched to fill its box with strokes and radi
 - macOS with Xcode installed
 - Rust 1.100+ with the WebAssembly target (`rustup target add wasm32-wasip2`) to build the
   app from source; a bundled app can install its own toolchain (see above)
-- Claude Code CLI on `PATH` (or set `CLAUDE_BIN=/path/to/claude`)
+- A configured agent provider. For Claude Code, install its CLI on `PATH` or set `CLAUDE_BIN=/path/to/claude`.
 
 ## Run
 

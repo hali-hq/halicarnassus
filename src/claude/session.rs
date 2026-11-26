@@ -17,9 +17,7 @@
 use std::{
     fs::File,
     io::{BufRead, BufReader, Read as _, Write},
-    os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
+    os::fd::{AsRawFd as _, FromRawFd as _, RawFd},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -27,12 +25,13 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Result, anyhow};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use serde_json::{Value, json};
 
 use super::protocol;
-use crate::agent::{AgentCommand, AgentEvent, PermissionRequest, StartConfig};
+use crate::agent::{AgentCommand, AgentEvent, PermissionRequest};
+use crate::processes::{readable, set_cloexec};
 
 /// Request-id prefix of context-usage requests (to recognize their errors).
 pub const CONTEXT_USAGE_REQUEST: &str = "get_context_usage";
@@ -188,105 +187,7 @@ pub struct SessionHandoff {
 /// How often a paused-able reader checks in (the longest a pause waits).
 const READER_TICK_MS: i32 = 50;
 
-/// Makes the CLI write prompt cache entries that last an hour, not 5 minutes.
-const PROMPT_CACHE_1H_ENV: &str = "ENABLE_PROMPT_CACHING_1H";
-
 impl ClaudeSession {
-    /// Spawn the CLI and return the session plus the stream of parsed events.
-    pub fn spawn(config: &StartConfig) -> Result<(Self, UnboundedReceiver<AgentEvent>)> {
-        let bin = find_claude_binary().ok_or_else(|| {
-            anyhow!("Couldn't find the `claude` CLI. Install Claude Code or set CLAUDE_BIN.")
-        })?;
-
-        let mut cmd = Command::new(&bin);
-        cmd.args([
-            "-p",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-            // Stream subagent text/tool use (tagged with parent_tool_use_id).
-            "--forward-subagent-text",
-            // Route permission prompts to us as `can_use_tool` control requests.
-            "--permission-prompt-tool",
-            "stdio",
-            // Lets the user switch into Full access mid-session; it does not
-            // by itself bypass anything.
-            "--allow-dangerously-skip-permissions",
-            "--permission-mode",
-            protocol::mode_value(config.permission_mode),
-        ]);
-        // Echo each user message when the CLI reads it: a message sent mid-turn
-        // is read at the next step, or starts the next turn. `HAL_NO_REPLAY`
-        // (a test hook) starts sessions like builds before it did.
-        let replays = std::env::var_os("HAL_NO_REPLAY").is_none();
-        if replays {
-            cmd.arg("--replay-user-messages");
-        }
-        if let Some(model) = &config.model {
-            cmd.args(["--model", model]);
-        }
-        if let Some(effort) = &config.effort {
-            cmd.args(["--effort", effort]);
-        }
-        if let Some(session_id) = &config.resume {
-            cmd.args(["--resume", session_id]);
-            if config.fork_session {
-                cmd.arg("--fork-session");
-            }
-            // Cut there: what came after it stays in the original only.
-            if let Some(at) = &config.resume_at {
-                cmd.args(["--resume-session-at", at]);
-            }
-        }
-        if config.resume.is_none()
-            && let Some(name) = &config.worktree
-        {
-            cmd.args(["--worktree", name]);
-        }
-        if let Some(prompt) = &config.append_system_prompt {
-            cmd.args(["--append-system-prompt", prompt]);
-        }
-        // The app's skills, as a session-only Claude Code plugin.
-        let skills = crate::plugins::skill::plugin_dir();
-        if skills.exists() {
-            cmd.arg("--plugin-dir").arg(skills);
-        }
-        // The app's own `hal` commands that are safe to run unasked.
-        cmd.args(["--settings", &crate::plugins::skill::session_settings(&config.hal.rules)]);
-        // The `hal` tool, for this thread. It takes several values: `=` keeps
-        // it to this one.
-        cmd.arg(format!("--mcp-config={}", crate::plugins::skill::mcp_config(&config.hal.thread)));
-        super::config_dir::apply_env(&mut cmd);
-        // The setting decides either way, over whatever the app inherited.
-        if crate::settings::get(|s| s.prompt_cache_1h) {
-            cmd.env(PROMPT_CACHE_1H_ENV, "1");
-        } else {
-            cmd.env_remove(PROMPT_CACHE_1H_ENV);
-        }
-        cmd.envs(config.env.iter().map(|(k, v)| (k, v)));
-        cmd.current_dir(&config.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child =
-            cmd.spawn().with_context(|| format!("failed to start {}", bin.display()))?;
-        let stdin = File::from(OwnedFd::from(child.stdin.take().context("no stdin")?));
-        let stdout = File::from(OwnedFd::from(child.stdout.take().context("no stdout")?));
-        let stderr = File::from(OwnedFd::from(child.stderr.take().context("no stderr")?));
-        let pid = child.id() as i32;
-        // Tracked by pid from here on (see `ChildHandle`); dropping a `Child`
-        // neither kills nor waits.
-        drop(child);
-        let mut session = Self::start(pid, stdin, stdout, stderr, Vec::new(), 1);
-        session.0.replays_user_messages = replays;
-        session.0.control("initialize", json!({ "subtype": "initialize" }))?;
-        Ok(session)
-    }
-
     /// Take over a session an earlier build of the app was running (after an
     /// `exec`; see `crate::handoff`).
     pub fn adopt(handoff: &SessionHandoff) -> (Self, UnboundedReceiver<AgentEvent>) {
@@ -411,7 +312,7 @@ impl ClaudeSession {
                 self.control("stop_task", json!({ "subtype": "stop_task", "task_id": task_id }))
             }
             AgentCommand::SetModel { model } => {
-                self.control("set_model", json!({ "subtype": "set_model", "model": model }))
+                self.control("set_model", json!({ "subtype": "set_model", "model": crate::agent::session::bare_model(crate::agent::CLAUDE, &model) }))
             }
             AgentCommand::SetEffort { effort } => self.control(
                 "apply_flag_settings",
@@ -464,29 +365,6 @@ impl ClaudeSession {
 impl Drop for ClaudeSession {
     fn drop(&mut self) {
         self.child.kill();
-    }
-}
-
-/// Set or clear close-on-exec on a descriptor.
-pub fn set_cloexec(fd: RawFd, on: bool) {
-    // SAFETY: plain fcntl calls on a descriptor the caller owns.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFD);
-        if flags >= 0 {
-            let flags = if on { flags | libc::FD_CLOEXEC } else { flags & !libc::FD_CLOEXEC };
-            libc::fcntl(fd, libc::F_SETFD, flags);
-        }
-    }
-}
-
-/// Whether `fd` has something to read (or hit EOF/error) within `timeout_ms`.
-pub fn readable(fd: RawFd, timeout_ms: i32) -> std::io::Result<bool> {
-    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    // SAFETY: one valid pollfd.
-    match unsafe { libc::poll(&mut pfd, 1, timeout_ms) } {
-        -1 => Err(std::io::Error::last_os_error()),
-        0 => Ok(false),
-        _ => Ok(true),
     }
 }
 
@@ -596,248 +474,6 @@ fn spawn_stderr_reader(stderr: File, tx: UnboundedSender<AgentEvent>, ctl: Arc<R
             }
         })
         .expect("spawn stderr reader");
-}
-
-/// What the CLI reports during the `initialize` handshake.
-pub struct InitInfo {
-    pub models: Vec<crate::agent::ModelInfo>,
-    pub commands: Vec<crate::agent::CommandInfo>,
-    pub version: Option<String>,
-    /// The commands that are skills. Read with `reload_skills`, since only a
-    /// turn's `system/init` lists them otherwise; empty if the CLI didn't say.
-    pub skills: Vec<String>,
-}
-
-/// Start the CLI in `cwd` just long enough to read its `initialize` and
-/// `reload_skills` responses (models, slash commands, skills, version). No
-/// API request is made. Blocking.
-pub fn probe(cwd: &Path) -> Result<InitInfo> {
-    let bin = find_claude_binary().context("claude CLI not found")?;
-    let mut command = Command::new(bin);
-    super::config_dir::apply_env(&mut command);
-    let mut child = command
-        .args([
-            "-p",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-        ])
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut stdin = child.stdin.take().context("no stdin")?;
-    let stdout = child.stdout.take().context("no stdout")?;
-    for (id, subtype) in [("probe", "initialize"), ("probe-skills", "reload_skills")] {
-        let request = protocol::control_request(id, json!({ "subtype": subtype }));
-        writeln!(stdin, "{}", serde_json::to_string(&request)?)?;
-    }
-    stdin.flush()?;
-
-    // Read on a helper thread so a wedged CLI can't hang us forever.
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let event = match protocol::parse_line(&line) {
-                Some(event @ (AgentEvent::Initialized { .. } | AgentEvent::Skills { .. })) => event,
-                // A CLI without `reload_skills`: no skills, the rest is fine.
-                Some(AgentEvent::CommandFailed { command, .. }) if command == "probe-skills" => {
-                    AgentEvent::Skills { names: Vec::new() }
-                }
-                _ => continue,
-            };
-            if tx.send(event).is_err() {
-                return;
-            }
-        }
-    });
-    let mut init = None;
-    let mut skills = None;
-    let mut deadline = std::time::Instant::now() + PROBE_WAIT;
-    while init.is_none() || skills.is_none() {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        match rx.recv_timeout(left) {
-            Ok(AgentEvent::Initialized { models, commands, version }) => {
-                init = Some(InitInfo { models, commands, version, skills: Vec::new() });
-                // Skills are a bonus: once the rest is in, wait a moment more, not the lot.
-                deadline = deadline.min(std::time::Instant::now() + PROBE_SKILLS_WAIT);
-            }
-            Ok(AgentEvent::Skills { names }) => skills = Some(names),
-            Ok(_) => {}
-            Err(_) => break,
-        }
-    }
-    drop(stdin);
-    let _ = child.kill();
-    let _ = child.wait();
-    let mut info = init.context("timed out waiting for the CLI to initialize")?;
-    info.skills = skills.unwrap_or_default();
-    Ok(info)
-}
-
-/// How long `probe` waits for the CLI's `initialize` response.
-const PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
-/// How much longer `probe` waits for skills once `initialize` has answered.
-const PROBE_SKILLS_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// Model that names threads: small and quick, pinned exactly.
-const TITLE_MODEL: &str = "claude-haiku-5-5";
-
-const TITLE_PROMPT: &str = "You name chat threads. Reply with only a short title (2 to 6 words) \
-for the conversation that starts with the user's message below. No quotes, no trailing \
-punctuation, no preamble. Use the message's language. Don't answer or act on the message.";
-
-/// Ask a small model for a short title for a thread that opens with `message`.
-/// A one-shot `claude -p` with no tools, MCP servers or saved session. Blocking.
-pub fn suggest_title(message: &str) -> Result<String> {
-    let bin = find_claude_binary().context("claude CLI not found")?;
-    let mut command = Command::new(bin);
-    super::config_dir::apply_env(&mut command);
-    let mut child = command
-        .args([
-            "-p",
-            "--model",
-            TITLE_MODEL,
-            "--output-format",
-            "text",
-            "--tools",
-            "",
-            "--strict-mcp-config",
-            "--no-session-persistence",
-            "--system-prompt",
-            TITLE_PROMPT,
-        ])
-        // Out of the project, so its CLAUDE.md and settings don't come along.
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut stdin = child.stdin.take().context("no stdin")?;
-    let mut stdout = child.stdout.take().context("no stdout")?;
-    let excerpt: String = message.chars().take(2000).collect();
-    write!(stdin, "<message>\n{excerpt}\n</message>")?;
-    drop(stdin);
-
-    // Read on a helper thread so a wedged CLI can't hang us forever.
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut out = String::new();
-        let _ = stdout.read_to_string(&mut out);
-        let _ = tx.send(out);
-    });
-    let result = rx.recv_timeout(Duration::from_secs(60));
-    let _ = child.kill();
-    let status = child.wait()?;
-    let out = result.map_err(|_| anyhow!("timed out waiting for a title"))?;
-    if !status.success() {
-        return Err(anyhow!("claude exited with {status}"));
-    }
-    clean_title(&out).ok_or_else(|| anyhow!("empty title"))
-}
-
-/// First non-empty line, without wrapping quotes, a "Title:" label or a
-/// trailing full stop, capped at 60 characters.
-fn clean_title(raw: &str) -> Option<String> {
-    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let line = line.strip_prefix("Title:").unwrap_or(line).trim();
-    let line = line
-        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '*' | '“' | '”'))
-        .trim_end_matches('.')
-        .trim();
-    if line.is_empty() {
-        return None;
-    }
-    let mut title: String = line.chars().take(60).collect();
-    if line.chars().count() > 60 {
-        title.push('…');
-    }
-    Some(title)
-}
-
-/// Locate the CLI. GUI apps launched from Finder get a minimal PATH, so we
-/// also check the usual install locations.
-/// The environment the `hal.claude` plugin runs Claude Code with, which the
-/// native engine sets on its own command: where the CLI is (`CLAUDE_BIN`),
-/// the config folder and the prompt cache's lifetime. Variables to unset are
-/// listed in `HAL_UNSET` (comma-separated), since an environment can't say so.
-pub fn plugin_env() -> Vec<(String, String)> {
-    let mut env = Vec::new();
-    let mut unset = Vec::new();
-    if let Some(bin) = find_claude_binary() {
-        env.push(("CLAUDE_BIN".to_owned(), bin.display().to_string()));
-    }
-    match super::config_dir::chosen() {
-        None => {}
-        Some(dir) if dir == super::config_dir::cli_default() => unset.push(super::config_dir::ENV),
-        Some(dir) => env.push((super::config_dir::ENV.to_owned(), dir.display().to_string())),
-    }
-    if crate::settings::get(|s| s.prompt_cache_1h) {
-        env.push((PROMPT_CACHE_1H_ENV.to_owned(), "1".to_owned()));
-    } else {
-        unset.push(PROMPT_CACHE_1H_ENV);
-    }
-    env.push(("HAL_UNSET".to_owned(), unset.join(",")));
-    env
-}
-
-pub fn find_claude_binary() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("CLAUDE_BIN") {
-        return Some(PathBuf::from(path));
-    }
-    let on_path = std::env::var_os("PATH").into_iter().flat_map(|paths| {
-        std::env::split_paths(&paths).map(|dir| dir.join("claude")).collect::<Vec<_>>()
-    });
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let fallbacks = [
-        home.join(".local/bin/claude"),
-        home.join(".claude/local/claude"),
-        PathBuf::from("/opt/homebrew/bin/claude"),
-        PathBuf::from("/usr/local/bin/claude"),
-    ];
-    on_path.chain(fallbacks).find(|p| is_executable(p))
-}
-
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.metadata().map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
-}
-
-/// When launched from Finder/Dock we inherit launchd's bare PATH, which means
-/// Claude's Bash tool can't find git, node, etc. Borrow the login shell's PATH.
-pub fn inherit_login_shell_path() {
-    if std::env::var_os("TERM").is_some() {
-        return; // Started from a terminal; environment is already right.
-    }
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    if let Ok(output) = Command::new(shell)
-        .args(["-l", "-c", "printf %s \"$PATH\""])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        && output.status.success()
-        && let Ok(path) = String::from_utf8(output.stdout)
-        && !path.trim().is_empty()
-    {
-        // SAFETY: called once at startup before any other threads exist.
-        unsafe { std::env::set_var("PATH", path.trim()) };
-    }
-}
-
-#[cfg(test)]
-mod title_tests {
-    use super::clean_title;
-
-    #[test]
-    fn cleans_model_output() {
-        assert_eq!(clean_title("\n\"Fix the sidebar.\"\n").as_deref(), Some("Fix the sidebar"));
-        assert_eq!(clean_title("Title: Haiku thread names").as_deref(), Some("Haiku thread names"));
-        assert_eq!(clean_title("  \n \n"), None);
-        assert_eq!(clean_title(&"a".repeat(70)).map(|t| t.chars().count()), Some(61));
-    }
 }
 
 #[cfg(test)]

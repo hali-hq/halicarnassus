@@ -25,6 +25,9 @@ pub struct Settings {
     /// never.
     #[serde(default = "idle_session_minutes")]
     pub idle_session_minutes: u32,
+    /// Shared selection for the mini-agent and background completions. None follows the thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mini_agent_model: Option<String>,
     /// What new threads start with. `None`: carried over, i.e. the model and
     /// effort of the thread you're in and the mode you picked last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,6 +102,7 @@ impl Default for Settings {
             claude_config_dir: None,
             prompt_cache_1h: true,
             idle_session_minutes: idle_session_minutes(),
+            mini_agent_model: None,
             new_thread_model: None,
             new_thread_effort: None,
             new_thread_mode: None,

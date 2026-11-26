@@ -27,9 +27,8 @@ pub const HELP: &str = "\
   hal thread new [options] <prompt…>  start a thread in the background and send it the prompt;
                                     prints its id. Options: --cwd <dir> (default: here),
                                     --worktree <name> (in a new git worktree of that repository,
-                                    <main checkout>/.claude/worktrees/<name>, which Claude Code
-                                    makes on branch worktree-<name> from the main checkout's
-                                    HEAD; the thread stays in the main checkout's project),
+                                    <main checkout>/.hal/worktrees/<name>, on branch <name>;
+                                    the thread stays in the main checkout's project),
                                     --model <m>, --effort <e>, --mode auto|ask|edits|plan|full,
                                     --title <t>, --instructions <text> or --instructions-file
                                     <path> (added to its system prompt), --allow/--deny/--ask
@@ -236,7 +235,7 @@ pub async fn run(
                 };
                 // The model's own levels, as the picker offers them; these when
                 // the catalog doesn't know the model.
-                let levels = crate::thread::effort_levels(thread.read(cx).model.as_deref(), cx)
+                let levels = crate::thread::effort_levels(thread.read(cx).model.as_deref())
                     .unwrap_or_else(|| {
                         ["low", "medium", "high", "xhigh", "max"].map(str::to_owned).to_vec()
                     });

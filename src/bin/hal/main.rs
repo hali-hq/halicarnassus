@@ -1,5 +1,5 @@
 //! `hal`: drive the running Halicarnassus app from a terminal, or from a
-//! Claude thread inside it (the `halicarnassus:ui-plugins` skill teaches it).
+//! thread inside it (the `halicarnassus:ui-plugins` skill teaches it).
 //!
 //! It's a thin client: it sends its arguments to the app's socket and prints
 //! the reply. `hal help` lists the commands. One thing it does itself: when
@@ -7,7 +7,7 @@
 //! `--wait`), it reconnects and waits again.
 //!
 //! `hal mcp` serves the same commands as one MCP tool (see [`mcp`]), which
-//! the app gives every thread's Claude session.
+//! providers can make available to a thread.
 
 mod hal_tool_hook;
 #[path = "../../locations.rs"]
@@ -246,7 +246,7 @@ fn exchange(socket: &Path, args: &[String], tool: bool) -> Exchange {
         }
     };
     let cwd = std::env::current_dir().unwrap_or_default();
-    // Set in each thread's Claude session, so plugins know who's calling.
+    // Set in each thread's agent session, so plugins know who's calling.
     let thread = std::env::var("HAL_THREAD").ok();
     // `resume`: tell us when a wait starts, so we can pick it back up.
     let mut request =

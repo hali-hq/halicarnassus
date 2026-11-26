@@ -116,7 +116,7 @@ struct TaskManager {
 enum Target {
     /// Part of the app's own figures: nothing to do.
     None,
-    /// A thread's Claude session: open the thread; end its process.
+    /// A thread's agent session: open the thread; end its process.
     Thread {
         id: String,
         pid: u32,
@@ -179,7 +179,7 @@ struct Row {
 impl Plugin for TaskManager {
     fn manifest(&self) -> Manifest {
         let mut m = manifest(ID, "Task Manager")
-            .description("Memory and CPU of the app, its plugins, and every thread's Claude session and process")
+            .description("Memory and CPU of the app, its plugins, and every thread's agent session and process")
             .panel(PANEL, "Task Manager")
             .command("open", "Task Manager", None)
             .capability("process");
@@ -560,7 +560,7 @@ impl TaskManager {
                 .unwrap_or_default();
             let pane = self.panes.get_or_default(view);
             pane.status = Some(format!(
-                "Ending “{}” stops its Claude session and any turn in progress. Press {} again to end it.",
+                "Ending “{}” stops its agent session and any turn in progress. Press {} again to end it.",
                 row.node.label,
                 util::pretty_keys(&key)
             ));
@@ -702,7 +702,7 @@ impl TaskManager {
             let n = &row.node;
             let mut label = format!("{}{}", "  ".repeat(row.depth), n.label);
             if matches!(n.target, Target::Thread { .. }) {
-                label.push_str(" (Claude session)");
+                label.push_str(" (agent session)");
             } else if !n.detail.is_empty() {
                 let _ = write!(label, " ({})", n.detail);
             }
@@ -752,7 +752,7 @@ fn row(row: &Row, selected: bool, wide: bool) -> El {
         match &node.target {
             Target::Thread { .. } => d
                 .child(button("message", "Open the thread", "open"))
-                .child(button("stop", "End its Claude session", "end")),
+                .child(button("stop", "End its agent session", "end")),
             Target::Process(_) => d.child(button("x", "End process", "end")),
             Target::Plugin(_) => d.child(button("refresh", "Reload plugin", "reload")),
             Target::None => d,
@@ -869,7 +869,7 @@ fn tree(
                 title.unwrap_or_else(|| "New thread".into()),
                 "message",
             );
-            g.tooltip = "A thread's Claude session, and what it runs".into();
+            g.tooltip = "A thread's agent session, and what it runs".into();
             g.target = Target::Thread { id: thread.clone(), pid: root.pid };
             g
         } else if let Some((plugin, id)) = &root.plugin_process {

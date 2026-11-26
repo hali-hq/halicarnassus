@@ -1,4 +1,4 @@
-//! A conversation thread: the transcript model plus its Claude Code process.
+//! A conversation thread: its transcript, provider and live session.
 //!
 //! The transcript is an append-only list of items. Streaming deltas mutate the
 //! last few items in place; `dirty_from` records the lowest index touched since
@@ -11,7 +11,7 @@ use std::{
 };
 
 use futures::StreamExt;
-use gpui::{App, AppContext as _, Context, EventEmitter, Global, SharedString, Task};
+use gpui::{App, AppContext as _, Context, EventEmitter, SharedString, Task};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -19,13 +19,12 @@ use crate::{
     agent::plugins::PluginHandoff,
     agent::{
         self, AgentCommand, AgentEvent, AgentSession, BlockKind, ContentBlock, ContextUsage, Delta,
-        HalIntegration, Handoff, ModelInfo, PermissionMode, PermissionRequest, StartConfig,
-        TurnResult,
+        HalIntegration, Handoff, PermissionMode, PermissionRequest, StartConfig, TurnResult,
         protocol::{self, ModelUsage},
     },
     attachments::{self, Attachment},
     background::{Scheduled, Tasks},
-    claude::{SessionHandoff, config_dir, session},
+    claude::{SessionHandoff, config_dir},
     git,
     import::ImportOrigin,
     project,
@@ -33,84 +32,19 @@ use crate::{
     tokens::TokenLog,
 };
 
-/// Models reported by the CLI, shared app-wide. Saved in the data folder
-/// whenever the CLI reports them, and loaded at launch, so the model picker
-/// works before any Claude Code process has answered.
-#[derive(Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ModelCatalog {
-    pub models: Vec<ModelInfo>,
-    pub cli_version: Option<String>,
-}
-
-impl Global for ModelCatalog {}
-
-impl ModelCatalog {
-    fn file() -> PathBuf {
-        store::data_dir().join("models.json")
-    }
-
-    /// What the CLI just reported: the catalog from now on, and saved for
-    /// the next launch. An empty list changes nothing.
-    pub fn update(models: Vec<ModelInfo>, cli_version: Option<String>, cx: &mut App) {
-        if models.is_empty() {
-            return;
-        }
-        let catalog = ModelCatalog { models, cli_version };
-        // Every session start reports them; usually nothing changed.
-        if cx.try_global::<ModelCatalog>() == Some(&catalog) {
-            return;
-        }
-        let saved = serde_json::to_vec(&catalog)
-            .map_err(anyhow::Error::from)
-            .and_then(|bytes| store::write_atomic(&Self::file(), &bytes));
-        if let Err(err) = saved {
-            log!("[models] couldn't save the model list: {err:#}");
-        }
-        cx.set_global(catalog);
-    }
-
-    /// Ask the CLI for the list in `cwd` (no API request), for when there's
-    /// no project to probe: a first run, whose onboarding lists the models
-    /// to show. A project's probe (`project::ensure`) does this otherwise.
-    pub fn probe(cwd: PathBuf, cx: &mut App) {
-        let task = cx.background_spawn(async move { crate::claude::session::probe(&cwd) });
-        cx.spawn(async move |cx| match task.await {
-            Ok(init) => cx.update(|cx| Self::update(init.models, init.version, cx)),
-            Err(err) => log!("[models] couldn't ask Claude Code for its models: {err:#}"),
-        })
-        .detach();
-    }
-
-    /// The list saved by an earlier run, until the CLI reports a fresh one.
-    pub fn load_saved(cx: &mut App) {
-        let Ok(bytes) = std::fs::read(Self::file()) else { return };
-        match serde_json::from_slice::<ModelCatalog>(&bytes) {
-            Ok(catalog) if !catalog.models.is_empty() => cx.set_global(catalog),
-            Ok(_) => {}
-            Err(err) => log!("[models] ignoring an unreadable models.json: {err}"),
-        }
-    }
-}
-
-pub fn model_label(value: Option<&str>, cx: &App) -> SharedString {
+pub fn model_label(value: Option<&str>) -> SharedString {
     let Some(value) = value else {
         return "Default model".into();
     };
-    find_model(value, cx).map(|m| m.display_name.into()).unwrap_or_else(|| value.to_owned().into())
-}
-
-/// A model by its value: Claude Code's, or a provider plugin's (qualified).
-fn find_model(value: &str, cx: &App) -> Option<ModelInfo> {
-    cx.try_global::<ModelCatalog>()
-        .and_then(|c| c.models.iter().find(|m| m.value == value).cloned())
-        .or_else(|| agent::plugins::model(value))
+    agent::plugins::model(value)
+        .map(|m| m.display_name.into())
+        .unwrap_or_else(|| value.to_owned().into())
 }
 
 /// Effort levels the given model accepts, per the CLI's model list.
 /// `None` means the catalog hasn't loaded or doesn't know the model.
-pub fn effort_levels(model: Option<&str>, cx: &App) -> Option<Vec<String>> {
-    find_model(model.unwrap_or("default"), cx).map(|m| m.effort_levels)
+pub fn effort_levels(model: Option<&str>) -> Option<Vec<String>> {
+    agent::plugins::model(model?).map(|m| m.effort_levels)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -417,7 +351,7 @@ pub enum ThreadParent {
 }
 
 /// A thread's own permission rules, in Claude Code's settings syntax, on top
-/// of the user's settings (see [`crate::plugins::skill::session_settings`]).
+/// of the user's settings (see [`crate::claude::integration::session_settings`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionRules {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -447,6 +381,8 @@ pub struct Thread {
     /// Stable id; also the file name it's saved under.
     pub id: String,
     pub title: Option<SharedString>,
+    /// Some providers can suggest a title only after their first turn.
+    pending_title: Option<PendingTitle>,
     pub cwd: PathBuf,
     /// Where the session is working now, if not `cwd`: Claude can move
     /// (`cd`, a worktree), and the transcript says where to.
@@ -474,12 +410,10 @@ pub struct Thread {
     /// The Claude config folder the session's transcript was last brought
     /// into, for the process [`Thread::start_session`] starts next.
     resume_prepared: Option<PathBuf>,
-    /// The worktree Claude Code makes when the thread's first session starts
-    /// (`--worktree`; see [`Thread::make_worktree`]). The session stays based
-    /// in `cwd`, goes back into the worktree when resumed, and can leave it,
-    /// so this is only needed until the session has started.
+    /// A saved request from older versions for Claude to create a worktree
+    /// at session startup. New worktrees are created by the host.
     worktree: Option<String>,
-    /// The agent provider running it; `None`: Claude Code (`agent::CLAUDE`).
+    /// Its provider. A fresh thread can await selection while plugins load.
     /// Fixed once it has a session.
     pub provider: Option<String>,
     /// Selected model alias; `None` means the CLI default.
@@ -619,12 +553,22 @@ pub struct ImportedThread {
     pub items: Vec<ItemKind>,
 }
 
+/// A provider needs a completed turn before it can name the thread.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingTitle {
+    model: agent::utility::Model,
+    excerpt: String,
+    placeholder: Option<String>,
+}
+
 /// A thread's live process and mid-turn state, handed from one build of the
 /// app to the next across an `exec` (see `crate::handoff`). The transcript
 /// itself goes through the normal save.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ThreadHandoff {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_title: Option<PendingTitle>,
     /// A Claude Code session the app runs itself.
     #[serde(default)]
     pub session: Option<SessionHandoff>,
@@ -715,10 +659,31 @@ impl Thread {
         effort: Option<String>,
         mode: PermissionMode,
     ) -> Self {
+        Self::with_provider(cwd, model, effort, mode, None)
+    }
+
+    /// A saved or imported provider is authoritative, including while plugins
+    /// are loading. Older Claude models can contain colons (Bedrock ids).
+    fn with_provider(
+        cwd: PathBuf,
+        model: Option<String>,
+        effort: Option<String>,
+        mode: PermissionMode,
+        provider: Option<String>,
+    ) -> Self {
+        let model = model.map(|value| match provider.as_deref() {
+            Some(id) if !value.strip_prefix(id).is_some_and(|rest| rest.starts_with(':')) => {
+                format!("{id}:{value}")
+            }
+            Some(_) => value,
+            None => agent::plugins::qualify_model(value),
+        });
+        let provider = provider.or_else(|| model.as_deref().and_then(agent::plugins::provider_of));
         let now = store::now_unix();
         Thread {
             id: uuid::Uuid::new_v4().to_string(),
             title: None,
+            pending_title: None,
             checkout: git::checkout(&cwd),
             cwd,
             work_dir: None,
@@ -729,7 +694,7 @@ impl Thread {
             resume_pending: None,
             resume_prepared: None,
             worktree: None,
-            provider: None,
+            provider,
             model,
             effort,
             mode,
@@ -790,14 +755,33 @@ impl Thread {
         }
     }
 
+    /// A thread created before providers loaded follows the new-thread default
+    /// until a model is selected or its first turn pins the provider.
+    pub fn effective_model(&self, cx: &App) -> Option<String> {
+        match (&self.model, &self.provider) {
+            (None, None) => agent::plugins::default_model(cx),
+            (model, _) => model.clone(),
+        }
+    }
+
+    pub fn effective_provider(&self, cx: &App) -> Option<String> {
+        self.provider
+            .clone()
+            .or_else(|| self.effective_model(cx).as_deref().and_then(agent::plugins::provider_of))
+    }
+
     /// A thread made from a conversation imported from another app (see
     /// `crate::import`): its transcript as given, and the session it
     /// continues, which its first message forks so the original is left
     /// alone.
     pub fn imported(setup: ImportedThread) -> Self {
-        let mut thread = Thread::new(setup.cwd, setup.model, setup.effort, setup.mode);
+        let provider = setup
+            .provider
+            .or_else(|| setup.model.as_deref().and_then(agent::plugins::provider_of))
+            .or_else(|| Some(agent::CLAUDE.into()));
+        let mut thread =
+            Self::with_provider(setup.cwd, setup.model, setup.effort, setup.mode, provider);
         thread.title = setup.title.map(Into::into);
-        thread.provider = setup.provider;
         thread.fork_pending = setup.session.is_some();
         thread.session_id = setup.session;
         thread.claude_config_dir = setup.claude_config_dir;
@@ -840,9 +824,21 @@ impl Thread {
             .worktree_pending
             .take()
             .map(|before| std::mem::replace(&mut snapshot.cwd, before));
-        let mut thread = Thread::new(snapshot.cwd, snapshot.model, snapshot.effort, snapshot.mode);
+        let provider = snapshot
+            .provider
+            .or_else(|| snapshot.model.as_deref().and_then(agent::plugins::provider_of))
+            .or_else(|| {
+                (snapshot.session_id.is_some() || snapshot.worktree.is_some())
+                    .then(|| agent::CLAUDE.into())
+            });
+        let mut thread = Self::with_provider(
+            snapshot.cwd,
+            snapshot.model,
+            snapshot.effort,
+            snapshot.mode,
+            provider,
+        );
         thread.id = snapshot.id;
-        thread.provider = snapshot.provider;
         thread.title = snapshot.title.map(Into::into);
         thread.session_id = snapshot.session_id;
         thread.total_cost = snapshot.total_cost;
@@ -994,6 +990,10 @@ impl Thread {
     /// folder's projects, then its last 128 KB) runs in the background; a
     /// newer call replaces one still running.
     pub fn refresh_location(&mut self, cx: &mut Context<Self>) {
+        if self.provider.as_deref() != Some(agent::CLAUDE) {
+            self.update_checkout(false, cx);
+            return;
+        }
         let session = self.session_id.clone();
         let known = self.transcript.clone();
         let config = self.claude_config_dir.clone();
@@ -1061,7 +1061,7 @@ impl Thread {
     /// message starts in the new folder (after the current turn, if one is
     /// running). The session itself carries over (see `start_session`).
     pub fn claude_config_changed(&mut self) {
-        if self.session.is_none() || self.provider.is_some() {
+        if self.session.is_none() || self.provider.as_deref() != Some(agent::CLAUDE) {
             return;
         }
         if self.is_running() {
@@ -1268,26 +1268,51 @@ impl Thread {
     /// unless the title has changed in the meantime. On failure the
     /// placeholder stays. A worktree waiting for its name gets it then
     /// (see [`Thread::move_to_titled_worktree`]).
-    fn name_with_haiku(&mut self, text: String, cx: &mut Context<Self>) {
+    fn suggest_title(&mut self, text: String, cx: &mut Context<Self>) {
+        let provider = self.effective_provider(cx);
+        let choice = crate::settings::get(|s| s.mini_agent_model.clone());
+        let model = agent::utility::select(choice.as_deref(), provider.as_deref(), cx);
+        match model {
+            Some(model) if model.utility == Some(protocol::Utility::Standalone) => {
+                self.request_title(model, text, None, cx)
+            }
+            model => {
+                self.name_worktree(&git::name_from(&text), cx);
+                if let Some(model) = model
+                    && model.utility == Some(protocol::Utility::AfterTurn)
+                    && Some(&model.provider) == provider.as_ref()
+                {
+                    self.pending_title = Some(PendingTitle {
+                        model,
+                        excerpt: text.chars().take(2000).collect(),
+                        placeholder: self.title.as_ref().map(ToString::to_string),
+                    });
+                }
+            }
+        }
+    }
+
+    fn request_title(
+        &mut self,
+        model: agent::utility::Model,
+        text: String,
+        source: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let placeholder = self.title.clone();
-        let task = cx.background_spawn({
-            let text = text.clone();
-            async move { session::suggest_title(&text) }
-        });
+        let task = agent::utility::title(model, &text, source, cx);
         cx.spawn(async move |this, cx| {
             let title = task.await;
             let _ = this.update(cx, |thread, cx| {
-                match title {
-                    Ok(title) if thread.title == placeholder => {
-                        thread.title = Some(title.into());
-                        thread.persist_dirty = true;
-                        cx.emit(ThreadEvent::MetadataChanged);
-                        cx.notify();
-                    }
-                    Ok(_) => {}
-                    Err(err) => log!("thread title: {err:#}"),
+                if let Some(title) = title
+                    && thread.title == placeholder
+                {
+                    thread.title = Some(title.into());
+                    thread.persist_dirty = true;
+                    cx.emit(ThreadEvent::MetadataChanged);
+                    cx.notify();
                 }
-                // After the title: Haiku's, or the user's if they renamed it
+                // After the title: the model's, or the user's if they renamed it
                 // meanwhile. Still the placeholder (no title came): after the
                 // message's first words.
                 let name = thread
@@ -1351,7 +1376,7 @@ impl Thread {
             let title = if text.is_empty() { "Image" } else { &text };
             self.title = Some(make_title(title).into());
             if !text.is_empty() {
-                self.name_with_haiku(text.clone(), cx);
+                self.suggest_title(text.clone(), cx);
             }
         }
         self.quiet_turn = envelope.quiet;
@@ -1493,7 +1518,8 @@ impl Thread {
     /// The Claude session a new process would resume, if its transcript
     /// hasn't been brought into the current config folder for it yet.
     fn resume_to_prepare(&self) -> Option<String> {
-        let session_id = self.session_id.as_ref().filter(|_| self.provider.is_none())?;
+        let session_id =
+            self.session_id.as_ref().filter(|_| self.provider.as_deref() == Some(agent::CLAUDE))?;
         let current = config_dir::current();
         (self.resume_prepared.as_ref() != Some(&current)).then(|| session_id.clone())
     }
@@ -1568,7 +1594,7 @@ impl Thread {
         if to == self.cwd {
             return Err(format!("It's in {} already.", self.cwd.display()));
         }
-        if self.provider.is_some() && self.has_started() {
+        if self.provider.as_deref() != Some(agent::CLAUDE) && self.has_started() {
             return Err("Only Claude Code threads can move once they've started.".to_owned());
         }
         if !self.is_idle(store::now_unix()) {
@@ -1621,7 +1647,7 @@ impl Thread {
     }
 
     /// Before its first message, have the thread work in a new git worktree
-    /// of its repository, `<main checkout>/.claude/worktrees/<name>` (see
+    /// of its repository, `<main checkout>/.hal/worktrees/<name>` (see
     /// [`Thread::make_worktree`] for who makes it). Returns its folder.
     pub fn move_to_new_worktree(
         &mut self,
@@ -1642,7 +1668,7 @@ impl Thread {
     /// [`Thread::move_to_new_worktree`] for a thread about to send `text`,
     /// its first message, under a name made from the thread's title, kept
     /// clear of existing branches and folders. Its title comes first: a small
-    /// model writes it from `text` (see [`Thread::name_with_haiku`]), which
+    /// model writes it from `text` (see [`Thread::suggest_title`]), which
     /// takes a few seconds, while `text` waits in the outbox as it would for
     /// git. If no title comes in [`WORKTREE_TITLE_WAIT`], the worktree is
     /// named after the first words of `text` instead.
@@ -1670,7 +1696,10 @@ impl Thread {
         }
         // The placeholder `send` would give it; the title replaces it.
         self.title = Some(make_title(text).into());
-        self.name_with_haiku(text.to_owned(), cx);
+        self.suggest_title(text.to_owned(), cx);
+        if self.worktree_naming.is_none() {
+            return Ok(());
+        }
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(WORKTREE_TITLE_WAIT).await;
             let _ = this.update(cx, |thread, cx| thread.name_worktree(&fallback, cx));
@@ -1707,20 +1736,12 @@ impl Thread {
 
     /// Work in a new worktree `name` of `main` (the name is checked already).
     ///
-    /// Claude Code makes it itself as its session starts (`--worktree`), on
-    /// branch `worktree-<name>`: the thread stays in its folder, so the
-    /// session can leave the worktree again, and still finds its way back
-    /// after the worktree is removed. Messages that waited go out now.
-    ///
-    /// Other agents don't make worktrees: git makes it in the background, on
+    /// Git makes it in the background on
     /// branch `name` (an existing branch of that name is checked out), and
     /// the thread moves into it. Messages sent meanwhile wait in the outbox
     /// and go out once git is done. If git fails, the thread goes back to
     /// its folder, says why, and keeps them queued.
     fn make_worktree(&mut self, main: PathBuf, name: String, cx: &mut Context<Self>) {
-        if self.agent_makes_worktrees() {
-            return self.claude_worktree(main, name, cx);
-        }
         let path = git::worktree_path(&main, &name);
         // Already set while the name was coming.
         if self.worktree_pending.is_none() {
@@ -1742,33 +1763,6 @@ impl Thread {
             let _ = this.update(cx, |thread, cx| thread.worktree_made(made, cx));
         })
         .detach();
-        cx.emit(ThreadEvent::MetadataChanged);
-        cx.notify();
-    }
-
-    /// Whether the thread's agent makes its worktree itself: Claude Code,
-    /// which the thread's first session will run unless its model is a
-    /// provider plugin's (see [`Thread::start_session`]).
-    fn agent_makes_worktrees(&self) -> bool {
-        match &self.provider {
-            Some(_) => false,
-            None => {
-                !self.has_started()
-                    && self.model.as_deref().and_then(agent::plugins::provider_of).is_none()
-            }
-        }
-    }
-
-    /// [`Thread::make_worktree`] for Claude Code, which makes it.
-    fn claude_worktree(&mut self, main: PathBuf, name: String, cx: &mut Context<Self>) {
-        self.worktree_pending = None;
-        // What it will be, so the branch shows before the session starts.
-        self.checkout = Some(claude_worktree_checkout(main.clone(), &name));
-        self.worktree = Some(name);
-        self.persist_dirty = true;
-        // Kept out of `git status` in the main checkout, as the app's own are.
-        cx.background_spawn(async move { git::exclude_worktrees(&main) }).detach();
-        self.send_waiting(cx);
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
     }
@@ -1958,6 +1952,9 @@ impl Thread {
     }
 
     pub fn set_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
+        let model = model
+            .map(agent::plugins::qualify_model)
+            .or_else(|| self.provider.as_ref().map(|id| format!("{id}:default")));
         if self.model == model {
             return;
         }
@@ -1990,7 +1987,7 @@ impl Thread {
         self.refresh_context();
         // Drop an effort level the new model doesn't accept.
         if let Some(effort) = &self.effort
-            && let Some(levels) = effort_levels(self.model.as_deref(), cx)
+            && let Some(levels) = effort_levels(self.model.as_deref())
             && !levels.contains(effort)
         {
             self.set_effort(None, cx);
@@ -2168,11 +2165,22 @@ impl Thread {
     }
 
     fn start_session(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
-        if !self.has_started() {
-            // Made with a model already picked (new-thread defaults, a plugin).
+        if self.provider.is_none() && self.model.is_none() {
+            self.model = self.effective_model(cx);
             self.provider = self.model.as_deref().and_then(agent::plugins::provider_of);
+        }
+        let provider = self.effective_provider(cx).ok_or_else(|| {
+            anyhow::anyhow!("Enable an available agent provider before sending a message.")
+        })?;
+        anyhow::ensure!(
+            agent::plugins::available(&provider, cx),
+            "The {} provider is unavailable or disabled.",
+            agent::plugins::name(Some(&provider))
+        );
+        if !self.has_started() {
+            self.provider = Some(provider.clone());
             // Named for Claude Code, which makes it, before a model change.
-            if self.provider.is_some()
+            if self.provider.as_deref() != Some(agent::CLAUDE)
                 && let Some(name) = self.worktree.take()
             {
                 self.persist_dirty = true;
@@ -2183,18 +2191,10 @@ impl Thread {
                 );
             }
         }
-        let claude_dir = config_dir::current();
-        let claude = self.provider.is_none();
-        // Brought over for this process (see `Thread::prepare_resume`); the
-        // next one checks again.
+        let claude_dir = (provider == agent::CLAUDE).then(config_dir::current);
         self.resume_prepared = None;
-        // Claude Code runs through its plugin when that's working, else
-        // natively (`HAL_NATIVE_CLAUDE` asks for native).
-        let claude_plugin = claude
-            && std::env::var_os("HAL_NATIVE_CLAUDE").is_none()
-            && agent::plugins::ready(agent::CLAUDE, cx);
         let config = StartConfig {
-            provider: self.provider.clone(),
+            provider,
             cwd: self.cwd.clone(),
             model: self.model.clone(),
             effort: self.effort.clone(),
@@ -2222,13 +2222,8 @@ impl Thread {
                 let mut env = crate::instance::env();
                 // So `hal call` can tell plugins which thread is calling.
                 env.push(("HAL_THREAD".into(), self.id.clone()));
-                if claude_plugin {
-                    // What the native engine sets on its own command.
-                    env.extend(crate::claude::session::plugin_env());
-                }
                 env
             },
-            claude_plugin,
             hal: HalIntegration { thread: self.id.clone(), rules: self.rules.clone() },
         };
         let (session, events) = AgentSession::start(&config)?;
@@ -2238,8 +2233,8 @@ impl Thread {
         self.stderr_tail.clear();
         self.listen(session, events, cx);
         self.restart_after_turn = false;
-        if claude && self.claude_config_dir.as_ref() != Some(&claude_dir) {
-            self.claude_config_dir = Some(claude_dir);
+        if self.claude_config_dir != claude_dir {
+            self.claude_config_dir = claude_dir;
             self.persist_dirty = true;
         }
         Ok(())
@@ -2312,6 +2307,7 @@ impl Thread {
             Handoff::Plugin(plugin) => (None, Some(plugin)),
         };
         let handoff = ThreadHandoff {
+            pending_title: self.pending_title.clone(),
             id: self.id.clone(),
             session,
             plugin,
@@ -2359,12 +2355,17 @@ impl Thread {
                 return;
             }
         };
+        self.provider = Some(match &handed {
+            Handoff::Claude(_) => agent::CLAUDE.to_owned(),
+            Handoff::Plugin(p) => p.plugin.clone(),
+        });
         let (session, events) = AgentSession::adopt(handed);
         self.process_cost = handoff.process_cost;
         self.process_resumed = handoff.process_resumed;
         self.stderr_tail = handoff.stderr_tail.into();
         self.current_message = handoff.current_message;
         self.open_message = handoff.open_message;
+        self.pending_title = handoff.pending_title;
         self.turn_usage = handoff.turn_usage;
         self.block_items = handoff.block_items.into_iter().collect();
         self.streamed = handoff.streamed.into_iter().collect();
@@ -2483,10 +2484,11 @@ impl Thread {
             std::mem::take(&mut self.took_in_message)
         };
         match event {
-            AgentEvent::Initialized { models, commands, version } => {
-                project::set_commands(&self.cwd, commands, cx);
+            AgentEvent::Initialized { commands, .. } => {
+                if let Some(id) = &self.provider {
+                    project::set_commands(&self.cwd, id, commands, cx);
+                }
                 self.refresh_context();
-                ModelCatalog::update(models, version, cx);
             }
             // One the CLI did on its own, near the context limit, has no
             // message of ours to go with.
@@ -2496,7 +2498,9 @@ impl Thread {
                 cx.notify();
             }
             AgentEvent::SessionInfo { session_id, cwd, model, permission_mode, skills } => {
-                project::set_skills(&self.cwd, skills, cx);
+                if let Some(id) = &self.provider {
+                    project::set_skills(&self.cwd, id, skills, cx);
+                }
                 if self.session_id.as_deref() != Some(&session_id) {
                     self.persist_dirty = true;
                     // A fork's session has the original's messages, under
@@ -2653,6 +2657,19 @@ impl Thread {
             AgentEvent::Usage(usage) => self.request_usage(&usage),
             AgentEvent::TurnUsage { models } => self.turn_usage = Some(models),
             AgentEvent::Result(result) => {
+                if let Some(PendingTitle { model, excerpt, placeholder }) =
+                    self.pending_title.take()
+                    && self.title.as_deref() == placeholder.as_deref()
+                    && self.provider.as_ref() == Some(&model.provider)
+                    && agent::plugins::available(&model.provider, cx)
+                    && let Some(source) = self
+                        .session
+                        .as_ref()
+                        .and_then(AgentSession::plugin_id_for_request)
+                        .map(str::to_owned)
+                {
+                    self.request_title(model, excerpt, Some(source), cx);
+                }
                 self.finish_streaming();
                 let result_failed = result.is_error;
                 let turn_cost = self.turn_cost(result.cost_usd);
@@ -3222,19 +3239,18 @@ fn settle_moved(moved_from: &mut Option<PathBuf>, cwd: &Path, dir: PathBuf) -> P
     }
 }
 
-/// The checkout a Claude Code worktree `name` of `main` will be, before
-/// it's there (see [`Thread::claude_worktree`]).
+/// Reconstruct the expected checkout for a saved Claude-managed worktree.
 fn claude_worktree_checkout(main: PathBuf, name: &str) -> git::Checkout {
     git::Checkout {
-        root: git::worktree_path(&main, name),
-        branch: Some(git::claude_branch(name)),
+        root: main.join(".claude/worktrees").join(name),
+        branch: Some(format!("worktree-{name}")),
         commit: None,
         main: Some(main),
     }
 }
 
 /// How long [`Thread::move_to_titled_worktree`] waits for the title before
-/// naming the worktree after the message instead. Haiku usually takes a few
+/// naming the worktree after the message instead. A completion usually takes a few
 /// seconds, the CLI's start included.
 const WORKTREE_TITLE_WAIT: Duration = Duration::from_secs(12);
 
@@ -3559,6 +3575,25 @@ mod tests {
         let idle = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
         let json = String::from_utf8(store::encode_thread(&idle.snapshot()).unwrap()).unwrap();
         assert!(!json.contains("resume_pending"));
+    }
+
+    #[test]
+    fn restored_provider_identity_survives_loading_before_plugins() {
+        let thread = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        let bytes = store::encode_thread(&thread.snapshot()).unwrap();
+        let snapshot = || serde_json::from_slice::<ThreadSnapshot>(&bytes).unwrap();
+        assert!(Thread::from_snapshot(snapshot()).provider.is_none());
+        let mut saved = snapshot();
+        saved.worktree = Some("legacy".into());
+        assert_eq!(Thread::from_snapshot(saved).provider.as_deref(), Some(agent::CLAUDE));
+        for model in ["fast", "org.acme:fast"] {
+            let mut saved = snapshot();
+            saved.provider = Some("org.acme".into());
+            saved.model = Some(model.into());
+            let restored = Thread::from_snapshot(saved);
+            assert_eq!(restored.model.as_deref(), Some("org.acme:fast"));
+            assert_eq!(restored.provider.as_deref(), Some("org.acme"));
+        }
     }
 
     #[test]

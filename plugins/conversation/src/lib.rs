@@ -158,7 +158,7 @@ impl Plugin for Conversation {
             .panel("thread", "Conversation")
             .panel(drawer::SESSION, "Session")
             .viewer(Ref::THREAD, "thread")
-            .command("interrupt", "Interrupt Claude", Some("escape"))
+            .command("interrupt", "Interrupt the agent", Some("escape"))
             .command("fork", "Fork thread", None)
             .command("fork-last-turn", "Fork thread from its last finished turn", None)
             .command("drawer", "Open or close the thread's drawer", Some("cmd-alt-b"));
@@ -1137,7 +1137,7 @@ impl Conversation {
             let label = match (&tool.answers, tool.permission) {
                 (Some(_), _) => "You answered",
                 (None, PermissionState::Denied) => "Question skipped",
-                _ => "Claude is asking…",
+                _ => "Waiting for your answer…",
             };
             return div()
                 .flex_col()
@@ -1192,9 +1192,9 @@ impl Conversation {
                     .text_color("text")
                     .child(icon("help").size(16.).text_color("accent"))
                     .child(if questions.len() == 1 {
-                        "Claude has a question"
+                        "The agent has a question"
                     } else {
-                        "Claude has some questions"
+                        "The agent has some questions"
                     }),
             );
 
@@ -1684,18 +1684,12 @@ fn fold_button(thread: &str, item: u64, folded: bool) -> El {
 fn sender_label(thread: &str, item: u64, sender: &MessageSender) -> El {
     let (kind, id) = sender.reference.split_once(':').unwrap_or(("", &sender.reference));
     let (glyph, name, tip) = match kind {
-        "thread" if sender.name.is_empty() => (
-            "bot",
-            format!("thread {}", id.get(..8).unwrap_or(id)),
-            "Sent by another thread's Claude",
-        ),
-        "thread" => ("bot", format!("“{}”", sender.name), "Sent by another thread's Claude"),
+        "thread" if sender.name.is_empty() => {
+            ("bot", format!("thread {}", id.get(..8).unwrap_or(id)), "Sent by another thread")
+        }
+        "thread" => ("bot", format!("“{}”", sender.name), "Sent by another thread"),
         "plugin" => ("puzzle", sender.name.clone(), "Sent by a plugin"),
-        _ => (
-            "bot",
-            format!("Claude session “{}”", sender.name),
-            "Sent by a Claude session outside the app",
-        ),
+        _ => ("bot", format!("Session “{}”", sender.name), "Sent by a session outside the app"),
     };
     let name_el = div().text_color("text-muted").child(text(name).nowrap());
     // A thread that's still around opens on click.
@@ -2303,7 +2297,7 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
                 .text_sm()
                 .text_color("text")
                 .child(icon("shield").size(16.).text_color("warning"))
-                .child(format!("Claude wants to {}", permission_verb(&tool.name))),
+                .child(format!("Allow the agent to {}?", permission_verb(&tool.name))),
         )
         .when_some(tool.permission_detail.clone(), |d, detail| {
             d.child(div().px(8.).text_xs().text_color("text-muted").child(sel_text(detail)))
@@ -2430,7 +2424,7 @@ fn auto_compact(thread: &str, item: u64) -> El {
         .map_or_else(|| "A plugin".to_owned(), |s| format!("“{}”", s.name));
     let tip = format!(
         "{by} sent /compact while the thread was idle, so coming back to it only pays to cache the summary. \
-         Settings › Providers › Claude."
+         Settings › Providers › Claude Code."
     );
     let color = if failed { "danger" } else { "text-faint" };
     div()
@@ -2524,7 +2518,7 @@ fn no_project_state() -> El {
 /// margin, so it's drawn a little larger than it looks.)
 fn greeting(thread: Option<&ThreadInfo>) -> El {
     let subtitle = match thread {
-        Some(t) => div().flex_row().items_center().gap(1.).child("Claude Code in").child(
+        Some(t) => div().flex_row().items_center().gap(1.).child("Working in").child(
             div()
                 .flex_row()
                 .items_center()

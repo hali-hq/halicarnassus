@@ -290,6 +290,7 @@ fn user_text(content: &Value) -> Option<String> {
 
 /// Parse one stdout line: its event (`None` for messages the UI doesn't
 /// need), without the token usage [`parse_events`] adds.
+#[cfg(test)]
 pub fn parse_line(line: &str) -> Option<AgentEvent> {
     parse_message(&serde_json::from_str(line).ok()?)
 }

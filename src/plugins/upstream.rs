@@ -11,7 +11,7 @@
 //! - clean, and the result builds: applied right away (the watcher then
 //!   rebuilds and hot-swaps it), and the base moves to the new version;
 //! - conflicts, or the merge doesn't build: your copy is left as it is and the
-//!   Plugins panel offers *Merge with Claude*. That writes the merge (conflict
+//!   Plugins panel offers *Merge with agent*. That writes the merge (conflict
 //!   markers included) into your copy, keeps a backup of what you had, and
 //!   opens a Claude thread to finish it.
 //!
@@ -433,7 +433,7 @@ pub fn check(
     }
 }
 
-/// What *Merge with Claude* needs to brief the thread.
+/// What *Merge with agent* needs to brief the thread.
 pub struct Handoff {
     pub conflicts: Vec<String>,
     pub backup: PathBuf,

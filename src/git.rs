@@ -99,8 +99,7 @@ pub fn checkout(dir: &Path) -> Option<Checkout> {
 }
 
 /// Where a new worktree called `name` of the repository with main checkout
-/// `main` goes: `<main>/.claude/worktrees/<name>`, where Claude Code keeps
-/// its own.
+/// `main` goes: `<main>/.hal/worktrees/<name>`.
 pub fn worktree_path(main: &Path, name: &str) -> PathBuf {
     worktrees_folder(main).join(name)
 }
@@ -108,7 +107,7 @@ pub fn worktree_path(main: &Path, name: &str) -> PathBuf {
 /// The folder new worktrees of the repository with main checkout `main` go
 /// in (see [`worktree_path`]).
 pub fn worktrees_folder(main: &Path) -> PathBuf {
-    main.join(".claude").join("worktrees")
+    main.join(".hal/worktrees")
 }
 
 /// Whether `name` will do as a branch and a folder name: what
@@ -195,23 +194,12 @@ fn branch_exists(main: &Path, name: &str) -> bool {
         })
 }
 
-/// The branch Claude Code puts the worktree it makes for `--worktree name`
-/// on (or `EnterWorktree`).
-pub fn claude_branch(name: &str) -> String {
-    format!("worktree-{name}")
-}
-
-/// `base`, or `base-2`, `base-3`… : the first that's free as a worktree
-/// folder and as a branch, both the app's (`name`) and Claude Code's
-/// ([`claude_branch`]), so a new worktree never takes over existing work.
+/// Find a free name for both the worktree folder and its branch, adding a
+/// numeric suffix when necessary.
 pub fn free_worktree_name(main: &Path, base: &str) -> String {
     (1..)
         .map(|n| if n == 1 { base.to_owned() } else { format!("{base}-{n}") })
-        .find(|name| {
-            !worktree_path(main, name).exists()
-                && !branch_exists(main, name)
-                && !branch_exists(main, &claude_branch(name))
-        })
+        .find(|name| !worktree_path(main, name).exists() && !branch_exists(main, name))
         .unwrap_or_else(|| base.to_owned())
 }
 
@@ -259,12 +247,12 @@ fn git_in(dir: &Path) -> Command {
     cmd
 }
 
-/// Keep `.claude/worktrees/` out of `git status` in the main checkout, through
+/// Keep `.hal/worktrees/` out of `git status` in the main checkout, through
 /// the repository's own `info/exclude` (not the committed `.gitignore`), unless
 /// it's already ignored. Runs `git`, so call it off the main thread.
 pub fn exclude_worktrees(main: &Path) {
     let ignored = git_in(main)
-        .args(["check-ignore", "-q", ".claude/worktrees/"])
+        .args(["check-ignore", "-q", ".hal/worktrees/"])
         .status()
         .is_ok_and(|s| s.success());
     if ignored {
@@ -275,7 +263,7 @@ pub fn exclude_worktrees(main: &Path) {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    text.push_str("/.claude/worktrees/\n");
+    text.push_str("/.hal/worktrees/\n");
     if let Some(dir) = exclude.parent()
         && let Err(err) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&exclude, text))
     {
@@ -358,7 +346,7 @@ mod tests {
         assert!(!co.is_linked());
 
         let wt = add_worktree(&main, "feature").unwrap();
-        assert_eq!(wt, main.join(".claude/worktrees/feature"));
+        assert_eq!(wt, main.join(".hal/worktrees/feature"));
         let co = checkout(&wt).unwrap();
         assert_eq!(co.branch.as_deref(), Some("feature"));
         assert_eq!(co.main.as_deref(), Some(main.as_path()));
@@ -449,8 +437,8 @@ mod tests {
         assert_eq!(free_worktree_name(&main, "nested"), "nested-2");
         assert_eq!(free_worktree_name(&main, "pack"), "pack");
         // Left by Claude Code's own worktree (`worktree-<name>`), folder gone.
-        git(&main, &["branch", &claude_branch("claude")]);
-        assert_eq!(free_worktree_name(&main, "claude"), "claude-2");
+        git(&main, &["branch", "worktree-claude"]);
+        assert_eq!(free_worktree_name(&main, "claude"), "claude");
     }
 
     #[test]

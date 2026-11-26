@@ -1764,7 +1764,7 @@ pub fn source_for_editing(id: &str, cx: &mut App) -> Result<(String, String, Pat
     Ok((plugin_id, name, dir))
 }
 
-/// Open a Claude thread on a plugin's source (see `source_for_editing`).
+/// Open a thread on a plugin's source (see `source_for_editing`).
 pub fn customize(id: &str, cx: &mut App) {
     match source_for_editing(id, cx) {
         Ok((plugin_id, name, dir)) => {
@@ -1929,7 +1929,7 @@ pub fn recheck_updates(cx: &mut App) {
     cx.spawn(async move |cx| check_updates(cx).await).detach();
 }
 
-/// *Merge with Claude*: write the pending merge into the user's copy (with
+/// *Merge with agent*: write the pending merge into the user's copy (with
 /// conflict markers) and open a thread to finish it.
 pub fn merge_update(id: &str, cx: &mut App) -> Result<PathBuf, String> {
     let (key, ours, builtin) = customized(id, cx)?;
@@ -2059,7 +2059,7 @@ pub fn create_files(
     Ok((id, dir))
 }
 
-/// Scaffold a new plugin, open its panel in a pane, and ask Claude to build it.
+/// Scaffold a new plugin, open its panel in a pane, and ask the agent to build it.
 pub fn create(name: &str, idea: &str, cx: &mut App) {
     let (id, dir) = match create_files(name, idea, true, cx) {
         Ok(created) => created,
@@ -2136,7 +2136,7 @@ impl Plugin for Plugin_ {{
             .flex_col()
             .gap(8.)
             .child(text({name:?}).semibold())
-            .child(text("Claude is building this plugin…").text_sm().text_color("text-muted"))
+            .child(text("Building this plugin…").text_sm().text_color("text-muted"))
     }}
 }}
 
@@ -2157,7 +2157,8 @@ pub fn plugin_thread_prompt(plugin_id: &str, dir: &Path) -> String {
          ({dir}). It is running in the app window the user is looking at. Saving doesn't change \
          what runs: when a round of edits is done, publish it with `hal build {plugin_id}`, which \
          loads it into the window or prints the compiler errors for you to fix. Before changing \
-         anything, load the `{skill}` skill and follow it.",
+         anything, read the `{skill}` skill at {skill_path}.",
+        skill_path = super::skill::plugin_dir().join("skills/ui-plugins/SKILL.md").display(),
         dir = dir.display(),
         skill = super::skill::SKILL,
     )

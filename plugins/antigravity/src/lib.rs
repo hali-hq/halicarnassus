@@ -378,6 +378,18 @@ fn command(env: &BTreeMap<String, String>) -> Vec<String> {
     cmd
 }
 
+fn utility_text(output: &str) -> Option<String> {
+    output.lines().rev().filter_map(Value::parse).find(|v| v.get("response").is_some()).and_then(
+        |v| {
+            if v.get("status").and_then(Value::as_str) == Some("SUCCESS") {
+                v.get("response")?.as_str().map(str::to_owned)
+            } else {
+                None
+            }
+        },
+    )
+}
+
 impl Antigravity {
     fn save(&self) {
         session::save(SESSIONS, &self.sessions);
@@ -844,6 +856,8 @@ impl Antigravity {
             self.installed = Some(true);
         }
         let info = ProviderInfo {
+            utility: Some(agent::Utility::Standalone),
+            fast_model: models.iter().find(|m| m.value.contains("flash")).map(|m| m.value.clone()),
             name: NAME.into(),
             available: matches!(status, Status::Ready(_)),
             note,
@@ -1152,6 +1166,9 @@ impl Plugin for Antigravity {
 
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
+            HostEvent::ProcessExited((id, code)) if id.starts_with("utility-") => {
+                hal_sdk::utility::exited(&id, code, utility_text);
+            }
             HostEvent::ProcessOutput((id, _)) if id == PROBE => self.probe_output(),
             HostEvent::ProcessExited((id, _)) if id == PROBE => self.probe_exited(),
             HostEvent::ProcessOutput((id, _)) if id == QUOTA => self.quota_output(),
@@ -1174,6 +1191,33 @@ impl Plugin for Antigravity {
         args: Vec<String>,
         _caller: &Caller,
     ) -> Result<String, String> {
+        if method == "agent.utility" {
+            let request = hal_sdk::utility::Request::parse(&args)?;
+            if !self.enabled {
+                return Err("Antigravity is off.".into());
+            }
+            let prompt =
+                format!("{}\n\n<message>\n{}\n</message>", request.instructions, request.input);
+            let cmd = [
+                "agy",
+                "--mode",
+                "plan",
+                "--sandbox",
+                "--disable-slash-commands",
+                "--settings",
+                r#"{"permissions":{"deny":["command(*)","unsandboxed(*)","read_file(*)","write_file(*)","read_url(*)","execute_url(*)","mcp(*)"]}}"#,
+                "--print-timeout",
+                "60s",
+                "--output-format",
+                "json",
+                "--model",
+                request.model,
+                "--print",
+                &prompt,
+            ];
+            request.spawn(cmd.into_iter().map(str::to_owned).collect(), &_caller.cwd, "")?;
+            return Ok(String::new());
+        }
         match Request::parse(method, &args) {
             Some(Ok(Request::Start { session, config })) => self.start(&session, &config)?,
             Some(Ok(Request::Command { session, command })) => {
@@ -1406,6 +1450,19 @@ export_plugin!(Antigravity);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utility_completion_reads_only_successful_cli_results() {
+        assert_eq!(
+            utility_text(
+                r#"diagnostic
+{"status":"SUCCESS","response":"Sidebar layout"}"#
+            )
+            .as_deref(),
+            Some("Sidebar layout")
+        );
+        assert_eq!(utility_text(r#"{"status":"ERROR","response":"Login failed"}"#), None);
+    }
 
     fn sess() -> Sess {
         Sess { hal: "hal".into(), ..Sess::default() }

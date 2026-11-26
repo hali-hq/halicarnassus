@@ -1,5 +1,5 @@
 //! About Halicarnassus: which build is running (version, commit, when it was
-//! built), the Claude Code it drives, where it runs from and keeps its data,
+//! built), its enabled providers, where it runs from and keeps its data,
 //! and whether its source has moved on since. Shown as a card over the app
 //! (the menu bar's About, ⌘K) and as the last section of Settings. "Copy
 //! details" puts it all on the clipboard, for a bug report.
@@ -97,10 +97,23 @@ fn data_folder_row(
         .when_some(error, |d, e| d.child(text(e.to_owned()).text_xs().text_color("warning")))
 }
 
+fn provider_details(providers: &[ProviderInfo]) -> String {
+    let active = providers
+        .iter()
+        .filter(|p| p.enabled)
+        .map(|p| match (p.note.trim(), p.available) {
+            ("", true) => p.name.clone(),
+            ("", false) => format!("{} (unavailable)", p.name),
+            (note, _) => format!("{} ({note})", p.name),
+        })
+        .collect::<Vec<_>>();
+    if active.is_empty() { "None enabled".to_owned() } else { active.join("\n") }
+}
+
 /// What the card shows, as label and value rows.
-fn rows(info: &AppDetails, claude: Option<&str>, home: &str) -> Vec<(&'static str, String)> {
+fn rows(info: &AppDetails, providers: &str, home: &str) -> Vec<(&'static str, String)> {
     let mut rows = vec![("Build", format!("{} · {}", info.commit, info.built))];
-    rows.push(("Claude Code", claude.unwrap_or("not found").to_owned()));
+    rows.push(("Providers", providers.to_owned()));
     rows.push(("App", tilde(&info.app_path, home)));
     rows.push(("Data", tilde(&info.data_dir, home)));
     if let Some(tree) = &info.source_tree {
@@ -121,10 +134,10 @@ fn source_status(info: &AppDetails) -> Option<String> {
 }
 
 /// Everything, as plain text for the clipboard.
-fn details_text(name: &str, info: &AppDetails, claude: Option<&str>) -> String {
+fn details_text(name: &str, info: &AppDetails, providers: &str) -> String {
     let mut lines = vec![
         format!("{name} {} ({}, built {})", info.version, info.commit, info.built),
-        format!("Claude Code: {}", claude.unwrap_or("not found")),
+        format!("Providers: {providers}"),
         format!("App: {}", info.app_path),
         format!("Data: {}", info.data_dir),
     ];
@@ -238,7 +251,7 @@ impl About {
     fn body(&self, in_settings: bool) -> El {
         let info = host::app_info();
         let updates = host::update_status();
-        let claude = host::cli_version();
+        let providers = provider_details(&host::providers());
         let home = host::home_dir();
         let header = div()
             .flex_row()
@@ -253,7 +266,7 @@ impl About {
                 ),
             );
         let table = div().flex_col().gap(6.).children(
-            rows(&info, claude.as_deref(), &home).into_iter().map(|(label, value)| {
+            rows(&info, &providers, &home).into_iter().map(|(label, value)| {
                 div()
                     .flex_row()
                     .gap(12.)
@@ -319,7 +332,7 @@ impl Plugin for About {
             // The version, the source checkout and the updater
             // (`app_info`, `update_status`).
             Interest::all(Topic::Settings),
-            // Claude Code's version (`cli_version`).
+            // Provider availability and CLI details.
             Interest::all(Topic::Models),
         ]);
     }
@@ -354,7 +367,7 @@ impl Plugin for About {
                 host::copy_to_clipboard(&details_text(
                     &host::app_name(),
                     &info,
-                    host::cli_version().as_deref(),
+                    &provider_details(&host::providers()),
                 ));
                 let token = timer_token("copied");
                 host::set_timer(COPIED_MS, &token);
@@ -463,18 +476,18 @@ mod tests {
 
     #[test]
     fn details_have_everything_on_its_own_line() {
-        let text = details_text("Halicarnassus", &info(true, Some(0)), Some("2.1.0"));
+        let text = details_text("Halicarnassus", &info(true, Some(0)), "Claude Code (2.1.0)");
         assert_eq!(
             text,
             "Halicarnassus 0.1.0 (abc123, built 2026-11-24 06:16 UTC)\n\
-             Claude Code: 2.1.0\n\
+             Providers: Claude Code (2.1.0)\n\
              App: /Applications/Halicarnassus.app\n\
              Data: /Users/me/Library/Application Support/Halicarnassus\n\
              Source: /Users/me/git/halicarnassus (up to date with its source)\n"
         );
         assert!(
-            details_text("Halicarnassium", &info(false, None), None)
-                .contains("Claude Code: not found\n")
+            details_text("Halicarnassium", &info(false, None), &provider_details(&[]))
+                .contains("Providers: None enabled\n")
         );
     }
 }

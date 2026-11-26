@@ -533,7 +533,7 @@ impl Tiling {
                             .text_xs()
                             .medium()
                             .text_color("success")
-                            .tooltip("Claude finished here. Click in the pane to dismiss.")
+                            .tooltip("The turn finished. Click in the pane to dismiss.")
                             .child(icon("check").size(12.))
                             .child("Finished"),
                     )
@@ -999,7 +999,7 @@ pub(super) const SIDEBAR_SLOT: &str = "sidebar";
 /// Why closing a pane needs a second look, by what it shows.
 pub(super) fn confirm_text(reference: &str, title: &str, tab: bool) -> String {
     let what = match Ref::parse(reference).map(|r| r.kind) {
-        Some(kind) if kind == Ref::THREAD => format!("Claude is still working in “{title}”."),
+        Some(kind) if kind == Ref::THREAD => format!("The agent is still working in “{title}”."),
         Some(kind) if kind == Ref::TERMINAL => {
             format!("A program is still running in the terminal “{title}”.")
         }

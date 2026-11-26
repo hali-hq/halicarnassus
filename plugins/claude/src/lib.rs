@@ -2,9 +2,7 @@
 //! long-lived `claude -p` process speaking stream-json, which this plugin
 //! starts, writes to and reads (see `sdk::agent`).
 //!
-//! The app falls back to running Claude Code natively when this plugin isn't
-//! loaded or has crashed (`src/agent/session.rs`). Models, slash commands
-//! and title suggestions still come from the app's own calls to the CLI.
+//! This plugin discovers the CLI, publishes its models and runs project probes.
 //!
 //! Each session's process is ours (the host keeps it through crashes, hot
 //! reloads and restarts in place), and what we know about it is in session
@@ -12,6 +10,8 @@
 //! control request's number. A fresh instance carries on from there.
 
 mod protocol;
+mod provider;
+mod settings;
 mod usage;
 
 use std::collections::BTreeMap;
@@ -28,7 +28,7 @@ const ID: &str = "hal.claude";
 
 /// Session storage key for [`Claude::sessions`].
 const SESSIONS: &str = "sessions";
-/// Mounted inside Settings › Providers › Claude (`hal.settings/claude`).
+/// Mounted inside Settings › Providers › Claude (`hal.claude/settings`).
 const USAGE_PANEL: &str = "usage";
 /// Short-lived `claude -p /usage --output-format json --no-session-persistence`.
 const USAGE_PROC: &str = "usage";
@@ -47,6 +47,9 @@ persist!(Sess { offset, next_request });
 
 #[derive(Default)]
 struct Claude {
+    enabled: bool,
+    discovery: provider::Discovery,
+    settings: settings::Settings,
     sessions: BTreeMap<String, Sess>,
     /// Readers of each session's output (a fresh instance starts them at
     /// [`Sess::offset`]).
@@ -76,25 +79,9 @@ fn emit(session: &str, events: &[Event]) {
     }
 }
 
-/// `claude -p` with the flags a thread's session needs, run through `env` so
-/// variables the app wants gone (`HAL_UNSET`) are.
-fn command(config: &StartRequest) -> Result<Vec<String>, String> {
-    let bin = config
-        .env
-        .get("CLAUDE_BIN")
-        .cloned()
-        .ok_or("Couldn't find the `claude` CLI. Install Claude Code or set CLAUDE_BIN.")?;
-    let mut cmd = vec!["/usr/bin/env".to_owned()];
-    let unset = config.env.get("HAL_UNSET").map(String::as_str).unwrap_or_default();
-    for name in unset.split(',').filter(|n| !n.is_empty()) {
-        cmd.extend(["-u".to_owned(), name.to_owned()]);
-    }
-    for (key, value) in &config.env {
-        if key != "CLAUDE_BIN" && key != "HAL_UNSET" {
-            cmd.push(format!("{key}={value}"));
-        }
-    }
-    cmd.push(bin);
+/// Flags for a Claude stream-json session.
+fn command(config: &StartRequest) -> Vec<String> {
+    let mut cmd = Vec::new();
     let flags = [
         "-p",
         "--input-format",
@@ -153,7 +140,19 @@ fn command(config: &StartRequest) -> Result<Vec<String>, String> {
     ]);
     let servers = Value::Object(BTreeMap::from([(mcp.name.clone(), server)]));
     cmd.push(format!("--mcp-config={}", object([("mcpServers", servers)])));
-    Ok(cmd)
+    cmd
+}
+
+fn utility_text(output: &str) -> Option<String> {
+    output.lines().rev().filter_map(Value::parse).find(|v| v.get("result").is_some()).and_then(
+        |v| {
+            if v.get("is_error").and_then(Value::as_bool) != Some(true) {
+                v.get("result")?.as_str().map(str::to_owned)
+            } else {
+                None
+            }
+        },
+    )
 }
 
 impl Claude {
@@ -162,7 +161,14 @@ impl Claude {
     }
 
     fn start(&mut self, id: &str, config: &StartRequest) -> Result<(), String> {
-        Spawn::new(command(config)?).cwd(&config.cwd).start(id)?;
+        if !self.enabled {
+            return Err("Claude Code is disabled.".into());
+        }
+        let mut spawn = Spawn::new(provider::claude_command(command(config))).cwd(&config.cwd);
+        for (k, v) in &config.env {
+            spawn = spawn.env(k, v);
+        }
+        spawn.start(id)?;
         self.sessions.insert(id.to_owned(), Sess::default());
         self.lines.remove(id);
         self.control(id, "initialize", object([("subtype", Value::String("initialize".into()))]))?;
@@ -270,6 +276,11 @@ impl Claude {
                 events => events,
             })
             .collect();
+        for event in &events {
+            if let Event::Initialized { models, version, .. } = event {
+                self.remember_catalog(models.clone(), version.clone());
+            }
+        }
         emit(id, &events);
         self.save();
     }
@@ -296,24 +307,14 @@ impl Claude {
     fn fetch_usage(&mut self) {
         self.stop_usage();
         self.usage_error = None;
-        let cmd = vec![
-            "/usr/bin/env".to_owned(),
-            "-u".to_owned(),
-            "CLAUDECODE".to_owned(),
-            "-u".to_owned(),
-            "CLAUDE_CODE_ENTRYPOINT".to_owned(),
-            format!("HAL_CLAUDE_DIR={}", self.usage_dir),
-            "/bin/sh".to_owned(),
-            "-c".to_owned(),
-            r#"case "$HAL_CLAUDE_DIR" in
-  "") ;;
-  "~/.claude"|"$HOME/.claude") unset CLAUDE_CONFIG_DIR ;;
-  "~/"*) export CLAUDE_CONFIG_DIR="$HOME/${HAL_CLAUDE_DIR#"~/"}" ;;
-  *) export CLAUDE_CONFIG_DIR="$HAL_CLAUDE_DIR" ;;
-esac
-exec "${CLAUDE_BIN:-claude}" -p /usage --output-format json --no-session-persistence"#
-                .to_owned(),
-        ];
+        if !self.enabled {
+            return;
+        }
+        let cmd = provider::claude_command(
+            ["-p", "/usage", "--output-format", "json", "--no-session-persistence"]
+                .map(str::to_owned)
+                .into(),
+        );
         let start = Spawn::new(cmd).cwd("/tmp").start(USAGE_PROC);
         if let Err(err) = start {
             self.usage_error = Some(format!("Couldn't run Claude Code: {err}"));
@@ -458,30 +459,33 @@ fn usage_bucket(bucket: &usage::Bucket) -> El {
 
 impl Plugin for Claude {
     fn manifest(&self) -> Manifest {
-        manifest(ID, "Claude Code")
-            .description("Runs threads on Claude Code")
-            .capability("agent-provider")
-            .capability("process")
-            .panel(USAGE_PANEL, "Usage allowance")
-            .build()
+        settings::manifest(
+            manifest(ID, "Claude Code")
+                .description("Runs threads on Claude Code")
+                .capability("agent-provider")
+                .capability("process")
+                .panel(USAGE_PANEL, "Usage allowance"),
+        )
+        .build()
     }
 
     fn init(&mut self, _previous: Option<String>) {
-        // Nothing of the app's: it draws only what it knows, and hears about
-        // its own processes whatever it lists.
-        interests::subscribe(&[]);
+        // Settings draws the current configuration and embeds other plugins’ panels.
+        interests::subscribe(&[
+            interests::Interest::all(interests::Topic::Settings),
+            interests::Interest::all(interests::Topic::Models),
+            interests::Interest::all(interests::Topic::Plugins),
+        ]);
+        host::extend(&[settings_subsection(
+            SETTINGS_PROVIDERS,
+            "settings",
+            "Claude Code",
+            models::provider_icon(ID),
+            0,
+        )]);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
         self.stop_usage();
-        // Models come from the app's own catalog; the rest is what matters.
-        let info = ProviderInfo {
-            name: "Claude Code".into(),
-            available: true,
-            echoes: true,
-            ..Default::default()
-        };
-        if let Err(err) = agent::provide(&info) {
-            host::log(&format!("[claude] {err}"));
-        }
+        self.init_provider();
         // What happened while no instance was running (a crash, a reload).
         for info in process::list() {
             if info.id == USAGE_PROC {
@@ -502,6 +506,7 @@ impl Plugin for Claude {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         match view.surface.as_str() {
+            "settings" => self.settings.render(highlighted_setting(view).as_deref(), self.enabled),
             USAGE_PANEL => {
                 let dir = prop(view, "config_dir").unwrap_or_default();
                 if self.usage_dir != dir {
@@ -523,6 +528,21 @@ impl Plugin for Claude {
     }
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+        if let UiEvent::Timer(token) = &event
+            && token.starts_with("provider-probe-")
+        {
+            self.finish_probe(token);
+            return;
+        }
+        if let UiEvent::Action(action) = &event
+            && let Some(value) = action.strip_prefix("claude-enabled:")
+        {
+            self.settings.claude_off_error = self.set_enabled(value == "on").err();
+            return;
+        }
+        if self.settings.handle(&event) {
+            return;
+        }
         if let UiEvent::Action(a) = event
             && a == "refresh-usage"
         {
@@ -531,7 +551,13 @@ impl Plugin for Claude {
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
+        if self.discovery_event(&event) {
+            return;
+        }
         match event {
+            HostEvent::ProcessExited((id, code)) if id.starts_with("utility-") => {
+                hal_sdk::utility::exited(&id, code, utility_text);
+            }
             HostEvent::ProcessOutput((id, _)) if id == USAGE_PROC => self.usage_output(),
             HostEvent::ProcessExited((id, code)) if id == USAGE_PROC => self.usage_exited(code),
             HostEvent::ProcessOutput((id, _)) if self.sessions.contains_key(&id) => self.read(&id),
@@ -551,11 +577,50 @@ impl Plugin for Claude {
         args: Vec<String>,
         _caller: &Caller,
     ) -> Result<String, String> {
+        if method == "agent.utility" {
+            if !self.enabled {
+                return Err("Claude Code is off.".into());
+            }
+            let request = hal_sdk::utility::Request::parse(&args)?;
+            let mut args = vec![
+                "-p",
+                "--output-format",
+                "json",
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--no-session-persistence",
+                "--disable-slash-commands",
+                "--system-prompt",
+                request.instructions,
+            ];
+            if request.model != "default" {
+                args.extend(["--model", request.model]);
+            }
+            request.spawn(
+                provider::claude_command(args.into_iter().map(str::to_owned).collect()),
+                &_caller.cwd,
+                request.input,
+            )?;
+            return Ok(String::new());
+        }
         match Request::parse(method, &args) {
             Some(Ok(Request::Start { session, config })) => self.start(&session, &config)?,
             Some(Ok(Request::Command { session, command })) => self.command(&session, command)?,
             Some(Ok(Request::Stop { session })) => self.stop(&session),
             Some(Err(err)) => return Err(err),
+            None if method == "provider.config-changed" => {
+                self.config_changed();
+            }
+            None if method == agent::DETECT => self.detect(),
+            None if method == agent::SET_ENABLED => match args.first().map(String::as_str) {
+                Some("on") => self.set_enabled(true)?,
+                Some("off") => self.set_enabled(false)?,
+                _ => return Err("Expected on or off.".into()),
+            },
+            None if method == "provider.probe-project" => {
+                self.probe(Some(args.first().ok_or("Missing cwd")?.clone()))?
+            }
             None => return Err(format!("There's no method `{method}`.")),
         }
         Ok(String::new())
@@ -569,16 +634,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn utility_completion_reads_only_successful_cli_results() {
+        assert_eq!(
+            utility_text(
+                r#"diagnostic
+{"type":"result","is_error":false,"result":"Sidebar layout"}"#
+            )
+            .as_deref(),
+            Some("Sidebar layout")
+        );
+        assert_eq!(
+            utility_text(r#"{"type":"result","is_error":true,"result":"Login failed"}"#),
+            None
+        );
+    }
+
+    #[test]
     fn a_new_session_starts_in_its_worktree() {
         let mut config = StartRequest {
             env: BTreeMap::from([("CLAUDE_BIN".to_owned(), "claude".to_owned())]),
             worktree: Some("fix-it".to_owned()),
             ..StartRequest::default()
         };
-        let cmd = command(&config).unwrap();
+        let cmd = command(&config);
         assert!(cmd.windows(2).any(|w| w == ["--worktree", "fix-it"]));
         // A resumed session goes back into its own.
         config.resume = Some("s".to_owned());
-        assert!(!command(&config).unwrap().iter().any(|a| a == "--worktree"));
+        assert!(!command(&config).iter().any(|a| a == "--worktree"));
     }
 }

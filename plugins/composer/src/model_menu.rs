@@ -151,7 +151,7 @@ impl Composer {
                     let id = model_id(m);
                     let selected = current.as_deref() == Some(id.as_str());
                     let whose = if mixed {
-                        provider(m).unwrap_or_else(|| "Claude Code".to_owned())
+                        provider(m).unwrap_or_else(|| provider_of(&m.value))
                     } else {
                         String::new()
                     };
@@ -184,7 +184,7 @@ impl Composer {
             ),
         );
         let empty = if listed.is_empty() {
-            Some("Models load once Claude Code starts")
+            Some("No models are available for this thread")
         } else if rows.is_empty() {
             Some("No model matches")
         } else {

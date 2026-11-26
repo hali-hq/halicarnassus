@@ -15,7 +15,7 @@ pub const SKILL_BODY: &str = r#"# Schedules
 
 The Schedules plugin runs a prompt on a schedule: each run is a new background thread, nested
 in the sidebar under a thread named after the schedule. Runs are unattended; their system
-prompt asks Claude to start the final reply with `ALERT:` when the user should look, and only
+prompt asks the agent to start the final reply with `ALERT:` when the user should look, and only
 then (or when a run fails or waits on a prompt) does the user get a notification. The user
 manages schedules in the Schedules pane (⌘K › Schedules).
 

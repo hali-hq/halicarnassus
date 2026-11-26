@@ -277,7 +277,7 @@ fn close_inherited_on_exec() {
         .filter(|&fd| fd > 2)
         .collect();
     for fd in fds {
-        crate::claude::session::set_cloexec(fd, true);
+        crate::processes::set_cloexec(fd, true);
     }
 }
 
@@ -410,7 +410,7 @@ pub fn discard_unclaimed() {
         // Not closed: should one not have been open at the `exec`, its number
         // may be something else's now. Kept from processes started later.
         for fd in session.fds.all() {
-            crate::claude::session::set_cloexec(fd, true);
+            crate::processes::set_cloexec(fd, true);
         }
         ending.extend(terminate(session.pid));
     }
@@ -592,7 +592,7 @@ struct Inheritable(Vec<RawFd>);
 impl Drop for Inheritable {
     fn drop(&mut self) {
         for &fd in &self.0 {
-            crate::claude::session::set_cloexec(fd, true);
+            crate::processes::set_cloexec(fd, true);
         }
     }
 }
@@ -729,7 +729,7 @@ mod tests {
         {
             let mut inheritable = Inheritable::default();
             for fd in fds {
-                crate::claude::session::set_cloexec(fd, false);
+                crate::processes::set_cloexec(fd, false);
                 inheritable.0.push(fd);
             }
             assert!(fds.iter().all(|&fd| !cloexec(fd)));

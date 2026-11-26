@@ -1,24 +1,17 @@
-//! What Claude knows about Halicarnassus, loaded only when it's needed.
-//!
-//! Every session gets `--plugin-dir <data>/claude-plugin`: a session-only
-//! Claude Code plugin with one skill, `halicarnassus:ui-plugins`. Until a
-//! conversation turns to changing the app, the skill's one-line description
-//! is all that's in context, so ordinary threads in other projects don't pay
-//! for it. The skill is written at launch (and when the toolchain changes)
-//! with this install's real paths: the SDK, the plugin folders, the `hal` CLI.
+//! Hal skills available to agent providers, generated for the current install.
 
 use std::path::{Path, PathBuf};
 
 use gpui::App;
 
-use super::{cli, hal_rules, manager, toolchain, upstream};
-use crate::{store, thread::PermissionRules};
+use super::{cli, manager, toolchain, upstream};
+use crate::store;
 
 /// How threads refer to the skill.
 pub const SKILL: &str = "halicarnassus:ui-plugins";
 
 pub fn plugin_dir() -> PathBuf {
-    store::data_dir().join("claude-plugin")
+    store::data_dir().join("agent-skills")
 }
 
 /// The `hal` CLI next to the app's binary.
@@ -39,7 +32,7 @@ not plugin-authoring (Claude Code mods don't draw in this window).";
 pub fn write(cx: &App) {
     let dir = plugin_dir();
     let files = [
-        (dir.join(".claude-plugin/plugin.json"), manifest()),
+        (dir.join(".claude-plugin/plugin.json"), crate::claude::integration::manifest()),
         (dir.join("skills/ui-plugins/SKILL.md"), skill_markdown(cx)),
     ];
     for (path, contents) in files {
@@ -125,55 +118,6 @@ fn write_plugin_skills(dir: &Path, cx: &App) {
     }
 }
 
-fn manifest() -> String {
-    format!(
-        "{{\n  \"name\": \"halicarnassus\",\n  \"version\": {:?},\n  \"description\": \"Change the \
-         Halicarnassus app from inside it: create and customize its plugins.\"\n}}\n",
-        env!("CARGO_PKG_VERSION")
-    )
-}
-
-/// Permission rules for this install's `hal`, written exactly as the skill
-/// tells Claude to run it (same path, same quoting), so they match wherever
-/// the app was launched from.
-pub fn hal_permission_rules() -> Vec<String> {
-    let hal = quote(&cli_path());
-    hal_rules::PREAPPROVED.iter().map(|command| format!("Bash({hal} {command}:*)")).collect()
-}
-
-/// `--settings` for a session: allow the pre-approved `hal` commands, let it
-/// message the app's other threads without asking (`hal hook send-message`
-/// says "allow" for those and nothing otherwise, so messages to other Claude
-/// sessions still get the usual check), and have the app decide about each
-/// call of the `hal` tool by its command (`hal hook hal-tool`; see
-/// [`hal_rules`]). A thread's own `rules` (from the plugin that started it) go
-/// on top, with its rules for `hal` commands written for the CLI too
-/// ([`hal_rules::for_claude`]): Claude Code merges them with the user's
-/// settings, and a deny wins over any allow.
-pub fn session_settings(rules: &PermissionRules) -> String {
-    let hal = quote(&cli_path());
-    let hook = |name: &str| serde_json::json!([{ "type": "command", "command": format!("{hal} hook {name}"), "timeout": 10 }]);
-    let mut allow = hal_permission_rules();
-    allow.extend(hal_rules::for_claude(&rules.allow, &hal));
-    let mut permissions = serde_json::json!({ "allow": allow });
-    if !rules.deny.is_empty() {
-        permissions["deny"] = serde_json::json!(hal_rules::for_claude(&rules.deny, &hal));
-    }
-    if !rules.ask.is_empty() {
-        permissions["ask"] = serde_json::json!(hal_rules::for_claude(&rules.ask, &hal));
-    }
-    serde_json::json!({
-        "permissions": permissions,
-        "hooks": {
-            "PreToolUse": [
-                { "matcher": "SendMessage", "hooks": hook("send-message") },
-                { "matcher": hal_rules::TOOL, "hooks": hook("hal-tool") },
-            ],
-        },
-    })
-    .to_string()
-}
-
 /// The `hal` tool (`hal mcp`) for a thread's agent, told which app and which
 /// thread it serves. They're in the agent's environment too, but an agent
 /// needn't pass all of it on to a server.
@@ -190,23 +134,7 @@ pub fn hal_mcp_server(thread: &str) -> crate::agent::protocol::McpServer {
     }
 }
 
-/// `--mcp-config` for a thread's Claude Code session: the `hal` tool.
-pub fn mcp_config(thread: &str) -> String {
-    let hal = hal_mcp_server(thread);
-    serde_json::json!({
-        "mcpServers": {
-            hal.name: {
-                "type": "stdio",
-                "command": hal.command,
-                "args": hal.args,
-                "env": hal.env,
-            },
-        },
-    })
-    .to_string()
-}
-
-fn quote(path: &Path) -> String {
+pub(crate) fn quote(path: &Path) -> String {
     let s = path.display().to_string();
     if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+=:".contains(c)) {
         s
@@ -249,7 +177,7 @@ description: {DESCRIPTION}
 
 # Changing Halicarnassus
 
-You are running inside Halicarnassus, a desktop app for Claude Code. Everything in its window
+You are running inside Halicarnassus, a desktop app for coding agents. Everything in its window
 (layouts, sidebar, conversation, composer, ⌘K palette, Settings) is a WebAssembly
 plugin written in Rust. Saving a plugin's source changes nothing that runs: edit freely, and
 when a round of edits is done, publish it with `hal build <id>`. That builds the plugin and
@@ -279,7 +207,7 @@ asking; `grant`, `revoke`, `reset`, `merge`, `place`, `layout`, `new`, `customiz
 name commands by their first words: `--deny 'hal(thread send)'` keeps a thread from
 sending, through the tool and the CLI alike; `hal(call tasks done)` covers one plugin method.
 
-- `hal thread …` starts and talks to other Claude threads in the app, which the user sees in
+- `hal thread …` starts and talks to other threads in the app, which the user sees in
   the sidebar: `hal thread new [--cwd DIR] [--model M] [--mode auto|ask|edits|plan|full]
   [--wait] <prompt…>` starts one in the background and prints its id. It nests under your thread
   (`--parent none` doesn't) and always keeps your thread's deny and ask rules. Set it up with `--title`,
@@ -288,7 +216,7 @@ sending, through the tool and the CLI alike; `hal(call tasks done)` covers one p
   `--workspace <n|name|new>` or `--pane <pane-id>` also shows it there in a new tab, without
   moving the user (e.g. workers in a workspace of their own: `--workspace new` for the first,
   then the number it printed). `hal thread send <id>
-  [--queue] <text…>` sends a message (while it works, the message steers: Claude reads it at its
+  [--queue] <text…>` sends a message (while it works, the message steers: the agent reads it at its
   next step; `--queue` holds it until the turn ends). What you send this way, or with `new`, is
   marked as from your thread: the recipient reads `[From thread “<title>” (<id>), not typed by
   the user]` above it, and the user sees who sent it. A message that starts with such a line
@@ -349,7 +277,7 @@ sending, through the tool and the CLI alike; `hal(call tasks done)` covers one p
 - `hal screenshot <file.png>` saves the window as a PNG to check your work visually. The
   app renders it itself: no permission needed, and it works while the window is in the
   background. Read the PNG to look at it.
-- `hal merge <id>` hands a pending update of a customized built-in to a new Claude thread.
+- `hal merge <id>` hands a pending update of a customized built-in to a new thread.
 - `hal reset <id>` drops the user's copy of a built-in (it's moved to a backup folder).
 - `hal processes [id]` lists the processes plugins have started: pid, pty or pipe, running
   or exit code, output size, command.
@@ -640,7 +568,7 @@ so driving their UI with `hal` can't send messages, answer prompts or loosen a t
   sends on your own behalf even as a built-in (the transcript names you; a built-in's lone slash
   command such as `/compact` goes without the sender line, so the CLI still runs it), `quiet`
   keeps the thread's place in the sidebar, and `meta` is (key, value) pairs kept with the
-  message and never sent to Claude. Read them back with `host::item_meta(thread, item)` to draw
+  message and never sent to the agent. Read them back with `host::item_meta(thread, item)` to draw
   your own messages differently in a transcript (the conversation draws an `auto-compact` one as
   a divider). The app adds `hal.*` keys itself: `hal.compact.pre-tokens`/`post-tokens` on a
   `/compact` once it's done. `host::item_time(thread, item)` says when an item entered the
@@ -653,8 +581,7 @@ so driving their UI with `hal` can't send messages, answer prompts or loosen a t
 
 ## Agent providers
 
-A plugin can run threads on another agent CLI (Codex, Gemini CLI, …), the way the app runs Claude
-Code. `sdk::agent` explains it: declare `.capability("agent-provider")` (no approval needed) and
+A provider plugin runs threads through its agent CLI. `sdk::agent` explains it: declare `.capability("agent-provider")` (no approval needed) and
 "process", say what you offer with `agent::provide` (its models show in the model picker as
 `<plugin-id>:<model>`), answer `agent.start`/`agent.command`/`agent.stop` in `call` with
 `agent::Request::parse`, and report what the agent does with `agent::emit`. Keep each session's
@@ -672,15 +599,14 @@ tool like `sqlite3`), answer `import.list` with `import::offer` and `import.load
 call has a time limit. `host::home_dir()` and `host::read_file_range` help with other apps'
 files. The ⌘K window *Import conversations…* lists every importer's offers.
 
-## Teaching Claude a plugin: `call` and skills
+## Teaching agents a plugin: `call` and skills
 
-A plugin can be driven by Claude: implement `Plugin::call(method, args, caller)`, which
+A plugin can be driven by an agent: implement `Plugin::call(method, args, caller)`, which
 `hal call <plugin-id> <method> [args…]` runs (the tool with `["call", "<plugin-id>", "<method>",
 …]`; `<plugin-id>` may be just its last part,
 `tasks` for `halicarnassus.tasks`). `caller` has the calling thread's id and folder; the `Ok`
-or `Err` text is printed for Claude. Declare a skill in the manifest with
-`.skill(name, description, body)` to teach the methods: the app writes it into every new
-session as `halicarnassus:<name>`, and only the description sits in context until it's used.
+or `Err` text is returned to the agent. Declare a skill in the manifest with
+`.skill(name, description, body)` to teach the methods: Claude Code loads it as `halicarnassus:<name>`, and only the description sits in context until it's used.
 Keep the description to when it applies.
 
 Plugins reach each other the same way: `host::call_plugin(plugin, method, args)` runs another
@@ -692,7 +618,7 @@ folder), and its answer isn't returned. The composer takes `insert <text>` and
 A plugin can add to the composer's `@` popup: `host::set_mentionables(&MentionSource {{ kind:
 "task", name: "Tasks", icon, folders, open_method: "open", items, .. }})`, where each
 `Mentionable` has a `token` (`T-k3f9`), a `title` and `detail` for the popup row, a `label` for
-its chip, an `icon` (empty: the source's), and `context` that's sent to Claude with a message
+its chip, an `icon` (empty: the source's), and `context` that's sent to the agent with a message
 that mentions it. The composer writes `@task:T-k3f9`, draws it as a chip (a click runs your
 `open_method` with the token), and appends a `<mention-context …>` block. Sent messages show
 it as a chip too, with the label and icon you offer now (a task marked done changes every chip
@@ -835,7 +761,7 @@ the user clicks Load changes in Settings › Plugins, or at the next launch):
 
 When the app updates a built-in the user has customized, it merges the new version into their
 copy by itself if that's clean and builds. Otherwise `hal status` shows the update as pending,
-and the Plugins panel offers *Merge with Claude*, which writes the merge into the copy and
+and the Plugins panel offers *Merge with agent*, which writes the merge into the copy and
 opens a thread for it. In that thread:
 
 - Conflict markers are diff3-style: `<<<<<<< ours` is the user's version, `||||||| original`
@@ -849,43 +775,11 @@ opens a thread for it. In that thread:
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn permission_rules_cover_routine_commands_only() {
-        let rules = hal_permission_rules();
-        let has = |command: &str| rules.iter().any(|r| r.ends_with(&format!(" {command}:*)")));
-        for command in ["restart", "build", "ui", "click", "keys", "status", "views"] {
-            assert!(has(command), "{command} should be pre-approved");
-        }
-        for command in
-            ["grant", "revoke", "reset", "merge", "place", "layout", "new", "customize", "open"]
-        {
-            assert!(!has(command), "{command} must still ask");
-        }
-        assert!(rules.iter().all(|r| r.starts_with("Bash(") && r.contains(&quote(&cli_path()))));
-    }
-
-    #[test]
-    fn sessions_get_the_tool_hook_and_rules_for_hal_commands_cover_the_cli() {
-        let rules =
-            PermissionRules { deny: vec!["hal(thread send)".into()], ..PermissionRules::default() };
-        let settings: serde_json::Value = serde_json::from_str(&session_settings(&rules)).unwrap();
-        let hooks = settings["hooks"]["PreToolUse"].as_array().unwrap();
-        let tool = hooks.iter().find(|h| h["matcher"] == hal_rules::TOOL).unwrap();
-        assert!(tool["hooks"][0]["command"].as_str().unwrap().ends_with(" hook hal-tool"));
-        let deny = settings["permissions"]["deny"].as_array().unwrap();
-        assert_eq!(deny.len(), 1);
-        assert!(deny[0].as_str().unwrap().ends_with(" thread send:*)"));
-        assert!(deny[0].as_str().unwrap().starts_with("Bash("));
-    }
-
     #[test]
     fn the_mcp_server_is_told_its_thread() {
-        let config: serde_json::Value = serde_json::from_str(&mcp_config("t-1")).unwrap();
-        let server = &config["mcpServers"]["hal"];
-        assert_eq!(server["args"], serde_json::json!(["mcp"]));
-        assert_eq!(server["env"]["HAL_THREAD"], "t-1");
-        assert!(server["command"].as_str().unwrap().ends_with("/hal"));
+        let server = super::hal_mcp_server("t-1");
+        assert_eq!(server.args, ["mcp"]);
+        assert_eq!(server.env["HAL_THREAD"], "t-1");
+        assert!(server.command.ends_with("/hal"));
     }
 }

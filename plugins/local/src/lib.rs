@@ -15,7 +15,7 @@
 //! - **Escalation:** `escalate(reason)` starts a thread in the same
 //!   folder, nested under this one, seeded with the conversation and the
 //!   reason, and opens it in the pane, on the hand-over model Settings
-//!   choose (any provider's; Claude Code's default unless set). Settings choose whether that happens
+//!   choose. Settings choose whether that happens
 //!   at once (the default) or after the user confirms on a card. A thread a
 //!   plugin started (the mini-agent's) leaves escalating to that plugin: the
 //!   call shows in its transcript and the turn ends.
@@ -70,9 +70,9 @@ const URL_KEY: &str = "url";
 /// `host::kv`: `confirm` to ask before handing over. Unset: at once.
 const ESCALATE_KEY: &str = "escalate";
 /// `host::kv`: the model escalations start on, any provider's but ours
-/// (`hal.codex:…` for Codex's). Unset: Claude Code's default. (Named from
+/// (`hal.codex:…` for Codex's). Unset: an available non-local model. (Named from
 /// when only Claude's were offered.)
-const CLAUDE_MODEL_KEY: &str = "claude-model";
+const HANDOVER_MODEL_KEY: &str = "claude-model";
 /// `host::kv`: the model threads use when they name none (a served model's
 /// id). Unset, or no longer served: the first the server lists. Threads and
 /// the mini-agent see it first in our model list.
@@ -172,6 +172,12 @@ struct Local {
     finding: Option<String>,
     /// Why turning local models off was refused (the last provider on).
     refused: Option<String>,
+}
+
+fn utility_text(body: &str) -> Option<String> {
+    let json = Value::parse(body)?;
+    let message = json.get("choices")?.as_array()?.first()?.get("message")?;
+    message.get("content")?.as_str().map(str::to_owned)
 }
 
 impl Local {
@@ -501,7 +507,7 @@ impl Local {
 
     /// Tell the host what we offer now.
     /// While looking again, the models found last stay offered: looking
-    /// happens on every reload, and the mini-agent would fall back to Haiku
+    /// happens on every reload, and the mini-agent would lose its local model
     /// meanwhile.
     fn report(&mut self, status: Status) {
         let last = match &self.status {
@@ -538,6 +544,8 @@ impl Local {
         // Echoes: the loop says when it reads each message, so one sent mid-turn
         // joins the transcript where the model took it in.
         let info = ProviderInfo {
+            utility: Some(agent::Utility::Standalone),
+            fast_model: default,
             name: NAME.into(),
             available,
             note,
@@ -607,6 +615,53 @@ impl Local {
         }
     }
 
+    fn start_utility(request: &hal_sdk::utility::Request<'_>) -> Result<(), String> {
+        if Self::off() {
+            return Err("Local models are off.".into());
+        }
+        let message = |role, content| {
+            json::object([("role", json::string(role)), ("content", json::string(content))])
+        };
+        let body = json::object([
+            ("model", json::string(request.model)),
+            (
+                "messages",
+                Value::Array(vec![
+                    message("system", request.instructions),
+                    message("user", request.input),
+                ]),
+            ),
+            ("stream", Value::Bool(false)),
+        ]);
+        let response =
+            http::post(&format!("{}/chat/completions", Self::url().trim_end_matches('/')))
+                .json(&body)
+                .timeout_ms(60_000)
+                .send(request.session)?;
+        session::save(request.session, &response.handle);
+        Ok(())
+    }
+
+    fn utility_response(id: &str) {
+        let Some(handle) = session::load::<u32>(id) else { return };
+        let mut response = http::Response::from_handle(handle, 0);
+        let Some(state) = response.state() else { return };
+        if !state.done {
+            return;
+        }
+        let body = response.read_string();
+        response.forget();
+        session::remove(id);
+        let result = match (state.error, state.status) {
+            (Some(error), _) => Err(error),
+            (None, Some(status)) if !(200..300).contains(&status) => {
+                Err(http::status_error(status, &body))
+            }
+            _ => utility_text(&body).ok_or_else(|| "The local model returned no text.".to_owned()),
+        };
+        hal_sdk::utility::finish(id, result);
+    }
+
     fn start(&mut self, id: &str, config: &StartRequest) {
         let parent = host::thread(&config.hal.thread).and_then(|t| t.parent);
         let parent_plugin = match parent {
@@ -647,6 +702,13 @@ impl Local {
     }
 
     fn stop(&mut self, id: &str) {
+        if id.starts_with("utility-") {
+            if let Some(handle) = session::load::<u32>(id) {
+                http::Response::from_handle(handle, 0).forget();
+                session::remove(id);
+            }
+            return;
+        }
         if let Some(mut sess) = self.sessions.remove(id)
             && let Some(turn) = sess.turn.take()
         {
@@ -862,7 +924,7 @@ impl Env for HostEnv<'_> {
         let model = sess.model.clone().unwrap_or_else(|| self.default_model.clone());
         let seed = transcript::seed(reason, &model, &transcript::entries(&items, 12_000));
         let options = ThreadOptions {
-            model: Some(hand_over_model().unwrap_or_else(|| "default".into())),
+            model: Some(hand_over_model().ok_or("Enable a non-local model for hand-over.")?),
             // As the local thread's: escalating mustn't loosen it.
             mode: sess.mode,
             effort: None,
@@ -947,33 +1009,44 @@ fn remember_thread(mut threads: Vec<String>, thread: &str) -> Vec<String> {
 }
 
 /// Tell `plugin` which model hand-overs use (`hand-over-model <value>`, ""
-/// for Claude Code's default), so the escalations it handles go
+/// when none is available), so the escalations it handles go
 /// to the one chosen in Settings › Providers › Local models.
 fn tell_hand_over_model(plugin: &str) {
     let model = hand_over_model().unwrap_or_default();
     host::call_plugin(plugin, "hand-over-model", &[model]);
 }
 
-/// The model hand-overs start on: the setting's, while it's offered (a
-/// provider turned off takes its models away). `None`: Claude Code's default.
+/// A saved hand-over model when available, otherwise the non-local default
+/// for new threads or an available non-local provider’s fast model.
 fn hand_over_model() -> Option<String> {
-    let saved = host::kv_get(CLAUDE_MODEL_KEY).filter(|m| !m.is_empty())?;
-    let models = host::models();
-    // Claude Code's list may not be in yet; its models' values aren't
-    // qualified. A provider plugin's must be offered now (not turned off or gone).
-    let offered = models.iter().any(|m| m.value == saved)
-        || models::Providers::load().provider_id(&saved).is_none();
-    offered.then_some(saved)
+    let providers = models::Providers::load();
+    let available: Vec<_> = host::models()
+        .into_iter()
+        .filter(|m| providers.provider_id(&m.value) != Some(ID))
+        .collect();
+    let find = |value: String| {
+        let qualified = models::saved_model_id(&value);
+        available.iter().find(|m| m.value == qualified).map(|m| m.value.clone())
+    };
+    host::kv_get(HANDOVER_MODEL_KEY)
+        .and_then(&find)
+        .or_else(|| host::new_thread_defaults().model.and_then(&find))
+        .or_else(|| {
+            host::providers()
+                .into_iter()
+                .filter(|p| p.id != ID && p.available && p.enabled)
+                .filter_map(|p| host::provider_fast_model(&p.id))
+                .find_map(find)
+        })
+        .or_else(|| available.first().map(|m| m.value.clone()))
 }
 
-/// The hand-over model's name ("Claude" for Claude Code's default).
 fn hand_over_name() -> String {
-    match hand_over_model() {
-        Some(value) => {
+    hand_over_model()
+        .map(|value| {
             models::selected_model_name(Some(&value), &host::models(), &models::Providers::load()).1
-        }
-        None => "Claude".into(),
-    }
+        })
+        .unwrap_or_else(|| "an available non-local model".into())
 }
 
 /// The hand-over model changed: tell every plugin that handles escalations.
@@ -1132,6 +1205,7 @@ impl Plugin for Local {
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         match event {
+            UiEvent::Action(a) if a.starts_with("utility-") => Self::utility_response(&a),
             UiEvent::Action(a) if a == MODELS_TAG => self.probe_news(),
             UiEvent::Action(a) if a.starts_with(CHAT_TAG) => {
                 let id = a.strip_prefix(CHAT_TAG).unwrap_or_default();
@@ -1160,7 +1234,7 @@ impl Plugin for Local {
                 ("default-model", id) => self.set_default_model(id),
                 (FIND_BEST, _) => self.find_best(),
                 ("claude-model", value) => {
-                    host::kv_set(CLAUDE_MODEL_KEY, Some(value).filter(|v| !v.is_empty()));
+                    host::kv_set(HANDOVER_MODEL_KEY, Some(value).filter(|v| !v.is_empty()));
                     tell_parents();
                 }
                 _ => {}
@@ -1213,6 +1287,10 @@ impl Plugin for Local {
     }
 
     fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
+        if method == "agent.utility" {
+            Self::start_utility(&hal_sdk::utility::Request::parse(&args)?)?;
+            return Ok(String::new());
+        }
         match Request::parse(method, &args) {
             Some(Ok(Request::Start { session, config })) => self.start(&session, &config),
             Some(Ok(Request::Command { session, command })) => self.command(&session, command)?,
@@ -1284,7 +1362,7 @@ impl Local {
     fn settings(&self, hl: Option<&str>) -> El {
         let url = Self::url();
         let confirm = Self::confirm();
-        let hand_over = hand_over_model().unwrap_or_default();
+        let hand_over = host::kv_get(HANDOVER_MODEL_KEY).unwrap_or_default();
         let providers = models::Providers::load();
         // Every provider's models but ours, by provider, Claude Code's
         // first with its default (there even before its list is in).
@@ -1294,14 +1372,11 @@ impl Local {
             .filter(|m| m.value != "default" && providers.provider_id(&m.value) != Some(ID))
             .collect();
         let mut hand_over_rows = vec![
-            provider_heading("Claude Code"),
-            choice(hand_over.is_empty(), action("claude-model", ""))
-                .child(text("Claude Code's default").text_sm()),
+            choice(host::kv_get(HANDOVER_MODEL_KEY).is_none(), action("claude-model", ""))
+                .child(text("Automatic").text_sm()),
         ];
         for group in models::by_provider(&others, &providers) {
-            if group.provider != models::CLAUDE {
-                hand_over_rows.push(provider_heading(&group.name));
-            }
+            hand_over_rows.push(provider_heading(&group.name));
             hand_over_rows.extend(group.models.into_iter().map(|m| {
                 choice(hand_over == m.value, action("claude-model", &m.value))
                     .child(text(m.display_name.clone()).text_sm())
@@ -1642,6 +1717,18 @@ export_plugin!(Local);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utility_completion_reads_openai_compatible_text() {
+        assert_eq!(
+            utility_text(r#"{"choices":[{"message":{"content":"Sidebar layout"}}]}"#).as_deref(),
+            Some("Sidebar layout")
+        );
+        assert_eq!(
+            utility_text(r#"{"choices":[{"message":{"content":null,"tool_calls":[]}}]}"#),
+            None
+        );
+    }
 
     #[test]
     fn threads_handing_escalations_to_their_parent_are_capped() {
