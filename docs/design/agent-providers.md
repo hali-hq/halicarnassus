@@ -86,8 +86,8 @@ assistant text or a command failure through `agent-emit` and cancels the request
 A provider that needs an existing turn advertises `utility: "AfterTurn"`. Hal names its worktree
 from the first message immediately and asks for a title after the originating thread finishes
 its first turn. Codex uses its native `thread/sample`, which returns no text when the model
-attempts a tool. Selecting Codex explicitly for a thread on another provider leaves the
-first-message title in place because Codex needs its own source turn.
+attempts a tool. When Codex is pinned for a thread on another provider, naming falls back
+to that thread provider’s fast model. Antigravity advertises Gemini Hydrogen for this purpose.
 
 ## Provider and host responsibilities
 

@@ -857,7 +857,10 @@ impl Antigravity {
         }
         let info = ProviderInfo {
             utility: Some(agent::Utility::Standalone),
-            fast_model: models.iter().find(|m| m.value.contains("flash")).map(|m| m.value.clone()),
+            fast_model: models
+                .iter()
+                .find(|m| m.value.contains("hydrogen"))
+                .map(|m| m.value.clone()),
             name: NAME.into(),
             available: matches!(status, Status::Ready(_)),
             note,

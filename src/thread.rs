@@ -1271,7 +1271,18 @@ impl Thread {
     fn suggest_title(&mut self, text: String, cx: &mut Context<Self>) {
         let provider = self.effective_provider(cx);
         let choice = crate::settings::get(|s| s.mini_agent_model.clone());
-        let model = agent::utility::select(choice.as_deref(), provider.as_deref(), cx);
+        let provider = provider.as_deref();
+        let model = match agent::utility::select(choice.as_deref(), provider, cx) {
+            // A pinned model that samples its own turns has no source turn here.
+            // Ask the thread provider for its fast model instead.
+            Some(m)
+                if m.utility == Some(protocol::Utility::AfterTurn)
+                    && Some(m.provider.as_str()) != provider =>
+            {
+                agent::utility::select(None, provider, cx)
+            }
+            model => model,
+        };
         match model {
             Some(model) if model.utility == Some(protocol::Utility::Standalone) => {
                 self.request_title(model, text, None, cx)
@@ -1280,7 +1291,6 @@ impl Thread {
                 self.name_worktree(&git::name_from(&text), cx);
                 if let Some(model) = model
                     && model.utility == Some(protocol::Utility::AfterTurn)
-                    && Some(&model.provider) == provider.as_ref()
                 {
                     self.pending_title = Some(PendingTitle {
                         model,
