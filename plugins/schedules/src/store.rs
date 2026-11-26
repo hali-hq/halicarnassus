@@ -37,6 +37,9 @@ pub struct Schedule {
     pub remaining: Option<u32>,
     /// It stops by itself after this (unix seconds); None: never.
     pub until: Option<u64>,
+    /// A run missed by more than a day (the app closed, the Mac asleep) is
+    /// logged and skipped rather than caught up.
+    pub skip_late: bool,
     pub enabled: bool,
     /// Why it stopped by itself (ran its count, past its end date).
     pub ended: Option<String>,
@@ -63,6 +66,7 @@ persist!(Schedule {
     keep,
     remaining,
     until,
+    skip_late,
     enabled,
     ended,
     created,

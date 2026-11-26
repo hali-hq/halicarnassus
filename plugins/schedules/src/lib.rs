@@ -54,6 +54,8 @@ const APPEAR_SECS: u64 = 60;
 const START_SECS: u64 = 600;
 /// What a run's final reply starts with when the user should look.
 const ALERT: &str = "ALERT";
+/// With `skip_late`, a run missed by more than this is skipped, not caught up.
+const SKIP_LATE_SECS: u64 = 86_400;
 /// The longest note kept for a run.
 const NOTE_CHARS: usize = 160;
 
@@ -287,14 +289,17 @@ impl Schedules {
                 changed = true;
                 continue;
             }
-            let Ok(cron) = cron::parse_when(&s.when) else { continue };
-            let Some(due) = cron.next_after(s.anchor, offset) else { continue };
+            let Ok(when) = cron::parse_when(&s.when, now, offset) else { continue };
+            let Some(due) = when.next_after(s.anchor, offset) else { continue };
             if due > now {
                 continue;
             }
+            // The last time it came due: the one a catch-up run stands for.
+            let (times, last) = when.between(s.anchor, now, offset, 1000);
+            let last = last.unwrap_or(due);
+            let skip = s.skip_late && now - last > SKIP_LATE_SECS;
             if now - due > LATE_SECS {
-                let times = cron.count_between(s.anchor, now, offset, 1000);
-                let note = if times == 1 {
+                let mut note = if times == 1 {
                     format!(
                         "Due {}, while the app was closed or the Mac asleep",
                         cron::label(due, now, offset)
@@ -305,6 +310,9 @@ impl Schedules {
                         cron::label(due, now, offset)
                     )
                 };
+                if skip {
+                    note.push_str("; not run, as it was more than a day late");
+                }
                 let id = s.id.clone();
                 self.runs.push(Run {
                     schedule: id,
@@ -316,7 +324,12 @@ impl Schedules {
             }
             self.list[ix].anchor = now;
             changed = true;
-            self.start_run(ix, false);
+            if !skip {
+                self.start_run(ix, false);
+            }
+            if when.is_once() {
+                self.end(ix, if skip { "Missed its one run" } else { "Ran its one run" });
+            }
         }
         if changed {
             self.save();
@@ -331,7 +344,9 @@ impl Schedules {
                 self.list
                     .iter()
                     .filter(|s| s.enabled)
-                    .filter_map(|s| cron::parse_when(&s.when).ok()?.next_after(s.anchor, offset))
+                    .filter_map(|s| {
+                        cron::parse_when(&s.when, now, offset).ok()?.next_after(s.anchor, offset)
+                    })
                     .min()
             })
             .flatten();
@@ -350,7 +365,9 @@ impl Schedules {
         if !s.enabled || self.paused {
             return None;
         }
-        let next = cron::parse_when(&s.when).ok()?.next_after(s.anchor, host::utc_offset())?;
+        let offset = host::utc_offset();
+        let next =
+            cron::parse_when(&s.when, host::now(), offset).ok()?.next_after(s.anchor, offset)?;
         if s.until.is_some_and(|until| next > until) {
             return None;
         }
@@ -731,8 +748,8 @@ impl Schedules {
 
     /// Add a schedule, or replace the one with its id. Checks it first.
     fn put(&mut self, mut s: Schedule) -> Result<String, String> {
-        check(&s)?;
         let now = host::now();
+        check(&mut s, now, host::utc_offset())?;
         let existing = self.index(&s.id);
         if existing.is_none() {
             s.id = new_id(&self.list);
@@ -812,7 +829,9 @@ impl Schedules {
 
 /// Whether a schedule can be saved: it has a name, a prompt, a folder that
 /// exists, and a time that parses.
-fn check(s: &Schedule) -> Result<(), String> {
+/// A one-off is kept with its year written in (see [`cron::When::canonical`])
+/// and, if it's on, must still be to come.
+fn check(s: &mut Schedule, now: u64, offset: i32) -> Result<(), String> {
     if s.name.trim().is_empty() {
         return Err("Give it a name.".into());
     }
@@ -822,7 +841,14 @@ fn check(s: &Schedule) -> Result<(), String> {
     if s.cwd.trim().is_empty() {
         return Err("Say which folder it runs in.".into());
     }
-    cron::parse_when(&s.when)?;
+    let when = cron::parse_when(&s.when, now, offset)?;
+    s.when = when.canonical(&s.when);
+    if s.enabled && when.is_once() && when.next_after(now, offset).is_none() {
+        return Err(format!(
+            "{} has passed: pick a time still to come.",
+            s.when.trim_start_matches("on ")
+        ));
+    }
     Ok(())
 }
 
@@ -998,9 +1024,20 @@ mod tests {
             when: "hourly".into(),
             ..Default::default()
         };
-        assert!(check(&ok).is_ok());
-        assert!(check(&Schedule { name: " ".into(), ..ok.clone() }).is_err());
-        assert!(check(&Schedule { when: "sometimes".into(), ..ok.clone() }).is_err());
-        assert!(check(&Schedule { prompt: String::new(), ..ok }).is_err());
+        // 2026-11-26 12:00 UTC.
+        let now = 1_795_694_400;
+        let check = |s: Schedule| check(&mut s.clone(), now, 0);
+        assert!(check(ok.clone()).is_ok());
+        assert!(check(Schedule { name: " ".into(), ..ok.clone() }).is_err());
+        assert!(check(Schedule { when: "sometimes".into(), ..ok.clone() }).is_err());
+        assert!(check(Schedule { prompt: String::new(), ..ok.clone() }).is_err());
+        // A one-off gets its year, and must be to come if it's on.
+        let mut once = Schedule { when: "jan 20 9:00".into(), enabled: true, ..ok.clone() };
+        assert!(super::check(&mut once, now, 0).is_ok());
+        assert_eq!(once.when, "on 2027-01-20 09:00");
+        let past = Schedule { when: "2026-11-26 11:00".into(), enabled: true, ..ok.clone() };
+        assert!(check(past.clone()).is_err());
+        // Off (it ran already): kept as it is.
+        assert!(check(Schedule { enabled: false, ..past }).is_ok());
     }
 }

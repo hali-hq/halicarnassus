@@ -39,8 +39,8 @@ const KEEP: &str = "f-keep";
 const COUNT: &str = "f-count";
 const UNTIL: &str = "f-until";
 /// Timing short forms offered as chips in the form.
-const PRESETS: [&str; 6] =
-    ["every 30m", "hourly", "daily 9:00", "weekdays 9:00", "mon 9:00", "0 */4 * * *"];
+const PRESETS: [&str; 7] =
+    ["every 30m", "hourly", "daily 9:00", "weekdays 9:00", "mon 9:00", "0 */4 * * *", "in 1h"];
 /// How often "next run in…" is brought up to date while the pane is drawn.
 const CLOCK_MS: u32 = 30_000;
 
@@ -75,6 +75,7 @@ struct Draft {
     effort: String,
     mode: Mode,
     worktree: bool,
+    skip_late: bool,
     enabled: bool,
     /// Rules one per line (or comma-separated).
     allow: String,
@@ -99,6 +100,7 @@ impl Draft {
             effort: s.effort.clone().unwrap_or_default(),
             mode: s.mode,
             worktree: s.worktree,
+            skip_late: s.skip_late,
             enabled: s.enabled,
             allow: s.allow.join("\n"),
             deny: s.deny.join("\n"),
@@ -196,6 +198,7 @@ impl Draft {
         s.effort = Some(self.effort.trim().to_owned()).filter(|e| !e.is_empty());
         s.mode = self.mode;
         s.worktree = self.worktree;
+        s.skip_late = self.skip_late;
         s.allow = rules(&self.allow);
         s.deny = rules(&self.deny);
         s.ask = rules(&self.ask);
@@ -328,6 +331,12 @@ fn act(p: &mut Schedules, action: &str) {
         "mode" => {
             if let Some(d) = &mut p.ui.draft {
                 d.mode = d.mode.next();
+            }
+            return;
+        }
+        "skip-late" => {
+            if let Some(d) = &mut p.ui.draft {
+                d.skip_late = !d.skip_late;
             }
             return;
         }
@@ -571,7 +580,9 @@ fn row(p: &Schedules, s: &Schedule, selected: bool, now: u64, offset: i32) -> El
         Some(r) => r.status.color(),
         None => "text-faint",
     };
-    let mut meta = vec![s.when.clone(), state];
+    // A one-off's date is in its state ("Next Wed 20 Jan 09:00"): say "Once".
+    let once = cron::parse_when(&s.when, now, offset).is_ok_and(|w| w.is_once());
+    let mut meta = vec![if once { "Once".to_owned() } else { s.when.clone() }, state];
     if let Some(r) = last {
         meta.push(format!("{} {}", r.status.title(), util::ago(r.at, now)));
     }
@@ -641,6 +652,9 @@ fn details(p: &Schedules, s: &Schedule, now: u64, offset: i32) -> El {
     }
     if s.worktree {
         facts.push("New worktree per run".into());
+    }
+    if s.skip_late {
+        facts.push("Skips runs over a day late".into());
     }
     if let Some(n) = s.remaining {
         facts.push(format!("{n} run{} left", if n == 1 { "" } else { "s" }));
@@ -786,19 +800,16 @@ fn form(p: &Schedules, d: &Draft) -> El {
         ["save", "cancel"].iter().flat_map(|n| keys_of(p, n).iter().cloned()).collect();
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     let (now, offset) = (host::now(), host::utc_offset());
-    let timing = match cron::parse_when(&d.when) {
-        Ok(cron) => {
-            let mut at = now;
-            let mut times = Vec::new();
-            for _ in 0..3 {
-                let Some(next) = cron.next_after(at, offset) else { break };
-                times.push(cron::label(next, now, offset));
-                at = next;
-            }
-            if times.is_empty() {
-                text("Never comes up").text_xs().text_color("danger")
-            } else {
-                text(format!("Next: {}", times.join(", "))).text_xs().text_color("text-faint")
+    let timing = match cron::parse_when(&d.when, now, offset) {
+        Ok(when) => {
+            let times = cron::upcoming(&when, now, offset, 3);
+            match (times.as_slice(), when.is_once()) {
+                ([], true) => text("That time has passed").text_xs().text_color("danger"),
+                ([], false) => text("Never comes up").text_xs().text_color("danger"),
+                ([once], true) => text(format!("Once: {once}, then it turns itself off"))
+                    .text_xs()
+                    .text_color("text-faint"),
+                _ => text(format!("Next: {}", times.join(", "))).text_xs().text_color("text-faint"),
             }
         }
         Err(err) => text(err).text_xs().text_color("danger"),
@@ -850,13 +861,19 @@ fn form(p: &Schedules, d: &Draft) -> El {
                     div()
                         .flex_col()
                         .gap(6.)
-                        .child(field(WHEN, "weekdays 9:00, every 30m, or cron: 30 8 * * 1-5", 1, &keys))
+                        .child(field(WHEN, "weekdays 9:00, every 30m, once: jan 20 9:00 or in 2h, or cron: 30 8 * * 1-5", 1, &keys))
                         .child(
                             div()
                                 .flex_row()
                                 .flex_wrap()
                                 .gap(4.)
-                                .children(PRESETS.iter().map(|w| chip(w, action("preset", w), d.when.trim() == *w))),
+                                .children(PRESETS.iter().map(|w| chip(w, action("preset", w), d.when.trim() == *w)))
+                                .child({
+                                    // A one-off: tomorrow at 9, as the date it's kept as.
+                                    let tomorrow = format!("on {} 09:00", cron::date(now + 86_400, offset));
+                                    let on = d.when.trim() == tomorrow;
+                                    chip("once: tomorrow 9:00", action("preset", &tomorrow), on)
+                                }),
                         )
                         .child(timing),
                 ))
@@ -906,6 +923,11 @@ fn form(p: &Schedules, d: &Draft) -> El {
                         .flex_col()
                         .gap(8.)
                         .child(toggle("Each run in a new git worktree", d.worktree, "worktree"))
+                        .child(toggle(
+                            "Skip runs missed by more than a day (the app closed, the Mac asleep)",
+                            d.skip_late,
+                            "skip-late",
+                        ))
                         .child(toggle("On", d.enabled, "enabled"))
                         .child(
                             div()
