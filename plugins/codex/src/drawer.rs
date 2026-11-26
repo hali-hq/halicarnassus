@@ -39,10 +39,12 @@ struct Read {
     detail: Detail,
     pending: Option<(String, Lines)>,
     cost: Option<String>,
-    steps: Vec<String>,
+    steps: Vec<Value>,
+    thread: String,
     report: Option<String>,
     history_done: bool,
     metadata_done: bool,
+    published: bool,
     request: String,
     profile: Option<String>,
     path: Option<String>,
@@ -114,6 +116,7 @@ impl DrawerReads {
             self.next_id += 1;
             let proc = format!("drawer-read-{}-{}", view.id, self.next_id);
             let mut read = Read {
+                thread,
                 session,
                 detail,
                 pending: None,
@@ -122,6 +125,7 @@ impl DrawerReads {
                 report: None,
                 history_done: !detail.history(),
                 metadata_done: false,
+                published: false,
                 request: proc.clone(),
                 profile: None,
                 path: None,
@@ -138,52 +142,26 @@ impl DrawerReads {
         }
         let read = &self.views[&view.id];
         let cost = read.cost.as_deref().unwrap_or("Reading Codex usage…");
+        if child {
+            let usage = read.tokens.iter().map(String::as_str).chain([cost]).collect::<Vec<_>>();
+            return div().text_xs().text_color("text-faint").child(usage.join(" · "));
+        }
         div()
             .flex_col()
             .gap(4.)
-            .child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(6.)
-                    .when(child, |d| d.child(text("Cost").text_color("text-faint")))
-                    .child(sel_text(cost.to_owned()))
-                    .when(read.pending.is_none(), |d| {
-                        d.child(
-                            icon_button("refresh")
-                                .tooltip("Refresh Codex usage")
-                                .on_click("refresh-drawer"),
-                        )
-                    }),
-            )
+            .child(div().flex_row().items_center().gap(6.).child(sel_text(cost.to_owned())).when(
+                read.pending.is_none(),
+                |d| {
+                    d.child(
+                        icon_button("refresh")
+                            .tooltip("Refresh Codex usage")
+                            .on_click("refresh-drawer"),
+                    )
+                },
+            ))
             .when_some(read.tokens.as_deref(), |d, t| {
                 d.child(text(t.to_owned()).text_color("text-muted"))
             })
-            .when_some(child.then_some(read.profile.as_deref()).flatten(), |d, p| {
-                d.child(text(p.to_owned()).text_color("text-muted"))
-            })
-            .when(child && read.path.is_some(), |d| {
-                d.child(ghost_button("Open transcript").on_click("open-rollout"))
-            })
-            .when(steps && !read.steps.is_empty(), |d| {
-                d.child(text("Steps").semibold())
-                    .children(read.steps.iter().map(|s| text(s.clone()).text_color("text-muted")))
-            })
-            .when_some(report.then_some(read.report.as_deref()).flatten(), |d, r| {
-                d.child(text("Result").semibold()).child(markdown(r.to_owned()))
-            })
-    }
-
-    pub fn open_rollout(&self, view: &ViewInfo) {
-        if let Some(path) = self.views.get(&view.id).and_then(|r| r.path.as_ref())
-            && let Some(thread) = prop(view, "thread")
-        {
-            workspace::open_in_thread_tab(
-                Some(view.id),
-                &thread,
-                &Ref::file(path.clone()).as_string(),
-            );
-        }
     }
 
     pub fn recorded(&mut self, msg: &str) {
@@ -264,9 +242,8 @@ impl DrawerReads {
                     {
                         read.steps = entries
                             .iter()
-                            .filter_map(|e| rpc::tool(e.get("item")?))
+                            .filter_map(|e| saved_step(e.get("item")?))
                             .take(8)
-                            .map(|(name, _)| name)
                             .collect();
                         read.steps.reverse();
                     }
@@ -280,6 +257,7 @@ impl DrawerReads {
             process::kill(proc);
         }
         if changed {
+            read.publish_child();
             host::request_render();
         }
     }
@@ -298,6 +276,30 @@ impl DrawerReads {
 }
 
 impl Read {
+    // The Agents plugin owns the card and its keyboard actions. Supply the
+    // missing transcript fields when the asynchronous read completes.
+    fn publish_child(&mut self) {
+        if matches!(self.detail, Detail::Child { .. })
+            && self.history_done
+            && self.metadata_done
+            && !self.published
+        {
+            self.published = true;
+            let opt = |s: &Option<String>| s.as_deref().map_or(Value::Null, string);
+            let details = object([
+                ("profile", opt(&self.profile)),
+                ("path", opt(&self.path)),
+                ("report", opt(&self.report)),
+                ("steps", Value::Array(self.steps.clone())),
+            ]);
+            host::call_plugin(
+                "hal.agents",
+                "child-details",
+                &[self.thread.clone(), self.session.clone(), details.to_string()],
+            );
+        }
+    }
+
     fn metadata(&mut self, result: Option<&Value>) {
         self.metadata_done = true;
         if let Some(thread) = result
@@ -369,6 +371,25 @@ impl Read {
     }
 }
 
+fn saved_step(item: &Value) -> Option<Value> {
+    let (name, input) = rpc::tool(item)?;
+    let summary = ["command", "file_path", "query", "duration", "description"]
+        .iter()
+        .find_map(|key| input.get(key)?.as_str())
+        .unwrap_or_default();
+    let status = match item.get("status").and_then(Value::as_str) {
+        Some("inProgress") => "running",
+        Some("failed" | "declined") => "failed",
+        _ if item.get("exitCode").and_then(Value::as_f64).is_some_and(|c| c != 0.) => "failed",
+        _ => "done",
+    };
+    Some(object([
+        ("name", string(&name)),
+        ("summary", string(&summary.chars().take(240).collect::<String>())),
+        ("status", string(status)),
+    ]))
+}
+
 fn billing(result: &Value, thread: &str) -> String {
     let usage = result
         .get("threadUsage")
@@ -391,6 +412,15 @@ fn billing(result: &Value, thread: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_command_keeps_its_description_and_exit_status() {
+        let item = Value::parse(r#"{"type":"commandExecution","command":"cargo check","status":"completed","exitCode":1}"#).unwrap();
+        let step = saved_step(&item).unwrap();
+        assert_eq!(str_field(&step, "name").as_deref(), Some("Bash"));
+        assert_eq!(str_field(&step, "summary").as_deref(), Some("cargo check"));
+        assert_eq!(str_field(&step, "status").as_deref(), Some("failed"));
+    }
+
     #[test]
     fn cost_keeps_the_units_source_and_missing_values() {
         for (data, expected) in [
