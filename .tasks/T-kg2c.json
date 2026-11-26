@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "at": 1795667953,
+      "by": "Paulius Imbrasas",
+      "text": "Merged to main (b3a82941, branch follow-ups-for-github-pr-plugin) and published via `hal build hal.github-pr`. PR Timeline comments and reviews with bodies or inline comments now start collapsed (header only, with disclosure chevron and inline-comment count badge) and expand/collapse independently per pane on header click (`plugins/github-pr/src/{lib.rs,view.rs}`).",
+      "thread": "Follow-ups for GitHub PR plugin"
+    }
+  ],
+  "created": 1795648394,
+  "description": "In the GitHub PR plugin, comments should be collapsed by default so only each comment's header is initially visible.",
+  "id": "T-kg2c",
+  "labels": [
+    "ux"
+  ],
+  "priority": 0,
+  "size": "s",
+  "status": "done",
+  "title": "Collapse GitHub PR comments by default",
+  "updated": 1795667953
+}

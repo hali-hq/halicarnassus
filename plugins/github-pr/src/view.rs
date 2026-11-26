@@ -1011,8 +1011,17 @@ fn timeline(pane_key: &str, key: &Key, pr: &Pr, st: &PrState, ui: &PrUi) -> El {
     let body = if pr.timeline.is_empty() {
         message("Nothing has happened yet.", None)
     } else {
-        let mut rows: Vec<String> =
-            (0..pr.timeline.len()).map(|ix| format!("{}#{ix}", st.timeline_rev)).collect();
+        let any_expanded = !ui.expanded_comments.is_empty();
+        let mut rows: Vec<String> = pr
+            .timeline
+            .iter()
+            .enumerate()
+            .map(|(ix, ev)| {
+                let open = any_expanded
+                    && comment_key(ev).is_some_and(|k| ui.expanded_comments.contains(k.as_ref()));
+                timeline_row_key(st.timeline_rev, ix, open)
+            })
+            .collect();
         if pr.timeline_total > pr.timeline.len() as u64 {
             rows.push(format!("{}#{OLDER}", st.timeline_rev));
         }
@@ -1023,6 +1032,50 @@ fn timeline(pane_key: &str, key: &Key, pr: &Pr, st: &PrState, ui: &PrUi) -> El {
         ))
     };
     div().flex_1().min_h_0().flex_col().child(comment_box).child(body)
+}
+
+fn timeline_row_key(rev: u64, ix: usize, expanded: bool) -> String {
+    if expanded { format!("{rev}#{ix}:open") } else { format!("{rev}#{ix}") }
+}
+
+/// Parse a row key produced by [`timeline_row_key`] into `(index, expanded)`.
+pub fn parse_timeline_row_key(key: &str) -> Option<(usize, bool)> {
+    let row = key.rsplit('#').next()?;
+    let (ix_str, expanded) = match row.strip_suffix(":open") {
+        Some(s) => (s, true),
+        None => (row, false),
+    };
+    Some((ix_str.parse().ok()?, expanded))
+}
+
+/// Stable, position-independent key for a collapsible timeline card (`Comment`
+/// or `Review` with a body or inline comments). `None` for commits and bodyless
+/// reviews.
+pub fn comment_key(event: &Event) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    match event {
+        Event::Commit { .. } => None,
+        Event::Comment { author, body, at, url } => {
+            if body.trim().is_empty() {
+                return None;
+            }
+            Some(if !url.is_empty() {
+                Cow::Borrowed(url.as_str())
+            } else {
+                Cow::Owned(format!("c:{author}@{at}:{}", body.len()))
+            })
+        }
+        Event::Review { author, body, at, url, comments, .. } => {
+            if body.trim().is_empty() && comments.is_empty() {
+                return None;
+            }
+            Some(if !url.is_empty() {
+                Cow::Borrowed(url.as_str())
+            } else {
+                Cow::Owned(format!("r:{author}@{at}:{}:{}", body.len(), comments.len()))
+            })
+        }
+    }
 }
 
 /// The timeline row that says older events are on GitHub.
@@ -1044,16 +1097,28 @@ pub fn older(pr: &Pr) -> El {
         ))
 }
 
-/// One row of the timeline.
-pub fn event(pr: &Pr, event: &Event) -> El {
+/// One row of the timeline. Comments and reviews with a body or inline
+/// comments start collapsed (header only) and expand on click.
+pub fn event(pr: &Pr, event: &Event, expanded: bool) -> El {
     // A list row isn't bounded in width: give it the list's, so long
     // lines wrap or truncate.
     let padded = |card: El| div().w_full().px(PAD).py(6.).child(card);
+    let key = comment_key(event);
+    let open = expanded && key.is_some();
     match event {
         Event::Commit { oid, headline, author, at } => commit_row(pr, oid, headline, author, *at),
-        Event::Comment { author, body, at, url } => {
-            padded(card(author, "commented", None, *at, url).child(card_body(body)))
-        }
+        Event::Comment { author, body, at, url } => padded(
+            card(CardHead {
+                author,
+                did: "commented",
+                mark: None,
+                extra: None,
+                at: *at,
+                url,
+                toggle: key.as_deref().map(|k| (k, open)),
+            })
+            .when(open, |d| d.child(card_body(body))),
+        ),
         Event::Review { author, verdict, body, at, url, comments } => {
             let (glyph, color, _) = verdict_look(*verdict);
             let did = match verdict {
@@ -1062,10 +1127,20 @@ pub fn event(pr: &Pr, event: &Event) -> El {
                 Verdict::Dismissed => "reviewed (dismissed)",
                 Verdict::Commented | Verdict::Requested => "reviewed",
             };
+            let extra = (!comments.is_empty())
+                .then(|| format!("· {}", plural(comments.len() as u64, "inline comment")));
             padded(
-                card(author, did, Some((glyph, color)), *at, url)
-                    .when(!body.trim().is_empty(), |d| d.child(card_body(body)))
-                    .when(!comments.is_empty(), |d| d.child(inline_comments(comments))),
+                card(CardHead {
+                    author,
+                    did,
+                    mark: Some((glyph, color)),
+                    extra,
+                    at: *at,
+                    url,
+                    toggle: key.as_deref().map(|k| (k, open)),
+                })
+                .when(open && !body.trim().is_empty(), |d| d.child(card_body(body)))
+                .when(open && !comments.is_empty(), |d| d.child(inline_comments(comments))),
             )
         }
     }
@@ -1090,8 +1165,18 @@ fn commit_row(pr: &Pr, oid: &str, headline: &str, author: &str, at: u64) -> El {
         .child(text(when(at)).text_xs().text_color("text-faint").flex_none().nowrap())
 }
 
+struct CardHead<'a> {
+    author: &'a str,
+    did: &'a str,
+    mark: Option<(&'static str, &'static str)>,
+    extra: Option<String>,
+    at: u64,
+    url: &'a str,
+    toggle: Option<(&'a str, bool)>,
+}
+
 /// A comment or review: who, what they did and when, over its text.
-fn card(author: &str, did: &str, mark: Option<(&str, &str)>, at: u64, url: &str) -> El {
+fn card(h: CardHead<'_>) -> El {
     let head = div()
         .flex_row()
         .items_center()
@@ -1100,16 +1185,30 @@ fn card(author: &str, did: &str, mark: Option<(&str, &str)>, at: u64, url: &str)
         .py(6.)
         .bg("surface")
         .text_sm()
-        .when_some(mark, |d, (glyph, color)| d.child(icon(glyph).size(13.).text_color(color)))
-        .child(avatar(author))
-        .child(text(author.to_owned()).medium())
-        .child(text(did.to_owned()).text_color("text-muted"))
+        .when_some(h.toggle, |d, (key, open)| {
+            d.hover(|s| s.bg("surface-hover"))
+                .on_click(format!("toggle-comment:{key}"))
+                .tooltip(if open { "Collapse" } else { "Expand" })
+                .child(
+                    icon(if open { "chevron-down" } else { "chevron-right" })
+                        .size(12.)
+                        .text_color("text-faint")
+                        .flex_none(),
+                )
+        })
+        .when_some(h.mark, |d, (glyph, color)| d.child(icon(glyph).size(13.).text_color(color)))
+        .child(avatar(h.author))
+        .child(text(h.author.to_owned()).medium())
+        .child(text(h.did.to_owned()).text_color("text-muted"))
+        .when_some(h.extra, |d, note| {
+            d.child(text(note).text_xs().text_color("text-faint").nowrap())
+        })
         .child(div().flex_1())
-        .child(text(when(at)).text_xs().text_color("text-faint").nowrap().when(
-            !url.is_empty(),
+        .child(text(when(h.at)).text_xs().text_color("text-faint").nowrap().when(
+            !h.url.is_empty(),
             |d| {
                 d.hover(|s| s.text_color("text"))
-                    .on_click(format!("open-url:{url}"))
+                    .on_click(format!("open-url:{}", h.url))
                     .tooltip("Open on GitHub")
             },
         ));
@@ -1424,5 +1523,67 @@ mod tests {
         assert_eq!(group(1_234_567), "1,234,567");
         assert_eq!(plural(1, "file"), "1 file");
         assert_eq!(plural(204, "file"), "204 files");
+    }
+
+    #[test]
+    fn collapsible_comment_keys_and_row_keys() {
+        let commit = Event::Commit {
+            oid: "abc1234".into(),
+            headline: "fix".into(),
+            author: "ada".into(),
+            at: 100,
+        };
+        assert_eq!(comment_key(&commit), None);
+
+        let empty_comment = Event::Comment {
+            author: "ada".into(),
+            body: "   ".into(),
+            at: 100,
+            url: "https://github.com/o/r/pull/1#issuecomment-1".into(),
+        };
+        assert_eq!(comment_key(&empty_comment), None);
+
+        let comment = Event::Comment {
+            author: "ada".into(),
+            body: "Looks good!".into(),
+            at: 100,
+            url: "https://github.com/o/r/pull/1#issuecomment-2".into(),
+        };
+        assert_eq!(
+            comment_key(&comment).as_deref(),
+            Some("https://github.com/o/r/pull/1#issuecomment-2")
+        );
+
+        let bare_approval = Event::Review {
+            author: "ada".into(),
+            verdict: Verdict::Approved,
+            body: "".into(),
+            at: 200,
+            url: "https://github.com/o/r/pull/1#pullrequestreview-1".into(),
+            comments: vec![],
+        };
+        assert_eq!(comment_key(&bare_approval), None);
+
+        let inline_review = Event::Review {
+            author: "ada".into(),
+            verdict: Verdict::Commented,
+            body: "".into(),
+            at: 200,
+            url: "".into(),
+            comments: vec![InlineComment {
+                path: "src/lib.rs".into(),
+                line: Some(10),
+                body: "nit".into(),
+            }],
+        };
+        assert_eq!(comment_key(&inline_review).as_deref(), Some("r:ada@200:0:1"));
+
+        let closed = timeline_row_key(3, 5, false);
+        let open = timeline_row_key(3, 5, true);
+        assert_eq!(closed, "3#5");
+        assert_eq!(open, "3#5:open");
+        assert_eq!(parse_timeline_row_key(&closed), Some((5, false)));
+        assert_eq!(parse_timeline_row_key(&open), Some((5, true)));
+        assert_eq!(parse_timeline_row_key("3#older"), None);
     }
 }
