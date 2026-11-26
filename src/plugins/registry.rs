@@ -39,6 +39,7 @@ pub struct PluginEntry {
     pub source_dir: Option<PathBuf>,
     pub wasm_path: PathBuf,
     pub manifest: Option<t::Manifest>,
+    pub(super) setup: super::requirements::Setup,
     pub building: bool,
     /// Last load/build/crash error (the previous build may still be running).
     pub error: Option<String>,
@@ -161,6 +162,7 @@ impl PluginEntry {
             source_dir,
             wasm_path,
             manifest: None,
+            setup: Default::default(),
             building: false,
             error: None,
             instance: None,
@@ -377,6 +379,10 @@ impl PluginRegistry {
         if config.disabled.contains(id) {
             return None;
         }
+        self.installed(id).filter(|e| e.setup.ready())
+    }
+
+    pub(super) fn installed(&self, id: &str) -> Option<&PluginEntry> {
         let mut candidates =
             self.entries.iter().filter(|e| e.id() == Some(id) && e.instance.is_some());
         let first = candidates.next()?;
@@ -837,7 +843,7 @@ impl PluginRegistry {
             let manifest = main.manifest.as_ref().or(running.manifest.as_ref());
             let state = if main.building {
                 t::PluginState::Building
-            } else if config.disabled.contains(&id) {
+            } else if config.disabled.contains(&id) || !running.setup.ready() {
                 t::PluginState::Disabled
             } else if running.running() {
                 t::PluginState::Loaded
@@ -850,6 +856,9 @@ impl PluginRegistry {
                 .as_ref()
                 .and_then(|i| i.try_borrow().ok().and_then(|i| i.poisoned().map(str::to_owned)));
             out.push(t::PluginStatus {
+                requirements: manifest.map(|m| m.requirements.clone()).unwrap_or_default(),
+                checking_requirements: running.setup.checking(),
+                setup_error: running.setup.error.clone(),
                 id,
                 name: manifest.map_or_else(|| first.key.clone(), |m| m.name.clone()),
                 description: manifest.map(|m| m.description.clone()).unwrap_or_default(),
@@ -1109,7 +1118,7 @@ thread_local! {
 
 /// The host asking a plugin's `call` export, not a `hal call` from a thread.
 fn host_caller() -> t::Caller {
-    t::Caller { thread: None, cwd: String::new() }
+    t::Caller { plugin: None, thread: None, cwd: String::new() }
 }
 
 /// The `call` methods `open-choosing` and `open-in-tab` reach layouts by
@@ -1236,7 +1245,7 @@ pub fn open_link(reference: &str, cx: &mut App) {
 /// `show-instead`); a layout that can't opens `new` beside.
 fn show_instead(old: String, new: String, from: &str, cx: &mut App) {
     let Some((plugin, _)) = layout_surface(cx) else { return };
-    let caller = t::Caller { thread: None, cwd: String::new() };
+    let caller = t::Caller { plugin: None, thread: None, cwd: String::new() };
     let args = [old, new.clone()];
     match call(&plugin, cx, |p, s| p.call_call(s, "show-instead", &args, &caller)) {
         Ok(Ok(_)) => bump_epoch(cx),
@@ -1385,7 +1394,7 @@ fn call_from_plugin(from: &str, target: &str, method: &str, args: &[String], cx:
             .map(|t| t.read(cx).cwd.display().to_string())
             .unwrap_or_default()
     };
-    let caller = t::Caller { thread: None, cwd };
+    let caller = t::Caller { plugin: Some(from.to_owned()), thread: None, cwd };
     if let Err(err) = call_method(target, method, args, &caller, cx) {
         plugin_log!(from, "[plugin {from}] call-plugin {target} {method}: {err}");
     }
@@ -1729,7 +1738,7 @@ fn claude_config_changed(cx: &mut App) {
         thread.update(cx, |t, _| t.claude_config_changed());
     }
     crate::project::forget_probes(crate::agent::CLAUDE, cx);
-    let caller = t::Caller { thread: None, cwd: String::new() };
+    let caller = t::Caller { plugin: None, thread: None, cwd: String::new() };
     let _ = call(crate::agent::CLAUDE, cx, |p, s| {
         p.call_call(s, "provider.config-changed", &[], &caller)
     });
@@ -1761,7 +1770,8 @@ enum Reach {
 /// one there too. The match has no `_` arm, so a new effect can't skip this.
 fn reach(effect: &Effect) -> Reach {
     match effect {
-        Effect::PublishCatalog(_)
+        Effect::RecheckRequirements
+        | Effect::PublishCatalog(_)
         | Effect::SetOffscreen(_)
         | Effect::WebviewShow(..)
         | Effect::WebviewFocus(_)
@@ -2298,39 +2308,17 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 apply_theme(cx);
                 cx.refresh_windows();
             }
+            Effect::RecheckRequirements => {
+                super::requirements::check(plugin_id, cx);
+            }
             Effect::SetPluginEnabled(id, enabled) => {
+                if enabled && super::requirements::check(&id, cx) {
+                    continue;
+                }
                 if !enabled {
-                    super::screen::forget_plugin(&id, cx);
-                    // Its instance stays (and so would its workers): before
-                    // it's marked disabled, which hides it from `instance`.
-                    if let Some(instance) = instance(&id, cx) {
-                        match instance.try_borrow_mut() {
-                            Ok(mut instance) => super::worker::stop_all(instance.state()),
-                            Err(_) => plugin_log!(
-                                id,
-                                "[plugins] {id} was busy: its workers keep running until it reloads"
-                            ),
-                        }
-                    }
-                    crate::processes::kill_plugin(&id);
-                    crate::http::close_plugin(&id);
-                    crate::textfiles::close_plugin(&id);
-                    #[cfg(target_os = "macos")]
-                    crate::ui::webview::close_plugin(&id);
-                    // Disabling is a fresh start; hot reloads and crashes aren't.
-                    super::session_store::clear(&id);
+                    super::requirements::cancel(&id, cx);
                 }
-                config::update(cx, |c| {
-                    if enabled {
-                        c.disabled.remove(&id);
-                    } else {
-                        c.disabled.insert(id.clone());
-                    }
-                });
-                plugins_changed(cx);
-                if enabled {
-                    super::fs::plugin_enabled(&id, cx);
-                }
+                set_enabled(&id, enabled, cx);
             }
             Effect::SetPluginLiveReload(id, on) => {
                 config::update(cx, |c| {
@@ -2514,6 +2502,41 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
     }
 }
 
+pub(super) fn set_enabled(id: &str, enabled: bool, cx: &mut App) {
+    if !enabled {
+        super::screen::forget_plugin(id, cx);
+        // Its instance stays (and so would its workers): before
+        // it's marked disabled, which hides it from `instance`.
+        if let Some(instance) = instance(id, cx) {
+            match instance.try_borrow_mut() {
+                Ok(mut instance) => super::worker::stop_all(instance.state()),
+                Err(_) => plugin_log!(
+                    id,
+                    "[plugins] {id} was busy: its workers keep running until it reloads"
+                ),
+            }
+        }
+        crate::processes::kill_plugin(id);
+        crate::http::close_plugin(id);
+        crate::textfiles::close_plugin(id);
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::close_plugin(id);
+        // Disabling is a fresh start; hot reloads and crashes aren't.
+        super::session_store::clear(id);
+    }
+    config::update(cx, |c| {
+        if enabled {
+            c.disabled.remove(id);
+        } else {
+            c.disabled.insert(id.to_owned());
+        }
+    });
+    plugins_changed(cx);
+    if enabled {
+        super::fs::plugin_enabled(id, cx);
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -2590,6 +2613,7 @@ pub(crate) mod tests {
             commands: Vec::new(),
             theme: Vec::new(),
             capabilities: Vec::new(),
+            requirements: Vec::new(),
             viewers: Vec::new(),
             settings: Vec::new(),
             skills: Vec::new(),

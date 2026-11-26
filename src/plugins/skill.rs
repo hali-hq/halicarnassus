@@ -633,6 +633,15 @@ In `markdown()`, `![](icon:<name>)` draws a built-in icon in the line and a link
 links the app doesn't open itself (not web pages, `thread:` or `file:`) as
 `UiEvent::Action(action + url)`, drawn as chips: your own link scheme, say.
 
+## Plugin prerequisites
+
+Declare prerequisites in the manifest with `.requirement(probe, title, instructions)`.
+`RequirementProbe::Executable(name)` checks an executable on PATH. `RequirementProbe::GithubLogin`
+checks the active github.com credentials. Welcome and Settings display the instructions and
+can prepare an editable setup thread for the requested plugins. Check results gate plugin
+activation. After an operation indicates a missing prerequisite, call `host::recheck_requirements()`.
+Leave network and repository-specific errors with the operation.
+
 ## Plugins in a project
 
 A repository can carry plugins in `<repo>/.halicarnassus/plugins/<crate>/`, committed with it.

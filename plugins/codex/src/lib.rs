@@ -216,6 +216,7 @@ struct Codex {
     /// Whether `codex` is installed, once a probe or `provider.detect`
     /// found out.
     installed: Option<bool>,
+    enable_after_detect: bool,
     /// Why turning Codex off was refused (it's the last provider on).
     refused: Option<String>,
 }
@@ -928,6 +929,7 @@ impl Codex {
     /// Turn Codex on or off. Off is refused while no other provider is on.
     fn set_enabled(&mut self, on: bool) -> Result<(), String> {
         self.refused = None;
+        self.enable_after_detect = false;
         if on == self.enabled {
             return Ok(());
         }
@@ -935,11 +937,12 @@ impl Codex {
             self.refused = Some(agent::LAST_ONE.to_owned());
             return Err(agent::LAST_ONE.to_owned());
         }
-        self.enabled = on;
-        host::kv_set(ENABLED_KEY, on.then_some("on"));
         if on {
-            self.look();
+            self.enable_after_detect = true;
+            self.detect();
         } else {
+            self.enabled = false;
+            host::kv_set(ENABLED_KEY, None);
             self.stop_probe();
             self.stop_quota();
             self.quota = None;
@@ -959,14 +962,22 @@ impl Codex {
         process::forget(DETECT);
         if let Err(err) = Spawn::new(["/usr/bin/env", "codex", "--version"]).start(DETECT) {
             host::log(&format!("[codex] detect: {err}"));
-            self.installed = Some(false);
-            self.report(Status::Off, Vec::new());
+            self.detected(None);
         }
     }
 
     fn detected(&mut self, code: Option<i32>) {
         process::forget(DETECT);
         self.installed = Some(code == Some(0));
+        if std::mem::take(&mut self.enable_after_detect) {
+            if code == Some(0) {
+                self.enabled = true;
+                host::kv_set(ENABLED_KEY, Some("on"));
+                return self.look();
+            }
+            self.refused =
+                Some(format!("Install codex from {INSTALL_URL}, then turn the provider on again."));
+        }
         if !self.enabled {
             self.report(Status::Off, Vec::new());
         }

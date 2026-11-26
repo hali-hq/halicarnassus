@@ -83,6 +83,24 @@ impl Plugin for Manager {
         self.logs.publish();
     }
 
+    fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
+        if caller.plugin.is_some() {
+            return Err("Use the plugin enable action in Settings.".into());
+        }
+        let [id] = args.as_slice() else {
+            return Err("Usage: enable <plugin id>".into());
+        };
+        if method != "enable" {
+            return Err("Usage: enable <plugin id>".into());
+        }
+        let p = host::plugins()
+            .into_iter()
+            .find(|p| p.id == *id && !p.requirements.is_empty())
+            .ok_or("No plugin with declared requirements has that id.")?;
+        host::set_plugin_enabled(&p.id, true);
+        Ok(format!("Checking requirements for {}. Read its status to verify enablement.", p.name))
+    }
+
     fn save_state(&self) -> Option<String> {
         util::save(self)
     }
@@ -213,6 +231,7 @@ impl Plugin for Manager {
                     self.confirm_reset = Some(arg.to_owned());
                 }
             }
+            "setup-thread" => host::call_plugin("hal.onboarding", "setup-draft", &[arg.to_owned()]),
             "enable" => host::set_plugin_enabled(arg, true),
             "disable" => host::set_plugin_enabled(arg, false),
             "toggle-error" => {
@@ -412,6 +431,8 @@ impl Manager {
                                 ghost_button("Turn off").on_click(action("disable", &p.id))
                             }),
                     )
+                    .when(!p.requirements.is_empty(), |d| d.child(setup::requirements(&p))
+                        .when(p.setup_error.is_some(), |d| d.child(ghost_button("Open setup draft").on_click(action("setup-thread",&p.id)))))
                     .when(!p.description.is_empty(), |d| {
                         d.child(text(p.description.clone()).text_xs().text_color("text-muted"))
                     })

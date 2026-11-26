@@ -15,7 +15,9 @@
 //!    `models::picker_models`), kept by the composer, which this tells
 //!    (`show-model` / `hide-model`) as each box is ticked. A copy is kept
 //!    here too, for drawing and for coming back after a quit.
-//! 2. **Project.** A folder for the first thread (the host's folder picker),
+//! 2. **Plugins.** Optional plugins show their manifest prerequisites. Requested
+//!    setup goes into one unsent composer draft once a project exists.
+//! 3. **Project.** A folder for the first thread (the host's folder picker),
 //!    or none for now: the app then shows its empty state until there's one.
 //!    Skipped when there's a project already (`halicarnassus <path>`).
 //!
@@ -26,7 +28,7 @@
 //! Every step works from the keyboard: the keys are rebindable (`.key`). The
 //! cursor walks providers and the models of open checklists alike.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hal_sdk::interests::{Interest, Topic};
 use hal_sdk::*;
@@ -48,6 +50,8 @@ const COMPOSER: &str = "hal.composer";
 
 /// The keys, by name: (name, what it does, default keys).
 const KEYS: &[(&str, &str, &[&str])] = &[
+    ("draft", "Welcome: include the plugin in the setup draft", &["a"]),
+    ("recheck", "Welcome: check providers again", &["r"]),
     ("up", "Welcome: select the row above", &["up", "k"]),
     ("down", "Welcome: select the row below", &["down", "j"]),
     ("toggle", "Welcome: turn the selected provider or model on or off", &["space"]),
@@ -55,7 +59,7 @@ const KEYS: &[(&str, &str, &[&str])] = &[
     ("expand", "Welcome: show the selected provider's models", &["right", "l"]),
     ("collapse", "Welcome: hide the selected provider's models", &["left", "h"]),
     ("next", "Welcome: continue", &["enter"]),
-    ("back", "Welcome: back to providers", &["backspace"]),
+    ("back", "Welcome: previous step", &["backspace"]),
     ("folder", "Welcome: choose a project folder", &["o"]),
     ("skip", "Welcome: skip choosing a project", &["s"]),
 ];
@@ -64,6 +68,7 @@ const KEYS: &[(&str, &str, &[&str])] = &[
 enum Step {
     #[default]
     Providers,
+    Plugins,
     Project,
 }
 
@@ -71,6 +76,7 @@ impl Step {
     fn key(self) -> &'static str {
         match self {
             Step::Providers => "providers",
+            Step::Plugins => "plugins",
             Step::Project => "project",
         }
     }
@@ -78,6 +84,7 @@ impl Step {
     fn parse(s: &str) -> Option<Self> {
         match s {
             "providers" => Some(Step::Providers),
+            "plugins" => Some(Step::Plugins),
             "project" => Some(Step::Project),
             _ => None,
         }
@@ -160,6 +167,7 @@ struct Onboarding {
     error: Option<String>,
     /// The view had the keyboard given to it.
     focused: Option<u64>,
+    pending: BTreeMap<String, String>,
 }
 
 /// Where to get each provider, for those that aren't installed.
@@ -167,6 +175,7 @@ fn install_url(id: &str) -> Option<&'static str> {
     match id {
         CLAUDE => Some("https://claude.com/claude-code"),
         "hal.codex" => Some("https://developers.openai.com/codex"),
+        "hal.antigravity" => Some("https://antigravity.google"),
         "hal.local" => Some("https://ollama.com"),
         _ => None,
     }
@@ -195,11 +204,11 @@ fn status_line(p: &ProviderInfo) -> (&'static str, &'static str, String) {
 
 /// The provider new threads would use: the chosen one while it's on, else the first that's on.
 fn effective_default(providers: &[ProviderInfo], chosen: Option<&str>) -> Option<String> {
-    let on = |id: &str| providers.iter().any(|p| p.id == id && p.enabled);
+    let on = |id: &str| providers.iter().any(|p| p.id == id && p.enabled && p.available);
     chosen
         .filter(|id| on(id))
         .map(str::to_owned)
-        .or_else(|| providers.iter().find(|p| p.enabled).map(|p| p.id.clone()))
+        .or_else(|| providers.iter().find(|p| p.enabled && p.available).map(|p| p.id.clone()))
 }
 
 /// The first visible model offered by the chosen provider.
@@ -218,6 +227,7 @@ fn to_settle(providers: &[ProviderInfo], settled: &BTreeSet<String>) -> Vec<(Str
         .iter()
         .filter(|p| !settled.contains(&p.id))
         .filter(|p| !p.enabled || p.installed != Some(false) || ready)
+        .filter(|p| p.enabled || p.installed != Some(false))
         .filter_map(|p| p.installed.map(|installed| (p.id.clone(), installed)))
         .collect()
 }
@@ -269,12 +279,18 @@ impl Onboarding {
     }
 
     fn finish(&mut self) {
+        if effective_default(&host::providers(), self.default.as_deref()).is_none() {
+            self.go(Step::Providers);
+            self.error = Some("Enable a working provider to finish setup.".into());
+            return;
+        }
         self.step = None;
         host::kv_set(STEP_KEY, None);
         host::kv_set(DONE_KEY, Some("1"));
         host::kv_set(HIDDEN_KEY, None);
         host::set_view_keys(&[]);
         host::close_modal();
+        self.make_draft(false);
     }
 
     /// Ask the provider plugins we haven't yet whether they're installed.
@@ -334,9 +350,35 @@ impl Onboarding {
 
     fn act(&mut self, name: &str) {
         match self.step {
+            Some(Step::Providers) if name == "recheck" => self.check_providers(),
             Some(Step::Providers) => self.act_providers(name),
-            Some(Step::Project) => match name {
+            Some(Step::Plugins) => match name {
+                "up" => self.selected = self.selected.saturating_sub(1),
+                "down" | "toggle" | "draft" => {
+                    let plugins: Vec<_> = host::plugins()
+                        .into_iter()
+                        .filter(|p| !p.requirements.is_empty())
+                        .collect();
+                    self.selected = (self.selected + usize::from(name == "down"))
+                        .min(plugins.len().saturating_sub(1));
+                    if name != "down"
+                        && let Some(p) = plugins.get(self.selected)
+                    {
+                        self.choose_plugin(p, name == "toggle");
+                    }
+                }
                 "back" => self.go(Step::Providers),
+                "next" => {
+                    if host::projects().is_empty() {
+                        self.go(Step::Project);
+                    } else {
+                        self.finish();
+                    }
+                }
+                _ => {}
+            },
+            Some(Step::Project) => match name {
+                "back" => self.go(Step::Plugins),
                 // Enter does what the primary button does.
                 "folder" | "next" => host::pick_folder(FOLDER, "Open Project"),
                 "skip" => self.finish(),
@@ -364,7 +406,18 @@ impl Onboarding {
                 Row::Provider(_) => {
                     self.settled.insert(p.id.clone());
                     let (id, on) = (p.id.clone(), !p.enabled);
-                    self.switch(&id, on);
+                    if p.installed == Some(false) && self.pending.contains_key(&id) {
+                        self.remember(&id, None);
+                    } else if p.installed == Some(false) {
+                        let hint =
+                            install_url(&id).unwrap_or("the provider's install instructions");
+                        self.remember(&id, Some(format!("Install and configure {} ({hint}), then detect it again and enable it with hal call {id} provider.set-enabled on.", p.name)));
+                        self.error =
+                            Some(format!("{} needs setup. Added it to the setup draft.", p.name));
+                    } else {
+                        self.remember(&id, None);
+                        self.switch(&id, on);
+                    }
                 }
                 Row::Model(_, id) => self.toggle_model(&snap.models[ix], id),
             },
@@ -386,7 +439,7 @@ impl Onboarding {
     /// one already).
     fn providers_done(&mut self, snap: &Snapshot) {
         let Some(default) = effective_default(&snap.providers, self.default.as_deref()) else {
-            self.error = Some("Turn on at least one provider.".to_owned());
+            self.error = Some("Install and enable at least one working provider.".to_owned());
             return;
         };
         let models = snap.providers.iter().position(|p| p.id == default).map(|ix| &snap.models[ix]);
@@ -399,11 +452,180 @@ impl Onboarding {
         if let Err(err) = host::set_new_thread_defaults(&defaults) {
             host::log(&format!("[onboarding] saving the default provider: {err}"));
         }
-        if host::projects().is_empty() {
-            self.go(Step::Project);
-        } else {
-            self.finish();
+        self.selected = 0;
+        self.go(Step::Plugins);
+    }
+
+    fn remember(&mut self, id: &str, instructions: Option<String>) {
+        match instructions {
+            Some(text) => {
+                self.pending.insert(id.to_owned(), text);
+            }
+            None => {
+                self.pending.remove(id);
+            }
         }
+        host::kv_set("pending-setup", util::save(&self.pending).as_deref());
+    }
+
+    fn choose_plugin(&mut self, p: &PluginStatus, toggle: bool) {
+        if toggle {
+            let enable = p.state != PluginState::Loaded;
+            if enable {
+                self.include_plugin(p);
+            } else {
+                self.remember(&p.id, None);
+            }
+            host::set_plugin_enabled(&p.id, enable);
+        } else if self.pending.contains_key(&p.id) {
+            self.remember(&p.id, None);
+        } else if p.state != PluginState::Loaded {
+            self.include_plugin(p);
+        }
+    }
+
+    fn check_providers(&mut self) {
+        self.asked.clear();
+        // The first report after asking can still describe the old installation.
+        // Let the next positive detection switch a newly installed provider on.
+        let providers = host::providers();
+        self.settled
+            .retain(|id| providers.iter().any(|p| p.id == *id && p.installed == Some(true)));
+        self.detect();
+    }
+
+    fn include_plugin(&mut self, p: &PluginStatus) {
+        let steps =
+            p.requirements.iter().map(|r| r.instructions.as_str()).collect::<Vec<_>>().join(" ");
+        self.remember(
+            &p.id,
+            Some(format!(
+                "{}: {steps} Then run hal call plugins enable {} and verify with hal status {}.",
+                p.name, p.id, p.id
+            )),
+        );
+    }
+
+    fn make_draft(&mut self, open: bool) {
+        if self.pending.is_empty() || self.step.is_some() {
+            return;
+        }
+        if !host::plugins().iter().any(|p| p.id == COMPOSER && p.state == PluginState::Loaded) {
+            return;
+        }
+        if host::plugins()
+            .iter()
+            .any(|p| p.checking_requirements && self.pending.contains_key(&p.id))
+        {
+            return;
+        }
+        let projects = host::projects();
+        let here = workspace::here().or_active_thread();
+        let project = match here {
+            workspace::Here::Project(path) => projects.iter().find(|p| p.path == path),
+            workspace::Here::Thread(id) => projects.iter().find(|p| p.threads.contains(&id)),
+            _ => None,
+        };
+        let Some(project) = project.or_else(|| projects.first()) else {
+            return;
+        };
+        let existing = host::kv_get("setup-thread").filter(|id| {
+            project.threads.contains(id)
+                && host::thread(id)
+                    .is_some_and(|t| t.session_id.is_none() && t.status == ThreadStatus::Idle)
+                && host::thread_items(id).is_empty()
+        });
+        let mut included: Vec<String> = existing
+            .as_ref()
+            .and_then(|_| util::restore(host::kv_get("setup-included")))
+            .unwrap_or_default();
+        let steps = self
+            .pending
+            .iter()
+            .filter(|(id, _)| !included.contains(id))
+            .map(|(_, text)| format!("- {text}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (thread, prompt) = if let Some(thread) = existing {
+            (thread, steps)
+        } else {
+            let options =
+                ThreadOptions { title: Some("Set up plugins".into()), ..Default::default() };
+            let thread = match host::start_thread_with(&project.path, "", &options) {
+                Ok(thread) => thread,
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            };
+            let prompt = format!(
+                "Help me set up these plugins. Check what is already installed, install what is missing, and guide me through any interactive sign-in. Recheck each requirement, enable each requested plugin, and verify it works.\n\n{steps}"
+            );
+            (thread, prompt)
+        };
+        if !prompt.is_empty() {
+            host::call_plugin(COMPOSER, "setup-draft", &[thread.clone(), prompt]);
+            for id in self.pending.keys() {
+                if !included.contains(id) {
+                    included.push(id.clone());
+                }
+            }
+            host::kv_set("setup-thread", Some(&thread));
+            host::kv_set("setup-included", util::save(&included).as_deref());
+        }
+        self.pending.clear();
+        host::kv_set("pending-setup", None);
+        if open {
+            host::close_modal();
+            host::open_in_tab(&format!("thread:{thread}"));
+        }
+    }
+
+    fn plugins_step(&self) -> El {
+        let mut col = div().flex_col().gap(12.).child(heading("Plugins", "Choose the plugins you want. If one needs setup, you can include it in an editable draft and continue."));
+        for (ix, p) in host::plugins().iter().filter(|p| !p.requirements.is_empty()).enumerate() {
+            let wanted = self.pending.contains_key(&p.id);
+            let on = p.state == PluginState::Loaded;
+            col = col.child(
+                div()
+                    .flex_col()
+                    .gap(6.)
+                    .p(12.)
+                    .rounded(8.)
+                    .bg("surface")
+                    .border_1()
+                    .border_color(if ix == self.selected { "accent" } else { "border" })
+                    .on_click(format!("select:{ix}"))
+                    .child(text(p.name.clone()).text_sm().medium())
+                    .child(setup::requirements(p))
+                    .child(
+                        div()
+                            .flex_row()
+                            .gap(8.)
+                            .child(
+                                ghost_button(if on { "Turn off" } else { "Check and enable" })
+                                    .on_click(format!("plugin-toggle:{}", p.id)),
+                            )
+                            .when(!on, |d| {
+                                d.child(
+                                    ghost_button(if wanted {
+                                        "Remove from setup draft"
+                                    } else {
+                                        "Include in setup draft"
+                                    })
+                                    .on_click(format!("plugin-draft:{}", p.id)),
+                                )
+                            }),
+                    ),
+            );
+        }
+        col.child(hints(&[("toggle", "check / toggle"), ("draft", "include in draft")])).child(
+            div()
+                .flex_row()
+                .justify_between()
+                .child(ghost_button("Back").on_click("key:back"))
+                .child(primary_button("Continue").on_click("key:next")),
+        )
     }
 
     fn providers_step(&mut self) -> El {
@@ -431,6 +653,9 @@ impl Onboarding {
                 row_ix,
                 line,
             ));
+            if self.pending.contains_key(&p.id) {
+                card = card.child(text("Included in setup draft").text_xs().text_color("accent"));
+            }
             if open {
                 card = card.children(models.iter().filter_map(|m| {
                     let row_ix = at(&Row::Model(ix, m.id.clone()))?;
@@ -441,7 +666,7 @@ impl Onboarding {
             }
             cards.push(card);
         }
-        let any_on = snap.providers.iter().any(|p| p.enabled);
+        let any_on = default.is_some();
         div()
             .flex_col()
             .gap(16.)
@@ -451,6 +676,8 @@ impl Onboarding {
                  can change this later in Settings › Providers.",
             ))
             .child(div().flex_col().gap(8.).children(cards))
+            .when(!any_on, |d| d.child(text("Install and enable a provider to continue. A local server with a model loaded also works.").text_sm()))
+            .child(ghost_button("Check providers again").on_click("check-providers"))
             .when_some(self.error.clone(), |d, e| d.child(text(e).text_xs().text_color("warning")))
             .child(
                 div()
@@ -467,7 +694,7 @@ impl Onboarding {
                         primary_button("Continue")
                             .when(any_on, |b| b.on_click("key:next"))
                             .when(!any_on, |b| {
-                                b.opacity(0.5).tooltip("Turn on at least one provider")
+                                b.opacity(0.5).tooltip("Install and enable at least one working provider")
                             }),
                     ),
             )
@@ -512,8 +739,9 @@ impl Onboarding {
     fn claim_keys(&mut self, view: &ViewInfo) {
         let names: &[&str] = match self.step {
             Some(Step::Providers) => {
-                &["up", "down", "toggle", "default", "expand", "collapse", "next"]
+                &["up", "down", "toggle", "default", "expand", "collapse", "next", "recheck"]
             }
+            Some(Step::Plugins) => &["back", "next", "up", "down", "toggle", "draft"],
             Some(Step::Project) => &["back", "folder", "skip", "next"],
             None => &[],
         };
@@ -699,6 +927,7 @@ impl Plugin for Onboarding {
     fn manifest(&self) -> Manifest {
         let mut m = manifest(ID, "Welcome")
             .description("The welcome on a first run: providers and models, then a project")
+            .capability("threads")
             .panel(PANEL, "Welcome");
         for (name, title, defaults) in KEYS {
             m = m.key(name, title, defaults);
@@ -726,6 +955,7 @@ impl Plugin for Onboarding {
         }
         self.step = host::kv_get(STEP_KEY).as_deref().and_then(Step::parse);
         self.hidden = load_hidden();
+        self.pending = util::restore(host::kv_get("pending-setup")).unwrap_or_default();
         if self.step.is_some() {
             Self::open();
             self.detect();
@@ -739,6 +969,7 @@ impl Plugin for Onboarding {
         self.claim_keys(view);
         let body = match self.step {
             Some(Step::Providers) => self.providers_step(),
+            Some(Step::Plugins) => self.plugins_step(),
             Some(Step::Project) => self.project_step(),
             None => div(),
         };
@@ -763,6 +994,12 @@ impl Plugin for Onboarding {
                 let (name, arg) = a.split_once(':').unwrap_or((a.as_str(), ""));
                 let row: Option<usize> = arg.parse().ok();
                 match name {
+                    "plugin-draft" | "plugin-toggle" => {
+                        if let Some(p) = host::plugins().into_iter().find(|p| p.id == arg) {
+                            self.choose_plugin(&p, name == "plugin-toggle");
+                        }
+                    }
+                    "check-providers" => self.check_providers(),
                     "key" => self.act(arg),
                     "select" => self.selected = row.unwrap_or(self.selected),
                     "toggle" | "default" | "expand" | "collapse" => {
@@ -784,7 +1021,49 @@ impl Plugin for Onboarding {
         }
     }
 
+    fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
+        if caller.plugin.as_deref() != Some("hal.plugins") {
+            return Err("Open the setup draft from Settings.".into());
+        }
+        let [id] = args.as_slice() else {
+            return Err("Usage: setup-draft <plugin id>".into());
+        };
+        if method != "setup-draft" {
+            return Err("Unknown setup method.".into());
+        }
+        let p = host::plugins()
+            .into_iter()
+            .find(|p| p.id == *id && p.setup_error.is_some())
+            .ok_or("This plugin has no setup error.")?;
+        self.include_plugin(&p);
+        self.make_draft(true);
+        Ok("Prepared setup draft.".into())
+    }
+
     fn on_host_event(&mut self, event: HostEvent) {
+        if !self.pending.is_empty()
+            && matches!(
+                event,
+                HostEvent::ThreadCreated(_)
+                    | HostEvent::PluginsChanged
+                    | HostEvent::ActiveThreadChanged(_)
+            )
+        {
+            for p in host::plugins()
+                .into_iter()
+                .filter(|p| !p.requirements.is_empty() && p.state == PluginState::Loaded)
+            {
+                if self.pending.contains_key(&p.id) {
+                    self.remember(&p.id, None);
+                }
+            }
+            for p in host::providers().into_iter().filter(|p| p.enabled && p.available) {
+                if self.pending.contains_key(&p.id) {
+                    self.remember(&p.id, None);
+                }
+            }
+            self.make_draft(false);
+        }
         if matches!(event, HostEvent::PluginsChanged) && self.step.is_some() {
             self.detect();
         }
@@ -827,7 +1106,11 @@ mod tests {
         assert_eq!(effective_default(&all, Some("hal.codex")).as_deref(), Some("hal.codex"));
         assert_eq!(effective_default(&all, Some("hal.local")).as_deref(), Some(CLAUDE), "off");
         let no_claude = [provider(CLAUDE, false, Some(false)), provider("hal.codex", true, None)];
-        assert_eq!(effective_default(&no_claude, None).as_deref(), Some("hal.codex"));
+        assert_eq!(effective_default(&no_claude, None), None);
+        assert_eq!(
+            effective_default(&[provider("hal.local", true, Some(true))], None).as_deref(),
+            Some("hal.local")
+        );
         assert_eq!(effective_default(&[provider(CLAUDE, false, None)], None), None);
     }
 

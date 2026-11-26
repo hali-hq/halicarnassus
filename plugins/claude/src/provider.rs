@@ -52,6 +52,7 @@ exec "$bin" "$@""#
 #[derive(Default)]
 pub(super) struct Discovery {
     pub(super) installed: Option<bool>,
+    enable_after_detect: bool,
     catalog: Vec<Model>,
     version: Option<String>,
     probes: BTreeMap<String, Probe>,
@@ -127,14 +128,16 @@ impl Claude {
         if !on && !agent::others_on(ID) {
             return Err(agent::LAST_ONE.into());
         }
+        self.discovery.enable_after_detect = false;
         if self.enabled == on {
             return Ok(());
         }
-        self.enabled = on;
-        host::kv_set("enabled", Some(if on { "on" } else { "off" }));
         if on {
+            self.discovery.enable_after_detect = true;
             self.detect();
         } else {
+            self.enabled = false;
+            host::kv_set("enabled", Some("off"));
             for id in std::mem::take(&mut self.discovery.probes).into_keys() {
                 process::kill(&id);
             }
@@ -278,6 +281,15 @@ impl Claude {
             HostEvent::ProcessExited((id, code)) if id == DETECT => {
                 self.discovery.installed = Some(*code == Some(0));
                 process::forget(id);
+                if std::mem::take(&mut self.discovery.enable_after_detect) {
+                    if *code == Some(0) {
+                        self.enabled = true;
+                        host::kv_set("enabled", Some("on"));
+                    } else {
+                        self.settings.claude_off_error =
+                            Some("Install Claude Code and try again.".into());
+                    }
+                }
                 self.publish();
                 if self.enabled
                     && *code == Some(0)

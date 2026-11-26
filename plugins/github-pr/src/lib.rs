@@ -413,6 +413,8 @@ fn shown_names<'a>(references: impl IntoIterator<Item = &'a str>) -> HashSet<Str
 impl Plugin for Prs {
     fn manifest(&self) -> Manifest {
         let mut m = manifest(ID, "Pull requests")
+            .requirement(RequirementProbe::Executable("gh".into()), "GitHub CLI", "Install the GitHub CLI (brew install gh or https://cli.github.com).")
+            .requirement(RequirementProbe::GithubLogin, "GitHub sign-in", "Run gh auth login for github.com and complete the sign-in in your browser.")
             .description("A GitHub pull request in a pane: its summary, timeline, checks and changed files")
             .panel(PANE, TITLE)
             .panel(drawer::SECTION, "Pull requests")
@@ -1028,6 +1030,9 @@ impl Prs {
                          Allow it in Settings › Plugins (or `hal grant {ID}`)."
                     ));
                 }
+                if gh::setup_failure(&err) {
+                    host::recheck_requirements();
+                }
                 Err(gh::failure(&err))
             }
         }
@@ -1352,6 +1357,9 @@ impl Prs {
         process::forget(id);
         let cut = output.missed > 0;
         let ok = code == Some(0) && !cut;
+        if !ok && gh::setup_failure(&out) {
+            host::recheck_requirements();
+        }
         let fail = |out: &str| {
             if cut { "gh said more than the app can read.".to_owned() } else { gh::failure(out) }
         };

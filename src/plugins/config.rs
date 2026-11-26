@@ -18,6 +18,9 @@ pub struct UiConfig {
     /// Plugin ids the user switched off.
     #[serde(default)]
     pub disabled: BTreeSet<String>,
+    /// Last verified prerequisite declarations, rechecked on explicit enable or a setup error.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub verified_requirements: BTreeMap<String, Vec<String>>,
     /// Plugin ids that reload as soon as their source is saved. Others
     /// wait for their changes to be published (`hal build`, Load changes).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]

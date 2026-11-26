@@ -189,6 +189,7 @@ pub enum Effect {
     /// Replace the calling plugin's runtime theme overrides.
     SetTheme(Vec<(String, u32)>),
     SetPluginEnabled(String, bool),
+    RecheckRequirements,
     SetPluginLiveReload(String, bool),
     ClaudeConfigChanged,
     /// A provider plugin said what it offers: models may have changed.

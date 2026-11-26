@@ -174,7 +174,7 @@ pub fn probe_commands(cwd: PathBuf, provider: String, cx: &mut App) {
     }
     let Some(attempt) = next_attempt(&cwd, &provider, cx) else { return };
     completions_mut(&cwd, &provider, cx).probe = Some(attempt);
-    let caller = t::Caller { thread: None, cwd: cwd.display().to_string() };
+    let caller = t::Caller { plugin: None, thread: None, cwd: cwd.display().to_string() };
     let _ = registry::call(&provider, cx, |p, s| {
         p.call_call(s, "provider.probe-project", std::slice::from_ref(&caller.cwd), &caller)
     });

@@ -486,7 +486,7 @@ fn caller(cx: &App) -> t::Caller {
         .and_then(|id| state.thread(&id, cx))
         .map(|t| t.read(cx).cwd.display().to_string())
         .unwrap_or_default();
-    t::Caller { thread: None, cwd }
+    t::Caller { plugin: None, thread: None, cwd }
 }
 
 /// Ask every importer what it can import.

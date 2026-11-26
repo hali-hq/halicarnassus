@@ -117,6 +117,7 @@ pub mod panes;
 pub mod process;
 mod reference;
 pub mod session;
+pub mod setup;
 pub mod subagent;
 pub mod util;
 pub mod utility;
@@ -267,6 +268,7 @@ pub mod __glue {
 /// Start a [`Manifest`]: `manifest("me.thing", "Thing").panel(...).build()`.
 pub fn manifest(id: &str, name: &str) -> ManifestBuilder {
     ManifestBuilder(Manifest {
+        requirements: Vec::new(),
         id: id.into(),
         name: name.into(),
         // Filled in by `export_plugin!` from the crate's Cargo.toml.
@@ -292,6 +294,16 @@ pub fn manifest(id: &str, name: &str) -> ManifestBuilder {
 pub struct ManifestBuilder(Manifest);
 
 impl ManifestBuilder {
+    /// A prerequisite, checked in declaration order before enabling the plugin.
+    pub fn requirement(mut self, probe: RequirementProbe, title: &str, instructions: &str) -> Self {
+        self.0.requirements.push(Requirement {
+            probe,
+            title: title.into(),
+            instructions: instructions.into(),
+        });
+        self
+    }
+
     /// Defaults to the plugin crate's Cargo.toml version.
     pub fn version(mut self, version: &str) -> Self {
         self.0.version = version.into();

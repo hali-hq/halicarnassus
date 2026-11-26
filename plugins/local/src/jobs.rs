@@ -123,6 +123,7 @@ pub fn focused(id: &str, projects: &[(String, String)]) -> Option<(ThreadLine, S
 pub fn resolve(sess: &Sess, call: &Call, no_project: bool) -> Result<Job, String> {
     let projects = projects();
     Ok(match call.clone() {
+        Call::Hal { args } => Job::Hal { args },
         Call::ReadFile { path, offset } => Job::Read { path: absolute(&path, &sess.cwd), offset },
         Call::Search { query, path } => {
             let dir = match path {
@@ -219,7 +220,7 @@ fn thread_id(id: &str) -> Result<String, String> {
 }
 
 /// `path` made absolute: `~` is the home folder, relative paths are in `cwd`.
-fn absolute(path: &str, cwd: &str) -> String {
+pub(crate) fn absolute(path: &str, cwd: &str) -> String {
     absolute_in(path, cwd, &host::home_dir())
 }
 
@@ -313,16 +314,26 @@ pub fn run(sess: &Sess, key: &str, job: &Job) -> Started {
             }
             started
         }
+        Job::Hal { args } => run_hal(sess, key, &sess.cwd, args.clone(), done),
         Job::Tasks { dir, .. } | Job::CreateTask { dir, .. } => {
-            let cli = sess.env.get("HAL_CLI").cloned().unwrap_or_else(|| "hal".into());
-            let mut command = vec![cli];
-            command.extend(job.tasks_args().unwrap_or_default());
-            let spawn_ =
-                sess.env.iter().fold(Spawn::new(command).cwd(dir), |s, (k, v)| s.env(k, v));
-            spawn(key, &spawn_, done)
+            run_hal(sess, key, dir, job.tasks_args().unwrap_or_default(), done)
         }
         Job::Escalate { .. } => done(Err("Escalating isn't run as a job.".into())),
     }
+}
+
+/// Pass the session identity and each literal word to the installed app's CLI.
+fn run_hal(
+    sess: &Sess,
+    key: &str,
+    dir: &str,
+    args: Vec<String>,
+    done: impl Fn(Result<String, String>) -> Started,
+) -> Started {
+    let cli = sess.env.get("HAL_CLI").cloned().unwrap_or_else(|| "hal".into());
+    let command = std::iter::once(cli).chain(args).collect::<Vec<_>>();
+    let spec = sess.env.iter().fold(Spawn::new(command).cwd(dir), |s, (k, v)| s.env(k, v));
+    spawn(key, &spec, done)
 }
 
 /// The folders reads count as inside: the thread's and the projects'.

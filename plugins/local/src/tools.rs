@@ -14,6 +14,9 @@ use crate::json::{count, object, string};
 /// A tool call as the model made it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Call {
+    Hal {
+        args: Vec<String>,
+    },
     ReadFile {
         path: String,
         offset: u64,
@@ -85,6 +88,21 @@ impl Call {
             })
         };
         Ok(match name {
+            "hal" => {
+                let words = args
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .ok_or("hal needs an args array of command words.")?;
+                let args = words
+                    .iter()
+                    .map(|v| v.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("hal needs string arguments.")?;
+                if args.first().is_none_or(|s| s.trim().is_empty()) {
+                    return Err("hal needs a command.".into());
+                }
+                Call::Hal { args }
+            }
             "read_file" => {
                 Call::ReadFile { path: need("path")?, offset: number("offset").map_or(0, count) }
             }
@@ -113,6 +131,9 @@ impl Call {
 /// A call resolved against the app: what will run.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Job {
+    Hal {
+        args: Vec<String>,
+    },
     /// A file or folder (absolute), from line `offset`.
     Read {
         path: String,
@@ -151,7 +172,14 @@ pub enum Job {
 impl Job {
     /// Changes something: the user allows it first.
     pub fn acts(&self) -> bool {
-        matches!(self, Job::CreateTask { .. } | Job::Send { .. })
+        match self {
+            Job::Hal { args } => !matches!(
+                args.first().map(String::as_str),
+                Some("help" | "status" | "whoami" | "panels" | "commands" | "views" | "processes")
+            ),
+            Job::CreateTask { .. } | Job::Send { .. } => true,
+            _ => false,
+        }
     }
 
     /// The command line of a `hal call tasks` job: `cli` and its arguments.
@@ -183,6 +211,7 @@ impl Job {
             ("mcp__hal__hal".to_owned(), object([("args", Value::Array(args))]))
         };
         match self {
+            Job::Hal { args } => hal(args.clone()),
             Job::Read { path, .. } => ("Read".into(), object([("file_path", string(path))])),
             Job::Search { query, dir } => {
                 ("Grep".into(), object([("pattern", string(query)), ("path", string(dir))]))
@@ -243,6 +272,12 @@ pub fn definitions() -> Value {
         ])
     };
     Value::Array(vec![
+        tool(
+            "hal",
+            "Run a Hal app command. Pass each argument as a separate word.",
+            vec![("args", strings())],
+            &["args"],
+        ),
         tool(
             "read_file",
             "Read a file (numbered lines), or list a folder. Paths may be relative to your folder.",
@@ -370,7 +405,7 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("function")?.get("name")?.as_str())
             .collect();
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), 8);
         for name in names {
             // Unknown names fail; known ones fail only for missing fields.
             if let Err(err) = Call::parse(name, "{}") {

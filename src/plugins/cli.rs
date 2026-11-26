@@ -411,7 +411,7 @@ async fn run(
             let Some(method) = arg(2) else {
                 return fail(format!("Usage: hal call {plugin} <method> [args…]"));
             };
-            let caller = super::runtime::t::Caller {
+            let caller = super::runtime::t::Caller { plugin: None,
                 thread,
                 cwd: cwd.display().to_string(),
             };
@@ -1183,6 +1183,14 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
         .collect();
     let mut out =
         format!("{}  {}\n  kind: {}\n  state: {}\n", p.id, p.name, kind(p), state_name(p));
+    if p.checking_requirements {
+        out.push_str("  Checking requirements…\n");
+    }
+    if let Some(note) = &p.setup_error {
+        out.push_str("  Setup: ");
+        out.push_str(note);
+        out.push('\n');
+    }
     if !p.description.is_empty() {
         out.push_str(&format!("  description: {}\n", p.description));
     }

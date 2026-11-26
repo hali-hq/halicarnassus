@@ -8,7 +8,7 @@
 //!   seconds to minutes. The loop is our own ([`turns`]): a short system
 //!   prompt, the app's state in front of each question ([`prompt`]), the
 //!   conversation read back from the thread's transcript ([`transcript`]),
-//!   and seven typed tools ([`tools`]).
+//!   and typed tools ([`tools`]).
 //! - **Tools:** read files and folders, search, read threads, list and show
 //!   tasks; filing a task and messaging a thread ask first, as permission
 //!   cards. No editing and no shell: those are a bigger model's (`escalate`).
@@ -172,6 +172,7 @@ struct Local {
     finding: Option<String>,
     /// Why turning local models off was refused (the last provider on).
     refused: Option<String>,
+    enable_after_check: bool,
 }
 
 fn utility_text(body: &str) -> Option<String> {
@@ -519,6 +520,17 @@ impl Local {
             Status::Ready(ids) => (ids.clone(), String::new()),
             Status::Unavailable(why) => (Vec::new(), why.clone()),
         };
+        if self.enable_after_check && !matches!(status, Status::Looking) {
+            self.enable_after_check = false;
+            if ids.is_empty() {
+                self.refused = Some(format!(
+                    "Start a model server at {} and load a model, then try again.",
+                    Self::url()
+                ));
+            } else {
+                host::kv_set(OFF_KEY, None);
+            }
+        }
         let off = Self::off();
         // Installed: a server answered with models, or Ollama is there to
         // start. Not known until both the server and the search for Ollama
@@ -571,6 +583,7 @@ impl Local {
     /// is on.
     fn set_enabled(&mut self, on: bool) -> Result<(), String> {
         self.refused = None;
+        self.enable_after_check = false;
         if on != Self::off() {
             return Ok(());
         }
@@ -578,7 +591,11 @@ impl Local {
             self.refused = Some(agent::LAST_ONE.to_owned());
             return Err(agent::LAST_ONE.to_owned());
         }
-        host::kv_set(OFF_KEY, (!on).then_some("on"));
+        if on {
+            self.enable_after_check = true;
+        } else {
+            host::kv_set(OFF_KEY, Some("on"));
+        }
         self.look();
         Ok(())
     }
