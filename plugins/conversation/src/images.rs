@@ -12,6 +12,7 @@ pub(super) struct Gallery {
     rows: HashMap<String, Row>,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Target<'a> {
     Link(usize, &'a str),
     Thumbnail(usize),
