@@ -538,8 +538,14 @@ impl Plugin for Sidebar {
         };
         let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
         match name {
-            "new-thread" => host::new_thread(None),
+            "sidebar-new-thread" if host::current_layout() == "hal.layouts/tiling" => {
+                host::run_command("hal.layouts/new-thread-pane");
+            }
+            "sidebar-new-thread" | "new-thread" => host::new_thread(None),
             "open-folder" => host::open_folder(),
+            "new-in" if host::current_layout() == "hal.layouts/tiling" => {
+                host::call_plugin("hal.layouts", "new-thread-pane", &[arg.to_owned()]);
+            }
             "new-in" => host::new_thread(Some(arg)),
             // Where it's shown already (another workspace too), else here;
             // ⌥-click: here, even if another workspace shows it.
@@ -1936,7 +1942,7 @@ fn new_buttons() -> El {
                 .border_1()
                 .border_color("border")
                 .hover(|s| s.bg("surface-hover"))
-                .on_click("new-thread")
+                .on_click("sidebar-new-thread")
                 .child(icon("plus").size(14.).text_color("text-muted"))
                 .child(div().min_w_0().truncate().child("New thread")),
         )
@@ -2006,7 +2012,7 @@ fn header_bar(line: f32, filtering: bool) -> El {
         .items_center()
         .gap(4.)
         .child(field)
-        .child(button("plus", "New thread", "new-thread"))
+        .child(button("plus", "New thread", "sidebar-new-thread"))
         .child(button("folder-open", "Open project (⌘O)", "open-folder"))
 }
 

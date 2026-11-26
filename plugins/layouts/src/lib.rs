@@ -534,6 +534,12 @@ impl Plugin for Layouts {
         _caller: &Caller,
     ) -> Result<String, String> {
         match (method, args.as_slice()) {
+            // The sidebar's project-specific New thread action.
+            ("new-thread-pane", [project]) if Self::showing() => {
+                self.load();
+                self.command(|t| t.new_thread_pane(Some(project.clone())));
+                Ok(String::new())
+            }
             ("open-choosing", [reference]) if Self::showing() => {
                 self.load();
                 self.tiling().new_pane_showing(reference);
@@ -716,7 +722,7 @@ impl Plugin for Layouts {
                     "pick-here" => self.command(tiling::Tiling::pick_here),
                     "new-pane" => self.arrange(tiling::Tiling::new_pane),
                     "move-pane" => self.arrange(tiling::Tiling::move_pane),
-                    "new-thread-pane" => self.command(tiling::Tiling::new_thread_pane),
+                    "new-thread-pane" => self.command(|t| t.new_thread_pane(None)),
                     "new-tab" => self.command(tiling::Tiling::new_tab),
                     "rename-tab" => self.command(tiling::Tiling::rename_tab),
                     "next-tab" => self.command(|t| {
