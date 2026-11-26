@@ -428,8 +428,8 @@ fn widget_owner<H: PartialEq>(
 
 /// Give the keyboard to view `view` (`host::focus-view`): to the widget that
 /// last had focus in it or below it, else to the first one it or a view
-/// inside it draws. Focus moves to that view (or to `view` when it has
-/// nothing focusable).
+/// inside it draws. A view without widgets takes the keyboard itself so
+/// its shortcuts work as soon as its tab is selected.
 pub fn focus_view(view: u64, window: &mut Window, cx: &mut App) {
     let screen = cx.default_global::<Screen>();
     let Some(target) =
@@ -442,7 +442,7 @@ pub fn focus_view(view: u64, window: &mut Window, cx: &mut App) {
             window.focus(&handle, cx);
             focus(Some(owner), cx);
         }
-        None => focus(Some(view), cx),
+        None => focus_view_itself(view, window, cx),
     }
 }
 

@@ -179,6 +179,9 @@ impl Plugin for Conversation {
         }
         // Answered, skipped or deleted while this wasn't running.
         self.drafts.retain(|slot, _| question_pending(slot));
+        // A file or terminal tab can have focus while the last conversation
+        // is still the active thread. Its shortcuts belong to its views.
+        host::scope_commands(&["interrupt", "drawer", "fork", "fork-last-turn"].map(str::to_owned));
         drawer::extend();
         self.note_views(&host::views());
         self.subscribe(None);
