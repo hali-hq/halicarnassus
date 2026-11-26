@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795732330,
+      "by": "Paulius Imbrasas",
+      "text": "Refused non-regular files before opening across plugin file-reading paths on branch t-81cs-regular-file-reads: added check_regular_file/open_regular_file (metadata pre-check + Unix O_NONBLOCK and fstat re-check, following symlinks to regular files) in src/plugins/fs.rs for read_file, read_file_range, and copy_file; wired TextFile::open and TextFile::reopen and added a pre-check in list_folder (read_folder) in src/textfiles.rs; also hardened attachments::import_file, project_icon::store, and cli_thread --instructions-file. Added unit tests covering regular files, symlinks, directories, FIFOs, sockets, and devices; all 477 non-network host tests pass and rustfmt + review-tier clippy are clean on changed lines.",
+      "thread": "T-81cs: Refuse non-regular files in plugin reads"
+    }
+  ],
   "created": 1795540216,
   "description": "`host::read_file`, `read_file_range` and `file_open` (src/plugins/fs.rs, ~line 85) open whatever path a plugin passes. A FIFO blocks `File::open` until a writer appears, and a blocking host syscall can't be stopped by the epoch interrupt, so the whole app hangs. A dataless iCloud file or a network volume can stall for seconds. Check `metadata()` first and refuse anything that isn't a regular file (or a folder, for `read_folder`), with a clear error. This predates the local-models provider; its review (T-odye) found it, because there the path is chosen by a model.",
   "id": "T-81cs",
@@ -9,7 +16,7 @@
   ],
   "priority": 2,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Plugin file reads: refuse anything that isn't a regular file",
-  "updated": 1795540216
+  "updated": 1795732330
 }

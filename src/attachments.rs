@@ -49,8 +49,12 @@ fn extension_for(media_type: &str) -> &'static str {
 
 /// Copy an image file into the attachment store.
 pub fn import_file(path: &Path) -> Result<Attachment> {
+    use std::io::Read as _;
     let media_type = media_type_for(path).context("unsupported image type")?;
-    let bytes = std::fs::read(path).with_context(|| format!("couldn't read {}", path.display()))?;
+    let (mut file, meta) = crate::plugins::fs::open_regular_file(path)
+        .with_context(|| format!("couldn't read {}", path.display()))?;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len().min(64 << 20)).unwrap_or(0));
+    file.read_to_end(&mut bytes).with_context(|| format!("couldn't read {}", path.display()))?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -103,4 +107,31 @@ pub fn media_type_for_format(format: gpui::ImageFormat) -> Option<&'static str> 
         gpui::ImageFormat::Webp => "image/webp",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_non_regular_image_files() {
+        let dir = std::env::temp_dir().join(format!("hal-attach-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let folder = dir.join("folder.png");
+        std::fs::create_dir(&folder).unwrap();
+        let err = format!("{:#}", import_file(&folder).unwrap_err());
+        assert!(err.contains("folder"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("pipe.png");
+            assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+            let err = format!("{:#}", import_file(&fifo).unwrap_err());
+            assert!(err.contains("FIFO"), "{err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -75,6 +75,8 @@ pub fn store(source: &Path) -> Result<PathBuf> {
     if !is_icon_type(source) {
         bail!("{} isn't an image (SVG, PNG, JPEG, GIF or WebP)", source.display());
     }
+    crate::plugins::fs::check_regular_file(source)
+        .with_context(|| format!("couldn't copy {}", source.display()))?;
     let ext = source.extension().and_then(OsStr::to_str).unwrap_or("png").to_ascii_lowercase();
     let dir = dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("couldn't create {}", dir.display()))?;

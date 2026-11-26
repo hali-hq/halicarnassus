@@ -202,11 +202,7 @@ pub struct Info {
 impl TextFile {
     /// Open `path` and start indexing it on a background thread.
     pub fn open(path: &Path) -> io::Result<Arc<TextFile>> {
-        let file = File::open(path)?;
-        let meta = file.metadata()?;
-        if meta.is_dir() {
-            return Err(io::Error::other("That's a folder."));
-        }
+        let (file, meta) = crate::plugins::fs::open_regular_file(path)?;
         let size = meta.len();
         let mut sniff = vec![0; SNIFF.min(size as usize)];
         let n = read_full(&file, &mut sniff, 0)?;
@@ -561,16 +557,16 @@ impl TextFile {
     /// Open the path again and start over: index, cache and search.
     /// Returns whether that worked (if not, the error is shown).
     fn reopen(self: &Arc<Self>) -> bool {
-        let file = match File::open(&self.path).and_then(|f| f.metadata().map(|m| (f, m.len()))) {
+        let (file, meta) = match crate::plugins::fs::open_regular_file(&self.path) {
             Ok(opened) => opened,
             Err(err) => {
                 self.fail(&err.to_string());
                 return false;
             }
         };
-        *self.file.write().unwrap() = Arc::new(file.0);
+        *self.file.write().unwrap() = Arc::new(file);
         self.reopens.fetch_add(1, Ordering::Relaxed);
-        self.size.store(file.1, Ordering::Relaxed);
+        self.size.store(meta.len(), Ordering::Relaxed);
         *self.index.lock().unwrap() = Index { checkpoints: vec![0], ..Index::default() };
         self.clear_cache();
         // Search again for the same thing; under one lock, so a query the
@@ -1036,6 +1032,10 @@ pub fn read_folder(host: &mut HostState, path: &str) -> Result<Vec<t::FolderEntr
 /// One folder's entries: folders first, then files, by name (ignoring case).
 /// What the gitignore-aware walker leaves out is marked `ignored`.
 fn list_folder(dir: &Path) -> io::Result<Vec<t::FolderEntry>> {
+    let meta = std::fs::metadata(dir)?;
+    if !meta.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a folder"));
+    }
     let kept: std::collections::HashSet<std::ffi::OsString> = ignore::WalkBuilder::new(dir)
         .max_depth(Some(1))
         .hidden(false)
@@ -1395,7 +1395,42 @@ mod tests {
     fn sniffs_binary_and_refuses_folders() {
         assert!(indexed(&temp("bin.dat", b"\x00\x01\x02")).info().binary);
         assert!(!indexed(&temp("text.txt", b"hi")).info().binary);
-        assert!(TextFile::open(&std::env::temp_dir()).is_err());
+        let err = TextFile::open(&std::env::temp_dir()).err().unwrap().to_string();
+        assert!(err.contains("not a regular file") && err.contains("folder"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opens_symlinks_and_refuses_non_regular_files() {
+        let dir = std::env::temp_dir().join(format!("hal-textfiles-types-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("real.txt");
+        std::fs::write(&target, b"alpha\nbeta\n").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let opened = indexed(&link);
+        assert_eq!(opened.lines(0, 10, 100), ["alpha", "beta"]);
+        opened.cancel();
+
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let dir_link = dir.join("sub-link");
+        std::os::unix::fs::symlink(&sub, &dir_link).unwrap();
+        let err = TextFile::open(&dir_link).err().unwrap().to_string();
+        assert!(err.contains("folder"), "{err}");
+
+        // A FIFO with no writer would block File::open forever if not refused first.
+        let fifo = dir.join("pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let err = TextFile::open(&fifo).err().unwrap().to_string();
+        assert!(err.contains("FIFO"), "{err}");
+
+        let err = TextFile::open(Path::new("/dev/null")).err().unwrap().to_string();
+        assert!(err.contains("device"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1428,6 +1463,44 @@ mod folder_tests {
             ]
         );
         assert_eq!(entries[5].size, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn follows_folder_symlinks_and_refuses_non_folders() {
+        let dir =
+            std::env::temp_dir().join(format!("hal-read-folder-types-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        let file = dir.join("real/file.txt");
+        std::fs::write(&file, "hi").unwrap();
+
+        let err = list_folder(&file).unwrap_err().to_string();
+        assert!(err.contains("not a folder"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let dir_link = dir.join("real-link");
+            std::os::unix::fs::symlink(dir.join("real"), &dir_link).unwrap();
+            let entries = list_folder(&dir_link).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].name, "file.txt");
+
+            let file_link = dir.join("file-link");
+            std::os::unix::fs::symlink(&file, &file_link).unwrap();
+            let err = list_folder(&file_link).unwrap_err().to_string();
+            assert!(err.contains("not a folder"), "{err}");
+
+            let fifo = dir.join("real/pipe");
+            assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+            let err = list_folder(&fifo).unwrap_err().to_string();
+            assert!(err.contains("not a folder"), "{err}");
+
+            // Listing a folder that contains a FIFO succeeds without blocking.
+            let entries = list_folder(&dir.join("real")).unwrap();
+            assert!(entries.iter().any(|e| e.name == "pipe"));
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

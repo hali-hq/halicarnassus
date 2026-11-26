@@ -11,7 +11,8 @@
 
 use std::{
     collections::HashMap,
-    io::Write as _,
+    fs::{File, FileType, Metadata, OpenOptions},
+    io::{self, Read as _, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -51,10 +52,72 @@ fn absolute(path: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// Why a non-regular file was refused, in plain words.
+fn describe_non_regular(file_type: FileType) -> &'static str {
+    if file_type.is_dir() {
+        return "not a regular file (it's a folder)";
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        if file_type.is_fifo() {
+            return "not a regular file (it's a FIFO)";
+        }
+        if file_type.is_socket() {
+            return "not a regular file (it's a socket)";
+        }
+        if file_type.is_char_device() || file_type.is_block_device() {
+            return "not a regular file (it's a device)";
+        }
+    }
+    "not a regular file"
+}
+
+fn require_regular_file(meta: &Metadata) -> io::Result<()> {
+    let file_type = meta.file_type();
+    if file_type.is_file() {
+        return Ok(());
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidInput, describe_non_regular(file_type)))
+}
+
+/// Check that `path` (following symlinks) is a regular file, without opening it.
+pub(crate) fn check_regular_file(path: &Path) -> io::Result<Metadata> {
+    let meta = std::fs::metadata(path)?;
+    require_regular_file(&meta)?;
+    Ok(meta)
+}
+
+/// Open `path` only if it (following symlinks) is a regular file.
+///
+/// Checks `metadata()` before calling `open` so FIFOs can't block the caller
+/// and devices aren't touched. On Unix, opens with `O_NONBLOCK` and re-checks
+/// `fstat` on the open descriptor so a swap between `stat` and `open` can't
+/// block either.
+pub(crate) fn open_regular_file(path: &Path) -> io::Result<(File, Metadata)> {
+    check_regular_file(path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    require_regular_file(&meta)?;
+    Ok((file, meta))
+}
+
 pub fn read_file(host: &mut HostState, path: &str) -> Result<Vec<u8>, String> {
     gate_read(host)?;
     let path = absolute(path)?;
-    let meta = std::fs::metadata(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+    read_file_at(&path)
+}
+
+fn read_file_at(path: &Path) -> Result<Vec<u8>, String> {
+    let fail = |err: io::Error| format!("{}: {err}", path.display());
+    let (file, meta) = open_regular_file(path).map_err(fail)?;
     if meta.len() > MAX_READ {
         return Err(format!(
             "{}: {} bytes is over read-file's 16 MB; use file-open.",
@@ -62,7 +125,12 @@ pub fn read_file(host: &mut HostState, path: &str) -> Result<Vec<u8>, String> {
             meta.len()
         ));
     }
-    std::fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))
+    let mut data = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(MAX_READ + 1).read_to_end(&mut data).map_err(fail)?;
+    if data.len() as u64 > MAX_READ {
+        return Err(format!("{}: over read-file's 16 MB; use file-open.", path.display()));
+    }
+    Ok(data)
 }
 
 /// Up to `max_bytes` (capped at [`MAX_READ`]) of a file from byte `offset`:
@@ -73,11 +141,14 @@ pub fn read_file_range(
     offset: u64,
     max_bytes: u32,
 ) -> Result<Vec<u8>, String> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
     gate_read(host)?;
     let path = absolute(path)?;
-    let fail = |err: std::io::Error| format!("{}: {err}", path.display());
-    let mut file = std::fs::File::open(&path).map_err(fail)?;
+    read_file_range_at(&path, offset, max_bytes)
+}
+
+fn read_file_range_at(path: &Path, offset: u64, max_bytes: u32) -> Result<Vec<u8>, String> {
+    let fail = |err: io::Error| format!("{}: {err}", path.display());
+    let (mut file, _) = open_regular_file(path).map_err(fail)?;
     file.seek(SeekFrom::Start(offset)).map_err(fail)?;
     let mut data = Vec::new();
     file.take(u64::from(max_bytes).min(MAX_READ)).read_to_end(&mut data).map_err(fail)?;
@@ -117,16 +188,21 @@ pub fn copy_file(host: &mut HostState, src: &str, dst: &str) -> Result<(), Strin
     gate_read(host)?;
     gate_write(host)?;
     let (src, dst) = (absolute(src)?, absolute(dst)?);
-    let describe = |path: &Path, err: std::io::Error| format!("{}: {err}", path.display());
+    copy_file_at(&src, &dst)
+}
+
+fn copy_file_at(src: &Path, dst: &Path) -> Result<(), String> {
+    let describe = |path: &Path, err: io::Error| format!("{}: {err}", path.display());
+    check_regular_file(src).map_err(|err| describe(src, err))?;
     let dir = dst.parent().ok_or_else(|| format!("{}: no parent folder.", dst.display()))?;
     std::fs::create_dir_all(dir).map_err(|err| describe(dir, err))?;
     // Copied beside the destination, then renamed over it. `fs::copy` clones
     // the file on APFS, so even a big one is quick and never held in memory.
     let name = dst.file_name().unwrap_or_default().to_string_lossy();
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    if let Err(err) = std::fs::copy(&src, &tmp).and_then(|_| std::fs::rename(&tmp, &dst)) {
+    if let Err(err) = std::fs::copy(src, &tmp).and_then(|_| std::fs::rename(&tmp, dst)) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(describe(&src, err));
+        return Err(describe(src, err));
     }
     Ok(())
 }
@@ -270,23 +346,156 @@ pub fn unwatch_plugin(plugin: &str, cx: &mut App) {
 mod tests {
     use super::*;
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hal-fs-test-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// A scratch folder removed when dropped.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("hal-fs-test-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo").arg(path).status().unwrap();
+        assert!(status.success(), "mkfifo failed for {}", path.display());
     }
 
     #[test]
     fn write_atomic_makes_folders_replaces_and_leaves_no_temp_file() {
-        let dir = scratch("write");
-        let path = dir.join("a/b/c.json");
+        let dir = TempDir::new("write");
+        let path = dir.path().join("a/b/c.json");
         write_atomic(&path, b"one").unwrap();
         write_atomic(&path, b"two").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
-        let names: Vec<_> =
-            std::fs::read_dir(dir.join("a/b")).unwrap().flatten().map(|e| e.file_name()).collect();
+        let names: Vec<_> = std::fs::read_dir(dir.path().join("a/b"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
         assert_eq!(names, ["c.json"]);
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_and_copies_regular_files_and_symlinks() {
+        let dir = TempDir::new("regular");
+        let file = dir.path().join("hello.txt");
+        std::fs::write(&file, b"hello world").unwrap();
+
+        assert_eq!(read_file_at(&file).unwrap(), b"hello world");
+        assert_eq!(read_file_range_at(&file, 6, 5).unwrap(), b"world");
+        assert_eq!(read_file_range_at(&file, 100, 5).unwrap(), b"");
+
+        let copied = dir.path().join("sub/copied.txt");
+        copy_file_at(&file, &copied).unwrap();
+        assert_eq!(std::fs::read(&copied).unwrap(), b"hello world");
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert_eq!(read_file_at(&link).unwrap(), b"hello world");
+            assert_eq!(read_file_range_at(&link, 0, 5).unwrap(), b"hello");
+
+            let copied_link = dir.path().join("copied-link.txt");
+            copy_file_at(&link, &copied_link).unwrap();
+            assert_eq!(std::fs::read(&copied_link).unwrap(), b"hello world");
+
+            let dangling = dir.path().join("dangling.txt");
+            std::os::unix::fs::symlink(dir.path().join("missing.txt"), &dangling).unwrap();
+            assert!(read_file_at(&dangling).is_err());
+            assert!(read_file_range_at(&dangling, 0, 10).is_err());
+            assert!(copy_file_at(&dangling, &dir.path().join("nope.txt")).is_err());
+        }
+    }
+
+    #[test]
+    fn refuses_directories_and_symlinks_to_directories() {
+        let dir = TempDir::new("dir");
+        let sub = dir.path().join("folder");
+        std::fs::create_dir(&sub).unwrap();
+
+        let err = read_file_at(&sub).unwrap_err();
+        assert!(err.contains("not a regular file") && err.contains("folder"), "{err}");
+        let err = read_file_range_at(&sub, 0, 16).unwrap_err();
+        assert!(err.contains("not a regular file") && err.contains("folder"), "{err}");
+        let dst = dir.path().join("should-not-exist/out.txt");
+        let err = copy_file_at(&sub, &dst).unwrap_err();
+        assert!(err.contains("not a regular file") && err.contains("folder"), "{err}");
+        assert!(
+            !dst.parent().unwrap().exists(),
+            "refused copy must not create destination folders"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("folder-link");
+            std::os::unix::fs::symlink(&sub, &link).unwrap();
+            let err = read_file_at(&link).unwrap_err();
+            assert!(err.contains("folder"), "{err}");
+            let err = read_file_range_at(&link, 0, 16).unwrap_err();
+            assert!(err.contains("folder"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_fifo_socket_and_device_without_blocking() {
+        let dir = TempDir::new("special");
+
+        // A FIFO with no writer would block File::open forever if not checked first.
+        let fifo = dir.path().join("pipe");
+        make_fifo(&fifo);
+        let fifo_link = dir.path().join("pipe-link");
+        std::os::unix::fs::symlink(&fifo, &fifo_link).unwrap();
+        for path in [&fifo, &fifo_link] {
+            let err = read_file_at(path).unwrap_err();
+            assert!(err.contains("FIFO"), "{err}");
+            let err = read_file_range_at(path, 0, 16).unwrap_err();
+            assert!(err.contains("FIFO"), "{err}");
+            let err = copy_file_at(path, &dir.path().join("out")).unwrap_err();
+            assert!(err.contains("FIFO"), "{err}");
+        }
+
+        // Unix domain socket (keep the path short for sun_path limits).
+        let sock = dir.path().join("s");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let err = read_file_at(&sock).unwrap_err();
+        assert!(err.contains("socket"), "{err}");
+        let err = read_file_range_at(&sock, 0, 16).unwrap_err();
+        assert!(err.contains("socket"), "{err}");
+
+        // Character device.
+        let dev = Path::new("/dev/null");
+        let err = read_file_at(dev).unwrap_err();
+        assert!(err.contains("device"), "{err}");
+        let err = read_file_range_at(dev, 0, 16).unwrap_err();
+        assert!(err.contains("device"), "{err}");
+        let err = copy_file_at(dev, &dir.path().join("dev-out")).unwrap_err();
+        assert!(err.contains("device"), "{err}");
+    }
+
+    #[test]
+    fn refuses_files_over_max_read() {
+        let dir = TempDir::new("oversize");
+        let big = dir.path().join("big.bin");
+        let file = File::create(&big).unwrap();
+        file.set_len(MAX_READ + 1).unwrap();
+        let err = read_file_at(&big).unwrap_err();
+        assert!(err.contains("16 MB"), "{err}");
     }
 }

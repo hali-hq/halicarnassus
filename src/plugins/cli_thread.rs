@@ -611,7 +611,9 @@ async fn new(
     let instructions = match (opts.instructions.take(), opts.instructions_file.take()) {
         (Some(_), Some(_)) => return fail("Give --instructions or --instructions-file, not both."),
         (Some(text), None) => Some(text),
-        (None, Some(path)) => match std::fs::read_to_string(cwd.join(&path)) {
+        (None, Some(path)) => match super::fs::open_regular_file(&cwd.join(&path))
+            .and_then(|(file, _)| std::io::read_to_string(file))
+        {
             Ok(text) => Some(text),
             Err(err) => return fail(format!("Couldn't read {path}: {err}")),
         },
