@@ -174,6 +174,9 @@ pub enum Icon {
     Maximize,
     Bell,
     BellOff,
+    /// A box with an arrow out of its corner: open elsewhere (a browser).
+    ExternalLink,
+    ArrowLeft,
 }
 
 impl Icon {
@@ -232,6 +235,8 @@ impl Icon {
             Icon::Maximize => "maximize",
             Icon::Bell => "bell",
             Icon::BellOff => "bell-off",
+            Icon::ExternalLink => "external-link",
+            Icon::ArrowLeft => "arrow-left",
         }
     }
 
@@ -356,6 +361,10 @@ impl Icon {
             }
             Icon::CircleX => r#"<circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/>"#,
             Icon::Maximize => r#"<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>"#,
+            Icon::ExternalLink => {
+                r#"<path d="M15 3h6v6M10 14L21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>"#
+            }
+            Icon::ArrowLeft => r#"<path d="M19 12H5M12 19l-7-7 7-7"/>"#,
             Icon::Bell => {
                 r#"<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>"#
             }
@@ -381,7 +390,7 @@ impl Icon {
         Icon::ALL.iter().copied().find(|i| i.name() == name)
     }
 
-    const ALL: [Icon; 53] = [
+    const ALL: [Icon; 55] = [
         Icon::Plus,
         Icon::ArrowUp,
         Icon::Stop,
@@ -435,6 +444,8 @@ impl Icon {
         Icon::Maximize,
         Icon::Bell,
         Icon::BellOff,
+        Icon::ExternalLink,
+        Icon::ArrowLeft,
     ];
 }
 

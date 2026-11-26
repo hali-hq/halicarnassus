@@ -144,18 +144,8 @@ pub fn pr(
 }
 
 fn header(key: &Key, pr: &Pr, st: &PrState, ctx: &PrContext<'_>) -> El {
-    let repo = div()
-        .flex_row()
-        .items_center()
-        .gap(4.)
-        .min_w_0()
-        .text_sm()
-        .text_color("text-muted")
-        .hover(|s| s.text_color("text"))
-        .tooltip("Open on GitHub")
-        .on_click("web")
-        .child(text(format!("{} #{}", key.slug(), key.number)).truncate())
-        .child(icon("globe").size(12.));
+    // The pane's title names it (owner/repo#n): the header doesn't repeat it.
+    let web = icon_button("external-link").tooltip("Open on GitHub (o)").on_click("web");
     let conflicts =
         (pr.mergeable == Mergeable::Conflicting && pr.state != State::Merged).then(|| {
             div()
@@ -184,20 +174,7 @@ fn header(key: &Key, pr: &Pr, st: &PrState, ctx: &PrContext<'_>) -> El {
             .when(on, |d| d.text_color("accent"))
             .on_click("toggle-notify")
     });
-    // Back to the list of pull requests (the icon set has no left arrow).
-    let to_list = div()
-        .flex_none()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .size(24.)
-        .rounded(6.)
-        .text_base()
-        .text_color("text-muted")
-        .hover(|s| s.bg("surface-hover").text_color("text"))
-        .tooltip("All pull requests (/)")
-        .on_click("other")
-        .child("←");
+    let to_list = icon_button("arrow-left").tooltip("All pull requests (/)").on_click("other");
     let refresh = if st.asked {
         div().size(24.).flex_row().items_center().justify_center().child(spinner())
     } else {
@@ -208,11 +185,12 @@ fn header(key: &Key, pr: &Pr, st: &PrState, ctx: &PrContext<'_>) -> El {
         .items_center()
         .gap(6.)
         .child(to_list)
-        .child(div().flex_1().min_w_0().flex_row().child(repo))
+        .child(div().flex_1())
         .when_some(conflicts, El::child)
         .child(state_pill(pr.state))
         .when_some(notify, El::child)
-        .child(refresh);
+        .child(refresh)
+        .child(web);
     let checkout = format!("gh pr checkout {}", key.number);
     let byline = div()
         .flex_row()
