@@ -1,10 +1,11 @@
 //! The ⌘K command palette: every plugin's commands, threads, and layouts in
-//! one fuzzy list. Plugins contribute entries just by declaring commands.
+//! one fuzzy list, with nested modes for focused searches (like Open file…).
+//! Plugins contribute entries just by declaring commands.
 //!
 //! Where you are comes first, then the threads being worked on (running,
 //! waiting for you, or started lately), then what you used last: the
-//! threads, files, terminals and panels you've been in and the commands and
-//! layouts you ran from here. "Last" is the host's list (`host::recent`),
+//! threads, open files, terminals and panels you've been in and the commands
+//! and layouts you ran from here. "Last" is the host's list (`host::recent`),
 //! which the tiling layout's pane picker uses too, so both agree.
 
 use std::borrow::Cow;
@@ -14,14 +15,58 @@ use hal_sdk::{
     *,
 };
 
-/// How many of the project's files a search lists.
-const SHOWN_FILES: u32 = 12;
-
 const INPUT: &str = "palette";
 /// The box of rows (it scrolls).
 const ROWS: &str = "palette-rows";
 /// Rows shown at most.
 const MAX_ROWS: usize = 60;
+/// Candidates requested from `host::search_files` while searching in file mode.
+const FILE_SEARCH_LIMIT: u32 = 120;
+
+const OPEN_COMMAND: &str = "hal.palette/open";
+const OPEN_FILE_COMMAND: &str = "hal.palette/open-file";
+
+/// A nested sub-mode inside the ⌘K palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Search files in the active project, plus recent and open files.
+    Files,
+}
+
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Mode::Files => "Open file",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Mode::Files => "file",
+        }
+    }
+
+    fn command_id(self) -> &'static str {
+        match self {
+            Mode::Files => OPEN_FILE_COMMAND,
+        }
+    }
+
+    fn placeholder(self, cwd: Option<&str>) -> String {
+        match self {
+            Mode::Files => match cwd.and_then(folder_name) {
+                Some(name) => format!("Search files in {name}…"),
+                None => "Search files…".into(),
+            },
+        }
+    }
+
+    fn rest_section_label(self) -> &'static str {
+        match self {
+            Mode::Files => "Files",
+        }
+    }
+}
 
 /// Why an entry leads the list with nothing typed, in the order listed.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,6 +95,11 @@ const NEW_THREAD: &str = "thread:new";
 struct Palette {
     query: String,
     selected: usize,
+    /// Stack of active sub-modes (empty = root palette).
+    modes: Vec<Mode>,
+    /// Opened directly into a sub-mode via its command shortcut, so Esc closes
+    /// the palette rather than stepping back to root.
+    direct: bool,
     /// Where you were when the palette opened (what had focus, else the
     /// active thread): listed first, with its status.
     current: Option<String>,
@@ -64,8 +114,10 @@ struct Palette {
 #[derive(Clone)]
 enum Target {
     Command(String),
+    /// Enter a nested palette mode in place instead of closing the modal.
+    Mode(Mode),
     Thread(String),
-    /// Something from the catalog: a panel, a terminal, an open file…
+    /// Something from the catalog: a panel, a terminal, a file…
     Open(String),
     /// A launcher (`<kind>:new`, "New terminal"): what a new pane can start.
     /// With its plugin's command of the same title, Enter runs that command
@@ -85,12 +137,14 @@ impl Target {
     /// outside the palette match too.
     fn key(&self) -> String {
         match self {
-            Target::Command(id) => format!("command:{id}"),
+            Target::Command(id) | Target::Launch { command: Some(id), .. } => {
+                format!("command:{id}")
+            }
+            Target::Mode(mode) => format!("command:{}", mode.command_id()),
             Target::Thread(id) => Ref::thread(id).as_string(),
             Target::Open(reference) | Target::Launch { command: None, reference } => {
                 reference.clone()
             }
-            Target::Launch { command: Some(id), .. } => format!("command:{id}"),
             Target::Layout(id) => format!("layout:{id}"),
             Target::Settings(panel) => format!("settings:{panel}"),
         }
@@ -104,7 +158,7 @@ impl Target {
             Target::Thread(_) | Target::Open(_) => Some(self.key()),
             Target::Launch { reference, .. } => Some(reference.clone()),
             Target::Command(id) if id == NEW_THREAD_COMMAND => Some(NEW_THREAD.to_owned()),
-            Target::Command(_) | Target::Layout(_) | Target::Settings(_) => None,
+            Target::Command(_) | Target::Mode(_) | Target::Layout(_) | Target::Settings(_) => None,
         }
     }
 
@@ -113,14 +167,20 @@ impl Target {
         match self {
             Target::Thread(_) | Target::Open(_) | Target::Launch { .. } => true,
             Target::Command(id) => id == NEW_THREAD_COMMAND,
-            Target::Layout(_) | Target::Settings(_) => false,
+            Target::Mode(_) | Target::Layout(_) | Target::Settings(_) => false,
         }
+    }
+
+    /// Whether this entry targets a `file:` reference.
+    fn is_file(&self) -> bool {
+        matches!(self, Target::Open(reference) if reference.starts_with("file:"))
     }
 
     /// Whether `key` is this entry's [`Target::key`], without building it.
     fn is(&self, key: &str) -> bool {
         match self {
             Target::Command(id) => key.strip_prefix("command:") == Some(id.as_str()),
+            Target::Mode(mode) => key.strip_prefix("command:") == Some(mode.command_id()),
             Target::Thread(id) => key.strip_prefix("thread:") == Some(id.as_str()),
             Target::Open(reference) | Target::Launch { command: None, reference } => {
                 key == reference
@@ -143,6 +203,8 @@ struct Look {
     status: Option<EntryStatus>,
     /// A command that's on now (`host::set_command_state`): ticked.
     on: bool,
+    /// Enters a nested sub-mode instead of closing ⌘K.
+    submenu: bool,
 }
 
 struct Entry {
@@ -161,7 +223,15 @@ impl Entry {
         icon: impl Into<Cow<'static, str>>,
     ) -> Self {
         Entry {
-            look: Look { title, detail, keys: None, icon: icon.into(), status: None, on: false },
+            look: Look {
+                title,
+                detail,
+                keys: None,
+                icon: icon.into(),
+                status: None,
+                on: false,
+                submenu: false,
+            },
             target,
             recent: false,
             keywords: String::new(),
@@ -170,6 +240,10 @@ impl Entry {
 }
 
 impl Palette {
+    fn mode(&self) -> Option<Mode> {
+        self.modes.last().copied()
+    }
+
     /// The place behind the focused view: the thread, file or terminal its
     /// pane shows. Parts of a conversation (its composer, header) count as
     /// their thread. Panels don't count: clicking in the sidebar isn't a
@@ -202,10 +276,32 @@ impl Palette {
         None
     }
 
-    fn entries(&self) -> Vec<Entry> {
+    fn entries(&self, cwd: Option<&str>) -> Vec<Entry> {
+        match self.mode() {
+            None => self.root_entries(),
+            Some(Mode::Files) => self.file_entries(cwd),
+        }
+    }
+
+    fn root_entries(&self) -> Vec<Entry> {
+        let recent = host::recent();
+        let current = self.current.as_deref();
         let mut all = Vec::new();
         for command in host::commands() {
-            if command.id == "hal.palette/open" {
+            if command.id == OPEN_COMMAND {
+                continue;
+            }
+            if command.id == OPEN_FILE_COMMAND {
+                let mut entry = Entry::new(
+                    Target::Mode(Mode::Files),
+                    command.title,
+                    "Search project files".into(),
+                    Mode::Files.icon(),
+                );
+                entry.look.keys = command.keys;
+                entry.look.submenu = true;
+                entry.keywords = command.keywords.join(" ");
+                all.push(entry);
                 continue;
             }
             let mut entry = Entry::new(
@@ -220,15 +316,18 @@ impl Palette {
             all.push(entry);
         }
         let surfaces = host::surfaces();
-        let current = host::current_layout();
+        let current_layout = host::current_layout();
         for surface in surfaces.iter().filter(|s| s.is_layout) {
             let title = format!("Layout: {}", surface.title);
             // A layout plugin may already offer a command for it.
             if all.iter().any(|e| e.look.title == title) {
                 continue;
             }
-            let detail =
-                if surface.id == current { "current".into() } else { surface.description.clone() };
+            let detail = if surface.id == current_layout {
+                "current".into()
+            } else {
+                surface.description.clone()
+            };
             all.push(Entry::new(Target::Layout(surface.id.clone()), title, detail, "layout"));
         }
         // Threads come from `threads` (sorted across projects); their
@@ -258,7 +357,8 @@ impl Palette {
             all.push(entry);
         }
         // Everything else a pane can show. Parts of a conversation pane
-        // aren't worth opening on their own.
+        // aren't worth opening on their own, and files only appear in root ⌘K
+        // when they're recent (project-wide file search lives in Open file…).
         for item in others {
             let Some(r) = Ref::parse(&item.entry.reference) else { continue };
             if r.kind == Ref::PANEL
@@ -267,6 +367,14 @@ impl Palette {
                 continue;
             }
             let CatalogEntry { reference, title, icon, detail, status, keywords, .. } = item.entry;
+            if r.kind == Ref::FILE
+                && util::recency_by(current == Some(reference.as_str()), &recent, |k| {
+                    k == reference
+                })
+                .is_none()
+            {
+                continue;
+            }
             let keywords = keywords.join(" ");
             let icon: Cow<'static, str> = icon.map_or(Cow::Borrowed("layout"), Cow::Owned);
             // A launcher (`<kind>:new`, "New web page"): listed as itself, or
@@ -306,27 +414,6 @@ impl Palette {
             entry.keywords = keywords;
             all.push(entry);
         }
-        // While something is typed: the active thread's project files that
-        // match it, so any file can be opened, not only the open ones.
-        let query = self.query.trim();
-        if !query.is_empty()
-            && let Some(cwd) = host::active_thread().and_then(|t| host::thread(&t)).map(|t| t.cwd)
-        {
-            for path in host::search_files(&cwd, query, SHOWN_FILES) {
-                let reference =
-                    Ref::file(format!("{}/{path}", cwd.trim_end_matches('/'))).as_string();
-                if all.iter().any(|e| e.target.is(&reference)) {
-                    continue;
-                }
-                let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
-                all.push(Entry::new(
-                    Target::Open(reference),
-                    format!("Open: {name}"),
-                    dir.to_owned(),
-                    "file",
-                ));
-            }
-        }
         // Panels that open as windows. One with a "<Title>…" command
         // already has its row.
         let has_settings = surfaces.iter().any(|s| s.id == SETTINGS);
@@ -361,8 +448,6 @@ impl Palette {
         }
         // How recently each entry was used: where you are is 0, then the
         // host's list in order (as the tiling layout's pane picker ranks).
-        let recent = host::recent();
-        let current = self.current.as_deref();
         let visited = |e: &Entry| {
             util::recency_by(current.is_some_and(|c| e.target.is(c)), &recent, |k| e.target.is(k))
         };
@@ -378,7 +463,9 @@ impl Palette {
                     (_, Some(ix)) if ix < util::SHOWN_LIVE => Recent::Live(ix),
                     (Some(r), _) => Recent::Visited(r),
                     (None, _) => {
-                        rest.push(e);
+                        if !e.target.is_file() {
+                            rest.push(e);
+                        }
                         continue;
                     }
                 };
@@ -394,7 +481,7 @@ impl Palette {
                 if visits <= util::SHOWN_RECENT {
                     e.recent = true;
                     out.push(e);
-                } else {
+                } else if !e.target.is_file() {
                     rest.push(e);
                 }
             }
@@ -423,11 +510,50 @@ impl Palette {
         scored.into_iter().map(|(_, e)| e).collect()
     }
 
-    fn open(&mut self) {
+    fn file_entries(&self, cwd: Option<&str>) -> Vec<Entry> {
+        let query = self.query.trim();
+        let recent = host::recent();
+        let open_files: Vec<String> = host::catalog()
+            .into_iter()
+            .filter_map(|item| {
+                let r = Ref::parse(&item.entry.reference)?;
+                (r.kind == Ref::FILE).then(|| r.id.to_owned())
+            })
+            .collect();
+        let empty_limit = u32::try_from(MAX_ROWS).unwrap_or(u32::MAX);
+        let project_files = match cwd {
+            Some(cwd) if query.is_empty() => host::search_files(cwd, "", empty_limit),
+            Some(cwd) => host::search_files(cwd, query, FILE_SEARCH_LIMIT),
+            None => Vec::new(),
+        };
+        build_file_entries(
+            query,
+            cwd,
+            self.current.as_deref(),
+            &recent,
+            &open_files,
+            &project_files,
+        )
+    }
+
+    fn open_root(&mut self) {
+        self.open_with(None, false);
+    }
+
+    fn open_in_mode(&mut self, mode: Mode) {
+        self.open_with(Some(mode), true);
+    }
+
+    fn open_with(&mut self, mode: Option<Mode>, direct: bool) {
         // Where you are: what has focus, or the active thread when focus is
         // in a panel such as the sidebar.
         self.current = Self::focused_place()
             .or_else(|| host::active_thread().map(|t| Ref::thread(t).as_string()));
+        self.modes.clear();
+        if let Some(m) = mode {
+            self.modes.push(m);
+        }
+        self.direct = direct;
         self.query.clear();
         self.selected = 0;
         self.stale = true;
@@ -437,10 +563,33 @@ impl Palette {
         host::set_timer(30, "focus");
     }
 
+    fn enter_mode(&mut self, mode: Mode) {
+        self.modes.push(mode);
+        self.query.clear();
+        self.selected = 0;
+        self.stale = true;
+        host::set_input_text(INPUT, "");
+        host::scroll_to_child(ROWS, 0);
+        host::focus_input(INPUT);
+    }
+
+    fn pop_mode(&mut self) {
+        if self.modes.pop().is_none() {
+            return;
+        }
+        self.direct = false;
+        self.query.clear();
+        self.selected = 0;
+        self.stale = true;
+        host::set_input_text(INPUT, "");
+        host::scroll_to_child(ROWS, 0);
+        host::focus_input(INPUT);
+    }
+
     /// The rows to show, at most [`MAX_ROWS`], each with whether it's in
     /// "Recent". Remembers what each one does in `shown`.
-    fn fill(&mut self) -> Vec<(Look, bool)> {
-        let entries = self.entries();
+    fn fill(&mut self, cwd: Option<&str>) -> Vec<(Look, bool)> {
+        let entries = self.entries(cwd);
         self.shown.clear();
         self.shown_recent.clear();
         self.stale = false;
@@ -461,23 +610,34 @@ impl Palette {
     /// other commands and layouts run as usual.
     fn run(&mut self, ix: usize, choose: bool) {
         if self.stale {
-            self.fill();
+            let cwd = self.mode().and_then(|_| active_cwd());
+            self.fill(cwd.as_deref());
         }
-        let Some(target) = self.shown.get(ix) else { return };
+        let Some(target) = self.shown.get(ix).cloned() else { return };
         let key = target.key();
         host::visit(&key);
-        host::close_modal();
-        // The same rule as the ⌘↵ hint's.
-        if let Some(reference) = choose.then(|| target.pane_reference()).flatten() {
-            host::open_choosing(&reference);
-            return;
-        }
         match target {
-            Target::Command(id) | Target::Launch { command: Some(id), .. } => host::run_command(id),
-            Target::Thread(_) | Target::Open(_) => host::open(&key, Placement::Auto),
-            Target::Launch { command: None, reference } => host::open(reference, Placement::Auto),
-            Target::Layout(id) => host::set_layout(id),
-            Target::Settings(panel) => open_settings(Some(panel)),
+            Target::Mode(mode) => self.enter_mode(mode),
+            target => {
+                host::close_modal();
+                // The same rule as the ⌘↵ hint's.
+                if let Some(reference) = choose.then(|| target.pane_reference()).flatten() {
+                    host::open_choosing(&reference);
+                    return;
+                }
+                match &target {
+                    Target::Command(id) | Target::Launch { command: Some(id), .. } => {
+                        host::run_command(id);
+                    }
+                    Target::Thread(_) | Target::Open(_) => host::open(&key, Placement::Auto),
+                    Target::Launch { command: None, reference } => {
+                        host::open(reference, Placement::Auto);
+                    }
+                    Target::Layout(id) => host::set_layout(id),
+                    Target::Settings(panel) => open_settings(Some(panel)),
+                    Target::Mode(_) => unreachable!(),
+                }
+            }
         }
     }
 }
@@ -485,9 +645,13 @@ impl Palette {
 impl Plugin for Palette {
     fn manifest(&self) -> Manifest {
         manifest("hal.palette", "Command palette")
-            .description("⌘K: run any plugin's commands, jump to threads, switch layouts")
+            .description(
+                "⌘K: run any plugin's commands, jump to threads, open files, switch layouts",
+            )
             .window("palette", "Command palette", WindowSize::Compact)
             .command("open", "Command palette", Some("cmd-k"))
+            .command("open-file", "Open file…", None)
+            .command_keywords("open-file", &["file", "files", "find", "search", "quick open"])
             .build()
     }
 
@@ -500,7 +664,7 @@ impl Plugin for Palette {
             Interest::all(Topic::Threads),
             Interest::all(Topic::Catalog),
             Interest::all(Topic::Keybindings),
-            // Files matching what's typed (`search_files`).
+            // Files matching what's typed in Open file… (`search_files`).
             Interest::all(Topic::Files),
             Interest::all(Topic::Plugins),
         ]);
@@ -515,8 +679,11 @@ impl Plugin for Palette {
     }
 
     fn render(&mut self, _view: &ViewInfo) -> El {
-        let looks = self.fill();
+        let mode = self.mode();
+        let cwd = mode.and_then(|_| active_cwd());
+        let looks = self.fill(cwd.as_deref());
         self.selected = self.selected.min(looks.len().saturating_sub(1));
+        let rest_label = mode.map_or("Everything else", Mode::rest_section_label);
         // Two section headings at most.
         let mut rows = Vec::with_capacity(looks.len() + 2);
         let mut in_recent = false;
@@ -525,11 +692,27 @@ impl Plugin for Palette {
                 rows.push(section_label("Recent"));
                 in_recent = true;
             } else if in_recent && !recent {
-                rows.push(section_label("Everything else"));
+                rows.push(section_label(rest_label));
                 in_recent = false;
             }
             let opens = self.shown.get(ix).is_some_and(Target::opens_in_pane);
             rows.push(row(ix, look, ix == self.selected, opens));
+        }
+        if rows.is_empty() {
+            let empty = match (mode, self.query.trim().is_empty()) {
+                (Some(Mode::Files), true) => "No files in this project",
+                (Some(Mode::Files), false) => "No matching files",
+                (None, _) => "No matching results",
+            };
+            rows.push(div().px(12.).py(16.).text_sm().text_color("text-faint").child(empty));
+        }
+        let placeholder = match mode {
+            Some(m) => m.placeholder(cwd.as_deref()),
+            None => "Run a command, open a thread, switch layout…".into(),
+        };
+        let mut intercept = vec!["up", "down", "enter", "cmd-enter", "escape", "ctrl-n", "ctrl-p"];
+        if mode.is_some() && self.query.is_empty() {
+            intercept.push("backspace");
         }
         // The host draws the card (a compact window); this caps its height.
         div()
@@ -546,19 +729,30 @@ impl Plugin for Palette {
                     .border_b(1.)
                     .border_color("border")
                     .child(icon("search").size(16.).text_color("text-faint"))
+                    .when_some(mode, |d, m| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .flex_row()
+                                .items_center()
+                                .gap(5.)
+                                .px(8.)
+                                .py(3.)
+                                .rounded(6.)
+                                .bg("accent-soft")
+                                .text_xs()
+                                .medium()
+                                .text_color("accent")
+                                .hover(|s| s.bg("surface-hover"))
+                                .on_click("pop-mode")
+                                .child(icon(m.icon()).size(12.).text_color("accent"))
+                                .child(m.label())
+                                .child(icon("x").size(11.).text_color("text-muted")),
+                        )
+                    })
                     .child(
                         div().flex_1().text_base().child(
-                            text_input(INPUT, "Run a command, open a thread, switch layout…")
-                                .intercept(&[
-                                    "up",
-                                    "down",
-                                    "enter",
-                                    "cmd-enter",
-                                    "escape",
-                                    "ctrl-n",
-                                    "ctrl-p",
-                                ])
-                                .max_lines(1),
+                            text_input(INPUT, &placeholder).intercept(&intercept).max_lines(1),
                         ),
                     ),
             )
@@ -567,7 +761,8 @@ impl Plugin for Palette {
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         match event {
-            UiEvent::Command(c) if c == "open" => self.open(),
+            UiEvent::Command(c) if c == "open" => self.open_root(),
+            UiEvent::Command(c) if c == "open-file" => self.open_in_mode(Mode::Files),
             UiEvent::Timer(t) if t == "focus" => host::focus_input(INPUT),
             UiEvent::InputChanged(state) => {
                 if state.text != self.query {
@@ -585,12 +780,22 @@ impl Plugin for Palette {
                     };
                     host::scroll_to_child(ROWS, row_child(&self.shown_recent, self.selected));
                 }
-                "escape" => host::close_modal(),
+                "escape" => {
+                    if !self.direct && !self.modes.is_empty() {
+                        self.pop_mode();
+                    } else {
+                        host::close_modal();
+                    }
+                }
+                "backspace" if !self.modes.is_empty() && self.query.is_empty() => {
+                    self.pop_mode();
+                }
                 "enter" => self.run(self.selected, false),
                 "cmd-enter" => self.run(self.selected, true),
                 _ => {}
             },
             UiEvent::InputSubmit(_) => self.run(self.selected, false),
+            UiEvent::Action(a) if a == "pop-mode" => self.pop_mode(),
             UiEvent::Action(a) => {
                 let (name, ix) = a.split_once(':').unwrap_or((&a, ""));
                 let Ok(ix) = ix.parse::<usize>() else { return };
@@ -603,6 +808,135 @@ impl Plugin for Palette {
             _ => {}
         }
     }
+}
+
+fn active_cwd() -> Option<String> {
+    host::active_thread().and_then(|t| host::thread(&t)).map(|t| t.cwd)
+}
+
+fn folder_name(path: &str) -> Option<&str> {
+    path.trim_end_matches('/').rsplit('/').next().filter(|s| !s.is_empty())
+}
+
+fn strip_cwd<'a>(path: &'a str, cwd: &str) -> Option<&'a str> {
+    let base = cwd.trim_end_matches('/');
+    let rest = path.strip_prefix(base)?;
+    rest.strip_prefix('/').filter(|s| !s.is_empty())
+}
+
+fn file_entry(path: &str, cwd: Option<&str>) -> Entry {
+    let reference = Ref::file(path).as_string();
+    let display = cwd.and_then(|c| strip_cwd(path, c)).unwrap_or(path);
+    let (dir, name) = display.rsplit_once('/').unwrap_or(("", display));
+    Entry::new(Target::Open(reference), name.to_owned(), dir.to_owned(), "file")
+}
+
+/// Rank a file candidate in Open file… mode: filename matches get a clean edge
+/// over directory-only matches, shorter paths break ties, and recently visited
+/// files float above otherwise equal matches (e.g. many `lib.rs` files).
+fn file_search_score(
+    query: &str,
+    display_path: &str,
+    name: &str,
+    recency: Option<usize>,
+) -> Option<i32> {
+    let name_score = util::fuzzy_score(query, name);
+    let path_score = util::fuzzy_score(query, display_path);
+    let path_len = i32::try_from(display_path.len()).unwrap_or(i32::MAX);
+    let base = match (name_score, path_score) {
+        (Some(ns), Some(ps)) => ns.saturating_add(400).max(ps).saturating_sub(path_len),
+        (Some(ns), None) => ns.saturating_add(400).saturating_sub(path_len),
+        (None, Some(ps)) => ps,
+        (None, None) => return None,
+    };
+    Some(base.saturating_add(util::recency_bonus(recency)))
+}
+
+/// Build the Open file… list from recent/open files and `project_files`
+/// (relative paths from `host::search_files`).
+fn build_file_entries(
+    query: &str,
+    cwd: Option<&str>,
+    current: Option<&str>,
+    recent: &[String],
+    open_files: &[String],
+    project_files: &[String],
+) -> Vec<Entry> {
+    // Recent files in this project plus any currently open files, most recent first.
+    let mut recent_paths: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, path: &str| {
+        if !path.is_empty() && !list.iter().any(|p| p == path) {
+            list.push(path.to_owned());
+        }
+    };
+    let relevant = |path: &str| {
+        open_files.iter().any(|p| p == path) || cwd.is_some_and(|c| strip_cwd(path, c).is_some())
+    };
+    if let Some(path) = current.and_then(|c| c.strip_prefix("file:"))
+        && relevant(path)
+    {
+        push_unique(&mut recent_paths, path);
+    }
+    for key in recent.iter().take(util::RECENT_DEPTH) {
+        if let Some(path) = key.strip_prefix("file:")
+            && relevant(path)
+        {
+            push_unique(&mut recent_paths, path);
+        }
+    }
+    for path in open_files {
+        push_unique(&mut recent_paths, path);
+    }
+
+    let project_abs = |rel: &str| -> Option<String> {
+        let base = cwd?.trim_end_matches('/');
+        Some(format!("{base}/{rel}"))
+    };
+
+    if query.is_empty() {
+        let mut out = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for (ix, path) in recent_paths.into_iter().enumerate() {
+            let mut entry = file_entry(&path, cwd);
+            entry.recent = ix < util::SHOWN_RECENT;
+            seen.push(path);
+            out.push(entry);
+        }
+        for rel in project_files {
+            let Some(abs) = project_abs(rel) else { continue };
+            if seen.iter().any(|p| p == &abs) {
+                continue;
+            }
+            seen.push(abs.clone());
+            out.push(file_entry(&abs, cwd));
+        }
+        return out;
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    for rel in project_files {
+        if let Some(abs) = project_abs(rel) {
+            push_unique(&mut candidates, &abs);
+        }
+    }
+    for path in recent_paths {
+        push_unique(&mut candidates, &path);
+    }
+
+    let mut scored: Vec<(i32, Entry)> = candidates
+        .into_iter()
+        .filter_map(|path| {
+            let entry = file_entry(&path, cwd);
+            let display = cwd.and_then(|c| strip_cwd(&path, c)).unwrap_or(&path);
+            let rank = util::recency_by(current.is_some_and(|c| entry.target.is(c)), recent, |k| {
+                entry.target.is(k)
+            });
+            let score = file_search_score(query, display, &entry.look.title, rank)?;
+            Some((score, entry))
+        })
+        .collect();
+    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    scored.into_iter().map(|(_, e)| e).collect()
 }
 
 /// Settings sections as ⌘K entries: `Settings › <section>` for each top-level
@@ -735,6 +1069,9 @@ fn row(ix: usize, entry: Look, selected: bool, opens: bool) -> El {
                     .child(util::pretty_keys(&keys)),
             )
         })
+        .when(entry.submenu, |d| {
+            d.child(icon("chevron-right").size(13.).flex_none().text_color("text-faint"))
+        })
 }
 
 fn section_label(label: &str) -> El {
@@ -835,5 +1172,82 @@ mod tests {
         let titles: Vec<&str> = entries.iter().map(|e| e.look.title.as_str()).collect();
         assert_eq!(titles, ["Settings › A", "Settings › B", "Settings › B › C"]);
         assert_eq!(entries[0].look.icon, "sliders");
+    }
+
+    #[test]
+    fn open_file_mode_target_behaves_as_submenu() {
+        let target = Target::Mode(Mode::Files);
+        assert_eq!(target.key(), "command:hal.palette/open-file");
+        assert!(target.is("command:hal.palette/open-file"));
+        assert!(!target.opens_in_pane());
+        assert!(target.pane_reference().is_none());
+        assert!(!target.is_file());
+        assert_eq!(Mode::Files.placeholder(Some("/Users/pi/git/hal")), "Search files in hal…");
+        assert_eq!(Mode::Files.placeholder(None), "Search files…");
+    }
+
+    #[test]
+    fn file_mode_empty_query_lists_recent_and_open_before_project_files() {
+        let cwd = "/repo";
+        let recent = vec![
+            "file:/repo/src/main.rs".into(),
+            "thread:t1".into(),
+            "file:/other/ignored.rs".into(),
+            "file:/other/open.rs".into(),
+        ];
+        let open = vec!["/other/open.rs".into()];
+        let project = vec!["README.md".into(), "src/main.rs".into(), "src/lib.rs".into()];
+
+        let entries = build_file_entries(
+            "",
+            Some(cwd),
+            Some("file:/repo/src/lib.rs"),
+            &recent,
+            &open,
+            &project,
+        );
+
+        let rows: Vec<(&str, &str, bool)> = entries
+            .iter()
+            .map(|e| (e.look.title.as_str(), e.look.detail.as_str(), e.recent))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("lib.rs", "src", true),
+                ("main.rs", "src", true),
+                ("open.rs", "/other", true),
+                ("README.md", "", false),
+            ]
+        );
+        // Unrelated closed files from other projects stay out.
+        assert!(!entries.iter().any(|e| e.look.title == "ignored.rs"));
+    }
+
+    #[test]
+    fn file_mode_search_ranks_recent_and_path_queries() {
+        let cwd = "/repo";
+        let recent = vec!["file:/repo/plugins/palette/src/lib.rs".into()];
+        let project = vec![
+            "plugins/about/src/lib.rs".into(),
+            "plugins/palette/src/lib.rs".into(),
+            "lib_helpers/foo.rs".into(),
+        ];
+
+        // Among identical filenames, the recently visited file wins.
+        let lib_results = build_file_entries("lib.rs", Some(cwd), None, &recent, &[], &project);
+        assert_eq!(lib_results[0].target.key(), "file:/repo/plugins/palette/src/lib.rs");
+        assert_eq!(lib_results[0].look.title, "lib.rs");
+        assert_eq!(lib_results[0].look.detail, "plugins/palette/src");
+
+        // Path-segment queries like "palette/lib" match against the relative path.
+        let path_results =
+            build_file_entries("palette/lib", Some(cwd), None, &recent, &[], &project);
+        assert_eq!(path_results.len(), 1);
+        assert_eq!(path_results[0].target.key(), "file:/repo/plugins/palette/src/lib.rs");
+
+        // Filename matches beat directory-only matches.
+        let name_results = build_file_entries("lib", Some(cwd), None, &[], &[], &project);
+        assert_eq!(name_results.last().unwrap().target.key(), "file:/repo/lib_helpers/foo.rs");
     }
 }
