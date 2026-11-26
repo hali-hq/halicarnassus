@@ -259,6 +259,10 @@ impl Tiling {
             .border_color(frame.clone())
             .overflow_hidden()
             .when(sidebarish, |d| d.bg("sidebar-bg"))
+            // Painted behind the header: it comes before the header and body,
+            // so those carry their own ids — otherwise focusing the pane on
+            // mouse-down would shift their sibling indices and GPUI would
+            // drop the click on mouse-up.
             .when(lit, |d| d.child(top_radial_sheen(faded("accent", 0.12), 200.)))
             // While a pane is dragged, the zones over the panes take it.
             .when(cx.dragging.is_none(), |d| d.drop_target(action("tile-drop", id)))
@@ -270,7 +274,7 @@ impl Tiling {
             .when(pane.tab_count() > 1, |d| d.child(self.tab_strip(pane, top, left, cx)))
             .child(self.header(pane, top && pane.tab_count() < 2, left, cx))
             .child(if pane.show.is_empty() {
-                self.empty_pane(pane, cx)
+                self.empty_pane(pane, cx).id("body")
             } else {
                 // Tell what it shows that it's in an island, so it can
                 // frame its insides to match (the conversation's drawer, a
@@ -289,7 +293,11 @@ impl Tiling {
                 } else {
                     props(&[("chrome", "islands")])
                 };
-                div().flex_1().min_h_0().child(mount(pane.show.as_str(), slot_of(pane), props))
+                div().id("body").flex_1().min_h_0().child(mount(
+                    pane.show.as_str(),
+                    slot_of(pane),
+                    props,
+                ))
             })
             // The pane being moved (or carried in, or dragged), in its new
             // place under the glass.
@@ -316,6 +324,7 @@ impl Tiling {
         let id = pane.id;
         let height = if top { TITLEBAR_H } else { TAB_STRIP_H };
         let mut strip = div()
+            .id("tabs")
             .h(height)
             .flex_none()
             .flex_row()
@@ -531,6 +540,9 @@ impl Tiling {
                 })
                 .child(
                     div()
+                        // The "Finished" badge before this disappears on mouse-down
+                        // (`seen_at`); a stable id keeps GPUI from dropping the click.
+                        .id("header-view")
                         .flex_1()
                         // The drawer's button stays in reach: the title gives way.
                         .min_w(if cx.sliver(id) { 0. } else { CONVERSATION_CONTROLS_MIN_W })
@@ -656,7 +668,8 @@ impl Tiling {
                 .cursor(CursorStyle::Arrow)
                 .child(row),
         };
-        row.when(whole, |d| d.draggable(action("pane", id)))
+        row.id("header")
+            .when(whole, |d| d.draggable(action("pane", id)))
             // A thread (or anything) dropped on the header joins the pane as
             // a tab, as on a strip; without a strip, the header is where to
             // aim. Below it, the pane's own target replaces or splits.
@@ -902,6 +915,7 @@ fn focus_rim(target: &str) -> El {
 /// pane, behind its header.
 fn top_radial_sheen(color: Color, diameter: f32) -> El {
     div()
+        .id("sheen")
         .absolute()
         .top(0.)
         .left(0.)

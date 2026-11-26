@@ -252,3 +252,48 @@ fn numbers_stop_at_ten() {
     assert_eq!(numbered.len(), PANE_NUMBERS);
     assert_eq!(numbered[..3], [3, 10, 11]);
 }
+
+#[test]
+fn focusing_a_pane_keeps_header_and_body_element_ids_stable() {
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+    let pane = t.root.pane(10).unwrap();
+
+    let children_ids = |focused: u32| -> Vec<Option<String>> {
+        let cx = Ctx {
+            catalog: Vec::new(),
+            recent: OnceCell::new(),
+            active: OnceCell::new(),
+            live: OnceCell::new(),
+            threads: OnceCell::new(),
+            open: Vec::new(),
+            panes: 3,
+            focused,
+            ghost: None,
+            widths: Vec::new(),
+            glow: None,
+            bare: false,
+            numbered: Vec::new(),
+            workspace: 0,
+            dragging: None,
+        };
+        let nodes = t.pane(pane, false, false, &cx).into_nodes();
+        let island = nodes.iter().find(|n| n.id.as_deref() == Some("island-0-10")).unwrap();
+        island.children.iter().map(|&ix| nodes[ix as usize].id.clone()).collect()
+    };
+
+    // Unfocused: header and body carry explicit ids, not positional None.
+    assert_eq!(children_ids(3), vec![Some("header".into()), Some("body".into())]);
+    // Focused: the top sheen inserts before them, but their ids don't shift.
+    assert_eq!(
+        children_ids(10),
+        vec![Some("sheen".into()), Some("header".into()), Some("body".into())]
+    );
+
+    // Inside a thread pane's header, the mounted conversation header also has
+    // an explicit id so the "Finished" badge disappearing on mouse-down can't
+    // shift it.
+    let header = header_nodes(&t, 10, false);
+    assert!(header.iter().any(|n| n.id.as_deref() == Some("header-view")));
+}
