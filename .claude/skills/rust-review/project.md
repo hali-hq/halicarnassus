@@ -4,7 +4,7 @@ Read this before judging code here. Where it disagrees with general Rust advice,
 of it is deliberate design, some is just the codebase's habit. If you think a convention itself
 is wrong, raise that as its own point rather than as a finding against the code that follows it.
 
-Layout (details in `README.md`):
+Layout (details in `CONTRIBUTOR.md`):
 
 - **`src/`:** the native host: GPUI, Claude sessions, threads, the store, wasmtime, processes.
 - **`plugins/sdk`:** the plugin SDK and the WIT contract (`plugins/sdk/wit/halicarnassus.wit`).

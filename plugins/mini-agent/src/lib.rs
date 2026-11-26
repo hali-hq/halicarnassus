@@ -871,7 +871,7 @@ impl MiniAgent {
         let info = host::app_info();
         let docs = info.source_tree.map_or_else(String::new, |tree| {
             format!(
-                "\n- Hal's own docs, when the question is about Hal itself: `{tree}/README.md` \
+                "\n- Hal's own docs, when the question is about Hal itself: `{tree}/CONTRIBUTOR.md` \
                  (how it fits together), `{tree}/docs/history/README.md` (what changed when)."
             )
         });

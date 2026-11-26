@@ -1,6 +1,6 @@
 # Working on Halicarnassus
 
-Start with `README.md` to see how the app fits together. The `halicarnassus:ui-plugins` skill
+Start with `CONTRIBUTOR.md` to see how the app fits together. The `halicarnassus:ui-plugins` skill
 covers plugin work. This file is about how we track work.
 
 **`hal …` below means the `hal` tool** (`mcp__hal__hal`; load it with ToolSearch
@@ -240,7 +240,7 @@ user says so.
 
 ## Releases
 
-README.md's "Releases and updates" explains how releases are built.
+`CONTRIBUTOR.md`'s "Releases and updates" explains how releases are built.
 
 - **The summary is ours to keep up.** Each push to `main` regenerates the "Next release"
   draft's list of changes on GitHub, but its summary is written by hand. After pushing
