@@ -96,7 +96,9 @@ const CRAMPED_BELOW: f32 = 240.;
 const SLIVER_BELOW: f32 = 80.;
 
 /// Header height of panes below the top row (the top row doubles as the title bar).
-const PANE_HEADER_H: f32 = 34.;
+/// As tall as the title bar, so the title sits as far below the pane's top
+/// edge as it is in from its left (the header's 16px left padding).
+const PANE_HEADER_H: f32 = TITLEBAR_H;
 
 /// The room (px) a conversation's header always keeps beside its title,
 /// however long that is: enough for its status and the drawer's button.
