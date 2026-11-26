@@ -6,8 +6,9 @@ use crate::{
     rpc::{self, object, str_field, string},
 };
 use hal_sdk::{
-    json::Value,
+    json::{Persist, Value},
     process::{self, Lines, Spawn},
+    subagent::{Cost, Details, Request, Tokens},
     *,
 };
 use std::collections::BTreeMap;
@@ -22,38 +23,28 @@ pub struct DrawerReads {
     next_id: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Detail {
-    Session,
-    Child { report: bool, steps: bool },
-}
-
-impl Detail {
-    fn history(self) -> bool {
-        matches!(self, Self::Child { report: true, .. } | Self::Child { steps: true, .. })
-    }
-}
-
 struct Read {
     session: String,
-    detail: Detail,
+    child: Option<Request>,
     pending: Option<(String, Lines)>,
-    cost: Option<String>,
-    steps: Vec<Value>,
-    thread: String,
-    report: Option<String>,
+    cost_label: Option<String>,
+    details: Details,
     history_done: bool,
     metadata_done: bool,
-    published: bool,
     request: String,
-    profile: Option<String>,
-    path: Option<String>,
-    tokens: Option<String>,
 }
 
 impl DrawerReads {
     pub fn refresh(&mut self, view: &ViewInfo) {
         self.remove(view.id);
+    }
+
+    pub fn cancel(&mut self, token: &str) {
+        if let Some((&id, _)) =
+            self.views.iter().find(|(_, r)| r.child.as_ref().is_some_and(|c| c.token == token))
+        {
+            self.remove(id);
+        }
     }
 
     fn remove(&mut self, id: u64) {
@@ -77,8 +68,12 @@ impl DrawerReads {
     }
 
     pub fn finished(&mut self, session: &str) {
-        let views: Vec<_> =
-            self.views.iter().filter(|(_, r)| r.session == session).map(|(&id, _)| id).collect();
+        let views: Vec<_> = self
+            .views
+            .iter()
+            .filter(|(_, r)| r.session == session && r.child.is_none())
+            .map(|(&id, _)| id)
+            .collect();
         if !views.is_empty() {
             for view in views {
                 self.remove(view);
@@ -87,20 +82,69 @@ impl DrawerReads {
         }
     }
 
+    pub fn child(&mut self, mut request: Request, enabled: bool, can_stop: bool) {
+        let details = Details {
+            can_stop,
+            launch_receipt: Some("Agent launched".into()),
+            ..Details::default()
+        };
+        if request.report
+            && let Some(Item::Tool(tool)) = host::thread_item(&request.thread, request.item)
+            && tool.output.is_some_and(|o| {
+                !o.content.is_empty() && Some(&o.content) != details.launch_receipt.as_ref()
+            })
+        {
+            request.report = false;
+        }
+        if !enabled {
+            request.publish(&details);
+            return;
+        }
+        self.start_read(request.view, request.task.clone(), Some(request), details);
+    }
+
+    fn start_read(
+        &mut self,
+        view: u64,
+        session: String,
+        child: Option<Request>,
+        mut details: Details,
+    ) {
+        self.remove(view);
+        self.next_id += 1;
+        let proc = format!("drawer-read-{view}-{}", self.next_id);
+        details.reading_cost = true;
+        let mut read = Read {
+            history_done: !child.as_ref().is_some_and(|r| r.report || r.steps),
+            child,
+            session,
+            details,
+            metadata_done: false,
+            pending: None,
+            cost_label: None,
+            request: proc.clone(),
+        };
+        match read.start(&proc) {
+            Ok(()) => read.pending = Some((proc.clone(), Lines::from_offset(&proc, 0))),
+            Err(e) => {
+                process::kill(&proc);
+                read.cost_label = Some(format!("Couldn’t read Codex usage: {e}"));
+                read.details.reading_cost = false;
+            }
+        }
+        if let Some(child) = &read.child {
+            child.publish(&read.details);
+        }
+        self.views.insert(view, read);
+    }
+
     pub fn render(&mut self, view: &ViewInfo, enabled: bool) -> El {
-        let child = view.surface == "child-details";
         let thread = prop(view, "thread").unwrap_or_default();
         interests::subscribe_view(
             view.id,
             &[interests::Interest::threads(interests::Topic::Threads, [thread.as_str()])],
         );
-        let session = if child {
-            prop(view, "session").filter(|id| {
-                host::thread_tasks(&thread).iter().any(|t| t.kind == "local_agent" && &t.id == id)
-            })
-        } else {
-            host::thread(&thread).and_then(|t| t.session_id)
-        };
+        let session = host::thread(&thread).and_then(|t| t.session_id);
         let Some(session) = session else {
             return text("No session usage yet").text_color("text-muted");
         };
@@ -108,44 +152,11 @@ impl DrawerReads {
             return text("Codex usage unavailable while the provider is off")
                 .text_color("text-muted");
         }
-        let report = child && prop(view, "report").as_deref() == Some("yes");
-        let steps = child && prop(view, "steps").as_deref() == Some("yes");
-        let detail = if child { Detail::Child { report, steps } } else { Detail::Session };
-        if !self.views.get(&view.id).is_some_and(|r| r.session == session && r.detail == detail) {
-            self.remove(view.id);
-            self.next_id += 1;
-            let proc = format!("drawer-read-{}-{}", view.id, self.next_id);
-            let mut read = Read {
-                thread,
-                session,
-                detail,
-                pending: None,
-                cost: None,
-                steps: vec![],
-                report: None,
-                history_done: !detail.history(),
-                metadata_done: false,
-                published: false,
-                request: proc.clone(),
-                profile: None,
-                path: None,
-                tokens: None,
-            };
-            match read.start(&proc) {
-                Ok(()) => read.pending = Some((proc.clone(), Lines::from_offset(&proc, 0))),
-                Err(e) => {
-                    process::kill(&proc);
-                    read.cost = Some(format!("Couldn’t read Codex usage: {e}"));
-                }
-            }
-            self.views.insert(view.id, read);
+        if !self.views.get(&view.id).is_some_and(|r| r.session == session) {
+            self.start_read(view.id, session, None, Details::default());
         }
         let read = &self.views[&view.id];
-        let cost = read.cost.as_deref().unwrap_or("Reading Codex usage…");
-        if child {
-            let usage = read.tokens.iter().map(String::as_str).chain([cost]).collect::<Vec<_>>();
-            return div().text_xs().text_color("text-faint").child(usage.join(" · "));
-        }
+        let cost = read.cost_label.as_deref().unwrap_or("Reading Codex usage…");
         div()
             .flex_col()
             .gap(4.)
@@ -159,8 +170,8 @@ impl DrawerReads {
                     )
                 },
             ))
-            .when_some(read.tokens.as_deref(), |d, t| {
-                d.child(text(t.to_owned()).text_color("text-muted"))
+            .when_some(read.details.tokens.as_ref(), |d, t| {
+                d.child(text(t.to_string()).text_color("text-muted"))
             })
     }
 
@@ -168,8 +179,8 @@ impl DrawerReads {
         let Some(data) = Value::parse(msg) else { return };
         let request = data.get("request").and_then(Value::as_str);
         if let Some(read) = self.views.values_mut().find(|r| Some(r.request.as_str()) == request) {
-            read.tokens = str_field(&data, "tokens");
-            host::request_render();
+            read.details.tokens = data.get("tokens").and_then(Tokens::from_json);
+            read.changed();
         }
     }
 
@@ -186,8 +197,13 @@ impl DrawerReads {
             let result = msg.get("result");
             match msg.get("id").and_then(Value::as_f64) {
                 Some(2.) => {
-                    read.cost = Some(match result {
-                        Some(r) => billing(r, &read.session),
+                    read.details.reading_cost = false;
+                    read.details.cost = result.and_then(|r| billing(r, &read.session));
+                    read.cost_label = Some(match result {
+                        Some(_) => read.details.cost.as_ref().map_or_else(
+                            || "Codex hasn’t reported a cost".into(),
+                            ToString::to_string,
+                        ),
                         None => format!(
                             "Usage unavailable: {}",
                             msg.get("error")
@@ -206,12 +222,14 @@ impl DrawerReads {
                         .and_then(Value::as_array)
                         .and_then(|turns| turns.first())
                     {
-                        read.report = turn
-                            .get("items")
-                            .and_then(Value::as_array)
-                            .and_then(|items| items.iter().rev().find_map(rpc::final_answer))
-                            .map(str::to_owned);
-                        if matches!(read.detail, Detail::Child { steps: true, .. })
+                        if read.child.as_ref().is_some_and(|r| r.report) {
+                            read.details.report = turn
+                                .get("items")
+                                .and_then(Value::as_array)
+                                .and_then(|items| items.iter().rev().find_map(rpc::final_answer))
+                                .map(str::to_owned);
+                        }
+                        if read.child.as_ref().is_some_and(|r| r.steps)
                             && let Some(turn_id) = turn.get("id").and_then(Value::as_str)
                         {
                             let params = object([
@@ -240,25 +258,24 @@ impl DrawerReads {
                     if let Some(entries) =
                         result.and_then(|r| r.get("data")).and_then(Value::as_array)
                     {
-                        read.steps = entries
+                        read.details.steps = entries
                             .iter()
                             .filter_map(|e| saved_step(e.get("item")?))
                             .take(8)
                             .collect();
-                        read.steps.reverse();
+                        read.details.steps.reverse();
                     }
                 }
                 _ => continue,
             }
             changed = true;
         }
-        if read.cost.is_some() && read.history_done && read.metadata_done {
+        if read.cost_label.is_some() && read.history_done && read.metadata_done {
             read.pending = None;
             process::kill(proc);
         }
         if changed {
-            read.publish_child();
-            host::request_render();
+            read.changed();
         }
     }
 
@@ -268,35 +285,20 @@ impl DrawerReads {
             self.views.values_mut().find(|r| r.pending.as_ref().is_some_and(|(p, _)| p == proc))
         {
             read.pending = None;
-            read.cost.get_or_insert_with(|| "Codex exited before reporting usage".into());
-            host::request_render();
+            read.cost_label.get_or_insert_with(|| "Codex exited before reporting usage".into());
+            read.details.reading_cost = false;
+            read.changed();
         }
         process::forget(proc);
     }
 }
 
 impl Read {
-    // The Agents plugin owns the card and its keyboard actions. Supply the
-    // missing transcript fields when the asynchronous read completes.
-    fn publish_child(&mut self) {
-        if matches!(self.detail, Detail::Child { .. })
-            && self.history_done
-            && self.metadata_done
-            && !self.published
-        {
-            self.published = true;
-            let opt = |s: &Option<String>| s.as_deref().map_or(Value::Null, string);
-            let details = object([
-                ("profile", opt(&self.profile)),
-                ("path", opt(&self.path)),
-                ("report", opt(&self.report)),
-                ("steps", Value::Array(self.steps.clone())),
-            ]);
-            host::call_plugin(
-                "hal.agents",
-                "child-details",
-                &[self.thread.clone(), self.session.clone(), details.to_string()],
-            );
+    fn changed(&self) {
+        if let Some(request) = &self.child {
+            request.publish(&self.details);
+        } else {
+            host::request_render();
         }
     }
 
@@ -306,7 +308,7 @@ impl Read {
             .and_then(|r| r.get("thread"))
             .filter(|t| t.get("id").and_then(Value::as_str) == Some(&self.session))
         {
-            self.profile = str_field(thread, "model").map(|model| {
+            self.details.profile = str_field(thread, "model").map(|model| {
                 str_field(thread, "reasoningEffort")
                     .map_or(model.clone(), |effort| format!("{model} · {effort}"))
             });
@@ -319,7 +321,7 @@ impl Read {
                 if let Err(error) = worker::post("recorded-usage", &request.to_string()) {
                     host::log(&error);
                 }
-                self.path = Some(path);
+                self.details.path = Some(path);
             }
         }
     }
@@ -353,7 +355,7 @@ impl Read {
                 object([("threadId", string(&self.session)), ("includeTurns", Value::Bool(false))]),
             ),
         )?;
-        if self.detail.history() {
+        if !self.history_done {
             Codex::write(
                 proc,
                 &rpc::request(
@@ -371,26 +373,24 @@ impl Read {
     }
 }
 
-fn saved_step(item: &Value) -> Option<Value> {
+fn saved_step(item: &Value) -> Option<SubTool> {
     let (name, input) = rpc::tool(item)?;
     let summary = ["command", "file_path", "query", "duration", "description"]
         .iter()
         .find_map(|key| input.get(key)?.as_str())
         .unwrap_or_default();
     let status = match item.get("status").and_then(Value::as_str) {
-        Some("inProgress") => "running",
-        Some("failed" | "declined") => "failed",
-        _ if item.get("exitCode").and_then(Value::as_f64).is_some_and(|c| c != 0.) => "failed",
-        _ => "done",
+        Some("inProgress") => SubStatus::Running,
+        Some("failed" | "declined") => SubStatus::Failed,
+        _ if item.get("exitCode").and_then(Value::as_f64).is_some_and(|c| c != 0.) => {
+            SubStatus::Failed
+        }
+        _ => SubStatus::Done,
     };
-    Some(object([
-        ("name", string(&name)),
-        ("summary", string(&summary.chars().take(240).collect::<String>())),
-        ("status", string(status)),
-    ]))
+    Some(SubTool { id: String::new(), name, summary: summary.chars().take(240).collect(), status })
 }
 
-fn billing(result: &Value, thread: &str) -> String {
+fn billing(result: &Value, thread: &str) -> Option<Cost> {
     let usage = result
         .get("threadUsage")
         .filter(|u| u.get("threadId").and_then(Value::as_str) == Some(thread));
@@ -398,15 +398,15 @@ fn billing(result: &Value, thread: &str) -> String {
         usage?.get(field)?.as_f64().filter(|v| v.is_finite() && *v >= 0.).map(|v| v / 1_000_000.)
     };
     if let Some(usd) = amount("nativeUsageUsdMicros") {
-        return format!("${usd:.4}");
+        return Some(Cost { amount: usd, credits: false, estimated: false });
     }
     if let Some(usd) = amount("estimatedUsageUsdMicros") {
-        return format!("${usd:.4} estimated");
+        return Some(Cost { amount: usd, credits: false, estimated: true });
     }
     if let Some(credits) = amount("estimatedUsageCreditsMicros") {
-        return format!("{credits:.4} credits estimated");
+        return Some(Cost { amount: credits, credits: true, estimated: true });
     }
-    "Codex hasn’t reported a cost".into()
+    None
 }
 
 #[cfg(test)]
@@ -416,9 +416,9 @@ mod tests {
     fn saved_command_keeps_its_description_and_exit_status() {
         let item = Value::parse(r#"{"type":"commandExecution","command":"cargo check","status":"completed","exitCode":1}"#).unwrap();
         let step = saved_step(&item).unwrap();
-        assert_eq!(str_field(&step, "name").as_deref(), Some("Bash"));
-        assert_eq!(str_field(&step, "summary").as_deref(), Some("cargo check"));
-        assert_eq!(str_field(&step, "status").as_deref(), Some("failed"));
+        assert_eq!(step.name, "Bash");
+        assert_eq!(step.summary, "cargo check");
+        assert!(matches!(step.status, SubStatus::Failed));
     }
 
     #[test]
@@ -436,11 +436,13 @@ mod tests {
                 r#"{"threadId":"t","estimatedUsageCreditsMicros":1500000}"#,
                 "1.5000 credits estimated",
             ),
-            (r#"{"threadId":"other","nativeUsageUsdMicros":10}"#, "Codex hasn’t reported a cost"),
-            ("null", "Codex hasn’t reported a cost"),
+            (r#"{"threadId":"other","nativeUsageUsdMicros":10}"#, ""),
+            ("null", ""),
         ] {
             assert_eq!(
-                billing(&object([("threadUsage", Value::parse(data).unwrap())]), "t"),
+                billing(&object([("threadUsage", Value::parse(data).unwrap())]), "t")
+                    .map(|c| c.to_string())
+                    .unwrap_or_default(),
                 expected
             );
         }

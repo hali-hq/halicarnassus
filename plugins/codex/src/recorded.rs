@@ -4,7 +4,8 @@
 use crate::rpc::{object, string};
 use hal_sdk::{
     host,
-    json::Value,
+    json::{Persist, Value},
+    subagent::Tokens,
     worker::{self, Worker},
 };
 
@@ -31,7 +32,7 @@ impl Worker for Recorded {
             worker::emit(
                 &object([
                     ("session", string(thread)),
-                    ("tokens", string(&label)),
+                    ("tokens", label.to_json()),
                     ("request", request.get("request").cloned().unwrap_or(Value::Null)),
                 ])
                 .to_string(),
@@ -40,7 +41,7 @@ impl Worker for Recorded {
     }
 }
 
-fn totals(bytes: &[u8], thread: &str) -> Option<String> {
+fn totals(bytes: &[u8], thread: &str) -> Option<Tokens> {
     String::from_utf8_lossy(bytes).lines().rev().find_map(|line| {
         if !line.contains("\"token_usage_record\"") {
             return None;
@@ -54,14 +55,20 @@ fn totals(bytes: &[u8], thread: &str) -> Option<String> {
             return None;
         }
         let usage = p.get("thread_token_usage")?;
-        let n = |key| usage.get(key)?.as_f64().filter(|n| *n >= 0.).map(|n| format!("{n:.0}"));
-        Some(format!(
-            "{} tokens · {} input ({} cached) · {} output",
-            n("total_tokens")?,
-            n("input_tokens")?,
-            n("cached_input_tokens")?,
-            n("output_tokens")?
-        ))
+        let n = |key| {
+            usage
+                .get(key)?
+                .as_f64()
+                .filter(|n| n.fract() == 0. && (0.0..=9_007_199_254_740_991.).contains(n))
+                .map(|n| n as u64)
+        };
+        let tokens = Tokens {
+            total: n("total_tokens"),
+            input: n("input_tokens"),
+            cached: n("cached_input_tokens"),
+            output: n("output_tokens"),
+        };
+        (tokens != Tokens::default()).then_some(tokens)
     })
 }
 
@@ -76,7 +83,7 @@ mod tests {
 {"type":"token_usage_record"
 "#;
         assert_eq!(
-            totals(bytes, "child").as_deref(),
+            totals(bytes, "child").map(|t| t.to_string()).as_deref(),
             Some("12 tokens · 10 input (8 cached) · 2 output")
         );
         assert_eq!(totals(bytes, "missing"), None);

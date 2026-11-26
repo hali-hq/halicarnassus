@@ -117,6 +117,7 @@ pub mod panes;
 pub mod process;
 mod reference;
 pub mod session;
+pub mod subagent;
 pub mod util;
 pub mod utility;
 mod vector;

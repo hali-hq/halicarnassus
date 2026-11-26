@@ -577,6 +577,17 @@ impl Plugin for Claude {
         args: Vec<String>,
         _caller: &Caller,
     ) -> Result<String, String> {
+        if method == hal_sdk::subagent::CANCEL {
+            return Ok(String::new());
+        }
+        if method == hal_sdk::subagent::DETAILS {
+            let request = hal_sdk::subagent::Request::parse(ID, &args)?;
+            request.publish(&hal_sdk::subagent::Details {
+                can_stop: request.running,
+                ..Default::default()
+            });
+            return Ok(String::new());
+        }
         if method == "agent.utility" {
             if !self.enabled {
                 return Err("Claude Code is off.".into());
