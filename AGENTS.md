@@ -227,7 +227,13 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    quit the app yourself: other threads may be running in it. Run it from the main checkout on
    `main`, after merging; it refuses from a worktree or another branch, because the installed
    app keeps building plugins from the tree it came from.
-6. Stop the test instances you started, remove the worktree and delete the merged branch.
+6. Stop the test instances you started. Before removing a merged worktree, check whether any
+   saved thread still uses it. Use `hal query` on `threads` (including archived threads):
+   check both `json_extract(metadata,'$.cwd')` and `json_extract(metadata,'$.work_dir')`
+   for the worktree's absolute path or a directory beneath it. Also keep the worktree if
+   the current session is running there. An idle thread can resume later in the same folder.
+   Keep the checkout and branch while a thread depends on them or if you cannot verify the
+   paths. Once unused, remove the worktree and delete its merged branch.
 
 "Merge" on its own means steps 1–4 and 6 (pushing included). Skip the install only when the
 user says so.
