@@ -1,0 +1,18 @@
+{
+  "comments": [
+    {
+      "at": 1795724784,
+      "by": "Paulius Imbrasas",
+      "text": "Serialized Antigravity ACP startup and config updates before flushing prompts so mode=\"auto\" applies before the first turn, and configured Codex Auto mode with approvalsReviewer=\"auto_review\" (plus mid-turn FullAccess auto-approval) in plugins/antigravity/src/lib.rs, plugins/codex/src/lib.rs, and plugins/codex/src/rpc.rs.",
+      "thread": "Antigravity and Codex auto permissions"
+    }
+  ],
+  "created": 1795701255,
+  "description": "Investigate whether auto permission mode works properly for Antigravity and Codex. They seem to keep asking for permissions for seemingly random actions; identify why and confirm expected behavior.",
+  "id": "T-d5jb",
+  "labels": [],
+  "priority": 0,
+  "status": "done",
+  "title": "Check auto permission mode for Antigravity and Codex",
+  "updated": 1795724784
+}
