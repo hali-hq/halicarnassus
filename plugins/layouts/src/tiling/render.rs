@@ -338,7 +338,7 @@ impl Tiling {
     /// Each says what's going on in it.
     pub(super) fn tab_strip(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
         let id = pane.id;
-        let height = if top { TITLEBAR_H } else { TAB_STRIP_H };
+        let height = TAB_STRIP_H;
         let mut strip = div()
             .id("tabs")
             .h(height)
@@ -346,8 +346,8 @@ impl Tiling {
             .flex_row()
             .items_center()
             .gap(2.)
-            .pl(if top && left { TRAFFIC_LIGHTS_W } else { 6. })
-            .pr(6.)
+            .pl(if top && left { TRAFFIC_LIGHTS_W } else { TAB_STRIP_INSET })
+            .pr(TAB_STRIP_INSET)
             // No line under it, and no fill over the frame's corners.
             .overflow_hidden()
             .when(top, |d| d.window_drag())
@@ -491,8 +491,15 @@ impl Tiling {
         let sidebar = pane.show == SIDEBAR;
         // The sidebar's holds its search field and buttons
         // (`SIDEBAR_HEADER`): as tall as the title bar, so they have room
-        // around them.
-        let height = if top || sidebar { TITLEBAR_H } else { PANE_HEADER_H };
+        // around them. Under a tab strip, the header is a compact sub-header
+        // so the pane keeps the same combined height without double padding.
+        let height = if top || sidebar {
+            TITLEBAR_H
+        } else if pane.tab_count() > 1 {
+            SUB_HEADER_H
+        } else {
+            PANE_HEADER_H
+        };
         let thread = pane.show.strip_prefix("thread:");
         // Drag a pane by its header to move it, as you'd move a window by its
         // title bar. In the top row, where the header is the window's title

@@ -95,18 +95,26 @@ const CRAMPED_BELOW: f32 = 240.;
 /// Below this width (px) a pane's header keeps only its ✕.
 const SLIVER_BELOW: f32 = 80.;
 
-/// Header height of panes below the top row (the top row doubles as the title bar).
+/// Header height of panes without a tab strip above them.
 /// As tall as the title bar, so the title sits as far below the pane's top
 /// edge as it is in from its left (the header's 16px left padding).
 const PANE_HEADER_H: f32 = TITLEBAR_H;
+
+/// Header height when a tab strip sits directly above it.
+const SUB_HEADER_H: f32 = 32.;
 
 /// The room (px) a conversation's header always keeps beside its title,
 /// however long that is: enough for its status and the drawer's button.
 /// The title truncates first.
 const CONVERSATION_CONTROLS_MIN_W: f32 = 64.;
 
-/// A pane's tab strip, below the top row.
-const TAB_STRIP_H: f32 = 32.;
+/// A pane's tab strip: always as tall as the title bar so tabs sit at the
+/// same vertical inset as single-tab headers and adjacent panes' titles.
+const TAB_STRIP_H: f32 = TITLEBAR_H;
+
+/// Left/right padding of a pane's tab strip: matches the vertical inset
+/// around its 24 px tab pills (`(44 - 24) / 2 = 10 px`).
+const TAB_STRIP_INSET: f32 = (TAB_STRIP_H - 24.) / 2.;
 
 const MAX_TAB_W: f32 = 180.;
 

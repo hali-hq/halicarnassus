@@ -440,14 +440,9 @@ impl Tiling {
         match tile {
             Tile::Pane(pane) => {
                 let id = pane.id;
-                let strip = match top {
-                    true => TITLEBAR_H,
-                    false => TAB_STRIP_H,
-                };
-                // The strip and the header under it, or the header alone
-                // (as tall as the title bar in the top row).
+                let strip = TAB_STRIP_H;
                 let header = match (pane.tab_count() > 1, top) {
-                    (true, _) => strip + PANE_HEADER_H,
+                    (true, _) => strip + SUB_HEADER_H,
                     (false, true) => TITLEBAR_H,
                     (false, false) => PANE_HEADER_H,
                 };
