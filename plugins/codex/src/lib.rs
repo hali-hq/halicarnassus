@@ -25,6 +25,7 @@
 //! next unread line, so a fresh instance (after a crash, reload or restart in
 //! place) carries on.
 
+mod children;
 mod quota;
 mod rpc;
 
@@ -104,6 +105,7 @@ struct Sess {
     last_tool: Option<String>,
     /// The tool calls seen, by item: (name, input), for file-change approvals.
     tools: BTreeMap<String, (String, Value)>,
+    children: children::Children,
     /// The last context-window report.
     usage: Option<agent::ContextUsage>,
 }
@@ -123,6 +125,7 @@ persist!(Sess {
     approvals,
     last_tool,
     tools,
+    children,
     usage
 });
 
@@ -454,7 +457,17 @@ impl Codex {
                     emit(id, &[Event::ContextUsage(usage)]);
                 }
             }
-            Command::StopTask { .. } => return Err("Codex doesn't run background tasks.".into()),
+            Command::StopTask { task_id } => {
+                if sess.thread.as_deref() == Some(&task_id) || !sess.children.running(&task_id) {
+                    return Err("This Codex agent has no running task.".into());
+                }
+                let params = object([
+                    ("threadId", string(&task_id)),
+                    ("limit", Value::Number(1.)),
+                    ("itemsView", string("notLoaded")),
+                ]);
+                self.request(id, &format!("stop-child:{task_id}"), "thread/turns/list", params)?;
+            }
             Command::Allow { request, remember, .. } => {
                 let (server, elicitation) = sess
                     .approvals
@@ -561,7 +574,7 @@ impl Codex {
     }
 
     fn response(&mut self, id: &str, rpc_id: &Value, message: &Value) -> Vec<Event> {
-        let key = rpc::id_key(&rpc_id);
+        let key = rpc::id_key(rpc_id);
         let Some(sess) = self.sessions.get_mut(id) else {
             return Vec::new();
         };
@@ -600,6 +613,28 @@ impl Codex {
             };
         }
         let result = message.get("result").cloned().unwrap_or(Value::Null);
+        if let Some(child) = purpose.strip_prefix("stop-child:") {
+            if !sess.children.running(child) {
+                return Vec::new();
+            }
+            let turn = result
+                .get("data")
+                .and_then(Value::as_array)
+                .and_then(|turns| turns.first())
+                .filter(|turn| turn.get("status").and_then(Value::as_str) == Some("inProgress"))
+                .and_then(|turn| str_field(turn, "id"));
+            let result = turn
+                .ok_or_else(|| "Codex did not report an active child turn.".to_owned())
+                .and_then(|turn| {
+                    let params = object([("threadId", string(child)), ("turnId", string(&turn))]);
+                    self.request(id, "stop_task", "turn/interrupt", params)
+                });
+            return result
+                .err()
+                .map(|error| Event::CommandFailed { command: "stop_task".into(), error })
+                .into_iter()
+                .collect();
+        }
         match purpose.as_str() {
             "thread" => {
                 let thread = result.get("thread");
@@ -672,6 +707,19 @@ impl Codex {
         let Some(sess) = self.sessions.get_mut(id) else {
             return Vec::new();
         };
+        if let Some(thread) = params.get("threadId").and_then(Value::as_str)
+            && sess.thread.as_deref().is_some_and(|root| root != thread)
+        {
+            return sess.children.child_notification(thread, method, params);
+        }
+        if matches!(method, "item/started" | "item/completed")
+            && let Some(item) = params.get("item")
+        {
+            let events = sess.children.item(item, sess.thread.as_deref());
+            if !events.is_empty() {
+                return events;
+            }
+        }
         match method {
             "turn/started" => {
                 sess.turn = params.get("turn").and_then(|t| str_field(t, "id"));
@@ -1314,6 +1362,65 @@ mod tests {
             queued: vec![Value::Array(Vec::new()); queued],
             ..Sess::default()
         }
+    }
+
+    #[test]
+    fn drawer_tracks_the_child_across_spawn_parent_completion_and_reload() {
+        use agent::TaskEvent;
+        use json::Persist;
+        let mut codex = Codex::default();
+        codex.sessions.insert("session".into(), sess(Some("root"), Some("turn"), 0));
+        let spawn = Value::parse(r#"{"threadId":"root","item":{"type":"collabAgentToolCall","tool":"spawnAgent","prompt":"Review code","status":"completed","receiverThreadIds":["child"],"agentsStates":{}}}"#).unwrap();
+        let events = codex.notification("session", "item/completed", &spawn);
+        let [
+            Event::Assistant { blocks, .. },
+            Event::Task(TaskEvent::Started {
+                id,
+                tool_use_id: Some(call),
+                kind,
+                background: true,
+                ..
+            }),
+            Event::ToolResults { results, .. },
+        ] = &events[..]
+        else {
+            panic!("{events:?}");
+        };
+        assert!(
+            matches!(&blocks[..], [agent::ContentBlock::ToolUse { id, name, .. }] if id == call && name == "Agent")
+        );
+        assert_eq!(id, "child");
+        assert_eq!(kind, "local_agent");
+        assert_eq!(results[0].tool_use_id, *call);
+        let parent_done =
+            Value::parse(r#"{"threadId":"root","turn":{"id":"turn","status":"completed"}}"#)
+                .unwrap();
+        codex.notification("session", "turn/completed", &parent_done);
+        let restored = Sess::from_json(&codex.sessions["session"].to_json()).unwrap();
+        assert!(restored.children.running("child"));
+        codex.sessions.insert("session".into(), restored);
+        let wait = Value::parse(r#"{"threadId":"root","item":{"type":"collabAgentToolCall","tool":"wait","agentsStates":{"child":{"status":"completed","message":"Review finished"}}}}"#).unwrap();
+        let events = codex.notification("session", "item/completed", &wait);
+        assert!(
+            matches!(&events[..], [Event::Task(TaskEvent::Ended {id, status, summary: Some(report), ..})] if id == "child" && status == "completed" && report == "Review finished")
+        );
+        assert!(!codex.sessions["session"].children.running("child"));
+    }
+
+    #[test]
+    fn child_activity_and_turns_leave_the_parent_turn_running() {
+        use agent::TaskEvent;
+        let mut codex = Codex::default();
+        codex.sessions.insert("s".into(), sess(Some("root"), Some("parent-turn"), 0));
+        let activity = Value::parse(r#"{"threadId":"root","item":{"type":"subAgentActivity","agentThreadId":"child","agentPath":"/root/reviewer","kind":"started"}}"#).unwrap();
+        codex.notification("s", "item/started", &activity);
+        assert!(codex.notification("s", "item/completed", &activity).is_empty());
+        let done = Value::parse(r#"{"threadId":"child","turn":{"status":"interrupted"}}"#).unwrap();
+        let events = codex.notification("s", "turn/completed", &done);
+        assert!(
+            matches!(&events[..], [Event::Task(TaskEvent::Ended { status, .. })] if status == "stopped")
+        );
+        assert_eq!(codex.sessions["s"].turn.as_deref(), Some("parent-turn"));
     }
 
     #[test]

@@ -252,7 +252,7 @@ impl Agents {
             return div().p(16.).flex_col().gap(6.)
                 .child(text("No subagents yet").text_sm().text_color("text-muted"))
                 .child(
-                    text("Agents Claude starts (Explore, general-purpose, your own) show up here: what each was asked, what it's doing and what it found.")
+                    text("When this conversation starts an agent, its assignment, progress and result appear here.")
                         .text_xs()
                         .text_color("text-faint"),
                 );
@@ -636,7 +636,10 @@ fn detail(thread: &str, agent: &Agent) -> El {
     // A background agent's call returns at once ("launched…"): its result
     // is the report it hands back.
     let result = if agent.background() {
-        agent.task.as_ref().and_then(|t| host::task_report(thread, &t.id))
+        agent.task.as_ref().and_then(|t| {
+            host::task_report(thread, &t.id)
+                .or_else(|| if t.status == "running" { None } else { t.summary.clone() })
+        })
     } else {
         call.output.as_ref().map(|(text, _)| text.clone())
     }
