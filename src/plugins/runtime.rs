@@ -47,6 +47,8 @@ const MAX_MEMORY: u64 = 1 << 30;
 #[derive(Debug)]
 pub enum Effect {
     EnsureProject(PathBuf),
+    ProbeCommands(PathBuf, String),
+    ProjectCommands(PathBuf, u64, Vec<crate::agent::CommandInfo>, Vec<String>),
     SelectThread(String),
     NewThread(Option<String>),
     /// A new thread for a pane of its own (never one already on screen).
@@ -190,7 +192,9 @@ pub enum Effect {
     SetPluginLiveReload(String, bool),
     ClaudeConfigChanged,
     /// A provider plugin said what it offers: models may have changed.
-    ProvidersChanged,
+    ProvidersChanged {
+        readiness_changed: bool,
+    },
     /// An importer offered something new: redraw whoever lists it.
     ImportsChanged,
     /// `import-refresh`: ask every importer what it can import.

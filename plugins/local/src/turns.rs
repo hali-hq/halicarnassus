@@ -61,13 +61,11 @@ pub trait Env {
     fn run(&mut self, sess: &Sess, key: &str, job: &Job) -> Started;
     /// Stop a job's process.
     fn kill(&mut self, process: &str);
-    /// Hand the conversation to Claude; what to tell the model it came to.
+    /// Hand the conversation to the configured non-local model.
     fn escalate(&mut self, sess: &Sess, reason: &str) -> Result<String, String>;
     /// What the model hand-overs go to is called, for what the user reads
-    /// ("Handed to Claude: …").
-    fn hand_over_name(&self) -> String {
-        "Claude".into()
-    }
+    /// ("Handed to Codex: …").
+    fn hand_over_name(&self) -> String;
     /// Whether escalating waits for the user to confirm.
     fn confirm_escalation(&self) -> bool;
     /// A model call couldn't reach the server.
@@ -1072,9 +1070,13 @@ mod tests {
             }
         }
         fn kill(&mut self, _process: &str) {}
+        fn hand_over_name(&self) -> String {
+            "Codex".into()
+        }
+
         fn escalate(&mut self, _sess: &Sess, reason: &str) -> Result<String, String> {
             self.escalations.push(reason.to_owned());
-            Ok("Started Claude thread t2.".into())
+            Ok("Started Codex thread t2.".into())
         }
         fn confirm_escalation(&self) -> bool {
             self.confirm
@@ -1208,7 +1210,7 @@ mod tests {
         assert_eq!(env.escalations.len(), 1);
         assert_eq!(env.transport.sent.len(), 1, "no second model call");
         let result = result(&env).unwrap();
-        assert!(result.result.as_deref().unwrap().starts_with("Handed this to Claude"));
+        assert!(result.result.as_deref().unwrap().starts_with("Handed this to Codex"));
     }
 
     #[test]
@@ -1245,11 +1247,11 @@ mod tests {
         s.send(&mut env, "a", "Refactor the sidebar".into());
         pump(&mut s, &mut env);
         assert!(env.escalations.is_empty());
-        assert!(result(&env).unwrap().result.as_deref().unwrap().starts_with("Handed to Claude"));
+        assert!(result(&env).unwrap().result.as_deref().unwrap().starts_with("Handed to Codex"));
     }
 
     #[test]
-    fn a_plugin_that_didnt_ask_gets_a_claude_thread() {
+    fn a_plugin_that_didnt_ask_gets_a_hand_over_thread() {
         let mut env = Fake {
             transport: Replay::new([Recording::ok(include_str!("../tests/recorded/escalate.sse"))]),
             ..Fake::default()

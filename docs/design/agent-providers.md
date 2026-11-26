@@ -67,39 +67,39 @@ The contract may only grow by adding things (no new record fields or variant cas
   restarts in place like its processes do. Events for a session no thread has adopted yet
   (just after a restart) wait for it; events that arrive while a thread is paused for a
   handoff are handed over with it.
-- **For plugins**, with new functions only:
-  - `providers() -> list<provider-info>`: Claude Code first.
-  - `thread-provider(thread) -> option<string>`
-  - model values of providers other than Claude are qualified as `<plugin-id>:<model>` (e.g.
-    `hal.codex:gpt-5.5`), so `models()`, `set-model` and `start-thread` work unchanged. Only
-    registered provider ids count as a prefix: Bedrock model ids have colons too.
-  - Claude models keep their bare values, so saved threads and settings still mean the same.
+- **For plugins**, `providers()` lists the registered providers and `thread-provider(thread)`
+  returns the provider for a particular thread. Every provider qualifies its models as
+  `<plugin-id>:<model>`. Older saved Claude aliases, including Bedrock IDs containing a colon,
+  are qualified when read.
 - **Picking:** a thread takes its provider from its model until it has had a session; after
   that, a model of another provider is refused with a notice. The composer offers a started
   thread only its provider's models, and groups a new thread's by provider.
 
-## Claude-specific pieces and where they go
+### Background model selection (2026-11-26)
 
-- **Into `hal.claude`:**
-  - the stream-json protocol (`src/claude/protocol.rs`) and spawn flags (`session.rs`);
-  - `probe`;
-  - `suggest_title`, which other providers fall back to when they have no `agent.title`;
-  - the config folder (`config_dir.rs`) and the prompt-cache setting, which become its own
-    Settings section;
-  - transcript lookup and `--resume`/`--fork-session`.
-- **Stays in the host:**
-  - `skill.rs` writes the hal skill folder, the `hal` MCP config and the hal permission rules.
-    It now passes them to `agent.start` as a provider-neutral "hal integration" record (MCP
-    server command, rules, skill folder, hook command), and each provider uses what it can.
-  - Claude's `--settings` with its PreToolUse hooks is built by `hal.claude` from that record.
-- **Leftover cleanup:** `live.rs` today ends orphaned `claude` processes after a crash. The
-  process registry gets the same thing for every plugin process (pid + start time in a file),
-  which the terminal plugin needs too.
-- **Persisted state:**
-  - `ThreadSnapshot` gains `provider: Option<String>`, where `None` means `hal.claude`, so old
-    threads load unchanged.
-  - `session_id` becomes the provider's resume token.
-  - `claude_config_dir` moves into an opaque per-thread `provider_state` the plugin owns.
+The mini-agent and thread naming share one saved model choice. Automatic takes the fast model
+advertised by the originating thread’s provider. A provider publishes its unqualified
+`fast_model` in `agent-provide`. A background request arrives as `agent.utility` with the
+request id, bare model, instructions, input and optional source session. The provider returns
+assistant text or a command failure through `agent-emit` and cancels the request on `agent.stop`.
+
+A provider that needs an existing turn advertises `utility: "AfterTurn"`. Hal names its worktree
+from the first message immediately and asks for a title after the originating thread finishes
+its first turn. Codex uses its native `thread/sample`, which returns no text when the model
+attempts a tool. Selecting Codex explicitly for a thread on another provider leaves the
+first-message title in place because Codex needs its own source turn.
+
+## Provider and host responsibilities
+
+- `hal.claude` discovers its CLI, supplies models and project completions, and runs Claude
+  sessions. Its Settings panel owns the enable switch, config folder and prompt-cache choice.
+- Hal stores the conversation and creates worktrees with Git under `.hal/worktrees/`. Old
+  Claude-managed worktrees keep their paths and branch names.
+- `src/plugins/skill.rs` publishes skills and the Hal MCP server description. The Claude
+  adapter builds its package manifest and CLI permissions in `src/claude/integration.rs`.
+- Saved sessions carry their provider and its resume token. Hal recognizes older Claude
+  sessions, including pending worktree requests, and uses the saved Claude config folder
+  when relocating their transcripts.
 - **Tool rendering:** `ui::tool_summary` and the conversation plugin know Claude's tool
   names. Providers map their items onto them where the meaning matches:
   - Codex `commandExecution` → `Bash {command}`
@@ -130,17 +130,10 @@ The contract may only grow by adding things (no new record fields or variant cas
 2. **Provider plugins in the contract.** Add the `agent-provider` capability, the `agent.*`
    calls, `agent-emit`, `providers()`, `thread-provider()`, qualified model values, the
    registry's leftover cleanup, and SDK helpers (`sdk::agent`).
-3. **`hal.claude`.** Port the protocol, spawning, probe, title, config folder and prompt-cache
-   setting into the plugin, and route Claude threads through it. Keep the native engine as a
-   fallback while the plugin fails to load. Remove it once `hal.claude` has run for a while.
-   *Done (T-hybh):* Claude threads' sessions run through `hal.claude` (`plugins/claude`). It
-   spawns `claude -p` as a plugin process, through `env` so variables the app wants unset are
-   (`HAL_UNSET`), and finds the CLI in `CLAUDE_BIN`, both set by the host. It reports the
-   process id (`process_started`, via the new `process-pid`) for the task manager and for
-   peer messages. The model catalog, slash commands, title suggestions and the config-folder
-   setting stay in the host for now. New sessions fall back to the native engine while
-   `hal.claude` isn't loaded or has crashed, or with `HAL_NATIVE_CLAUDE=1`. Built-in
-   providers may run processes without asking.
+3. **`hal.claude`** runs sessions as host-managed plugin processes. T-hybh introduced
+   the provider. T-g9v2 moved discovery, catalog and settings into it and made provider
+   selection explicit. The native adapter can still adopt a session handed over by an older
+   running build.
 4. **`hal.codex`**: `codex app-server` over JSON-RPC.
    - The model list comes from `model/list`.
    - Threads map to `thread/start`, `thread/resume` and `thread/fork`.

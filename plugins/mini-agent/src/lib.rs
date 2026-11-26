@@ -7,9 +7,8 @@
 //!   loads. It stands above every project and asks which one when something
 //!   needs one. Each new day's instructions list the earlier days' threads,
 //!   so it can look back.
-//! - **Local first.** By default it runs on the local provider's default
-//!   model (`hal.local`), when one is ready, else on Haiku through Claude
-//!   Code. Any provider's model can be chosen (Codex's too). A day has a
+//! - Automatic uses the focused thread’s provider and its fast model. An
+//!   explicit model also applies to background jobs. A day has a
 //!   thread per provider asked ([`flow`]): questions go to the one whose
 //!   model is asked for, and the window shows them in the order asked.
 //! - **Escalation:** the local model's `escalate` call is left to this
@@ -26,8 +25,7 @@
 //!   action card (↵ allows, esc skips). The local provider asks only for
 //!   actions, shown as the same tool calls, so the same cards apply. With
 //!   the window closed, the app's own "needs you" toast says one waits.
-//! - **Model:** Settings › Mini-agent (automatic: local, else Haiku at low
-//!   effort; or any provider's); ⌥M picks another for the next question only.
+//! - **Model:** ⌥M picks another for the next question only.
 //! - **Files:** dropped on the window or pasted into its input, they wait
 //!   as chips under it and go with the next question as paths ([`files`]),
 //!   which the model opens or puts on a task. ⌫ in an empty input takes off
@@ -67,14 +65,14 @@ const BODY: &str = "mini-agent-body";
 const DAYS_KEY: &str = "days";
 /// `host::kv`: the model `hal.local` hands over to (its Settings, any
 /// provider's), which it tells us (`hand-over-model <value>`): escalations
-/// go to it. "" for Claude Code's default; unset until it says.
+/// go to it. Empty when no hand-over model is available.
 const HANDOVER_KEY: &str = "hand-over-model";
 /// `host::kv`: each day's threads by kind and its questions in order
 /// ([`flow::Day`]).
 const FLOW_KEY: &str = "flow";
 /// `host::kv`: the model (a `model-info.value`; "" for Claude Code's
 /// default) and effort ("" for the model's default; not local models).
-/// Unset: a local model when one is ready, else Haiku; low effort.
+/// The old model choice migrates to the shared setting on first load.
 const MODEL_KEY: &str = "model";
 const EFFORT_KEY: &str = "effort";
 const DEFAULT_EFFORT: &str = "low";
@@ -256,12 +254,22 @@ impl Plugin for MiniAgent {
         KEYS.iter()
             .fold(built, |m, (name, title, defaults)| m.key(name, title, defaults))
             .settings(SETTINGS_PANEL, "Mini-agent", "sparkle")
-            .setting("model", "Mini-agent model", "mini agent model haiku cheap small quick ask")
+            .setting("model", "Mini-agent model", "mini agent fast model background thread title")
             .setting("effort", "Mini-agent effort", "mini agent effort thinking reasoning")
             .build()
     }
 
     fn init(&mut self, _previous: Option<String>) {
+        if let Some(old) = host::kv_get(MODEL_KEY) {
+            // Provider plugins may be loaded later. Preserve qualified values,
+            // including custom plugin ids and legacy Bedrock model names.
+            let old = models::saved_model_id(if old.is_empty() { "default" } else { &old });
+            if host::mini_agent_model(None).0.is_some()
+                || host::set_mini_agent_model(Some(&old)).is_ok()
+            {
+                host::kv_set(MODEL_KEY, None);
+            }
+        }
         self.days = util::restore(host::kv_get(DAYS_KEY)).unwrap_or_default();
         self.flow = flow::restore(host::kv_get(FLOW_KEY));
         self.draft = session::get(DRAFT_KEY).unwrap_or_default();
@@ -331,9 +339,12 @@ impl Plugin for MiniAgent {
     /// thread), the model its escalations go to.
     fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
         match method {
+            "resolve-model" => {
+                Ok(setting_model(args.first().map(String::as_str)).unwrap_or_default())
+            }
             "hand-over-model" if caller.thread.is_none() => {
-                let model = args.first().cloned().unwrap_or_default();
-                host::kv_set(HANDOVER_KEY, Some(&model));
+                let model = args.first().map(String::as_str).filter(|m| !m.is_empty());
+                host::kv_set(HANDOVER_KEY, model);
                 Ok(String::new())
             }
             "hand-over-model" => Err("Only the local models provider says this.".into()),
@@ -638,8 +649,8 @@ impl MiniAgent {
                     host::answer_permission(&card.thread, &card.tool, name == "allow", false);
                 }
             }
-            "set-model" => host::kv_set(MODEL_KEY, Some(arg)),
-            "auto-model" => host::kv_set(MODEL_KEY, None),
+            "set-model" => self.error = host::set_mini_agent_model(Some(arg)).err(),
+            "auto-model" => self.error = host::set_mini_agent_model(None).err(),
             "set-effort" => host::kv_set(EFFORT_KEY, Some(arg)),
             "unattach" => {
                 if let Ok(ix) = arg.parse::<usize>()
@@ -667,8 +678,13 @@ impl MiniAgent {
             return;
         }
         let (model, effort) = self.model_for_next();
-        let provider = provider_of(model.as_deref(), &models::Providers::load());
-        let message = files::append(&self.compose(&text), &self.files, &provider);
+        let Some(provider) =
+            model.as_deref().and_then(|m| models::Providers::load().provider_id(m))
+        else {
+            self.error = Some("Choose an available model in Mini-agent Settings.".into());
+            return;
+        };
+        let message = files::append(&self.compose(&text), &self.files, provider);
         let files = self.files.clone();
         let result = self.ask(&message, &text, &files, model, effort, false);
         match result {
@@ -700,7 +716,11 @@ impl MiniAgent {
     ) -> Result<(), String> {
         let today = Self::today();
         let key = day::key(today);
-        let provider = provider_of(model.as_deref(), &models::Providers::load());
+        let provider = model
+            .as_deref()
+            .and_then(|m| models::Providers::load().provider_id(m))
+            .ok_or("The selected model has no provider.")?
+            .to_owned();
         let mut day = self.day_for_sending(&key);
         // Which of its thread's exchanges this question will be: past every
         // one there, and every one asked (the newest may not be in yet).
@@ -771,13 +791,7 @@ impl MiniAgent {
         } else {
             self.instructions(today, provider == CLAUDE)
         };
-        let suffix = match provider {
-            flow::LOCAL => " · local".to_owned(),
-            CLAUDE => String::new(),
-            other => {
-                format!(" · {}", models::Providers::load().name(other).unwrap_or(other))
-            }
-        };
+        let suffix = format!(" · {}", models::Providers::load().name(provider).unwrap_or(provider));
         let options = ThreadOptions {
             model,
             effort,
@@ -812,9 +826,14 @@ impl MiniAgent {
         if !waiting.any(|(tool, _)| !forwarded.contains(tool)) {
             return;
         }
-        let (model, effort) = handover_model();
-        let provider = provider_of(model.as_deref(), &models::Providers::load());
-        for forward in to_forward(&recent, &forwarded, &provider) {
+        let (model, effort) = handover_model(context_provider(self.focused.as_deref()).as_deref());
+        let Some(provider) =
+            model.as_deref().and_then(|m| models::Providers::load().provider_id(m))
+        else {
+            self.error = Some("Enable a non-local model for hand-over.".into());
+            return;
+        };
+        for forward in to_forward(&recent, &forwarded, provider) {
             // Noted first, so nothing sends it twice.
             let mut noted = self.day(&key);
             noted.forwarded.push(forward.tool);
@@ -960,7 +979,11 @@ answers about the user's threads.{earlier}",
     /// setting.
     fn model_for_next(&self) -> (Option<String>, Option<String>) {
         let models = choices();
-        let model = self.next_model.clone().or_else(|| setting_model(&models));
+        let model = self
+            .next_model
+            .as_deref()
+            .and_then(|m| offered(m, &models))
+            .or_else(|| setting_model(context_provider(self.focused.as_deref()).as_deref()));
         let effort = setting_effort(model.as_deref(), &models);
         (model, effort)
     }
@@ -969,7 +992,7 @@ answers about the user's threads.{earlier}",
     /// back to the setting's.
     fn cycle_model(&mut self) {
         let models = choices();
-        let default = setting_model(&models);
+        let default = setting_model(context_provider(self.focused.as_deref()).as_deref());
         let choices: Vec<String> = models
             .into_iter()
             .map(|m| m.value)
@@ -1213,8 +1236,15 @@ answers about the user's threads.{earlier}",
 
         let models = host::models();
         let providers = models::Providers::load();
-        let model = self.next_model.clone().or_else(|| setting_model(&choices_of(&models)));
-        let (_, model_name) = models::selected_model_name(model.as_deref(), &models, &providers);
+        let model = self
+            .next_model
+            .as_deref()
+            .and_then(|m| offered(m, &models))
+            .or_else(|| setting_model(context_provider(self.focused.as_deref()).as_deref()));
+        let model_name = model
+            .as_deref()
+            .map(|m| models::selected_model_name(Some(m), &models, &providers).1)
+            .unwrap_or_else(|| "No model available".into());
         let placeholder = if enter_allows {
             "↵ allow · esc skip · or type a reply"
         } else if self.files.is_empty() {
@@ -1497,62 +1527,33 @@ fn to_forward(exchanges: &[Exchange], forwarded: &[String], provider: &str) -> V
 
 // ---- Settings -------------------------------------------------------------------
 
-/// The models the mini-agent runs on: every provider's the picker offers
-/// (Claude Code's without "default"). Its rules and [`policy`] are in
-/// Claude Code's terms, which `hal.local` and `hal.codex` show their calls
-/// in too.
+/// Every model currently offered by an enabled provider.
 fn choices() -> Vec<ModelInfo> {
-    choices_of(&host::models())
+    host::models()
 }
 
-/// [`choices`], from the list already fetched.
-fn choices_of(all: &[ModelInfo]) -> Vec<ModelInfo> {
-    all.iter().filter(|m| m.value != "default").cloned().collect()
+/// Resolve old Claude choices against today's qualified provider catalog.
+fn offered(value: &str, models: &[ModelInfo]) -> Option<String> {
+    let qualified = models::saved_model_id(if value.is_empty() { "default" } else { value });
+    models.iter().find(|m| m.value == qualified).map(|m| m.value.clone())
 }
 
-/// The provider a model value runs on: the plugin it's qualified with,
-/// else Claude Code (`None` is Claude Code's default).
-fn provider_of(model: Option<&str>, providers: &models::Providers) -> String {
-    if flow::is_local(model) {
-        return flow::LOCAL.to_owned();
+fn context_provider(thread: Option<&str>) -> Option<String> {
+    let thread = thread.map(str::to_owned).or_else(host::active_thread);
+    if let Some(provider) = thread.as_deref().and_then(host::thread_provider) {
+        return Some(provider);
     }
-    model.and_then(|m| providers.provider_id(m)).unwrap_or(CLAUDE).to_owned()
+    let defaults = host::new_thread_defaults();
+    defaults
+        .model
+        .as_deref()
+        .and_then(|model| models::Providers::load().provider_id(model).map(str::to_owned))
+        .or_else(|| host::providers().into_iter().find(|p| p.enabled && p.available).map(|p| p.id))
 }
 
-/// Whether `value` can be asked now: a Claude Code model (whose list may
-/// not be in yet), or a provider plugin's that `models` offers. One of a
-/// provider that's off or gone can't.
-fn usable(value: &str, models: &[ModelInfo], providers: &models::Providers) -> bool {
-    providers.provider_id(value).is_none() || models.iter().any(|m| m.value == value)
-}
-
-/// The newest Haiku the CLI offers.
-fn haiku(models: &[ModelInfo]) -> Option<String> {
-    models
-        .iter()
-        .find(|m| {
-            !flow::is_local(Some(&m.value)) && m.display_name.to_lowercase().contains("haiku")
-        })
-        .map(|m| m.value.clone())
-}
-
-/// The local model to use unasked: the local provider's default, which it
-/// lists first (Settings › Providers › Local models choose it).
-fn local_default(models: &[ModelInfo]) -> Option<String> {
-    models.iter().find(|m| flow::is_local(Some(&m.value))).map(|m| m.value.clone())
-}
-
-/// The model the setting names (None: Claude Code's default), from
-/// [`choices`]. Unset: a local model when one is ready, else Haiku. A
-/// provider plugin's model that isn't offered now (no local server, Codex
-/// turned off) gives way to Haiku.
-fn setting_model(models: &[ModelInfo]) -> Option<String> {
-    match host::kv_get(MODEL_KEY) {
-        Some(value) if !usable(&value, models, &models::Providers::load()) => haiku(models),
-        // A Claude model no longer offered (or the list isn't in yet) still counts.
-        Some(value) => Some(value).filter(|v| !v.is_empty()),
-        None => local_default(models).or_else(|| haiku(models)),
-    }
+/// A saved choice wins while available. Automatic follows the thread.
+fn setting_model(provider: Option<&str>) -> Option<String> {
+    host::mini_agent_model(provider).1
 }
 
 /// The effort the setting names, if `model` takes it (None: its default).
@@ -1569,37 +1570,17 @@ fn setting_effort(model: Option<&str>, models: &[ModelInfo]) -> Option<String> {
     Some(effort).filter(|e| !e.is_empty() && levels.contains(e))
 }
 
-/// The model (and effort) that answers escalations: the local provider's
-/// hand-over model, else the setting's when it isn't local, else Haiku.
-fn handover_model() -> (Option<String>, Option<String>) {
+/// A local escalation needs an available non-local model.
+fn handover_model(provider: Option<&str>) -> (Option<String>, Option<String>) {
     let models = choices();
-    let providers = models::Providers::load();
-    let usable = |m: &String| usable(m, &models, &providers);
-    let model = handover_of(
-        host::kv_get(HANDOVER_KEY).filter(usable),
-        host::kv_get(MODEL_KEY).filter(usable),
-        haiku(&models),
-    );
+    let model = host::kv_get(HANDOVER_KEY)
+        .and_then(|v| offered(&v, &models))
+        .or_else(|| setting_model(provider).filter(|m| !flow::is_local(Some(m))))
+        .or_else(|| {
+            models.iter().find(|m| !flow::is_local(Some(&m.value))).map(|m| m.value.clone())
+        });
     let effort = setting_effort(model.as_deref(), &models);
     (model, effort)
-}
-
-/// [`handover_model`]'s choice (`None`: Claude Code's default): the local
-/// provider's hand-over model (`handover`, "" for the default), else the
-/// setting's model when it isn't a local one ("" for the default too), else
-/// `haiku`. Both only when they can be asked now ([`usable`]).
-fn handover_of(
-    handover: Option<String>,
-    setting: Option<String>,
-    haiku: Option<String>,
-) -> Option<String> {
-    match (handover, setting) {
-        (Some(model), _) => Some(model).filter(|m| !m.is_empty()),
-        (None, Some(model)) if !flow::is_local(Some(&model)) => {
-            Some(model).filter(|m| !m.is_empty())
-        }
-        _ => haiku,
-    }
 }
 
 /// What the local provider says about itself, when it isn't ready.
@@ -1613,8 +1594,8 @@ fn local_note() -> Option<String> {
 
 fn render_settings(highlighted: Option<&str>) -> El {
     let models = choices();
-    let saved = host::kv_get(MODEL_KEY);
-    let model = setting_model(&models);
+    let (saved, model) = host::mini_agent_model(context_provider(None).as_deref());
+    let selected = saved.as_deref().and_then(|v| offered(v, &models));
     let effort = host::kv_get(EFFORT_KEY).unwrap_or_else(|| DEFAULT_EFFORT.to_owned());
     let levels = model
         .as_deref()
@@ -1650,40 +1631,23 @@ fn render_settings(highlighted: Option<&str>) -> El {
                     .child(detail),
             )
     };
-    let automatic = match &model {
-        Some(m) if flow::is_local(Some(m)) => "Now: a model on this machine",
-        _ => "Now: Haiku (no local model is ready)",
-    };
     let providers = models::Providers::load();
     let model_choice = |m: &ModelInfo| {
         choice(
             m.display_name.clone(),
             m.description.clone(),
-            saved.as_ref() == Some(&m.value),
+            selected.as_ref() == Some(&m.value),
             action("set-model", &m.value),
         )
     };
-    // By provider, Claude Code's first, with its default (always there, even
-    // before its list is in).
-    let mut model_rows = vec![
-        choice(
-            "Automatic".into(),
-            format!("The local models' default when one is ready, else Haiku. {automatic}"),
-            saved.is_none(),
-            "auto-model".into(),
-        ),
-        provider_heading("Claude Code"),
-        choice(
-            "Claude Code's default".into(),
-            String::new(),
-            saved.as_deref() == Some(""),
-            action("set-model", ""),
-        ),
-    ];
+    let mut model_rows = vec![choice(
+        "Automatic".into(),
+        "Use the fast model of the thread’s provider.".into(),
+        saved.is_none(),
+        "auto-model".into(),
+    )];
     for group in models::by_provider(&models, &providers) {
-        if group.provider != CLAUDE {
-            model_rows.push(provider_heading(&group.name));
-        }
+        model_rows.push(provider_heading(&group.name));
         model_rows.extend(group.models.into_iter().map(model_choice));
     }
     let chip = |label: &str, value: &str| {
@@ -1717,11 +1681,12 @@ fn render_settings(highlighted: Option<&str>) -> El {
         .gap(10.)
         .child(div().text_sm().text_color("text-muted").child(
             "The mini-agent (⌘⇧K) answers quick questions about Hal and its threads, \
-                 and asks before it acts. A small model keeps it quick and cheap: one on this \
-                 machine when there is one, which hands what it can't do to a bigger one (Settings \
-                 › Providers › Local models choose which), in the same window. ⌥M in its \
-                 window picks another model for the next question only.",
+                 and asks before it acts. Thread titles use this model when it can provide a title. \
+                 ⌥M in its window picks another model for the next question only.",
         ))
+        .when(saved.is_some(), |d| d.child(div().text_xs().text_color("text-faint").child(
+            "A model that needs a completed turn can title only its own provider’s threads. New worktrees use the opening words in that case.",
+        )))
         .child(settings_heading("Model", highlighted == Some("model")))
         .child(div().flex_col().gap(2.).children(model_rows))
         .when_some(local_note(), |d, note| {
@@ -2323,22 +2288,6 @@ mod tests {
     }
 
     #[test]
-    fn escalations_use_the_hand_over_model() {
-        let haiku = || Some("claude-haiku".to_owned());
-        let of = |h: Option<&str>, s: Option<&str>| {
-            handover_of(h.map(str::to_owned), s.map(str::to_owned), haiku())
-        };
-        assert_eq!(of(Some("claude-opus"), Some("hal.local:q")), Some("claude-opus".into()));
-        assert_eq!(of(Some("hal.codex:luna"), None), Some("hal.codex:luna".into()));
-        assert_eq!(of(None, Some("hal.codex:luna")), Some("hal.codex:luna".into()));
-        assert_eq!(of(Some(""), None), None, "Claude Code's default");
-        assert_eq!(of(None, Some("claude-sonnet")), Some("claude-sonnet".into()));
-        assert_eq!(of(None, Some("")), None, "Claude Code's default, not Haiku");
-        assert_eq!(of(None, Some("hal.local:q")), haiku());
-        assert_eq!(of(None, None), haiku());
-    }
-
-    #[test]
     fn questions_lose_their_context_line() {
         let sent = format!("{CONTEXT_TAG} id=\"a\" />\nwhat's it doing?");
         assert_eq!(strip_context(&sent), "what's it doing?");
@@ -2355,46 +2304,14 @@ mod tests {
     }
 
     #[test]
-    fn models_run_on_their_providers() {
-        let providers = models::Providers::new([
-            (CODEX.to_owned(), "Codex".to_owned()),
-            (flow::LOCAL.to_owned(), "Local models".to_owned()),
-        ]);
-        assert_eq!(provider_of(Some("hal.codex:luna"), &providers), CODEX);
-        assert_eq!(provider_of(Some("hal.local:qwen3.5:4b"), &providers), flow::LOCAL);
-        assert_eq!(provider_of(Some("claude-haiku-5-5"), &providers), CLAUDE);
-        assert_eq!(provider_of(None, &providers), CLAUDE);
-        // Bedrock's ids have colons too.
-        assert_eq!(provider_of(Some("anthropic.claude-v1:0"), &providers), CLAUDE);
-        // A provider that isn't loaded is still not Claude Code.
-        assert_eq!(provider_of(Some("hal.gone:x"), &providers), "hal.gone");
-        let offered = [ModelInfo {
+    fn saved_hand_over_models_must_be_available() {
+        let available = [ModelInfo {
             value: "hal.codex:luna".into(),
             display_name: "Luna".into(),
             description: String::new(),
             effort_levels: Vec::new(),
         }];
-        assert!(usable("hal.codex:luna", &offered, &providers));
-        assert!(!usable("hal.codex:other", &offered, &providers));
-        assert!(!usable("hal.gone:x", &offered, &providers));
-        assert!(usable("claude-opus-5-5", &[], &providers), "Claude's list may not be in yet");
-    }
-
-    #[test]
-    fn the_local_default_is_the_first_local_model() {
-        let info = |value: &str| ModelInfo {
-            value: value.into(),
-            display_name: value.into(),
-            description: String::new(),
-            effort_levels: Vec::new(),
-        };
-        let claude = info("claude-haiku-5-5");
-        let first = info("hal.local:gemma4:e4b");
-        let second = info("hal.local:qwen3.5:4b");
-        let pick = |models: &[&ModelInfo]| {
-            local_default(&models.iter().map(|m| (*m).clone()).collect::<Vec<_>>())
-        };
-        assert_eq!(pick(&[&claude, &first, &second]).as_deref(), Some(first.value.as_str()));
-        assert_eq!(pick(&[&claude]), None);
+        assert_eq!(offered("hal.codex:luna", &available).as_deref(), Some("hal.codex:luna"));
+        assert_eq!(offered("hal.gone:x", &available), None);
     }
 }

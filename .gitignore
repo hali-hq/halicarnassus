@@ -3,3 +3,4 @@
 /plugins/target
 /plugins/sdk/gen/target
 /.claude/worktrees
+/.hal/worktrees

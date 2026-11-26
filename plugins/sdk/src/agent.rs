@@ -50,6 +50,16 @@ persist_enum!(PermissionMode { Auto, Ask, AcceptEdits, Plan, FullAccess });
 
 // ---- What you provide ---------------------------------------------------------------
 
+/// How a provider can answer a text-only utility request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Utility {
+    /// Start a standalone request.
+    Standalone,
+    /// Sample the originating session after a completed turn.
+    AfterTurn,
+}
+persist_enum!(Utility { Standalone, AfterTurn });
+
 /// What a provider offers (see [`provide`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProviderInfo {
@@ -61,6 +71,10 @@ pub struct ProviderInfo {
     pub note: String,
     /// The models it offers, with your own (unqualified) values.
     pub models: Vec<Model>,
+    /// Unqualified value of the fast model for interactive helpers and background work.
+    pub fast_model: Option<String>,
+    /// How you handle `agent.utility`, if supported.
+    pub utility: Option<Utility>,
     /// Your agents echo each user message as they read it
     /// ([`Event::UserEcho`]): a message sent mid-turn then joins the
     /// transcript where the agent took it in, not when it was sent.
@@ -73,7 +87,17 @@ pub struct ProviderInfo {
     /// `provider.detect` by finding out and saying so again.
     pub installed: Option<bool>,
 }
-persist!(ProviderInfo { name, available, note, models, echoes, off, installed });
+persist!(ProviderInfo {
+    name,
+    available,
+    note,
+    models,
+    fast_model,
+    utility,
+    echoes,
+    off,
+    installed
+});
 
 /// A model you offer.
 #[derive(Clone, Debug, Default, PartialEq)]

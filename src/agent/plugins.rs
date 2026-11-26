@@ -163,11 +163,20 @@ pub fn commands_pending() -> bool {
 // ---- Host functions ---------------------------------------------------------------
 
 /// `agent-provide`: what `plugin` offers.
-pub fn provide(plugin: &str, info: &str) -> Result<(), String> {
+/// Identical publications have no UI effect. A change of readiness also
+/// invalidates any project probes that the old provider state was serving.
+pub fn provide(plugin: &str, info: &str) -> Result<Option<bool>, String> {
     let info: ProviderInfo =
         serde_json::from_str(info).map_err(|err| format!("Not a provider description: {err}"))?;
-    lock(&PROVIDERS).insert(plugin.to_owned(), info);
-    Ok(())
+    let mut providers = lock(&PROVIDERS);
+    let previous = providers.get(plugin);
+    if previous == Some(&info) {
+        return Ok(None);
+    }
+    let readiness_changed =
+        previous.is_some_and(|p| p.available && !p.off) != (info.available && !info.off);
+    providers.insert(plugin.to_owned(), info);
+    Ok(Some(readiness_changed))
 }
 
 /// `agent-emit`: events from `plugin` for `session`, a JSON array. Events the
@@ -196,6 +205,11 @@ pub fn emit(plugin: &str, session: &str, events: &str) -> Result<(), String> {
             if lock(&ENDED).contains(session) {
                 return Err(format!("The session “{session}” has ended."));
             }
+            // Utility calls aren't adopted after a restart. An old completion
+            // must not leave an orphan waiting for a conversation to claim it.
+            if session.starts_with("utility-") {
+                return Ok(());
+            }
             // Not adopted yet (the app just restarted in place).
             let mut orphans = lock(&ORPHANS);
             let (owner, held) = orphans
@@ -214,48 +228,85 @@ pub fn emit(plugin: &str, session: &str, events: &str) -> Result<(), String> {
 
 /// `plugin` has said what it provides and is loaded and working.
 pub fn ready(plugin: &str, cx: &App) -> bool {
-    lock(&PROVIDERS).contains_key(plugin)
-        && registry::instance(plugin, cx)
-            .is_some_and(|i| i.try_borrow().map_or(true, |i| i.poisoned().is_none()))
+    lock(&PROVIDERS).contains_key(plugin) && loaded(plugin, cx)
 }
 
-/// The provider plugins (other than Claude Code's) that told the host about
+fn loaded(plugin: &str, cx: &App) -> bool {
+    registry::instance(plugin, cx)
+        .is_some_and(|i| i.try_borrow().map_or(true, |i| i.poisoned().is_none()))
+}
+
+/// The provider plugins that told the host about
 /// themselves and are loaded now:
 /// (plugin id, what it said).
 pub fn providers(cx: &App) -> Vec<(String, ProviderInfo)> {
     lock(&PROVIDERS)
         .iter()
-        // Claude Code's plugin is the app's own provider, listed apart.
-        .filter(|(id, _)| id.as_str() != super::CLAUDE && registry::instance(id, cx).is_some())
+        .filter(|(id, _)| registry::instance(id, cx).is_some())
         .map(|(id, info)| (id.clone(), info.clone()))
         .collect()
 }
 
 /// The provider plugin whose model `value` is (`hal.codex:gpt-5.5` is
-/// `hal.codex`'s), if it's one's. Only providers that said so count: other
-/// model ids have colons too (Bedrock's `…-v1:0`).
+/// `hal.codex`'s), if it's one's. Legacy Bedrock
+/// model ids have colons too.
 pub fn provider_of(value: &str) -> Option<String> {
     let (id, _) = value.split_once(':')?;
-    lock(&PROVIDERS).contains_key(id).then(|| id.to_owned())
+    // Persisted qualified ids stay bound to their provider while it is
+    // uninstalled. Older Claude/Bedrock ids include colons in ARNs and
+    // model revision suffixes.
+    let bedrock = id == "arn" || id.starts_with("anthropic.") || id.contains(".anthropic.");
+    (!id.is_empty() && !bedrock).then(|| id.to_owned())
 }
 
-/// Whether the user turned `provider` off (`None`: Claude Code, whose switch
-/// is a setting).
-pub fn is_off(provider: Option<&str>) -> bool {
-    match provider {
-        None | Some(super::CLAUDE) => crate::settings::get(|s| s.claude_off),
-        Some(id) => lock(&PROVIDERS).get(id).is_some_and(|info| info.off),
+/// Convert a saved, unqualified Claude model at the compatibility boundary.
+pub fn qualify_model(value: String) -> String {
+    if provider_of(&value).is_some() { value } else { format!("{}:{value}", super::CLAUDE) }
+}
+
+/// Resolve an offered model against one provider, without cloning its catalog.
+pub(super) fn utility_model(
+    id: &str,
+    model: Option<&str>,
+    cx: &App,
+) -> Option<super::utility::Model> {
+    if !ready(id, cx) {
+        return None;
     }
+    let providers = lock(&PROVIDERS);
+    let info = providers.get(id)?;
+    let model = model.or(info.fast_model.as_deref())?;
+    if info.off || !info.available || !info.models.iter().any(|m| m.value == model) {
+        return None;
+    }
+    Some(super::utility::Model { provider: id.into(), model: model.into(), utility: info.utility })
 }
 
-/// The first model a provider plugin that's on and ready offers, qualified:
-/// what a new thread runs on when the one it would have used, and Claude
-/// Code, are off.
+/// The first ready provider when a new thread has no usable preference.
 pub fn first_model_on(cx: &App) -> Option<String> {
-    providers(cx)
-        .into_iter()
-        .filter(|(_, info)| !info.off && info.available)
-        .find_map(|(id, info)| info.models.first().map(|m| format!("{id}:{}", m.value)))
+    lock(&PROVIDERS).iter().find(|(id, info)| !info.off && info.available && loaded(id, cx)).map(
+        |(id, info)| {
+            let model = info.models.first().map_or("default", |m| m.value.as_str());
+            format!("{id}:{model}")
+        },
+    )
+}
+
+pub fn available(id: &str, cx: &App) -> bool {
+    ready(id, cx) && lock(&PROVIDERS).get(id).is_some_and(|p| !p.off && p.available)
+}
+
+/// Resolve a thread created while provider plugins were still loading.
+pub fn default_model(cx: &App) -> Option<String> {
+    let configured = crate::settings::get(|s| s.new_thread_model.clone()).map(qualify_model);
+    configured
+        .filter(|value| provider_of(value).is_some_and(|id| available(&id, cx)))
+        .or_else(|| first_model_on(cx))
+}
+
+/// The ready provider's fast model, qualified for use in the picker.
+pub fn fast_model(id: &str, cx: &App) -> Option<String> {
+    utility_model(id, None, cx).map(|m| format!("{id}:{}", m.model))
 }
 
 /// A provider plugin's model, by its qualified value.
@@ -264,14 +315,10 @@ pub fn model(value: &str) -> Option<ModelInfo> {
     lock(&PROVIDERS).get(id)?.models.iter().find(|m| m.value == bare).cloned()
 }
 
-/// What to call a provider (`None`: Claude Code) in messages.
+/// What to call the selected provider in messages.
 pub fn name(provider: Option<&str>) -> String {
-    match provider {
-        None => "Claude Code".into(),
-        Some(id) => {
-            lock(&PROVIDERS).get(id).map_or_else(|| id.to_owned(), |info| info.name.clone())
-        }
-    }
+    let Some(id) = provider else { return "Agent".into() };
+    lock(&PROVIDERS).get(id).map_or_else(|| id.to_owned(), |info| info.name.clone())
 }
 
 // ---- Sessions ---------------------------------------------------------------------
@@ -317,6 +364,29 @@ impl PluginSession {
         let (session, events) = Self::open(plugin, id, caller, Vec::new(), 0, echoes);
         session.queue("agent.start", serde_json::to_string(request)?, "agent.start".into())?;
         Ok((session, events))
+    }
+
+    /// Request a single utility response without opening a conversation session.
+    pub fn utility(
+        plugin: &str,
+        model: &str,
+        instructions: &str,
+        input: String,
+        source: Option<String>,
+    ) -> anyhow::Result<(Self, UnboundedReceiver<AgentEvent>)> {
+        let caller =
+            t::Caller { thread: None, cwd: std::env::temp_dir().to_string_lossy().into_owned() };
+        let id = format!("utility-{}", uuid::Uuid::new_v4());
+        let (session, rx) = Self::open(plugin, id.clone(), caller.clone(), Vec::new(), 0, false);
+        queue(Delivery {
+            plugin: plugin.into(),
+            session: id.clone(),
+            caller,
+            method: "agent.utility",
+            args: vec![id, model.into(), instructions.into(), input, source.unwrap_or_default()],
+            what: "utility completion".into(),
+        })?;
+        Ok((session, rx))
     }
 
     /// Take over a session an earlier build of the app handed over.
@@ -396,6 +466,10 @@ impl PluginSession {
         Some(self.pid.load(Ordering::Acquire)).filter(|&pid| pid > 0)
     }
 
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     pub fn echoes(&self) -> bool {
         self.echoes
     }
@@ -444,7 +518,9 @@ impl Drop for PluginSession {
     /// The thread is done with it: the plugin can end the agent.
     fn drop(&mut self) {
         lock(&ROUTES).remove(&self.id);
-        lock(&ENDED).insert(self.id.clone());
+        if !self.id.starts_with("utility-") {
+            lock(&ENDED).insert(self.id.clone());
+        }
         if let Err(err) = self.queue("agent.stop", String::new(), "agent.stop".into()) {
             log!("[agent] couldn't stop session {}: {err:#}", self.id);
         }
@@ -454,6 +530,31 @@ impl Drop for PluginSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qualified_model_ids_survive_missing_providers() {
+        let custom = "user.llm:fast";
+        assert_eq!(qualify_model(custom.into()), custom);
+        assert_eq!(provider_of(custom).as_deref(), Some("user.llm"));
+        for legacy in
+            ["opus", "anthropic.claude-v1:0", "us.anthropic.claude:0", "arn:aws:bedrock:abc"]
+        {
+            assert_eq!(qualify_model(legacy.into()), format!("hal.claude:{legacy}"));
+        }
+    }
+
+    #[test]
+    fn provider_reports_distinguish_readiness_and_catalog_changes() {
+        let id = "test.readiness";
+        assert_eq!(provide(id, "{}").unwrap(), Some(false));
+        assert_eq!(provide(id, "{}").unwrap(), None);
+        assert_eq!(provide(id, r#"{"available":true}"#).unwrap(), Some(true));
+        assert_eq!(provide(id, r#"{"available":true,"note":"v2"}"#).unwrap(), Some(false));
+        assert_eq!(provide(id, r#"{"available":true,"off":true}"#).unwrap(), Some(true));
+        assert_eq!(provide(id, r#"{"available":true,"off":true}"#).unwrap(), None);
+        assert_eq!(provide(id, r#"{"available":true}"#).unwrap(), Some(true));
+        lock(&PROVIDERS).remove(id);
+    }
 
     #[test]
     fn events_wait_for_their_session() {

@@ -30,7 +30,7 @@ use std::{
 use gpui::{App, AsyncApp, Bounds, Pixels};
 use serde::{Deserialize, Serialize};
 
-use crate::claude::session::{readable, set_cloexec};
+use crate::processes::{readable, set_cloexec};
 
 /// The longest the helper gets to put the picture on screen.
 const SHOW_TIMEOUT: Duration = Duration::from_millis(1500);

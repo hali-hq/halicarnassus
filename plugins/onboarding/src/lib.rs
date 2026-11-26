@@ -6,8 +6,7 @@
 //!    a switch for each, and which one new threads use. A provider that turns
 //!    out to be installed is switched on, one that isn't off, until the user
 //!    switches it themselves. One has to stay on. Switches apply at once, as
-//!    in Settings (Claude Code's through the host, the others' through their
-//!    plugin's `provider.set-enabled`); the default is saved on Continue, as
+//!    in Settings (through each plugin's `provider.set-enabled`); the default is saved on Continue, as
 //!    Settings' new-thread model.
 //!
 //!    Each provider that's on has a "Models · n of m" line that opens its
@@ -194,33 +193,31 @@ fn status_line(p: &ProviderInfo) -> (&'static str, &'static str, String) {
     }
 }
 
-/// The provider new threads would use: the chosen one while it's on, else
-/// Claude Code if it's on, else the first that is.
+/// The provider new threads would use: the chosen one while it's on, else the first that's on.
 fn effective_default(providers: &[ProviderInfo], chosen: Option<&str>) -> Option<String> {
     let on = |id: &str| providers.iter().any(|p| p.id == id && p.enabled);
     chosen
         .filter(|id| on(id))
         .map(str::to_owned)
-        .or_else(|| on(CLAUDE).then(|| CLAUDE.to_owned()))
         .or_else(|| providers.iter().find(|p| p.enabled).map(|p| p.id.clone()))
 }
 
-/// The model to save as new threads' default for `provider`: none for Claude
-/// Code (its own default), else the first it offers that isn't hidden.
-fn default_model(provider: &str, models: &[Entry], hidden: &BTreeSet<String>) -> Option<String> {
-    if provider == CLAUDE {
-        return None;
-    }
+/// The first visible model offered by the chosen provider.
+fn default_model(models: &[Entry], hidden: &BTreeSet<String>) -> Option<String> {
     models.iter().find(|m| !hidden.contains(&m.id)).map(|m| m.id.clone())
 }
 
 /// Which providers detection should switch, and how: (id, on). Only those
-/// not settled yet whose install state is known now; Claude Code is left as
-/// it is (on), since nothing else may be there.
+/// not settled yet whose install state is known now.
 fn to_settle(providers: &[ProviderInfo], settled: &BTreeSet<String>) -> Vec<(String, bool)> {
+    // Enable installed providers first. Plugin calls take effect after this
+    // event, so an absent provider can only be switched off once another
+    // installed provider actually reports itself enabled.
+    let ready = providers.iter().any(|p| p.enabled && p.installed == Some(true));
     providers
         .iter()
-        .filter(|p| p.id != CLAUDE && !settled.contains(&p.id))
+        .filter(|p| !settled.contains(&p.id))
+        .filter(|p| !p.enabled || p.installed != Some(false) || ready)
         .filter_map(|p| p.installed.map(|installed| (p.id.clone(), installed)))
         .collect()
 }
@@ -248,7 +245,9 @@ fn load_hidden() -> BTreeSet<String> {
     json::Value::parse(&saved)
         .as_ref()
         .and_then(json::Value::as_array)
-        .map(|values| values.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .map(|values| {
+            values.iter().filter_map(|v| v.as_str().map(models::saved_model_id)).collect()
+        })
         .unwrap_or_default()
 }
 
@@ -281,7 +280,7 @@ impl Onboarding {
     /// Ask the provider plugins we haven't yet whether they're installed.
     fn detect(&mut self) {
         for p in host::providers() {
-            if p.id != CLAUDE && self.asked.insert(p.id.clone()) {
+            if self.asked.insert(p.id.clone()) {
                 host::call_plugin(&p.id, agent::DETECT, &[]);
             }
         }
@@ -290,12 +289,6 @@ impl Onboarding {
     /// Turn a provider on or off, as the user (or detection) asked.
     fn switch(&mut self, id: &str, on: bool) {
         self.error = None;
-        if id == CLAUDE {
-            if let Err(err) = host::set_claude_enabled(on) {
-                self.error = Some(err);
-            }
-            return;
-        }
         if !on && !agent::others_on(id) {
             self.error = Some(agent::LAST_ONE.to_owned());
             return;
@@ -398,7 +391,11 @@ impl Onboarding {
         };
         let models = snap.providers.iter().position(|p| p.id == default).map(|ix| &snap.models[ix]);
         let mut defaults = host::new_thread_defaults();
-        defaults.model = models.and_then(|m| default_model(&default, m, &self.hidden));
+        defaults.model = Some(
+            models
+                .and_then(|m| default_model(m, &self.hidden))
+                .unwrap_or_else(|| format!("{default}:default")),
+        );
         if let Err(err) = host::set_new_thread_defaults(&defaults) {
             host::log(&format!("[onboarding] saving the default provider: {err}"));
         }
@@ -820,7 +817,7 @@ mod tests {
     }
 
     #[test]
-    fn the_default_is_the_chosen_one_while_its_on_else_claude_else_the_first_on() {
+    fn the_default_is_the_chosen_one_while_its_on_else_the_first_on() {
         let all = [
             provider(CLAUDE, true, Some(true)),
             provider("hal.codex", true, Some(true)),
@@ -835,36 +832,34 @@ mod tests {
     }
 
     #[test]
-    fn the_default_model_is_claudes_own_or_the_first_one_shown() {
+    fn the_default_model_is_the_first_one_shown() {
         let codex = [entry("hal.codex:gpt-5.5"), entry("hal.codex:gpt-5")];
-        assert_eq!(default_model(CLAUDE, &[entry("claude-opus-5-5")], &set(&[])), None);
+        assert_eq!(default_model(&codex, &set(&[])).as_deref(), Some("hal.codex:gpt-5.5"));
         assert_eq!(
-            default_model("hal.codex", &codex, &set(&[])).as_deref(),
-            Some("hal.codex:gpt-5.5")
-        );
-        assert_eq!(
-            default_model("hal.codex", &codex, &set(&["hal.codex:gpt-5.5"])).as_deref(),
+            default_model(&codex, &set(&["hal.codex:gpt-5.5"])).as_deref(),
             Some("hal.codex:gpt-5"),
             "a hidden model isn't the default"
         );
-        assert_eq!(default_model("hal.local", &[], &set(&[])), None);
+        assert_eq!(default_model(&[], &set(&[])), None);
     }
 
     #[test]
-    fn detection_switches_each_plugin_once_when_known_and_never_claude() {
-        let all = [
+    fn detection_switches_each_provider_once_when_known() {
+        let mut all = [
             provider(CLAUDE, true, Some(false)),
             provider("hal.codex", false, Some(true)),
             provider("hal.local", true, Some(false)),
             provider("hal.other", false, None),
         ];
         let mut settled = BTreeSet::new();
+        assert_eq!(to_settle(&all, &settled), vec![("hal.codex".to_owned(), true)]);
+        settled.insert("hal.codex".to_owned());
+        assert!(to_settle(&all, &settled).is_empty());
+        all[1].enabled = true;
         assert_eq!(
             to_settle(&all, &settled),
-            vec![("hal.codex".to_owned(), true), ("hal.local".to_owned(), false)]
+            vec![(CLAUDE.to_owned(), false), ("hal.local".to_owned(), false)]
         );
-        settled.insert("hal.codex".to_owned());
-        assert_eq!(to_settle(&all, &settled), vec![("hal.local".to_owned(), false)]);
     }
 
     #[test]

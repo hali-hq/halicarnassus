@@ -151,7 +151,7 @@ pub struct ThreadSnapshot {
     /// `Thread::prepare_resume`).
     #[serde(default)]
     pub resume_pending: Option<u64>,
-    /// The worktree Claude Code makes when the first session starts.
+    /// A pending Claude-managed worktree from an earlier version.
     #[serde(default)]
     pub worktree: Option<String>,
     /// Background commands, monitors and subagents its sessions ran.

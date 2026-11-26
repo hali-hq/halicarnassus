@@ -1,7 +1,6 @@
 //! Model names and ids, as the composer and the conversation show them: a
 //! thread's model by its exact id and versioned name ("claude-opus-5-5",
-//! "Opus 5.5"), whether it came from Claude Code's catalog or a provider
-//! plugin's.
+//! "Opus 5.5"), across provider catalogs.
 //!
 //! ```ignore
 //! let providers = models::Providers::load();
@@ -10,7 +9,7 @@
 
 use crate::{ModelInfo, ThreadInfo, host};
 
-/// Claude Code's provider id. Its models' values aren't qualified.
+/// Claude Code's provider id.
 pub const CLAUDE: &str = "hal.claude";
 
 /// The theme-tinted icon for a provider in Settings and the composer.
@@ -24,8 +23,7 @@ pub fn provider_icon(id: &str) -> &'static str {
     }
 }
 
-/// The provider plugins (everyone but Claude Code), whose models' values in
-/// `host::models` are `<plugin-id>:<model>`.
+/// The registered providers, in catalog order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Providers(Vec<(String, String)>);
 
@@ -35,9 +33,9 @@ impl Providers {
         Self::new(host::providers().into_iter().map(|p| (p.id, p.name)))
     }
 
-    /// From (plugin id, name) pairs. Claude Code's is dropped.
+    /// From (plugin id, name) pairs.
     pub fn new(plugins: impl IntoIterator<Item = (String, String)>) -> Self {
-        Providers(plugins.into_iter().filter(|(id, _)| id != CLAUDE).collect())
+        Providers(plugins.into_iter().collect())
     }
 
     /// The provider plugin a model value is qualified with, if any: (its
@@ -47,20 +45,32 @@ impl Providers {
         self.0.iter().find(|(p, _)| p == id).map(|(id, name)| (id.as_str(), name.as_str()))
     }
 
-    /// The provider plugin a model value is for, loaded or not: the id it's
-    /// qualified with, when that's a loaded provider's or a built-in's
-    /// (`hal.…`). A model of a provider that isn't running now still isn't
-    /// Claude Code's. `None` for Claude Code's values, which aren't
-    /// qualified (Bedrock's `anthropic.…-v1:0` has a colon, but no plugin id).
+    /// Provider of a qualified model, including a plugin that is currently
+    /// unavailable. Legacy unqualified Claude and Bedrock ids return `None`.
     pub fn provider_id<'v>(&self, value: &'v str) -> Option<&'v str> {
-        let (id, _) = value.split_once(':')?;
-        (self.0.iter().any(|(p, _)| p == id) || id.starts_with("hal.")).then_some(id)
+        qualified_provider(value)
     }
 
     /// A provider plugin's name, by id.
     pub fn name(&self, id: &str) -> Option<&str> {
         self.0.iter().find(|(p, _)| p == id).map(|(_, name)| name.as_str())
     }
+}
+
+fn qualified_provider(value: &str) -> Option<&str> {
+    let (p, _) = value.split_once(':')?;
+    (!p.is_empty() && p != "arn" && !p.starts_with("anthropic.") && !p.contains(".anthropic."))
+        .then_some(p)
+}
+
+/// Qualify an id from an older saved picker preference. Claude used bare
+/// ids, including Bedrock and inference-profile ids with a colon.
+pub fn saved_model_id(value: &str) -> String {
+    if qualified_provider(value).is_none() { format!("{CLAUDE}:{value}") } else { value.to_owned() }
+}
+
+fn claude_id(value: &str) -> &str {
+    value.strip_prefix("hal.claude:").unwrap_or(value)
 }
 
 /// The model a thread runs, always by its exact id and versioned name. A
@@ -71,7 +81,12 @@ pub fn model_name(
     models: &[ModelInfo],
     providers: &Providers,
 ) -> (Option<String>, String) {
-    let selected = info.model.as_deref().or(info.resolved_model.as_deref());
+    let selected = info
+        .model
+        .as_deref()
+        .filter(|m| *m != "default" && !m.ends_with(":default"))
+        .or(info.resolved_model.as_deref())
+        .or(info.model.as_deref());
     selected_model_name(selected, models, providers)
 }
 
@@ -82,33 +97,39 @@ pub fn selected_model_name(
     providers: &Providers,
 ) -> (Option<String>, String) {
     let Some(selected) = selected.filter(|m| !m.is_empty()) else {
-        // Before the session reports its model: the catalog's description of
-        // the default starts with the model it stands for ("Opus 5.5 · …").
-        let name = models
-            .iter()
-            .find(|m| m.value == "default")
+        return (None, "Default".into());
+    };
+    if selected == "default" || selected.ends_with(":default") {
+        let model = models.iter().find(|m| m.value == selected);
+        let name = model
             .and_then(|m| {
-                // "Opus 5.5 · …" or "Use the default model (currently Opus 5.5) · …".
-                let d = &m.description;
-                match d.split_once("currently ") {
-                    Some((_, rest)) => rest.split([')', '·']).next(),
-                    None => d.split(" · ").next(),
+                let d = m.description.trim();
+                if claude_id(selected) == "default" {
+                    match d.split_once("currently ") {
+                        Some((_, rest)) => rest.split([')', '·']).next(),
+                        None => d.split(" · ").next(),
+                    }
+                } else {
+                    Some(m.display_name.as_str())
                 }
             })
             .map(str::trim)
             .filter(|n| !n.is_empty())
-            .unwrap_or("Claude");
-        return (None, name.to_owned());
-    };
+            .unwrap_or("Default");
+        return (Some(selected.into()), name.into());
+    }
     let bare = selected.split('[').next().unwrap_or(selected);
-    match models
-        .iter()
-        .find(|m| m.value != "default" && (m.value == selected || model_id(m, providers) == bare))
-    {
+    match models.iter().find(|m| {
+        claude_id(&m.value) != "default"
+            && (m.value == selected
+                || model_id(m, providers) == bare
+                || (m.value.starts_with("hal.claude:")
+                    && claude_id(&model_id(m, providers)) == bare))
+    }) {
         Some(m) => (Some(model_id(m, providers)), m.display_name.clone()),
         // A provider plugin's model it no longer lists: its own name for it,
         // not a Claude-style one made up from the value.
-        None if providers.plugin_of(bare).is_some() => {
+        None if qualified_provider(bare).is_some() => {
             let name = bare.split_once(':').map_or(bare, |(_, model)| model);
             (Some(bare.to_owned()), name.to_owned())
         }
@@ -127,12 +148,13 @@ pub struct Group<'m> {
     pub models: Vec<&'m ModelInfo>,
 }
 
-/// `models` by provider: Claude Code's first, then each provider plugin's
-/// in `providers`' order (one not loaded, by its id, last), each keeping
+/// `models` by provider in `providers`' order (one not loaded, by its id, last), each keeping
 /// the order given. Providers with none of `models` are left out.
 pub fn by_provider<'m>(models: &'m [ModelInfo], providers: &Providers) -> Vec<Group<'m>> {
-    let mut groups: Vec<Group<'m>> = std::iter::once((CLAUDE, "Claude Code"))
-        .chain(providers.0.iter().map(|(id, name)| (id.as_str(), name.as_str())))
+    let mut groups: Vec<Group<'m>> = providers
+        .0
+        .iter()
+        .map(|(id, name)| (id.as_str(), name.as_str()))
         .map(|(id, name)| Group { provider: id.into(), name: name.into(), models: Vec::new() })
         .collect();
     for m in models {
@@ -155,7 +177,8 @@ pub fn latest<'m>(
     current: Option<&str>,
     providers: &Providers,
 ) -> Vec<&'m ModelInfo> {
-    let named: Vec<&ModelInfo> = models.iter().filter(|m| m.value != "default").collect();
+    let named: Vec<&ModelInfo> =
+        models.iter().filter(|m| claude_id(&m.value) != "default").collect();
     let mut seen: Vec<String> = Vec::new();
     let mut out: Vec<&ModelInfo> = Vec::new();
     for m in &named {
@@ -195,13 +218,16 @@ pub fn picker_models<'m>(
 /// (or a provider plugin's), else derived from its versioned name ("Opus
 /// 5.5" → "claude-opus-5-5").
 pub fn model_id(m: &ModelInfo, providers: &Providers) -> String {
-    if m.value.starts_with("claude-") || providers.plugin_of(&m.value).is_some() {
+    if claude_id(&m.value).starts_with("claude-")
+        || providers.provider_id(&m.value).is_some_and(|id| id != CLAUDE)
+    {
         return m.value.clone();
     }
     match family_version(m, providers) {
         Some((family, version)) => {
             let version: Vec<String> = version.iter().map(u32::to_string).collect();
-            format!("claude-{}-{}", family.to_lowercase(), version.join("-"))
+            let prefix = if m.value.starts_with("hal.claude:") { "hal.claude:" } else { "" };
+            format!("{prefix}claude-{}-{}", family.to_lowercase(), version.join("-"))
         }
         None => m.value.clone(),
     }
@@ -212,7 +238,7 @@ pub fn model_id(m: &ModelInfo, providers: &Providers) -> String {
 /// description ("Opus 5.5 · Best for…"): then that's used. None for a
 /// provider plugin's model: families and versions are how Claude's are named.
 pub fn family_version<'m>(m: &'m ModelInfo, providers: &Providers) -> Option<(&'m str, Vec<u32>)> {
-    if providers.plugin_of(&m.value).is_some() {
+    if providers.provider_id(&m.value).is_some_and(|id| id != CLAUDE) {
         return None;
     }
     fn parse(name: &str) -> Option<(&str, Vec<u32>)> {
@@ -271,10 +297,11 @@ mod tests {
     }
 
     #[test]
-    fn models_group_by_provider_claude_first() {
+    fn models_group_in_provider_order() {
         let providers = Providers::new([
             ("hal.local".to_owned(), "Local models".to_owned()),
             ("hal.codex".to_owned(), "Codex".to_owned()),
+            (CLAUDE.into(), "Claude Code".into()),
         ]);
         let models = [
             m("hal.codex:luna", "Luna", ""),
@@ -290,8 +317,8 @@ mod tests {
         assert_eq!(
             groups,
             [
-                ("Claude Code".to_owned(), vec!["Opus", "Haiku"]),
                 ("Codex".to_owned(), vec!["Luna", "Sol"]),
+                ("Claude Code".to_owned(), vec!["Opus", "Haiku"]),
                 ("hal.gone".to_owned(), vec!["X"]),
             ]
         );
@@ -301,6 +328,7 @@ mod tests {
     fn provider_ids_hold_for_plugins_not_loaded() {
         let providers = Providers::new([("user.llm".to_owned(), "LLM".to_owned())]);
         assert_eq!(providers.provider_id("user.llm:x"), Some("user.llm"));
+        assert_eq!(Providers::default().provider_id("user.llm:x"), Some("user.llm"));
         assert_eq!(providers.provider_id("hal.codex:gpt-5.5"), Some("hal.codex"));
         assert_eq!(providers.provider_id("anthropic.claude-v1:0"), None);
         assert_eq!(providers.provider_id("claude-haiku-5-5"), None);
@@ -313,7 +341,10 @@ mod tests {
             ("hal.codex".into(), "Codex".into()),
         ]);
         assert_eq!(providers.plugin_of("hal.codex:gpt-9"), Some(("hal.codex", "Codex")));
-        assert_eq!(providers.plugin_of("hal.claude:opus"), None);
+        assert_eq!(providers.plugin_of("hal.claude:opus"), Some((CLAUDE, "Claude Code")));
+        let opus = m("hal.claude:opus", "Opus 5.5", "");
+        assert_eq!(model_id(&opus, &providers), "hal.claude:claude-opus-5-5");
+        assert_eq!(selected_model_name(Some("claude-opus-5-5"), &[opus], &providers).1, "Opus 5.5");
         let gpt = m("hal.codex:gpt-9", "GPT 9.1", "");
         assert_eq!(model_id(&gpt, &providers), "hal.codex:gpt-9");
         assert_eq!(family_version(&gpt, &providers), None);
@@ -329,7 +360,8 @@ mod tests {
             m("default", "Default", "Use the default model (currently Opus 5.5) · Best"),
             m("opus", "Opus 5.5", ""),
         ];
-        assert_eq!(selected_model_name(None, &models, &none), (None, "Opus 5.5".into()));
+        assert_eq!(selected_model_name(None, &models, &none), (None, "Default".into()));
+        assert_eq!(selected_model_name(Some("default"), &models, &none).1, "Opus 5.5");
         assert_eq!(
             selected_model_name(Some("claude-opus-5-5[1m]"), &models, &none),
             (Some("claude-opus-5-5".into()), "Opus 5.5".into())

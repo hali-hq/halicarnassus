@@ -2,6 +2,7 @@
 //! reaches it through `crate::agent::AgentSession`.
 
 pub mod config_dir;
+pub mod integration;
 pub mod protocol;
 pub mod session;
 

@@ -1,9 +1,7 @@
 //! Settings (⌘,): a list of sections on the left and the picked one beside
 //! it. Sections come from plugins: any manifest can add one with
 //! `.settings(panel, title, icon)`, and its panel is mounted here. This
-//! plugin adds the Claude section itself (config folder, prompt cache, idle
-//! sessions): app settings no other plugin owns. Under Prompt cache it mounts
-//! `hal.idle-compact`'s panel, which is about Claude's cache too.
+//! plugin owns settings shared across providers.
 //!
 //! Sections can be grouped: a section joins another as one of its tabs by
 //! mounting itself there (`host::extend` with `hal_sdk::settings_subsection`).
@@ -26,21 +24,11 @@ use hal_sdk::{
     *,
 };
 
-const CLAUDE_DIR_INPUT: &str = "claude-config-dir";
 const SEARCH_INPUT: &str = "settings-search";
 const KEYBINDINGS: &str = "hal.settings/keybindings";
 /// Keys that move between a group's tabs (see `.key` in the manifest).
 const NEXT_TAB: &str = "next-tab";
 const PREVIOUS_TAB: &str = "previous-tab";
-/// Compacting idle threads before Claude's cache expires: its own plugin,
-/// whose panel the Claude section shows under Prompt cache.
-const IDLE_COMPACT: &str = "hal.idle-compact";
-/// The composer: its `models` panel, at the top of the Claude section, lists
-/// Claude's models to tick or untick for the picker.
-const COMPOSER: &str = "hal.composer";
-/// The Claude Code provider: its `usage` panel shows the subscription's
-/// remaining session and weekly allowance.
-const CLAUDE: &str = "hal.claude";
 /// Search results shown at most.
 const MAX_HITS: usize = 40;
 /// The idle-session slider's preset stops, in minutes (0: never, the last),
@@ -78,7 +66,7 @@ struct Hit {
 const ORDER: &[&str] = &[
     "hal.themes/themes",
     "hal.settings/providers",
-    "hal.settings/claude",
+    "hal.settings/sessions",
     "hal.composer/settings",
     "hal.terminal/settings",
     "hal.files/settings",
@@ -96,14 +84,6 @@ struct Settings {
     /// The Settings view that last took its `section` prop. A new view (it
     /// was opened again) takes it again, so "open at X" works every time.
     took_prop: Option<u64>,
-    /// What's typed in the Claude folder field.
-    claude_dir: String,
-    /// Why the last folder change was refused.
-    claude_dir_error: Option<String>,
-    /// Why the last prompt cache change wasn't saved.
-    cache_error: Option<String>,
-    /// Why turning Claude Code off was refused (the last provider on).
-    claude_off_error: Option<String>,
     /// Why the last idle-session change wasn't saved.
     idle_error: Option<String>,
     /// The idle-session slider is at "custom" though the timeout is a
@@ -112,8 +92,8 @@ struct Settings {
     /// What's typed in [`IDLE_INPUT`] since it was last filled in, if
     /// anything: applied on Enter or when it loses the keyboard.
     idle_typed: Option<String>,
-    /// The Claude section's view, to fill its fields in when it's new.
-    claude_view: Option<u64>,
+    /// The Sessions section's view, to fill its fields in when it's new.
+    sessions_view: Option<u64>,
     /// What's typed in the search box, and the highlighted result.
     query: String,
     selected: usize,
@@ -122,7 +102,7 @@ struct Settings {
     /// Settings → Keybindings.
     kb: keys::Keybindings,
 }
-persist!(Settings { section, claude_dir });
+persist!(Settings { section });
 
 impl Plugin for Settings {
     fn manifest(&self) -> Manifest {
@@ -130,30 +110,7 @@ impl Plugin for Settings {
             .description("Settings, with sections any plugin can add")
             .window("settings", "Settings", WindowSize::Dialog)
             .settings("providers", "Providers", "bot")
-            .settings("claude", "Claude", models::provider_icon(models::CLAUDE))
-            .setting("enabled", "Use Claude Code", "claude provider enable disable turn on off")
-            .setting(
-                "usage",
-                "Usage allowance",
-                "claude quota limit allowance remaining session week reset",
-            )
-            .setting(
-                "config-dir",
-                "Claude config folder",
-                "account login profile CLAUDE_CONFIG_DIR",
-            )
-            .setting("prompt-cache", "Prompt cache", "cost cache lifetime 1 hour 5 minutes ttl")
-            .setting(
-                "models",
-                "Models in the picker",
-                "hide show model list picker opus sonnet haiku fable",
-            )
-            // Drawn by hal.idle-compact's panel, mounted in this section.
-            .setting(
-                "compact",
-                "Compact before the cache expires",
-                "prompt cache expire expiry idle compact summary cost tokens",
-            )
+            .settings("sessions", "Sessions", "bot")
             .setting(
                 "idle-sessions",
                 "End idle sessions",
@@ -176,8 +133,7 @@ impl Plugin for Settings {
             // The tab keys and every shortcut, for search and Keybindings
             // (`keys_for`, `keybindings`).
             Interest::all(Topic::Keybindings),
-            // The Claude section's config folder, prompt cache and idle
-            // timeout (`claude_config`, `idle_session_minutes`).
+            // The idle session timeout.
             Interest::all(Topic::Settings),
         ]);
         // The presets, and the custom stop before them.
@@ -188,13 +144,6 @@ impl Plugin for Settings {
         if let Some(saved) = util::restore(previous) {
             *self = saved;
         }
-        host::extend(&[settings_subsection(
-            SETTINGS_PROVIDERS,
-            "claude",
-            "Claude",
-            models::provider_icon(models::CLAUDE),
-            0,
-        )]);
     }
 
     fn save_state(&self) -> Option<String> {
@@ -203,13 +152,13 @@ impl Plugin for Settings {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         match view.surface.as_str() {
-            "claude" => {
-                if self.claude_view != Some(view.id) {
+            "sessions" => {
+                if self.sessions_view != Some(view.id) {
                     // A new view: its field exists once it's drawn.
-                    self.claude_view = Some(view.id);
+                    self.sessions_view = Some(view.id);
                     host::set_timer(30, SYNC_IDLE);
                 }
-                self.claude_section(highlighted_setting(view).as_deref())
+                self.sessions_section(highlighted_setting(view).as_deref())
             }
             "keybindings" => self.kb.render(view),
             // Shown only while no provider has joined it.
@@ -223,15 +172,6 @@ impl Plugin for Settings {
             UiEvent::Action(a) => a,
             UiEvent::Command(c) if c == "open" => {
                 open_settings(None);
-                return;
-            }
-            UiEvent::InputChanged(state) if state.id == CLAUDE_DIR_INPUT => {
-                self.claude_dir = state.text;
-                self.claude_dir_error = None;
-                return;
-            }
-            UiEvent::InputSubmit(state) if state.id == CLAUDE_DIR_INPUT => {
-                self.use_typed_claude_dir();
                 return;
             }
             UiEvent::InputChanged(state) if state.id == IDLE_INPUT => {
@@ -317,10 +257,6 @@ impl Plugin for Settings {
                     self.pick(ix);
                 }
             }
-            "prompt-cache" => self.cache_error = host::set_prompt_cache_1h(arg == "1h").err(),
-            "claude-enabled" => {
-                self.claude_off_error = host::set_claude_enabled(arg == "on").err();
-            }
             IDLE_SLIDER => {
                 let Ok(stop) = arg.parse::<u32>() else { return };
                 if stop == IDLE_CUSTOM {
@@ -332,9 +268,6 @@ impl Plugin for Settings {
                     self.set_idle_minutes(minutes);
                 }
             }
-            // "claude-dir:<path>"; an empty path is the default.
-            "claude-dir" => self.set_claude_dir(arg),
-            "use-claude-dir" => self.use_typed_claude_dir(),
             _ => {}
         }
     }
@@ -369,6 +302,15 @@ impl Settings {
                 self.section = section;
                 // Opened at one of its settings (say, from a notification).
                 self.highlight = highlighted_setting(view);
+            }
+            // Restore links and saved tabs from before providers contributed their own sections.
+            if self.section == "hal.settings/claude" {
+                self.section = if self.highlight.as_deref() == Some("idle-sessions") {
+                    "hal.settings/sessions"
+                } else {
+                    "hal.claude/settings"
+                }
+                .into();
             }
             self.query.clear();
             host::set_timer(30, "focus-search");
@@ -616,135 +558,13 @@ impl Settings {
         host::set_input_text(SEARCH_INPUT, "");
     }
 
-    fn claude_section(&self, hl: Option<&str>) -> El {
-        let config = host::claude_config();
-        let mut choices = config.found.clone();
-        if !choices.contains(&config.default_dir) {
-            choices.insert(0, config.default_dir.clone());
-        }
-        let options = choices.into_iter().map(|dir| {
-            let is_default = dir == config.default_dir;
-            // The default is stored as "nothing chosen", so it keeps following
-            // the environment the app was started in.
-            choice(dir == config.current, action("claude-dir", if is_default { "" } else { &dir }))
-                .child(text(dir.clone()).flex_1().min_w_0().truncate().text_sm().mono())
-                .when(is_default, |d| d.child(text("default").text_xs().text_color("text-faint")))
-        });
-        let claude_on =
-            host::providers().iter().find(|p| p.id == "hal.claude").is_none_or(|p| p.enabled);
-        let one_hour = host::prompt_cache_1h();
+    fn sessions_section(&self, hl: Option<&str>) -> El {
         let idle = host::idle_session_minutes();
         let idle_at = idle_stop(idle, self.idle_custom);
-        div()
-            .size_full()
-            .scroll_y()
-            .p(18.)
-            .flex_col()
-            .gap(10.)
-            .child(settings_heading("Use Claude Code", hl == Some("enabled")))
-            .child(note(
-                "Run threads on Claude Code. Off, its models leave the picker and new threads \
-                 run on another provider. Threads already on Claude Code keep working.",
-            ))
-            .child(
-                div()
-                    .flex_row()
-                    .gap(6.)
-                    .child(
-                        choice(!claude_on, action("claude-enabled", "off"))
-                            .flex_1()
-                            .child(text("Off").text_sm()),
-                    )
-                    .child(
-                        choice(claude_on, action("claude-enabled", "on"))
-                            .flex_1()
-                            .child(text("On").text_sm()),
-                    ),
-            )
-            .when_some(self.claude_off_error.clone(), |d, err| {
-                d.child(text(err).text_xs().text_color("warning"))
-            })
-            .child(div().h(6.))
-            .when(loaded(CLAUDE) && claude_on, |d| {
-                let props =
-                    props(&[("config_dir", &config.current), ("setting", hl.unwrap_or_default())]);
-                let panel = Ref::panel(format!("{CLAUDE}/usage")).as_string();
-                d.child(mount(panel, "claude-usage", props).h_auto().flex_none()).child(div().h(6.))
-            })
-            // Then where a "new model" notification opens Settings (there's
-            // no scrolling to a setting).
-            .when(loaded(COMPOSER) && claude_on, |d| {
-                let props =
-                    props(&[("provider", "hal.claude"), ("setting", hl.unwrap_or_default())]);
-                let panel = Ref::panel(format!("{COMPOSER}/models")).as_string();
-                d.child(mount(panel, "models", props).h_auto().flex_none()).child(div().h(6.))
-            })
-            .child(settings_heading("Claude config folder", hl == Some("config-dir")))
-            .child(note(
-                "The folder Claude Code keeps its login, settings, skills and sessions in \
-                 (CLAUDE_CONFIG_DIR). Pick another to use a different account or setup. Threads \
-                 carry over: when one continues, its session is copied into the new folder. \
-                 Turns already running finish in the old one.",
-            ))
-            .child(div().flex_col().gap(6.).children(options))
-            .child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(8.)
-                    .child(
-                        div().flex_1().min_w_0().child(field(
-                            text_input(CLAUDE_DIR_INPUT, "Another folder, e.g. ~/.claude-work")
-                                .max_lines(1),
-                        )),
-                    )
-                    .child(
-                        primary_button("Use")
-                            .when(self.claude_dir.trim().is_empty(), |d| d.opacity(0.5))
-                            .on_click("use-claude-dir"),
-                    ),
-            )
-            .when_some(self.claude_dir_error.clone(), |d, err| {
-                d.child(text(err).text_xs().text_color("danger"))
-            })
-            .child(div().h(6.))
-            .child(settings_heading("Prompt cache", hl == Some("prompt-cache")))
-            .child(note(
-                "How long Claude keeps a conversation cached between messages. Coming back after \
-                 it expires means paying to write the whole conversation again. An hour costs a \
-                 little more per message (cache writes 2x input instead of 1.25x) but covers \
-                 breaks. Applies to sessions started after the change.",
-            ))
-            .child(
-                div()
-                    .flex_row()
-                    .gap(6.)
-                    .child(
-                        choice(one_hour, action("prompt-cache", "1h"))
-                            .flex_1()
-                            .child(text("1 hour").text_sm()),
-                    )
-                    .child(
-                        choice(!one_hour, action("prompt-cache", "5m"))
-                            .flex_1()
-                            .child(text("5 minutes").text_sm()),
-                    ),
-            )
-            .when_some(self.cache_error.clone(), |d, err| {
-                d.child(text(err).text_xs().text_color("danger"))
-            })
-            .when(loaded(IDLE_COMPACT), |d| {
-                let props = props(&[("setting", hl.unwrap_or_default())]);
-                let panel = Ref::panel(format!("{IDLE_COMPACT}/settings")).as_string();
-                // As tall as its content: a mount fills its box, which here
-                // is the whole scrolling column.
-                d.child(div().h(6.)).child(mount(panel, "idle-compact", props).h_auto().flex_none())
-            })
-            .child(div().h(6.))
+        div().size_full().scroll_y().p(18.).flex_col().gap(10.)
             .child(settings_heading("End idle sessions", hl == Some("idle-sessions")))
             .child(note(
-                "Every thread you've written in keeps its agent running (Claude Code, its MCP \
-                 servers). After this long with nothing running or waiting, the thread lets it \
+                "Every thread you've written in keeps its agent and its MCP servers running. After this long with nothing running or waiting, the thread lets it \
                  go; the next message starts it again and picks up the conversation, after a few \
                  seconds' wait. Threads with background tasks, crons or loops keep theirs.",
             ))
@@ -796,25 +616,6 @@ impl Settings {
                 // Still unapplied: try again on Enter.
                 self.idle_typed = Some(typed);
             }
-        }
-    }
-
-    /// The typed folder (empty does nothing; the default has its own row).
-    fn use_typed_claude_dir(&mut self) {
-        let dir = self.claude_dir.trim().to_owned();
-        if !dir.is_empty() {
-            self.set_claude_dir(&dir);
-        }
-    }
-
-    fn set_claude_dir(&mut self, dir: &str) {
-        match host::set_claude_config_dir(Some(dir)) {
-            Ok(()) => {
-                self.claude_dir_error = None;
-                self.claude_dir.clear();
-                host::set_input_text(CLAUDE_DIR_INPUT, "");
-            }
-            Err(err) => self.claude_dir_error = Some(err),
         }
     }
 }
@@ -995,29 +796,6 @@ fn fill_idle_input(minutes: u32) {
 fn parse_minutes(typed: &str) -> Option<u32> {
     let digits: String = typed.chars().filter(|c| !matches!(c, ' ' | ',' | '_')).collect();
     if digits.is_empty() { Some(0) } else { digits.parse().ok() }
-}
-
-/// Whether plugin `id` is running (a mount of a panel it doesn't have draws
-/// an error box).
-fn loaded(id: &str) -> bool {
-    host::plugins().iter().any(|p| p.id == id && p.state == PluginState::Loaded)
-}
-
-/// A selectable row: a check when picked. Add its label.
-fn choice(on: bool, act: String) -> El {
-    div()
-        .flex_row()
-        .items_center()
-        .gap(10.)
-        .px(10.)
-        .py(8.)
-        .rounded(8.)
-        .border_1()
-        .border_color(if on { "accent" } else { "border" })
-        .when(on, |d| d.bg("accent-soft"))
-        .hover(|s| s.bg("surface-hover"))
-        .on_click(act)
-        .child(icon("check").size(14.).text_color("accent").when(!on, |d| d.opacity(0.)))
 }
 
 fn note(body: &str) -> El {

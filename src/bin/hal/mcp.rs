@@ -1,6 +1,6 @@
 //! `hal mcp`: a stdio MCP server with one tool, `hal`, that every thread's
 //! Claude session gets (the app passes it with `--mcp-config`; see
-//! `skill::mcp_config`). The tool's input is the CLI's arguments as a list,
+//! `skill::hal_mcp_server`). The tool's input is the CLI's arguments as a list,
 //! `{"args": ["thread", "list"]}`, and each call goes to the app exactly as
 //! `hal thread list` would ([`crate::ask_as_tool`]): the reply's text is the
 //! tool's result, and a command that fails is a tool error.

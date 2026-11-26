@@ -1,10 +1,6 @@
-//! A thread's background work: the commands Claude ran with
-//! `run_in_background`, and its Monitors. (Subagents, background ones
-//! included, have their own section: `hal.agents`.) A section of the conversation's drawer (`extend` at
-//! [`DRAWER`]), with a summary in the conversation's header ("2 running").
-//!
-//! The host follows them from Claude Code's stream (`host::thread_tasks`);
-//! stopping one is Claude Code's own `stop_task` (`host::stop_task`).
+//! Background commands and monitors reported by the thread's provider.
+//! This section of the conversation drawer also supplies a running count
+//! to its header. Subagents appear in their own section.
 
 use hal_sdk::{
     interests::{Interest, Topic},

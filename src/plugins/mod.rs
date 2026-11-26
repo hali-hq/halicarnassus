@@ -220,14 +220,6 @@ pub fn init(cx: &mut App) {
     })
     .detach();
 
-    // Models and providers (`models`), and so every thread's model label.
-    cx.observe_global::<crate::thread::ModelCatalog>(|cx| {
-        use runtime::wit::hal::plugin::host::Topic;
-        let topics = interests::Topics::of(Topic::Models).with(Topic::Threads);
-        interests::bump(interests::Change::topics(topics), cx);
-    })
-    .detach();
-
     let state = app_state::get(cx);
     cx.observe(&state, |state, cx| {
         let changes = state.update(cx, |s, _| s.take_changes());
@@ -377,7 +369,7 @@ fn settle_threads(cx: &mut App) {
         let Some(thread) = state.read(cx).thread(&id, cx) else {
             continue;
         };
-        let signature = host_api::thread_signature(thread.read(cx), cx);
+        let signature = host_api::thread_signature(thread.read(cx));
         let before = cx.default_global::<ThreadSignatures>().known.insert(id.clone(), signature);
         if before != Some(signature) {
             // The catalog lists threads with their titles and status marks.

@@ -223,14 +223,14 @@ fn needs_input(thread: &str, item: u64, question: bool) {
     };
     let body = match (&tool, question) {
         (Some(tool), true) => {
-            first_question(&tool.input).unwrap_or_else(|| "Claude has a question.".into())
+            first_question(&tool.input).unwrap_or_else(|| "The agent has a question.".into())
         }
-        (_, true) => "Claude has a question.".into(),
+        (_, true) => "The agent has a question.".into(),
         (Some(tool), false) if !tool.summary.is_empty() => {
             format!("Allow {}: {}?", tool.name, tool.summary)
         }
         (Some(tool), false) => format!("Allow {}?", tool.name),
-        (None, false) => "Claude asks to use a tool.".into(),
+        (None, false) => "The agent asks to use a tool.".into(),
     };
     send(&NotificationSpec {
         key: needs_input_key(thread),

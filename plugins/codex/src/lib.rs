@@ -85,6 +85,8 @@ struct Sess {
     next_id: u64,
     /// The Codex thread, once started.
     thread: Option<String>,
+    /// The completed turn a text-only sample can use.
+    last_turn: Option<String>,
     /// The running turn: `Some("")` while `turn/start` hasn't answered.
     turn: Option<String>,
     cwd: String,
@@ -118,6 +120,7 @@ persist!(Sess {
     offset,
     next_id,
     thread,
+    last_turn,
     turn,
     cwd,
     mode,
@@ -225,6 +228,16 @@ fn emit(session: &str, events: &[Event]) {
     }
 }
 
+fn sample_text(message: &Value) -> Result<String, String> {
+    if let Some(error) = message.get("error").and_then(|e| str_field(e, "message")) {
+        return Err(error);
+    }
+    message
+        .get("result")
+        .and_then(|r| str_field(r, "text"))
+        .ok_or_else(|| "Codex returned no assistant text.".to_owned())
+}
+
 fn provide(
     available: bool,
     note: &str,
@@ -233,6 +246,15 @@ fn provide(
     installed: Option<bool>,
 ) {
     let info = ProviderInfo {
+        utility: Some(agent::Utility::AfterTurn),
+        fast_model: models
+            .iter()
+            .find(|m| {
+                m.value.contains("mini")
+                    || m.value.contains("spark")
+                    || m.description.to_ascii_lowercase().starts_with("fast")
+            })
+            .map(|m| m.value.clone()),
         name: "Codex".into(),
         available,
         note: note.into(),
@@ -547,6 +569,23 @@ impl Codex {
     }
 
     fn stop(&mut self, id: &str) {
+        if id.starts_with("utility-") {
+            // The host dropped a timed-out sample. The source session keeps running.
+            if let Some((source, request_id)) = self.sessions.iter().find_map(|(source, s)| {
+                let key = s.pending.iter().find(|(_, p)| p.as_str() == id)?.0;
+                Some((source.clone(), Value::parse(key)?))
+            }) {
+                if let Err(error) = self.request(
+                    &source,
+                    "cancel-sample",
+                    "thread/sample/cancel",
+                    object([("requestId", request_id)]),
+                ) {
+                    host::log(&format!("[codex] cancelling sample for {source}: {error}"));
+                }
+            }
+            return;
+        }
         process::kill(id);
         if !process::is_running(id) {
             process::forget(id);
@@ -603,6 +642,11 @@ impl Codex {
         let Some(purpose) = sess.pending.remove(&key) else {
             return Vec::new();
         };
+        if purpose.starts_with("utility-") {
+            let text = sample_text(message);
+            hal_sdk::utility::finish(&purpose, text);
+            return Vec::new();
+        }
         let steered = sess.steering.remove(&key);
         if let Some(error) = message.get("error") {
             let error = str_field(error, "message").unwrap_or_else(|| error.to_string());
@@ -820,6 +864,7 @@ impl Codex {
                 self.flush(id);
             }
             "turn/completed" => {
+                sess.last_turn = params.get("turn").and_then(|turn| str_field(turn, "id"));
                 if let Some(thread) = &sess.thread {
                     self.drawer.finished(thread);
                 }
@@ -1254,6 +1299,34 @@ impl Plugin for Codex {
         args: Vec<String>,
         _caller: &Caller,
     ) -> Result<String, String> {
+        if method == "agent.utility" {
+            let request = hal_sdk::utility::Request::parse(&args)?;
+            if !self.enabled {
+                return Err("Codex is off.".into());
+            }
+            let source = request.source.ok_or("Codex needs a completed turn to sample.")?;
+            let session =
+                self.sessions.get(source).ok_or("The source session is no longer running.")?;
+            let thread = session.thread.as_deref().ok_or("The source session has no thread.")?;
+            let turn =
+                session.last_turn.as_deref().ok_or("The source thread has no completed turn.")?;
+            let params = object([
+                ("threadId", string(thread)),
+                ("expectedTurnId", string(turn)),
+                ("model", string(request.model)),
+                ("disableMcp", Value::Bool(true)),
+                (
+                    "prompt",
+                    string(&format!(
+                        "{}\n\n<message>\n{}\n</message>",
+                        request.instructions, request.input
+                    )),
+                ),
+            ]);
+            self.request(source, request.session, "thread/sample", params)?;
+            self.save();
+            return Ok(String::new());
+        }
         match Request::parse(method, &args) {
             Some(Ok(Request::Start { session, config })) => self.start(&session, &config)?,
             Some(Ok(Request::Command { session, command })) => self.command(&session, command)?,
@@ -1480,6 +1553,18 @@ export_plugin!(Codex, worker: recorded::Recorded);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_native_sample_returns_text_only() {
+        let reply = |text| object([("result", object([("text", text)]))]);
+        assert_eq!(sample_text(&reply(string("Sidebar layout"))).unwrap(), "Sidebar layout");
+        assert!(sample_text(&reply(Value::Null)).is_err(), "a tool attempt has no text");
+        assert_eq!(
+            sample_text(&object([("error", object([("message", string("Cancelled"))]))]))
+                .unwrap_err(),
+            "Cancelled"
+        );
+    }
 
     fn sess(thread: Option<&str>, turn: Option<&str>, queued: usize) -> Sess {
         Sess {

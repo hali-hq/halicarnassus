@@ -1522,12 +1522,9 @@ interface types {
         effort-levels: list<string>,
     }
 
-    /// An agent provider: something threads can run on. Claude Code, and
-    /// every plugin with the `agent-provider` capability that said what it
-    /// offers (`agent-provide`).
+    /// A plugin with the `agent-provider` capability that has published its catalog.
     record provider-info {
-        /// The plugin's id (`hal.claude` for Claude Code). Its models' values
-        /// in `models` are `<id>:<model>`, except Claude Code's.
+        /// The plugin id that qualifies its models as `<id>:<model>`.
         id: string,
         name: string,
         /// Its agent CLI is installed and ready.
@@ -2014,13 +2011,14 @@ interface host {
     /// added or updated); cheap to call. Call `token-usage` only when this
     /// changes. 0 for a thread that isn't there.
     token-usage-revision: func(thread: string) -> u64;
-    /// Every provider's models: Claude Code's, then each provider plugin's
-    /// with values qualified as `<provider>:<model>`. Picking one for a new
+    /// Models offered by enabled providers, qualified as `<provider>:<model>`. Picking one for a new
     /// thread makes it run on that provider; a thread that has started keeps
     /// its provider.
     models: func() -> list<model-info>;
-    /// Claude Code first, then the provider plugins.
+    /// Providers that have published a catalog, including those switched off.
     providers: func() -> list<provider-info>;
+    /// Qualified model for quick questions and background work, when offered.
+    provider-fast-model: func(provider: string) -> option<string>;
     /// Turn Claude Code on or off as a provider: off, its models leave
     /// `models` and new threads run on another provider (threads already on
     /// it keep working). Turning it off fails while no other provider is on.
@@ -2035,6 +2033,11 @@ interface host {
     /// The slash commands that are skills (user, project, plugin and bundled
     /// ones), in the CLI's order. Claude Code runs a skill as `/name`.
     skills: func(cwd: string) -> list<slash-command>;
+    /// Commands or skills of the provider running this thread, in its project.
+    thread-commands: func(thread: string, skills: bool) -> list<slash-command>;
+    /// Publish this provider's project-local completions. The host calls the
+    /// optional provider.probe-project method with cwd when first requested.
+    agent-project-commands: func(cwd: string, commands: list<slash-command>, skills: list<string>) -> result<_, string>;
     /// Fuzzy file search in a project (respects .gitignore). Relative paths.
     search-files: func(cwd: string, query: string, limit: u32) -> list<string>;
     /// Unix seconds.
@@ -2091,11 +2094,7 @@ interface host {
     open-folder: func();
     /// Start a thread in a new git worktree called `name` of the repository
     /// `cwd` is in, and make it the active thread. The worktree goes in
-    /// `<main checkout>/.claude/worktrees/<name>`. Claude Code makes it as
-    /// its session starts, on branch `worktree-<name>` from the main
-    /// checkout's HEAD; the thread's `cwd` stays the main checkout and
-    /// `thread-location` follows the session into the worktree. A thread
-    /// another agent runs moves into it instead, made by git in the
+    /// `<main checkout>/.hal/worktrees/<name>`. Hal creates the checkout in the
     /// background on branch `name` (or the existing branch of that name);
     /// if git fails, the thread says why. The thread joins the main
     /// checkout's project and shows at once. `prompt`, unless empty, is its
@@ -2104,17 +2103,15 @@ interface host {
     /// a branch, or the folder exists.
     new-worktree-thread: func(cwd: string, name: string, prompt: string) -> result<string, string>;
     /// Before a thread's first message: have it work in a new git worktree
-    /// of its repository, at `<main checkout>/.claude/worktrees/<name>` on a
+    /// of its repository, at `<main checkout>/.hal/worktrees/<name>` on a
     /// new branch from the main checkout's HEAD. `text` is the message about to
     /// be sent: the thread's title is made from it first (by a small model,
     /// a few seconds), and the worktree named after the title, made clear of
     /// existing branches and folders; if no title comes soon, after the first
     /// few words of `text`. Messages sent meanwhile wait (queued in
-    /// `outbox`). Then, as for `new-worktree-thread`, Claude Code makes the
-    /// worktree as its session starts (the thread's `cwd` stays put), or
-    /// for another agent git makes it in the background and the thread
-    /// moves into it once it's done. Returns the folder the worktree goes in
-    /// (`<main checkout>/.claude/worktrees`). Errors if the thread has
+    /// `outbox`). The thread moves into the worktree once git is done.
+    /// Returns the folder the worktree goes in
+    /// (`<main checkout>/.hal/worktrees`). Errors if the thread has
     /// started already or isn't in a git repository. Needs the "threads"
     /// capability.
     move-to-new-worktree: func(thread: string, text: string) -> result<string, string>;
@@ -2609,6 +2606,9 @@ interface host {
 
     // ---- Settings ---------------------------------------------------------------
     claude-config: func() -> claude-config-info;
+    /// Compatibility for hal.claude. The old enable switch and validated config
+    /// folder (for resuming sessions across a config change), without discovery.
+    legacy-claude-settings: func() -> tuple<bool, option<string>>;
     /// Choose the Claude config folder (none or "": the default; `~` is
     /// expanded). It must exist. Threads keep working: a thread's session is
     /// copied into the new folder when it next resumes. Running turns finish
@@ -2630,6 +2630,11 @@ interface host {
     idle-session-minutes: func() -> u32;
     /// Change it (0 turns it off). Checked once a minute.
     set-idle-session-minutes: func(minutes: u32) -> result<_, string>;
+    /// Saved mini-agent model choice and the model available for this provider.
+    /// An absent choice means the provider's fast model. Background jobs use this too.
+    mini-agent-model: func(provider: option<string>) -> tuple<option<string>, option<string>>;
+    /// Save the model choice shared by the mini-agent and background jobs.
+    set-mini-agent-model: func(choice: option<string>) -> result<_, string>;
     /// What new threads start with.
     new-thread-defaults: func() -> thread-defaults;
     /// Change what new threads start with. Threads already open keep theirs.

@@ -241,7 +241,7 @@ hal: drive the running Halicarnassus app.
   hal update install                download the newer release, put it in place of this copy
                                     and restart in place
   hal update channel <production|off>  follow the latest release, or don't look
-  hal thread …                      start Claude threads, message them, read them (`hal thread`)
+  hal thread …                      start threads, message them, read them (`hal thread`)
   hal call <plugin> <method> [args…]  run a plugin's own command (e.g. `hal call tasks help`)
   hal status [id]                   plugins: state, source, which build (when, git commit, worktree), errors
   hal panels                        layouts, panels, and the kinds of reference plugins show
@@ -288,7 +288,7 @@ hal: drive the running Halicarnassus app.
   hal mouse drag <x1> <y1> <x2> <y2>  press, move there with the button held, release
   hal mouse down|up|move <x> <y>    one pointer event (move --pressed: with the button held)
   hal mouse scroll <x> <y> <dy>     scroll what's at x,y by dy points (positive: up, toward the start)
-  hal merge <id>                    merge a pending update to a customized built-in, in a new Claude thread
+  hal merge <id>                    merge a pending update to a customized built-in, in a new thread
   hal reset <id>                    drop your copy of a built-in (moved to a backup folder)
   hal processes [id]                processes plugins have started (all, or one plugin's)
   hal log [id] [-n <lines>]         the app's log: what it said about builds, loads, crashes and
@@ -664,7 +664,7 @@ async fn run(
         }
         (Some("merge"), Some(id)) => cx.update(|cx| match manager::merge_update(id, cx) {
             Ok(dir) => ok(format!(
-                "Merged the new version into {} (conflict markers included) and opened a Claude thread to finish it.",
+                "Merged the new version into {} (conflict markers included) and opened a thread to finish it.",
                 dir.display()
             )),
             Err(err) => fail(err),
@@ -1164,7 +1164,7 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
                 line.push_str(&format!("\n    error: {}", err.lines().next().unwrap_or_default()));
             }
             if p.update.is_some() {
-                line.push_str("\n    update pending: a newer built-in needs merging (Plugins panel → Merge with Claude)");
+                line.push_str("\n    update pending: a newer built-in needs merging (Plugins panel → Merge with agent)");
             }
             out.push(line);
         }

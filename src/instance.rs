@@ -244,7 +244,7 @@ fn host_summary(commit: &str, dirty: bool, changed: &[&str]) -> String {
 pub fn prompt() -> String {
     let app = app_path();
     format!(
-        "You are running inside Halicarnassus {VERSION} ({}), a desktop app for Claude Code: this \
+        "You are running inside Halicarnassus {VERSION} ({}), a desktop app for coding agents: this \
          instance runs from {} ({}), with its data in {}. Run `hal` commands (`whoami` for \
          details) with the `hal` tool (`mcp__hal__hal` in Claude Code; load it with ToolSearch \
          first), not through a shell: the app shows its calls as tidy rows. The CLI `{}` is only \
@@ -285,7 +285,7 @@ pub fn drawing_note(cx: &gpui::App) -> Option<String> {
     ))
 }
 
-/// Environment for each thread's Claude Code process (and so its tools).
+/// Environment for each thread's agent process (and so its tools).
 pub fn env() -> Vec<(String, String)> {
     vec![
         ("HAL_SOCKET".into(), cli::socket_path().display().to_string()),

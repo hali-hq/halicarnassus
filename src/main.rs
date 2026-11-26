@@ -1,6 +1,6 @@
-//! Halicarnassus — a native desktop harness for Claude Code, built on GPUI.
+//! Halicarnassus — a native desktop harness for coding agents, built on GPUI.
 //!
-//! The native side is the engine (Claude Code sessions, threads,
+//! The native side is the engine (agent sessions, threads,
 //! persistence) and a few UI primitives. Everything in the window — layouts,
 //! sidebar, conversation, composer — is a WebAssembly plugin (see `plugins`).
 
@@ -46,6 +46,29 @@ use gpui_platform::application;
 
 use ui::icons::Assets;
 
+/// When launched from Finder/Dock we inherit launchd's bare PATH, which means
+/// providers and their tools may be missing. Borrow the login shell's PATH.
+fn inherit_login_shell_path() {
+    use std::process::{Command, Stdio};
+
+    if std::env::var_os("TERM").is_some() {
+        return; // Started from a terminal; environment is already right.
+    }
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    if let Ok(output) = Command::new(shell)
+        .args(["-l", "-c", "printf %s \"$PATH\""])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        && output.status.success()
+        && let Ok(path) = String::from_utf8(output.stdout)
+        && !path.trim().is_empty()
+    {
+        // SAFETY: called once at startup before any other threads exist.
+        unsafe { std::env::set_var("PATH", path.trim()) };
+    }
+}
+
 fn main() {
     // First: it unsets an environment variable, which needs a single thread.
     handoff::take_from_env();
@@ -55,6 +78,10 @@ fn main() {
     refuse_if_data_folder_in_use();
     let migrate_only = std::env::var_os("HAL_DATA_DIR").is_some()
         && std::env::args().nth(1).as_deref() == Some("--migrate-conversations");
+    if !migrate_only && !handoff::restarted() {
+        // Before database initialization or GPUI can start worker threads.
+        inherit_login_shell_path();
+    }
     let index = match store::database::initialize(&store::data_dir()) {
         Ok(index) => index,
         Err(error) => {
@@ -72,7 +99,6 @@ fn main() {
     // After a restart in place the environment is already right (and asking a
     // login shell can take a second, which the user would see as a blank gap).
     if !handoff::restarted() {
-        claude::session::inherit_login_shell_path();
         // Sessions an earlier run left running (it crashed or was killed):
         // end them before any thread resumes one. After a restart in place
         // they're ours, handed over.
@@ -92,18 +118,11 @@ fn main() {
         let state = cx.new(|cx| app_state::AppState::new(explicit, index, cx));
         handoff::mark("threads loaded");
         cx.set_global(app_state::AppStateHandle(state.clone()));
-        // The model picker works at once: the list saved last time, then a
-        // fresh one from a probe of the project in front (no API call).
-        thread::ModelCatalog::load_saved(cx);
         let front = state.read(cx).active.as_ref().map(|t| t.read(cx).cwd.clone());
         if let Some(path) =
             front.or_else(|| state.read(cx).projects.first().map(|p| p.path.clone()))
         {
             project::ensure(&path, cx);
-        } else if cx.try_global::<thread::ModelCatalog>().is_none() {
-            // No project and no saved list (a first run): ask in the data
-            // folder, so onboarding can list Claude Code's models.
-            thread::ModelCatalog::probe(store::data_dir(), cx);
         }
         agent::plugins::init(cx);
         plugins::init(cx);

@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use super::runtime::wit::hal::plugin::host::Topic;
 use gpui::{App, BorrowAppContext as _, ClipboardItem, Global, KeyBinding, Keystroke};
 
 use super::{
@@ -1365,6 +1366,12 @@ pub fn call_method(
     cx: &mut App,
 ) -> Result<String, String> {
     let id = resolve_id(name, cx)?;
+    // Background requests use the provider and working directory resolved by the host.
+    if matches!(method, "agent.utility" | "provider.probe-project" | "provider.config-changed")
+        && crate::agent::plugins::ready(&id, cx)
+    {
+        return Err(format!("{method} is an internal agent provider method."));
+    }
     if let Some(entry) =
         cx.global::<PluginRegistry>().entries.iter().find(|e| e.id() == Some(id.as_str()))
         && !entry.serves(Path::new(&caller.cwd))
@@ -1687,11 +1694,11 @@ fn claude_config_changed(cx: &mut App) {
     for thread in threads {
         thread.update(cx, |t, _| t.claude_config_changed());
     }
-    crate::project::forget_probes(cx);
-    let active_cwd = state.read(cx).active.as_ref().map(|t| t.read(cx).cwd.clone());
-    if let Some(cwd) = active_cwd {
-        crate::project::ensure(&cwd, cx);
-    }
+    crate::project::forget_probes(crate::agent::CLAUDE, cx);
+    let caller = t::Caller { thread: None, cwd: String::new() };
+    let _ = call(crate::agent::CLAUDE, cx, |p, s| {
+        p.call_call(s, "provider.config-changed", &[], &caller)
+    });
     cx.refresh_windows();
 }
 
@@ -1750,6 +1757,8 @@ fn reach(effect: &Effect) -> Reach {
         // a new epoch it rendered Files again, which asked again, ~30
         // times a second for as long as a Files pane was open.
         | Effect::EnsureProject(_)
+        | Effect::ProbeCommands(_, _)
+        | Effect::ProjectCommands(..)
         // Read when a drag starts, never drawn: a layout sets its cards
         // as panes resize, every frame of a window resize.
         | Effect::DragCards(_)
@@ -1805,6 +1814,7 @@ fn reach(effect: &Effect) -> Reach {
         // `recent::visit` tells those who care.
         | Effect::Visit(_) => Reach::Own,
         Effect::Changed(topics) => Reach::Topics(*topics),
+        Effect::ProvidersChanged { .. } => Reach::Topics(Topics::of(Topic::Models)),
         // No `_` arm: a new effect must be placed in one of these by hand.
         Effect::ActivateNotification(..)
         | Effect::AnswerPermission { .. }
@@ -1843,7 +1853,6 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::OpenBlocking(..)
         | Effect::OpenInTab(..)
         | Effect::OpenModal(..)
-        | Effect::ProvidersChanged
         | Effect::QueueMessage { .. }
         | Effect::ReloadPlugin(..)
         | Effect::RemoveToolchain
@@ -1917,6 +1926,16 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             continue;
         }
         match effect {
+            Effect::ProbeCommands(path, id) => crate::project::probe_commands(path, id, cx),
+            Effect::ProjectCommands(path, reported_generation, commands, skills) => {
+                if reported_generation == generation(plugin_id, cx)
+                    && crate::agent::plugins::available(plugin_id, cx)
+                    && crate::project::reported_commands(&path, plugin_id, commands, skills, cx)
+                {
+                    change.topics = change.topics.with(Topic::Models);
+                    change.plugin = Some(plugin_id.to_owned());
+                }
+            }
             Effect::EnsureProject(path) => crate::project::ensure(&path, cx),
             Effect::Watch(path, on) => super::fs::set_watch(plugin_id, path, on, cx),
             // A plugin goes to a thread when the user does (a sidebar row, a
@@ -2290,7 +2309,12 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 bump_epoch(cx);
             }
             Effect::ClaudeConfigChanged => claude_config_changed(cx),
-            Effect::ProvidersChanged | Effect::ImportsChanged => bump_epoch(cx),
+            Effect::ProvidersChanged { readiness_changed } => {
+                if readiness_changed {
+                    crate::project::forget_probes(plugin_id, cx);
+                }
+            }
+            Effect::ImportsChanged => bump_epoch(cx),
             Effect::ImportRefresh => crate::import::refresh(cx),
             Effect::ImportLoad(plugin, id) => crate::import::load(&plugin, &id, cx),
             Effect::ImportCreate(id, conversation) => {

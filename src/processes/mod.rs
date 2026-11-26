@@ -27,6 +27,7 @@ pub(crate) mod ring;
 
 use std::{
     collections::{HashMap, HashSet},
+    os::fd::RawFd,
     rc::Rc,
     sync::{Mutex, OnceLock},
     time::Duration,
@@ -43,6 +44,28 @@ use crate::plugins::{
     registry as plugins,
     runtime::{HostState, t},
 };
+
+/// Set or clear close-on-exec on a descriptor.
+pub fn set_cloexec(fd: RawFd, on: bool) {
+    // SAFETY: F_GETFD takes only the descriptor and command.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags >= 0 {
+        let flags = if on { flags | libc::FD_CLOEXEC } else { flags & !libc::FD_CLOEXEC };
+        // SAFETY: F_SETFD takes the descriptor and an integer flag mask.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, flags) };
+    }
+}
+
+/// Whether `fd` has something to read (or hit EOF/error) within `timeout_ms`.
+pub fn readable(fd: RawFd, timeout_ms: i32) -> std::io::Result<bool> {
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd.
+    match unsafe { libc::poll(&mut pfd, 1, timeout_ms) } {
+        -1 => Err(std::io::Error::last_os_error()),
+        0 => Ok(false),
+        _ => Ok(true),
+    }
+}
 
 /// The app's registry. Its notifier forwards to the pump [`init`] starts.
 pub fn global() -> &'static Registry {
