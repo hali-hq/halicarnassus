@@ -1165,6 +1165,18 @@ pub fn claimed_link(reference: &str, cx: &App) -> Option<String> {
         .filter(|r| resolve_reference(r, cx).is_ok())
 }
 
+/// Let Preview handle media links. A disabled or older Preview leaves
+/// the normal file viewer available.
+pub fn open_file_link(path: String, cx: &mut App) {
+    let args = [path];
+    if call_method("hal.preview", "preview-link", &args, &host_caller(), cx).as_deref()
+        != Ok("shown")
+    {
+        let [path] = args;
+        open_in_tab(format!("file:{path}"), "hal", cx);
+    }
+}
+
 /// A markdown link to a `thread:`, `file:` or web reference was clicked: show it.
 /// A thread goes where `open` puts it; a file opens beside the pane last
 /// used, unless it's on screen already, so the transcript stays in view.

@@ -8,7 +8,7 @@
 
 mod table;
 
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 
 pub use table::TableSort;
 use table::{Align, Table};
@@ -347,8 +347,8 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
                     let start = inline.as_ref().map_or(0, |i| i.text.len());
                     style.link = true;
                     style.reference = chip(&dest_url);
-                    let title = if local_file_link(&dest_url) {
-                        let action = format!("Open in a Hali tab · {dest_url}");
+                    let title = if let Some(path) = local_file_link(&dest_url) {
+                        let action = format!("Open in Hali · {path}");
                         if title.trim().is_empty() {
                             action
                         } else {
@@ -653,7 +653,7 @@ fn render_block(block: &Block, ctx: &mut Ctx<'_>) -> AnyElement {
 }
 
 /// A link to something the app shows in a pane, `thread:<id>` or
-/// `file:/absolute/path` (not a `file://` URL, which still opens outside):
+/// `file:/absolute/path`:
 /// clicking it opens it in the app.
 fn app_reference(url: &str) -> Option<&str> {
     let thread = url.strip_prefix("thread:").is_some_and(|id| !id.is_empty());
@@ -661,15 +661,22 @@ fn app_reference(url: &str) -> Option<&str> {
     (thread || file).then_some(url)
 }
 
-/// An absolute filesystem destination in Markdown. A double slash introduces
-/// a network reference rather than a local path.
-fn local_file_link(url: &str) -> bool {
-    url.starts_with('/') && !url.starts_with("//")
+/// A literal absolute path or local file URL. Only URLs encode characters
+/// and carry query strings and fragments separately from their paths.
+fn local_file_link(url: &str) -> Option<Cow<'_, str>> {
+    if url.starts_with('/') && !url.starts_with("//") {
+        return Some(Cow::Borrowed(url));
+    }
+    if !url.get(..7)?.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let path = url::Url::parse(url).ok()?.to_file_path().ok()?;
+    Some(Cow::Owned(path.into_os_string().into_string().ok()?))
 }
 
 /// A link the app opens without help: one of its references, or a web page.
 pub fn opens_itself(url: &str) -> bool {
-    local_file_link(url) || app_reference(url).is_some() || is_web(url)
+    local_file_link(url).is_some() || app_reference(url).is_some() || is_web(url)
 }
 
 /// Open a link someone clicked: an app reference in the app, a web page in
@@ -677,8 +684,8 @@ pub fn opens_itself(url: &str) -> bool {
 /// browser), anything else with `on_link`, or outside the app without one.
 pub fn follow_link(url: &str, on_link: Option<&LinkHandler>, window: &mut Window, cx: &mut App) {
     let plain = !(window.modifiers().platform || window.modifiers().alt);
-    if local_file_link(url) {
-        crate::plugins::registry::open_in_tab(format!("file:{url}"), "hal", cx);
+    if let Some(path) = local_file_link(url) {
+        crate::plugins::registry::open_file_link(path.into_owned(), cx);
     } else if app_reference(url).is_some() {
         crate::plugins::registry::open_link(url, cx)
     } else if routed(url) {
@@ -938,18 +945,28 @@ mod tests {
                 routed_links,
             );
             let Block::Paragraph(p) = &blocks[0] else { panic!() };
-            assert_eq!(p.links[0].title, "Open in a Hali tab · /tmp/report.log");
-            assert_eq!(
-                p.links[1].title,
-                "Build notes — Open in a Hali tab · /tmp/file with spaces.md"
-            );
+            assert_eq!(p.links[0].title, "Open in Hali · /tmp/report.log");
+            assert_eq!(p.links[1].title, "Build notes — Open in Hali · /tmp/file with spaces.md");
             for link in &p.links {
-                assert!(local_file_link(&link.url));
+                assert!(local_file_link(&link.url).is_some());
                 assert!(opens_itself(&link.url));
                 assert!(!routed(&link.url));
             }
         }
-        assert!(!local_file_link("//example.com/report.log"));
+        assert!(local_file_link("//example.com/report.log").is_none());
+    }
+
+    #[test]
+    fn local_file_urls_resolve_before_routing() {
+        for (url, path) in [
+            ("file:///tmp/compare-dark.png", "/tmp/compare-dark.png"),
+            ("file://localhost/tmp/a%20b%23c.rs#L143-L185", "/tmp/a b#c.rs"),
+            ("/tmp/a%20b#c.rs", "/tmp/a%20b#c.rs"),
+        ] {
+            assert_eq!(local_file_link(url).as_deref(), Some(path));
+            assert!(!routed(url));
+        }
+        assert!(routed("file://server/share/a.rs"));
     }
 
     #[test]
@@ -1121,6 +1138,6 @@ mod tests {
         assert!(opens_itself("file:/etc/hosts"));
         assert!(opens_itself("https://example.com"));
         assert!(!opens_itself("node:A"));
-        assert!(!opens_itself("file:///etc/hosts"));
+        assert!(opens_itself("file:///etc/hosts"));
     }
 }

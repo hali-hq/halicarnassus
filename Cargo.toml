@@ -51,6 +51,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 turso_parser = "=0.9.0-pre.6"
 turso = { version = "=0.9.0-pre.6", default-features = false, features = ["pure-rust-crypto"] }
+url = "2"
 unicode-segmentation = "1"
 # Display columns, for soft-wrapping wide characters in file views.
 unicode-width = "0.2"
