@@ -1,0 +1,18 @@
+{
+  "comments": [
+    {
+      "at": 1795706180,
+      "by": "Paulius Imbrasas",
+      "text": "Merged 9b67abb into main. Settings and the composer share theme-tinted provider icons. Verified all four tabs and switching the composer from Claude to Codex.",
+      "thread": "Pick up task T-e0c9"
+    }
+  ],
+  "created": 1795701365,
+  "description": "Update settings/providers to use the providers’ real icons. Update the composer stars icon to match the selected provider so it is easy to tell at a glance which provider is in use.",
+  "id": "T-e0c9",
+  "labels": [],
+  "priority": 0,
+  "status": "done",
+  "title": "[UX] Use provider icons in settings and composer",
+  "updated": 1795706180
+}

@@ -13,6 +13,17 @@ use crate::{ModelInfo, ThreadInfo, host};
 /// Claude Code's provider id. Its models' values aren't qualified.
 pub const CLAUDE: &str = "hal.claude";
 
+/// The theme-tinted icon for a provider in Settings and the composer.
+pub fn provider_icon(id: &str) -> &'static str {
+    match id {
+        CLAUDE => "claude",
+        "hal.codex" => "codex",
+        "hal.antigravity" => "antigravity",
+        "hal.local" => "cpu",
+        _ => "bot",
+    }
+}
+
 /// The provider plugins (everyone but Claude Code), whose models' values in
 /// `host::models` are `<plugin-id>:<model>`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

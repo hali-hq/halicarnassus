@@ -971,7 +971,7 @@ impl Plugin for Codex {
             .capability("agent-provider")
             .capability("process")
             // Its section is a tab in Settings › Providers (see `init`).
-            .settings(SETTINGS, "Codex", "terminal")
+            .settings(SETTINGS, "Codex", models::provider_icon(ID))
             .setting(
                 "enabled",
                 "Use Codex",
@@ -992,7 +992,13 @@ impl Plugin for Codex {
         // hears about its own processes whatever it lists.
         interests::subscribe(&[]);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
-        host::extend(&[settings_subsection(SETTINGS_PROVIDERS, SETTINGS, "Codex", "terminal", 1)]);
+        host::extend(&[settings_subsection(
+            SETTINGS_PROVIDERS,
+            SETTINGS,
+            "Codex",
+            models::provider_icon(ID),
+            1,
+        )]);
         self.stop_quota();
         self.enabled = host::kv_get(ENABLED_KEY).is_some_and(|v| v == "on");
         if self.enabled {
