@@ -568,9 +568,27 @@ mod tests {
         assert!(!branch_matches("/src/unprobed", &unknown_loc, &repos, "acme/app", "fix-ci"));
 
         let projects = vec![
-            Project { path: "/src".into(), name: "src".into(), threads: vec![] },
-            Project { path: "/src/other".into(), name: "other".into(), threads: vec![] },
-            Project { path: "/src/app".into(), name: "app".into(), threads: vec![] },
+            Project {
+                path: "/src".into(),
+                name: "src".into(),
+                threads: vec![],
+                icon: None,
+                icon_picked: false,
+            },
+            Project {
+                path: "/src/other".into(),
+                name: "other".into(),
+                threads: vec![],
+                icon: None,
+                icon_picked: false,
+            },
+            Project {
+                path: "/src/app".into(),
+                name: "app".into(),
+                threads: vec![],
+                icon: None,
+                icon_picked: false,
+            },
         ];
         // Parent folder `/src` must not falsely match `/src/app`.
         assert_eq!(
@@ -582,8 +600,20 @@ mod tests {
         // Multiple checkouts of the same repo return None so the picker is shown.
         repos.insert("/src/app-2".into(), "acme/app".into());
         let two = vec![
-            Project { path: "/src/app".into(), name: "app".into(), threads: vec![] },
-            Project { path: "/src/app-2".into(), name: "app-2".into(), threads: vec![] },
+            Project {
+                path: "/src/app".into(),
+                name: "app".into(),
+                threads: vec![],
+                icon: None,
+                icon_picked: false,
+            },
+            Project {
+                path: "/src/app-2".into(),
+                name: "app-2".into(),
+                threads: vec![],
+                icon: None,
+                icon_picked: false,
+            },
         ];
         assert!(matching_project(&two, &repos, "acme/app").is_none());
         assert_eq!(matching_projects(&two, &repos, "acme/app").len(), 2);

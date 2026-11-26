@@ -1832,6 +1832,7 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::MoveThread(..)
         | Effect::MoveThreadToFolder(..)
         | Effect::RemoveProject(..)
+        | Effect::SetProjectIcon(..)
         | Effect::MoveToWorktree { .. }
         | Effect::NewPaneThread(..)
         | Effect::NewThread(..)
@@ -1950,6 +1951,9 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 if let Err(err) = state.update(cx, |s, cx| s.remove_project(&path, cx)) {
                     plugin_log!(plugin_id, "[plugins] remove-project: {err}");
                 }
+            }
+            Effect::SetProjectIcon(path, image) => {
+                state.update(cx, |s, cx| s.set_project_icon(&path, image, cx))
             }
             Effect::MoveThread(id, to) => state.update(cx, |s, cx| s.move_thread(&id, to, cx)),
             Effect::MoveThreadToFolder(id, folder) => {
