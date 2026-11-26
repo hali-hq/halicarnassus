@@ -557,7 +557,7 @@ impl Workspaces {
                 true
             }
             Some(Carried::InGhost) => {
-                Tiling::show_ghost("Move pane here");
+                Tiling::show_ghost();
                 true
             }
             None => false,

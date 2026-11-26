@@ -42,9 +42,6 @@ pub const REF_DRAWN: [&str; 2] = ["tab-strip", "tile-drop"];
 /// short shouldn't split.
 const HEADER_SLACK: f32 = 24.;
 
-/// The glass over a dragged pane's new place.
-pub(super) const DRAG_GLASS: &str = "tile-drag-glass";
-
 /// What a pane's node id starts with: as a pane is dragged, the others glide
 /// to make room (`host::glide_nodes`). Then the workspace's id and the
 /// pane's, as pane ids are only a workspace's own.
@@ -107,11 +104,6 @@ impl RefHover {
             (None, edge) => RefOver::Pane(pane("tile-drop:")?, edge),
         };
         Some(RefHover { reference: hover.reference, over })
-    }
-
-    /// Whether it shows where it would go by moving the panes.
-    pub(super) fn previews(hover: Option<&Self>) -> bool {
-        hover.is_some_and(|h| matches!(h.over, RefOver::Pane(..)))
     }
 }
 
@@ -208,9 +200,6 @@ impl Tiling {
             self.drop_ghost();
         }
         let next = state.and_then(|state| self.mouse_drag(&state));
-        if next.is_some() && self.drag.is_none() {
-            Self::show_drag_glass();
-        }
         std::mem::replace(&mut self.drag, next) != next
     }
 
@@ -220,22 +209,7 @@ impl Tiling {
         if hover.is_some() && self.ref_hover.is_none() {
             self.drop_ghost();
         }
-        if RefHover::previews(hover.as_ref()) && !RefHover::previews(self.ref_hover.as_ref()) {
-            Self::show_drag_glass();
-        }
         self.ref_hover = hover;
-    }
-
-    /// Glass over a dragged pane's new place, rimmed like ⌘P's ghost.
-    fn show_drag_glass() {
-        host::backdrop_blur(
-            DRAG_GLASS,
-            Some(&BackdropSpec {
-                radius: GHOST_RADIUS,
-                rim: Some(faded("accent", 0.7)),
-                ..Default::default()
-            }),
-        );
     }
 
     /// The drag the panes show: a pane or tab of ours, or a reference
@@ -517,12 +491,13 @@ impl Tiling {
         }
     }
 
-    /// The glass over a dragged pane's new place.
+    /// Subtle top-down highlight over a dragged pane's preview slot.
     pub(super) fn drag_glass() -> El {
-        // Inset a little, so it floats over the pane, like ⌘P's ghost.
-        div()
-            .p(6.)
-            .child(div().id(DRAG_GLASS).size_full().rounded(GHOST_RADIUS).bg(faded("accent", 0.12)))
+        div().absolute().inset(0.).rounded(ISLAND_RADIUS).bg_gradient(
+            180.,
+            faded("accent", 0.14),
+            faded("accent", 0.02),
+        )
     }
 
     /// How dragging each pane, and each tab, looks under the pointer: a
