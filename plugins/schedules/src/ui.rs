@@ -1,0 +1,910 @@
+//! The Schedules pane: the list (the selected schedule opens up with its
+//! settings and recent runs) and the form that makes or edits one.
+//! Keyboard-first: every button has a key (see [`KEYS`]), rebindable in
+//! Settings › Keybindings.
+
+use crate::{
+    Schedules, cli, cron,
+    store::{self, Mode, Schedule},
+};
+use hal_sdk::*;
+
+/// Keys the pane takes: (name, title, defaults).
+pub const KEYS: [(&str, &str, &[&str]); 10] = [
+    ("next", "Schedules: Next", &["down", "j"]),
+    ("prev", "Schedules: Previous", &["up", "k"]),
+    ("open", "Schedules: Open the latest run", &["enter"]),
+    ("new", "Schedules: New schedule", &["n"]),
+    ("edit", "Schedules: Edit", &["e"]),
+    ("run", "Schedules: Run now", &["r"]),
+    ("toggle", "Schedules: Pause or resume", &["p"]),
+    ("delete", "Schedules: Delete", &["d"]),
+    ("save", "Schedules: Save the schedule", &["cmd-enter"]),
+    ("cancel", "Schedules: Cancel", &["escape"]),
+];
+
+/// The list's scrolling box, for `scroll_to_child`.
+const ROWS: &str = "rows";
+/// Form inputs: (id, placeholder).
+const NAME: &str = "f-name";
+const WHEN: &str = "f-when";
+const CWD: &str = "f-cwd";
+const PROMPT: &str = "f-prompt";
+const MODEL: &str = "f-model";
+const EFFORT: &str = "f-effort";
+const ALLOW: &str = "f-allow";
+const DENY: &str = "f-deny";
+const ASK: &str = "f-ask";
+const KEEP: &str = "f-keep";
+const COUNT: &str = "f-count";
+const UNTIL: &str = "f-until";
+/// Timing short forms offered as chips in the form.
+const PRESETS: [&str; 6] =
+    ["every 30m", "hourly", "daily 9:00", "weekdays 9:00", "mon 9:00", "0 */4 * * *"];
+/// How often "next run in…" is brought up to date while the pane is drawn.
+const CLOCK_MS: u32 = 30_000;
+
+#[derive(Default)]
+pub struct Ui {
+    /// The selected schedule's id.
+    selected: Option<String>,
+    /// The form, while it's open.
+    draft: Option<Draft>,
+    /// Asked to delete this schedule: the next delete confirms.
+    confirm_delete: Option<String>,
+    /// What [`KEYS`] are bound to (read on first render).
+    pub keys: Option<Vec<(&'static str, Vec<String>)>>,
+    /// The pane's view, to focus it.
+    view: Option<u64>,
+    /// The pending clock tick's token.
+    clock: Option<String>,
+    /// The token of the timer that fills the form's inputs once drawn.
+    fill: Option<String>,
+}
+
+/// The form's contents, as typed.
+#[derive(Clone, Default)]
+struct Draft {
+    /// The schedule being edited; None: a new one.
+    id: Option<String>,
+    name: String,
+    when: String,
+    cwd: String,
+    prompt: String,
+    model: String,
+    effort: String,
+    mode: Mode,
+    worktree: bool,
+    enabled: bool,
+    /// Rules one per line (or comma-separated).
+    allow: String,
+    deny: String,
+    ask: String,
+    keep: String,
+    count: String,
+    until: String,
+    error: Option<String>,
+}
+
+impl Draft {
+    fn of(s: &Schedule) -> Draft {
+        let offset = host::utc_offset();
+        Draft {
+            id: Some(s.id.clone()),
+            name: s.name.clone(),
+            when: s.when.clone(),
+            cwd: s.cwd.clone(),
+            prompt: s.prompt.clone(),
+            model: s.model.clone().unwrap_or_default(),
+            effort: s.effort.clone().unwrap_or_default(),
+            mode: s.mode,
+            worktree: s.worktree,
+            enabled: s.enabled,
+            allow: s.allow.join("\n"),
+            deny: s.deny.join("\n"),
+            ask: s.ask.join("\n"),
+            keep: s.keep.to_string(),
+            count: s.remaining.map(|n| n.to_string()).unwrap_or_default(),
+            until: s.until.map(|u| cron::date(u, offset)).unwrap_or_default(),
+            error: None,
+        }
+    }
+
+    fn new_here() -> Draft {
+        let cwd = match workspace::here() {
+            workspace::Here::Thread(t) => host::thread(&t).map(|t| t.cwd),
+            workspace::Here::Project(p) => Some(p),
+            _ => None,
+        };
+        Draft {
+            cwd: cwd.unwrap_or_default(),
+            when: "weekdays 9:00".into(),
+            deny: cli::DEFAULT_DENY.into(),
+            keep: store::DEFAULT_KEEP.to_string(),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn set(&mut self, input: &str, text: String) {
+        match input {
+            NAME => self.name = text,
+            WHEN => self.when = text,
+            CWD => self.cwd = text,
+            PROMPT => self.prompt = text,
+            MODEL => self.model = text,
+            EFFORT => self.effort = text,
+            ALLOW => self.allow = text,
+            DENY => self.deny = text,
+            ASK => self.ask = text,
+            KEEP => self.keep = text,
+            COUNT => self.count = text,
+            UNTIL => self.until = text,
+            _ => return,
+        }
+        self.error = None;
+    }
+
+    fn fields(&self) -> [(&'static str, &str); 12] {
+        [
+            (NAME, &self.name),
+            (WHEN, &self.when),
+            (CWD, &self.cwd),
+            (PROMPT, &self.prompt),
+            (MODEL, &self.model),
+            (EFFORT, &self.effort),
+            (ALLOW, &self.allow),
+            (DENY, &self.deny),
+            (ASK, &self.ask),
+            (KEEP, &self.keep),
+            (COUNT, &self.count),
+            (UNTIL, &self.until),
+        ]
+    }
+
+    /// The schedule it describes, on top of `base` (the one edited).
+    fn build(&self, base: Option<&Schedule>) -> Result<Schedule, String> {
+        let rules = |text: &str| -> Vec<String> {
+            text.split(['\n', ','])
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let keep = match self.keep.trim() {
+            "" => store::DEFAULT_KEEP,
+            k => k.parse().map_err(|_| "Keep takes a number of run threads.".to_owned())?,
+        };
+        let remaining = match self.count.trim() {
+            "" => None,
+            c => Some(
+                c.parse::<u32>()
+                    .map_err(|_| "Runs takes a number, or nothing for no limit.".to_owned())?
+                    .max(1),
+            ),
+        };
+        let until = match self.until.trim() {
+            "" => None,
+            u => Some(cron::parse_date_end(u, host::utc_offset())?),
+        };
+        let mut s = base.cloned().unwrap_or_default();
+        s.name = self.name.trim().to_owned();
+        s.when = self.when.trim().to_owned();
+        s.cwd = self.cwd.trim().to_owned();
+        s.prompt = self.prompt.trim().to_owned();
+        s.model = Some(self.model.trim().to_owned()).filter(|m| !m.is_empty());
+        s.effort = Some(self.effort.trim().to_owned()).filter(|e| !e.is_empty());
+        s.mode = self.mode;
+        s.worktree = self.worktree;
+        s.allow = rules(&self.allow);
+        s.deny = rules(&self.deny);
+        s.ask = rules(&self.ask);
+        s.keep = keep;
+        s.remaining = remaining;
+        s.until = until;
+        s.enabled = self.enabled;
+        Ok(s)
+    }
+}
+
+// ---- Events -------------------------------------------------------------------
+
+pub fn start_new(p: &mut Schedules) {
+    open_draft(p, Draft::new_here());
+}
+
+fn open_draft(p: &mut Schedules, draft: Draft) {
+    p.ui.draft = Some(draft);
+    p.ui.confirm_delete = None;
+    // The inputs exist once drawn: fill them then.
+    let token = timer_token("fill");
+    host::set_timer(30, &token);
+    p.ui.fill = Some(token);
+}
+
+fn close_draft(p: &mut Schedules) {
+    p.ui.draft = None;
+    if let Some(view) = p.ui.view {
+        host::focus_view_itself(view);
+    }
+}
+
+pub fn handle(p: &mut Schedules, view: Option<&ViewInfo>, event: UiEvent) {
+    if let Some(view) = view {
+        p.ui.view = Some(view.id);
+    }
+    match event {
+        UiEvent::Timer(token) if p.ui.clock.as_deref() == Some(token.as_str()) => {
+            p.ui.clock = None;
+            host::request_render();
+        }
+        UiEvent::Timer(token) if p.ui.fill.as_deref() == Some(token.as_str()) => {
+            p.ui.fill = None;
+            if let Some(draft) = &p.ui.draft {
+                for (id, text) in draft.fields() {
+                    host::set_input_text(id, text);
+                }
+                host::focus_input(if draft.id.is_some() { PROMPT } else { NAME });
+            }
+        }
+        UiEvent::Action(action) => act(p, &action),
+        UiEvent::InputChanged(state) => {
+            if let Some(draft) = &mut p.ui.draft {
+                draft.set(&state.id, state.text);
+            }
+        }
+        UiEvent::InputKey((input, key)) => key_pressed(p, &input.id, &key),
+        _ => {}
+    }
+}
+
+fn keys_of<'a>(p: &'a Schedules, name: &str) -> &'a [String] {
+    p.ui.keys
+        .as_ref()
+        .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
+        .map_or(&[], |(_, k)| k.as_slice())
+}
+
+/// A key the pane took (input empty) or an input intercepted.
+fn key_pressed(p: &mut Schedules, input: &str, key: &str) {
+    let Some((name, ..)) = KEYS.iter().find(|(name, ..)| keys_of(p, name).iter().any(|k| k == key))
+    else {
+        return;
+    };
+    if p.ui.draft.is_some() {
+        match *name {
+            "save" => act(p, "save"),
+            "cancel" => close_draft(p),
+            _ => {}
+        }
+        return;
+    }
+    // Not typing into the form: list keys only.
+    if !input.is_empty() {
+        return;
+    }
+    match *name {
+        "next" => step(p, 1),
+        "prev" => step(p, -1),
+        "new" => start_new(p),
+        "cancel" => p.ui.confirm_delete = None,
+        "save" => {}
+        other => {
+            if let Some(id) = selected_id(p) {
+                act(p, &action(other, id));
+            }
+        }
+    }
+}
+
+fn selected_id(p: &Schedules) -> Option<String> {
+    p.ui.selected
+        .clone()
+        .filter(|id| p.index(id).is_some())
+        .or_else(|| p.list.first().map(|s| s.id.clone()))
+}
+
+fn step(p: &mut Schedules, by: isize) {
+    let here = selected_id(p).and_then(|id| p.index(&id)).unwrap_or(0);
+    let Some(next) = here.checked_add_signed(by).filter(|ix| *ix < p.list.len()) else { return };
+    p.ui.selected = Some(p.list[next].id.clone());
+    p.ui.confirm_delete = None;
+    host::scroll_to_child(ROWS, u32::try_from(next).unwrap_or(u32::MAX));
+}
+
+fn act(p: &mut Schedules, action: &str) {
+    let (name, arg) = action.split_once(':').unwrap_or((action, ""));
+    match name {
+        "focus" => {
+            if let Some(view) = p.ui.view {
+                host::focus_view_itself(view);
+            }
+            return;
+        }
+        "new" => return start_new(p),
+        "pause-all" => return p.set_paused(!p.paused),
+        "save" => return save(p),
+        "cancel" => return close_draft(p),
+        "mode" => {
+            if let Some(d) = &mut p.ui.draft {
+                d.mode = d.mode.next();
+            }
+            return;
+        }
+        "worktree" => {
+            if let Some(d) = &mut p.ui.draft {
+                d.worktree = !d.worktree;
+            }
+            return;
+        }
+        "enabled" => {
+            if let Some(d) = &mut p.ui.draft {
+                d.enabled = !d.enabled;
+            }
+            return;
+        }
+        "preset" => {
+            if let Some(d) = &mut p.ui.draft {
+                d.when = arg.to_owned();
+                d.error = None;
+                host::set_input_text(WHEN, arg);
+            }
+            return;
+        }
+        "model" => {
+            if let Some(d) = &mut p.ui.draft {
+                d.model = arg.to_owned();
+                host::set_input_text(MODEL, arg);
+            }
+            return;
+        }
+        "thread" => {
+            host::open(&Ref::thread(arg).to_string(), Placement::Auto);
+            return;
+        }
+        _ => {}
+    }
+    let Some(ix) = p.index(arg) else { return };
+    p.ui.selected = Some(arg.to_owned());
+    if name != "delete" {
+        p.ui.confirm_delete = None;
+    }
+    match name {
+        "select" => {}
+        "edit" => {
+            let draft = Draft::of(&p.list[ix]);
+            open_draft(p, draft);
+        }
+        "run" => {
+            p.run_now(ix);
+        }
+        "toggle" => {
+            let on = p.list[ix].enabled;
+            p.set_enabled(ix, !on);
+        }
+        "delete" => {
+            if p.ui.confirm_delete.as_deref() == Some(arg) {
+                p.ui.confirm_delete = None;
+                p.remove(ix);
+            } else {
+                p.ui.confirm_delete = Some(arg.to_owned());
+            }
+        }
+        "open" => {
+            let thread =
+                p.runs.iter().rev().filter(|r| r.schedule == arg).find_map(|r| r.thread.clone());
+            if let Some(thread) = thread.or_else(|| p.list[ix].header.clone()) {
+                host::open(&Ref::thread(thread).to_string(), Placement::Auto);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn save(p: &mut Schedules) {
+    let Some(draft) = p.ui.draft.clone() else { return };
+    let base = draft.id.as_deref().and_then(|id| p.index(id)).map(|ix| p.list[ix].clone());
+    let result = draft.build(base.as_ref()).and_then(|s| p.put(s));
+    match result {
+        Ok(id) => {
+            p.ui.selected = Some(id);
+            close_draft(p);
+        }
+        Err(err) => {
+            if let Some(d) = &mut p.ui.draft {
+                d.error = Some(err);
+            }
+        }
+    }
+}
+
+// ---- Drawing --------------------------------------------------------------------
+
+pub fn render(p: &mut Schedules, view: &ViewInfo) -> El {
+    p.ui.view = Some(view.id);
+    if p.ui.keys.is_none() {
+        let keys: Vec<_> = KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
+        host::set_view_keys(&keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>());
+        p.ui.keys = Some(keys);
+    }
+    // "Next run in…" and run ages move with the clock.
+    if p.ui.clock.is_none() && !p.list.is_empty() {
+        let token = timer_token("clock");
+        host::set_timer(CLOCK_MS, &token);
+        p.ui.clock = Some(token);
+    }
+    let body = match &p.ui.draft {
+        Some(draft) => form(p, draft),
+        None => list(p),
+    };
+    div().size_full().flex_col().bg("app-bg").on_click("focus").child(body)
+}
+
+fn key_hint(p: &Schedules, name: &str) -> String {
+    keys_of(p, name).first().map(|k| key_label(k)).unwrap_or_default()
+}
+
+fn key_label(key: &str) -> String {
+    match key {
+        "down" => "↓".into(),
+        "up" => "↑".into(),
+        "enter" => "↩".into(),
+        "escape" => "esc".into(),
+        other => util::pretty_keys(other),
+    }
+}
+
+fn header(p: &Schedules) -> El {
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .px(14.)
+        .py(10.)
+        .border_b(1.)
+        .border_color("border")
+        .child(icon("refresh").size(14.).text_color("text-muted"))
+        .child(text("Schedules").text_sm().semibold())
+        .child(div().flex_1())
+        .when(p.paused, |d| d.child(text("All paused").text_xs().text_color("warning")))
+        .child(
+            ghost_button(if p.paused { "Resume all" } else { "Pause all" })
+                .text_xs()
+                .on_click("pause-all"),
+        )
+        .child(
+            button(format!("New  {}", key_hint(p, "new")))
+                .text_xs()
+                .tooltip("New schedule".to_owned())
+                .on_click("new"),
+        )
+}
+
+fn list(p: &Schedules) -> El {
+    let selected = selected_id(p);
+    let (now, offset) = (host::now(), host::utc_offset());
+    let rows =
+        p.list.iter().map(|s| row(p, s, selected.as_deref() == Some(s.id.as_str()), now, offset));
+    let empty = p.list.is_empty().then(|| {
+        div()
+            .p(20.)
+            .flex_col()
+            .gap(8.)
+            .child(text("No schedules yet").text_sm().text_color("text-muted"))
+            .child(
+                text(
+                    "A schedule runs a prompt on a timer (every 30 minutes, weekdays at 9, any cron \
+                     expression), each time in a new background thread nested under the schedule in \
+                     the sidebar. You hear about a run only when it fails, needs you, or flags something.",
+                )
+                .text_xs()
+                .text_color("text-faint"),
+            )
+            .child(div().pt(4.).child(primary_button("New schedule").on_click("new")))
+    });
+    div()
+        .size_full()
+        .flex_col()
+        .child(header(p))
+        .child(
+            div()
+                .id(ROWS)
+                .flex_1()
+                .min_h_0()
+                .scroll_y()
+                .flex_col()
+                .p(6.)
+                .gap(2.)
+                .children(rows)
+                .when_some(empty, |d, e| d.child(e)),
+        )
+        .when(!p.list.is_empty(), |d| d.child(hints(p)))
+}
+
+fn hints(p: &Schedules) -> El {
+    let k = |name: &str| key_hint(p, name);
+    let parts = [
+        format!("{}{} select", k("prev"), k("next")),
+        format!("{} latest run", k("open")),
+        format!("{} run now", k("run")),
+        format!("{} pause", k("toggle")),
+        format!("{} edit", k("edit")),
+        format!("{} delete", k("delete")),
+    ];
+    div()
+        .flex_none()
+        .px(12.)
+        .py(6.)
+        .border_t(1.)
+        .border_color("border")
+        .text_xs()
+        .text_color("text-faint")
+        .truncate()
+        .child(parts.join("  ·  "))
+}
+
+fn row(p: &Schedules, s: &Schedule, selected: bool, now: u64, offset: i32) -> El {
+    let last = p.runs.iter().rev().find(|r| r.schedule == s.id);
+    let running = last.is_some_and(|r| r.status.active());
+    let state = if !s.enabled {
+        s.ended.clone().unwrap_or_else(|| "Paused".into())
+    } else if p.paused {
+        "Paused (all)".into()
+    } else {
+        match p.next_run(s) {
+            Some(next) => format!("Next {}", cron::label(next, now, offset)),
+            None => "Never comes up".into(),
+        }
+    };
+    let dot = match last {
+        Some(r) => r.status.color(),
+        None => "text-faint",
+    };
+    let mut meta = vec![s.when.clone(), state];
+    if let Some(r) = last {
+        meta.push(format!("{} {}", r.status.title(), util::ago(r.at, now)));
+    }
+    let id = s.id.as_str();
+    div()
+        .flex_col()
+        .rounded(8.)
+        .when(selected, |d| d.bg("surface-hover"))
+        .child(
+            div()
+                .flex_row()
+                .items_start()
+                .gap(8.)
+                .px(8.)
+                .py(6.)
+                .rounded(8.)
+                .hover(|st| st.bg("surface-hover"))
+                .cursor_pointer()
+                .on_click(action("select", id))
+                .child(div().flex_none().pt(5.).child(if running {
+                    spinner()
+                } else {
+                    div().size(7.).rounded_full().bg(dot)
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_col()
+                        .gap(2.)
+                        .child(
+                            text(s.name.clone())
+                                .text_sm()
+                                .text_color(if s.enabled { "text" } else { "text-muted" })
+                                .truncate(),
+                        )
+                        .child(
+                            text(meta.join(" · ")).text_xs().text_color("text-faint").truncate(),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex_row()
+                        .gap(2.)
+                        .child(
+                            icon_button("arrow-up")
+                                .tooltip("Run now".to_owned())
+                                .on_click(action("run", id)),
+                        )
+                        .child(
+                            icon_button(if s.enabled { "stop" } else { "refresh" })
+                                .tooltip(if s.enabled { "Pause" } else { "Resume" }.to_owned())
+                                .on_click(action("toggle", id)),
+                        ),
+                ),
+        )
+        .when(selected, |d| d.child(details(p, s, now, offset)))
+}
+
+/// The selected schedule, opened up: how it runs, its actions, its runs.
+fn details(p: &Schedules, s: &Schedule, now: u64, offset: i32) -> El {
+    let mut facts =
+        vec![s.model.clone().unwrap_or_else(|| "Default model".into()), s.mode.title().to_owned()];
+    if let Some(e) = &s.effort {
+        facts.insert(1, format!("{e} effort"));
+    }
+    if s.worktree {
+        facts.push("New worktree per run".into());
+    }
+    if let Some(n) = s.remaining {
+        facts.push(format!("{n} run{} left", if n == 1 { "" } else { "s" }));
+    }
+    if let Some(u) = s.until {
+        facts.push(format!("until {}", cron::date(u, offset)));
+    }
+    let confirming = p.ui.confirm_delete.as_deref() == Some(s.id.as_str());
+    let id = s.id.as_str();
+    let runs: Vec<_> = p.runs.iter().rev().filter(|r| r.schedule == s.id).take(8).collect();
+    div()
+        .flex_col()
+        .gap(8.)
+        .px(23.)
+        .pb(10.)
+        .child(text(util::truncate_lines(&s.prompt, 4)).text_xs().text_color("text-muted"))
+        .child(text(s.cwd.clone()).text_xs().mono().text_color("text-faint").truncate())
+        .child(text(facts.join(" · ")).text_xs().text_color("text-faint"))
+        .when(!s.deny.is_empty(), |d| {
+            d.child(
+                text(format!("Denied: {}", s.deny.join(", ")))
+                    .text_xs()
+                    .text_color("text-faint")
+                    .truncate(),
+            )
+        })
+        .child(
+            div()
+                .flex_row()
+                .flex_wrap()
+                .gap(6.)
+                .child(
+                    button(format!("Run now  {}", key_hint(p, "run")))
+                        .text_xs()
+                        .on_click(action("run", id)),
+                )
+                .child(
+                    button(format!(
+                        "{}  {}",
+                        if s.enabled { "Pause" } else { "Resume" },
+                        key_hint(p, "toggle")
+                    ))
+                    .text_xs()
+                    .on_click(action("toggle", id)),
+                )
+                .child(
+                    button(format!("Edit  {}", key_hint(p, "edit")))
+                        .text_xs()
+                        .on_click(action("edit", id)),
+                )
+                .child(
+                    if confirming {
+                        primary_button(format!("Delete? {} again", key_hint(p, "delete")))
+                            .bg("danger")
+                    } else {
+                        ghost_button(format!("Delete  {}", key_hint(p, "delete")))
+                    }
+                    .text_xs()
+                    .on_click(action("delete", id)),
+                ),
+        )
+        .child(
+            div()
+                .flex_col()
+                .gap(1.)
+                .child(text("Recent runs").text_xs().semibold().text_color("text-faint"))
+                .when(runs.is_empty(), |d| {
+                    d.child(text("None yet").text_xs().text_color("text-faint"))
+                })
+                .children(runs.into_iter().map(|r| {
+                    let mut line =
+                        format!("{} · {}", cron::label(r.at, now, offset), r.status.title());
+                    if r.by_hand {
+                        line.push_str(" (by hand)");
+                    }
+                    div()
+                        .flex_row()
+                        .items_center()
+                        .gap(6.)
+                        .px(4.)
+                        .py(2.)
+                        .rounded(4.)
+                        .when_some(r.thread.clone(), |d, t| {
+                            d.cursor_pointer()
+                                .hover(|st| st.bg("surface"))
+                                .on_click(action("thread", t))
+                        })
+                        .child(div().flex_none().size(6.).rounded_full().bg(r.status.color()))
+                        .child(text(line).text_xs().text_color("text-muted").flex_none())
+                        .child(text(r.note.clone()).text_xs().text_color("text-faint").truncate())
+                })),
+        )
+}
+
+fn label(title: &str) -> El {
+    text(title).text_xs().semibold().text_color("text-muted")
+}
+
+fn field(id: &str, placeholder: &str, lines: u32, keys: &[&str]) -> El {
+    div()
+        .px(10.)
+        .py(6.)
+        .rounded(8.)
+        .bg("surface")
+        .border_1()
+        .border_color("border-strong")
+        .text_sm()
+        .child(text_input(id, placeholder).max_lines(lines).intercept(keys))
+}
+
+fn chip(title: &str, act: String, on: bool) -> El {
+    div()
+        .px(8.)
+        .py(2.)
+        .rounded_full()
+        .text_xs()
+        .border_1()
+        .border_color(if on { "accent" } else { "border" })
+        .text_color(if on { "text" } else { "text-muted" })
+        .cursor_pointer()
+        .hover(|s| s.bg("surface-hover"))
+        .on_click(act)
+        .child(title.to_owned())
+}
+
+fn toggle(title: &str, on: bool, act: &str) -> El {
+    div()
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .cursor_pointer()
+        .on_click(act.to_owned())
+        .child(icon(if on { "circle-check" } else { "circle" }).size(14.).text_color(if on {
+            "accent"
+        } else {
+            "text-faint"
+        }))
+        .child(text(title.to_owned()).text_sm())
+}
+
+fn form(p: &Schedules, d: &Draft) -> El {
+    let keys: Vec<String> =
+        ["save", "cancel"].iter().flat_map(|n| keys_of(p, n).iter().cloned()).collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let (now, offset) = (host::now(), host::utc_offset());
+    let timing = match cron::parse_when(&d.when) {
+        Ok(cron) => {
+            let mut at = now;
+            let mut times = Vec::new();
+            for _ in 0..3 {
+                let Some(next) = cron.next_after(at, offset) else { break };
+                times.push(cron::label(next, now, offset));
+                at = next;
+            }
+            if times.is_empty() {
+                text("Never comes up").text_xs().text_color("danger")
+            } else {
+                text(format!("Next: {}", times.join(", "))).text_xs().text_color("text-faint")
+            }
+        }
+        Err(err) => text(err).text_xs().text_color("danger"),
+    };
+    let models = host::models();
+    let section = |title: &str, body: El| div().flex_col().gap(4.).child(label(title)).child(body);
+    div()
+        .size_full()
+        .flex_col()
+        .child(
+            div()
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .px(14.)
+                .py(10.)
+                .border_b(1.)
+                .border_color("border")
+                .child(text(if d.id.is_some() { "Edit schedule" } else { "New schedule" }).text_sm().semibold())
+                .child(div().flex_1())
+                .child(ghost_button(format!("Cancel  {}", key_hint(p, "cancel"))).text_xs().on_click("cancel"))
+                .child(primary_button(format!("Save  {}", key_hint(p, "save"))).text_xs().on_click("save")),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .scroll_y()
+                .flex_col()
+                .gap(14.)
+                .p(14.)
+                .when_some(d.error.clone(), |el, err| el.child(text(err).text_sm().text_color("danger")))
+                .child(section("Name", field(NAME, "Morning CI check", 1, &keys)))
+                .child(section(
+                    "Prompt",
+                    div()
+                        .flex_col()
+                        .gap(4.)
+                        .child(field(PROMPT, "What should each run do? It starts fresh every time.", 12, &keys))
+                        .child(
+                            text("Runs are unattended. A reply starting with ALERT: notifies you.")
+                                .text_xs()
+                                .text_color("text-faint"),
+                        ),
+                ))
+                .child(section(
+                    "When",
+                    div()
+                        .flex_col()
+                        .gap(6.)
+                        .child(field(WHEN, "weekdays 9:00, every 30m, or cron: 30 8 * * 1-5", 1, &keys))
+                        .child(
+                            div()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(4.)
+                                .children(PRESETS.iter().map(|w| chip(w, action("preset", w), d.when.trim() == *w))),
+                        )
+                        .child(timing),
+                ))
+                .child(section("Folder", field(CWD, "/path/to/project", 1, &keys)))
+                .child(section(
+                    "Model",
+                    div()
+                        .flex_col()
+                        .gap(6.)
+                        .child(field(MODEL, "Default (as for a new thread)", 1, &keys))
+                        .when(!models.is_empty(), |el| {
+                            el.child(div().flex_row().flex_wrap().gap(4.).children(
+                                models.iter().map(|m| chip(&m.display_name, action("model", &m.value), d.model == m.value)),
+                            ))
+                        })
+                        .child(field(EFFORT, "Effort: default, or low / medium / high…", 1, &keys)),
+                ))
+                .child(section(
+                    "Permissions",
+                    div()
+                        .flex_col()
+                        .gap(6.)
+                        .child(
+                            div()
+                                .flex_row()
+                                .items_center()
+                                .gap(8.)
+                                .child(text("Mode").text_sm())
+                                .child(chip(d.mode.title(), "mode".into(), true))
+                                .child(text("click to change").text_xs().text_color("text-faint")),
+                        )
+                        .child(text("Deny (one rule per line)").text_xs().text_color("text-faint"))
+                        .child(field(DENY, "Bash(git push:*)", 4, &keys))
+                        .child(text("Allow").text_xs().text_color("text-faint"))
+                        .child(field(ALLOW, "Bash(npm test:*)", 4, &keys))
+                        .child(text("Always ask").text_xs().text_color("text-faint"))
+                        .child(field(ASK, "", 4, &keys))
+                        .child(
+                            text("Nobody is there to answer a prompt: a run that asks waits, and you're notified.")
+                                .text_xs()
+                                .text_color("text-faint"),
+                        ),
+                ))
+                .child(section(
+                    "Runs",
+                    div()
+                        .flex_col()
+                        .gap(8.)
+                        .child(toggle("Each run in a new git worktree", d.worktree, "worktree"))
+                        .child(toggle("On", d.enabled, "enabled"))
+                        .child(
+                            div()
+                                .flex_row()
+                                .gap(8.)
+                                .child(div().flex_1().flex_col().gap(2.).child(text("Keep in sidebar").text_xs().text_color("text-faint")).child(field(KEEP, "10", 1, &keys)))
+                                .child(div().flex_1().flex_col().gap(2.).child(text("Stop after runs").text_xs().text_color("text-faint")).child(field(COUNT, "no limit", 1, &keys)))
+                                .child(div().flex_1().flex_col().gap(2.).child(text("Stop after date").text_xs().text_color("text-faint")).child(field(UNTIL, "YYYY-MM-DD", 1, &keys))),
+                        ),
+                )),
+        )
+}

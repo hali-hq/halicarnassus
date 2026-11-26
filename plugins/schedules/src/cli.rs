@@ -1,0 +1,468 @@
+//! `hal call schedules …`: what Claude can do with schedules, and the skill
+//! that teaches it.
+
+use crate::{
+    Schedules, cron,
+    store::{self, Mode, Schedule},
+};
+use hal_sdk::*;
+
+pub const SKILL_DESCRIPTION: &str = "Use when the user wants a prompt run on a schedule or on \
+     a recurring basis (every morning, every 30 minutes, weekdays at 9, a cron expression), or asks \
+     to list, change, pause, run or remove scheduled prompts.";
+
+pub const SKILL_BODY: &str = r#"# Schedules
+
+The Schedules plugin runs a prompt on a schedule: each run is a new background thread, nested
+in the sidebar under a thread named after the schedule. Runs are unattended; their system
+prompt asks Claude to start the final reply with `ALERT:` when the user should look, and only
+then (or when a run fails or waits on a prompt) does the user get a notification. The user
+manages schedules in the Schedules pane (⌘K › Schedules).
+
+Run these with the `hal` tool: `{"args": ["call", "schedules", "<method>", …]}`, one word or
+value per item (a prompt with spaces is one item).
+
+## Methods
+
+- `list`: every schedule with its id, timing, state, next run and last result.
+- `show <schedule>`: one schedule in full, with its recent runs and their threads.
+- `add --name <name> --when <when> --prompt <prompt> [options]`: make one. Prints its id.
+- `edit <schedule> [options]`: change one; only the options given change.
+- `remove <schedule>`: delete it. Its run threads stay.
+- `run <schedule>`: run it now (doesn't count toward `--count`).
+- `pause <schedule>`, `resume <schedule>`; `pause-all`, `resume-all`.
+- `check <when>`: say whether a timing parses and when it would next run.
+
+`<schedule>` is its id (`s-…`) or its exact name.
+
+## When (`--when`)
+
+Short forms: `every 15m`, `every 2h`, `hourly`, `daily 9:00`, `weekdays 9:00`,
+`weekends 10:30`, `mon,wed,fri 18:30`. Or a 5-field cron expression in local time:
+`"30 8 * * 1-5"` (minute hour day month weekday). Times are 24-hour. Check one with `check`
+first when unsure.
+
+## Options
+
+- `--cwd <folder>`: where runs start. Defaults to your thread's folder.
+- `--model <model>`, `--effort <level>`: e.g. `haiku` and `low` for a cheap frequent check.
+  `<provider>:<model>` runs on another agent provider.
+- `--mode auto|edits|full|plan|ask`: the runs' permission mode (default `auto`). Nobody is
+  there to answer prompts, so a run that asks waits (and the user is notified).
+- `--allow <rule>`, `--deny <rule>`, `--ask <rule>`: permission rules in Claude Code's syntax
+  (`Bash(git push:*)`), repeatable. `Bash(git push:*)` is denied by default
+  (`--no-default-deny` drops it). Your own thread's deny and ask rules are always added.
+  On `edit`, giving any of these replaces that list.
+- `--worktree` / `--no-worktree`: each run in a new git worktree of the folder's repository,
+  so runs that change code don't touch the checkout.
+- `--keep <n>`: run threads kept in the sidebar (default 10); older ones are archived.
+- `--count <n>`: stop after this many scheduled runs. `--until <YYYY-MM-DD>`: stop after that
+  day. `--no-count`, `--no-until` clear them.
+- `--paused`: make it paused.
+- `--name`, `--when`, `--prompt` on `edit` change those.
+
+Write prompts that stand on their own: each run starts fresh with no memory of the last, so
+say what to check, where, and what's worth an `ALERT:`.
+"#;
+
+/// `hal call schedules <method> …`.
+pub fn call(
+    p: &mut Schedules,
+    method: &str,
+    args: &[String],
+    caller: &Caller,
+) -> Result<String, String> {
+    match method {
+        "list" => Ok(list(p)),
+        "show" | "history" => {
+            let ix = find(p, args.first())?;
+            Ok(show(p, ix))
+        }
+        "add" => add(p, args, caller),
+        "edit" => {
+            let ix = find(p, args.first())?;
+            edit(p, ix, &args[1..], caller)
+        }
+        "remove" | "delete" => {
+            let ix = find(p, args.first())?;
+            let name = p.list[ix].name.clone();
+            p.remove(ix);
+            Ok(format!("Removed “{name}”. Its run threads stay in the sidebar."))
+        }
+        "run" => {
+            let ix = find(p, args.first())?;
+            let run = p.run_now(ix);
+            Ok(match run {
+                Some(r) if r.status == store::Status::Running => {
+                    format!(
+                        "Started a run of “{}”: thread {}.",
+                        p.list[ix].name,
+                        r.thread.clone().unwrap_or_default()
+                    )
+                }
+                Some(r)
+                    if r.status == store::Status::Skipped || r.status == store::Status::Error =>
+                {
+                    format!("Didn't run “{}”: {}", p.list[ix].name, r.note)
+                }
+                _ => format!(
+                    "Starting a run of “{}” (its sidebar thread is being made).",
+                    p.list[ix].name
+                ),
+            })
+        }
+        "pause" | "resume" => {
+            let ix = find(p, args.first())?;
+            p.set_enabled(ix, method == "resume");
+            Ok(format!(
+                "{} “{}”.",
+                if method == "resume" { "Resumed" } else { "Paused" },
+                p.list[ix].name
+            ))
+        }
+        "pause-all" => {
+            p.set_paused(true);
+            Ok("Paused every schedule.".into())
+        }
+        "resume-all" => {
+            p.set_paused(false);
+            Ok("Schedules run again.".into())
+        }
+        "check" => {
+            let when = args.join(" ");
+            let cron = cron::parse_when(&when)?;
+            let (now, offset) = (host::now(), host::utc_offset());
+            let mut at = now;
+            let mut times = Vec::new();
+            for _ in 0..5 {
+                let Some(next) = cron.next_after(at, offset) else { break };
+                times.push(cron::label(next, now, offset));
+                at = next;
+            }
+            if times.is_empty() {
+                return Err(format!("“{when}” never comes up."));
+            }
+            Ok(format!("“{when}” next runs: {}.", times.join(", ")))
+        }
+        "help" => Ok(SKILL_BODY.to_owned()),
+        _ => Err(format!(
+            "No method “{method}”. Methods: list, show, add, edit, remove, run, pause, resume, pause-all, \
+             resume-all, check, help."
+        )),
+    }
+}
+
+fn find(p: &Schedules, key: Option<&String>) -> Result<usize, String> {
+    let key = key.ok_or("Say which schedule (its id or name).")?;
+    p.find(key).ok_or_else(|| format!("No schedule “{key}”. `list` shows them."))
+}
+
+fn list(p: &Schedules) -> String {
+    if p.list.is_empty() {
+        return "No schedules yet.".into();
+    }
+    let (now, offset) = (host::now(), host::utc_offset());
+    let mut out = String::new();
+    if p.paused {
+        out.push_str("Everything is paused (pause-all).\n");
+    }
+    for s in &p.list {
+        let state = if s.enabled {
+            "on".to_owned()
+        } else {
+            s.ended.clone().unwrap_or_else(|| "paused".into())
+        };
+        let next = p.next_run(s).map_or_else(|| "-".into(), |t| cron::label(t, now, offset));
+        let last = p.runs.iter().rev().find(|r| r.schedule == s.id);
+        let last = last.map_or_else(
+            || "never ran".into(),
+            |r| format!("{} {}", r.status.name(), cron::label(r.at, now, offset)),
+        );
+        out.push_str(&format!(
+            "{}  “{}”  {}  [{state}]  next: {next}  last: {last}\n",
+            s.id, s.name, s.when
+        ));
+    }
+    out
+}
+
+fn show(p: &Schedules, ix: usize) -> String {
+    let s = &p.list[ix];
+    let (now, offset) = (host::now(), host::utc_offset());
+    let mut out = format!("{} “{}”\n", s.id, s.name);
+    let line = |out: &mut String, k: &str, v: &str| out.push_str(&format!("  {k}: {v}\n"));
+    line(&mut out, "when", &s.when);
+    line(&mut out, "folder", &s.cwd);
+    line(
+        &mut out,
+        "state",
+        &if s.enabled { "on".into() } else { s.ended.clone().unwrap_or_else(|| "paused".into()) },
+    );
+    if let Some(next) = p.next_run(s) {
+        line(&mut out, "next", &cron::label(next, now, offset));
+    }
+    line(&mut out, "model", s.model.as_deref().unwrap_or("default"));
+    if let Some(e) = &s.effort {
+        line(&mut out, "effort", e);
+    }
+    line(&mut out, "mode", s.mode.name());
+    line(&mut out, "worktree", if s.worktree { "yes, a new one per run" } else { "no" });
+    for (k, rules) in [("allow", &s.allow), ("deny", &s.deny), ("ask", &s.ask)] {
+        if !rules.is_empty() {
+            line(&mut out, k, &rules.join(", "));
+        }
+    }
+    line(&mut out, "keep", &s.keep.to_string());
+    if let Some(n) = s.remaining {
+        line(&mut out, "runs left", &n.to_string());
+    }
+    if let Some(u) = s.until {
+        line(&mut out, "until", &cron::date(u, offset));
+    }
+    if let Some(h) = &s.header {
+        line(&mut out, "sidebar thread", h);
+    }
+    out.push_str(&format!("  prompt:\n{}\n", indent(&s.prompt)));
+    let runs: Vec<_> = p.runs.iter().rev().filter(|r| r.schedule == s.id).take(10).collect();
+    if runs.is_empty() {
+        out.push_str("  No runs yet.\n");
+    } else {
+        out.push_str("  Recent runs:\n");
+        for r in runs {
+            out.push_str(&format!(
+                "    {}  {}{}  {}{}\n",
+                cron::label(r.at, now, offset),
+                r.status.name(),
+                if r.by_hand { " (by hand)" } else { "" },
+                r.thread.as_deref().map(|t| format!("thread {t}  ")).unwrap_or_default(),
+                r.note
+            ));
+        }
+    }
+    out
+}
+
+fn indent(text: &str) -> String {
+    text.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n")
+}
+
+/// Options given to `add` or `edit`.
+#[derive(Default)]
+struct Opts {
+    name: Option<String>,
+    when: Option<String>,
+    prompt: Option<String>,
+    cwd: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    mode: Option<Mode>,
+    worktree: Option<bool>,
+    allow: Option<Vec<String>>,
+    deny: Option<Vec<String>>,
+    ask: Option<Vec<String>>,
+    no_default_deny: bool,
+    keep: Option<u32>,
+    count: Option<Option<u32>>,
+    until: Option<Option<u64>>,
+    paused: bool,
+}
+
+fn parse_opts(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts::default();
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let mut value = || it.next().cloned().ok_or_else(|| format!("{flag} needs a value."));
+        let push =
+            |list: &mut Option<Vec<String>>, v: String| list.get_or_insert_with(Vec::new).push(v);
+        match flag.as_str() {
+            "--name" => o.name = Some(value()?),
+            "--when" => o.when = Some(value()?),
+            "--prompt" => o.prompt = Some(value()?),
+            "--cwd" => o.cwd = Some(value()?),
+            "--model" => o.model = Some(value()?),
+            "--effort" => o.effort = Some(value()?),
+            "--mode" => {
+                let v = value()?;
+                o.mode =
+                    Some(Mode::parse(&v).ok_or_else(|| {
+                        format!("No mode “{v}”: auto, edits, full, plan or ask.")
+                    })?);
+            }
+            "--worktree" => o.worktree = Some(true),
+            "--no-worktree" => o.worktree = Some(false),
+            "--allow" => push(&mut o.allow, value()?),
+            "--deny" => push(&mut o.deny, value()?),
+            "--ask" => push(&mut o.ask, value()?),
+            "--no-default-deny" => o.no_default_deny = true,
+            "--keep" => o.keep = Some(number(&value()?, "--keep")?),
+            "--count" => o.count = Some(Some(number(&value()?, "--count")?.max(1))),
+            "--no-count" => o.count = Some(None),
+            "--until" => o.until = Some(Some(cron::parse_date_end(&value()?, host::utc_offset())?)),
+            "--no-until" => o.until = Some(None),
+            "--paused" => o.paused = true,
+            other => return Err(format!("Unknown option “{other}”. `help` lists them.")),
+        }
+    }
+    Ok(o)
+}
+
+fn number(text: &str, flag: &str) -> Result<u32, String> {
+    text.trim().parse().map_err(|_| format!("{flag} takes a number, not “{text}”."))
+}
+
+/// Rules a thread mustn't shed by scheduling work: its own deny and ask.
+fn inherited(caller: &Caller) -> (Vec<String>, Vec<String>) {
+    caller
+        .thread
+        .as_deref()
+        .and_then(host::thread)
+        .map(|t| (t.rules.deny, t.rules.ask))
+        .unwrap_or_default()
+}
+
+fn add_missing(list: &mut Vec<String>, more: Vec<String>) {
+    for rule in more {
+        if !list.contains(&rule) {
+            list.push(rule);
+        }
+    }
+}
+
+pub const DEFAULT_DENY: &str = "Bash(git push:*)";
+
+fn add(p: &mut Schedules, args: &[String], caller: &Caller) -> Result<String, String> {
+    let o = parse_opts(args)?;
+    let mut deny = o.deny.unwrap_or_default();
+    if !o.no_default_deny {
+        add_missing(&mut deny, vec![DEFAULT_DENY.to_owned()]);
+    }
+    let (their_deny, their_ask) = inherited(caller);
+    add_missing(&mut deny, their_deny);
+    let mut ask = o.ask.unwrap_or_default();
+    add_missing(&mut ask, their_ask);
+    let s = Schedule {
+        name: o.name.ok_or("Give it a name (--name).")?,
+        when: o.when.ok_or("Say when it runs (--when).")?,
+        prompt: o.prompt.ok_or("Give it a prompt (--prompt).")?,
+        cwd: o.cwd.unwrap_or_else(|| caller.cwd.clone()),
+        model: o.model.filter(|m| !m.is_empty()),
+        effort: o.effort.filter(|e| !e.is_empty()),
+        mode: o.mode.unwrap_or_default(),
+        worktree: o.worktree.unwrap_or(false),
+        allow: o.allow.unwrap_or_default(),
+        deny,
+        ask,
+        keep: o.keep.unwrap_or(store::DEFAULT_KEEP),
+        remaining: o.count.flatten(),
+        until: o.until.flatten(),
+        enabled: !o.paused,
+        ..Default::default()
+    };
+    let id = p.put(s)?;
+    let ix = p.index(&id).ok_or("It went missing.")?;
+    let next = p.next_run(&p.list[ix]).map(|t| cron::label(t, host::now(), host::utc_offset()));
+    Ok(format!(
+        "Made {id} “{}”{}.",
+        p.list[ix].name,
+        next.map(|n| format!(", next run {n}")).unwrap_or_else(|| ", paused".into())
+    ))
+}
+
+fn edit(p: &mut Schedules, ix: usize, args: &[String], caller: &Caller) -> Result<String, String> {
+    let o = parse_opts(args)?;
+    let mut s = p.list[ix].clone();
+    if let Some(v) = o.name {
+        s.name = v;
+    }
+    if let Some(v) = o.when {
+        s.when = v;
+    }
+    if let Some(v) = o.prompt {
+        s.prompt = v;
+    }
+    if let Some(v) = o.cwd {
+        s.cwd = v;
+    }
+    if let Some(v) = o.model {
+        s.model = Some(v).filter(|m| !m.is_empty());
+    }
+    if let Some(v) = o.effort {
+        s.effort = Some(v).filter(|e| !e.is_empty());
+    }
+    if let Some(v) = o.mode {
+        s.mode = v;
+    }
+    if let Some(v) = o.worktree {
+        s.worktree = v;
+    }
+    if let Some(v) = o.allow {
+        s.allow = v;
+    }
+    if let Some(v) = o.deny {
+        s.deny = v;
+        if !o.no_default_deny {
+            add_missing(&mut s.deny, vec![DEFAULT_DENY.to_owned()]);
+        }
+    }
+    if let Some(v) = o.ask {
+        s.ask = v;
+    }
+    let (their_deny, their_ask) = inherited(caller);
+    add_missing(&mut s.deny, their_deny);
+    add_missing(&mut s.ask, their_ask);
+    if let Some(v) = o.keep {
+        s.keep = v;
+    }
+    if let Some(v) = o.count {
+        s.remaining = v;
+    }
+    if let Some(v) = o.until {
+        s.until = v;
+    }
+    if o.paused {
+        s.enabled = false;
+    }
+    p.put(s)?;
+    Ok(format!("Updated “{}”.\n{}", p.list[ix].name, show(p, ix)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parses_options() {
+        let o = parse_opts(&args(&[
+            "--name",
+            "CI",
+            "--when",
+            "weekdays 9:00",
+            "--prompt",
+            "check CI",
+            "--mode",
+            "edits",
+            "--deny",
+            "Bash(rm:*)",
+            "--deny",
+            "WebFetch",
+            "--worktree",
+            "--keep",
+            "3",
+            "--no-count",
+        ]))
+        .unwrap();
+        assert_eq!(o.name.as_deref(), Some("CI"));
+        assert_eq!(o.mode, Some(Mode::AcceptEdits));
+        assert_eq!(o.deny, Some(vec!["Bash(rm:*)".to_owned(), "WebFetch".to_owned()]));
+        assert_eq!(o.worktree, Some(true));
+        assert_eq!(o.keep, Some(3));
+        assert_eq!(o.count, Some(None));
+        assert!(parse_opts(&args(&["--mode", "yolo"])).is_err());
+        assert!(parse_opts(&args(&["--name"])).is_err());
+        assert!(parse_opts(&args(&["--frobnicate"])).is_err());
+    }
+}
