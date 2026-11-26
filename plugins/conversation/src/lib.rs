@@ -21,6 +21,7 @@ use hal_sdk::{
 mod drawer;
 mod groups;
 mod hal_call;
+mod images;
 mod time;
 
 const ID: &str = "hal.conversation";
@@ -50,6 +51,7 @@ struct Conversation {
     /// Per "<thread>|<item>": (rev, what else the row depends on, what it
     /// is to `groups`). Saves refetching unchanged items on every render.
     live: HashMap<String, (u64, Follows, Kind)>,
+    images: images::Gallery,
     /// Threads whose drawer is open → the section picked there (a
     /// qualified panel; empty: the first).
     drawers: HashMap<String, String>,
@@ -488,6 +490,24 @@ impl Plugin for Conversation {
     ) -> Result<String, String> {
         match method {
             "reveal" => self.reveal(&args),
+            "preview-linked-image" => {
+                let [source, offset, path] = args.as_slice() else {
+                    return Err("Expected source and path.".into());
+                };
+                let Some((thread, item)) =
+                    source.split_once('|').and_then(|(t, i)| Some((t, i.parse().ok()?)))
+                else {
+                    return Ok(String::new());
+                };
+                if images::is_image(path)
+                    && let Ok(offset) = offset.parse()
+                    && self.preview_images(thread, item, images::Target::Link(offset, path))
+                {
+                    Ok("shown".into())
+                } else {
+                    Ok(String::new())
+                }
+            }
             // `follow <thread>`: back to the transcript's end, following it
             // again (the composer calls it once it has sent a message).
             "follow" => {
@@ -723,6 +743,7 @@ impl Conversation {
             _ => Follows::Nothing,
         };
         let kind = item.as_ref().map_or(Kind::Other, item_kind);
+        self.images.note(&slot, item.as_ref());
         self.live.insert(slot, (key.rev, follows, kind));
         (follows, kind)
     }
@@ -850,7 +871,13 @@ impl Conversation {
             "fork-at" => fork_at(thread, id),
             // "preview:<thread>|<item>|<n>": the item's n-th image, full size.
             "preview" => {
-                preview_images(thread, id, parts.next().and_then(|n| n.parse().ok()).unwrap_or(0))
+                self.preview_images(
+                    thread,
+                    id,
+                    images::Target::Thumbnail(
+                        parts.next().and_then(|n| n.parse().ok()).unwrap_or(0),
+                    ),
+                );
             }
             _ => {}
         }
@@ -1598,7 +1625,10 @@ fn user_message(
 /// One of Claude's replies. Once it can be forked from, a fork button shows
 /// beside it while it's hovered, in the margin so the text doesn't move.
 fn reply(thread: &str, item: u64, text: String) -> El {
-    let body = div().py(4.).text_color("text").child(markdown(text));
+    let body = div()
+        .py(4.)
+        .text_color("text")
+        .child(markdown(text).id(format!("transcript-images:{thread}|{item}")));
     if !host::item_forkable(thread, item) {
         return body;
     }
@@ -2036,25 +2066,6 @@ fn details_lines(name: &str, input: &Value, output: Option<&ToolOutput>) -> usiz
     };
     let output_lines = output.map_or(0, |o| o.content.lines().count());
     input_lines.min(OUTPUT_PREVIEW_LINES * 2) + output_lines.min(OUTPUT_PREVIEW_LINES)
-}
-
-/// Show item `id`'s images (a message's attachments, the image a `Read`
-/// looked at) full size, from the `index`-th, in the preview plugin
-/// (`hal.preview`, or whichever copy of it is installed).
-fn preview_images(thread: &str, id: u64, index: usize) {
-    let paths: Vec<String> = match host::thread_item(thread, id) {
-        Some(Item::User((_, attachments))) => attachments.into_iter().map(|a| a.path).collect(),
-        Some(Item::Tool(tool)) => {
-            read_image(&tool.name, &parse_input(&tool.input), tool.output.as_ref())
-                .into_iter()
-                .collect()
-        }
-        _ => Vec::new(),
-    };
-    if !paths.is_empty() {
-        let args: Vec<String> = std::iter::once(index.to_string()).chain(paths).collect();
-        host::call_plugin("hal.preview", "show-at", &args);
-    }
 }
 
 /// The image a `Read` call looked at, if it read one. The CLI sends the image
