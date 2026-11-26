@@ -5,12 +5,12 @@
 //! revision, whether the thread is running (for tool calls still in flight)
 //! and the revision of any local UI state (question drafts).
 //!
-//! Back-to-back tool calls fold into one row once they're done (`groups`):
+//! Back-to-back tool calls fold into one row as they arrive (`groups`):
 //! a folded group is one row in the list, keyed by its first and last items.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use groups::{Group, Kind, Row};
+use groups::{Call, Kind, Row};
 use hal_sdk::interests::{self, Interest, Topic};
 use hal_sdk::json::Value;
 use hal_sdk::{
@@ -296,14 +296,14 @@ impl Plugin for Conversation {
         if rest == "end" {
             return div().h(24.);
         }
-        if let Some((first, last, folded)) = parse_group_key(rest) {
+        if let Some(header) = GroupHeader::parse(rest) {
             return div().w_full().flex_row().justify_center().px(24.).child(
                 div()
                     .w_full()
                     .max_w(CONTENT_MAX_W)
                     .min_w_0()
                     .py(4.)
-                    .child(tool_group(thread, first, last, folded)),
+                    .child(tool_group(thread, header)),
             );
         }
         let Some(id) = rest.split(['@', '~', '#']).next().and_then(|s| s.parse::<u64>().ok())
@@ -623,21 +623,49 @@ fn item_kind(item: &Item) -> Kind {
     }
 }
 
-/// A group header's row key: "<thread>|g<first>~<last>@<revs><f|o>". The
-/// sum of its items' revisions changes whenever one of them does.
-fn group_key(thread: &str, items: &[ItemKey], folded: bool) -> String {
-    let (Some(first), Some(last)) = (items.first(), items.last()) else {
-        return format!("{thread}|end");
-    };
-    let revs = items.iter().fold(0u64, |sum, k| sum.wrapping_add(k.rev));
-    format!("{thread}|g{}~{}@{revs}{}", first.id, last.id, if folded { 'f' } else { 'o' })
+/// The visible summary travels in the row key. Drawing a live group needs
+/// only the last call's label, even when earlier calls had large outputs.
+#[derive(Clone, Copy)]
+struct GroupHeader<'a> {
+    first: u64,
+    last: u64,
+    count: usize,
+    status: &'a str,
+    folded: bool,
 }
 
-/// A group header's row key, read back: (first item, last item, folded).
-fn parse_group_key(rest: &str) -> Option<(u64, u64, bool)> {
-    let (ids, state) = rest.strip_prefix('g')?.split_once('@')?;
-    let (first, last) = ids.split_once('~')?;
-    Some((first.parse().ok()?, last.parse().ok()?, state.ends_with('f')))
+impl<'a> GroupHeader<'a> {
+    fn parse(key: &'a str) -> Option<Self> {
+        let mut fields = key.strip_prefix("g:")?.split(':');
+        Some(Self {
+            first: fields.next()?.parse().ok()?,
+            last: fields.next()?.parse().ok()?,
+            count: fields.next()?.parse().ok()?,
+            status: fields.next()?,
+            folded: fields.next()? == "f",
+        })
+    }
+}
+
+fn group_key(
+    thread: &str,
+    items: &[ItemKey],
+    group: &groups::Group,
+    folded: bool,
+    running: bool,
+) -> String {
+    let first = items[group.items.start].id;
+    let last = &items[group.items.end - 1];
+    let count = group.count;
+    let status = match group.status {
+        Call::Ok => "ok",
+        Call::Failed => "failed",
+        Call::Pending => "pending",
+        Call::Running if running => "running",
+        Call::Running => "incomplete",
+    };
+    let state = if folded { "f" } else { "o" };
+    format!("{thread}|g:{first}:{}:{count}:{status}:{state}:{}", last.id, last.rev)
 }
 
 /// The thread of a "<thread>|<item>" slot.
@@ -685,14 +713,12 @@ impl Conversation {
             return empty_state(info);
         }
         let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
-        let rows = self.rows(thread, &items, running);
+        let rows = self.rows(thread, &items);
         let mut keys: Vec<String> = rows
             .iter()
             .map(|row| match row {
                 &Row::Item(ix) => self.row_key(thread, &items[ix], items.get(ix + 1), running),
-                Row::Header { items: range, folded } => {
-                    group_key(thread, &items[range.clone()], *folded)
-                }
+                Row::Header { group, folded } => group_key(thread, &items, group, *folded, running),
             })
             .collect();
         // Breathing room under the last row.
@@ -705,9 +731,9 @@ impl Conversation {
     }
 
     /// The transcript's rows: its items, with groups of tool calls folded.
-    fn rows(&mut self, thread: &str, items: &[ItemKey], running: bool) -> Vec<Row> {
+    fn rows(&mut self, thread: &str, items: &[ItemKey]) -> Vec<Row> {
         let kinds: Vec<Kind> = items.iter().map(|key| self.item_info(thread, key).1).collect();
-        let groups: Vec<Group> = groups::find(&kinds, running);
+        let groups = groups::find(&kinds);
         groups::rows(items.len(), &groups, &|first, foldable| {
             self.folded_groups
                 .get(&format!("{thread}|{}", items[first].id))
@@ -2094,23 +2120,9 @@ fn tool_label(tool: &ToolItem, input: &Value) -> (&'static str, String, String) 
 
 /// A group of tool calls' header (`groups`), from item `first` to `last`.
 /// Folded, it says how many calls there were and shows the last one's row,
-/// with a check, or an x if any failed. Unfolded, just the count.
-fn tool_group(thread: &str, first: u64, last: u64, folded: bool) -> El {
-    let items = host::thread_items(thread);
-    let at = |id: u64| items.iter().position(|k| k.id == id);
-    let (Some(start), Some(end)) = (at(first), at(last)) else { return div() };
-    let tools: Vec<ToolItem> = items
-        .get(start..=end)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|k| match host::thread_item(thread, k.id) {
-            Some(Item::Tool(tool)) => Some(tool),
-            _ => None,
-        })
-        .collect();
-    let failed = tools.iter().any(|t| {
-        t.permission == PermissionState::Denied || t.output.as_ref().is_some_and(|o| o.is_error)
-    });
+/// with the aggregate status. Unfolded, just the count.
+fn tool_group(thread: &str, header: GroupHeader<'_>) -> El {
+    let GroupHeader { first, last, count, status, folded } = header;
     let slot = format!("{thread}|{first}");
     let row = div()
         .id(format!("group-{slot}"))
@@ -2130,12 +2142,14 @@ fn tool_group(thread: &str, first: u64, last: u64, folded: bool) -> El {
         )
         .child(div().flex_none().medium().text_color("text-muted").child(format!(
             "{} call{}",
-            tools.len(),
-            plural(tools.len())
+            count,
+            plural(count)
         )));
-    let last_call = tools.last().filter(|_| folded);
-    let Some(tool) = last_call else { return row };
-    let (last_icon, name, summary) = tool_label(tool, &parse_input(&tool.input));
+    if !folded {
+        return row;
+    }
+    let Some(Item::Tool(tool)) = host::thread_item(thread, last) else { return row };
+    let (last_icon, name, summary) = tool_label(&tool, &parse_input(&tool.input));
     row.child(div().flex_none().text_color("text-faint").child("·"))
         .child(icon(last_icon).size(14.).text_color("text-faint"))
         .child(div().flex_none().text_color("text-muted").child(name))
@@ -2149,10 +2163,12 @@ fn tool_group(thread: &str, first: u64, last: u64, folded: bool) -> El {
                 .text_color("text-faint")
                 .child(summary),
         )
-        .child(if failed {
-            icon("x").size(14.).text_color("danger")
-        } else {
-            icon("check").size(14.).text_color("success")
+        .child(match status {
+            "failed" => icon("x").size(14.).text_color("danger"),
+            "running" => spinner(),
+            "pending" => pill("Needs approval", "warning", "warning-soft"),
+            "ok" => icon("check").size(14.).text_color("success"),
+            _ => div(),
         })
         // Where a call's row has its chevron, so the checks line up.
         .child(div().flex_none().size(12.))
@@ -2989,17 +3005,16 @@ impl Conversation {
             .iter()
             .position(|key| key.id == item)
             .ok_or_else(|| format!("Thread {thread} has no item {item}."))?;
-        let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
-        let rows = self.rows(thread, &items, running);
+        let rows = self.rows(thread, &items);
         let row = rows
             .iter()
             .position(|row| match row {
                 Row::Item(ix) => *ix == at,
-                Row::Header { items: range, folded } => *folded && range.contains(&at),
+                Row::Header { group, folded } => *folded && group.items.contains(&at),
             })
             .ok_or_else(|| format!("Item {item} isn't in the transcript."))?;
-        if let Some(Row::Header { items: range, folded: true }) = rows.get(row) {
-            self.folded_groups.insert(format!("{thread}|{}", items[range.start].id), false);
+        if let Some(Row::Header { group, folded: true }) = rows.get(row) {
+            self.folded_groups.insert(format!("{thread}|{}", items[group.items.start].id), false);
             host::request_render();
         }
         let row = u32::try_from(row).map_err(|_| "The transcript is too long.".to_owned())?;
