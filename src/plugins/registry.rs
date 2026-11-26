@@ -1515,22 +1515,31 @@ pub fn rebind_keys(cx: &mut App) {
 
 /// Keep the panels `plugin_id` mounts in other plugins' views, replacing
 /// what it added before. Ones naming a panel it doesn't declare are dropped.
-fn extend(plugin_id: &str, mut extensions: Vec<t::Extension>, cx: &mut App) {
+fn extend(plugin_id: &str, extensions: Vec<t::Extension>, cx: &mut App) {
     cx.update_global::<PluginRegistry, _>(|registry, _| {
-        for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+        let hidden: Vec<bool> = registry
+            .entries
+            .iter()
+            .map(|e| registry.hidden_by_copy(&e.key, e.origin))
+            .collect();
+        for (entry, is_hidden) in registry.entries.iter_mut().zip(hidden) {
+            if entry.id() != Some(plugin_id) {
+                continue;
+            }
             let declared = |name: &str| {
                 entry.manifest.as_ref().is_some_and(|m| m.panels.iter().any(|p| p.name == name))
             };
-            extensions.retain(|x| {
+            let mut kept = extensions.clone();
+            kept.retain(|x| {
                 let ok = !x.point.is_empty()
                     && declared(&x.panel)
                     && (x.summary.is_empty() || declared(&x.summary));
-                if !ok {
+                if !ok && !is_hidden && entry.instance.is_some() {
                     plugin_log!(plugin_id, "[plugin {plugin_id}] extend: ignoring {:?} at {:?}: not a panel it declares", x.panel, x.point);
                 }
                 ok
             });
-            entry.extensions.clone_from(&extensions);
+            entry.extensions = kept;
         }
     });
 }
@@ -2845,5 +2854,43 @@ pub(crate) mod tests {
         for bad in ["", "a b", "v1.", "x:", "y)"] {
             assert!(!mention_token_ok(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn extend_filters_per_entry_so_customized_builtin_keeps_new_panels() {
+        let panel = |name: &str, title: &str| t::SurfaceInfo {
+            name: name.into(),
+            title: title.into(),
+            description: String::new(),
+            window: None,
+        };
+        let mut builtin = entry("github-pr", Origin::Builtin, "hal.github-pr");
+        builtin.manifest.as_mut().unwrap().panels = vec![panel("pr", "PR")];
+        let mut custom = entry("github-pr", Origin::User, "hal.github-pr");
+        custom.manifest.as_mut().unwrap().panels =
+            vec![panel("pr", "PR"), panel("section", "Pull requests"), panel("summary", "Summary")];
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(registry(vec![builtin, custom]));
+            extend(
+                "hal.github-pr",
+                vec![t::Extension {
+                    point: "hal.conversation/drawer".into(),
+                    panel: "section".into(),
+                    title: "Pull requests".into(),
+                    icon: "git-branch".into(),
+                    summary: "summary".into(),
+                    order: 20,
+                }],
+                cx,
+            );
+            let reg = cx.global::<PluginRegistry>();
+            assert!(reg.entries[0].extensions.is_empty(), "old builtin lacks section/summary");
+            assert_eq!(
+                reg.entries[1].extensions.len(),
+                1,
+                "customized copy declares section/summary and keeps its extension"
+            );
+        });
     }
 }

@@ -20,6 +20,9 @@ pub struct PrContext<'a> {
     /// Candidate local project folders for starting a worktree thread:
     /// `(path, name)`, with the repository's own checkout first.
     pub projects: Vec<(String, String)>,
+    /// Whether this PR is watched for submitted-review notifications (`None`
+    /// for merged/closed PRs where the toggle isn't shown).
+    pub watching: Option<bool>,
 }
 
 /// Input id for the Timeline's comment box in `pane_key`.
@@ -116,7 +119,7 @@ pub fn pr(
     div()
         .size_full()
         .flex_col()
-        .child(header(key, pr, st))
+        .child(header(key, pr, st, ctx))
         .when_some(bar, El::child)
         .when_some(overlay_panel, El::child)
         .when_some(action_err, El::child)
@@ -140,7 +143,7 @@ pub fn pr(
         .child(hints(pr, ui.tab, ctx))
 }
 
-fn header(key: &Key, pr: &Pr, st: &PrState) -> El {
+fn header(key: &Key, pr: &Pr, st: &PrState, ctx: &PrContext<'_>) -> El {
     let repo = div()
         .flex_row()
         .items_center()
@@ -170,6 +173,17 @@ fn header(key: &Key, pr: &Pr, st: &PrState) -> El {
                 .child(icon("alert").size(12.))
                 .child("Conflicts")
         });
+    let notify = ctx.watching.map(|on| {
+        let tip = if on {
+            "Review notifications on — click to mute"
+        } else {
+            "Review notifications off — click to watch"
+        };
+        icon_button(if on { "bell" } else { "bell-off" })
+            .tooltip(tip)
+            .when(on, |d| d.text_color("accent"))
+            .on_click("toggle-notify")
+    });
     let to_list = icon_button("list").tooltip("All pull requests (/)").on_click("other");
     let refresh = if st.asked {
         div().size(24.).flex_row().items_center().justify_center().child(spinner())
@@ -183,6 +197,7 @@ fn header(key: &Key, pr: &Pr, st: &PrState) -> El {
         .child(div().flex_1().min_w_0().flex_row().child(repo))
         .when_some(conflicts, El::child)
         .child(state_pill(pr.state))
+        .when_some(notify, El::child)
         .child(refresh)
         .child(to_list);
     let checkout = format!("gh pr checkout {}", key.number);
@@ -1501,6 +1516,48 @@ fn key_label(key: &str) -> String {
         "shift-c" => "⇧C".into(),
         other => other.to_owned(),
     }
+}
+
+/// Settings › Pull requests.
+pub fn settings(notify_reviews: bool, hl: Option<&str>) -> El {
+    let option = |label: &str, on: bool, value: &str| {
+        div()
+            .flex_1()
+            .flex_row()
+            .items_center()
+            .gap(10.)
+            .px(10.)
+            .py(8.)
+            .rounded(8.)
+            .border_1()
+            .border_color(if on { "accent" } else { "border" })
+            .when(on, |d| d.bg("accent-soft"))
+            .hover(|s| s.bg("surface-hover"))
+            .on_click(action("settings-notify", value))
+            .child(icon("check").size(14.).text_color("accent").when(!on, |d| d.opacity(0.)))
+            .child(text(label.to_owned()).text_sm())
+    };
+    div()
+        .size_full()
+        .scroll_y()
+        .p(18.)
+        .flex_col()
+        .gap(10.)
+        .child(settings_heading("Review notifications", hl == Some("review-notifications")))
+        .child(
+            text(
+                "Notify when someone submits a review on one of your open pull requests \
+                 while it's open in a pane or tab. Uses GitHub's live `gh event` stream; \
+                 you can also mute or watch any pull request with the bell icon in its header.",
+            )
+            .text_xs()
+            .text_color("text-muted"),
+        )
+        .child(div().flex_row().gap(6.).child(option("On", notify_reviews, "on")).child(option(
+            "Off",
+            !notify_reviews,
+            "off",
+        )))
 }
 
 // ---- Numbers ------------------------------------------------------------------------

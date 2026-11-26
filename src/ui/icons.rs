@@ -172,6 +172,8 @@ pub enum Icon {
     CircleX,
     /// Arrows out to two corners: show something bigger (a diagram).
     Maximize,
+    Bell,
+    BellOff,
 }
 
 impl Icon {
@@ -228,6 +230,8 @@ impl Icon {
             Icon::CircleCheck => "circle-check",
             Icon::CircleX => "circle-x",
             Icon::Maximize => "maximize",
+            Icon::Bell => "bell",
+            Icon::BellOff => "bell-off",
         }
     }
 
@@ -352,6 +356,12 @@ impl Icon {
             }
             Icon::CircleX => r#"<circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/>"#,
             Icon::Maximize => r#"<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>"#,
+            Icon::Bell => {
+                r#"<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>"#
+            }
+            Icon::BellOff => {
+                r#"<path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5"/><path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><path d="M2 2l20 20"/>"#
+            }
             Icon::Glow => {
                 r#"<defs><radialGradient id="g"><stop offset="0" stop-opacity="1"/><stop offset=".2" stop-opacity=".82"/><stop offset=".4" stop-opacity=".5"/><stop offset=".6" stop-opacity=".22"/><stop offset=".8" stop-opacity=".06"/><stop offset="1" stop-opacity="0"/></radialGradient></defs><circle cx="12" cy="12" r="12" fill="url(#g)" stroke="none"/>"#
             }
@@ -371,7 +381,7 @@ impl Icon {
         Icon::ALL.iter().copied().find(|i| i.name() == name)
     }
 
-    const ALL: [Icon; 51] = [
+    const ALL: [Icon; 53] = [
         Icon::Plus,
         Icon::ArrowUp,
         Icon::Stop,
@@ -423,6 +433,8 @@ impl Icon {
         Icon::CircleCheck,
         Icon::CircleX,
         Icon::Maximize,
+        Icon::Bell,
+        Icon::BellOff,
     ];
 }
 
