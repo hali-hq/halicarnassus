@@ -1,8 +1,8 @@
-//! A new thread's project chip: which project (folder) it starts in, and a
+//! A new thread's project menu: which project (folder) it starts in, and a
 //! menu to move it to another one, or to any folder through the system's
-//! picker, before its first message (`move-thread-to-folder`). ⌥O, a click
-//! on the chip or on the greeting's project name (`project-menu`) opens it;
-//! typing filters, ↑/↓ and Enter pick, Escape closes.
+//! picker, before its first message (`move-thread-to-folder`). ⌥O or a click
+//! on the greeting's project name (`project-menu`) opens it; typing filters,
+//! ↑/↓ and Enter pick, Escape closes.
 
 use super::*;
 
@@ -137,33 +137,12 @@ impl Composer {
         self.close_project_menu(thread);
     }
 
-    /// The chip in a new thread's toolbar: the project's name (only its
-    /// icon when `tight`), opening the menu above it.
-    pub(crate) fn project_chip(&self, thread: &str, open: Option<Menu>, tight: bool) -> El {
+    /// The menu itself, anchored above the composer card when open.
+    pub(crate) fn project_menu(&self, thread: &str) -> El {
         let projects = host::projects();
-        let name = current(&projects, thread)
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "Project".to_owned());
-        let key = self.keys.label(Switch::Project).map(|k| format!(" ({k})")).unwrap_or_default();
-        let panel =
-            if open == Some(Menu::Project) { self.project_menu(thread, &projects) } else { div() };
-        menu_trigger(
-            thread,
-            Menu::Project,
-            open,
-            "folder",
-            if tight { String::new() } else { name.clone() },
-            None,
-            "text-muted",
-            panel,
-        )
-        .tooltip(format!("Start this thread in another project: {name}{key}"))
-    }
-
-    fn project_menu(&self, thread: &str, projects: &[Project]) -> El {
-        let here = current(projects, thread).map(|p| p.path.as_str());
+        let here = current(&projects, thread).map(|p| p.path.as_str());
         let mut list = div().flex_col();
-        for (ix, row) in rows(projects, &self.project_query).into_iter().enumerate() {
+        for (ix, row) in rows(&projects, &self.project_query).into_iter().enumerate() {
             let picked = ix == self.project_picked;
             let (glyph, label, detail, selected) = match row {
                 Row::Project(p) => {

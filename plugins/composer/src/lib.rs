@@ -2011,7 +2011,6 @@ impl Composer {
                 // Short and worth reading whole (Full access is a warning).
                 .flex_none(),
             )
-            .when(fresh, |d| d.child(self.project_chip(thread, open, tight)))
             .when(worktree_ok, |d| {
                 d.child(worktree_tick(
                     thread,
@@ -2069,12 +2068,25 @@ impl Composer {
             .when(!waiting.is_empty(), |d| d.child(outbox(thread, waiting)))
             .child(
                 // Zero-height strip at the card's top edge: the completion
-                // popup hangs above it at the card's full width.
+                // popup hangs above it at the card's full width, and a new
+                // thread's project menu centers above it.
                 div()
                     .w_full()
                     .h(0.)
                     .relative()
-                    .when_some(st.completion.as_ref(), |d, c| d.child(completion_popup(thread, c))),
+                    .when_some(st.completion.as_ref(), |d, c| d.child(completion_popup(thread, c)))
+                    .when(fresh && open == Some(Menu::Project), |d| {
+                        d.child(
+                            div().w_full().h(0.).flex_row().justify_center().child(
+                                div()
+                                    .w_full()
+                                    .max_w(360.)
+                                    .h(0.)
+                                    .relative()
+                                    .child(self.project_menu(thread)),
+                            ),
+                        )
+                    }),
             )
             .child(card)
             .when(pane_focused, |d| {

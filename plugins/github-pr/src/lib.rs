@@ -86,6 +86,10 @@ const MEMORY_PRS: usize = 40;
 const STORED_PRS: usize = 20;
 /// `kv`: the newest stored pull requests' names, a line each.
 const PR_INDEX: &str = "pr-index";
+/// `kv`: thread↔PR links the user explicitly unlinked (`thread_id\tpr_name`).
+const DISMISSED_LINKS_KEY: &str = "unlinked-threads";
+/// Maximum dismissed links kept in `kv`.
+const MAX_DISMISSED_LINKS: usize = 200;
 /// A read of the pull request that hasn't answered in this long is given up.
 const GIVE_UP_SECS: u64 = 60;
 /// Lines of one file's diff shown at most.
@@ -369,6 +373,9 @@ struct Prs {
     drawer_threads: HashSet<String>,
     /// Cached `owner/repo#n` → `(thread_id, title)` for O(1) lookup in `render`.
     pr_to_thread: HashMap<String, (String, String)>,
+    /// `(thread_id, owner/repo#n)` pairs the user explicitly unlinked (newest
+    /// first, PR name lowercased, persisted in `kv`).
+    dismissed_links: Vec<(String, String)>,
     /// Debounce timer token for background thread link scanning.
     thread_settling: Option<String>,
     /// Whether an open list view has triggered its initial thread scan.
@@ -409,6 +416,7 @@ impl Plugin for Prs {
 
     fn init(&mut self, previous: Option<String>) {
         self.load_scope();
+        self.load_dismissed_links();
         // Each pane's tabs and repository, kept over a reload.
         let panes = previous.as_deref().and_then(json::Value::parse);
         let panes = panes.as_ref().and_then(|p| p.get("panes")).and_then(json::Value::as_object);
@@ -761,6 +769,11 @@ impl Plugin for Prs {
                     process::kill(&id);
                     process::forget(&id);
                     self.jobs.remove(&id);
+                }
+                let before = self.dismissed_links.len();
+                self.dismissed_links.retain(|(t, _)| t != &thread);
+                if self.dismissed_links.len() != before {
+                    self.save_dismissed_links();
                 }
                 if self.drawer_threads.remove(&thread) {
                     self.declare();
@@ -1268,14 +1281,7 @@ impl Prs {
                 }
                 self.publish();
                 if changed {
-                    if self
-                        .prs
-                        .get(&name)
-                        .and_then(|s| s.pr.as_ref())
-                        .is_some_and(Pr::has_conflicts)
-                    {
-                        self.probe_project_repos();
-                    }
+                    self.probe_project_repos();
                     self.rebuild_pr_thread_map();
                 }
                 if reread {
@@ -1392,6 +1398,58 @@ impl Prs {
             self.focus_next = Some(key.to_string());
         }
         host::open(&Ref::new(ID, key.to_string()).as_string(), Placement::Auto);
+        host::request_render();
+    }
+
+    /// Show a pull request opened from a thread's drawer as a tab in that
+    /// thread's pane.
+    fn open_in_thread_tab(&mut self, view: Option<u64>, thread: &str, key: &Key) {
+        let name = key.to_string();
+        self.focus_next = Some(name.clone());
+        let reference = Ref::new(ID, name).as_string();
+        workspace::open_in_thread_tab(view, thread, &reference);
+        host::request_render();
+    }
+
+    fn load_dismissed_links(&mut self) {
+        self.dismissed_links.clear();
+        let Some(raw) = host::kv_get(DISMISSED_LINKS_KEY) else { return };
+        for line in raw.lines() {
+            if let Some((thread, pr)) = line.split_once('\t')
+                && !thread.is_empty()
+                && !pr.is_empty()
+            {
+                let pair = (thread.to_owned(), pr.to_ascii_lowercase());
+                if !self.dismissed_links.contains(&pair) {
+                    self.dismissed_links.push(pair);
+                }
+            }
+        }
+        self.dismissed_links.truncate(MAX_DISMISSED_LINKS);
+    }
+
+    fn save_dismissed_links(&self) {
+        if self.dismissed_links.is_empty() {
+            host::kv_set(DISMISSED_LINKS_KEY, None);
+        } else {
+            let body: Vec<String> =
+                self.dismissed_links.iter().map(|(t, p)| format!("{t}\t{p}")).collect();
+            host::kv_set(DISMISSED_LINKS_KEY, Some(&body.join("\n")));
+        }
+    }
+
+    fn dismiss_link(&mut self, thread_id: &str, pr_name: &str) {
+        let pair = (thread_id.to_owned(), pr_name.to_ascii_lowercase());
+        self.dismissed_links.retain(|existing| existing != &pair);
+        self.dismissed_links.insert(0, pair);
+        self.dismissed_links.truncate(MAX_DISMISSED_LINKS);
+        self.save_dismissed_links();
+        if let Some(links) = self.thread_links.get_mut(thread_id)
+            && links.pinned_pr.as_ref().is_some_and(|k| k.to_string().eq_ignore_ascii_case(pr_name))
+        {
+            links.pinned_pr = None;
+        }
+        self.rebuild_pr_thread_map();
         host::request_render();
     }
 
@@ -1746,8 +1804,21 @@ impl Prs {
             return;
         }
         if verb == "drawer-open" {
-            if let Some(key) = Key::parse(arg) {
+            if let Some((thread, name)) = arg.split_once('|')
+                && let Some(key) = Key::parse(name)
+            {
+                self.open_in_thread_tab(self.view.as_ref().map(|(v, _)| *v), thread, &key);
+            } else if let Some(key) = Key::parse(arg) {
                 self.open(&key, true);
+            }
+            return;
+        }
+        if verb == "unlink-thread" {
+            if let Some((thread_id, pr_name)) = arg.split_once('|')
+                && !thread_id.is_empty()
+                && !pr_name.is_empty()
+            {
+                self.dismiss_link(thread_id, pr_name);
             }
             return;
         }
@@ -2522,29 +2593,21 @@ impl Prs {
         }
     }
 
-    /// The newest live thread linked to pull request `key` (by checked-out head
-    /// branch or by a PR URL / `gh pr checkout` in its transcript). Called on
-    /// demand from actions, never during `render`.
-    fn linked_thread_for(&mut self, key: &Key, head_branch: &str) -> Option<ThreadSummary> {
-        let slug = key.slug();
-        let mut all = host::threads();
-        all.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-        for t in all {
-            let location = host::thread_location(&t.id);
-            if let Some(loc) = &location
-                && threads::branch_matches(&t.cwd, loc, &self.repo_by_folder, &slug, head_branch)
-            {
-                return Some(t);
-            }
-            let repo = threads::repo_of_thread(&t.cwd, location.as_ref(), &self.repo_by_folder);
+    /// The newest live thread linked to pull request `key`, guaranteed to agree
+    /// with `pr_to_thread` (prefers strong links over same-repo user mentions
+    /// and skips dismissed links). Called on demand from actions, never during
+    /// `render`.
+    fn linked_thread_for(&mut self, key: &Key, _head_branch: &str) -> Option<ThreadSummary> {
+        self.probe_project_repos();
+        for t in host::threads() {
             let links = self.thread_links.entry(t.id.clone()).or_default();
             links.transcript.scan(&t.id);
             links.scanned = true;
-            if links.linked_keys(repo).contains(key) {
-                return Some(t);
-            }
         }
-        None
+        self.rebuild_pr_thread_map();
+        let pr_name = key.to_string();
+        let (thread_id, _) = self.pr_to_thread.get(&pr_name)?;
+        host::threads().into_iter().find(|t| &t.id == thread_id)
     }
 
     /// Candidate local projects for starting a thread on `slug`: matching
