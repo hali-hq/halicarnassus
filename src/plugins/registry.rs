@@ -1167,7 +1167,19 @@ pub fn claimed_link(reference: &str, cx: &App) -> Option<String> {
 
 /// Let Preview handle media links. A disabled or older Preview leaves
 /// the normal file viewer available.
-pub fn open_file_link(path: String, cx: &mut App) {
+pub fn open_file_link(path: String, image_source: Option<(&str, usize)>, cx: &mut App) {
+    if let Some((source, offset)) = image_source
+        && let Some(source) = source.strip_prefix("transcript-images:")
+        && instance("hal.preview", cx).is_some()
+    {
+        let args = [source.to_owned(), offset.to_string(), path.clone()];
+        if call_method("hal.conversation", "preview-linked-image", &args, &host_caller(), cx)
+            .as_deref()
+            == Ok("shown")
+        {
+            return;
+        }
+    }
     let args = [path];
     if call_method("hal.preview", "preview-link", &args, &host_caller(), cx).as_deref()
         != Ok("shown")

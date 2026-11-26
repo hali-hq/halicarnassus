@@ -71,6 +71,8 @@ struct Style {
 
 #[derive(Debug)]
 struct Link {
+    /// Position in the original Markdown, including links in other blocks.
+    source_offset: usize,
     range: std::ops::Range<usize>,
     url: String,
     /// Shown when the link is hovered. Empty: nothing.
@@ -142,7 +144,13 @@ impl Inline {
         for range in found {
             self.mark_link(range.clone());
             let url = self.text[range.clone()].to_owned();
-            self.links.push(Link { range, url, title: String::new(), chip: false });
+            self.links.push(Link {
+                source_offset: 0,
+                range,
+                url,
+                title: String::new(),
+                chip: false,
+            });
         }
         self.links.sort_by_key(|l| l.range.start);
     }
@@ -439,7 +447,13 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
                         let end = inline.text.len();
                         if end > start {
                             let chip = chip(&url);
-                            inline.links.push(Link { range: start..end, url, title, chip });
+                            inline.links.push(Link {
+                                source_offset: range.start,
+                                range: start..end,
+                                url,
+                                title,
+                                chip,
+                            });
                         }
                     }
                     style.link = !link_stack.is_empty();
@@ -534,6 +548,7 @@ struct Ctx<'a> {
     counter: usize,
     sel: &'a mut SelCtx,
     on_link: Option<LinkHandler>,
+    image_source: Option<SharedString>,
     fences: Option<FenceHandler<'a>>,
     /// For measuring text (a table's columns).
     window: &'a Window,
@@ -569,11 +584,12 @@ pub fn render<'a>(
     doc: &Document,
     sel: &'a mut SelCtx,
     on_link: Option<LinkHandler>,
+    image_source: Option<SharedString>,
     fences: Option<FenceHandler<'a>>,
     window: &'a Window,
 ) -> AnyElement {
     let blocks = &doc.0;
-    let mut ctx = Ctx { id: id.into(), counter: 0, sel, on_link, fences, window };
+    let mut ctx = Ctx { id: id.into(), counter: 0, sel, on_link, image_source, fences, window };
     div()
         .flex()
         .flex_col()
@@ -683,9 +699,19 @@ pub fn opens_itself(url: &str) -> bool {
 /// the app's browser if a plugin shows them (⌘- or ⌥-click: the default
 /// browser), anything else with `on_link`, or outside the app without one.
 pub fn follow_link(url: &str, on_link: Option<&LinkHandler>, window: &mut Window, cx: &mut App) {
+    follow_link_from(url, on_link, None, window, cx)
+}
+
+fn follow_link_from(
+    url: &str,
+    on_link: Option<&LinkHandler>,
+    image_source: Option<(&str, usize)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let plain = !(window.modifiers().platform || window.modifiers().alt);
     if let Some(path) = local_file_link(url) {
-        crate::plugins::registry::open_file_link(path.into_owned(), cx);
+        crate::plugins::registry::open_file_link(path.into_owned(), image_source, cx);
     } else if app_reference(url).is_some() {
         crate::plugins::registry::open_link(url, cx)
     } else if routed(url) {
@@ -797,7 +823,8 @@ fn render_runs(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla, runs: Vec<TextRu
     }
     let layout = text.layout().clone();
     let ranges: Vec<_> = inline.links.iter().map(|l| l.range.clone()).collect();
-    let urls: Rc<Vec<String>> = Rc::new(inline.links.iter().map(|l| l.url.clone()).collect());
+    let urls: Rc<Vec<_>> =
+        Rc::new(inline.links.iter().map(|l| (l.url.clone(), l.source_offset)).collect());
     let titles: Vec<(std::ops::Range<usize>, SharedString)> = inline
         .links
         .iter()
@@ -805,10 +832,17 @@ fn render_runs(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla, runs: Vec<TextRu
         .map(|l| (l.range.clone(), l.title.clone().into()))
         .collect();
     let on_link = ctx.on_link.clone();
+    let image_source = ctx.image_source.clone();
     let mut interactive =
         InteractiveText::new(ctx.next_id(), text).on_click(ranges, move |ix, window, cx| {
-            if let Some(url) = urls.get(ix) {
-                follow_link(url, on_link.as_ref(), window, cx);
+            if let Some((url, offset)) = urls.get(ix) {
+                follow_link_from(
+                    url,
+                    on_link.as_ref(),
+                    image_source.as_deref().map(|id| (id, *offset)),
+                    window,
+                    cx,
+                );
             }
         });
     if !titles.is_empty() {

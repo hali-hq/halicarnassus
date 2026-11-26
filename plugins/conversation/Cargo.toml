@@ -10,3 +10,5 @@ crate-type = ["cdylib"]
 
 [dependencies]
 hal-sdk = { path = "../sdk" }
+pulldown-cmark = { version = "0.13", default-features = false }
+url = "2"
