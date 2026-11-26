@@ -31,6 +31,7 @@
 //! crash, reload or restart in place) carries on.
 
 mod acp;
+mod quota;
 
 use std::collections::BTreeMap;
 
@@ -41,7 +42,7 @@ use hal_sdk::{
         self, BlockKind, Command, ContentBlock, Delta, Event, ProviderInfo, Request, StartRequest,
     },
     json::Value,
-    process::{self, Lines, Spawn},
+    process::{self, Lines, Output, Spawn},
     *,
 };
 
@@ -52,6 +53,11 @@ const SESSIONS: &str = "sessions";
 const PROBE: &str = "probe";
 /// `agy --version`, run while Antigravity is off to tell whether it's installed.
 const DETECT: &str = "detect";
+/// `agy --output-format json -p /usage`, run when Settings › Antigravity opens
+/// (or on Refresh) to show each model group's remaining allowance.
+const QUOTA: &str = "quota";
+/// Re-check the usage allowance when Settings opens again after this many seconds.
+const QUOTA_STALE_SECS: u64 = 60;
 /// Our Settings section, a tab in Settings › Providers.
 const SETTINGS: &str = "settings";
 /// `host::kv_*`: `on` once the user turned Antigravity on. Unset: off.
@@ -60,7 +66,7 @@ const ENABLED_KEY: &str = "enabled";
 const TOGGLE: &str = "toggle";
 const INSTALL_URL: &str = "https://antigravity.google";
 /// What to do when Antigravity says it needs a login.
-const LOG_IN: &str = "Antigravity isn't logged in: run `agy` in a terminal and log in.";
+pub(crate) const LOG_IN: &str = "Antigravity isn't logged in: run `agy` in a terminal and log in.";
 /// The composer: its `models` panel lists our models to tick or untick.
 const COMPOSER: &str = "hal.composer";
 /// The probe's requests: the one whose answer lists the models.
@@ -337,6 +343,16 @@ struct Antigravity {
     probe: Option<(Lines, Vec<String>)>,
     /// The models the probe found, for which effort levels each takes.
     models: Vec<agent::Model>,
+    /// The user's subscription tier ("Google AI Pro"), from the probe.
+    tier: Option<String>,
+    /// The usage-allowance check running now: its output reader and buffered text.
+    quota_proc: Option<(Output, String)>,
+    /// The last usage allowance report read, and when (Unix seconds).
+    quota: Option<(quota::Quota, u64)>,
+    /// Why the last usage-allowance check failed.
+    quota_error: Option<String>,
+    /// The Settings view that last triggered an automatic usage check.
+    settings_view: Option<u64>,
     /// The user turned Antigravity on (in Settings).
     enabled: bool,
     status: Status,
@@ -861,6 +877,10 @@ impl Antigravity {
             self.look();
         } else {
             self.stop_probe();
+            self.stop_quota();
+            self.tier = None;
+            self.quota = None;
+            self.quota_error = None;
             self.report(Status::Off, Vec::new());
         }
         Ok(())
@@ -942,7 +962,14 @@ impl Antigravity {
             match (message.get("result"), message.get("error")) {
                 (Some(result), _) => {
                     let models = acp::models(result);
+                    self.tier = acp::tier(result);
                     self.report(Status::Ready(models.len()), models);
+                    let settings_open = self
+                        .settings_view
+                        .is_some_and(|id| host::views().iter().any(|v| v.id == id));
+                    if settings_open && self.quota_stale() {
+                        self.fetch_quota();
+                    }
                 }
                 (None, error) => {
                     let why = match error.map(error_text) {
@@ -971,6 +998,60 @@ impl Antigravity {
         }
         process::forget(PROBE);
     }
+
+    // ---- Usage allowance ----------------------------------------------------------
+
+    /// Whether the cached usage allowance is missing or old enough to re-check.
+    fn quota_stale(&self) -> bool {
+        self.quota_proc.is_none()
+            && self
+                .quota
+                .as_ref()
+                .is_none_or(|(_, at)| host::now().saturating_sub(*at) >= QUOTA_STALE_SECS)
+    }
+
+    fn stop_quota(&mut self) {
+        self.quota_proc = None;
+        process::kill(QUOTA);
+        process::forget(QUOTA);
+    }
+
+    /// Run `agy --output-format json -p /usage` to read each model group's
+    /// remaining allowance.
+    fn fetch_quota(&mut self) {
+        self.stop_quota();
+        self.quota_error = None;
+        let start = Spawn::new(["/usr/bin/env", "agy", "--output-format", "json", "-p", "/usage"])
+            .cwd("/tmp")
+            .start(QUOTA);
+        if let Err(err) = start {
+            self.quota_error = Some(format!("Couldn't run Antigravity: {err}"));
+            return;
+        }
+        process::close_stdin(QUOTA);
+        self.quota_proc = Some((Output::new(QUOTA), String::new()));
+    }
+
+    fn quota_output(&mut self) {
+        let Some((out, buf)) = &mut self.quota_proc else {
+            return;
+        };
+        buf.push_str(&out.read_string());
+    }
+
+    fn quota_exited(&mut self, code: Option<i32>) {
+        if let Some((mut out, mut buf)) = self.quota_proc.take() {
+            buf.push_str(&out.read_string());
+            match quota::parse(&buf) {
+                Some(report) => {
+                    self.quota = Some((report, host::now()));
+                    self.quota_error = None;
+                }
+                None => self.quota_error = Some(quota::failure(&buf, code)),
+            }
+        }
+        process::forget(QUOTA);
+    }
 }
 
 impl Plugin for Antigravity {
@@ -987,6 +1068,11 @@ impl Plugin for Antigravity {
                 "antigravity agy google gemini provider enable disable turn on off models",
             )
             .setting(
+                "usage",
+                "Usage allowance",
+                "antigravity quota limit allowance remaining weekly 5-hour refill reset",
+            )
+            .setting(
                 "models",
                 "Models in the picker",
                 "antigravity gemini hide show model list picker",
@@ -1001,6 +1087,7 @@ impl Plugin for Antigravity {
         interests::subscribe(&[]);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
         host::extend(&[settings_subsection(SETTINGS_PROVIDERS, SETTINGS, NAME, "bot", 3)]);
+        self.stop_quota();
         self.enabled = host::kv_get(ENABLED_KEY).is_some_and(|v| v == "on");
         if self.enabled {
             self.look();
@@ -1010,7 +1097,7 @@ impl Plugin for Antigravity {
         }
         // What happened while no instance was running (a crash, a reload).
         for info in process::list() {
-            if info.id == PROBE || info.id == DETECT {
+            if info.id == PROBE || info.id == DETECT || info.id == QUOTA {
                 continue;
             }
             if !self.sessions.contains_key(&info.id) {
@@ -1028,7 +1115,16 @@ impl Plugin for Antigravity {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         match view.surface.as_str() {
-            SETTINGS => self.settings(highlighted_setting(view).as_deref()),
+            SETTINGS => {
+                if self.settings_view != Some(view.id) {
+                    self.settings_view = Some(view.id);
+                    if self.enabled && matches!(self.status, Status::Ready(_)) && self.quota_stale()
+                    {
+                        self.fetch_quota();
+                    }
+                }
+                self.settings(highlighted_setting(view).as_deref())
+            }
             _ => div(),
         }
     }
@@ -1041,6 +1137,7 @@ impl Plugin for Antigravity {
                 "enabled:on" => drop(self.set_enabled(true)),
                 "enabled:off" => drop(self.set_enabled(false)),
                 "look-again" => self.look(),
+                "refresh-quota" if self.enabled => self.fetch_quota(),
                 _ => {}
             },
             _ => {}
@@ -1051,6 +1148,8 @@ impl Plugin for Antigravity {
         match event {
             HostEvent::ProcessOutput((id, _)) if id == PROBE => self.probe_output(),
             HostEvent::ProcessExited((id, _)) if id == PROBE => self.probe_exited(),
+            HostEvent::ProcessOutput((id, _)) if id == QUOTA => self.quota_output(),
+            HostEvent::ProcessExited((id, code)) if id == QUOTA => self.quota_exited(code),
             HostEvent::ProcessExited((id, code)) if id == DETECT => self.detected(code),
             HostEvent::ProcessOutput((id, _)) if self.sessions.contains_key(&id) => self.read(&id),
             HostEvent::ProcessExited((id, code)) if self.sessions.contains_key(&id) => {
@@ -1134,6 +1233,9 @@ impl Antigravity {
                 d.child(text(why).text_xs().text_color("warning"))
             })
             .when(self.enabled, |d| d.child(div().h(6.)).child(self.status_row()))
+            .when(self.enabled && matches!(self.status, Status::Ready(_)), |d| {
+                d.child(div().h(6.)).child(self.quota_section(hl == Some("usage")))
+            })
             // Which models the picker lists: the composer's panel, which
             // keeps that choice for every provider.
             .when(matches!(self.status, Status::Ready(n) if n > 0), |d| {
@@ -1145,11 +1247,17 @@ impl Antigravity {
 
     /// What the probe found, with a button to look again.
     fn status_row(&self) -> El {
+        let ready = |n: usize| {
+            let models = if n == 1 { "1 model".to_owned() } else { format!("{n} models") };
+            match &self.tier {
+                Some(tier) => format!("Ready: {models} · {tier}"),
+                None => format!("Ready: {models}"),
+            }
+        };
         let (glyph, color, said) = match &self.status {
             Status::Off => return div(),
             Status::Looking => ("refresh", "text-muted", format!("Looking for {NAME}…")),
-            Status::Ready(1) => ("check", "success", "Ready: 1 model".to_owned()),
-            Status::Ready(n) => ("check", "success", format!("Ready: {n} models")),
+            Status::Ready(n) => ("check", "success", ready(*n)),
             Status::Unavailable(why) => ("alert", "danger", why.clone()),
         };
         div()
@@ -1162,6 +1270,108 @@ impl Antigravity {
                 d.child(button("Look again").on_click("look-again"))
             })
     }
+
+    /// Each model group's weekly and 5-hour allowance, with a Refresh button.
+    fn quota_section(&self, highlighted: bool) -> El {
+        let checking = self.quota_proc.is_some();
+        let now = host::now();
+        let updated = self.quota.as_ref().map(|(_, at)| util::ago(*at, now));
+        let header = div()
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .child(settings_heading("Usage allowance", highlighted))
+            .child(div().flex_1())
+            .when_some(updated, |d, ago| {
+                d.child(text(format!("Updated {ago}")).text_xs().text_color("text-faint"))
+            })
+            .child(if checking {
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .child(spinner())
+                    .child(text("Checking…").text_xs().text_color("text-muted"))
+            } else {
+                button("Refresh").on_click("refresh-quota")
+            });
+        let mut col = div().flex_col().gap(8.).child(header);
+        if let Some(err) = &self.quota_error {
+            col = col.child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .child(icon("alert").size(14.).text_color("danger"))
+                    .child(text(err.clone()).flex_1().min_w_0().text_xs().text_color("danger")),
+            );
+        }
+        if let Some((report, _)) = &self.quota {
+            if report.groups.is_empty() {
+                col = col.child(note("Antigravity didn't report any quota groups."));
+            } else {
+                col = col.children(report.groups.iter().map(|g| quota_group(g, now)));
+                if !report.about.is_empty() {
+                    col = col.child(note(&report.about));
+                }
+            }
+        } else if !checking && self.quota_error.is_none() {
+            col = col.child(note("Click Refresh to check your remaining allowance."));
+        }
+        col
+    }
+}
+
+/// One model group's card: its models and each limit bucket's remaining bar.
+fn quota_group(group: &quota::Group, now: u64) -> El {
+    div()
+        .p(12.)
+        .rounded(8.)
+        .bg("surface")
+        .border_1()
+        .border_color("border")
+        .flex_col()
+        .gap(10.)
+        .child(
+            div()
+                .flex_col()
+                .gap(2.)
+                .child(text(group.name.clone()).text_sm().semibold().text_color("text"))
+                .when(!group.models.is_empty(), |d| {
+                    d.child(text(group.models.clone()).text_xs().text_color("text-faint"))
+                }),
+        )
+        .children(group.buckets.iter().map(|b| quota_bucket(b, now)))
+}
+
+fn quota_bucket(bucket: &quota::Bucket, now: u64) -> El {
+    let color = quota::level_color(bucket.remaining);
+    let pct_color = if bucket.remaining < 0.25 { color } else { "text" };
+    let refill = bucket.reset.map(|r| quota::refills(r, now));
+    div()
+        .flex_col()
+        .gap(5.)
+        .child(
+            div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .child(text(bucket.label()).text_xs().medium().text_color("text-muted"))
+                .child(div().flex_1())
+                .when_some(refill, |d, r| d.child(text(r).text_xs().text_color("text-faint")))
+                .child(
+                    text(quota::left(bucket.remaining)).text_xs().medium().text_color(pct_color),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(6.)
+                .rounded_full()
+                .overflow_hidden()
+                .bg("border")
+                .child(div().h_full().w_frac(bucket.remaining as f32).rounded_full().bg(color)),
+        )
 }
 
 /// One of a row of options, ticked when `on` (as Settings draws its own).
