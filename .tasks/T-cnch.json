@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795702409,
+  "description": "The Schedules plugin (`plugins/schedules/src/cli.rs`, `covers_thread_new`) keeps its own copy of the `hal` rule grammar from `src/plugins/hal_rules.rs` to tell whether a calling thread's deny/ask rules cover `hal thread new`, so a thread can't schedule unattended runs it couldn't start itself. The copy refuses on the safe side, but if the grammar gains a new spelling the copy fails open for it until updated.\n\nAdd a host call (e.g. `hal-rule-covers(thread, command) -> deny|ask|allow|none`, or `caller-may(command)`) that answers from the host's own matcher, and switch the plugin to it. Raised in the review of the Schedules plugin.",
+  "id": "T-cnch",
+  "labels": [
+    "security"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Host query for whether a thread's rules cover a hal command",
+  "updated": 1795702409
+}
