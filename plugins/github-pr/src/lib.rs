@@ -1885,19 +1885,14 @@ impl Prs {
         let entries: Vec<CatalogEntry> = [launcher, list]
             .into_iter()
             .chain(open.iter().map(|(name, title)| {
-                let number = name.rsplit_once('#').map_or(name.as_str(), |(_, n)| n);
                 CatalogEntry {
                     reference: Ref::new(ID, name.clone()).as_string(),
-                    // Short, for the pane's header and tab: the pane shows
-                    // the repository and title itself. ⌘K reads the title
-                    // in the detail (and finds it by it).
-                    title: if title.is_empty() { name.clone() } else { format!("#{number}") },
+                    // `owner/repo#n` names the pane, so the view doesn't
+                    // repeat it; it shows the title. ⌘K reads the title in
+                    // the detail (and finds it by it).
+                    title: name.clone(),
                     icon: Some("git-branch".into()),
-                    detail: Some(if title.is_empty() {
-                        name.clone()
-                    } else {
-                        format!("{name}  ·  {title}")
-                    }),
+                    detail: (!title.is_empty()).then(|| title.clone()),
                     keywords: KEYWORDS.map(str::to_owned).to_vec(),
                     ..Default::default()
                 }
