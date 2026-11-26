@@ -1626,6 +1626,7 @@ fn row_el(repo: &RepoData, issue: &Issue, selected: bool) -> El {
         .cursor_pointer()
         .on_click(format!("open:{}", issue.id))
         .draggable_mention(MENTION_KIND, &issue.id)
+        .tooltip(format!("{} {}", issue.id, issue.title))
         .hover(|h| h.bg("surface-hover"))
         .child(priority_icon(issue.priority))
         .child(text(issue.id.clone()).text_xs().mono().text_color("text-faint").flex_none())
