@@ -266,6 +266,14 @@ impl Tiling {
                 self.split(id, Axis::Vertical);
                 true
             }
+            ("tile-focus-mode", Some(id)) => self.enter_focus_mode(id),
+            ("tile-exit-focus-mode", _) => {
+                if !self.in_focus_mode() {
+                    return false;
+                }
+                self.leave_focus_mode();
+                true
+            }
             ("tile-close", Some(id)) => self.request_close(id),
             ("tile-close-cancel", _) => {
                 self.confirm_close = None;

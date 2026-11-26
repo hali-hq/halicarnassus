@@ -424,10 +424,24 @@ impl Tiling {
                     .on_click(action("tab-new", id))
                     .child(icon("plus").size(12.)),
             )
-            // Focus mode has no header, whose ✕ holds "Close this pane?".
-            .when(cx.bare && self.confirm_close == Some(id), |d| {
-                d.child(div().flex_1())
-                    .child(div().relative().flex_none().child(Self::confirm_card(pane, cx)))
+            // Focus mode has no header: put the exit button on the right of
+            // the tab strip, and hang "Close this pane?" from it too.
+            .when(cx.bare, |d| {
+                d.child(div().flex_1()).child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .child(
+                            icon_button("maximize")
+                                .bg("surface-hover")
+                                .text_color("text")
+                                .tooltip("Exit focus mode (⇧⌘F)")
+                                .on_click("tile-exit-focus-mode"),
+                        )
+                        .when(self.confirm_close == Some(id), |d| {
+                            d.child(Self::confirm_card(pane, cx))
+                        }),
+                )
             })
     }
 
@@ -673,6 +687,12 @@ impl Tiling {
                         .flex_none()
                         .tooltip("Split down (⇧⌘D)")
                         .on_click(action("tile-split-down", id)),
+                )
+                .child(
+                    icon_button("maximize")
+                        .flex_none()
+                        .tooltip("Focus mode (⇧⌘F)")
+                        .on_click(action("tile-focus-mode", id)),
                 )
             })
             .when(cx.panes > 1, |d| {
