@@ -1171,7 +1171,6 @@ impl Plugin for Codex {
             .capability("process")
             // Its section is a tab in Settings › Providers (see `init`).
             .panel("thread-cost", "Codex thread cost")
-            .panel("child-details", "Codex agent details")
             .settings(SETTINGS, "Codex", models::provider_icon(ID))
             .setting(
                 "enabled",
@@ -1233,7 +1232,7 @@ impl Plugin for Codex {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         match view.surface.as_str() {
-            "thread-cost" | "child-details" => self.drawer.render(view, self.enabled),
+            "thread-cost" => self.drawer.render(view, self.enabled),
             SETTINGS => {
                 if self.settings_view != Some(view.id) {
                     self.settings_view = Some(view.id);
@@ -1299,6 +1298,18 @@ impl Plugin for Codex {
         args: Vec<String>,
         _caller: &Caller,
     ) -> Result<String, String> {
+        if method == hal_sdk::subagent::CANCEL {
+            if let [token] = args.as_slice() {
+                self.drawer.cancel(token);
+            }
+            return Ok(String::new());
+        }
+        if method == hal_sdk::subagent::DETAILS {
+            let request = hal_sdk::subagent::Request::parse(ID, &args)?;
+            let can_stop = self.sessions.values().any(|s| s.children.running(&request.task));
+            self.drawer.child(request, self.enabled, can_stop);
+            return Ok(String::new());
+        }
         if method == "agent.utility" {
             let request = hal_sdk::utility::Request::parse(&args)?;
             if !self.enabled {

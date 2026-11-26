@@ -13,7 +13,9 @@ use std::collections::HashMap;
 
 use hal_sdk::{
     interests::{Interest, Topic},
-    json, *,
+    json::{self, Persist},
+    subagent::{self, Details, Request},
+    *,
 };
 
 const ID: &str = "hal.agents";
@@ -52,7 +54,6 @@ struct Call {
     prompt: String,
     model: String,
     effort: String,
-    codex_child: Option<String>,
     background: bool,
     /// (text, is_error).
     output: Option<(String, bool)>,
@@ -70,7 +71,7 @@ struct Transcript {
 #[derive(Default)]
 struct Agents {
     transcripts: HashMap<String, Transcript>,
-    saved: HashMap<String, (u64, SavedDetails)>,
+    saved: HashMap<String, (Request, Details)>,
     /// Per thread: the open agent's item. None is open until one is picked.
     open: HashMap<String, u64>,
     keys: Option<Vec<(&'static str, Vec<String>)>>,
@@ -84,38 +85,6 @@ struct Agents {
     /// again only when views come and go (`note_views`), not on every
     /// render: a streaming thread renders each view every frame.
     on_screen: Vec<String>,
-}
-
-struct SavedDetails {
-    profile: Option<String>,
-    path: Option<String>,
-    report: Option<String>,
-    steps: Vec<SubTool>,
-}
-
-impl SavedDetails {
-    fn from_json(data: &json::Value) -> Self {
-        let field = |name| data.get(name)?.as_str().map(str::to_owned);
-        let steps = data
-            .get("steps")
-            .and_then(json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|step| {
-                Some(SubTool {
-                    id: String::new(),
-                    name: step.get("name")?.as_str()?.to_owned(),
-                    summary: step.get("summary")?.as_str()?.to_owned(),
-                    status: match step.get("status")?.as_str()? {
-                        "failed" => SubStatus::Failed,
-                        "running" => SubStatus::Running,
-                        _ => SubStatus::Done,
-                    },
-                })
-            })
-            .collect();
-        Self { profile: field("profile"), path: field("path"), report: field("report"), steps }
-    }
 }
 
 /// A call with what the host knows of its task.
@@ -195,15 +164,13 @@ impl Plugin for Agents {
         if method != "child-details" {
             return Err(format!("Unknown method {method}"));
         }
-        if let Some(&item) = self.open.get(thread)
-            && self
-                .transcripts
-                .get(thread)
-                .and_then(|t| t.seen.get(&item)?.1.as_ref()?.codex_child.as_ref())
-                == Some(child)
+        if let Some((request, details)) = self.saved.get_mut(thread)
+            && &request.token == child
+            && self.open.get(thread) == Some(&request.item)
         {
-            let value = json::Value::parse(data).ok_or("Invalid child details")?;
-            self.saved.insert(thread.clone(), (item, SavedDetails::from_json(&value)));
+            *details = json::Value::parse(data)
+                .and_then(|v| Details::from_json(&v))
+                .ok_or("Invalid child details")?;
             host::request_render();
         }
         Ok(String::new())
@@ -248,24 +215,35 @@ impl Plugin for Agents {
 impl Agents {
     /// The thread's agent calls, newest first, with their tasks.
     fn agents(&mut self, thread: &str) -> Vec<Agent> {
+        let tasks = host::thread_tasks(thread);
+        let child_items: std::collections::HashSet<_> =
+            tasks.iter().filter(|t| t.kind == "local_agent").filter_map(|t| t.item).collect();
         let transcript = self.transcripts.entry(thread.to_owned()).or_default();
         let keys = host::thread_items(thread);
         for key in &keys {
             match transcript.seen.get(&key.id) {
                 // Not an agent call: an item's kind doesn't change.
-                Some((_, None)) => continue,
+                Some((_, None)) if !child_items.contains(&key.id) => continue,
                 Some((rev, Some(_))) if *rev == key.rev => continue,
                 _ => {}
             }
             let call = match host::thread_item(thread, key.id) {
-                Some(Item::Tool(tool)) if AGENT_TOOLS.contains(&tool.name.as_str()) => {
-                    Some(call_of(key.id, tool))
+                Some(Item::Tool(tool))
+                    if child_items.contains(&key.id)
+                        || AGENT_TOOLS.contains(&tool.name.as_str()) =>
+                {
+                    let mut call = call_of(key.id, tool);
+                    if call.description.is_empty()
+                        && let Some(task) = tasks.iter().find(|t| t.item == Some(key.id))
+                    {
+                        call.description.clone_from(&task.description);
+                    }
+                    Some(call)
                 }
                 _ => None,
             };
             transcript.seen.insert(key.id, (key.rev, call));
         }
-        let tasks = host::thread_tasks(thread);
         let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
         let mut calls: Vec<&Call> =
             transcript.seen.values().filter_map(|(_, c)| c.as_ref()).collect();
@@ -316,25 +294,37 @@ impl Agents {
                 );
         }
         let open_ix = self.open_index(thread, agents);
+        if let Some(agent) = open_ix.map(|ix| &agents[ix]) {
+            self.request_details(thread, view.id, agent);
+        } else {
+            self.close_details(thread);
+        }
         let now = host::now();
         let rows = agents.iter().enumerate().map(|(ix, agent)| {
             let open = Some(ix) == open_ix;
             let saved = self
                 .saved
                 .get(thread)
-                .filter(|(item, _)| *item == agent.call.item)
+                .filter(|(request, _)| request.item == agent.call.item)
                 .map(|(_, data)| data);
             let row = row(thread, agent, open, now, saved);
             if open { div().flex_col().child(row).child(detail(thread, agent, saved)) } else { row }
         });
         let key = |name: &str| self.keys_of(name).first().map(|k| key_label(k)).unwrap_or_default();
-        let hints = [
+        let mut hints = vec![
             format!("{}{} open", key("prev"), key("next")),
             format!("{} close", key("toggle")),
             format!("{} go to call", key("reveal")),
-            format!("{} transcript", key("output")),
-            format!("{} stop", key("stop")),
         ];
+        if let Some(agent) = open_ix.map(|ix| &agents[ix]) {
+            let details = self.saved.get(thread).map(|(_, d)| d);
+            if transcript_path(agent.task.as_ref(), details).is_some() {
+                hints.push(format!("{} transcript", key("output")));
+            }
+            if can_stop(agent.task.as_ref(), details) {
+                hints.push(format!("{} stop", key("stop")));
+            }
+        }
         div()
             .size_full()
             .flex_col()
@@ -364,6 +354,41 @@ impl Agents {
             )
     }
 
+    fn close_details(&mut self, thread: &str) {
+        if let Some((request, _)) = self.saved.remove(thread)
+            && let Some(provider) = host::thread_provider(thread)
+        {
+            host::call_plugin(&provider, subagent::CANCEL, &[request.token]);
+        }
+    }
+
+    fn request_details(&mut self, thread: &str, view: u64, agent: &Agent) {
+        let Some(task) = &agent.task else {
+            self.close_details(thread);
+            return;
+        };
+        let running = agent.status == Status::Running;
+        if self.saved.get(thread).is_some_and(|(r, _)| {
+            r.item == agent.call.item && r.running == running && r.task == task.id
+        }) {
+            return;
+        }
+        self.close_details(thread);
+        let Some(provider) = host::thread_provider(thread) else { return };
+        let request = Request {
+            thread: thread.to_owned(),
+            view,
+            item: agent.call.item,
+            task: task.id.clone(),
+            steps: !agent.call.steps.iter().any(|s| matches!(s, SubStep::Tool(_))),
+            report: !running && result_text(thread, agent).is_none(),
+            running,
+            token: timer_token("child-details"),
+        };
+        host::call_plugin(&provider, subagent::DETAILS, &[request.to_json().to_string()]);
+        self.saved.insert(thread.to_owned(), (request, Details::default()));
+    }
+
     fn action(&mut self, action: &str) {
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
         if name == "focus" {
@@ -381,6 +406,7 @@ impl Agents {
         }
         self.open.insert(thread.to_owned(), item);
         let task = host::thread_tasks(thread).into_iter().find(|t| t.item == Some(item));
+        let details = self.saved.get(thread).filter(|(r, _)| r.item == item).map(|(_, d)| d);
         match name {
             "reveal" => host::call_plugin(
                 "hal.conversation",
@@ -388,18 +414,16 @@ impl Agents {
                 &[thread.to_owned(), item.to_string()],
             ),
             "output" => {
-                if let Some(file) = task.and_then(|t| t.output_file).or_else(|| {
-                    self.saved.get(thread).filter(|(id, _)| *id == item)?.1.path.clone()
-                }) {
+                if let Some(file) = transcript_path(task.as_ref(), details) {
                     workspace::open_in_thread_tab(
                         self.view.as_ref().map(|(v, _)| *v),
                         thread,
-                        &Ref::file(file).as_string(),
+                        &Ref::file(file.to_owned()).as_string(),
                     );
                 }
             }
             "stop" => {
-                if let Some(task) = task.filter(|t| t.status == "running") {
+                if let Some(task) = task.filter(|t| can_stop(Some(t), details)) {
                     host::stop_task(thread, &task.id);
                 }
             }
@@ -456,7 +480,9 @@ fn declare_view(view: u64, thread: Option<&str>) {
 impl Agents {
     /// Note the threads our views on screen show (`on_screen`).
     fn note_views(&mut self) {
-        self.on_screen = host::views()
+        let views = host::views();
+        self.saved.retain(|_, (r, _)| views.iter().any(|v| v.id == r.view));
+        self.on_screen = views
             .into_iter()
             .filter(|v| v.plugin == ID)
             .filter_map(|v| {
@@ -507,7 +533,6 @@ fn call_of(item: u64, tool: ToolItem) -> Call {
         prompt: field("prompt"),
         model: field("model"),
         effort: field("reasoning_effort"),
-        codex_child: tool.id.strip_prefix("codex-agent-").map(str::to_owned),
         background,
         output: tool.output.map(|o| (o.content, o.is_error)),
         steps: tool.subagent,
@@ -579,7 +604,7 @@ fn agent_metadata(agent: &Agent, status: &str, now: u64) -> Vec<String> {
     if tools > 0 {
         meta.push(format!("{tools} tool{}", if tools == 1 { "" } else { "s" }));
     }
-    if let Some(tokens) = agent.task.as_ref().and_then(|t| t.tokens).filter(|t| *t > 0) {
+    if let Some(tokens) = agent.task.as_ref().and_then(|t| t.tokens) {
         meta.push(format!("{} tokens", short_count(tokens)));
     }
     if let Some(task) = &agent.task {
@@ -592,7 +617,7 @@ fn agent_metadata(agent: &Agent, status: &str, now: u64) -> Vec<String> {
     meta
 }
 
-fn row(thread: &str, agent: &Agent, open: bool, now: u64, saved: Option<&SavedDetails>) -> El {
+fn row(thread: &str, agent: &Agent, open: bool, now: u64, saved: Option<&Details>) -> El {
     let call = &agent.call;
     let arg = format!("{thread}|{}", call.item);
     let (status, color) = match agent.status {
@@ -689,17 +714,7 @@ fn result_text(thread: &str, agent: &Agent) -> Option<String> {
     let call = &agent.call;
     if agent.background() {
         agent.task.as_ref().and_then(|t| {
-            let report = call
-                .codex_child
-                .as_ref()
-                .and(call.output.as_ref())
-                .map(|(text, _)| text)
-                .filter(|text| {
-                    !text.is_empty() && text.as_str() != "Agent launched" && t.status != "running"
-                })
-                .cloned();
-            report
-                .or_else(|| host::task_report(thread, &t.id))
+            host::task_report(thread, &t.id)
                 .or_else(|| if t.status == "running" { None } else { t.summary.clone() })
         })
     } else {
@@ -710,7 +725,7 @@ fn result_text(thread: &str, agent: &Agent) -> Option<String> {
 
 /// The open agent: its prompt, its latest steps, its result,
 /// and what you can do with it.
-fn detail(thread: &str, agent: &Agent, saved: Option<&SavedDetails>) -> El {
+fn detail(thread: &str, agent: &Agent, saved: Option<&Details>) -> El {
     let call = &agent.call;
     let arg = format!("{thread}|{}", call.item);
     let heading =
@@ -723,18 +738,14 @@ fn detail(thread: &str, agent: &Agent, saved: Option<&SavedDetails>) -> El {
             SubStep::Text(_) => None,
         })
         .collect();
-    let need_steps = tools.is_empty();
-    let tools = if need_steps {
-        saved.into_iter().flat_map(|details| &details.steps).collect()
-    } else {
-        tools
-    };
+    let tools =
+        if tools.is_empty() { saved.into_iter().flat_map(|d| &d.steps).collect() } else { tools };
     let shown = &tools[tools.len().saturating_sub(STEPS_SHOWN)..];
     let steps = shown.iter().map(|t| {
         let (mark, color) = match t.status {
             SubStatus::Running => ("•", "accent"),
-            SubStatus::Done => ("✓", "success"),
             SubStatus::Failed => ("✗", "danger"),
+            SubStatus::Done => ("✓", "success"),
         };
         div()
             .flex_row()
@@ -749,17 +760,17 @@ fn detail(thread: &str, agent: &Agent, saved: Option<&SavedDetails>) -> El {
     });
     // A background agent's call returns at once ("launched…"): its result
     // is the report it hands back.
-    let result = result_text(thread, agent);
-    let need_report = result.is_none() && agent.status != Status::Running;
-    let result = result.or_else(|| {
-        saved.filter(|_| need_report)?.report.as_deref().map(|r| clip(r, RESULT_CHARS))
+    let final_output = saved.and_then(|d| d.launch_receipt.as_deref()).and_then(|receipt| {
+        call.output
+            .as_ref()
+            .filter(|(s, _)| agent.status != Status::Running && !s.is_empty() && s != receipt)
+            .map(|(s, _)| clip(s, RESULT_CHARS))
     });
-    let output_file = agent
-        .task
-        .as_ref()
-        .and_then(|t| t.output_file.as_deref())
-        .or_else(|| saved?.path.as_deref());
-    let running_task = agent.task.as_ref().is_some_and(|t| t.status == "running");
+    let result = final_output
+        .or_else(|| saved.and_then(|d| d.report.as_deref()).map(|r| clip(r, RESULT_CHARS)))
+        .or_else(|| result_text(thread, agent));
+    let output_file = transcript_path(agent.task.as_ref(), saved);
+    let running_task = can_stop(agent.task.as_ref(), saved);
     let button =
         |label: &str, act: &str| ghost_button(label.to_owned()).on_click(format!("{act}:{arg}"));
     div()
@@ -790,18 +801,11 @@ fn detail(thread: &str, agent: &Agent, saved: Option<&SavedDetails>) -> El {
             d.child(heading(if agent.status == Status::Failed { "Error" } else { "Result" }))
                 .child(div().text_xs().text_color("text").child(markdown(result)))
         })
-        .when_some(call.codex_child.as_deref(), |d, child| {
-            d.child(mount(
-                Ref::panel("hal.codex/child-details"),
-                "codex-child-details",
-                props(&[
-                    ("session", child),
-                    ("report", if need_report { "yes" } else { "no" }),
-                    ("steps", if need_steps { "yes" } else { "no" }),
-                    ("thread", thread),
-                ]),
-            ))
-        })
+        .child(
+            text(usage(saved, agent.task.as_ref().and_then(|t| t.tokens)))
+                .text_xs()
+                .text_color("text-faint"),
+        )
         .child(
             div()
                 .flex_row()
@@ -814,6 +818,35 @@ fn detail(thread: &str, agent: &Agent, saved: Option<&SavedDetails>) -> El {
 }
 
 /// At most `max` characters, with "…" when cut.
+fn transcript_path<'a>(
+    task: Option<&'a BackgroundTask>,
+    details: Option<&'a Details>,
+) -> Option<&'a str> {
+    task.and_then(|t| t.output_file.as_deref()).or_else(|| details?.path.as_deref())
+}
+
+fn can_stop(task: Option<&BackgroundTask>, details: Option<&Details>) -> bool {
+    task.is_some_and(|t| t.status == "running") && details.is_some_and(|d| d.can_stop)
+}
+
+fn usage(details: Option<&Details>, live_tokens: Option<u64>) -> String {
+    let mut counts = details.and_then(|d| d.tokens.clone()).unwrap_or_default();
+    counts.total = counts.total.max(live_tokens);
+    let tokens = (counts != subagent::Tokens::default()).then(|| counts.to_string());
+    let cost = details.and_then(|d| d.cost.as_ref()).map_or_else(
+        || {
+            if details.is_some_and(|d| d.reading_cost) {
+                "Reading usage…"
+            } else {
+                "Cost unavailable"
+            }
+            .to_owned()
+        },
+        ToString::to_string,
+    );
+    tokens.into_iter().chain([cost]).collect::<Vec<_>>().join(" · ")
+}
+
 fn clip(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((cut, _)) => format!("{}…", text.get(..cut).unwrap_or(text).trim_end()),
@@ -862,7 +895,6 @@ mod tests {
             prompt: String::new(),
             model: String::new(),
             effort: String::new(),
-            codex_child: None,
             background: false,
             output: output.map(|(t, e)| (t.to_owned(), e)),
             steps: Vec::new(),
@@ -875,6 +907,17 @@ mod tests {
         assert!(status_of(&call(None), None, false) == Status::Stopped);
         assert!(status_of(&call(Some(("found", false))), None, false) == Status::Done);
         assert!(status_of(&call(Some(("boom", true))), None, false) == Status::Failed);
+    }
+
+    #[test]
+    fn usage_keeps_partial_counts_and_distinguishes_missing_cost_from_zero() {
+        assert_eq!(usage(None, Some(0)), "0 tokens · Cost unavailable");
+        let mut details =
+            Details::from_json(&json::Value::parse(r#"{"tokens":{"input":8},"cost":{}}"#).unwrap())
+                .unwrap();
+        assert_eq!(usage(Some(&details), Some(12)), "12 tokens · 8 input · Cost unavailable");
+        details.cost = Some(subagent::Cost::default());
+        assert_eq!(usage(Some(&details), None), "8 input · $0.0000");
     }
 
     #[test]
