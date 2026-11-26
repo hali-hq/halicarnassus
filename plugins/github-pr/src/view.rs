@@ -4,21 +4,39 @@
 use hal_sdk::*;
 
 use crate::{
-    Loaded, Patch, PrState, PrUi, Tab,
+    Loaded, MutationKind, Overlay, Patch, PrState, PrUi, Tab,
     gh::{
-        CheckState, DiffLine, Event, FileChange, InlineComment, Key, LineKind, Mergeable, Pr,
-        State, Verdict,
+        CheckState, DiffLine, Event, FileChange, InlineComment, Key, LineKind, MergeMethod,
+        Mergeable, Pr, ReviewKind, State, Verdict,
     },
     keys_of, when,
 };
+
+/// Extra app context for drawing a pull request (keys, linked thread, candidate projects).
+pub struct PrContext<'a> {
+    pub keys: &'a [(&'static str, Vec<String>)],
+    /// Linked thread from the cached map: `(id, display title)`.
+    pub linked_thread: Option<&'a (String, String)>,
+    /// Candidate local project folders for starting a worktree thread:
+    /// `(path, name)`, with the repository's own checkout first.
+    pub projects: Vec<(String, String)>,
+}
+
+/// Input id for the Timeline's comment box in `view`.
+pub fn comment_input_id(view: u64) -> String {
+    format!("pr-comment-{view}")
+}
+
+/// Input id for the review composer in `view`.
+pub fn review_input_id(view: u64) -> String {
+    format!("pr-review-{view}")
+}
 
 /// Panes at least this wide show the changed files beside the picked
 /// file's diff; narrower ones show one or the other.
 const SIDE_BY_SIDE: f32 = 900.;
 const FILES_W: f32 = 320.;
 const PAD: f32 = 16.;
-
-type Keys = [(&'static str, Vec<String>)];
 
 pub fn files_list(name: &str) -> String {
     format!("files:{name}")
@@ -47,7 +65,7 @@ fn loading(what: &str) -> El {
 
 // ---- The pull request -----------------------------------------------------------
 
-pub fn pr(view: &ViewInfo, key: &Key, st: &PrState, ui: &PrUi, keys: &Keys) -> El {
+pub fn pr(view: &ViewInfo, key: &Key, st: &PrState, ui: &PrUi, ctx: &PrContext<'_>) -> El {
     let Some(pr) = &st.pr else {
         let head = div().px(PAD).pt(14.).child(
             text(format!("{} #{}", key.slug(), key.number)).text_sm().text_color("text-muted"),
@@ -59,13 +77,42 @@ pub fn pr(view: &ViewInfo, key: &Key, st: &PrState, ui: &PrUi, keys: &Keys) -> E
     };
     let body = match ui.tab {
         Tab::Summary => summary(key, pr, ui),
-        Tab::Timeline => timeline(key, pr, st),
+        Tab::Timeline => timeline(view.id, key, pr, st, ui),
         Tab::Code => code(view, key, pr, st, ui),
     };
+    let bar = action_bar(pr, st, ui, ctx);
+    let overlay_panel = match &ui.overlay {
+        Some(Overlay::Review) if pr.can_review() => Some(review_card(view.id, st, ui)),
+        Some(Overlay::Merge { head_oid }) if pr.can_merge() => {
+            Some(merge_card(key, pr, st, ui, head_oid))
+        }
+        Some(Overlay::Resolve) if pr.has_conflicts() => Some(resolve_card(key, pr, ctx)),
+        Some(Overlay::ReviewThread) if pr.state.is_open() => Some(review_thread_card(key, ctx)),
+        _ => None,
+    };
+    let action_err = st.action_error.as_deref().map(|err| {
+        div()
+            .flex_none()
+            .px(PAD)
+            .py(6.)
+            .flex_row()
+            .items_center()
+            .gap(6.)
+            .bg("danger-soft")
+            .border_b(1.)
+            .border_color("border")
+            .text_xs()
+            .child(icon("alert").size(12.).text_color("danger").flex_none())
+            .child(div().flex_1().min_w_0().child(sel_text(err.to_owned()).text_color("text")))
+            .child(icon_button("x").tooltip("Dismiss").on_click("dismiss-error"))
+    });
     div()
         .size_full()
         .flex_col()
         .child(header(key, pr, st))
+        .when_some(bar, El::child)
+        .when_some(overlay_panel, El::child)
+        .when_some(action_err, El::child)
         .child(tabs(pr, ui))
         .when(ui.checks_open, |d| d.child(checks(pr)))
         .when_some(st.error.as_deref(), |d, error| {
@@ -83,7 +130,7 @@ pub fn pr(view: &ViewInfo, key: &Key, st: &PrState, ui: &PrUi, keys: &Keys) -> E
             )
         })
         .child(div().flex_1().min_h_0().flex_col().child(body))
-        .child(hints(ui.tab, keys))
+        .child(hints(pr, ui.tab, ctx))
 }
 
 fn header(key: &Key, pr: &Pr, st: &PrState) -> El {
@@ -239,6 +286,467 @@ fn avatar(login: &str) -> El {
         .semibold()
         .text_color("text")
         .child(initial)
+}
+
+// ---- Review, merge and conflict actions ---------------------------------------------
+
+fn action_bar(pr: &Pr, st: &PrState, ui: &PrUi, ctx: &PrContext<'_>) -> Option<El> {
+    let can_review = pr.can_review();
+    let can_merge = pr.can_merge();
+    let conflicts = pr.has_conflicts();
+    let thread_action = ctx.linked_thread.is_some() || pr.state.is_open();
+    if !can_review && !can_merge && !conflicts && !thread_action {
+        return None;
+    }
+    let busy = st.mutating.is_some();
+    let review_open = matches!(ui.overlay, Some(Overlay::Review));
+    let merge_open = matches!(ui.overlay, Some(Overlay::Merge { .. }));
+    let resolve_open = matches!(ui.overlay, Some(Overlay::Resolve));
+    let review_thread_open = matches!(ui.overlay, Some(Overlay::ReviewThread));
+    let submitting_review =
+        st.mutating.as_ref().is_some_and(|m| matches!(m.kind, MutationKind::Review(_)));
+    let review_btn = |kind: ReviewKind, glyph: &str, color: &str| {
+        let on = review_open && ui.review_kind == kind;
+        let spinning = submitting_review && ui.review_kind == kind;
+        div()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(5.)
+            .px(8.)
+            .py(4.)
+            .rounded(6.)
+            .text_xs()
+            .medium()
+            .border_1()
+            .border_color(if on { color } else { "border" })
+            .when(on, |d| d.bg("surface-raised").text_color("text"))
+            .when(!on, |d| {
+                d.bg("surface")
+                    .text_color("text-muted")
+                    .hover(|s| s.bg("surface-hover").text_color("text"))
+            })
+            .when(!busy, |d| d.on_click(format!("review:{}", kind.name())))
+            .when(spinning, |d| d.child(spinner()))
+            .when(!spinning, |d| d.child(icon(glyph).size(12.).text_color(color)))
+            .child(if spinning { "Submitting…" } else { kind.label() })
+    };
+    let thread_btn = match ctx.linked_thread {
+        Some((_, title)) => Some(
+            div()
+                .flex_none()
+                .max_w(180.)
+                .flex_row()
+                .items_center()
+                .gap(5.)
+                .px(8.)
+                .py(4.)
+                .rounded(6.)
+                .text_xs()
+                .bg("surface")
+                .border_1()
+                .border_color("border")
+                .text_color("text-muted")
+                .hover(|s| s.bg("surface-hover").text_color("text"))
+                .tooltip(format!("Open linked thread: {title} (t)"))
+                .on_click("open-linked-thread")
+                .child(icon("message").size(12.).text_color("accent").flex_none())
+                .child(text(title.clone()).truncate()),
+        ),
+        None if pr.state.is_open() => Some(
+            div()
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .gap(5.)
+                .px(8.)
+                .py(4.)
+                .rounded(6.)
+                .text_xs()
+                .border_1()
+                .border_color(if review_thread_open { "accent" } else { "border" })
+                .when(review_thread_open, |d| d.bg("surface-raised").text_color("text"))
+                .when(!review_thread_open, |d| {
+                    d.bg("surface")
+                        .text_color("text-muted")
+                        .hover(|s| s.bg("surface-hover").text_color("text"))
+                })
+                .tooltip("Start a worktree thread that runs `gh pr checkout` (t)")
+                .on_click("review-in-thread")
+                .child(icon("plus").size(12.).text_color("accent").flex_none())
+                .child("Review in thread"),
+        ),
+        None => None,
+    };
+    let resolve_btn = conflicts.then(|| {
+        let tip = match ctx.linked_thread {
+            Some((_, title)) => format!("Send conflict resolution to “{title}”"),
+            None => "Send conflict resolution to a linked thread, or start one".to_owned(),
+        };
+        div()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(5.)
+            .px(8.)
+            .py(4.)
+            .rounded(6.)
+            .text_xs()
+            .medium()
+            .border_1()
+            .border_color("danger")
+            .when(resolve_open, |d| d.bg("danger-soft"))
+            .when(!resolve_open, |d| d.hover(|s| s.bg("danger-soft")))
+            .text_color("danger")
+            .tooltip(tip)
+            .on_click("resolve-conflicts")
+            .child(icon("alert").size(12.))
+            .child("Resolve conflicts")
+    });
+    let merge_btn = can_merge.then(|| {
+        let merging =
+            st.mutating.as_ref().is_some_and(|m| matches!(m.kind, MutationKind::Merge(_)));
+        div()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(5.)
+            .px(10.)
+            .py(4.)
+            .rounded(6.)
+            .text_xs()
+            .medium()
+            .border_1()
+            .border_color(if merge_open { "accent" } else { "success" })
+            .when(merge_open, |d| d.bg("surface-raised").text_color("text"))
+            .when(!merge_open, |d| {
+                d.bg("surface").text_color("success").hover(|s| s.bg("surface-hover"))
+            })
+            .tooltip("Merge pull request (asks to confirm)")
+            .when(!busy, |d| d.on_click("merge"))
+            .when(merging, |d| d.child(spinner()))
+            .when(!merging, |d| d.child(icon("git-branch").size(12.)))
+            .child(if merging { "Merging…" } else { "Merge…" })
+    });
+    Some(
+        div()
+            .flex_none()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(6.)
+            .px(PAD)
+            .py(8.)
+            .border_b(1.)
+            .border_color("border")
+            .when(can_review, |d| {
+                d.child(review_btn(ReviewKind::Approve, "circle-check", "success"))
+                    .child(review_btn(ReviewKind::RequestChanges, "circle-x", "danger"))
+                    .child(review_btn(ReviewKind::Comment, "message", "text-muted"))
+            })
+            .child(div().flex_1())
+            .when_some(thread_btn, El::child)
+            .when_some(resolve_btn, El::child)
+            .when_some(merge_btn, El::child),
+    )
+}
+
+fn review_card(view_id: u64, st: &PrState, ui: &PrUi) -> El {
+    let submitting =
+        st.mutating.as_ref().is_some_and(|m| matches!(m.kind, MutationKind::Review(_)));
+    let busy = st.mutating.is_some();
+    let placeholder = match ui.review_kind {
+        ReviewKind::Approve => "Optional review comment… (⌘↩ to submit, ⇧↩ newline)",
+        ReviewKind::RequestChanges => "Explain the changes requested… (⌘↩ to submit, ⇧↩ newline)",
+        ReviewKind::Comment => "Write a review comment… (⌘↩ to submit, ⇧↩ newline)",
+    };
+    let submit_color = match ui.review_kind {
+        ReviewKind::Approve => "success",
+        ReviewKind::RequestChanges => "danger",
+        ReviewKind::Comment => "accent",
+    };
+    let submit_label = if submitting {
+        "Submitting…"
+    } else {
+        match ui.review_kind {
+            ReviewKind::Approve => "Submit approval",
+            ReviewKind::RequestChanges => "Request changes",
+            ReviewKind::Comment => "Submit review",
+        }
+    };
+    let can_send = !busy && (!ui.review_kind.needs_body() || !ui.review_draft.trim().is_empty());
+    div()
+        .flex_none()
+        .flex_col()
+        .gap(8.)
+        .px(PAD)
+        .py(10.)
+        .bg("surface")
+        .border_b(1.)
+        .border_color("border")
+        .child(
+            div()
+                .px(10.)
+                .py(6.)
+                .rounded(8.)
+                .bg("app-bg")
+                .border_1()
+                .border_color("border-strong")
+                .text_sm()
+                .child(
+                    text_input(review_input_id(view_id), placeholder).max_lines(6).intercept(&[
+                        "cmd-enter",
+                        "ctrl-enter",
+                        "escape",
+                    ]),
+                ),
+        )
+        .child(
+            div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .child(text("⌘↩ submit  ·  Esc cancel").text_xs().text_color("text-faint"))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .px(10.)
+                        .py(4.)
+                        .rounded(6.)
+                        .text_xs()
+                        .text_color(if busy { "text-faint" } else { "text-muted" })
+                        .when(!busy, |d| {
+                            d.hover(|s| s.bg("surface-hover").text_color("text"))
+                                .on_click("review-cancel")
+                        })
+                        .child("Cancel"),
+                )
+                .child(
+                    div()
+                        .flex_row()
+                        .items_center()
+                        .gap(6.)
+                        .px(10.)
+                        .py(4.)
+                        .rounded(6.)
+                        .text_xs()
+                        .medium()
+                        .border_1()
+                        .border_color(if can_send { submit_color } else { "border" })
+                        .text_color(if can_send { submit_color } else { "text-faint" })
+                        .when(can_send, |d| {
+                            d.hover(|s| s.bg("surface-hover")).on_click("review-submit")
+                        })
+                        .when(submitting, |d| d.child(spinner()))
+                        .child(submit_label),
+                ),
+        )
+}
+
+fn merge_card(key: &Key, pr: &Pr, st: &PrState, ui: &PrUi, head_oid: &str) -> El {
+    let merging = st.mutating.as_ref().is_some_and(|m| matches!(m.kind, MutationKind::Merge(_)));
+    let busy = st.mutating.is_some();
+    let chosen = ui
+        .merge_method
+        .filter(|m| pr.merge_methods.allows(*m))
+        .or_else(|| pr.merge_methods.first())
+        .unwrap_or(MergeMethod::Merge);
+    let head_moved = !head_oid.is_empty() && !pr.head_oid.is_empty() && pr.head_oid != head_oid;
+    let (running, failed, _) = pr.check_counts();
+    let check_note = if head_moved {
+        Some((
+            "New commits were pushed while confirming. Cancel and review before merging."
+                .to_owned(),
+            "danger",
+        ))
+    } else if failed > 0 {
+        Some((format!("{} failed.", plural(failed as u64, "check")), "danger"))
+    } else if running > 0 {
+        Some((format!("{} still running.", plural(running as u64, "check")), "warning"))
+    } else {
+        None
+    };
+    let methods = MergeMethod::ALL.into_iter().filter(|m| pr.merge_methods.allows(*m)).map(|m| {
+        let on = m == chosen;
+        div()
+            .flex_none()
+            .px(8.)
+            .py(4.)
+            .rounded(6.)
+            .text_xs()
+            .border_1()
+            .border_color(if on { "accent" } else { "border" })
+            .when(on, |d| d.bg("surface-raised").text_color("text").medium())
+            .when(!on, |d| {
+                d.text_color("text-muted").hover(|s| s.bg("surface-hover").text_color("text"))
+            })
+            .on_click(format!("merge-method:{}", m.name()))
+            .child(m.label())
+    });
+    let short_oid: String = head_oid.chars().take(7).collect();
+    div()
+        .flex_none()
+        .flex_col()
+        .gap(8.)
+        .px(PAD)
+        .py(10.)
+        .bg("surface")
+        .border_b(1.)
+        .border_color("border")
+        .child(
+            div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .child(text(format!("Merge #{} into {}?", key.number, pr.base)).text_sm().medium())
+                .when(!short_oid.is_empty(), |d| {
+                    d.child(text(short_oid).mono().text_xs().text_color("text-faint"))
+                }),
+        )
+        .when_some(check_note, |d, (note, color)| {
+            d.child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .text_xs()
+                    .text_color(color)
+                    .child(icon("alert").size(12.))
+                    .child(note),
+            )
+        })
+        .child(div().flex_row().flex_wrap().gap(6.).children(methods))
+        .child(
+            div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .child(text("Merging can't be undone.").text_xs().text_color("text-faint"))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .px(10.)
+                        .py(4.)
+                        .rounded(6.)
+                        .text_xs()
+                        .text_color(if busy { "text-faint" } else { "text-muted" })
+                        .when(!busy, |d| {
+                            d.hover(|s| s.bg("surface-hover").text_color("text"))
+                                .on_click("merge-cancel")
+                        })
+                        .child("Cancel"),
+                )
+                .child(
+                    div()
+                        .flex_row()
+                        .items_center()
+                        .gap(6.)
+                        .px(10.)
+                        .py(4.)
+                        .rounded(6.)
+                        .text_xs()
+                        .medium()
+                        .border_1()
+                        .border_color(if head_moved { "border" } else { "success" })
+                        .bg("surface-raised")
+                        .text_color(if head_moved { "text-faint" } else { "success" })
+                        .when(!busy && !head_moved, |d| {
+                            d.hover(|s| s.bg("surface-hover")).on_click("merge-confirm")
+                        })
+                        .when(merging, |d| d.child(spinner()))
+                        .child(if merging {
+                            "Merging…".to_owned()
+                        } else {
+                            format!("Confirm {}", chosen.label().to_lowercase())
+                        }),
+                ),
+        )
+}
+
+fn resolve_card(key: &Key, pr: &Pr, ctx: &PrContext<'_>) -> El {
+    project_picker_card(
+        format!("No thread is linked to #{} ({}).", key.number, pr.head),
+        format!(
+            "Start a worktree thread to check out #{}, merge {} and resolve conflicts:",
+            key.number, pr.base
+        ),
+        "Open this repository as a project first, then start a thread to resolve conflicts.",
+        &ctx.projects,
+        "resolve-start",
+        "resolve-cancel",
+        false,
+    )
+}
+
+fn review_thread_card(key: &Key, ctx: &PrContext<'_>) -> El {
+    project_picker_card(
+        format!("Review #{} in a new worktree thread", key.number),
+        format!("Pick a project folder to run `gh pr checkout {}` in:", key.number),
+        "Open this repository as a project first, then start a review thread.",
+        &ctx.projects,
+        "review-thread-start",
+        "review-thread-cancel",
+        false,
+    )
+}
+
+/// Shared inline project-picker card for starting a worktree thread (used by
+/// Resolve conflicts, PR-pane Review in thread, and the list's Review button).
+pub(crate) fn project_picker_card(
+    title: String,
+    prompt: String,
+    empty_msg: &str,
+    projects: &[(String, String)],
+    start_verb: &str,
+    cancel_action: &str,
+    boxed: bool,
+) -> El {
+    let mut card = div().flex_none().flex_col().gap(8.).bg("surface");
+    card = if boxed {
+        card.p(10.).rounded(8.).border_1().border_color("border")
+    } else {
+        card.px(PAD).py(10.).border_b(1.).border_color("border")
+    };
+    card = card.child(text(title).text_sm().medium());
+    if projects.is_empty() {
+        card = card.child(text(empty_msg.to_owned()).text_xs().text_color("text-muted"));
+    } else {
+        card = card.child(text(prompt).text_xs().text_color("text-muted")).child(
+            div().flex_row().flex_wrap().gap(6.).children(projects.iter().map(|(path, name)| {
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(5.)
+                    .px(10.)
+                    .py(4.)
+                    .rounded(6.)
+                    .text_xs()
+                    .medium()
+                    .border_1()
+                    .border_color("accent")
+                    .bg("surface-raised")
+                    .text_color("text")
+                    .hover(|s| s.bg("surface-hover"))
+                    .tooltip(path.clone())
+                    .on_click(format!("{start_verb}:{path}"))
+                    .child(icon("plus").size(12.).text_color("accent"))
+                    .child(format!("Start in {name}"))
+            })),
+        );
+    }
+    card.child(
+        div().flex_row().justify_end().child(
+            div()
+                .px(10.)
+                .py(4.)
+                .rounded(6.)
+                .text_xs()
+                .text_color("text-muted")
+                .hover(|s| s.bg("surface-hover").text_color("text"))
+                .on_click(cancel_action.to_owned())
+                .child("Cancel"),
+        ),
+    )
 }
 
 fn tabs(pr: &Pr, ui: &PrUi) -> El {
@@ -428,7 +936,7 @@ fn summary(key: &Key, pr: &Pr, ui: &PrUi) -> El {
 }
 
 /// (icon, color, what it means) for a reviewer's verdict.
-fn verdict_look(verdict: Verdict) -> (&'static str, &'static str, &'static str) {
+pub(crate) fn verdict_look(verdict: Verdict) -> (&'static str, &'static str, &'static str) {
     match verdict {
         Verdict::Requested => ("circle-dashed", "warning", "Review requested"),
         Verdict::Approved => ("circle-check", "success", "Approved"),
@@ -440,18 +948,70 @@ fn verdict_look(verdict: Verdict) -> (&'static str, &'static str, &'static str) 
 
 // ---- Timeline -----------------------------------------------------------------------
 
-/// The timeline: a list, so rows are drawn as they scroll into view and
-/// kept until the pull request read differs (`timeline_rev`).
-fn timeline(key: &Key, pr: &Pr, st: &PrState) -> El {
-    if pr.timeline.is_empty() {
-        return message("Nothing has happened yet.", None);
-    }
-    let mut rows: Vec<String> =
-        (0..pr.timeline.len()).map(|ix| format!("{}#{ix}", st.timeline_rev)).collect();
-    if pr.timeline_total > pr.timeline.len() as u64 {
-        rows.push(format!("{}#{OLDER}", st.timeline_rev));
-    }
-    div().flex_1().min_h_0().py(4.).child(list(format!("timeline:{key}"), rows, false))
+/// The timeline: a comment box on top (on every PR), then a list whose rows
+/// are drawn as they scroll into view and kept until the pull request read
+/// differs (`timeline_rev`).
+fn timeline(view_id: u64, key: &Key, pr: &Pr, st: &PrState, ui: &PrUi) -> El {
+    let posting = st.mutating.as_ref().is_some_and(|m| matches!(m.kind, MutationKind::Comment));
+    let can_post = st.mutating.is_none() && !ui.comment_draft.trim().is_empty();
+    let comment_box = div()
+        .flex_none()
+        .flex_col()
+        .gap(6.)
+        .px(PAD)
+        .py(10.)
+        .border_b(1.)
+        .border_color("border")
+        .child(
+            div()
+                .px(10.)
+                .py(6.)
+                .rounded(8.)
+                .bg("surface")
+                .border_1()
+                .border_color("border-strong")
+                .text_sm()
+                .child(
+                    text_input(
+                        comment_input_id(view_id),
+                        "Write a comment… (↩ to post, ⇧↩ newline)",
+                    )
+                    .max_lines(6)
+                    .intercept(&["cmd-enter", "ctrl-enter", "escape"]),
+                ),
+        )
+        .child(
+            div().flex_row().items_center().gap(8.).child(div().flex_1()).child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .px(10.)
+                    .py(4.)
+                    .rounded(6.)
+                    .text_xs()
+                    .medium()
+                    .border_1()
+                    .border_color(if can_post { "accent" } else { "border" })
+                    .text_color(if can_post { "text" } else { "text-faint" })
+                    .when(can_post, |d| {
+                        d.bg("surface").hover(|s| s.bg("surface-hover")).on_click("comment-submit")
+                    })
+                    .when(posting, |d| d.child(spinner()))
+                    .child(if posting { "Posting…" } else { "Comment" }),
+            ),
+        );
+    let body = if pr.timeline.is_empty() {
+        message("Nothing has happened yet.", None)
+    } else {
+        let mut rows: Vec<String> =
+            (0..pr.timeline.len()).map(|ix| format!("{}#{ix}", st.timeline_rev)).collect();
+        if pr.timeline_total > pr.timeline.len() as u64 {
+            rows.push(format!("{}#{OLDER}", st.timeline_rev));
+        }
+        div().flex_1().min_h_0().py(4.).child(list(format!("timeline:{key}"), rows, false))
+    };
+    div().flex_1().min_h_0().flex_col().child(comment_box).child(body)
 }
 
 /// The timeline row that says older events are on GitHub.
@@ -762,7 +1322,8 @@ pub fn diff_row(line: &DiffLine) -> El {
 
 // ---- Hints ------------------------------------------------------------------------
 
-fn hints(tab: Tab, keys: &Keys) -> El {
+fn hints(pr: &Pr, tab: Tab, ctx: &PrContext<'_>) -> El {
+    let keys = ctx.keys;
     let key = |name: &str| keys_of(keys, name).first().map(|k| key_label(k)).unwrap_or_default();
     let mut parts = vec![
         format!(
@@ -777,7 +1338,17 @@ fn hints(tab: Tab, keys: &Keys) -> El {
     if tab == Tab::Code {
         parts.push(format!("{} {} files", key("next-file"), key("prev-file")));
     }
+    if pr.can_review() {
+        parts.push(format!("{} review", key("review")));
+    }
+    if pr.can_merge() {
+        parts.push(format!("{} merge", key("merge")));
+    }
+    if ctx.linked_thread.is_some() || pr.state.is_open() {
+        parts.push(format!("{} thread", key("review-thread")));
+    }
     parts.extend([
+        format!("{} comment", key("comment")),
         format!("{} refresh", key("refresh")),
         format!("{} GitHub", key("web")),
         format!("{} list", key("other")),
@@ -799,6 +1370,7 @@ fn key_label(key: &str) -> String {
         "enter" => "↩".into(),
         "tab" => "⇥".into(),
         "backspace" => "⌫".into(),
+        "shift-c" => "⇧C".into(),
         other => other.to_owned(),
     }
 }

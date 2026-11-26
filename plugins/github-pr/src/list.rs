@@ -17,6 +17,8 @@ use super::*;
 pub(crate) const STALE_SECS: u64 = 20;
 /// Lists stored (`kv`, `list:<search>`), the newest.
 const STORED_LISTS: usize = 12;
+/// Lists kept in memory at most.
+const MEMORY_LISTS: usize = 24;
 /// `kv`: the stored lists' searches, newest first, a line each.
 const LIST_INDEX: &str = "list-index";
 /// Repositories remembered for the picker.
@@ -82,7 +84,7 @@ pub(crate) fn search_query(tab: ListTab, scope: Option<&str>) -> Option<String> 
 /// One search's results.
 #[derive(Default)]
 pub(crate) struct List {
-    rows: Vec<gh::Row>,
+    pub(crate) rows: Vec<gh::Row>,
     /// How many matched in all (more than `rows` holds when it's long).
     total: u64,
     /// The read under way: its process, and when it started.
@@ -117,6 +119,8 @@ pub(crate) struct Ask {
     pub selected: usize,
     /// The repository picker is open.
     pub picking: bool,
+    /// Pull request waiting on the user to pick a local project for "Review in new thread".
+    pub review_target: Option<Key>,
 }
 
 pub(crate) fn input_id(view: u64) -> String {
@@ -233,16 +237,41 @@ impl Prs {
                 ask.selected = ask.selected.min(last);
             }
         }
+        if self.lists.len() > MEMORY_LISTS {
+            let mut ages: Vec<(u64, String)> = self
+                .lists
+                .iter()
+                .filter(|(q, l)| q.as_str() != query && l.reading.is_none())
+                .map(|(q, l)| (l.fetched, q.clone()))
+                .collect();
+            ages.sort();
+            let extra = self.lists.len() - MEMORY_LISTS;
+            for (_, q) in ages.into_iter().take(extra) {
+                self.lists.remove(&q);
+            }
+        }
+        self.rebuild_pr_thread_map();
+    }
+
+    /// Mark cached lists stale (after merging a PR, so going back refreshes).
+    pub(crate) fn mark_lists_stale(&mut self) {
+        for list in self.lists.values_mut() {
+            if list.fetched > 0 {
+                list.fetched = 1;
+            }
+        }
     }
 
     /// `gh` said which repository a checkout is.
-    pub(crate) fn repo_found(&mut self, out: &str, ok: bool) {
+    pub(crate) fn repo_found(&mut self, folder: &str, out: &str, ok: bool) {
         let repo = out.lines().map(str::trim).find(|l| gh::is_repo(l)).filter(|_| ok);
-        if let Some(repo) = repo
-            && !self.scopes.iter().any(|s| s == repo)
-        {
-            self.scopes.insert(0, repo.to_owned());
-            self.scopes.truncate(MAX_SCOPES);
+        if let Some(repo) = repo {
+            self.repo_by_folder.insert(folder.to_owned(), repo.to_owned());
+            if !self.scopes.iter().any(|s| s == repo) {
+                self.scopes.insert(0, repo.to_owned());
+                self.scopes.truncate(MAX_SCOPES);
+            }
+            self.rebuild_pr_thread_map();
         }
     }
 
@@ -270,19 +299,38 @@ impl Prs {
             && !self.waiting
             && !self.repo_folders.contains(&folder)
         {
-            match self.spawn(gh::repo_args(), &folder, Job::Repo) {
+            match self.spawn(gh::repo_args(), &folder, Job::Repo(folder.clone())) {
                 Ok(_) => {
                     self.repo_folders.insert(folder);
                 }
-                Err(err) => host::log(&format!("can't tell {folder}'s repository: {err}")),
+                Err(_) if self.waiting => {}
+                Err(err) => {
+                    host::log(&format!("can't tell {folder}'s repository: {err}"));
+                    self.repo_folders.insert(folder);
+                }
             }
         }
+        // Schedule an initial background thread scan once so linked-thread badges populate.
+        if !self.list_scanned {
+            self.list_scanned = true;
+            self.schedule_thread_scan(0);
+        }
+        let review_projects = self
+            .ask(view.id)
+            .and_then(|a| a.review_target.as_ref())
+            .map(|k| self.candidate_projects(&k.slug()))
+            .unwrap_or_default();
         let Some(ask) = self.ask(view.id) else { return div() };
         let query = search_query(ask.tab, ask.scope.as_deref());
         let list = query.as_ref().and_then(|q| self.lists.get(q));
         let keys = self.keys.as_deref().unwrap_or_default();
-        let place =
-            Place { scope: ask.scope.as_deref(), scopes: &self.scopes, waiting: self.waiting };
+        let place = Place {
+            scope: ask.scope.as_deref(),
+            scopes: &self.scopes,
+            waiting: self.waiting,
+            linked_threads: &self.pr_to_thread,
+            review_projects: &review_projects,
+        };
         draw(view.id, ask, list, &place, showing, keys)
     }
 
@@ -339,10 +387,21 @@ impl Prs {
             "prev-file" | "list-up" => self.step(view, -1),
             "show-file" => self.open_selected(view, false),
             "web" => self.open_selected(view, true),
+            "review-thread" => self.review_selected_in_thread(view),
             "refresh" => self.list_action(view, "list-refresh", ""),
             "scope" => self.list_action(view, "scope", ""),
             "other" => host::focus_input(&input_id(view)),
-            "list-back" => self.list_back(view),
+            "list-back" => {
+                if self.ask(view).is_some_and(|a| a.review_target.is_some()) {
+                    if let Some(ask) = self.ask_mut(view) {
+                        ask.review_target = None;
+                    }
+                    self.sync_list_keys();
+                    host::request_render();
+                } else {
+                    self.list_back(view);
+                }
+            }
             _ => {}
         }
     }
@@ -372,6 +431,20 @@ impl Prs {
         let shown = reference_of(view);
         self.leave_list(view);
         self.show_instead(&shown, &row.key, true);
+    }
+
+    /// Open the highlighted PR's linked thread, or start a review worktree thread.
+    fn review_selected_in_thread(&mut self, view: u64) {
+        let Some(ask) = self.ask(view) else { return };
+        let selected = ask.selected;
+        let row = self.query_of(view).and_then(|q| self.lists.get(&q)?.rows.get(selected).cloned());
+        let Some(row) = row else { return };
+        let name = row.key.to_string();
+        if let Some((thread_id, _)) = self.pr_to_thread.get(&name).cloned() {
+            host::open(&Ref::thread(thread_id).as_string(), Placement::Auto);
+            return;
+        }
+        self.start_review_in_thread(view, &row.key, true);
     }
 
     /// A key typed in a list view's box (it takes ↑↓, ↩ and Esc).
@@ -429,6 +502,10 @@ struct Place<'a> {
     scopes: &'a [String],
     /// The user hasn't yet let the plugin run `gh`.
     waiting: bool,
+    /// `owner/repo#n` → `(thread_id, title)`.
+    linked_threads: &'a HashMap<String, (String, String)>,
+    /// Candidate projects when picking where to start "Review in new thread".
+    review_projects: &'a [(String, String)],
 }
 
 fn draw(
@@ -543,6 +620,10 @@ fn draw(
             .child(sel_text(line).text_xs().text_color(color))
     });
     let picker = ask.picking.then(|| picker(scope, scopes));
+    let review_picker = ask
+        .review_target
+        .as_ref()
+        .map(|target| review_project_picker(target, place.review_projects));
     let tabs =
         div().flex_none().self_start().flex_row().gap(2.).p(2.).rounded(8.).bg("surface").children(
             ListTab::ALL.iter().map(|tab| {
@@ -567,12 +648,13 @@ fn draw(
             )),
         ),
         (Some(_), None) => view::message("Reading the list…", None),
-        (Some(_), Some(list)) => rows(view, ask, list),
+        (Some(_), Some(list)) => rows(view, ask, list, place.linked_threads),
     };
     let hints = format!(
-        "↑↓ {} {}  ·  ↩ open  ·  {} search  ·  {} or {} {} {} tabs  ·  {} repository  ·  {} GitHub  ·  {} refresh{}",
+        "↑↓ {} {}  ·  ↩ open  ·  {} thread  ·  {} search  ·  {} or {} {} {} tabs  ·  {} repository  ·  {} GitHub  ·  {} refresh{}",
         key("next-file"),
         key("prev-file"),
+        key("review-thread"),
         key("other"),
         key("next-tab"),
         key("summary"),
@@ -598,6 +680,7 @@ fn draw(
                 .child(field)
                 .when_some(status, El::child)
                 .when_some(picker, El::child)
+                .when_some(review_picker, El::child)
                 .child(tabs),
         )
         .child(div().flex_1().min_h_0().flex_col().border_t(1.).border_color("border").child(body))
@@ -654,7 +737,24 @@ fn picker(scope: Option<&str>, scopes: &[String]) -> El {
         )
 }
 
-fn rows(view: u64, ask: &Ask, list: &List) -> El {
+fn review_project_picker(target: &Key, projects: &[(String, String)]) -> El {
+    view::project_picker_card(
+        format!("Review {target} in a new worktree thread"),
+        format!("Pick a project folder to run `gh pr checkout {}` in:", target.number),
+        "Open this repository as a project first to start a review thread.",
+        projects,
+        "review-thread-start",
+        "review-thread-cancel",
+        true,
+    )
+}
+
+fn rows(
+    view: u64,
+    ask: &Ask,
+    list: &List,
+    linked_threads: &HashMap<String, (String, String)>,
+) -> El {
     if let Some(error) = &list.error
         && list.rows.is_empty()
     {
@@ -690,11 +790,15 @@ fn rows(view: u64, ask: &Ask, list: &List) -> El {
         .py(4.)
         .flex_col()
         .when_some(failed, El::child)
-        .children(list.rows.iter().enumerate().map(|(ix, row)| row_el(ix, row, ix == ask.selected)))
+        .children(list.rows.iter().enumerate().map(|(ix, row)| {
+            let linked =
+                linked_threads.get(&row.key.to_string()).map(|(id, t)| (id.as_str(), t.as_str()));
+            row_el(ix, row, ix == ask.selected, linked)
+        }))
         .when_some(more, El::child)
 }
 
-fn row_el(ix: usize, row: &gh::Row, picked: bool) -> El {
+fn row_el(ix: usize, row: &gh::Row, picked: bool, linked: Option<(&str, &str)>) -> El {
     let (glyph, color) = match (row.draft, row.checks) {
         (true, _) => ("circle-dashed", "text-faint"),
         (_, Some(gh::CheckState::Failed)) => ("circle-x", "danger"),
@@ -715,18 +819,56 @@ fn row_el(ix: usize, row: &gh::Row, picked: bool) -> El {
         when(row.updated),
         if row.draft { "  ·  draft" } else { "" }
     );
+    let thread_col = match linked {
+        Some((thread_id, title)) => div()
+            .flex_none()
+            .max_w(160.)
+            .flex_row()
+            .items_center()
+            .gap(4.)
+            .px(7.)
+            .py(3.)
+            .rounded(6.)
+            .bg("surface")
+            .border_1()
+            .border_color("border")
+            .text_xs()
+            .text_color("text-muted")
+            .hover(|s| s.bg("surface-hover").text_color("text"))
+            .tooltip(format!("Open linked thread: {title}"))
+            .on_click(format!("open-thread:{thread_id}"))
+            .child(icon("message").size(11.).text_color("accent").flex_none())
+            .child(text(title.to_owned()).truncate()),
+        None => div()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(4.)
+            .px(7.)
+            .py(3.)
+            .rounded(6.)
+            .border_1()
+            .border_color("border")
+            .text_xs()
+            .text_color("text-muted")
+            .hover(|s| s.bg("surface-hover").text_color("text"))
+            .tooltip(format!("Review in new thread (gh pr checkout {})", row.key.number))
+            .on_click(format!("review-thread:{}", row.key))
+            .child(icon("plus").size(11.).flex_none())
+            .child("Review"),
+    };
     div()
         .flex_none()
         .w_full()
         .flex_row()
-        .items_start()
+        .items_center()
         .gap(10.)
         .px(16.)
         .py(7.)
         .when(picked, |d| d.bg("selection"))
         .when(!picked, |d| d.hover(|s| s.bg("surface-hover")))
         .on_click(format!("list-pick:{ix}"))
-        .child(icon(glyph).size(14.).text_color(color).flex_none().mt(2.))
+        .child(icon(glyph).size(14.).text_color(color).flex_none())
         .child(
             div()
                 .flex_1()
@@ -746,6 +888,7 @@ fn row_el(ix: usize, row: &gh::Row, picked: bool) -> El {
                         }),
                 ),
         )
+        .child(thread_col)
 }
 
 #[cfg(test)]
