@@ -238,7 +238,7 @@ impl Plugin for UsagePlugin {
             self.view = Some(view.id);
         }
         match event {
-            UiEvent::Command(command) if command == "open-pane" => self.open_pane(None),
+            UiEvent::Command(command) if command == "open-pane" => self.open_pane(None, None),
             UiEvent::Action(action) => self.action(view, &action),
             UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),
             _ => {}
@@ -504,21 +504,15 @@ impl UsagePlugin {
     }
 
     /// *Token usage*: a pane following the thread you're in, or (from a
-    /// summary) on `thread`.
-    fn open_pane(&mut self, thread: Option<&str>) {
-        let source = match thread {
-            Some(thread) => Source::Thread(thread.to_owned()),
-            None => Source::Follow,
-        };
+    /// summary in the conversation drawer) as a tab in that thread's pane.
+    fn open_pane(&mut self, view: Option<&ViewInfo>, thread: Option<&str>) {
         self.focus_next = true;
-        // From a summary, beside the conversation rather than over it.
-        let reference = source.reference();
-        let placement = if thread.is_some() && !shown(&reference) {
-            Placement::Beside
+        if let Some(thread) = thread {
+            let reference = Source::Thread(thread.to_owned()).reference();
+            workspace::open_in_thread_tab(view.map(|v| v.id), thread, &reference);
         } else {
-            Placement::Auto
-        };
-        host::open(&reference, placement);
+            host::open(&Source::Follow.reference(), Placement::Auto);
+        }
     }
 
     /// List the pane's launcher in the catalog, and name the panes open
@@ -612,7 +606,7 @@ impl UsagePlugin {
     fn action(&mut self, view: Option<&ViewInfo>, action: &str) {
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
         match name {
-            "open-thread" => self.open_pane(Some(arg)),
+            "open-thread" => self.open_pane(view, Some(arg)),
             "units" => self.set_tokens(!self.tokens),
             _ => {
                 if let Some(view) = view {

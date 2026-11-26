@@ -12,7 +12,7 @@
 //! `pr_to_thread` lookup table so list rows and PR panes read linked threads
 //! in O(1).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
@@ -58,10 +58,17 @@ pub(crate) struct ThreadLinks {
     pub scanned: bool,
 }
 
+/// Whether the user explicitly dismissed `(thread, pr_name)` (case-insensitive
+/// on the repository/PR name so URL casing differences never bypass unlink).
+pub(crate) fn is_dismissed(dismissed: &[(String, String)], thread: &str, pr_name: &str) -> bool {
+    dismissed.iter().any(|(t, p)| t == thread && p.eq_ignore_ascii_case(pr_name))
+}
+
 impl ThreadLinks {
-    /// Pull requests linked to this thread: its branch's PR first, then any
-    /// pinned PR, then transcript mentions newest first, deduplicated.
-    pub(crate) fn linked_keys(&self, repo: Option<&str>) -> Vec<Key> {
+    /// High-confidence pull requests linked to this thread: its branch's PR,
+    /// any pinned PR created by this plugin, and `gh pr create` / `gh pr checkout`
+    /// calls in the same repo (newest first, deduplicated).
+    pub(crate) fn strong_keys(&self, repo: Option<&str>) -> Vec<Key> {
         let mut out = Vec::new();
         if let Some(key) = &self.branch_pr {
             out.push(key.clone());
@@ -71,8 +78,29 @@ impl ThreadLinks {
         {
             out.push(key.clone());
         }
-        for key in self.transcript.resolved(repo).into_iter().rev() {
+        for key in self.transcript.strong_resolved(repo).into_iter().rev() {
             if !out.contains(&key) {
+                out.push(key);
+            }
+        }
+        out
+    }
+
+    /// Pull requests linked to this thread (strong links first, then same-repo
+    /// user prose mentions newest first), excluding any link the user dismissed.
+    pub(crate) fn linked_keys(
+        &self,
+        repo: Option<&str>,
+        thread: &str,
+        dismissed: &[(String, String)],
+    ) -> Vec<Key> {
+        let mut out: Vec<Key> = self
+            .strong_keys(repo)
+            .into_iter()
+            .filter(|k| !is_dismissed(dismissed, thread, &k.to_string()))
+            .collect();
+        for key in self.transcript.mentioned_resolved(repo).into_iter().rev() {
+            if !out.contains(&key) && !is_dismissed(dismissed, thread, &key.to_string()) {
                 out.push(key);
             }
         }
@@ -138,11 +166,14 @@ impl Prs {
             self.schedule_thread_scan(0);
         }
         let repo = self.repo_for_thread(&thread);
-        let keys = self
+        let keys = self.thread_links.get(&thread).map_or_else(Vec::new, |links| {
+            links.linked_keys(repo.as_deref(), &thread, &self.dismissed_links)
+        });
+        let branch_pr = self
             .thread_links
             .get(&thread)
-            .map_or_else(Vec::new, |links| links.linked_keys(repo.as_deref()));
-        let branch_pr = self.thread_links.get(&thread).and_then(|l| l.branch_pr.clone());
+            .and_then(|l| l.branch_pr.clone())
+            .filter(|k| !is_dismissed(&self.dismissed_links, &thread, &k.to_string()));
         let looking = self.thread_links.get(&thread).is_some_and(|l| l.resolving.is_some());
         // Hydrate linked PRs from kv (instant), expire hung reads, and fetch
         // any never-fetched ones.
@@ -225,7 +256,7 @@ impl Prs {
         for thread in &self.drawer_threads {
             let repo = self.repo_for_thread(thread);
             if let Some(links) = self.thread_links.get(thread) {
-                for key in links.linked_keys(repo.as_deref()) {
+                for key in links.linked_keys(repo.as_deref(), thread, &self.dismissed_links) {
                     names.insert(key.to_string());
                 }
             }
@@ -302,11 +333,11 @@ impl Prs {
             changed |= self.expire_branch_lookup(&thread_id, now);
             let is_drawer = self.drawer_threads.contains(&thread_id);
             let loc = host::thread_location(&thread_id);
-            let repo = loc
-                .as_ref()
-                .and_then(|l| threads::repo_of_thread(&l.dir, Some(l), &self.repo_by_folder))
-                .map(str::to_owned);
-            let before = self.thread_links.get(&thread_id).map(|l| l.linked_keys(repo.as_deref()));
+            let repo = self.repo_for_thread(&thread_id);
+            let before = self
+                .thread_links
+                .get(&thread_id)
+                .map(|l| l.linked_keys(repo.as_deref(), &thread_id, &self.dismissed_links));
             let lookup = {
                 let Some(entry) = self.thread_links.get_mut(&thread_id) else { continue };
                 let need_scan = entry.dirty || !entry.scanned;
@@ -350,7 +381,10 @@ impl Prs {
                     }
                 }
             };
-            let after = self.thread_links.get(&thread_id).map(|l| l.linked_keys(repo.as_deref()));
+            let after = self
+                .thread_links
+                .get(&thread_id)
+                .map(|l| l.linked_keys(repo.as_deref(), &thread_id, &self.dismissed_links));
             if before != after {
                 changed = true;
             }
@@ -376,7 +410,7 @@ impl Prs {
             let entry = self.thread_links.entry(thread.to_owned()).or_default();
             entry.dirty = true;
             entry.checked_branch = None;
-            entry.linked_keys(repo.as_deref())
+            entry.linked_keys(repo.as_deref(), thread, &self.dismissed_links)
         };
         // Force a branch lookup even if on a default branch or already checked.
         if let Some(loc) = loc
@@ -489,22 +523,56 @@ impl Prs {
                 }
             }
         }
+        // Pass 1: high-confidence links (checked-out branch, pinned PR,
+        // `gh pr create` / `gh pr checkout` in the same repo). Threads that
+        // already own a PR via a strong link don't hijack other PRs in Pass 2.
+        let mut strongly_linked_threads: HashSet<String> = HashSet::new();
+        let mut thread_meta: Vec<(&ThreadSummary, String, Option<String>)> =
+            Vec::with_capacity(all.len());
         for t in &all {
             let label = threads::thread_label(t);
             let loc = host::thread_location(&t.id);
-            let repo = threads::repo_of_thread(&t.cwd, loc.as_ref(), &self.repo_by_folder);
+            let repo = threads::repo_of_thread(&t.cwd, loc.as_ref(), &self.repo_by_folder)
+                .map(str::to_owned);
+            let mut has_strong = false;
             if let Some(links) = self.thread_links.get(&t.id) {
-                for key in links.linked_keys(repo) {
-                    map.entry(key.to_string()).or_insert_with(|| (t.id.clone(), label.clone()));
+                for key in links.strong_keys(repo.as_deref()) {
+                    let pr_name = key.to_string();
+                    if is_dismissed(&self.dismissed_links, &t.id, &pr_name) {
+                        continue;
+                    }
+                    has_strong = true;
+                    map.entry(pr_name).or_insert_with(|| (t.id.clone(), label.clone()));
                 }
             }
-            if let Some(repo) = repo
-                && let Some(branch) = loc.as_ref().and_then(|l| l.branch.as_deref())
-            {
+            if let Some(loc) = loc.as_ref() {
                 for (name, (slug, head)) in &known_heads {
-                    if branch == head && repo.eq_ignore_ascii_case(slug) {
+                    if threads::branch_matches(&t.cwd, loc, &self.repo_by_folder, slug, head)
+                        && !is_dismissed(&self.dismissed_links, &t.id, name)
+                    {
+                        has_strong = true;
                         map.entry(name.clone()).or_insert_with(|| (t.id.clone(), label.clone()));
                     }
+                }
+            }
+            if has_strong {
+                strongly_linked_threads.insert(t.id.clone());
+            }
+            thread_meta.push((t, label, repo));
+        }
+        // Pass 2: lower-confidence same-repo user URL mentions, only for PRs
+        // with no strong thread and only from threads not working on another PR.
+        for (t, label, repo) in thread_meta {
+            if strongly_linked_threads.contains(&t.id) {
+                continue;
+            }
+            if let Some(links) = self.thread_links.get(&t.id) {
+                for key in links.transcript.mentioned_resolved(repo.as_deref()).into_iter().rev() {
+                    let pr_name = key.to_string();
+                    if is_dismissed(&self.dismissed_links, &t.id, &pr_name) {
+                        continue;
+                    }
+                    map.entry(pr_name).or_insert_with(|| (t.id.clone(), label.clone()));
                 }
             }
         }
@@ -663,13 +731,13 @@ fn draw_section(
             .children(keys.iter().map(|key| {
                 let name = key.to_string();
                 let is_branch = branch_pr == Some(key);
-                pr_card(key, prs.get(&name), is_branch)
+                pr_card(thread, key, prs.get(&name), is_branch)
             }))
     };
     div().size_full().flex_col().child(head).child(div().flex_1().min_h_0().flex_col().child(body))
 }
 
-fn pr_card(key: &Key, state: Option<&PrState>, is_branch: bool) -> El {
+fn pr_card(thread: &str, key: &Key, state: Option<&PrState>, is_branch: bool) -> El {
     let name = key.to_string();
     let pr = state.and_then(|st| st.pr.as_ref());
     let loading = state.is_some_and(|st| st.reading.is_some());
@@ -684,7 +752,7 @@ fn pr_card(key: &Key, state: Option<&PrState>, is_branch: bool) -> El {
         .border_1()
         .border_color("border")
         .hover(|s| s.bg("surface-hover"))
-        .on_click(format!("drawer-open:{name}"));
+        .on_click(format!("drawer-open:{thread}|{name}"));
     let (state_label, state_color) = match pr.map(|p| p.state) {
         Some(State::Open) => ("Open", "success"),
         Some(State::Draft) => ("Draft", "text-muted"),
@@ -723,6 +791,17 @@ fn pr_card(key: &Key, state: Option<&PrState>, is_branch: bool) -> El {
                 .tooltip("Open on GitHub")
                 .on_click(format!("open-url:{}", key.url()))
                 .child(icon("globe").size(12.)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .p(2.)
+                .rounded(4.)
+                .text_color("text-faint")
+                .hover(|s| s.bg("surface-raised").text_color("text"))
+                .tooltip("Unlink pull request from this thread")
+                .on_click(format!("unlink-thread:{thread}|{name}"))
+                .child(icon("x").size(12.)),
         );
     card = card.child(top);
     if let Some(pr) = pr {
@@ -800,10 +879,22 @@ mod tests {
     fn linked_keys_orders_branch_then_newest_transcript_deduped() {
         let mut links = ThreadLinks::default();
         links.branch_pr = Key::parse("o/r#10");
-        links.transcript.scan_text_for_test(
-            "https://github.com/o/r/pull/1 https://github.com/o/r/pull/10 https://github.com/o/r/pull/2",
-        );
-        let got: Vec<String> = links.linked_keys(None).into_iter().map(|k| k.to_string()).collect();
+        links
+            .transcript
+            .scan_user_text_for_test("https://github.com/o/r/pull/1 https://github.com/o/r/pull/2");
+        links.transcript.scan_user_text_for_test("https://github.com/o/r/pull/10");
+        links.transcript.scan_user_text_for_test("https://github.com/other/repo/pull/99");
+        let got: Vec<String> =
+            links.linked_keys(Some("o/r"), "t1", &[]).into_iter().map(|k| k.to_string()).collect();
         assert_eq!(got, ["o/r#10", "o/r#2", "o/r#1"]);
+
+        // Dismissed links are filtered out case-insensitively.
+        let dismissed = vec![("t1".into(), "O/R#2".into())];
+        let after: Vec<String> = links
+            .linked_keys(Some("o/r"), "t1", &dismissed)
+            .into_iter()
+            .map(|k| k.to_string())
+            .collect();
+        assert_eq!(after, ["o/r#10", "o/r#1"]);
     }
 }

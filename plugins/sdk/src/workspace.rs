@@ -5,7 +5,7 @@
 //! workspace; the layout says what the one on screen is about
 //! (`host::current_workspace`). [`here`] reads that.
 
-use crate::host;
+use crate::{Ref, host};
 
 /// What the workspace on screen is about.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,9 +83,62 @@ impl Here {
     }
 }
 
+/// Canonical tiling pane slot (`"pane-3"`) from any view slot inside that
+/// pane, including sub-slots such as `"pane-3/header"` when a floating drawer
+/// hangs from the pane's header.
+fn pane_slot(slot: &str) -> Option<String> {
+    let rest = slot.strip_prefix("pane-")?;
+    let id = rest.split('/').next()?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| format!("pane-{id}"))
+}
+
+/// Open `reference` as a tab in the pane showing `thread`. Walks up from
+/// `view` (a drawer section or summary view) first so the exact pane wins when
+/// the same thread is open twice, then falls back to matching `thread:<id>`.
+/// When another layout is active (or the thread pane isn't found), delegates to
+/// [`host::open_in_tab`].
+pub fn open_in_thread_tab(view: Option<u64>, thread: &str, reference: &str) {
+    if host::current_layout() == "hal.layouts/tiling" {
+        let views = host::views();
+        let pane_from_view = view.and_then(|mut id| {
+            for _ in 0..8 {
+                let v = views.iter().find(|v| v.id == id)?;
+                if let Some(slot) = pane_slot(&v.slot) {
+                    return Some(slot);
+                }
+                id = v.parent?;
+            }
+            None
+        });
+        let target = Ref::thread(thread.to_owned()).as_string();
+        let slot = pane_from_view.or_else(|| {
+            views.into_iter().find(|v| v.reference == target).and_then(|v| pane_slot(&v.slot))
+        });
+        if let Some(slot) = slot {
+            host::call_plugin(
+                "hal.layouts",
+                "open-at",
+                &[reference.to_owned(), "--tab".into(), "--pane".into(), slot, "--focus".into()],
+            );
+            return;
+        }
+    }
+    host::open_in_tab(reference);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_pane_slot_handles_docked_and_floating_header_slots() {
+        assert_eq!(pane_slot("pane-3").as_deref(), Some("pane-3"));
+        assert_eq!(pane_slot("pane-1048577/header").as_deref(), Some("pane-1048577"));
+        assert_eq!(pane_slot("pane-3/header/drawer").as_deref(), Some("pane-3"));
+        assert_eq!(pane_slot("sidebar"), None);
+        assert_eq!(pane_slot("pane-"), None);
+        assert_eq!(pane_slot("pane-abc"), None);
+    }
 
     fn project_of(thread: &str) -> Option<String> {
         match thread {

@@ -326,7 +326,11 @@ impl Agents {
             ),
             "output" => {
                 if let Some(file) = task.and_then(|t| t.output_file) {
-                    host::open(&Ref::file(file).as_string(), Placement::Beside);
+                    workspace::open_in_thread_tab(
+                        self.view.as_ref().map(|(v, _)| *v),
+                        thread,
+                        &Ref::file(file).as_string(),
+                    );
                 }
             }
             "stop" => {
