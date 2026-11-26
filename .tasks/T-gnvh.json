@@ -1,12 +1,19 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795716673,
+      "by": "Paulius Imbrasas",
+      "text": "Shared Agents card and provider SDK contract landed in 7feba542. Verified live Stop and saved transcript lookup in an isolated app, along with partial usage and unsupported actions.",
+      "thread": "Design the shared subagent drawer"
+    }
+  ],
   "created": 1795708765,
   "description": "The Agents plugin already draws most of the subagent card. It still recognizes Codex child IDs and mounts hal.codex/child-details to fetch saved details and draw the usage line. This couples the drawer to Codex and lets the two providers drift visually.\n\nMake Agents own the entire card. Define a provider-neutral interface for subagent details and supported actions. Claude and Codex supply the fields they have, including asynchronous updates for saved Codex children. Keep transcript lookup and billing logic with the provider.\n\nVerify with running and completed agents from both providers, including a restored Codex conversation. Equivalent data should produce the same headings, step rows, results, usage formatting and controls. Preserve transcript and stop actions where supported, and distinguish unavailable cost from zero.",
   "id": "T-gnvh",
   "labels": [],
   "priority": 0,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Give Claude and Codex one shared subagent drawer renderer",
-  "updated": 1795708765
+  "updated": 1795716673
 }
