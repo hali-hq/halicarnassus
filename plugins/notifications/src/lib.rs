@@ -381,7 +381,7 @@ impl Plugin for Notifications {
         }
     }
 
-    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         match event {
             UiEvent::Action(a) => {
                 let (name, arg) = a.split_once(':').unwrap_or((a.as_str(), ""));
@@ -408,7 +408,7 @@ impl Plugin for Notifications {
                     }
                     "stack" => self.hover(arg == "in"),
                     _ => {
-                        self.history.action(name, arg);
+                        self.history.action(view, name, arg);
                     }
                 }
             }
@@ -420,7 +420,9 @@ impl Plugin for Notifications {
                     self.fade(id);
                 }
             }
-            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.history.key(&key),
+            UiEvent::InputKey((input, key)) if input.id.is_empty() => {
+                self.history.key(view, &key);
+            }
             UiEvent::Command(name) => {
                 let toasts = self.toasts(&host::notifications());
                 match name.as_str() {
@@ -458,6 +460,7 @@ impl Plugin for Notifications {
                 self.history.keybindings_changed();
                 host::request_render();
             }
+            HostEvent::ViewsChanged => self.history.views_changed(),
             HostEvent::ThreadInput(input) if input.pending => {
                 needs_input(&input.thread, input.item, input.question)
             }

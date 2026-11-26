@@ -34,6 +34,7 @@ use std::collections::{HashMap, HashSet};
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
+    panes::Panes,
     process::{self, Output, Spawn},
     util::ago,
     *,
@@ -185,7 +186,6 @@ struct PendingMutation {
     started: u64,
     slot: String,
     view: u64,
-    input: Option<String>,
 }
 
 /// One pull request, as shown.
@@ -277,9 +277,14 @@ impl PrUi {
     }
 }
 
-/// Panes' own state kept at most (lists' and pull requests' each); past
-/// it, those of panes not on screen go.
-const MAX_PANES: usize = 64;
+/// Per-pane UI state (keyed by layout slot via [`Panes`]): both how the pane
+/// shows a pull request and its list state (kept while showing a PR so `/`
+/// comes back to the same tab and highlight).
+#[derive(Default)]
+struct PaneState {
+    pr: Option<PrUi>,
+    ask: Option<Ask>,
+}
 
 /// A `gh event listen` process following a pull request.
 struct Listener {
@@ -328,15 +333,10 @@ struct Prs {
     next: u64,
     /// A diff's rev → (pull request, path).
     revs: HashMap<u64, (String, String)>,
-    /// Panes' lists (by slot, see [`PrUi`]): kept while the pane shows a
-    /// pull request, so `/` comes back to the same tab and highlight.
-    asks: HashMap<String, Ask>,
     /// Views showing a list now (the launcher, or `hal.github-pr:list`).
     list_views: HashSet<u64>,
-    /// Each view's slot, the key of its pane's state.
-    view_slots: HashMap<u64, String>,
-    /// Panes' ways of showing a pull request (by slot).
-    pr_ui: HashMap<String, PrUi>,
+    /// Per-pane pull request and list state, keyed by layout slot.
+    panes: Panes<PaneState>,
     /// Running programs waits for the user to allow it.
     waiting: bool,
     keys: Option<Vec<(&'static str, Vec<String>)>>,
@@ -422,14 +422,17 @@ impl Plugin for Prs {
         let panes = panes.as_ref().and_then(|p| p.get("panes")).and_then(json::Value::as_object);
         for (slot, pane) in panes.into_iter().flatten() {
             let text = |k: &str| pane.get(k).and_then(json::Value::as_str).map(str::to_owned);
+            let mut state = PaneState::default();
             if let Some(name) = text("pr") {
                 let tab = text("tab").as_deref().and_then(Tab::parse).unwrap_or_default();
-                self.pr_ui.insert(slot.clone(), PrUi { name, tab, ..PrUi::default() });
+                state.pr = Some(PrUi { name, tab, ..PrUi::default() });
             }
-            let tab = text("list").as_deref().and_then(list::ListTab::parse);
-            if let Some(tab) = tab {
+            if let Some(tab) = text("list").as_deref().and_then(list::ListTab::parse) {
                 let scope = text("scope").filter(|s| gh::is_repo(s));
-                self.asks.insert(slot.clone(), Ask { tab, scope, ..Ask::default() });
+                state.ask = Some(Ask { tab, scope, ..Ask::default() });
+            }
+            if state.pr.is_some() || state.ask.is_some() {
+                self.panes.insert_slot(slot.clone(), state);
             }
         }
         // Runs from before a reload: their answers would come to nobody.
@@ -453,19 +456,20 @@ impl Plugin for Prs {
     fn save_state(&self) -> Option<String> {
         use json::Value;
         let mut panes: std::collections::BTreeMap<String, Value> = Default::default();
-        for (slot, ui) in &self.pr_ui {
+        for (slot, state) in self.panes.iter_slots() {
             let mut pane = std::collections::BTreeMap::new();
-            pane.insert("pr".to_owned(), Value::String(ui.name.clone()));
-            pane.insert("tab".to_owned(), Value::String(ui.tab.name().to_owned()));
-            panes.insert(slot.clone(), Value::Object(pane));
-        }
-        for (slot, ask) in &self.asks {
-            let pane =
-                panes.entry(slot.clone()).or_insert_with(|| Value::Object(Default::default()));
-            let Value::Object(pane) = pane else { continue };
-            pane.insert("list".to_owned(), Value::String(ask.tab.name().to_owned()));
-            if let Some(scope) = &ask.scope {
-                pane.insert("scope".to_owned(), Value::String(scope.clone()));
+            if let Some(ui) = &state.pr {
+                pane.insert("pr".to_owned(), Value::String(ui.name.clone()));
+                pane.insert("tab".to_owned(), Value::String(ui.tab.name().to_owned()));
+            }
+            if let Some(ask) = &state.ask {
+                pane.insert("list".to_owned(), Value::String(ask.tab.name().to_owned()));
+                if let Some(scope) = &ask.scope {
+                    pane.insert("scope".to_owned(), Value::String(scope.clone()));
+                }
+            }
+            if !pane.is_empty() {
+                panes.insert(slot.to_owned(), Value::Object(pane));
             }
         }
         let mut state = std::collections::BTreeMap::new();
@@ -492,15 +496,15 @@ impl Plugin for Prs {
         let Some(shows) = Ref::of(view).and_then(|r| r.id_of(ID).map(str::to_owned)) else {
             return view::message("Nothing to show.", None);
         };
-        self.learn_slot(view.id);
+        self.panes.learn(view.id);
         if shows == LAUNCHER || shows == LIST {
             self.list_views.insert(view.id);
-            let slot = self.slot(view.id);
             let default_scope = self.scope.clone();
             let ask = self
-                .asks
-                .entry(slot)
-                .or_insert_with(|| Ask { scope: default_scope, ..Ask::default() });
+                .panes
+                .get_or_default(view.id)
+                .ask
+                .get_or_insert_with(|| Ask { scope: default_scope, ..Ask::default() });
             if ask.folder.is_none() {
                 ask.folder = workspace::here().or_active_thread().folder();
             }
@@ -510,7 +514,10 @@ impl Plugin for Prs {
             if std::mem::take(&mut ask.focus_pending) {
                 focus_soon(view.id);
             }
-            if shows == LAUNCHER && !ask.launched {
+            // Wait until the view's slot is learned before auto-launching so
+            // returning to an off-screen workspace whose launcher already ran
+            // doesn't re-run `gh pr view` or steal focus on Frame 1.
+            if shows == LAUNCHER && !ask.launched && self.panes.slot(view.id).is_some() {
                 self.launch(view);
             }
         } else {
@@ -577,24 +584,26 @@ impl Plugin for Prs {
         if code && let Some(path) = self.picked_path(view.id, &name) {
             self.fetch_patch(&key, &path);
         }
-        let needs_projects = self
-            .pr_ui
-            .get(&self.slot(view.id))
-            .is_some_and(|u| matches!(u.overlay, Some(Overlay::Resolve | Overlay::ReviewThread)));
+        let pane_key = self.panes.key(view.id);
+        let needs_projects =
+            self.panes.get(view.id).and_then(|p| p.pr.as_ref()).is_some_and(|u| {
+                matches!(u.overlay, Some(Overlay::Resolve | Overlay::ReviewThread))
+            });
         let projects =
             if needs_projects { self.candidate_projects(&key.slug()) } else { Vec::new() };
         let Some(st) = self.prs.get(&name) else { return div() };
-        let Some(ui) = self.pr_ui.get(&self.slot(view.id)) else { return div() };
+        let Some(ui) = self.panes.get(view.id).and_then(|p| p.pr.as_ref()) else { return div() };
         let ctx = view::PrContext {
             keys: self.keys.as_deref().unwrap_or_default(),
             linked_thread: self.pr_to_thread.get(&name),
             projects,
         };
-        view::pr(view, &key, st, ui, &ctx)
+        view::pr(view, &pane_key, &key, st, ui, &ctx)
     }
 
     fn render_item(&mut self, view: &ViewInfo, list: &str, key: &str) -> El {
-        if let Some(name) = list.strip_prefix("timeline:") {
+        if let Some(rest) = list.strip_prefix("timeline:") {
+            let name = rest.rsplit_once(':').map_or(rest, |(_, n)| n);
             let Some(pr) = self.prs.get(name).and_then(|st| st.pr.as_ref()) else {
                 return div();
             };
@@ -607,10 +616,12 @@ impl Plugin for Prs {
             };
             return pr.timeline.get(ix).map_or_else(div, |e| view::event(pr, e, expanded));
         }
-        if let Some(name) = list.strip_prefix("files:") {
+        if let Some(rest) = list.strip_prefix("files:") {
+            let name = rest.rsplit_once(':').map_or(rest, |(_, n)| n);
             let Some(st) = self.prs.get(name) else { return div() };
             let Some(Loaded::Ready(files)) = &st.files else { return div() };
-            let picked = self.pr_ui.get(&self.slot(view.id)).map_or(0, |ui| ui.file);
+            let picked =
+                self.panes.get(view.id).and_then(|p| p.pr.as_ref()).map_or(0, |ui| ui.file);
             let ix: usize = key.split(':').next().and_then(|i| i.parse().ok()).unwrap_or(0);
             return files.get(ix).map_or_else(div, |f| view::file_row(f, ix, ix == picked));
         }
@@ -625,7 +636,7 @@ impl Plugin for Prs {
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         if let Some(view) = view {
-            self.learn_slot(view.id);
+            self.panes.learn(view.id);
             let shows =
                 Ref::of(view).and_then(|r| r.id_of(ID).and_then(Key::parse)).map(|k| k.to_string());
             self.view = Some((view.id, shows));
@@ -647,14 +658,25 @@ impl Plugin for Prs {
                 {
                     host::focus_view_itself(view);
                 } else if let Some(input_id) = token.strip_prefix(FOCUS_INPUT_TIMER) {
-                    host::focus_input(input_id);
+                    let resolved = if let Some(raw) = input_id.strip_prefix("pr-comment-") {
+                        view::comment_input_id(&self.panes.resolve_key(raw))
+                    } else if let Some(raw) = input_id.strip_prefix("pr-review-") {
+                        view::review_input_id(&self.panes.resolve_key(raw))
+                    } else if let Some(raw) = input_id.strip_prefix("which-") {
+                        list::input_id(&self.panes.resolve_key(raw))
+                    } else {
+                        input_id.to_owned()
+                    };
+                    host::focus_input(&resolved);
                 }
             }
             UiEvent::Command(command) if command == "open" => {
                 // A launcher already on screen looks again.
                 let launcher = Ref::new(ID, LAUNCHER).as_string();
-                for v in host::views().into_iter().filter(|v| v.reference == launcher) {
-                    if let Some(ask) = self.asks.get_mut(&v.slot) {
+                let views = host::views();
+                for v in views.iter().filter(|v| v.reference == launcher) {
+                    self.panes.learn_from(v.id, &views);
+                    if let Some(ask) = self.panes.get_mut(v.id).and_then(|p| p.ask.as_mut()) {
                         ask.launched = false;
                     }
                 }
@@ -674,7 +696,12 @@ impl Plugin for Prs {
             UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),
             UiEvent::InputKey((input, key)) => {
                 let Some(view) = view else { return };
-                if input.id == list::input_id(view.id) {
+                let pane_key = self.panes.key(view.id);
+                if input
+                    .id
+                    .strip_prefix("which-")
+                    .is_some_and(|raw| self.panes.resolve_key(raw) == pane_key)
+                {
                     self.list_input_key(view, &key, &input.text);
                 } else {
                     self.pr_input_key(view.id, &input.id, &key, &input.text);
@@ -705,7 +732,7 @@ impl Plugin for Prs {
                     st.no_events = false;
                 }
                 self.repo_folders.clear();
-                for ask in self.asks.values_mut() {
+                for ask in self.panes.values_mut().filter_map(|p| p.ask.as_mut()) {
                     ask.launched = false;
                     ask.looking = false;
                     ask.resolving = false;
@@ -1186,7 +1213,8 @@ impl Prs {
     fn picked_path(&self, view: u64, name: &str) -> Option<String> {
         let st = self.prs.get(name)?;
         let Some(Loaded::Ready(files)) = &st.files else { return None };
-        let file = self.pr_ui.get(&self.slot(view)).filter(|ui| ui.name == name)?.file;
+        let file =
+            self.panes.get(view).and_then(|p| p.pr.as_ref()).filter(|ui| ui.name == name)?.file;
         files.get(file).map(|f| f.path.clone())
     }
 
@@ -1226,7 +1254,12 @@ impl Prs {
                         if st.pr.as_ref().is_some_and(|old| old.head_oid != pr.head_oid) {
                             // New commits: the files and patches read are out of date.
                             st.forget_files();
-                            for ui in self.pr_ui.values_mut().filter(|ui| ui.name == name) {
+                            for ui in self
+                                .panes
+                                .values_mut()
+                                .filter_map(|p| p.pr.as_mut())
+                                .filter(|ui| ui.name == name)
+                            {
                                 ui.showing_diff = false;
                             }
                         }
@@ -1269,7 +1302,12 @@ impl Prs {
                     match gh::parse_files(&out) {
                         Ok(files) => {
                             let last = files.len().saturating_sub(1);
-                            for ui in self.pr_ui.values_mut().filter(|ui| ui.name == name) {
+                            for ui in self
+                                .panes
+                                .values_mut()
+                                .filter_map(|p| p.pr.as_mut())
+                                .filter(|ui| ui.name == name)
+                            {
                                 ui.file = ui.file.min(last);
                             }
                             Loaded::Ready(files)
@@ -1335,10 +1373,11 @@ impl Prs {
                         }
                     }
                     (None, Some((view, _))) => {
+                        let key = self.panes.key(view);
                         if let Some(ask) = self.ask_mut(view) {
                             ask.resolving = false;
                             ask.error = Some(fail(&out));
-                            host::focus_input(&list::input_id(view));
+                            host::focus_input(&list::input_id(&key));
                         }
                     }
                     (None, None) => notify_error("Couldn't find the pull request", &fail(&out)),
@@ -1505,39 +1544,13 @@ impl Prs {
         self.show_instead(&Ref::new(ID, LIST).as_string(), &key, true);
     }
 
-    /// The slot of view `view`'s pane: the key of its own state.
-    pub(crate) fn slot(&self, view: u64) -> String {
-        self.view_slots.get(&view).cloned().unwrap_or_else(|| format!("view-{view}"))
-    }
-
-    /// Find view `view`'s pane slot, the key of the pane's own state. A
-    /// view isn't in `host::views()` yet when it's first drawn: until it is,
-    /// its state goes under `view-<id>`, and moves to the slot once known.
-    fn learn_slot(&mut self, view: u64) {
-        if self.view_slots.contains_key(&view) {
-            return;
-        }
-        let Some(slot) = host::views().into_iter().find(|v| v.id == view).map(|v| v.slot) else {
-            return;
-        };
-        let interim = format!("view-{view}");
-        if let Some(ask) = self.asks.remove(&interim) {
-            self.asks.entry(slot.clone()).or_insert(ask);
-        }
-        if let Some(ui) = self.pr_ui.remove(&interim) {
-            self.pr_ui.entry(slot.clone()).or_insert(ui);
-        }
-        self.view_slots.insert(view, slot);
-    }
-
     /// The list state of view `view`'s pane.
     pub(crate) fn ask(&self, view: u64) -> Option<&Ask> {
-        self.asks.get(&self.slot(view))
+        self.panes.get(view)?.ask.as_ref()
     }
 
     pub(crate) fn ask_mut(&mut self, view: u64) -> Option<&mut Ask> {
-        let slot = self.slot(view);
-        self.asks.get_mut(&slot)
+        self.panes.get_mut(view)?.ask.as_mut()
     }
 
     /// View `view` goes from its list to a pull request: lookups under way
@@ -1553,13 +1566,17 @@ impl Prs {
 
     /// How view `view`'s pane shows pull request `name` (afresh for another).
     fn ui_mut(&mut self, view: u64, name: &str) -> &mut PrUi {
-        let slot = self.slot(view);
-        let reset = self.pr_ui.get(&slot).is_some_and(|ui| !ui.name.is_empty() && ui.name != name);
+        let pane_key = self.panes.key(view);
+        let reset = self
+            .panes
+            .get(view)
+            .and_then(|p| p.pr.as_ref())
+            .is_some_and(|ui| !ui.name.is_empty() && ui.name != name);
         if reset {
-            host::set_input_text(&view::comment_input_id(view), "");
-            host::set_input_text(&view::review_input_id(view), "");
+            host::set_input_text(&view::comment_input_id(&pane_key), "");
+            host::set_input_text(&view::review_input_id(&pane_key), "");
         }
-        let ui = self.pr_ui.entry(slot).or_default();
+        let ui = self.panes.get_or_default(view).pr.get_or_insert_with(PrUi::default);
         if ui.name != name {
             *ui = PrUi { name: name.to_owned(), ..PrUi::default() };
         }
@@ -1571,14 +1588,11 @@ impl Prs {
     /// drawing one again starts it again.
     fn forget_closed(&mut self) {
         let views = host::views();
-        for v in views.iter().filter(|v| v.plugin == ID) {
-            self.learn_slot(v.id);
-        }
+        self.panes.sync_views(&views, ID);
         self.list_views.retain(|id| views.iter().any(|v| v.id == *id));
         if self.list_views.is_empty() {
             self.list_scanned = false;
         }
-        self.view_slots.retain(|id, _| views.iter().any(|v| v.id == *id));
         self.redirected.retain(|id| views.iter().any(|v| v.id == *id));
         let next_drawer: HashSet<String> = views
             .iter()
@@ -1593,15 +1607,6 @@ impl Prs {
         if next_drawer != self.drawer_threads {
             self.drawer_threads = next_drawer;
             self.declare();
-        }
-        // Panes' own state outlives their views (off-screen workspaces keep
-        // their panes); past MAX_PANES, those not on screen go.
-        let on_screen: HashSet<&str> = views.iter().map(|v| v.slot.as_str()).collect();
-        if self.asks.len() > MAX_PANES {
-            self.asks.retain(|slot, _| on_screen.contains(slot.as_str()));
-        }
-        if self.pr_ui.len() > MAX_PANES {
-            self.pr_ui.retain(|slot, _| on_screen.contains(slot.as_str()));
         }
         let shown = shown_names(views.iter().map(|v| v.reference.as_str()));
         let offscreen = host::offscreen();
@@ -1739,7 +1744,7 @@ impl Prs {
             self.ask(v).is_some_and(|a| a.review_target.is_some() || (list && a.back.is_some()))
         }) || focused_view.is_some_and(|v| {
             !self.list_views.contains(&v)
-                && self.pr_ui.get(&self.slot(v)).is_some_and(PrUi::has_overlay)
+                && self.panes.get(v).and_then(|p| p.pr.as_ref()).is_some_and(PrUi::has_overlay)
         });
         let now = (focused_list.is_some(), back);
         if self.list_keys == Some(now) {
@@ -1858,7 +1863,7 @@ impl Prs {
                     if let Some(ask) = self.ask_mut(view_id) {
                         ask.review_target = None;
                     }
-                } else if let Some(ui) = self.pr_ui.get_mut(&self.slot(view_id))
+                } else if let Some(ui) = self.panes.get_mut(view_id).and_then(|p| p.pr.as_mut())
                     && matches!(ui.overlay, Some(Overlay::ReviewThread))
                 {
                     ui.overlay = None;
@@ -1873,7 +1878,7 @@ impl Prs {
             let Some((view_id, name)) = self.view.clone() else { return };
             if self.list_views.contains(&view_id) {
                 // In the list already: search.
-                host::focus_input(&list::input_id(view_id));
+                host::focus_input(&list::input_id(&self.panes.key(view_id)));
                 return;
             }
             // From a pull request: the pane's list in its place, Esc comes
@@ -1881,9 +1886,10 @@ impl Prs {
             let Some(name) = name else { return };
             let default_scope = self.scope.clone();
             let ask = self
-                .asks
-                .entry(self.slot(view_id))
-                .or_insert_with(|| Ask { scope: default_scope, ..Ask::default() });
+                .panes
+                .get_or_default(view_id)
+                .ask
+                .get_or_insert_with(|| Ask { scope: default_scope, ..Ask::default() });
             ask.back = Some(name);
             ask.focus_pending = true;
             let list = Ref::new(ID, LIST).as_string();
@@ -1992,12 +1998,14 @@ impl Prs {
                 }
             }
             "step" => {
+                let pane_key = self.panes.key(view_id);
+                let ui = self.ui_mut(view_id, &name);
                 if ui.tab != Tab::Code || files == 0 {
                     return;
                 }
                 let step: isize = arg.parse().unwrap_or(1);
                 ui.file = ui.file.saturating_add_signed(step).min(files - 1);
-                host::scroll_to_child(&view::files_list(&name), ui.file as u32);
+                host::scroll_to_child(&view::files_list(&pane_key, &name), ui.file as u32);
             }
             "show-file" if ui.tab == Tab::Code => {
                 ui.showing_diff = true;
@@ -2012,21 +2020,33 @@ impl Prs {
 // ---- Review, comment, merge and conflict resolution ---------------------------------
 
 impl Prs {
+    fn is_comment_input(&self, view_id: u64, input_id: &str) -> bool {
+        let pane_key = self.panes.key(view_id);
+        input_id
+            .strip_prefix("pr-comment-")
+            .is_some_and(|raw| self.panes.resolve_key(raw) == pane_key)
+    }
+
+    fn is_review_input(&self, view_id: u64, input_id: &str) -> bool {
+        let pane_key = self.panes.key(view_id);
+        input_id
+            .strip_prefix("pr-review-")
+            .is_some_and(|raw| self.panes.resolve_key(raw) == pane_key)
+    }
+
     /// Update saved drafts as the user types in a PR pane's inputs.
     fn pr_input_changed(&mut self, view_id: u64, input_id: &str, text: &str) {
         let Some(key) = self.current() else { return };
         let name = key.to_string();
-        let comment_id = view::comment_input_id(view_id);
-        let review_id = view::review_input_id(view_id);
         let was_empty;
-        if input_id == comment_id {
+        if self.is_comment_input(view_id, input_id) {
             let ui = self.ui_mut(view_id, &name);
             was_empty = ui.comment_draft.trim().is_empty();
             text.clone_into(&mut ui.comment_draft);
             if was_empty != text.trim().is_empty() {
                 host::request_render();
             }
-        } else if input_id == review_id {
+        } else if self.is_review_input(view_id, input_id) {
             let ui = self.ui_mut(view_id, &name);
             was_empty = ui.review_draft.trim().is_empty();
             text.clone_into(&mut ui.review_draft);
@@ -2040,8 +2060,8 @@ impl Prs {
         match key {
             "cmd-enter" | "ctrl-enter" => self.pr_input_submit(view_id, input_id, text, true),
             "escape" => {
-                if input_id == view::review_input_id(view_id) {
-                    if let Some(ui) = self.pr_ui.get_mut(&self.slot(view_id))
+                if self.is_review_input(view_id, input_id) {
+                    if let Some(ui) = self.panes.get_mut(view_id).and_then(|p| p.pr.as_mut())
                         && matches!(ui.overlay, Some(Overlay::Review))
                     {
                         ui.overlay = None;
@@ -2058,10 +2078,10 @@ impl Prs {
     fn pr_input_submit(&mut self, view_id: u64, input_id: &str, text: &str, force: bool) {
         let Some(key) = self.current() else { return };
         let name = key.to_string();
-        if input_id == view::comment_input_id(view_id) {
+        if self.is_comment_input(view_id, input_id) {
             text.clone_into(&mut self.ui_mut(view_id, &name).comment_draft);
             self.pr_write_action(view_id, &key, "comment-submit", "");
-        } else if input_id == view::review_input_id(view_id) {
+        } else if self.is_review_input(view_id, input_id) {
             text.clone_into(&mut self.ui_mut(view_id, &name).review_draft);
             // Bare Enter submits when a comment was written; ⌘↩ submits even
             // an empty approval so pressing `a` then Enter can't approve by accident.
@@ -2072,7 +2092,7 @@ impl Prs {
     }
 
     fn cancel_pr_overlays(&mut self, view_id: u64) {
-        if let Some(ui) = self.pr_ui.get_mut(&self.slot(view_id)) {
+        if let Some(ui) = self.panes.get_mut(view_id).and_then(|p| p.pr.as_mut()) {
             ui.overlay = None;
         }
         self.sync_list_keys();
@@ -2107,6 +2127,7 @@ impl Prs {
                 if !can_review || busy {
                     return;
                 }
+                let pane_key = self.panes.key(view_id);
                 let kind = ReviewKind::parse(arg);
                 let ui = self.ui_mut(view_id, &name);
                 let was_open = matches!(ui.overlay, Some(Overlay::Review));
@@ -2119,7 +2140,7 @@ impl Prs {
                     None => ui.overlay = (!was_open).then_some(Overlay::Review),
                 }
                 if matches!(ui.overlay, Some(Overlay::Review)) {
-                    focus_input_soon(&view::review_input_id(view_id));
+                    focus_input_soon(&view::review_input_id(&pane_key));
                 } else {
                     host::focus_view_itself(view_id);
                 }
@@ -2131,7 +2152,7 @@ impl Prs {
                 if busy {
                     return;
                 }
-                if let Some(ui) = self.pr_ui.get_mut(&self.slot(view_id)) {
+                if let Some(ui) = self.panes.get_mut(view_id).and_then(|p| p.pr.as_mut()) {
                     ui.overlay = None;
                 }
                 if let Some(st) = self.prs.get_mut(&name) {
@@ -2145,6 +2166,7 @@ impl Prs {
                 if !can_review || busy {
                     return;
                 }
+                let pane_key = self.panes.key(view_id);
                 let (kind, body) = {
                     let ui = self.ui_mut(view_id, &name);
                     (ui.review_kind, ui.review_draft.clone())
@@ -2155,7 +2177,7 @@ impl Prs {
                     if let Some(st) = self.prs.get_mut(&name) {
                         st.action_error = Some(err.into());
                     }
-                    focus_input_soon(&view::review_input_id(view_id));
+                    focus_input_soon(&view::review_input_id(&pane_key));
                     return;
                 }
                 if host::refuse_hal_input("submit a pull request review") {
@@ -2166,7 +2188,6 @@ impl Prs {
                     key,
                     MutationKind::Review(kind),
                     gh::review_args(key, kind, &body),
-                    Some(view::review_input_id(view_id)),
                 );
             }
             _ => {}
@@ -2175,10 +2196,11 @@ impl Prs {
 
     fn comment_action(&mut self, view_id: u64, key: &Key, verb: &str) {
         let name = key.to_string();
+        let pane_key = self.panes.key(view_id);
         match verb {
             "comment" => {
                 self.ui_mut(view_id, &name).tab = Tab::Timeline;
-                focus_input_soon(&view::comment_input_id(view_id));
+                focus_input_soon(&view::comment_input_id(&pane_key));
             }
             "comment-submit" => {
                 if self.prs.get(&name).is_some_and(|s| s.mutating.is_some()) {
@@ -2196,7 +2218,6 @@ impl Prs {
                     key,
                     MutationKind::Comment,
                     gh::comment_args(key, &body),
-                    Some(view::comment_input_id(view_id)),
                 );
             }
             _ => {}
@@ -2246,7 +2267,7 @@ impl Prs {
                 if busy {
                     return;
                 }
-                if let Some(ui) = self.pr_ui.get_mut(&self.slot(view_id)) {
+                if let Some(ui) = self.panes.get_mut(view_id).and_then(|p| p.pr.as_mut()) {
                     ui.overlay = None;
                 }
                 if let Some(st) = self.prs.get_mut(&name) {
@@ -2266,7 +2287,9 @@ impl Prs {
                     .map(|pr| (pr.merge_methods, pr.head_oid.clone()));
                 let Some((methods, current_oid)) = info else { return };
                 let (head_oid, method) = {
-                    let Some(ui) = self.pr_ui.get(&self.slot(view_id)) else { return };
+                    let Some(ui) = self.panes.get(view_id).and_then(|p| p.pr.as_ref()) else {
+                        return;
+                    };
                     let Some(Overlay::Merge { head_oid }) = &ui.overlay else { return };
                     if !head_oid.is_empty() && !current_oid.is_empty() && *head_oid != current_oid {
                         return;
@@ -2284,7 +2307,6 @@ impl Prs {
                     key,
                     MutationKind::Merge(method),
                     gh::merge_args(key, method, &head_oid),
-                    None,
                 );
             }
             _ => {}
@@ -2306,7 +2328,7 @@ impl Prs {
                     if host::refuse_hal_input("send conflict resolution to a thread") {
                         return;
                     }
-                    if let Some(ui) = self.pr_ui.get_mut(&self.slot(view_id)) {
+                    if let Some(ui) = self.panes.get_mut(view_id).and_then(|p| p.pr.as_mut()) {
                         ui.overlay = None;
                     }
                     let msg = format!(
@@ -2344,7 +2366,7 @@ impl Prs {
                 );
                 match threads::start_worktree_thread(arg, key, Some("conflicts"), &prompt) {
                     Ok(thread_id) => {
-                        if let Some(ui) = self.pr_ui.get_mut(&self.slot(view_id)) {
+                        if let Some(ui) = self.panes.get_mut(view_id).and_then(|p| p.pr.as_mut()) {
                             ui.overlay = None;
                         }
                         if let Some(st) = self.prs.get_mut(&name) {
@@ -2363,7 +2385,7 @@ impl Prs {
                 }
             }
             "resolve-cancel" => {
-                if let Some(ui) = self.pr_ui.get_mut(&self.slot(view_id)) {
+                if let Some(ui) = self.panes.get_mut(view_id).and_then(|p| p.pr.as_mut()) {
                     ui.overlay = None;
                 }
                 if let Some(st) = self.prs.get_mut(&name) {
@@ -2375,24 +2397,16 @@ impl Prs {
         }
     }
 
-    fn start_mutation(
-        &mut self,
-        view_id: u64,
-        key: &Key,
-        kind: MutationKind,
-        args: Vec<String>,
-        input: Option<String>,
-    ) {
+    fn start_mutation(&mut self, view_id: u64, key: &Key, kind: MutationKind, args: Vec<String>) {
         let name = key.to_string();
-        let slot = self.slot(view_id);
+        let slot = self.panes.key(view_id);
         let now = host::now();
         let result = self.spawn(args, "", Job::Mutate(name.clone()));
         let Some(st) = self.prs.get_mut(&name) else { return };
         match result {
             Ok(id) => {
                 st.action_error = None;
-                st.mutating =
-                    Some(PendingMutation { id, kind, started: now, slot, view: view_id, input });
+                st.mutating = Some(PendingMutation { id, kind, started: now, slot, view: view_id });
                 self.tick_at(now + GIVE_UP_SECS);
             }
             Err(err) => st.action_error = Some(err),
@@ -2414,15 +2428,17 @@ impl Prs {
             return;
         }
         st.action_error = None;
-        if let Some(ui) = self.pr_ui.get_mut(&m.slot)
+        let slot = self.panes.resolve_key(&m.slot);
+        if let Some(ui) = self.panes.by_key_mut(&slot).and_then(|p| p.pr.as_mut())
             && ui.name == name
         {
-            if let Some(input_id) = &m.input {
-                host::set_input_text(input_id, "");
-            }
             match m.kind {
-                MutationKind::Comment => ui.comment_draft.clear(),
+                MutationKind::Comment => {
+                    host::set_input_text(&view::comment_input_id(&slot), "");
+                    ui.comment_draft.clear();
+                }
                 MutationKind::Review(_) => {
+                    host::set_input_text(&view::review_input_id(&slot), "");
                     ui.review_draft.clear();
                     if matches!(ui.overlay, Some(Overlay::Review)) {
                         ui.overlay = None;
@@ -2531,7 +2547,7 @@ impl Prs {
                         ask.error = None;
                     }
                 } else {
-                    if let Some(ui) = self.pr_ui.get_mut(&self.slot(view_id))
+                    if let Some(ui) = self.panes.get_mut(view_id).and_then(|p| p.pr.as_mut())
                         && matches!(ui.overlay, Some(Overlay::ReviewThread))
                     {
                         ui.overlay = None;

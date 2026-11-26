@@ -22,14 +22,14 @@ pub struct PrContext<'a> {
     pub projects: Vec<(String, String)>,
 }
 
-/// Input id for the Timeline's comment box in `view`.
-pub fn comment_input_id(view: u64) -> String {
-    format!("pr-comment-{view}")
+/// Input id for the Timeline's comment box in `pane_key`.
+pub fn comment_input_id(pane_key: &str) -> String {
+    format!("pr-comment-{pane_key}")
 }
 
-/// Input id for the review composer in `view`.
-pub fn review_input_id(view: u64) -> String {
-    format!("pr-review-{view}")
+/// Input id for the review composer in `pane_key`.
+pub fn review_input_id(pane_key: &str) -> String {
+    format!("pr-review-{pane_key}")
 }
 
 /// Panes at least this wide show the changed files beside the picked
@@ -38,8 +38,8 @@ const SIDE_BY_SIDE: f32 = 900.;
 const FILES_W: f32 = 320.;
 const PAD: f32 = 16.;
 
-pub fn files_list(name: &str) -> String {
-    format!("files:{name}")
+pub fn files_list(pane_key: &str, name: &str) -> String {
+    format!("files:{pane_key}:{name}")
 }
 
 pub fn message(title: &str, detail: Option<&str>) -> El {
@@ -65,7 +65,14 @@ fn loading(what: &str) -> El {
 
 // ---- The pull request -----------------------------------------------------------
 
-pub fn pr(view: &ViewInfo, key: &Key, st: &PrState, ui: &PrUi, ctx: &PrContext<'_>) -> El {
+pub fn pr(
+    view: &ViewInfo,
+    pane_key: &str,
+    key: &Key,
+    st: &PrState,
+    ui: &PrUi,
+    ctx: &PrContext<'_>,
+) -> El {
     let Some(pr) = &st.pr else {
         let head = div().px(PAD).pt(14.).child(
             text(format!("{} #{}", key.slug(), key.number)).text_sm().text_color("text-muted"),
@@ -76,13 +83,13 @@ pub fn pr(view: &ViewInfo, key: &Key, st: &PrState, ui: &PrUi, ctx: &PrContext<'
         });
     };
     let body = match ui.tab {
-        Tab::Summary => summary(key, pr, ui),
-        Tab::Timeline => timeline(view.id, key, pr, st, ui),
-        Tab::Code => code(view, key, pr, st, ui),
+        Tab::Summary => summary(pane_key, key, pr, ui),
+        Tab::Timeline => timeline(pane_key, key, pr, st, ui),
+        Tab::Code => code(view, pane_key, key, pr, st, ui),
     };
     let bar = action_bar(key, pr, st, ui, ctx);
     let overlay_panel = match &ui.overlay {
-        Some(Overlay::Review) if pr.can_review() => Some(review_card(view.id, st, ui)),
+        Some(Overlay::Review) if pr.can_review() => Some(review_card(pane_key, st, ui)),
         Some(Overlay::Merge { head_oid }) if pr.can_merge() => {
             Some(merge_card(key, pr, st, ui, head_oid))
         }
@@ -114,7 +121,7 @@ pub fn pr(view: &ViewInfo, key: &Key, st: &PrState, ui: &PrUi, ctx: &PrContext<'
         .when_some(overlay_panel, El::child)
         .when_some(action_err, El::child)
         .child(tabs(pr, ui))
-        .when(ui.checks_open, |d| d.child(checks(pr)))
+        .when(ui.checks_open, |d| d.child(checks(pane_key, pr)))
         .when_some(st.error.as_deref(), |d, error| {
             d.child(
                 div()
@@ -463,7 +470,7 @@ fn action_bar(key: &Key, pr: &Pr, st: &PrState, ui: &PrUi, ctx: &PrContext<'_>) 
     )
 }
 
-fn review_card(view_id: u64, st: &PrState, ui: &PrUi) -> El {
+fn review_card(pane_key: &str, st: &PrState, ui: &PrUi) -> El {
     let submitting =
         st.mutating.as_ref().is_some_and(|m| matches!(m.kind, MutationKind::Review(_)));
     let busy = st.mutating.is_some();
@@ -506,7 +513,7 @@ fn review_card(view_id: u64, st: &PrState, ui: &PrUi) -> El {
                 .border_color("border-strong")
                 .text_sm()
                 .child(
-                    text_input(review_input_id(view_id), placeholder).max_lines(6).intercept(&[
+                    text_input(review_input_id(pane_key), placeholder).max_lines(6).intercept(&[
                         "cmd-enter",
                         "ctrl-enter",
                         "escape",
@@ -831,7 +838,7 @@ fn check_icon(state: CheckState) -> El {
     icon(glyph).size(13.).text_color(color).flex_none()
 }
 
-fn checks(pr: &Pr) -> El {
+fn checks(pane_key: &str, pr: &Pr) -> El {
     // Failed first, then running, then the rest, each by name.
     let mut checks: Vec<_> = pr.checks.iter().collect();
     let rank = |s: CheckState| match s {
@@ -857,7 +864,7 @@ fn checks(pr: &Pr) -> El {
             .child(text(check.name.clone()).truncate())
     });
     div()
-        .id("checks")
+        .id(format!("checks:{pane_key}"))
         .flex_none()
         .max_h(260.)
         .scroll_y()
@@ -870,7 +877,7 @@ fn checks(pr: &Pr) -> El {
 
 // ---- Summary ------------------------------------------------------------------------
 
-fn summary(key: &Key, pr: &Pr, ui: &PrUi) -> El {
+fn summary(pane_key: &str, key: &Key, pr: &Pr, ui: &PrUi) -> El {
     let field = |label: &str, value: El| {
         div()
             .flex_row()
@@ -933,7 +940,7 @@ fn summary(key: &Key, pr: &Pr, ui: &PrUi) -> El {
         markdown(pr.body.clone())
     };
     div()
-        .id(format!("summary:{key}"))
+        .id(format!("summary:{pane_key}:{key}"))
         .flex_1()
         .min_h_0()
         .scroll_y()
@@ -963,7 +970,7 @@ pub(crate) fn verdict_look(verdict: Verdict) -> (&'static str, &'static str, &'s
 /// The timeline: a comment box on top (on every PR), then a list whose rows
 /// are drawn as they scroll into view and kept until the pull request read
 /// differs (`timeline_rev`).
-fn timeline(view_id: u64, key: &Key, pr: &Pr, st: &PrState, ui: &PrUi) -> El {
+fn timeline(pane_key: &str, key: &Key, pr: &Pr, st: &PrState, ui: &PrUi) -> El {
     let posting = st.mutating.as_ref().is_some_and(|m| matches!(m.kind, MutationKind::Comment));
     let can_post = st.mutating.is_none() && !ui.comment_draft.trim().is_empty();
     let comment_box = div()
@@ -985,7 +992,7 @@ fn timeline(view_id: u64, key: &Key, pr: &Pr, st: &PrState, ui: &PrUi) -> El {
                 .text_sm()
                 .child(
                     text_input(
-                        comment_input_id(view_id),
+                        comment_input_id(pane_key),
                         "Write a comment… (↩ to post, ⇧↩ newline)",
                     )
                     .max_lines(6)
@@ -1030,7 +1037,11 @@ fn timeline(view_id: u64, key: &Key, pr: &Pr, st: &PrState, ui: &PrUi) -> El {
         if pr.timeline_total > pr.timeline.len() as u64 {
             rows.push(format!("{}#{OLDER}", st.timeline_rev));
         }
-        div().flex_1().min_h_0().py(4.).child(list(format!("timeline:{key}"), rows, false))
+        div().flex_1().min_h_0().py(4.).child(list(
+            format!("timeline:{pane_key}:{key}"),
+            rows,
+            false,
+        ))
     };
     div().flex_1().min_h_0().flex_col().child(comment_box).child(body)
 }
@@ -1248,7 +1259,7 @@ fn inline_comments(comments: &[InlineComment]) -> El {
 
 // ---- Code ---------------------------------------------------------------------------
 
-fn code(view: &ViewInfo, key: &Key, pr: &Pr, st: &PrState, ui: &PrUi) -> El {
+fn code(view: &ViewInfo, pane_key: &str, key: &Key, pr: &Pr, st: &PrState, ui: &PrUi) -> El {
     let name = key.to_string();
     let files = match &st.files {
         None | Some(Loaded::Loading) => return loading("Listing the changed files…"),
@@ -1271,11 +1282,12 @@ fn code(view: &ViewInfo, key: &Key, pr: &Pr, st: &PrState, ui: &PrUi) -> El {
     let list_box = div()
         .flex_col()
         .min_h_0()
-        .child(div().flex_1().min_h_0().child(list(files_list(&name), rows, false)))
+        .child(div().flex_1().min_h_0().child(list(files_list(pane_key, &name), rows, false)))
         .when_some(more, El::child);
     let file = files.get(ui.file);
     let diff = || {
         diff_pane(
+            pane_key,
             file,
             st.patches.get(file.map_or("", |f| f.path.as_str())),
             view.width < SIDE_BY_SIDE,
@@ -1334,7 +1346,12 @@ pub fn file_row(file: &FileChange, ix: usize, picked: bool) -> El {
         })
 }
 
-fn diff_pane(file: Option<&FileChange>, patch: Option<&Loaded<Patch>>, narrow: bool) -> El {
+fn diff_pane(
+    pane_key: &str,
+    file: Option<&FileChange>,
+    patch: Option<&Loaded<Patch>>,
+    narrow: bool,
+) -> El {
     let Some(file) = file else { return message("Pick a file.", None) };
     let head = div()
         .flex_none()
@@ -1376,7 +1393,7 @@ fn diff_pane(file: Option<&FileChange>, patch: Option<&Loaded<Patch>>, narrow: b
                 .min_h_0()
                 .flex_col()
                 .child(div().flex_1().min_h_0().child(list(
-                    format!("diff:{}", patch.rev),
+                    format!("diff:{pane_key}:{}", patch.rev),
                     rows,
                     false,
                 )))

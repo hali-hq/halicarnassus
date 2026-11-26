@@ -28,6 +28,7 @@ use std::{
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
+    panes::Panes,
     util::format_cost,
     *,
 };
@@ -131,8 +132,8 @@ enum Seen {
 #[derive(Default)]
 struct UsagePlugin {
     threads: HashMap<String, ThreadData>,
-    panes: HashMap<u64, PaneView>,
-    /// Bars in tokens rather than dollars.
+    panes: Panes<PaneView>,
+    /// Default units for new panes: bars in tokens rather than dollars.
     tokens: bool,
     keys: Option<Vec<(&'static str, Vec<String>)>>,
     /// The pane that last handled an event.
@@ -235,6 +236,7 @@ impl Plugin for UsagePlugin {
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         if let Some(view) = view.filter(|v| v.surface == PANE) {
+            self.panes.learn(view.id);
             self.view = Some(view.id);
         }
         match event {
@@ -248,12 +250,30 @@ impl Plugin for UsagePlugin {
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
             HostEvent::ViewsChanged => {
-                let views: HashSet<u64> = host::views().into_iter().map(|v| v.id).collect();
-                // A closed pane's scene would stay in the host's memory.
-                for id in self.panes.keys().filter(|id| !views.contains(id)) {
-                    host::clear_vector_scene(&pane::scene_name(*id));
+                let views = host::views();
+                let dropped =
+                    self.panes.sync_views_matching(&views, |v| v.plugin == ID && v.surface == PANE);
+                for (_, mut pane) in dropped {
+                    if let Some(scene) = pane.scene.take() {
+                        host::clear_vector_scene(&scene);
+                    }
                 }
-                self.panes.retain(|id, _| views.contains(id));
+                // Off-screen panes keep their zoom, scroll, selection and
+                // expanded turns, but drop their vector scenes until shown again.
+                let on_screen: std::collections::HashSet<&str> = views
+                    .iter()
+                    .filter(|v| v.plugin == ID && v.surface == PANE && !v.slot.is_empty())
+                    .map(|v| v.slot.as_str())
+                    .collect();
+                for (slot, pane) in self.panes.iter_slots_mut() {
+                    if !on_screen.contains(slot) {
+                        pane.chart = None;
+                        if let Some(scene) = pane.scene.take() {
+                            host::clear_vector_scene(&scene);
+                        }
+                        pane.menu = false;
+                    }
+                }
                 self.forget_threads();
                 self.publish();
                 self.declare(None);
@@ -607,7 +627,10 @@ impl UsagePlugin {
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
         match name {
             "open-thread" => self.open_pane(view, Some(arg)),
-            "units" => self.set_tokens(!self.tokens),
+            "units" => {
+                let target = view.map(|v| v.id).or(self.view);
+                self.toggle_tokens(target);
+            }
             _ => {
                 if let Some(view) = view {
                     self.pane_action(view.id, name, arg);
@@ -616,7 +639,16 @@ impl UsagePlugin {
         }
     }
 
-    fn set_tokens(&mut self, on: bool) {
+    fn toggle_tokens(&mut self, view: Option<u64>) {
+        let on = match view.and_then(|v| self.panes.get(v)) {
+            Some(p) => !p.tokens,
+            None => !self.tokens,
+        };
+        if let Some(v) = view
+            && let Some(pane) = self.panes.get_mut(v)
+        {
+            pane.tokens = on;
+        }
         self.tokens = on;
         host::kv_set(UNITS_KEY, on.then_some("on"));
         host::request_render();

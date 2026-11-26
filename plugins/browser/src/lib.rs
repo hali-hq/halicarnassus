@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use hal_sdk::{
     host::{WebviewDialogInfo, WebviewDownload, WebviewInfo},
     interests::{self, Interest, Topic},
+    panes::Panes,
     *,
 };
 
@@ -105,11 +106,35 @@ struct Page {
 }
 persist!(Page { handle, url, zoom });
 
+/// Per-pane UI state (keyed by layout slot via [`Panes`]), so two browser panes
+/// keep independent address/find/dialog bars and workspace switches don't reset
+/// an open find bar.
+#[derive(Default)]
+struct PaneUi {
+    /// Reference shown last; switching a pane to a different page resets its
+    /// find and dialog state.
+    reference: String,
+    /// Address input has the keyboard (the user is typing).
+    editing: bool,
+    /// The input id and URL last pushed to this pane's address bar.
+    addr_synced: Option<(String, String)>,
+    /// Address input should get the keyboard once drawn.
+    addr_focus: bool,
+    /// Open find bar and its query (`None` when closed).
+    find_open: Option<String>,
+    /// Find bar should get the keyboard once drawn.
+    find_focus: bool,
+    /// Dialog bar should get the keyboard once drawn.
+    dialog_focus: bool,
+    /// What's typed in this pane's prompt.
+    dialog_text: String,
+}
+
 #[derive(Default)]
 struct Browser {
     /// Open pages by reference.
     pages: BTreeMap<String, Page>,
-    /// What each of our views shows, as of its last render.
+    /// What each live view shows, as of its last render.
     views: BTreeMap<u64, String>,
     /// The view rendered last, for commands when none of ours has focus.
     last_view: Option<u64>,
@@ -117,21 +142,10 @@ struct Browser {
     shown: BTreeMap<String, u32>,
     /// Views showing the launcher (`about:new`): the blank page each became.
     launched: BTreeMap<u64, String>,
-    /// Views whose address input has the keyboard (the user is typing).
-    editing: BTreeSet<u64>,
-    /// What we last put in each view's address input.
-    addr_text: BTreeMap<u64, String>,
-    /// Views whose address input should get the keyboard once drawn.
-    addr_focus: BTreeSet<u64>,
-    /// Views showing their find bar, and what's typed in it.
-    find_open: BTreeMap<u64, String>,
-    find_focus: BTreeSet<u64>,
+    /// Per-pane UI state, keyed by layout slot.
+    panes: Panes<PaneUi>,
     /// Pages waiting on a JavaScript dialog, by handle.
     dialogs: BTreeMap<u32, WebviewDialogInfo>,
-    /// Views whose dialog should get the keyboard once drawn.
-    dialog_focus: BTreeSet<u64>,
-    /// What's typed in each view's prompt.
-    dialog_text: BTreeMap<u64, String>,
     /// Our pages' downloads, oldest first (as of the last `changed`).
     downloads: Vec<WebviewDownload>,
     /// Waiting for the user to allow web pages; retried on `plugins-changed`.
@@ -194,6 +208,7 @@ impl Plugin for Browser {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         self.sync_keys();
+        self.panes.learn(view.id);
         self.rendered = true;
         let mut reference = view.reference.clone();
         if reference == NEW {
@@ -215,6 +230,14 @@ impl Plugin for Browser {
         }
         self.views.insert(view.id, reference.clone());
         self.last_view = Some(view.id);
+        let key = self.panes.key(view.id);
+        {
+            let pane = self.panes.get_or_default(view.id);
+            if pane.reference != reference {
+                *pane = PaneUi { reference: reference.clone(), ..PaneUi::default() };
+                host::set_input_text(&input_id(FIND, &key), "");
+            }
+        }
         let handle = self.page(&reference);
         let info = handle.and_then(host::webview_state);
         let node = page_node(view.id);
@@ -225,37 +248,41 @@ impl Plugin for Browser {
             };
             host::webview_show(&node, handle);
         }
-        self.sync_address(view.id, info.as_ref(), &reference);
-        if self.addr_focus.remove(&view.id) {
-            host::select_input(&input_id(ADDR, view.id));
-        }
-        let find = self.find_open.get(&view.id).cloned();
-        if find.is_some() && self.find_focus.remove(&view.id) {
-            host::focus_input(&input_id(FIND, view.id));
-        }
+        self.sync_address(view.id, &key, info.as_ref(), &reference);
         let dialog = handle.and_then(|h| self.dialogs.get(&h)).cloned();
-        if let Some(dialog) = &dialog
-            && self.dialog_focus.remove(&view.id)
-        {
-            if dialog.kind == "prompt" {
-                let input = input_id(DIALOG, view.id);
-                host::set_input_text(&input, &dialog.default_text);
-                self.dialog_text.insert(view.id, dialog.default_text.clone());
-                host::select_input(&input);
-            } else {
-                // For Enter and Escape (see `claim_keys`).
-                host::focus_view_itself(view.id);
+        let find = {
+            let pane = self.panes.get_or_default(view.id);
+            if std::mem::take(&mut pane.addr_focus) {
+                host::select_input(&input_id(ADDR, &key));
             }
-        }
+            let find = pane.find_open.clone();
+            if find.is_some() && std::mem::take(&mut pane.find_focus) {
+                host::focus_input(&input_id(FIND, &key));
+            }
+            if let Some(dialog) = &dialog
+                && std::mem::take(&mut pane.dialog_focus)
+            {
+                if dialog.kind == "prompt" {
+                    let input = input_id(DIALOG, &key);
+                    host::set_input_text(&input, &dialog.default_text);
+                    pane.dialog_text = dialog.default_text.clone();
+                    host::select_input(&input);
+                } else {
+                    // For Enter and Escape (see `claim_keys`).
+                    host::focus_view_itself(view.id);
+                }
+            }
+            find
+        };
         let hints = self.hints();
         div()
             .size_full()
             .flex_col()
-            .child(toolbar(view.id, info.as_ref()))
+            .child(toolbar(view.id, &key, info.as_ref()))
             .child(progress(info.as_ref()))
-            .when_some(dialog, |d, dialog| d.child(dialog_bar(view.id, &dialog)))
+            .when_some(dialog, |d, dialog| d.child(dialog_bar(view.id, &key, &dialog)))
             .when_some(self.downloads_bar(view.id), |d, bar| d.child(bar))
-            .when(find.is_some(), |d| d.child(find_bar(view.id)))
+            .when(find.is_some(), |d| d.child(find_bar(view.id, &key)))
             .when_some(info.as_ref().and_then(|i| i.error.clone()), |d, err| {
                 d.child(error_bar(view.id, &err))
             })
@@ -292,6 +319,9 @@ impl Plugin for Browser {
 
 impl Browser {
     fn handle_event(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
+        if let Some(view) = view {
+            self.panes.learn(view.id);
+        }
         match event {
             UiEvent::Action(action) if action == CHANGED => self.changed(),
             UiEvent::Action(action) => {
@@ -312,27 +342,41 @@ impl Browser {
                 }
             }
             UiEvent::InputKey((state, key)) => {
-                if let Some(id) = parse_view(&state.id, ADDR) {
-                    match key.as_str() {
-                        "enter" => self.go(id, &state.text),
-                        "escape" => {
-                            self.addr_text.remove(&id);
-                            self.run("focus-page", id);
+                if let Some(pane_key) = parse_key(&state.id, ADDR) {
+                    if let Some(id) =
+                        view.map(|v| v.id).or_else(|| self.panes.view_for_key(pane_key))
+                    {
+                        match key.as_str() {
+                            "enter" => self.go(id, &state.text),
+                            "escape" => {
+                                if let Some(pane) = self.panes.get_mut(id) {
+                                    pane.addr_synced = None;
+                                }
+                                self.run("focus-page", id);
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
-                } else if let Some(id) = parse_view(&state.id, DIALOG) {
-                    match key.as_str() {
-                        "enter" => self.answer(id, true, &state.text),
-                        "escape" => self.answer(id, false, ""),
-                        _ => {}
+                } else if let Some(pane_key) = parse_key(&state.id, DIALOG) {
+                    if let Some(id) =
+                        view.map(|v| v.id).or_else(|| self.panes.view_for_key(pane_key))
+                    {
+                        match key.as_str() {
+                            "enter" => self.answer(id, true, &state.text),
+                            "escape" => self.answer(id, false, ""),
+                            _ => {}
+                        }
                     }
-                } else if let Some(id) = parse_view(&state.id, FIND) {
-                    match key.as_str() {
-                        "enter" => self.run("find-next", id),
-                        "shift-enter" => self.run("find-previous", id),
-                        "escape" => self.close_find(id),
-                        _ => {}
+                } else if let Some(pane_key) = parse_key(&state.id, FIND) {
+                    if let Some(id) =
+                        view.map(|v| v.id).or_else(|| self.panes.view_for_key(pane_key))
+                    {
+                        match key.as_str() {
+                            "enter" => self.run("find-next", id),
+                            "shift-enter" => self.run("find-previous", id),
+                            "escape" => self.close_find(id),
+                            _ => {}
+                        }
                     }
                 } else if state.id.is_empty() {
                     // One of our keys, while the view (or its page) has the keyboard.
@@ -350,23 +394,28 @@ impl Browser {
                 }
             }
             UiEvent::InputChanged(state) => {
-                if let Some(id) = parse_view(&state.id, DIALOG) {
-                    self.dialog_text.insert(id, state.text.clone());
-                } else if let Some(id) = parse_view(&state.id, FIND) {
-                    self.find_open.insert(id, state.text.clone());
-                    if let Some(handle) = self.handle_of(id) {
+                if let Some(pane_key) = parse_key(&state.id, DIALOG) {
+                    if let Some(pane) = self.panes.by_key_mut(pane_key) {
+                        pane.dialog_text = state.text;
+                    }
+                } else if let Some(pane_key) = parse_key(&state.id, FIND) {
+                    let id = view.map(|v| v.id).or_else(|| self.panes.view_for_key(pane_key));
+                    if let Some(pane) = self.panes.by_key_mut(pane_key) {
+                        pane.find_open = Some(state.text.clone());
+                    }
+                    if let Some(handle) = id.and_then(|id| self.handle_of(id)) {
                         host::webview_find(handle, &state.text, true);
                     }
                 }
             }
             UiEvent::InputFocus((input, focused)) => {
-                if let Some(id) = parse_view(&input, ADDR) {
-                    if focused {
-                        self.editing.insert(id);
-                    } else {
-                        self.editing.remove(&id);
+                if let Some(pane_key) = parse_key(&input, ADDR)
+                    && let Some(pane) = self.panes.by_key_mut(pane_key)
+                {
+                    pane.editing = focused;
+                    if !focused {
                         // Show where the page is again.
-                        self.addr_text.remove(&id);
+                        pane.addr_synced = None;
                     }
                 }
             }
@@ -380,8 +429,9 @@ impl Browser {
         let info = handle.and_then(host::webview_state);
         match (name, handle) {
             ("address", _) => {
-                self.addr_text.remove(&id);
-                self.addr_focus.insert(id);
+                let pane = self.panes.get_or_default(id);
+                pane.addr_synced = None;
+                pane.addr_focus = true;
             }
             ("back", Some(h)) if info.as_ref().is_some_and(|i| i.can_go_back) => {
                 host::webview_back(h)
@@ -398,21 +448,28 @@ impl Browser {
             }
             ("reload-or-stop", Some(h)) => host::webview_reload(h),
             ("find", _) => {
-                self.find_open.entry(id).or_default();
-                self.find_focus.insert(id);
+                let pane = self.panes.get_or_default(id);
+                if pane.find_open.is_none() {
+                    pane.find_open = Some(String::new());
+                }
+                pane.find_focus = true;
             }
             ("find-next" | "find-previous", Some(h)) => {
-                let query = self.find_open.get(&id).cloned().unwrap_or_default();
+                let query =
+                    self.panes.get(id).and_then(|p| p.find_open.clone()).unwrap_or_default();
                 if query.is_empty() {
-                    self.find_open.entry(id).or_default();
-                    self.find_focus.insert(id);
+                    let pane = self.panes.get_or_default(id);
+                    if pane.find_open.is_none() {
+                        pane.find_open = Some(String::new());
+                    }
+                    pane.find_focus = true;
                 } else {
                     host::webview_find(h, &query, name == "find-next");
                 }
             }
             ("close-find", _) => self.close_find(id),
             ("dialog-ok", _) => {
-                let text = self.dialog_text.get(&id).cloned().unwrap_or_default();
+                let text = self.panes.get(id).map(|p| p.dialog_text.clone()).unwrap_or_default();
                 self.answer(id, true, &text);
             }
             ("dialog-cancel", _) => self.answer(id, false, ""),
@@ -472,7 +529,9 @@ impl Browser {
             host::webview_navigate(handle, &url);
             host::webview_focus(handle);
         }
-        self.addr_text.remove(&id);
+        if let Some(pane) = self.panes.get_mut(id) {
+            pane.addr_synced = None;
+        }
     }
 
     /// Answer the dialog view `id`'s page is waiting on; the page gets the
@@ -485,7 +544,9 @@ impl Browser {
             return;
         }
         host::webview_answer_dialog(handle, ok, text);
-        self.dialog_text.remove(&id);
+        if let Some(pane) = self.panes.get_mut(id) {
+            pane.dialog_text.clear();
+        }
         self.claim_keys();
         host::webview_focus(handle);
     }
@@ -553,7 +614,12 @@ impl Browser {
     }
 
     fn close_find(&mut self, id: u64) {
-        self.find_open.remove(&id);
+        let key = self.panes.key(id);
+        if let Some(pane) = self.panes.get_mut(id) {
+            pane.find_open = None;
+            pane.find_focus = false;
+        }
+        host::set_input_text(&input_id(FIND, &key), "");
         if let Some(handle) = self.handle_of(id) {
             host::webview_find(handle, "", true);
             host::webview_focus(handle);
@@ -588,11 +654,18 @@ impl Browser {
             dialogs.iter().filter(|(h, d)| is_new(h, d)).map(|(h, _)| *h).collect();
         if !new.is_empty() || dialogs.len() != self.dialogs.len() {
             // A new dialog gets the keyboard in the views showing its page.
-            for (view, reference) in &self.views {
-                if self.pages.get(reference).is_some_and(|p| new.contains(&p.handle)) {
-                    self.dialog_focus.insert(*view);
-                    self.dialog_text.remove(view);
-                }
+            let target_views: Vec<u64> = self
+                .views
+                .iter()
+                .filter(|(_, reference)| {
+                    self.pages.get(*reference).is_some_and(|p| new.contains(&p.handle))
+                })
+                .map(|(&v, _)| v)
+                .collect();
+            for view in target_views {
+                let pane = self.panes.get_or_default(view);
+                pane.dialog_focus = true;
+                pane.dialog_text.clear();
             }
             self.dialogs = dialogs;
             self.claim_keys();
@@ -666,8 +739,10 @@ impl Browser {
 
     /// Keep the address input showing where the page is, unless the user is
     /// typing in it. A blank page's input gets the keyboard.
-    fn sync_address(&mut self, view: u64, info: Option<&WebviewInfo>, reference: &str) {
-        if self.editing.contains(&view) {
+    fn sync_address(&mut self, view: u64, key: &str, info: Option<&WebviewInfo>, reference: &str) {
+        let has_slot = self.panes.slot(view).is_some();
+        let pane = self.panes.get_or_default(view);
+        if pane.editing {
             return;
         }
         let url = info
@@ -675,12 +750,18 @@ impl Browser {
             .filter(|u| !u.is_empty())
             .unwrap_or_else(|| start_url(reference));
         let shown = if url.starts_with(BLANK) { String::new() } else { url };
-        if self.addr_text.get(&view) != Some(&shown) {
-            if !self.addr_text.contains_key(&view) && shown.is_empty() {
-                self.addr_focus.insert(view);
+        let input = input_id(ADDR, key);
+        if pane.addr_synced.as_ref().is_none_or(|(id, text)| id != &input || text != &shown) {
+            // Only auto-focus a blank page once its slot is known so returning
+            // from another workspace doesn't steal focus on Frame 1.
+            if has_slot
+                && shown.is_empty()
+                && pane.addr_synced.as_ref().is_none_or(|(id, _)| id != &input)
+            {
+                pane.addr_focus = true;
             }
-            host::set_input_text(&input_id(ADDR, view), &shown);
-            self.addr_text.insert(view, shown);
+            host::set_input_text(&input, &shown);
+            pane.addr_synced = Some((input, shown));
         }
     }
 
@@ -755,16 +836,21 @@ impl Browser {
     /// and forget views that are gone.
     fn close_unshown(&mut self) {
         let views = host::views();
+        self.panes.sync_views(&views, ID);
+        let on_screen: BTreeSet<&str> = views
+            .iter()
+            .filter(|v| v.plugin == ID && !v.slot.is_empty())
+            .map(|v| v.slot.as_str())
+            .collect();
+        for (slot, pane) in self.panes.iter_slots_mut() {
+            if pane.editing && !on_screen.contains(slot) {
+                pane.editing = false;
+                pane.addr_synced = None;
+            }
+        }
         let ours: BTreeSet<u64> = views.iter().filter(|v| v.plugin == ID).map(|v| v.id).collect();
         self.views.retain(|id, _| ours.contains(id));
         self.launched.retain(|id, _| ours.contains(id));
-        self.editing.retain(|id| ours.contains(id));
-        self.addr_text.retain(|id, _| ours.contains(id));
-        self.addr_focus.retain(|id| ours.contains(id));
-        self.find_open.retain(|id, _| ours.contains(id));
-        self.find_focus.retain(|id| ours.contains(id));
-        self.dialog_focus.retain(|id| ours.contains(id));
-        self.dialog_text.retain(|id, _| ours.contains(id));
         if self.last_view.is_some_and(|v| !ours.contains(&v)) {
             self.last_view = None;
         }
@@ -853,8 +939,12 @@ fn page_node(view: u64) -> String {
     format!("page-{view}")
 }
 
-fn input_id(prefix: &str, view: u64) -> String {
-    format!("{prefix}{view}")
+fn input_id(prefix: &str, key: &str) -> String {
+    format!("{prefix}{key}")
+}
+
+fn parse_key<'a>(id: &'a str, prefix: &str) -> Option<&'a str> {
+    id.strip_prefix(prefix).filter(|rest| !rest.is_empty())
 }
 
 fn parse_view(id: &str, prefix: &str) -> Option<u64> {
@@ -862,7 +952,7 @@ fn parse_view(id: &str, prefix: &str) -> Option<u64> {
 }
 
 /// Back, forward, reload, the address, zoom and "open in the default browser".
-fn toolbar(view: u64, info: Option<&WebviewInfo>) -> El {
+fn toolbar(view: u64, key: &str, info: Option<&WebviewInfo>) -> El {
     let back = info.is_some_and(|i| i.can_go_back);
     let forward = info.is_some_and(|i| i.can_go_forward);
     let loading = info.is_some_and(|i| i.loading);
@@ -913,7 +1003,7 @@ fn toolbar(view: u64, info: Option<&WebviewInfo>) -> El {
                 .child(icon("globe").size(12.).text_color("text-faint"))
                 .child(
                     div().flex_1().min_w(0.).child(
-                        text_input(input_id(ADDR, view), "Search or type an address")
+                        text_input(input_id(ADDR, key), "Search or type an address")
                             .max_lines(1)
                             .intercept(&["enter", "escape"]),
                     ),
@@ -953,7 +1043,7 @@ fn progress(info: Option<&WebviewInfo>) -> El {
         .child(div().h(2.).w_frac(info.progress.clamp(0.05, 1.)).bg("accent"))
 }
 
-fn find_bar(view: u64) -> El {
+fn find_bar(view: u64, key: &str) -> El {
     div()
         .flex_none()
         .flex_row()
@@ -976,7 +1066,7 @@ fn find_bar(view: u64) -> El {
                 .border_1()
                 .border_color("border")
                 .child(
-                    text_input(input_id(FIND, view), "Find in the page").max_lines(1).intercept(&[
+                    text_input(input_id(FIND, key), "Find in the page").max_lines(1).intercept(&[
                         "enter",
                         "shift-enter",
                         "escape",
@@ -1070,7 +1160,7 @@ fn same_dialog(a: &WebviewDialogInfo, b: &WebviewDialogInfo) -> bool {
 
 /// A page's JavaScript dialog: who's asking, the message, a prompt's field,
 /// and OK (Enter) and Cancel (Escape).
-fn dialog_bar(view: u64, dialog: &WebviewDialogInfo) -> El {
+fn dialog_bar(view: u64, key: &str, dialog: &WebviewDialogInfo) -> El {
     let from = if dialog.origin.is_empty() {
         "The page says".to_owned()
     } else {
@@ -1101,7 +1191,7 @@ fn dialog_bar(view: u64, dialog: &WebviewDialogInfo) -> El {
                     .border_1()
                     .border_color("border")
                     .child(
-                        text_input(input_id(DIALOG, view), "")
+                        text_input(input_id(DIALOG, key), "")
                             .max_lines(1)
                             .intercept(&["enter", "escape"]),
                     ),

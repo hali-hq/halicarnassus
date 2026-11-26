@@ -34,6 +34,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use hal_sdk::{
     interests::{self, Interest, Topic},
     json,
+    panes::Panes,
     process::{self, Output, Spawn},
     *,
 };
@@ -176,13 +177,13 @@ struct Changes {
     /// What the catalog lists now, (reference, title, detail) each; `None`
     /// before the first publish.
     published: Option<Vec<(String, String, Option<String>)>>,
-    /// The list is grouped by folder.
+    /// Default group-by-folder setting (for drawer sections and new panes).
     grouped: bool,
-    /// Grouped, it's a tree.
+    /// Default tree setting (for drawer sections and new panes); grouped only.
     tree: bool,
-    /// The panes on screen, by view id.
-    panes: HashMap<u64, PaneView>,
-    /// Shares of the pane's list and diff.
+    /// Changes panes, keyed by layout slot.
+    panes: Panes<PaneView>,
+    /// Default shares of a pane's list and diff.
     split: Vec<f32>,
     /// Give the next pane drawn the keyboard (just opened, or switched).
     focus_next: bool,
@@ -210,15 +211,62 @@ impl Plugin for Changes {
     }
 
     fn init(&mut self, previous: Option<String>) {
-        // The files picked per thread: what the diff views show.
-        if let Some(picked) = previous.as_deref().and_then(json::Value::parse).and_then(|v| match v
-        {
-            json::Value::Object(map) => Some(map),
-            _ => None,
-        }) {
-            for (thread, path) in picked {
-                if let Some(path) = path.as_str() {
-                    self.subjects.entry(thread).or_default().selected = Some(path.to_owned());
+        // Restore drawer selected files per thread and per-slot Changes pane
+        // state, accepting both the structured format and the legacy flat
+        // `{ "<thread>": "<path>" }` object.
+        if let Some(json::Value::Object(map)) = previous.as_deref().and_then(json::Value::parse) {
+            if map.get("subjects").and_then(json::Value::as_object).is_some()
+                || map.get("panes").and_then(json::Value::as_object).is_some()
+            {
+                if let Some(subjects) = map.get("subjects").and_then(json::Value::as_object) {
+                    for (thread, path) in subjects {
+                        if let Some(path) = path.as_str() {
+                            self.subjects.entry(thread.clone()).or_default().selected =
+                                Some(path.to_owned());
+                        }
+                    }
+                }
+                if let Some(panes) = map.get("panes").and_then(json::Value::as_object) {
+                    for (slot, val) in panes {
+                        let Some(obj) = val.as_object() else { continue };
+                        let split: Vec<f32> = obj
+                            .get("split")
+                            .and_then(json::Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(json::Value::as_f64)
+                                    .map(|f| f as f32)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let collapsed: HashSet<String> = obj
+                            .get("collapsed")
+                            .and_then(json::Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(json::Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut pane = PaneView::default();
+                        pane.folder =
+                            obj.get("folder").and_then(json::Value::as_str).map(str::to_owned);
+                        pane.selected =
+                            obj.get("selected").and_then(json::Value::as_str).map(str::to_owned);
+                        pane.grouped =
+                            obj.get("grouped").and_then(json::Value::as_bool).unwrap_or(false);
+                        pane.tree = obj.get("tree").and_then(json::Value::as_bool).unwrap_or(false);
+                        pane.split = split;
+                        pane.collapsed = collapsed;
+                        self.panes.insert_slot(slot.clone(), pane);
+                    }
+                }
+            } else {
+                for (thread, path) in map {
+                    if let Some(path) = path.as_str() {
+                        self.subjects.entry(thread).or_default().selected = Some(path.to_owned());
+                    }
                 }
             }
         }
@@ -258,12 +306,53 @@ impl Plugin for Changes {
     }
 
     fn save_state(&self) -> Option<String> {
-        let picked: Vec<(&str, &str)> = self
-            .subjects
-            .iter()
-            .filter_map(|(t, s)| Some((t.as_str(), s.selected.as_deref()?)))
-            .collect();
-        Some(props(&picked))
+        let mut subjects = std::collections::BTreeMap::new();
+        for (t, s) in &self.subjects {
+            if let Some(path) = &s.selected {
+                subjects.insert(t.clone(), json::Value::String(path.clone()));
+            }
+        }
+        let mut panes = std::collections::BTreeMap::new();
+        for (slot, p) in self.panes.iter_slots() {
+            let mut fields = std::collections::BTreeMap::new();
+            if let Some(folder) = &p.folder {
+                fields.insert("folder".into(), json::Value::String(folder.clone()));
+            }
+            if let Some(selected) = &p.selected {
+                fields.insert("selected".into(), json::Value::String(selected.clone()));
+            }
+            if p.grouped {
+                fields.insert("grouped".into(), json::Value::Bool(true));
+            }
+            if p.tree {
+                fields.insert("tree".into(), json::Value::Bool(true));
+            }
+            if p.split.len() >= 2 {
+                fields.insert(
+                    "split".into(),
+                    json::Value::Array(
+                        p.split.iter().map(|&f| json::Value::Number(f64::from(f))).collect(),
+                    ),
+                );
+            }
+            if !p.collapsed.is_empty() {
+                let mut dirs: Vec<&str> = p.collapsed.iter().map(String::as_str).collect();
+                dirs.sort_unstable();
+                fields.insert(
+                    "collapsed".into(),
+                    json::Value::Array(
+                        dirs.into_iter().map(|d| json::Value::String(d.to_owned())).collect(),
+                    ),
+                );
+            }
+            if !fields.is_empty() {
+                panes.insert(slot.to_owned(), json::Value::Object(fields));
+            }
+        }
+        let mut root = std::collections::BTreeMap::new();
+        root.insert("subjects".into(), json::Value::Object(subjects));
+        root.insert("panes".into(), json::Value::Object(panes));
+        Some(json::Value::Object(root).to_string())
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -284,7 +373,8 @@ impl Plugin for Changes {
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         if let Some(view) = view {
             if acts_as_pane(view) {
-                let folder = self.panes.get(&view.id).and_then(|p| p.folder.clone());
+                self.panes.learn(view.id);
+                let folder = self.panes.get(view.id).and_then(|p| p.folder.clone());
                 self.view = Some((view.id, PANE.to_owned(), folder.unwrap_or_default()));
             } else if let Some(subject) = thread_of(view) {
                 self.view = Some((view.id, view.surface.clone(), subject));
@@ -300,7 +390,14 @@ impl Plugin for Changes {
             UiEvent::InputKey((input, key)) if input.id.is_empty() => {
                 self.key(view.map(|v| v.id), &key);
             }
-            UiEvent::SplitResized((_, sizes)) => self.split = sizes,
+            UiEvent::SplitResized((id, sizes)) => {
+                self.split = sizes.clone();
+                if let Some(key) = id.strip_prefix("split:")
+                    && let Some(pane) = self.panes.by_key_mut(key)
+                {
+                    pane.split = sizes;
+                }
+            }
             _ => {}
         }
     }
@@ -338,7 +435,26 @@ impl Plugin for Changes {
             }
             HostEvent::ViewsChanged => {
                 let views = host::views();
-                self.panes.retain(|id, _| views.iter().any(|v| v.id == *id));
+                let is_pane = |v: &ViewEntry| {
+                    v.plugin == ID
+                        && (v.surface == PANE
+                            || (v.surface == SECTION
+                                && json::Value::parse(&v.props)
+                                    .and_then(|val| val.get("thread")?.as_str().map(str::to_owned))
+                                    .filter(|t| !t.is_empty())
+                                    .is_none()))
+                };
+                self.panes.sync_views_matching(&views, is_pane);
+                let on_screen: HashSet<&str> = views
+                    .iter()
+                    .filter(|v| is_pane(v) && !v.slot.is_empty())
+                    .map(|v| v.slot.as_str())
+                    .collect();
+                for (slot, pane) in self.panes.iter_slots_mut() {
+                    if !on_screen.contains(slot) {
+                        pane.menu = false;
+                    }
+                }
                 self.forget_checkouts();
                 self.publish();
                 // The last pane closed: back to the threads followed.
@@ -412,7 +528,7 @@ impl Changes {
         // the ones on screen and the ones shown before (kept fresh, so they
         // aren't stale when shown again).
         let pane = view.is_some_and(acts_as_pane);
-        if pane || !self.panes.is_empty() || self.subjects.keys().any(|s| is_checkout(s)) {
+        if pane || self.panes.has_live_views() || self.subjects.keys().any(|s| is_checkout(s)) {
             wanted.extend([Interest::all(Topic::Threads), Interest::all(Topic::ThreadItems)]);
         } else {
             let mut threads: Vec<String> =
@@ -739,9 +855,13 @@ impl Changes {
         }
     }
 
-    /// How the list is laid out now.
-    fn layout(&self) -> Layout {
-        match (self.grouped, self.tree) {
+    /// How the list is laid out now (for a Changes pane, or for drawer sections).
+    fn layout(&self, pane: Option<u64>) -> Layout {
+        let (grouped, tree) = match pane.and_then(|v| self.panes.get(v)) {
+            Some(p) => (p.grouped, p.tree),
+            None => (self.grouped, self.tree),
+        };
+        match (grouped, tree) {
             (false, _) => Layout::Flat,
             (true, false) => Layout::Grouped,
             (true, true) => Layout::Tree,
@@ -753,36 +873,45 @@ impl Changes {
     }
 
     /// The list's rows, as shown (folded folders without what's in them).
-    fn rows(&self, subject: &str) -> Vec<Row> {
+    fn rows(&self, subject: &str, pane: Option<u64>) -> Vec<Row> {
         let none = HashSet::new();
-        let collapsed = self.subjects.get(subject).map_or(&none, |s| &s.collapsed);
-        rows::rows(&self.paths(subject), self.layout(), collapsed)
+        let collapsed = match pane.and_then(|v| self.panes.get(v)) {
+            Some(p) => &p.collapsed,
+            None => self.subjects.get(subject).map_or(&none, |s| &s.collapsed),
+        };
+        rows::rows(&self.paths(subject), self.layout(pane), collapsed)
     }
 
     /// The files' indices in the order the list shows them (folded or not).
-    fn order(&self, thread: &str) -> Vec<usize> {
-        rows::order(&self.paths(thread), self.layout())
+    fn order(&self, subject: &str, pane: Option<u64>) -> Vec<usize> {
+        rows::order(&self.paths(subject), self.layout(pane))
     }
 
     /// The picked file, if it's still among the changes, else the first shown.
-    fn selected(&self, thread: &str) -> Option<usize> {
-        let files = self.files(thread);
-        let picked = self.subjects.get(thread).and_then(|s| s.selected.as_ref());
+    fn selected(&self, subject: &str, pane: Option<u64>) -> Option<usize> {
+        let files = self.files(subject);
+        let picked = match pane.and_then(|v| self.panes.get(v)) {
+            Some(p) => p.selected.as_ref(),
+            None => self.subjects.get(subject).and_then(|s| s.selected.as_ref()),
+        };
         picked
             .and_then(|p| files.iter().position(|f| &f.path == p))
-            .or_else(|| self.order(thread).first().copied())
+            .or_else(|| self.order(subject, pane).first().copied())
     }
 
     /// The row of `rows` the highlight is on: the tree folder it was moved
     /// to, else the picked file's, else (folded away) the folder it's in.
-    fn at(&self, subject: &str, rows: &[Row]) -> Option<usize> {
-        let cursor = self.subjects.get(subject).and_then(|s| s.cursor.as_deref());
-        if let Some(folder) = cursor.filter(|_| self.layout() == Layout::Tree)
+    fn at(&self, subject: &str, pane: Option<u64>, rows: &[Row]) -> Option<usize> {
+        let cursor = match pane.and_then(|v| self.panes.get(v)) {
+            Some(p) => p.cursor.as_deref(),
+            None => self.subjects.get(subject).and_then(|s| s.cursor.as_deref()),
+        };
+        if let Some(folder) = cursor.filter(|_| self.layout(pane) == Layout::Tree)
             && let Some(at) = rows.iter().position(|r| r.folder() == Some(folder))
         {
             return Some(at);
         }
-        let ix = self.selected(subject)?;
+        let ix = self.selected(subject, pane)?;
         rows.iter().position(|r| matches!(r, Row::File { ix: i, .. } if *i == ix)).or_else(|| {
             let path = &self.files(subject)[ix].path;
             rows.iter().rposition(|r| r.folder().is_some_and(|f| rows::holds(f, path)))
@@ -790,9 +919,9 @@ impl Changes {
     }
 
     /// The file `step` places from the picked one in the list's order.
-    fn neighbour(&self, thread: &str, step: isize) -> Option<usize> {
-        let here = self.selected(thread)?;
-        let order = self.order(thread);
+    fn neighbour(&self, subject: &str, pane: Option<u64>, step: isize) -> Option<usize> {
+        let here = self.selected(subject, pane)?;
+        let order = self.order(subject, pane);
         let at = order.iter().position(|&ix| ix == here)?;
         let next = at.checked_add_signed(step).filter(|at| *at < order.len())?;
         Some(order[next])
@@ -804,7 +933,7 @@ impl Changes {
         let row = u32::try_from(row).unwrap_or(u32::MAX);
         match &self.view {
             Some((view, surface, _)) if surface == PANE => {
-                host::scroll_to_child(&pane::rows_id(*view), row);
+                host::scroll_to_child(&pane::rows_id(&self.panes.key(*view)), row);
             }
             _ => host::scroll_to_child(ROWS, row.saturating_add(1)),
         }
@@ -812,14 +941,20 @@ impl Changes {
 
     /// Scroll the view in use to its highlighted row.
     fn reveal_highlight(&self) {
-        if let Some((_, _, subject)) = &self.view
-            && let Some(row) = self.at(subject, &self.rows(subject))
-        {
-            self.reveal(row);
+        if let Some((view, surface, subject)) = &self.view {
+            let pane = (surface == PANE).then_some(*view);
+            if let Some(row) = self.at(subject, pane, &self.rows(subject, pane)) {
+                self.reveal(row);
+            }
         }
     }
 
-    fn set_grouped(&mut self, on: bool) {
+    fn set_grouped(&mut self, pane: Option<u64>, on: bool) {
+        if let Some(view) = pane
+            && let Some(p) = self.panes.get_mut(view)
+        {
+            p.grouped = on;
+        }
         self.grouped = on;
         host::kv_set(GROUPED_KEY, on.then_some("on"));
         self.reveal_highlight();
@@ -827,7 +962,15 @@ impl Changes {
     }
 
     /// Show the tree (grouping too, if it's off), or headings again.
-    fn set_tree(&mut self, on: bool) {
+    fn set_tree(&mut self, pane: Option<u64>, on: bool) {
+        if let Some(view) = pane
+            && let Some(p) = self.panes.get_mut(view)
+        {
+            p.tree = on;
+            if on {
+                p.grouped = true;
+            }
+        }
         self.tree = on;
         host::kv_set(TREE_KEY, on.then_some("on"));
         if on && !self.grouped {
@@ -840,35 +983,46 @@ impl Changes {
 
     /// Fold or unfold (`open`; `None` toggles) a tree folder of `subject`,
     /// and put the highlight on it.
-    fn fold(&mut self, subject: &str, folder: &str, open: Option<bool>) {
-        let Some(state) = self.subjects.get_mut(subject) else { return };
-        let open = open.unwrap_or_else(|| state.collapsed.contains(folder));
-        if open {
-            state.collapsed.remove(folder);
+    fn fold(&mut self, subject: &str, pane: Option<u64>, folder: &str, open: Option<bool>) {
+        if let Some(view) = pane {
+            let Some(p) = self.panes.get_mut(view) else { return };
+            let open = open.unwrap_or_else(|| p.collapsed.contains(folder));
+            if open {
+                p.collapsed.remove(folder);
+            } else {
+                p.collapsed.insert(folder.to_owned());
+            }
+            p.cursor = Some(folder.to_owned());
         } else {
-            state.collapsed.insert(folder.to_owned());
+            let Some(state) = self.subjects.get_mut(subject) else { return };
+            let open = open.unwrap_or_else(|| state.collapsed.contains(folder));
+            if open {
+                state.collapsed.remove(folder);
+            } else {
+                state.collapsed.insert(folder.to_owned());
+            }
+            state.cursor = Some(folder.to_owned());
         }
-        state.cursor = Some(folder.to_owned());
         self.reveal_highlight();
         host::request_render();
     }
 
     /// Enter on a tree folder folds or unfolds it; `false` when the
     /// highlight isn't on one.
-    fn toggle_highlighted(&mut self, subject: &str) -> bool {
-        let rows = self.rows(subject);
-        let Some(folder) = self.at(subject, &rows).and_then(|at| rows[at].folder()) else {
+    fn toggle_highlighted(&mut self, subject: &str, pane: Option<u64>) -> bool {
+        let rows = self.rows(subject, pane);
+        let Some(folder) = self.at(subject, pane, &rows).and_then(|at| rows[at].folder()) else {
             return false;
         };
-        self.fold(subject, folder, None);
+        self.fold(subject, pane, folder, None);
         true
     }
 
     /// Move the highlight `step` rows (headings don't count; tree folders
     /// do). A file it lands on is picked, its diff loaded if `load`.
-    fn walk(&mut self, subject: &str, step: isize, load: bool) {
-        let rows = self.rows(subject);
-        let mut next = match self.at(subject, &rows) {
+    fn walk(&mut self, subject: &str, pane: Option<u64>, step: isize, load: bool) {
+        let rows = self.rows(subject, pane);
+        let mut next = match self.at(subject, pane, &rows) {
             Some(at) => at.checked_add_signed(step),
             None => Some(0),
         };
@@ -878,27 +1032,36 @@ impl Changes {
             next = n.checked_add_signed(step.signum());
         }
         let Some(n) = next.filter(|n| *n < rows.len()) else { return };
-        self.highlight(subject, &rows[n], load);
+        self.highlight(subject, pane, &rows[n], load);
         self.reveal(n);
     }
 
     /// Put the highlight on `row`: pick a file (loading its diff if `load`),
     /// or move to a tree folder.
-    fn highlight(&mut self, subject: &str, row: &Row, load: bool) {
+    fn highlight(&mut self, subject: &str, pane: Option<u64>, row: &Row, load: bool) {
         match row {
             Row::File { ix, .. } if load => {
-                self.select(subject, *ix);
+                self.select(subject, pane, *ix);
                 self.publish();
             }
             Row::File { ix, .. } => {
                 let path = self.files(subject)[*ix].path.clone();
-                if let Some(state) = self.subjects.get_mut(subject) {
+                if let Some(view) = pane {
+                    if let Some(p) = self.panes.get_mut(view) {
+                        p.selected = Some(path);
+                        p.cursor = None;
+                    }
+                } else if let Some(state) = self.subjects.get_mut(subject) {
                     state.selected = Some(path);
                     state.cursor = None;
                 }
             }
             Row::Folder(folder) => {
-                if let Some(state) = self.subjects.get_mut(subject) {
+                if let Some(view) = pane {
+                    if let Some(p) = self.panes.get_mut(view) {
+                        p.cursor = Some(folder.path.clone());
+                    }
+                } else if let Some(state) = self.subjects.get_mut(subject) {
                     state.cursor = Some(folder.path.clone());
                 }
             }
@@ -908,23 +1071,23 @@ impl Changes {
 
     /// `←` (`open` false) and `→` in the tree: fold the folder, or go to the
     /// one it's in; unfold it, or go to what's first in it.
-    fn fold_key(&mut self, subject: &str, open: bool, load: bool) {
-        if self.layout() != Layout::Tree {
+    fn fold_key(&mut self, subject: &str, pane: Option<u64>, open: bool, load: bool) {
+        if self.layout(pane) != Layout::Tree {
             return;
         }
-        let rows = self.rows(subject);
-        let Some(at) = self.at(subject, &rows) else { return };
+        let rows = self.rows(subject, pane);
+        let Some(at) = self.at(subject, pane, &rows) else { return };
         match (&rows[at], open) {
             (Row::Folder(folder), _) if folder.open != open => {
-                self.fold(subject, &folder.path, Some(open));
+                self.fold(subject, pane, &folder.path, Some(open));
             }
-            (Row::Folder(_), true) => self.walk(subject, 1, load),
+            (Row::Folder(_), true) => self.walk(subject, pane, 1, load),
             (row, false) => {
                 let depth = row.depth();
                 let parent =
                     rows[..at].iter().rposition(|r| r.folder().is_some() && r.depth() + 1 == depth);
                 if let Some(parent) = parent {
-                    self.highlight(subject, &rows[parent], load);
+                    self.highlight(subject, pane, &rows[parent], load);
                     self.reveal(parent);
                 }
             }
@@ -934,35 +1097,41 @@ impl Changes {
 
     /// Pick a file, and load its diff now if it isn't (a click or a key,
     /// not `render`), unfolding the tree's folders it's in.
-    fn select(&mut self, thread: &str, ix: usize) {
-        let Some(path) = self.files(thread).get(ix).map(|f| f.path.clone()) else { return };
-        if let Some(state) = self.subjects.get_mut(thread) {
+    fn select(&mut self, subject: &str, pane: Option<u64>, ix: usize) {
+        let Some(path) = self.files(subject).get(ix).map(|f| f.path.clone()) else { return };
+        if let Some(view) = pane {
+            if let Some(p) = self.panes.get_mut(view) {
+                p.selected = Some(path.clone());
+                p.cursor = None;
+                p.collapsed.retain(|folder| !rows::holds(folder, &path));
+            }
+        } else if let Some(state) = self.subjects.get_mut(subject) {
             state.selected = Some(path.clone());
             state.cursor = None;
             state.collapsed.retain(|folder| !rows::holds(folder, &path));
         }
-        let key = (thread.to_owned(), path.clone());
+        let key = (subject.to_owned(), path.clone());
         let loading =
             self.jobs.values().any(|j| matches!(j, Job::Diff(t, p) if (t, p) == (&key.0, &key.1)));
         if !loading && !matches!(self.diffs.get(&key), Some(DiffState::Ready { .. })) {
             self.diffs.insert(key, DiffState::Loading);
-            self.load_diff(thread, &path);
+            self.load_diff(subject, &path);
         }
     }
 
     /// Show the picked file's diff: in the thread's diff view, opened beside
     /// if it isn't on screen.
     fn open(&mut self, thread: &str) {
-        let Some(ix) = self.selected(thread) else { return };
-        self.select(thread, ix);
+        let Some(ix) = self.selected(thread, None) else { return };
+        self.select(thread, None, ix);
         self.show_view(thread);
     }
 
     /// Show the picked file's diff from the conversation drawer: as a tab in
     /// the thread's own pane.
     fn open_from_drawer(&mut self, view: Option<u64>, thread: &str) {
-        let Some(ix) = self.selected(thread) else { return };
-        self.select(thread, ix);
+        let Some(ix) = self.selected(thread, None) else { return };
+        self.select(thread, None, ix);
         let reference = Ref::new(ID, thread.to_owned()).as_string();
         workspace::open_in_thread_tab(view, thread, &reference);
         self.publish();
@@ -991,7 +1160,7 @@ impl Changes {
             Some(Scanned::Ready(_))
         );
         match self.files(thread).iter().position(|f| f.path == rel) {
-            Some(ix) => self.select(thread, ix),
+            Some(ix) => self.select(thread, None, ix),
             None if scanned => return Err(format!("{rel} has no changes in this thread.")),
             None => {
                 if let Some(state) = self.subjects.get_mut(thread) {
@@ -1006,7 +1175,10 @@ impl Changes {
     /// A click (or a key, as one) in view `view`.
     fn action(&mut self, view: Option<u64>, action: &str) {
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
-        if let Some(view) = view
+        let is_pane = view.is_some()
+            && self.view.as_ref().is_some_and(|(v, s, _)| Some(*v) == view && s == PANE);
+        let pane = is_pane.then_some(view).flatten();
+        if let Some(view) = pane
             && self.pane_action(view, name, arg)
         {
             return;
@@ -1033,7 +1205,7 @@ impl Changes {
                 if let Some((thread, ix)) = arg.rsplit_once('|')
                     && let Ok(ix) = ix.parse()
                 {
-                    self.select(thread, ix);
+                    self.select(thread, None, ix);
                     self.open_from_drawer(view, thread);
                 }
             }
@@ -1042,7 +1214,7 @@ impl Changes {
                 if let Some((subject, step)) = arg.rsplit_once('|')
                     && let Ok(step) = step.parse::<isize>()
                 {
-                    self.step(subject, step);
+                    self.step(subject, pane, step);
                 }
             }
             "open-file" => {
@@ -1055,12 +1227,24 @@ impl Changes {
                     &Source::Thread(arg.to_owned()).reference(),
                 );
             }
-            "group" => self.set_grouped(!self.grouped),
-            "tree" => self.set_tree(!self.tree),
+            "group" => {
+                let on = match pane.and_then(|v| self.panes.get(v)) {
+                    Some(p) => !p.grouped,
+                    None => !self.grouped,
+                };
+                self.set_grouped(pane, on);
+            }
+            "tree" => {
+                let on = match pane.and_then(|v| self.panes.get(v)) {
+                    Some(p) => !p.tree,
+                    None => !self.tree,
+                };
+                self.set_tree(pane, on);
+            }
             // "fold:<subject>\n<folder>": a click on a tree folder.
             "fold" => {
                 if let Some((subject, folder)) = arg.split_once('\n') {
-                    self.fold(subject, folder, None);
+                    self.fold(subject, pane, folder, None);
                 }
             }
             _ => {}
@@ -1069,39 +1253,39 @@ impl Changes {
 
     /// The diff of the file `step` places from the picked one (folders
     /// it's in unfold).
-    fn step(&mut self, subject: &str, step: isize) {
-        if let Some(next) = self.neighbour(subject, step) {
-            self.select(subject, next);
+    fn step(&mut self, subject: &str, pane: Option<u64>, step: isize) {
+        if let Some(next) = self.neighbour(subject, pane, step) {
+            self.select(subject, pane, next);
             self.reveal_highlight();
             self.publish();
         }
     }
 
     /// Open the picked file (not one that was deleted).
-    fn open_file(&self, subject: &str) {
-        if let Some(path) = self.picked_file_path(subject) {
+    fn open_file(&self, subject: &str, pane: Option<u64>) {
+        if let Some(path) = self.picked_file_path(subject, pane) {
             host::open(&Ref::file(path).as_string(), Placement::Beside);
         }
     }
 
     /// Open the picked file as a tab in the thread's pane (from the drawer).
     fn open_file_in_tab(&self, view: Option<u64>, thread: &str) {
-        if let Some(path) = self.picked_file_path(thread) {
+        if let Some(path) = self.picked_file_path(thread, None) {
             workspace::open_in_thread_tab(view, thread, &Ref::file(path).as_string());
         }
     }
 
-    fn picked_file_path(&self, subject: &str) -> Option<String> {
+    fn picked_file_path(&self, subject: &str, pane: Option<u64>) -> Option<String> {
         let Scanned::Ready(scan) = self.subjects.get(subject).and_then(|s| s.scan.as_ref())? else {
             return None;
         };
-        let file = self.selected(subject).map(|ix| &scan.files[ix])?;
+        let file = self.selected(subject, pane).map(|ix| &scan.files[ix])?;
         (file.status != 'D').then(|| format!("{}/{}", scan.top, file.path))
     }
 
     /// "←→ fold", for the hint lines while the list is a tree.
-    fn fold_hint(&self) -> Option<String> {
-        (self.layout() == Layout::Tree).then(|| {
+    fn fold_hint(&self, pane: Option<u64>) -> Option<String> {
+        (self.layout(pane) == Layout::Tree).then(|| {
             format!("{}{} fold", key_label(self.keys_of("fold")), key_label(self.keys_of("unfold")))
         })
     }
@@ -1140,22 +1324,22 @@ impl Changes {
         }
         match (*name, surface.as_str()) {
             ("refresh", _) => self.action(None, &format!("refresh:{subject}")),
-            ("next-file", _) | ("next", DIFF) => self.step(&subject, 1),
-            ("prev-file", _) | ("prev", DIFF) => self.step(&subject, -1),
-            ("next", _) => self.walk(&subject, 1, false),
-            ("prev", _) => self.walk(&subject, -1, false),
+            ("next-file", _) | ("next", DIFF) => self.step(&subject, None, 1),
+            ("prev-file", _) | ("prev", DIFF) => self.step(&subject, None, -1),
+            ("next", _) => self.walk(&subject, None, 1, false),
+            ("prev", _) => self.walk(&subject, None, -1, false),
             ("open", SECTION) => {
-                if !self.toggle_highlighted(&subject) {
+                if !self.toggle_highlighted(&subject, None) {
                     self.open_from_drawer(view, &subject);
                 }
             }
             ("open", _) => self.open(&subject),
             ("open-file", SECTION) => self.open_file_in_tab(view, &subject),
-            ("open-file", _) => self.open_file(&subject),
-            ("group", _) => self.set_grouped(!self.grouped),
-            ("tree", _) => self.set_tree(!self.tree),
-            ("fold", SECTION) => self.fold_key(&subject, false, false),
-            ("unfold", SECTION) => self.fold_key(&subject, true, false),
+            ("open-file", _) => self.open_file(&subject, None),
+            ("group", _) => self.set_grouped(None, !self.grouped),
+            ("tree", _) => self.set_tree(None, !self.tree),
+            ("fold", SECTION) => self.fold_key(&subject, None, false, false),
+            ("unfold", SECTION) => self.fold_key(&subject, None, true, false),
             _ => {}
         }
     }
@@ -1195,10 +1379,16 @@ impl Changes {
 
     /// The changed files' rows in the order shown, under folder headings
     /// or in a tree when grouped; a click on file `ix` does `click(ix)`.
-    fn file_rows(&self, subject: &str, scan: &Scan, click: impl Fn(usize) -> String) -> Vec<El> {
-        let layout = self.layout();
-        let rows = self.rows(subject);
-        let at = self.at(subject, &rows);
+    fn file_rows(
+        &self,
+        subject: &str,
+        pane: Option<u64>,
+        scan: &Scan,
+        click: impl Fn(usize) -> String,
+    ) -> Vec<El> {
+        let layout = self.layout(pane);
+        let rows = self.rows(subject, pane);
+        let at = self.at(subject, pane, &rows);
         let rows = rows.into_iter().enumerate().map(|(i, row)| {
             let on = Some(i) == at;
             match row {
@@ -1272,7 +1462,9 @@ impl Changes {
                         ),
                 ];
                 rows.extend(
-                    self.file_rows(thread, scan, |ix| action("file", format!("{thread}|{ix}"))),
+                    self.file_rows(thread, None, scan, |ix| {
+                        action("file", format!("{thread}|{ix}"))
+                    }),
                 );
                 rows
             }
@@ -1287,7 +1479,7 @@ impl Changes {
 
     /// The section's keys, a spinner while git runs, and its ticks and buttons.
     fn section_footer(&self, thread: &str, running: bool) -> El {
-        let mut hints: Vec<String> = self.fold_hint().into_iter().collect();
+        let mut hints: Vec<String> = self.fold_hint(None).into_iter().collect();
         hints.extend([
             format!(
                 "{}{} select",
@@ -1328,7 +1520,7 @@ impl Changes {
 
     fn diff_view(&mut self, view: &ViewInfo, thread: &str) -> El {
         self.sync_keys();
-        let Some(diff) = self.diff_panel(thread, format!("diff:{thread}")) else {
+        let Some(diff) = self.diff_panel(thread, None, format!("diff:{thread}")) else {
             return message(
                 "Nothing to show.",
                 Some("Pick a file in the conversation's drawer, under Changes."),
@@ -1340,17 +1532,17 @@ impl Changes {
     /// The picked file's diff, with a header naming it: in the diff view, or
     /// beside a pane's list. `list_id` names the diff's list (one per view).
     /// `None` when there's no file to show.
-    fn diff_panel(&mut self, thread: &str, list_id: String) -> Option<El> {
-        let ix = self.selected(thread)?;
-        let files = self.files(thread);
+    fn diff_panel(&mut self, subject: &str, pane: Option<u64>, list_id: String) -> Option<El> {
+        let ix = self.selected(subject, pane)?;
+        let files = self.files(subject);
         let file = files[ix].clone();
         let count = files.len();
-        let at = self.order(thread).iter().position(|&i| i == ix).unwrap_or(ix);
-        let top = match self.subjects.get(thread).and_then(|s| s.scan.as_ref()) {
+        let at = self.order(subject, pane).iter().position(|&i| i == ix).unwrap_or(ix);
+        let top = match self.subjects.get(subject).and_then(|s| s.scan.as_ref()) {
             Some(Scanned::Ready(scan)) => scan.top.clone(),
             _ => String::new(),
         };
-        self.want_diff(thread, &file.path);
+        self.want_diff(subject, &file.path);
         let (dir, name) = split_path(&file.path);
         let header = div()
             .flex_none()
@@ -1383,10 +1575,10 @@ impl Changes {
             .child(text(format!("{} of {count}", at + 1)).text_xs().text_color("text-faint"))
             .child(
                 arrow_button("↑", "Previous file ([)")
-                    .on_click(action("step", format!("{thread}|-1"))),
+                    .on_click(action("step", format!("{subject}|-1"))),
             )
             .child(
-                arrow_button("↓", "Next file (])").on_click(action("step", format!("{thread}|1"))),
+                arrow_button("↓", "Next file (])").on_click(action("step", format!("{subject}|1"))),
             )
             .when(file.status != 'D' && !top.is_empty(), |d| {
                 d.child(
@@ -1395,7 +1587,7 @@ impl Changes {
                         .on_click(action("open-file", format!("{top}/{}", file.path))),
                 )
             });
-        let body = match self.diffs.get(&(thread.to_owned(), file.path.clone())) {
+        let body = match self.diffs.get(&(subject.to_owned(), file.path.clone())) {
             Some(DiffState::Ready { lines, rev, cut }) if !lines.is_empty() => {
                 let keys: Vec<String> = (0..lines.len()).map(|i| format!("{rev}#{i}")).collect();
                 div()

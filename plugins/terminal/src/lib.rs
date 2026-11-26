@@ -6,8 +6,11 @@
 //! carried over hot reloads with `save_state`. After a reload or crash the
 //! plugin picks its processes back up with `host::processes()`.
 
+use std::collections::BTreeMap;
+
 use hal_sdk::{
     interests::{self, Interest, Topic},
+    panes::Panes,
     *,
 };
 
@@ -45,10 +48,23 @@ struct Tab {
 }
 persist!(Tab { id, title, cwd });
 
+/// Per-pane state for the tabbed Terminal panel, keyed by layout slot.
+#[derive(Default)]
+struct PaneUi {
+    /// The tab selected in this pane (falls back to `Terminal::active`).
+    active: Option<String>,
+    /// This pane has been mounted once already (so returning from another
+    /// workspace with all tabs closed doesn't auto-spawn a fresh shell).
+    seen: bool,
+}
+
 #[derive(Default)]
 struct Terminal {
     tabs: Vec<Tab>,
+    /// Fallback / most recently selected tab across panes.
     active: Option<String>,
+    /// Persisted active tab per layout slot (carried across reloads/restarts).
+    pane_active: BTreeMap<String, String>,
     /// Next process number (ids are "term-<n>").
     next: u64,
     /// The last spawn error, shown until dismissed.
@@ -64,11 +80,8 @@ struct Terminal {
     /// A tab just moved into its own pane: shown as such here until the
     /// next `views-changed` confirms it, so it's never drawn twice meanwhile.
     moving_out: Option<String>,
-    /// The views showing the tabbed panel that we've seen, so each new one
-    /// (opened by any route: a command, a layout's preset, a restored pane)
-    /// starts a shell when there's none. A view is mounted afresh each time
-    /// a pane shows the panel again.
-    panel_views: std::collections::BTreeSet<u64>,
+    /// Per-pane state for the tabbed panel, keyed by layout slot.
+    panes: Panes<PaneUi>,
     /// What we last put in the catalog: (id, title, exit state as in
     /// `Tab::exited`). `None` until the first publish, which must happen even
     /// with no terminals: the catalog always has the launcher.
@@ -85,7 +98,7 @@ struct Terminal {
     /// rather than the tabbed panel (which may draw it first, for a frame).
     focus_next: Option<(String, bool)>,
 }
-persist!(Terminal { tabs, active, next, closing, pending });
+persist!(Terminal { tabs, active, pane_active, next, closing, pending });
 
 impl Plugin for Terminal {
     fn manifest(&self) -> Manifest {
@@ -107,10 +120,14 @@ impl Plugin for Terminal {
     fn init(&mut self, previous: Option<String>) {
         if let Some(saved) = util::restore::<Terminal>(previous) {
             *self = saved;
+            self.restore_panes();
             // A reload: the panels on screen were seen before it, with or
             // without a shell; drawing them again doesn't start one.
-            self.panel_views =
-                host::views().iter().filter(|v| v.reference == PANEL).map(|v| v.id).collect();
+            let views = host::views();
+            self.panes.sync_views(&views, ID);
+            for v in views.iter().filter(|v| v.reference == PANEL) {
+                self.panes.get_or_default(v.id).seen = true;
+            }
         }
         self.shell = host::kv_get(SHELL_KEY).unwrap_or_default();
         self.font_size =
@@ -147,22 +164,29 @@ impl Plugin for Terminal {
             "settings" => return self.settings(highlighted_setting(view).as_deref()),
             _ => {}
         }
-        // Drawn before `views-changed` told us of it (or that was missed).
-        self.panel_mounted(view.id);
-        if let Some(id) = self.active.clone()
+        // Only run `panel_mounted` once the slot is known: on Frame 1 after
+        // switching workspaces back to a panel whose tabs were all closed,
+        // `learn` is `None` until `ViewsChanged` binds the restored slot
+        // (with `seen == true`), avoiding an unwanted shell spawn.
+        if self.panes.learn(view.id).is_some() {
+            self.panel_mounted(view.id);
+        }
+        let active = self.active_for(view.id);
+        if let Some(id) = active.clone()
             && self.moving_out.as_deref() != Some(id.as_str())
             && !Self::in_own_pane(&id)
         {
             self.take_focus(view.id, &id, false);
         }
+        let key = self.panes.key(view.id);
         div()
             .size_full()
             .flex_col()
             .bg("code-bg")
-            .child(self.tab_bar())
+            .child(self.tab_bar(&key, active.as_deref()))
             .when_some(self.error.clone(), |d, err| d.child(error_bar(&err)))
             .when(self.pending.is_some() || self.declined, |d| d.child(self.permission_bar()))
-            .child(self.body())
+            .child(self.body(active.as_deref()))
     }
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
@@ -177,8 +201,12 @@ impl Plugin for Terminal {
 }
 
 impl Terminal {
-    fn handle_event(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+    fn handle_event(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         self.attach();
+        let pane_view = view.filter(|v| v.surface == "terminal").map(|v| v.id);
+        if let Some(id) = pane_view {
+            self.panes.learn(id);
+        }
         let action = match event {
             UiEvent::Action(a) | UiEvent::Command(a) => a,
             UiEvent::InputChanged(state) if state.id == SHELL_INPUT => {
@@ -218,11 +246,11 @@ impl Terminal {
                     host::kv_set(FONT_KEY, Some(&size.to_string()));
                 }
             }
-            "new" => self.new_tab_focused(),
+            "new" => self.new_tab_focused(pane_view),
             // A new shell in a pane of its own.
             "new-terminal" => {
                 let before = self.tabs.len();
-                self.new_tab();
+                self.new_tab(None);
                 match self.active.clone() {
                     Some(id) if self.tabs.len() > before => {
                         self.focus_next = Some((id.clone(), true));
@@ -239,17 +267,22 @@ impl Terminal {
                 } else {
                     host::open(PANEL, Placement::Beside);
                     if self.tabs.is_empty() {
-                        self.new_tab_focused();
+                        self.new_tab_focused(None);
                     }
                 }
             }
             "select" => {
                 self.active = Some(arg.to_owned());
+                if let Some(view_id) = pane_view {
+                    self.panes.get_or_default(view_id).active = Some(arg.to_owned());
+                }
                 self.save_session();
             }
             // Show the tab in a pane of its own.
             "pop-out" => {
-                if let Some(id) = self.active.clone() {
+                let active =
+                    pane_view.and_then(|v| self.active_for(v)).or_else(|| self.active.clone());
+                if let Some(id) = active {
                     host::open(&Ref::terminal(&id).as_string(), Placement::Beside);
                     self.moving_out = Some(id);
                 }
@@ -257,7 +290,7 @@ impl Terminal {
             // A pane whose terminal was closed: a new one, in that pane.
             "new-here" => {
                 let before = self.tabs.len();
-                self.new_tab();
+                self.new_tab(None);
                 if let Some(id) = self.active.clone().filter(|_| self.tabs.len() > before) {
                     self.focus_next = Some((id.clone(), true));
                     host::open(&Ref::terminal(id).as_string(), Placement::Replace);
@@ -268,7 +301,7 @@ impl Terminal {
             "dismiss-error" => self.error = None,
             "retry" => {
                 let cwd = self.pending.clone().unwrap_or_else(default_cwd);
-                self.open_tab(cwd);
+                self.open_tab(cwd, pane_view);
             }
             "cancel-pending" => {
                 self.pending = None;
@@ -285,9 +318,20 @@ impl Terminal {
             // The view index now says where the moved tab is.
             HostEvent::ViewsChanged => {
                 self.moving_out = None;
+                let views = host::views();
+                self.panes.sync_views_matching(&views, |v| v.plugin == ID && v.reference == PANEL);
+                let next_active: BTreeMap<String, String> = self
+                    .panes
+                    .iter_slots()
+                    .filter_map(|(slot, p)| Some((slot.to_owned(), p.active.clone()?)))
+                    .collect();
+                if next_active != self.pane_active {
+                    self.pane_active = next_active;
+                    host::state_set(STATE_KEY, util::save(self).as_deref());
+                }
                 if !self.launched.is_empty() {
-                    let views: Vec<u64> = host::views().iter().map(|v| v.id).collect();
-                    self.launched.retain(|view, _| views.contains(view));
+                    let live: Vec<u64> = views.iter().map(|v| v.id).collect();
+                    self.launched.retain(|view, _| live.contains(view));
                 }
                 // Settings → Terminal just appeared: its shell field starts
                 // with what's saved (inputs have no initial text).
@@ -297,8 +341,7 @@ impl Terminal {
                 }
                 self.settings_open = settings_open;
                 let panels: Vec<u64> =
-                    host::views().iter().filter(|v| v.reference == PANEL).map(|v| v.id).collect();
-                self.panel_views.retain(|view| panels.contains(view));
+                    views.iter().filter(|v| v.reference == PANEL).map(|v| v.id).collect();
                 for view in panels {
                     self.panel_mounted(view);
                 }
@@ -317,7 +360,7 @@ impl Terminal {
             // question or runs `hal grant`.
             HostEvent::PluginsChanged => {
                 if let Some(cwd) = self.pending.clone() {
-                    self.open_tab(cwd);
+                    self.open_tab(cwd, None);
                 }
             }
             HostEvent::ProcessTitle((id, title)) => {
@@ -379,17 +422,30 @@ impl Terminal {
             || host::offscreen().contains(&reference)
     }
 
-    /// View `view` shows the tabbed panel. The first time we see it, with
-    /// nothing in it, start a shell rather than show an empty panel. Not
+    /// View `view` shows the tabbed panel. The first time its slot is seen,
+    /// with nothing in it, start a shell rather than show an empty panel. Not
     /// after closing the last tab (the panel stays as it is), nor while
     /// waiting on permission or with an error showing.
     fn panel_mounted(&mut self, view: u64) {
-        if self.panel_views.insert(view)
-            && self.tabs.is_empty()
-            && self.pending.is_none()
-            && self.error.is_none()
-        {
-            self.new_tab();
+        let seen = std::mem::replace(&mut self.panes.get_or_default(view).seen, true);
+        if !seen && self.tabs.is_empty() && self.pending.is_none() && self.error.is_none() {
+            self.new_tab(Some(view));
+        }
+    }
+
+    /// The tab active in tabbed panel `view`, falling back to the global active tab.
+    fn active_for(&self, view: u64) -> Option<String> {
+        self.panes
+            .get(view)
+            .and_then(|p| p.active.as_ref())
+            .filter(|id| self.tabs.iter().any(|t| &t.id == *id))
+            .cloned()
+            .or_else(|| self.active.clone())
+    }
+
+    fn restore_panes(&mut self) {
+        for (slot, id) in &self.pane_active {
+            self.panes.insert_slot(slot.clone(), PaneUi { active: Some(id.clone()), seen: true });
         }
     }
 
@@ -401,7 +457,7 @@ impl Terminal {
             return id.clone();
         }
         let before = self.tabs.len();
-        self.new_tab();
+        self.new_tab(None);
         let id = match self.active.clone() {
             Some(id) if self.tabs.len() > before => id,
             _ => {
@@ -463,8 +519,10 @@ impl Terminal {
         {
             self.tabs = saved.tabs;
             self.active = saved.active;
+            self.pane_active = saved.pane_active;
             self.next = saved.next;
             self.closing = saved.closing;
+            self.restore_panes();
         }
         let processes: Vec<ProcessInfo> = host::processes().into_iter().filter(|p| p.pty).collect();
         self.tabs.retain(|t| processes.iter().any(|p| p.id == t.id));
@@ -500,7 +558,12 @@ impl Terminal {
         self.save_session();
     }
 
-    fn save_session(&self) {
+    fn save_session(&mut self) {
+        self.pane_active = self
+            .panes
+            .iter_slots()
+            .filter_map(|(slot, p)| Some((slot.to_owned(), p.active.clone()?)))
+            .collect();
         host::state_set(STATE_KEY, util::save(self).as_deref());
     }
 
@@ -547,14 +610,14 @@ impl Terminal {
         }
     }
 
-    fn new_tab(&mut self) {
-        self.open_tab(default_cwd());
+    fn new_tab(&mut self, pane_view: Option<u64>) {
+        self.open_tab(default_cwd(), pane_view);
     }
 
     /// A new terminal in the tabbed panel, which gets the keyboard once drawn.
-    fn new_tab_focused(&mut self) {
+    fn new_tab_focused(&mut self, pane_view: Option<u64>) {
         let before = self.tabs.len();
-        self.new_tab();
+        self.new_tab(pane_view);
         if self.tabs.len() > before {
             self.focus_next = self.active.clone().map(|id| (id, false));
         }
@@ -570,10 +633,13 @@ impl Terminal {
         }
     }
 
-    fn open_tab(&mut self, cwd: String) {
+    fn open_tab(&mut self, cwd: String, pane_view: Option<u64>) {
         if let Some(id) = self.spawn(&cwd) {
             self.tabs.push(Tab { id: id.clone(), title: None, cwd, exited: None });
-            self.active = Some(id);
+            self.active = Some(id.clone());
+            if let Some(view) = pane_view {
+                self.panes.get_or_default(view).active = Some(id);
+            }
             self.save_session();
         }
     }
@@ -588,9 +654,15 @@ impl Terminal {
             // Forgotten when it exits (see `on_host_event`).
             self.closing.push(id.to_owned());
         }
+        let next_tab =
+            self.tabs.get(ix.min(self.tabs.len().saturating_sub(1))).map(|t| t.id.clone());
         if self.active.as_deref() == Some(id) {
-            let next = ix.min(self.tabs.len().saturating_sub(1));
-            self.active = self.tabs.get(next).map(|t| t.id.clone());
+            self.active = next_tab.clone();
+        }
+        for pane in self.panes.values_mut() {
+            if pane.active.as_deref() == Some(id) {
+                pane.active = next_tab.clone();
+            }
         }
         self.save_session();
     }
@@ -603,15 +675,22 @@ impl Terminal {
         let Some(new_id) = self.spawn(&cwd) else { return };
         host::process_forget(id);
         self.tabs[ix] = Tab { id: new_id.clone(), title: None, cwd, exited: None };
-        self.active = Some(new_id);
+        if self.active.as_deref() == Some(id) {
+            self.active = Some(new_id.clone());
+        }
+        for pane in self.panes.values_mut() {
+            if pane.active.as_deref() == Some(id) {
+                pane.active = Some(new_id.clone());
+            }
+        }
         self.save_session();
     }
 
     // ---- Rendering ----------------------------------------------------------------
 
-    fn tab_bar(&self) -> El {
+    fn tab_bar(&self, pane_key: &str, active: Option<&str>) -> El {
         let mut bar = div()
-            .id("terminal-tabs")
+            .id(format!("terminal-tabs:{pane_key}"))
             .flex_none()
             .h(34.)
             .px(6.)
@@ -623,11 +702,11 @@ impl Terminal {
             .bg("sidebar-bg")
             .scroll_x();
         for tab in &self.tabs {
-            bar = bar.child(self.tab(tab));
+            bar = bar.child(self.tab(tab, active == Some(tab.id.as_str())));
         }
         bar.child(icon_button("plus").flex_none().tooltip("New terminal (ctrl-`)").on_click("new"))
             .child(div().flex_1())
-            .when(self.active.is_some(), |d| {
+            .when(active.is_some(), |d| {
                 d.child(
                     icon_button("columns")
                         .flex_none()
@@ -637,8 +716,7 @@ impl Terminal {
             })
     }
 
-    fn tab(&self, tab: &Tab) -> El {
-        let active = self.active.as_deref() == Some(&tab.id);
+    fn tab(&self, tab: &Tab, active: bool) -> El {
         div()
             .id(format!("tab-{}", tab.id))
             .flex_none()
@@ -734,9 +812,8 @@ impl Terminal {
             .child(ghost_button("Cancel").on_click("cancel-pending"))
     }
 
-    fn body(&self) -> El {
-        let Some(tab) = self.active.as_ref().and_then(|a| self.tabs.iter().find(|t| &t.id == a))
-        else {
+    fn body(&self, active: Option<&str>) -> El {
+        let Some(tab) = active.and_then(|a| self.tabs.iter().find(|t| t.id == a)) else {
             return div()
                 .flex_1()
                 .min_h_0()

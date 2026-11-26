@@ -16,6 +16,8 @@
 //! checkout, staging). The host says that for folders it indexes, so a
 //! pane has it index its checkout.
 
+use std::collections::HashSet;
+
 use hal_sdk::{
     workspace::{self, Here},
     *,
@@ -103,7 +105,8 @@ impl Source {
     }
 }
 
-/// A pane on screen.
+/// A Changes pane's own state (keyed by layout slot via `Panes`), so two
+/// panes never move together and workspace switches don't reset them.
 #[derive(Default)]
 pub struct PaneView {
     /// What it was drawn for last (its reference).
@@ -115,12 +118,24 @@ pub struct PaneView {
     /// The checkout it shows, once known.
     pub folder: Option<String>,
     /// The header's menu is open.
-    menu: bool,
+    pub menu: bool,
+    /// The file picked in this pane, whose diff is shown.
+    pub selected: Option<String>,
+    /// The tree's folders folded in this pane (paths from the top).
+    pub collapsed: HashSet<String>,
+    /// The tree folder the highlight is on in this pane.
+    pub cursor: Option<String>,
+    /// This pane groups files by folder.
+    pub grouped: bool,
+    /// Grouped, this pane shows a tree.
+    pub tree: bool,
+    /// Shares of this pane's list and diff.
+    pub split: Vec<f32>,
 }
 
 /// The scrolling box of a pane's file list, for `scroll_to_child`.
-pub fn rows_id(view: u64) -> String {
-    format!("pane-rows:{view}")
+pub fn rows_id(pane_key: &str) -> String {
+    format!("pane-rows:{pane_key}")
 }
 
 /// What the panes on screen and in tabs behind others show.
@@ -141,30 +156,61 @@ pub fn shown_sources() -> Vec<Source> {
 impl Changes {
     pub(crate) fn pane(&mut self, view: &ViewInfo) -> El {
         self.sync_keys();
+        self.panes.learn(view.id);
         let reference = view.reference.clone();
-        let pane = self.panes.entry(view.id).or_default();
-        if pane.reference != reference {
-            *pane = PaneView { reference: reference.clone(), ..PaneView::default() };
-        }
-        let mut source = Source::of(view);
-        if source == Source::Launcher {
-            match &pane.launched {
-                Some(launched) => source = launched.clone(),
-                // Have the pane show what the workspace is about instead.
-                None => {
-                    if let Some(here) = Source::here() {
-                        host::call_plugin(LAYOUTS, "show-instead", &[reference, here.reference()]);
-                        pane.launched = Some(here.clone());
-                        self.focus_next = true;
-                        source = here;
+        let default_grouped = self.grouped;
+        let default_tree = self.tree;
+        let default_split = self.split.clone();
+        let (source, folder, menu, grouped, tree) = {
+            let pane = self.panes.get_or_insert_with(view.id, || PaneView {
+                grouped: default_grouped,
+                tree: default_tree,
+                split: default_split.clone(),
+                ..PaneView::default()
+            });
+            if pane.split.len() < 2 {
+                pane.split = default_split;
+            }
+            if pane.reference != reference {
+                pane.reference = reference.clone();
+                pane.launched = None;
+                pane.menu = false;
+            }
+            let mut source = Source::of(view);
+            let mut focus = false;
+            if source == Source::Launcher {
+                match &pane.launched {
+                    Some(launched) => source = launched.clone(),
+                    // Have the pane show what the workspace is about instead.
+                    None => {
+                        if let Some(here) = Source::here() {
+                            host::call_plugin(
+                                LAYOUTS,
+                                "show-instead",
+                                &[reference, here.reference()],
+                            );
+                            pane.launched = Some(here.clone());
+                            focus = true;
+                            source = here;
+                        }
                     }
                 }
             }
-        }
-        let folder = source.folder();
-        pane.source = source.clone();
-        pane.folder = folder.as_ref().ok().cloned();
-        let menu = pane.menu;
+            let folder = source.folder();
+            let next_folder = folder.as_ref().ok().cloned();
+            if pane.folder != next_folder {
+                pane.selected = None;
+                pane.collapsed.clear();
+                pane.cursor = None;
+                pane.folder = next_folder;
+            }
+            pane.source = source.clone();
+            let result = (source, folder, pane.menu, pane.grouped, pane.tree);
+            if focus {
+                self.focus_next = true;
+            }
+            result
+        };
         if self.focus_next {
             self.focus_next = false;
             host::focus_view_itself(view.id);
@@ -178,14 +224,14 @@ impl Changes {
             }
         };
         let narrow = view.width > 0. && view.width < NARROW;
-        let header = self.pane_header(&source, folder.as_deref().ok(), menu, narrow);
+        let header = self.pane_header(&source, folder.as_deref().ok(), menu, grouped, tree, narrow);
         div()
             .size_full()
             .flex_col()
             .on_click(action("focus", view.id))
             .child(header)
             .child(div().flex_1().min_h_0().child(body))
-            .child(self.pane_hints())
+            .child(self.pane_hints(view.id))
     }
 
     /// Have the host index `folder`, once, so it says `files-changed` when
@@ -216,26 +262,41 @@ impl Changes {
             Some(Scanned::Ready(scan)) if scan.files.is_empty() => {
                 Err(message("No changes.", Some(no_changes_hint(scan.mode))))
             }
-            Some(Scanned::Ready(scan)) => {
-                Ok(self.file_rows(folder, scan, |ix| action("pick", format!("{folder}|{ix}"))))
-            }
+            Some(Scanned::Ready(scan)) => Ok(self.file_rows(folder, Some(view.id), scan, |ix| {
+                action("pick", format!("{folder}|{ix}"))
+            })),
         };
         let rows = match rows {
             Ok(rows) => rows,
             Err(shown) => return shown,
         };
-        let list =
-            div().id(rows_id(view.id)).size_full().scroll_y().flex_col().py(6.).children(rows);
-        let diff = self.diff_panel(folder, format!("pane-diff:{}", view.id)).unwrap_or_else(div);
+        let key = self.panes.key(view.id);
+        let list = div().id(rows_id(&key)).size_full().scroll_y().flex_col().py(6.).children(rows);
+        let diff =
+            self.diff_panel(folder, Some(view.id), format!("pane-diff:{key}")).unwrap_or_else(div);
         let wide = view.width == 0. || view.width >= WIDE;
         let axis = if wide { Axis::Horizontal } else { Axis::Vertical };
-        split(format!("split:{}", view.id), axis, self.split.clone()).child(list).child(diff)
+        let sizes = self
+            .panes
+            .get(view.id)
+            .map(|p| p.split.clone())
+            .filter(|s| s.len() >= 2)
+            .unwrap_or_else(|| self.split.clone());
+        split(format!("split:{key}"), axis, sizes).child(list).child(diff)
     }
 
     /// The branch (its menu), the counts and the buttons. `narrow` leaves out
     /// what the changes are against, the counts and the tick's label, so the
     /// branch name keeps room.
-    fn pane_header(&self, source: &Source, folder: Option<&str>, menu: bool, narrow: bool) -> El {
+    fn pane_header(
+        &self,
+        source: &Source,
+        folder: Option<&str>,
+        menu: bool,
+        grouped: bool,
+        tree: bool,
+        narrow: bool,
+    ) -> El {
         let state = folder.and_then(|f| self.subjects.get(f));
         let scan = match state.and_then(|s| s.scan.as_ref()) {
             Some(Scanned::Ready(scan)) => Some(scan),
@@ -301,15 +362,15 @@ impl Changes {
             })
             .when(running, |d| d.child(spinner()))
             .child(
-                tick(if narrow { "" } else { "Folders" }, self.grouped)
+                tick(if narrow { "" } else { "Folders" }, grouped)
                     .text_xs()
                     .text_color("text-faint")
                     .tooltip(group_tip)
                     .on_click(action("group", "")),
             )
-            .when(self.grouped, |d| {
+            .when(grouped, |d| {
                 d.child(
-                    tick(if narrow { "" } else { "Tree" }, self.tree)
+                    tick(if narrow { "" } else { "Tree" }, tree)
                         .text_xs()
                         .text_color("text-faint")
                         .tooltip(tree_tip)
@@ -395,10 +456,10 @@ impl Changes {
         menu
     }
 
-    fn pane_hints(&self) -> El {
+    fn pane_hints(&self, view: u64) -> El {
         let key = |name: &str| key_label(self.keys_of(name));
         let mut hints = vec![format!("{}{} files", key("prev"), key("next"))];
-        hints.extend(self.fold_hint());
+        hints.extend(self.fold_hint(Some(view)));
         hints.extend([
             format!("{} open", key("open-file")),
             format!("{} worktree", key("next-worktree")),
@@ -421,12 +482,12 @@ impl Changes {
     pub(crate) fn pane_action(&mut self, view: u64, name: &str, arg: &str) -> bool {
         match name {
             "menu" => {
-                if let Some(pane) = self.panes.get_mut(&view) {
+                if let Some(pane) = self.panes.get_mut(view) {
                     pane.menu = !pane.menu;
                 }
             }
             "close-menu" => {
-                if let Some(pane) = self.panes.get_mut(&view) {
+                if let Some(pane) = self.panes.get_mut(view) {
                     pane.menu = false;
                 }
             }
@@ -436,7 +497,7 @@ impl Changes {
                 if let Some((folder, ix)) = arg.rsplit_once('|')
                     && let Ok(ix) = ix.parse()
                 {
-                    self.select(folder, ix);
+                    self.select(folder, Some(view), ix);
                 }
             }
             _ => return false,
@@ -447,20 +508,26 @@ impl Changes {
     /// One of `KEYS` in a pane showing `folder` (empty: none).
     pub(crate) fn pane_key(&mut self, view: u64, name: &str, folder: &str) {
         match name {
-            "next" => self.walk(folder, 1, true),
-            "prev" => self.walk(folder, -1, true),
-            "next-file" => self.step(folder, 1),
-            "prev-file" => self.step(folder, -1),
+            "next" => self.walk(folder, Some(view), 1, true),
+            "prev" => self.walk(folder, Some(view), -1, true),
+            "next-file" => self.step(folder, Some(view), 1),
+            "prev-file" => self.step(folder, Some(view), -1),
             "open" | "open-file" => {
-                if !self.toggle_highlighted(folder) {
-                    self.open_file(folder);
+                if !self.toggle_highlighted(folder, Some(view)) {
+                    self.open_file(folder, Some(view));
                 }
             }
             "refresh" => self.action(None, &action("refresh", folder)),
-            "group" => self.set_grouped(!self.grouped),
-            "tree" => self.set_tree(!self.tree),
-            "fold" => self.fold_key(folder, false, true),
-            "unfold" => self.fold_key(folder, true, true),
+            "group" => {
+                let on = !self.panes.get(view).map_or(self.grouped, |p| p.grouped);
+                self.set_grouped(Some(view), on);
+            }
+            "tree" => {
+                let on = !self.panes.get(view).map_or(self.tree, |p| p.tree);
+                self.set_tree(Some(view), on);
+            }
+            "fold" => self.fold_key(folder, Some(view), false, true),
+            "unfold" => self.fold_key(folder, Some(view), true, true),
             "follow" => self.switch(view, &Source::Follow),
             "this-thread" => {
                 if let Some(thread) = workspace::here().or_active_thread().thread() {
@@ -475,7 +542,7 @@ impl Changes {
 
     /// Have pane `view` show `to` instead.
     fn switch(&mut self, view: u64, to: &Source) {
-        let Some(pane) = self.panes.get_mut(&view) else { return };
+        let Some(pane) = self.panes.get_mut(view) else { return };
         pane.menu = false;
         let to = to.reference();
         if pane.reference != to {

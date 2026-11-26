@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use hal_sdk::{host::LogLine, *};
+use hal_sdk::{host::LogLine, panes::Panes, *};
 
 pub const ID: &str = "hal.plugins";
 pub const PANEL: &str = "log";
@@ -51,10 +51,21 @@ fn shown_key(reference: &str) -> Option<String> {
     (id == "log" || id.starts_with("log/")).then(|| Ref::new(ID, id).as_string())
 }
 
+/// Per-pane log state (keyed by layout slot), so clearing one log pane doesn't
+/// clear another pane showing the same log.
+#[derive(Default)]
+struct LogPane {
+    reference: String,
+    /// Hide lines up to and including this `seq` (`None` until cleared).
+    cleared_at: Option<u64>,
+}
+
 #[derive(Default)]
 pub struct Logs {
-    /// What each open log has, by reference.
+    /// What each open log has, by reference (shared across panes showing it).
     shown: HashMap<String, Shown>,
+    /// Per-pane clear mark, keyed by layout slot.
+    panes: Panes<LogPane>,
     /// The pending tick's token. Timers outlive a reload: one an earlier
     /// instance armed has another token and is dropped, so the chains
     /// don't double up.
@@ -68,22 +79,20 @@ pub struct Logs {
 struct Shown {
     plugin: Option<String>,
     lines: Vec<LogLine>,
-    /// The newest line's `seq`, even after the pane is cleared.
+    /// The newest line's `seq`.
     last: u64,
-    /// The user cleared the pane.
-    cleared: bool,
 }
 
 impl Logs {
     pub fn render(&mut self, view: &ViewInfo) -> Option<El> {
         let plugin = log_of(view)?;
         self.sync_keys();
+        self.panes.learn(view.id);
+        let pane_key = self.panes.key(view.id);
         let key = reference(plugin.as_deref());
         if !self.shown.contains_key(&key) {
-            self.shown.insert(
-                key.clone(),
-                Shown { plugin: plugin.clone(), lines: Vec::new(), last: 0, cleared: false },
-            );
+            self.shown
+                .insert(key.clone(), Shown { plugin: plugin.clone(), lines: Vec::new(), last: 0 });
             self.fetch();
             self.publish();
         }
@@ -92,6 +101,13 @@ impl Logs {
             self.fetch();
             self.arm();
         }
+        let cleared_at = {
+            let pane = self.panes.get_or_default(view.id);
+            if pane.reference != key {
+                *pane = LogPane { reference: key.clone(), cleared_at: None };
+            }
+            pane.cleared_at
+        };
         let shown = &self.shown[&key];
         let title = match &plugin {
             None => "App log".to_owned(),
@@ -103,7 +119,12 @@ impl Logs {
             }
             Some(_) => "What it printed (stdout, stderr, host::log), and the app's lines about it.",
         };
-        let rows: Vec<String> = shown.lines.iter().map(|l| l.seq.to_string()).collect();
+        let rows: Vec<String> = shown
+            .lines
+            .iter()
+            .filter(|l| cleared_at.is_none_or(|c| l.seq > c))
+            .map(|l| l.seq.to_string())
+            .collect();
         let empty = rows.is_empty();
         Some(
             div()
@@ -144,7 +165,9 @@ impl Logs {
                 .child(if empty {
                     div().flex_1().p(14.).child(
                         text(match &plugin {
-                            _ if shown.cleared => "Cleared. New lines show here as they come.",
+                            _ if cleared_at.is_some() => {
+                                "Cleared. New lines show here as they come."
+                            }
                             Some(_) => "Nothing yet: it hasn't printed anything, and the app hasn't said anything about it, since the app started.",
                             None => "Nothing yet.",
                         })
@@ -152,7 +175,7 @@ impl Logs {
                         .text_color("text-faint"),
                     )
                 } else {
-                    list(LIST, rows, true).flex_1().min_h_0()
+                    list(format!("{LIST}:{pane_key}"), rows, true).flex_1().min_h_0()
                 })
                 .child(
                     div()
@@ -287,13 +310,20 @@ impl Logs {
     /// An action from a log pane (or the disk switch in Settings). Whether
     /// it was one.
     pub fn action(&mut self, view: Option<&ViewInfo>, action: &str) -> bool {
+        if let Some(view) = view {
+            self.panes.learn(view.id);
+        }
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
         match name {
             "log-copy" => {
-                if let Some(shown) = view.and_then(|v| self.shown_for(v)) {
+                if let Some(view) = view
+                    && let Some(shown) = self.shown_for(view)
+                {
+                    let cleared_at = self.panes.get(view.id).and_then(|p| p.cleared_at);
                     let text: Vec<String> = shown
                         .lines
                         .iter()
+                        .filter(|l| cleared_at.is_none_or(|c| l.seq > c))
                         .map(|l| {
                             format!(
                                 "{}  {}{}",
@@ -307,11 +337,14 @@ impl Logs {
                 }
             }
             "log-clear" => {
-                if let Some(plugin) = view.and_then(log_of)
-                    && let Some(shown) = self.shown.get_mut(&reference(plugin.as_deref()))
+                if let Some(view) = view
+                    && let Some(plugin) = log_of(view)
+                    && let Some(shown) = self.shown.get(&reference(plugin.as_deref()))
                 {
-                    shown.lines.clear();
-                    shown.cleared = true;
+                    let key = reference(plugin.as_deref());
+                    let pane = self.panes.get_or_default(view.id);
+                    pane.reference = key;
+                    pane.cleared_at = Some(shown.last);
                 }
             }
             "log-disk" => {
@@ -357,6 +390,10 @@ impl Logs {
 
     pub fn keybindings_changed(&mut self) {
         self.keys = None;
+    }
+
+    pub fn views_changed(&mut self) {
+        self.panes.sync(ID);
     }
 
     fn shown_for(&self, view: &ViewInfo) -> Option<&Shown> {
