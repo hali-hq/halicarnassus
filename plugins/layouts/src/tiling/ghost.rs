@@ -1,6 +1,6 @@
-//! ⌘P's ghost: a pane of frosted glass the arrow keys move about, which Enter turns
-//! into a pane (or, for Pane: Move, puts the lifted pane back as; for Pane:
-//! Move to another workspace…, puts the pane carried in from there).
+//! ⌘P's ghost: an architectural preview the arrow keys move about, which Enter
+//! turns into a pane (or, for Pane: Move, puts the lifted pane back as; for
+//! Pane: Move to another workspace…, puts the pane carried in from there).
 
 use super::*;
 
@@ -79,11 +79,7 @@ impl Tiling {
             self.menu = None;
             self.stepped = None;
         }
-        Self::show_ghost(match reference {
-            "" => "New pane",
-            NEW_THREAD => "New thread in a new pane",
-            _ => "Open in a new pane",
-        });
+        Self::show_ghost();
     }
 
     /// Pane: Move: lift the pane commands act on (never the sidebar, which
@@ -92,7 +88,7 @@ impl Tiling {
     /// it shows and its history; Escape leaves everything as it was.
     pub fn move_pane(&mut self) {
         if self.lift() {
-            Self::show_ghost("Move pane");
+            Self::show_ghost();
         }
     }
 
@@ -113,22 +109,22 @@ impl Tiling {
         true
     }
 
-    /// Frost the ghost's glass, titled `title`, and give it the keyboard.
-    pub fn show_ghost(title: &str) {
-        // Frosted: the app behind it blurs, with what the keys do on top.
-        host::backdrop_blur(
-            GHOST_GLASS,
-            Some(&BackdropSpec {
-                radius: GHOST_RADIUS,
-                rim: Some(faded("accent", 0.7)),
-                // Drawn by the host above the blur, so it stays sharp.
-                title: Some(title.into()),
-                hints: [("← ↑ → ↓", "move it"), ("Enter", "put it here"), ("Esc", "cancel")]
-                    .map(|(keys, what)| (keys.to_owned(), what.to_owned()))
-                    .to_vec(),
-                ..Default::default()
-            }),
-        );
+    pub(super) fn ghost_title(&self) -> &'static str {
+        if self.incoming.is_some() {
+            "Move pane here"
+        } else if self.moving.is_some() {
+            "Move pane"
+        } else if self.ghost_shows == NEW_THREAD {
+            "New thread in a new pane"
+        } else if self.ghost_shows.is_empty() {
+            "New pane"
+        } else {
+            "Open in a new pane"
+        }
+    }
+
+    /// Give the ghost's hidden field the keyboard.
+    pub fn show_ghost() {
         host::set_input_text(GHOST_INPUT, "");
         // Now, not only on the timers: closing ⌘K (its ⌘Enter) hands the
         // keyboard back to where it was a frame or two later, unless
@@ -511,27 +507,131 @@ impl Tiling {
         self.confirm_close = None;
     }
 
-    /// ⌘P's ghost: a pane of frosted glass where the new pane would go. The
-    /// host blurs the app behind it and draws the key legend on top (see
-    /// `new_pane`); this draws the tint, which shows through the frost as a
-    /// hue, and a field nobody sees that takes the keys.
-    pub(super) fn ghost() -> El {
-        // Inset a little, so it floats over the panes rather than replacing them.
-        div().p(6.).child(
+    fn ghost_input() -> El {
+        div().size(0.).overflow_hidden().opacity(0.).child(
+            text_input(GHOST_INPUT, "")
+                .max_lines(1)
+                .intercept(&["up", "down", "left", "right", "enter", "escape"]),
+        )
+    }
+
+    /// Bottom-center floating HUD pill shared by New pane, Move pane, and Resize mode.
+    pub(super) fn hud_pill(glyph: &str, title: &str, hints: &[(&str, &str)]) -> El {
+        const PILL_ID: &str = "tile-hud-pill";
+        const PILL_RADIUS: f32 = 12.;
+        let wash = div().absolute().inset(0.).rounded(PILL_RADIUS).bg_gradient(
+            180.,
+            faded("accent", 0.09),
+            faded("accent", 0.),
+        );
+        let mut pill = div()
+            .id(PILL_ID)
+            .relative()
+            .flex_row()
+            .items_center()
+            .gap(12.)
+            .px(14.)
+            .py(8.)
+            .rounded(PILL_RADIUS)
+            .bg("surface-raised")
+            .border_1()
+            .border_color("border")
+            .shadow()
+            .child(wash)
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .child(icon(glyph).size(13.).text_color("accent"))
+                    .child(text(title.to_owned()).text_xs().semibold().text_color("text").nowrap()),
+            )
+            .child(div().w(1.).h(14.).bg("border-strong"));
+        for (keys, what) in hints {
+            let cap = div()
+                .flex_none()
+                .px(6.)
+                .py(2.)
+                .rounded(5.)
+                .bg("surface-hover")
+                .border_1()
+                .border_color("border-strong")
+                .text_xs()
+                .medium()
+                .text_color("text")
+                .nowrap()
+                .child((*keys).to_owned());
+            pill =
+                pill.child(
+                    div().flex_row().items_center().gap(5.).child(cap).child(
+                        text((*what).to_owned()).text_xs().text_color("text-muted").nowrap(),
+                    ),
+                );
+        }
+        div().absolute().bottom(18.).left(0.).right(0.).flex_row().justify_center().child(
+            div().relative().child(pill).child(div().halo(Halo {
+                target: PILL_ID.to_owned(),
+                color: faded("accent", 0.65),
+                reach: 0.,
+                radius: PILL_RADIUS,
+                clip: None,
+            })),
+        )
+    }
+
+    /// Steady bottom-center HUD pill for New pane and Move pane.
+    pub(super) fn ghost_hud_pill(title: &str, moving: bool) -> El {
+        let glyph = if moving { "layout" } else { "plus" };
+        Self::hud_pill(glyph, title, &[("← ↑ → ↓", "move"), ("↵", "place"), ("Esc", "cancel")])
+    }
+
+    /// ⌘P's ghost: a recessed illuminated cavity where the new pane would go,
+    /// matching the island geometry, plus a hidden field that takes the keys.
+    pub(super) fn ghost_new(title: &str) -> El {
+        let wash = div().absolute().inset(0.).rounded(ISLAND_RADIUS).bg_gradient(
+            180.,
+            faded("accent", 0.11),
+            faded("accent", 0.01),
+        );
+        let badge = div()
+            .size(34.)
+            .rounded(10.)
+            .bg(faded("accent", 0.12))
+            .border_1()
+            .border_color(faded("accent", 0.24))
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .child(icon("plus").size(16.).text_color("accent"));
+        div().size_full().p(ISLAND_GAP / 2.).child(
             div()
                 .id(GHOST_GLASS)
                 .relative()
                 .size_full()
-                .rounded(GHOST_RADIUS)
-                .bg(faded("accent", 0.16))
-                .child(
-                    div().size(0.).overflow_hidden().opacity(0.).child(
-                        text_input(GHOST_INPUT, "")
-                            .max_lines(1)
-                            .intercept(&["up", "down", "left", "right", "enter", "escape"]),
-                    ),
-                ),
+                .rounded(ISLAND_RADIUS)
+                .bg(faded("app-bg", 0.45))
+                .border_1()
+                .border_color("border")
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(8.)
+                .child(wash)
+                .child(badge)
+                .child(text(title.to_owned()).text_sm().semibold().text_color("text"))
+                .child(text("Use arrow keys to position").text_xs().text_color("text-faint"))
+                .child(Self::ghost_input()),
         )
+    }
+
+    /// Subtle top-down highlight over a lifted moving pane, plus the hidden key field.
+    pub(super) fn ghost_move_overlay() -> El {
+        div()
+            .absolute()
+            .inset(0.)
+            .rounded(ISLAND_RADIUS)
+            .bg_gradient(180., faded("accent", 0.14), faded("accent", 0.))
+            .child(Self::ghost_input())
     }
 }
 
@@ -542,7 +642,5 @@ pub(super) const NEW_THREAD: &str = "thread:new";
 /// The field that takes the keys while ⌘P's ghost is about.
 pub const GHOST_INPUT: &str = "tile-ghost";
 
-/// The ghost's glass: the host blurs what's behind it.
+/// The ghost's slot id: targeted by the directional focus rim.
 pub(super) const GHOST_GLASS: &str = "tile-ghost-glass";
-
-pub(super) const GHOST_RADIUS: f32 = 14.;

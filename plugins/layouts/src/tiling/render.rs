@@ -194,17 +194,29 @@ impl Tiling {
                 .map(|(id, [x0, _, x1, _])| (id, (x1 - x0) * width))
                 .collect();
         }
-        // The focused pane glows: not while panes move about (a drag, or
-        // choosing where a pane goes).
-        if cx.panes > 1 && cx.ghost.is_none() && cx.dragging.is_none() {
+        // The directional focus rim tracks the ghost slot (new pane), the
+        // lifted moving pane, or the dragged preview slot; otherwise the
+        // focused pane when there are multiple.
+        if let Some(ghost_id) = cx.ghost {
+            let new_slot =
+                self.moving.is_none() && self.incoming.is_none() && cx.dragging.is_none();
+            cx.glow = Some(if new_slot {
+                GHOST_GLASS.to_owned()
+            } else {
+                island_id(cx.workspace, ghost_id)
+            });
+        } else if cx.panes > 1 && cx.dragging.is_none() {
             cx.glow = Some(island_id(cx.workspace, cx.focused));
         }
         // Resize mode: not over the ghost's preview, whose splits aren't `root`'s.
-        let resizing = if chosen.is_none() && cx.dragging.is_none() {
-            self.resize_overlay(width)
-        } else {
-            None
-        };
+        let resizing =
+            if chosen.is_none() && cx.dragging.is_none() { self.resize_overlay() } else { None };
+        let ghost_hud = chosen.is_some().then(|| {
+            Self::ghost_hud_pill(
+                self.ghost_title(),
+                self.moving.is_some() || self.incoming.is_some(),
+            )
+        });
         // Half the gap around the layout, and half around each pane. The
         // directional focus rim goes after the panes so it paints cleanly over
         // the focused island's perimeter.
@@ -214,6 +226,7 @@ impl Tiling {
             .p(ISLAND_GAP / 2.)
             .child(self.tile(tree, titlebar, true, &cx))
             .when_some(cx.glow.as_ref(), |d, at| d.child(focus_rim(at)))
+            .when_some(ghost_hud, |d, hud| d.child(hud))
             .when_some(resizing, |d, overlay| d.child(overlay))
             .when_some(zones, |d, zones| {
                 d.child(div().absolute().inset(0.).p(ISLAND_GAP / 2.).child(zones))
@@ -243,11 +256,12 @@ impl Tiling {
         let id = pane.id;
         let ghost = cx.ghost == Some(id);
         if ghost && self.moving.is_none() && self.incoming.is_none() && cx.dragging.is_none() {
-            // The new pane: only the ghost until Enter.
-            return Self::ghost().size_full();
+            // The new pane: recessed illuminated cavity until Enter.
+            return Self::ghost_new(self.ghost_title()).size_full();
         }
+        let lifted = ghost && cx.dragging.is_none();
         let sidebarish = pane.show == SIDEBAR;
-        let lit = cx.panes > 1 && cx.focused == id;
+        let lit = cx.panes > 1 && cx.focused == id && cx.ghost.is_none();
         let frame = Color::from("border");
         let el = div()
             .id(island_id(cx.workspace, id))
@@ -257,7 +271,8 @@ impl Tiling {
             .rounded(ISLAND_RADIUS)
             .border_1()
             .border_color(frame.clone())
-            .overflow_hidden()
+            .when(lifted, |d| d.shadow())
+            .when(!lifted, |d| d.overflow_hidden())
             .when(sidebarish, |d| d.bg("sidebar-bg"))
             // Painted behind the header: it comes before the header and body,
             // so those carry their own ids — otherwise focusing the pane on
@@ -300,10 +315,13 @@ impl Tiling {
                 ))
             })
             // The pane being moved (or carried in, or dragged), in its new
-            // place under the glass.
+            // place with the directional highlight wash.
             .when(ghost, |d| {
-                let glass = if cx.dragging.is_some() { Self::drag_glass() } else { Self::ghost() };
-                d.child(div().absolute().inset(0.).child(glass.size_full()))
+                if cx.dragging.is_some() {
+                    d.child(Self::drag_glass())
+                } else {
+                    d.child(Self::ghost_move_overlay())
+                }
             })
             .when_some(cx.numbered.iter().position(|p| *p == id), |d, n| {
                 d.child(number_badge(n, cx.focused == id))
@@ -312,7 +330,7 @@ impl Tiling {
         div()
             .id(format!("{GLIDE_PREFIX}{}-{id}", cx.workspace))
             .size_full()
-            .p(ISLAND_GAP / 2.)
+            .p(if lifted { ISLAND_GAP / 2. + 6. } else { ISLAND_GAP / 2. })
             .child(el)
     }
 
@@ -680,6 +698,22 @@ impl Tiling {
 
     pub(super) fn tools(&self, pane: &Pane, cx: &Ctx) -> El {
         let id = pane.id;
+        // While this pane is lifted in Move pane, show a clean "Moving" pill in
+        // place of the header action buttons.
+        if cx.ghost == Some(id) && cx.dragging.is_none() {
+            return div()
+                .flex_none()
+                .px(8.)
+                .py(2.)
+                .rounded_full()
+                .bg(faded("accent", 0.14))
+                .border_1()
+                .border_color(faded("accent", 0.35))
+                .text_xs()
+                .medium()
+                .text_color("accent")
+                .child("Moving");
+        }
         // Fixed panels (the sidebar…) are often narrow and rarely split: their
         // split buttons are in the menu their title opens, so the header fits.
         let splits = !pane.is_fixed() && !cx.cramped(id);

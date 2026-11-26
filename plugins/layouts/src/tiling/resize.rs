@@ -424,7 +424,7 @@ impl Tiling {
     /// What's drawn over the panes in resize mode: the selection lit, a
     /// legend of the keys, and the field that takes them. `width`: the
     /// layout's, to centre the legend (0 if unknown).
-    pub(super) fn resize_overlay(&self, width: f32) -> Option<El> {
+    pub(super) fn resize_overlay(&self) -> Option<El> {
         let resize = self.resize.as_ref()?;
         let lines = self.root.lines();
         let lit: Vec<&Line> =
@@ -490,7 +490,7 @@ impl Tiling {
             .overflow_hidden()
             .opacity(0.)
             .child(text_input(RESIZE_INPUT, "").max_lines(1).intercept(&RESIZE_KEYS));
-        Some(layer.child(legend(hints, (width - 2. * inset).max(0.))).child(field))
+        Some(layer.child(Self::hud_pill("columns", "Resize", hints)).child(field))
     }
 }
 
@@ -514,39 +514,5 @@ fn placed(r: [f32; 4], el: El) -> El {
             .flex_row()
             .child(div().h_full().w_frac(r[0]).flex_none())
             .child(div().h_full().w_frac(r[2] - r[0]).flex_none().relative().child(el)),
-    )
-}
-
-/// The keys and what they do, in a pill at the bottom centre.
-fn legend(hints: &[(&str, &str)], width: f32) -> El {
-    // Plugins can't size to content and centre at once: estimate.
-    let chars: usize = hints.iter().map(|(k, w)| k.chars().count() + w.chars().count() + 3).sum();
-    #[allow(clippy::cast_precision_loss, reason = "a short label")]
-    let w = (chars as f32 * 6.6 + 40.).min(width);
-    let row = hints.iter().fold(
-        div().w_full().flex_row().justify_center().gap(12.),
-        |row, (keys, what)| {
-            row.child(
-                div()
-                    .flex_row()
-                    .gap(5.)
-                    .child(text(*keys).medium().text_color("text"))
-                    .child(text(*what).text_color("text-muted")),
-            )
-        },
-    );
-    div().absolute().bottom(16.).left(((width - w) / 2.).max(0.)).w(w).child(
-        div()
-            .w_full()
-            .px(14.)
-            .py(7.)
-            .rounded_full()
-            .bg("surface-raised")
-            .border_1()
-            .border_color("border-strong")
-            .shadow()
-            .text_sm()
-            .nowrap()
-            .child(row),
     )
 }
