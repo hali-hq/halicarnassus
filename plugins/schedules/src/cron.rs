@@ -6,7 +6,11 @@
 //! in seconds (`host::utc_offset`). The host only tells the offset in force
 //! now, so a daily 9:00 asked for across a daylight-saving change is an hour
 //! off until the change has happened. The scheduler asks again each time it
-//! wakes (at most every few minutes), which puts it right.
+//! wakes (at most every few minutes), which puts it right. Around a change
+//! a time can still come up twice or not at all, unlike Vixie cron: a job in
+//! the hour that repeats when clocks go back (`30 1 * * *`) runs twice that
+//! night, and one in the hour skipped when they go forward is logged missed
+//! and runs late.
 
 /// A parsed cron expression: which minutes, hours, days of the month,
 /// months and weekdays match, as bit sets.
@@ -224,7 +228,20 @@ pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 /// - `daily 9:00`, `every day at 9:00`
 /// - `weekdays 9:00`, `weekends 10:30`
 /// - `mon 9:00`, `mon,wed,fri 18:30`, `monday 7:15`
+///
+/// An expression that never comes up (`0 0 30 feb *`) is refused, so a
+/// schedule can't be saved that silently never runs.
 pub fn parse_when(text: &str) -> Result<Cron, String> {
+    let cron = read_when(text)?;
+    // Any date comes up within the years `next_after` searches (29 February
+    // included), so from any start will do.
+    if cron.next_after(0, 0).is_none() {
+        return Err(format!("\"{}\" never comes up.", text.trim()));
+    }
+    Ok(cron)
+}
+
+fn read_when(text: &str) -> Result<Cron, String> {
     let lower = text.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return Err(
@@ -259,24 +276,33 @@ pub fn parse_when(text: &str) -> Result<Cron, String> {
     ))
 }
 
-/// `every 15m`, `every 15 minutes`, `every 2h`.
+/// `every 15m`, `every 15 minutes`, `every 2h`. Only steps that divide the
+/// hour (or day) evenly: cron restarts the count at each hour, so `every 7m`
+/// would run at :56 and again at :00.
 fn every(amount: &str, unit: Option<&str>) -> Result<Cron, String> {
     let (digits, suffix) =
         amount.split_at(amount.find(|c: char| !c.is_ascii_digit()).unwrap_or(amount.len()));
+    // The message says what was typed; the parse error would add nothing.
     let n: u32 = digits.parse().map_err(|_| format!("\"{amount}\" isn't a number."))?;
     let unit = if suffix.is_empty() { unit.unwrap_or("") } else { suffix };
     match unit {
         "m" | "min" | "mins" | "minute" | "minutes" => match n {
             1 => Cron::parse("* * * * *"),
-            2..=59 => Cron::parse(&format!("*/{n} * * * *")),
             60 => Cron::parse("0 * * * *"),
-            _ => Err("Every so many minutes: 1 to 60. For longer, use hours.".into()),
+            n if n < 60 && 60 % n == 0 => Cron::parse(&format!("*/{n} * * * *")),
+            _ => {
+                Err("Every so many minutes: one of 1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30 or 60, so \
+                      the gaps stay even. For others, write a cron expression."
+                    .into())
+            }
         },
         "h" | "hr" | "hrs" | "hour" | "hours" => match n {
             1 => Cron::parse("0 * * * *"),
-            2..=23 => Cron::parse(&format!("0 */{n} * * *")),
             24 => Cron::parse("0 0 * * *"),
-            _ => Err("Every so many hours: 1 to 24. For longer, use \"daily\" or cron.".into()),
+            n if n < 24 && 24 % n == 0 => Cron::parse(&format!("0 */{n} * * *")),
+            _ => Err("Every so many hours: one of 1, 2, 3, 4, 6, 8, 12 or 24, so the gaps stay \
+                      even. For others, write a cron expression."
+                .into()),
         },
         _ => {
             Err(format!("Every {n} what? Say minutes (\"every {n}m\") or hours (\"every {n}h\")."))
@@ -324,11 +350,8 @@ pub fn label(at: u64, now: u64, offset: i32) -> String {
         _ => {
             let (year, month, dom) = civil_from_days(day);
             let (now_year, ..) = civil_from_days(now_day);
-            let name = WEEKDAYS[weekday_of(day) as usize];
-            let mut name = name.to_owned();
-            name[..1].make_ascii_uppercase();
-            let mut mon = MONTHS[(month - 1) as usize].to_owned();
-            mon[..1].make_ascii_uppercase();
+            let name = capitalized(WEEKDAYS[weekday_of(day) as usize]);
+            let mon = capitalized(MONTHS[(month - 1) as usize]);
             if year == now_year {
                 format!("{name} {dom} {mon} {clock}")
             } else {
@@ -336,6 +359,12 @@ pub fn label(at: u64, now: u64, offset: i32) -> String {
             }
         }
     }
+}
+
+/// "mon" → "Mon".
+fn capitalized(word: &str) -> String {
+    let mut chars = word.chars();
+    chars.next().map(|c| c.to_ascii_uppercase()).into_iter().chain(chars).collect()
 }
 
 /// A date the user typed, `YYYY-MM-DD`, as the end of that day in local
@@ -440,6 +469,14 @@ mod tests {
         same("monday 7:15", "15 7 * * 1");
         same("30 9 * * 1-5", "30 9 * * mon-fri");
         assert!(parse_when("every 90m").is_err());
+        // Uneven steps: cron would restart them each hour (or day).
+        assert!(parse_when("every 7m").is_err());
+        assert!(parse_when("every 5h").is_err());
+        same("every 20m", "*/20 * * * *");
+        same("every 8h", "0 */8 * * *");
+        // Never comes up.
+        assert!(parse_when("0 0 30 feb *").is_err());
+        same("0 0 29 feb *", "0 0 29 2 *");
         assert!(parse_when("daily 25:00").is_err());
         assert!(parse_when("whenever").is_err());
         assert!(parse_when("").is_err());

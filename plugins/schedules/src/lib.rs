@@ -47,8 +47,11 @@ const LATE_SECS: u64 = 120;
 /// How soon to look again for threads just started (they exist once the
 /// call that started them returns).
 const FOLLOW_UP_MS: u32 = 50;
-/// Follow-ups tried before a thread that never appeared is given up on.
-const FOLLOW_UP_TRIES: u32 = 100;
+/// How long to wait for a thread just started to appear before giving up.
+const APPEAR_SECS: u64 = 60;
+/// A run whose thread sits idle this long without a turn ending never
+/// started (its agent failed to spawn, its message is stuck): it failed.
+const START_SECS: u64 = 600;
 /// What a run's final reply starts with when the user should look.
 const ALERT: &str = "ALERT";
 /// The longest note kept for a run.
@@ -63,19 +66,43 @@ pub struct Schedules {
     /// The pending wake's token (timers outlive reloads; an older one is
     /// ignored).
     wake: Option<String>,
-    /// The pending follow-up's token, and how many have run in a row.
+    /// The pending follow-up's token.
     follow_up: Option<String>,
-    follow_up_tries: u32,
-    /// Runs waiting for their schedule's header thread to appear:
-    /// (schedule id, by hand).
-    waiting: Vec<(String, bool)>,
-    /// Header threads started and not seen yet.
-    fresh_headers: Vec<String>,
-    /// Run threads to move into a new worktree once they exist, with the
-    /// prompt to send them.
-    to_move: Vec<(String, String)>,
+    /// What waits for a thread to appear (carried over a hot reload).
+    pending: Pending,
     ui: ui::Ui,
 }
+
+/// What waits for a thread just started to appear: they exist once the call
+/// that started them returns.
+#[derive(Default)]
+struct Pending {
+    /// Runs waiting for their schedule's header thread.
+    waiting: Vec<Waiting>,
+    /// Header threads started and not seen yet.
+    fresh_headers: Vec<String>,
+    /// Run threads to move into a new worktree once they exist.
+    to_move: Vec<ToMove>,
+}
+persist!(Pending { waiting, fresh_headers, to_move });
+
+#[derive(Clone, Default)]
+struct Waiting {
+    schedule: String,
+    by_hand: bool,
+    /// When it started waiting (unix seconds): given up after [`APPEAR_SECS`].
+    since: u64,
+}
+persist!(Waiting { schedule, by_hand, since });
+
+#[derive(Clone, Default)]
+struct ToMove {
+    thread: String,
+    /// Sent once it's moved.
+    prompt: String,
+    since: u64,
+}
+persist!(ToMove { thread, prompt, since });
 
 impl Plugin for Schedules {
     fn manifest(&self) -> Manifest {
@@ -96,7 +123,9 @@ impl Plugin for Schedules {
         m.build()
     }
 
-    fn init(&mut self, _previous: Option<String>) {
+    fn init(&mut self, previous: Option<String>) {
+        // A hot reload mid-start: carry on with it.
+        self.pending = util::restore(previous).unwrap_or_default();
         interests::subscribe(&[
             // Run threads finishing, asking, going away. Not what's said in
             // them: that's read once, when a run ends.
@@ -112,6 +141,11 @@ impl Plugin for Schedules {
         // restart) are settled now.
         self.settle_all();
         self.tick();
+        self.follow_ups();
+    }
+
+    fn save_state(&self) -> Option<String> {
+        util::save(&self.pending)
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -129,13 +163,12 @@ impl Plugin for Schedules {
             }
             UiEvent::Timer(token) if self.follow_up.as_deref() == Some(token.as_str()) => {
                 self.follow_up = None;
-                self.follow_up_tries += 1;
                 self.follow_ups();
             }
             UiEvent::Command(command) => match command.as_str() {
-                "open" => self.open_pane(),
+                "open" => open_pane(),
                 "new" => {
-                    self.open_pane();
+                    open_pane();
                     ui::start_new(self);
                 }
                 "pause-all" => self.set_paused(!self.paused),
@@ -161,11 +194,11 @@ impl Plugin for Schedules {
     }
 }
 
-impl Schedules {
-    fn open_pane(&self) {
-        host::open(&Ref::panel(format!("{ID}/{PANE}")).to_string(), Placement::Auto);
-    }
+fn open_pane() {
+    host::open(&Ref::panel(format!("{ID}/{PANE}")).to_string(), Placement::Auto);
+}
 
+impl Schedules {
     fn save(&self) {
         store::save_schedules(&self.list);
     }
@@ -229,6 +262,11 @@ impl Schedules {
     fn tick(&mut self) {
         let now = host::now();
         let offset = host::utc_offset();
+        // A run that never got going is given up on here too, not only when
+        // its schedule next comes due.
+        if self.runs.iter().any(|r| r.status.active()) {
+            self.settle_all();
+        }
         let mut changed = false;
         for ix in 0..self.list.len() {
             let s = &self.list[ix];
@@ -324,7 +362,7 @@ impl Schedules {
     fn start_run(&mut self, ix: usize, by_hand: bool) {
         let now = host::now();
         let id = self.list[ix].id.clone();
-        let starting = self.waiting.iter().any(|(s, _)| *s == id);
+        let starting = self.pending.waiting.iter().any(|w| w.schedule == id);
         let busy = self.busy_run(&id);
         if starting || busy.is_some() {
             let note = match busy.map(|ix| self.runs[ix].status) {
@@ -347,11 +385,12 @@ impl Schedules {
         let header = s
             .header
             .clone()
-            .filter(|h| host::thread(h).is_some() || self.fresh_headers.contains(h));
+            .filter(|h| host::thread(h).is_some() || self.pending.fresh_headers.contains(h));
+        let waiting = Waiting { schedule: id.clone(), by_hand, since: now };
         let header = match header {
             Some(h) if host::thread(&h).is_some() => h,
             Some(_) => {
-                self.waiting.push((id, by_hand));
+                self.pending.waiting.push(waiting);
                 self.arm_follow_up();
                 return;
             }
@@ -365,8 +404,8 @@ impl Schedules {
                 match host::start_thread_with(&s.cwd, "", &options) {
                     Ok(h) => {
                         self.list[ix].header = Some(h.clone());
-                        self.fresh_headers.push(h);
-                        self.waiting.push((id, by_hand));
+                        self.pending.fresh_headers.push(h);
+                        self.pending.waiting.push(waiting);
                         self.arm_follow_up();
                     }
                     Err(err) => self.failed_to_start(&id, by_hand, &err),
@@ -395,7 +434,12 @@ impl Schedules {
         match host::start_thread_with(&s.cwd, first, &options) {
             Ok(thread) => {
                 if s.worktree {
-                    self.to_move.push((thread.clone(), s.prompt.clone()));
+                    let prompt = s.prompt.clone();
+                    self.pending.to_move.push(ToMove {
+                        thread: thread.clone(),
+                        prompt,
+                        since: now,
+                    });
                     self.arm_follow_up();
                 }
                 self.runs.push(Run {
@@ -448,48 +492,50 @@ impl Schedules {
     /// Carry on with what waited for a thread to exist: runs waiting for
     /// their header, run threads to move into a worktree.
     fn follow_ups(&mut self) {
-        if self.waiting.is_empty() && self.to_move.is_empty() {
-            self.follow_up_tries = 0;
+        if self.pending.waiting.is_empty() && self.pending.to_move.is_empty() {
             return;
         }
-        self.fresh_headers.retain(|h| host::thread(h).is_none());
-        let give_up = self.follow_up_tries >= FOLLOW_UP_TRIES;
-        for (thread, prompt) in std::mem::take(&mut self.to_move) {
-            if host::thread(&thread).is_none() {
-                if give_up {
-                    self.run_failed(&thread, "Its thread never appeared");
+        let now = host::now();
+        let gave_up = |since: u64| now.saturating_sub(since) > APPEAR_SECS;
+        self.pending.fresh_headers.retain(|h| host::thread(h).is_none());
+        for item in std::mem::take(&mut self.pending.to_move) {
+            if host::thread(&item.thread).is_none() {
+                if gave_up(item.since) {
+                    self.run_failed(&item.thread, "Its thread never appeared", true);
                 } else {
-                    self.to_move.push((thread, prompt));
+                    self.pending.to_move.push(item);
                 }
                 continue;
             }
-            match host::move_to_new_worktree(&thread, &prompt) {
-                Ok(_) => host::send(&thread, &prompt, &[]),
-                Err(err) => self.run_failed(&thread, &format!("Couldn't make its worktree: {err}")),
+            match host::move_to_new_worktree(&item.thread, &item.prompt) {
+                Ok(_) => host::send(&item.thread, &item.prompt, &[]),
+                Err(err) => self.run_failed(
+                    &item.thread,
+                    &format!("Couldn't make its worktree: {err}"),
+                    true,
+                ),
             }
         }
-        for (schedule, by_hand) in std::mem::take(&mut self.waiting) {
-            let Some(ix) = self.index(&schedule) else { continue };
+        for item in std::mem::take(&mut self.pending.waiting) {
+            let Some(ix) = self.index(&item.schedule) else { continue };
             let header = self.list[ix].header.clone().unwrap_or_default();
             if host::thread(&header).is_some() {
-                self.start_run(ix, by_hand);
-            } else if give_up {
-                self.fresh_headers.retain(|h| *h != header);
+                self.start_run(ix, item.by_hand);
+            } else if gave_up(item.since) {
+                self.pending.fresh_headers.retain(|h| *h != header);
                 self.list[ix].header = None;
                 self.failed_to_start(
-                    &schedule,
-                    by_hand,
+                    &item.schedule,
+                    item.by_hand,
                     "Its thread in the sidebar never appeared",
                 );
             } else {
-                self.waiting.push((schedule, by_hand));
+                self.pending.waiting.push(item);
             }
         }
         self.save();
         self.save_runs();
-        if self.waiting.is_empty() && self.to_move.is_empty() {
-            self.follow_up_tries = 0;
-        } else {
+        if !self.pending.waiting.is_empty() || !self.pending.to_move.is_empty() {
             self.arm_follow_up();
         }
     }
@@ -508,26 +554,27 @@ impl Schedules {
         self.runs[ix].status.active().then_some(ix)
     }
 
-    /// Bring an active run up to date with its thread: ended, gone, waiting.
+    /// Bring an active run up to date with its thread: ended, gone, waiting,
+    /// or never started.
     fn settle(&mut self, ix: usize) {
         let Some(thread) = self.runs[ix].thread.clone() else { return };
         let Some(info) = host::thread(&thread) else {
-            self.runs[ix].status = Status::Failed;
-            self.runs[ix].note = "Its thread went away while it ran".into();
-            self.runs[ix].ended = Some(host::now());
+            self.run_failed(&thread, "Its thread went away while it ran", false);
             return;
         };
-        let pending = self.to_move.iter().any(|(t, _)| *t == thread);
-        if info.status == ThreadStatus::Idle
-            && !info.needs_input
-            && info.outbox.is_empty()
-            && !pending
-        {
-            if outcome(&thread).is_some() {
-                self.finish(ix);
-            }
-        } else if info.needs_input {
+        if info.needs_input {
             self.runs[ix].status = Status::NeedsInput;
+            return;
+        }
+        if info.status != ThreadStatus::Idle {
+            return;
+        }
+        let moving = self.pending.to_move.iter().any(|m| m.thread == thread);
+        if !moving && info.outbox.is_empty() && has_turn_end(&thread) {
+            self.finish(ix);
+        } else if host::now().saturating_sub(self.runs[ix].at) > START_SECS {
+            // Idle with nothing to show for it: it never got going.
+            self.run_failed(&thread, "Its turn never started", true);
         }
     }
 
@@ -575,40 +622,48 @@ impl Schedules {
         if let Some(ix) = self.run_of(thread)
             && self.runs[ix].status.active()
         {
-            self.run_failed(thread, "Its thread went away while it ran");
+            // The user archived or deleted it: no need to tell them.
+            self.run_failed(thread, "Its thread went away while it ran", false);
             self.save_runs();
             return;
         }
         // A header archived or deleted: the next run starts a new one.
+        let mut changed = false;
         for s in &mut self.list {
             if s.header.as_deref() == Some(thread) {
                 s.header = None;
+                changed = true;
             }
         }
-        self.save();
+        if changed {
+            self.save();
+        }
     }
 
-    fn run_failed(&mut self, thread: &str, why: &str) {
+    /// Mark the run in `thread` failed, with a toast if `tell`.
+    fn run_failed(&mut self, thread: &str, why: &str, tell: bool) {
         let Some(ix) = self.run_of(thread) else { return };
         let run = &mut self.runs[ix];
         run.status = Status::Failed;
         run.note = clip(why);
         run.ended = Some(host::now());
-        let name = self.schedule_name(&self.runs[ix].schedule);
-        toast(
-            &format!("schedules:{thread}"),
-            NotificationLevel::Error,
-            &format!("“{name}” failed"),
-            why,
-            Some(thread),
-        );
+        if tell {
+            let name = self.schedule_name(&self.runs[ix].schedule);
+            toast(
+                &format!("schedules:{thread}"),
+                NotificationLevel::Error,
+                &format!("“{name}” failed"),
+                why,
+                Some(thread),
+            );
+        }
     }
 
     /// A run's turn ended: read how it went, tell the user if they should
     /// look, and archive old runs.
     fn finish(&mut self, ix: usize) {
         let Some(thread) = self.runs[ix].thread.clone() else { return };
-        let (status, note) = outcome(&thread).unwrap_or((Status::Ok, String::new()));
+        let (status, note) = outcome(&thread);
         let run = &mut self.runs[ix];
         run.status = status;
         run.note = note.clone();
@@ -782,41 +837,63 @@ fn new_id(list: &[Schedule]) -> String {
     }
 }
 
-/// How a run's finished turn went: from its last turn end and reply. None
-/// while no turn has ended.
-fn outcome(thread: &str) -> Option<(Status, String)> {
-    let mut turn_end = None;
-    let mut reply = None;
+/// What the run's last turn left: its turn end, its reply and its last
+/// error notice, back to the message that started it.
+#[derive(Default)]
+struct LastTurn {
+    end: Option<TurnEnd>,
+    reply: Option<String>,
+    error: Option<String>,
+}
+
+fn last_turn(thread: &str) -> LastTurn {
+    let mut last = LastTurn::default();
     for key in host::thread_items(thread).iter().rev() {
         match host::thread_item(thread, key.id) {
-            Some(Item::TurnEnd(end)) if turn_end.is_none() => turn_end = Some(end),
-            Some(Item::Assistant((text, _))) if reply.is_none() && !text.trim().is_empty() => {
-                reply = Some(text);
+            Some(Item::TurnEnd(end)) if last.end.is_none() => last.end = Some(end),
+            Some(Item::Assistant((text, _))) if last.reply.is_none() && !text.trim().is_empty() => {
+                last.reply = Some(text);
             }
-            // The run's own message: nothing before it is this run's.
-            Some(Item::User(_)) if turn_end.is_some() => break,
+            Some(Item::Notice((text, true))) if last.error.is_none() => last.error = Some(text),
+            // The message that started the turn: nothing before it is this run's.
+            Some(Item::User(_)) => break,
             _ => {}
         }
-        if turn_end.is_some() && reply.is_some() {
-            break;
-        }
     }
-    let end = turn_end?;
+    last
+}
+
+fn has_turn_end(thread: &str) -> bool {
+    last_turn(thread).end.is_some()
+}
+
+/// How a run's finished turn went.
+fn outcome(thread: &str) -> (Status, String) {
+    let last = last_turn(thread);
+    let Some(end) = last.end else {
+        // The agent stopped without a result (it crashed, or was stopped).
+        let why = last.error.unwrap_or_else(|| "It ended without a result".into());
+        return (Status::Failed, clip(&why));
+    };
     if end.is_error {
-        let why =
-            end.message.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| end.subtype.clone());
-        return Some((Status::Failed, clip(&why)));
+        let why = end.message.filter(|m| !m.trim().is_empty()).unwrap_or(end.subtype);
+        return (Status::Failed, clip(&why));
     }
-    let reply = reply.unwrap_or_default();
+    judge_reply(&last.reply.unwrap_or_default())
+}
+
+/// A reply's status and note: flagged when its first line starts with
+/// `ALERT` (however it's dressed: `ALERT:`, `**ALERT:**`, `ALERT -`).
+fn judge_reply(reply: &str) -> (Status, String) {
     let first = reply.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
-    // `ALERT:`, `**ALERT:**`, `ALERT -`: however it's dressed.
     let bare = first.trim_start_matches(['*', '_', '#', ' ']);
-    if bare.len() >= ALERT.len() && bare[..ALERT.len()].eq_ignore_ascii_case(ALERT) {
+    // `get`, not slicing: the reply may start with any character.
+    if bare.get(..ALERT.len()).is_some_and(|p| p.eq_ignore_ascii_case(ALERT)) {
+        // The prefix matched, so it's ASCII and the cut is on a boundary.
         let rest = bare[ALERT.len()..].trim_start_matches(['*', '_', ':', '-', ' ']);
-        let rest = rest.trim_end_matches(['*', '_']);
-        return Some((Status::Flagged, clip(rest)));
+        return (Status::Flagged, clip(rest.trim_end_matches(['*', '_'])));
     }
-    Some((Status::Ok, clip(first.trim_matches(['*', '_', '#', ' ']))))
+    (Status::Ok, clip(first.trim_matches(['*', '_', '#', ' '])))
 }
 
 /// At most [`NOTE_CHARS`], on one line.
@@ -831,7 +908,7 @@ fn clip(text: &str) -> String {
 }
 
 fn toast(key: &str, level: NotificationLevel, title: &str, body: &str, thread: Option<&str>) {
-    let _ = host::notify(&NotificationSpec {
+    let shown = host::notify(&NotificationSpec {
         key: key.to_owned(),
         kind: "schedule".into(),
         level,
@@ -840,6 +917,10 @@ fn toast(key: &str, level: NotificationLevel, title: &str, body: &str, thread: O
         open: thread.map(|t| Ref::thread(t).to_string()),
         ..Default::default()
     });
+    // Too many lately: the run's status in the pane still says it.
+    if let Err(err) = shown {
+        host::log(&format!("couldn't show “{title}”: {err}"));
+    }
 }
 
 /// The system prompt a run gets on top of the usual one.
@@ -875,6 +956,21 @@ export_plugin!(Schedules);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn judges_replies() {
+        let judged = |r: &str| judge_reply(r);
+        assert_eq!(judged("All green.\nDetails…"), (Status::Ok, "All green.".into()));
+        assert_eq!(judged("ALERT: disk full"), (Status::Flagged, "disk full".into()));
+        assert_eq!(judged("**ALERT:** CI red**"), (Status::Flagged, "CI red".into()));
+        assert_eq!(judged("alert - look"), (Status::Flagged, "look".into()));
+        assert_eq!(judged(""), (Status::Ok, String::new()));
+        // Starting with any character, ASCII or not, doesn't panic.
+        assert_eq!(judged("⚠️ x").0, Status::Ok);
+        assert_eq!(judged("日本語の返事").0, Status::Ok);
+        assert_eq!(judged("éééé").0, Status::Ok);
+        assert_eq!(judged("ALER").0, Status::Ok);
+    }
 
     #[test]
     fn clips_notes() {

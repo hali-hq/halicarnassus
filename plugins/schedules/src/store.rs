@@ -106,6 +106,28 @@ impl Mode {
         }
     }
 
+    pub fn of(mode: PermissionMode) -> Mode {
+        match mode {
+            PermissionMode::Auto => Mode::Auto,
+            PermissionMode::AcceptEdits => Mode::AcceptEdits,
+            PermissionMode::FullAccess => Mode::FullAccess,
+            PermissionMode::Plan => Mode::Plan,
+            PermissionMode::Ask => Mode::Ask,
+        }
+    }
+
+    /// How much a run may do without asking, for comparing modes: plan (read
+    /// only) < ask < accept edits < auto < full access.
+    pub fn looseness(self) -> u8 {
+        match self {
+            Mode::Plan => 0,
+            Mode::Ask => 1,
+            Mode::AcceptEdits => 2,
+            Mode::Auto => 3,
+            Mode::FullAccess => 4,
+        }
+    }
+
     /// As people (and `hal call`) name it.
     pub fn name(self) -> &'static str {
         match self {

@@ -370,7 +370,6 @@ fn act(p: &mut Schedules, action: &str) {
         p.ui.confirm_delete = None;
     }
     match name {
-        "select" => {}
         "edit" => {
             let draft = Draft::of(&p.list[ix]);
             open_draft(p, draft);
@@ -397,6 +396,7 @@ fn act(p: &mut Schedules, action: &str) {
                 host::open(&Ref::thread(thread).to_string(), Placement::Auto);
             }
         }
+        // "select": selected above.
         _ => {}
     }
 }
