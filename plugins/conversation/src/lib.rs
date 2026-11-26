@@ -2655,6 +2655,8 @@ impl Conversation {
         }
         // The drawer: its button and the sections' summaries.
         let controls = div()
+            // Status badges before this can appear or disappear mid-click.
+            .id("header-controls")
             .relative()
             .flex_none()
             .child(drawer::header_controls(&info.id, drawer_open.is_some(), line, summaries))
