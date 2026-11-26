@@ -209,11 +209,12 @@ sending, through the tool and the CLI alike; `hal(call tasks done)` covers one p
 
 - `hal thread …` starts and talks to other threads in the app, which the user sees in
   the sidebar: `hal thread new [--cwd DIR] [--model M] [--mode auto|ask|edits|plan|full]
-  [--wait] <prompt…>` starts one in the background and prints its id. It nests under your thread
+  [--wait] <prompt…>` opens a new tab in your thread's pane and prints its id.
+  Use `--background` to start it only in the sidebar. It nests under your thread
   (`--parent none` doesn't) and always keeps your thread's deny and ask rules. Set it up with `--title`,
   `--instructions TEXT` or `--instructions-file PATH` (added to its system prompt), and
   `--deny`/`--allow`/`--ask RULE` (repeatable, e.g. `--deny 'Bash(git push:*)'`, `--deny 'hal(thread send)'`).
-  `--workspace <n|name|new>` or `--pane <pane-id>` also shows it there in a new tab, without
+  `--workspace <n|name|new>` or `--pane <pane-id>` places its tab there, without
   moving the user (e.g. workers in a workspace of their own: `--workspace new` for the first,
   then the number it printed). `hal thread send <id>
   [--queue] <text…>` sends a message (while it works, the message steers: the agent reads it at its

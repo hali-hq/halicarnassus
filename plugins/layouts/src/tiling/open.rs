@@ -369,8 +369,7 @@ impl Tiling {
         {
             return (How::Replace, Some(page));
         }
-        let beside = self.showing(near).or_else(|| self.hidden_tab_showing(near).map(|(id, _)| id));
-        (How::Beside, beside)
+        (How::Beside, self.pane_of_tab(near))
     }
 
     /// [`Tiling::put`], leaving the pane it lands in focused.

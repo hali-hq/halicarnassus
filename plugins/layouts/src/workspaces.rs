@@ -387,8 +387,11 @@ impl Workspaces {
     ) -> Result<String, String> {
         let ix = self.workspace_showing(near).unwrap_or(self.active);
         let tiling = &mut self.list[ix].tiling;
-        let (how, pane) =
-            if how == How::Auto { tiling.spot_near(reference, near) } else { (how, None) };
+        let (how, pane) = match how {
+            How::Auto => tiling.spot_near(reference, near),
+            How::Tab => (how, tiling.pane_of_tab(near)),
+            _ => (how, None),
+        };
         let landed = tiling.put(reference, how, pane)?;
         if focus {
             self.go(ix);
@@ -1427,6 +1430,18 @@ mod tests {
         now.retain(|p| p != "file:/y");
         assert_eq!(now, here);
         assert_eq!(focus(&w, 0), before.0);
+    }
+
+    #[test]
+    fn child_tabs_share_the_callers_pane_even_when_another_tab_is_in_front() {
+        let (mut w, parent_pane) = three_showing();
+        w.list[0].tiling.put("file:/notes", How::Tab, Some(parent_pane)).unwrap();
+        assert_ne!(w.list[0].tiling.open_target(), Some(parent_pane));
+        w.go(1);
+        let landed = w.open_near("thread:child", How::Tab, "thread:b", false, &[]).unwrap();
+        assert!(landed.ends_with(&format!("pane-{parent_pane}")), "{landed}");
+        assert_eq!(w.list[0].tiling.pane_of_tab("thread:b"), Some(parent_pane));
+        assert_eq!(w.active, 1);
     }
 
     #[test]
