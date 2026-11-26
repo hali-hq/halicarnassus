@@ -203,6 +203,7 @@ pub const SESSION_POINT: &str = "hal.conversation/session";
 
 /// The Session section: model, session, cost, folder.
 pub fn session(info: &ThreadInfo) -> El {
+    let provider = host::thread_provider(&info.id);
     let (id, model) = models::model_name(info, &host::models(), &models::Providers::load());
     let model_id = id.or_else(|| info.resolved_model.clone()).filter(|m| !m.is_empty());
     let row = |label: &str, value: El| {
@@ -234,7 +235,9 @@ pub fn session(info: &ThreadInfo) -> El {
                     .flex_col()
                     .gap(2.)
                     .child(faint_mono(session).text_color("text"))
-                    .child(div().text_color("text-faint").child("Resumes with claude --resume")),
+                    .when_some(resume_hint(provider.as_deref()), |d, hint| {
+                        d.child(div().text_color("text-faint").child(hint))
+                    }),
                 None => div().text_color("text-faint").child("Not started yet"),
             },
         ))
@@ -245,7 +248,34 @@ pub fn session(info: &ThreadInfo) -> El {
                 mount(Ref::panel(cost.panel.clone()), "session-cost", thread_props(&info.id))
                     .h_auto()
             }
+            None if provider.as_deref() == Some("hal.codex") => row(
+                "Cost",
+                mount(Ref::panel("hal.codex/thread-cost"), "session-cost", thread_props(&info.id)),
+            ),
             None => row("Cost", sel_text(format!("${:.4}", info.total_cost))),
         })
         .child(row("Folder", faint_mono(info.cwd.clone())))
+}
+
+fn resume_hint(provider: Option<&str>) -> Option<&'static str> {
+    match provider? {
+        "hal.claude" => Some("Resumes with claude --resume"),
+        "hal.codex" => Some("Resumes with codex resume"),
+        "hal.antigravity" => Some("Resumes with agy --conversation"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resume_hint;
+
+    #[test]
+    fn resume_uses_the_session_provider() {
+        assert_eq!(resume_hint(Some("hal.codex")), Some("Resumes with codex resume"));
+        assert_eq!(resume_hint(Some("hal.claude")), Some("Resumes with claude --resume"));
+        assert_eq!(resume_hint(Some("hal.antigravity")), Some("Resumes with agy --conversation"));
+        assert_eq!(resume_hint(Some("hal.local")), None);
+        assert_eq!(resume_hint(None), None);
+    }
 }

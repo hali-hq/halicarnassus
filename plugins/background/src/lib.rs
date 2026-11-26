@@ -175,7 +175,7 @@ impl Background {
                 .child(text("Nothing in the background").text_sm().text_color("text-muted"))
                 .child(
                     text(
-                        "Commands Claude runs in the background and its monitors show up here while they \
+                        "Background commands and monitors appear here while they \
                          run, and for a while after. Agents have their own tab.",
                     )
                     .text_xs()
@@ -198,18 +198,20 @@ impl Background {
                     .children(rows)
                     .when_some(empty, |d, e| d.child(e)),
             )
-            .when(!tasks.is_empty(), |d| d.child(self.hints()))
+            .when(!tasks.is_empty(), |d| d.child(self.hints(selected.and_then(|i| tasks.get(i)))))
     }
 
     /// A faint line of the keys.
-    fn hints(&self) -> El {
+    fn hints(&self, selected: Option<&BackgroundTask>) -> El {
         let key = |name: &str| self.keys_of(name).first().map(|k| key_label(k)).unwrap_or_default();
-        let parts = [
+        let mut parts = vec![
             format!("{}{} select", key("prev"), key("next")),
             format!("{} go to call", key("reveal")),
             format!("{} output", key("output")),
-            format!("{} stop", key("stop")),
         ];
+        if selected.is_some_and(can_stop) {
+            parts.push(format!("{} stop", key("stop")));
+        }
         div()
             .flex_none()
             .px(12.)
@@ -249,7 +251,7 @@ impl Background {
             return;
         };
         match name {
-            "stop" => host::stop_task(thread, &task.id),
+            "stop" if can_stop(&task) => host::stop_task(thread, &task.id),
             "output" => {
                 if let Some(file) = &task.output_file {
                     workspace::open_in_thread_tab(
@@ -308,6 +310,10 @@ fn background_tasks(thread: &str) -> Vec<BackgroundTask> {
         .collect();
     tasks.sort_by(|a, b| is_running(b).cmp(&is_running(a)).then(b.started_at.cmp(&a.started_at)));
     tasks
+}
+
+fn can_stop(task: &BackgroundTask) -> bool {
+    is_running(task) && task.kind != "codex_terminal_readonly"
 }
 
 fn is_running(task: &BackgroundTask) -> bool {
@@ -417,7 +423,7 @@ fn row(thread: &str, task: &BackgroundTask, selected: bool, now: u64) -> El {
                 .when(task.output_file.is_some(), |d| {
                     d.child(button("file", "Open its output", "output"))
                 })
-                .when(running, |d| d.child(button("stop", "Stop it", "stop"))),
+                .when(can_stop(task), |d| d.child(button("stop", "Stop it", "stop"))),
         )
 }
 
@@ -444,8 +450,9 @@ fn kind_icon(task: &BackgroundTask) -> &'static str {
 
 /// "exit 1" from Claude Code's "… completed (exit code 1)".
 fn exit_code(summary: &str) -> Option<String> {
-    let (_, rest) = summary.rsplit_once("(exit code ")?;
-    let code = rest.strip_suffix(')')?;
+    let code = summary
+        .strip_prefix("exit code ")
+        .or_else(|| summary.rsplit_once("(exit code ")?.1.strip_suffix(')'))?;
     (code != "0").then(|| format!("exit {code}"))
 }
 

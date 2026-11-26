@@ -50,6 +50,9 @@ struct Call {
     /// `subagent_type`, e.g. "Explore".
     kind: String,
     prompt: String,
+    model: String,
+    effort: String,
+    codex_child: Option<String>,
     background: bool,
     /// (text, is_error).
     output: Option<(String, bool)>,
@@ -440,6 +443,9 @@ fn call_of(item: u64, tool: ToolItem) -> Call {
         description: field("description"),
         kind: field("subagent_type"),
         prompt: field("prompt"),
+        model: field("model"),
+        effort: field("reasoning_effort"),
+        codex_child: tool.id.strip_prefix("codex-agent-").map(str::to_owned),
         background,
         output: tool.output.map(|o| (o.content, o.is_error)),
         steps: tool.subagent,
@@ -496,19 +502,18 @@ fn title(call: &Call) -> String {
     if call.description.trim().is_empty() { "Agent".to_owned() } else { call.description.clone() }
 }
 
-fn row(thread: &str, agent: &Agent, open: bool, now: u64) -> El {
+fn agent_metadata(agent: &Agent, status: &str, now: u64) -> Vec<String> {
     let call = &agent.call;
-    let arg = format!("{thread}|{}", call.item);
-    let (status, color) = match agent.status {
-        Status::Running => ("Working", "accent"),
-        Status::Done => ("Done", "success"),
-        Status::Failed => ("Failed", "danger"),
-        Status::Stopped => ("Stopped", "text-faint"),
-    };
     let tools = agent.task.as_ref().and_then(|t| t.tool_uses).unwrap_or_else(|| {
         call.steps.iter().filter(|s| matches!(s, SubStep::Tool(_))).count() as u64
     });
     let mut meta = vec![status.to_owned()];
+    if !call.model.is_empty() {
+        meta.push(call.model.clone());
+    }
+    if !call.effort.is_empty() {
+        meta.push(call.effort.clone());
+    }
     if tools > 0 {
         meta.push(format!("{tools} tool{}", if tools == 1 { "" } else { "s" }));
     }
@@ -522,6 +527,19 @@ fn row(thread: &str, agent: &Agent, open: bool, now: u64) -> El {
     if agent.background() {
         meta.push("in the background".into());
     }
+    meta
+}
+
+fn row(thread: &str, agent: &Agent, open: bool, now: u64) -> El {
+    let call = &agent.call;
+    let arg = format!("{thread}|{}", call.item);
+    let (status, color) = match agent.status {
+        Status::Running => ("Working", "accent"),
+        Status::Done => ("Done", "success"),
+        Status::Failed => ("Failed", "danger"),
+        Status::Stopped => ("Stopped", "text-faint"),
+    };
+    let meta = agent_metadata(agent, status, now);
     // What it's doing now: its latest tool, while it works.
     let doing = (agent.status == Status::Running)
         .then(|| {
@@ -600,6 +618,29 @@ fn row(thread: &str, agent: &Agent, open: bool, now: u64) -> El {
         )
 }
 
+fn result_text(thread: &str, agent: &Agent) -> Option<String> {
+    let call = &agent.call;
+    if agent.background() {
+        agent.task.as_ref().and_then(|t| {
+            let report = call
+                .codex_child
+                .as_ref()
+                .and(call.output.as_ref())
+                .map(|(text, _)| text)
+                .filter(|text| {
+                    !text.is_empty() && text.as_str() != "Agent launched" && t.status != "running"
+                })
+                .cloned();
+            report
+                .or_else(|| host::task_report(thread, &t.id))
+                .or_else(|| if t.status == "running" { None } else { t.summary.clone() })
+        })
+    } else {
+        call.output.as_ref().map(|(text, _)| text.clone())
+    }
+    .map(|text| clip(&text, RESULT_CHARS))
+}
+
 /// The open agent: its prompt, its latest steps, its result,
 /// and what you can do with it.
 fn detail(thread: &str, agent: &Agent) -> El {
@@ -635,15 +676,8 @@ fn detail(thread: &str, agent: &Agent) -> El {
     });
     // A background agent's call returns at once ("launched…"): its result
     // is the report it hands back.
-    let result = if agent.background() {
-        agent.task.as_ref().and_then(|t| {
-            host::task_report(thread, &t.id)
-                .or_else(|| if t.status == "running" { None } else { t.summary.clone() })
-        })
-    } else {
-        call.output.as_ref().map(|(text, _)| text.clone())
-    }
-    .map(|text| clip(&text, RESULT_CHARS));
+    let result = result_text(thread, agent);
+    let need_report = result.is_none() && agent.status != Status::Running;
     let output_file = agent.task.as_ref().and_then(|t| t.output_file.clone());
     let running_task = agent.task.as_ref().is_some_and(|t| t.status == "running");
     let button =
@@ -671,6 +705,18 @@ fn detail(thread: &str, agent: &Agent) -> El {
                 "Steps".to_owned()
             }))
             .child(div().flex_col().gap(2.).children(steps))
+        })
+        .when_some(call.codex_child.as_deref(), |d, child| {
+            d.child(mount(
+                Ref::panel("hal.codex/child-details"),
+                "codex-child-details",
+                props(&[
+                    ("session", child),
+                    ("report", if need_report { "yes" } else { "no" }),
+                    ("steps", if shown.is_empty() { "yes" } else { "no" }),
+                    ("thread", thread),
+                ]),
+            ))
         })
         .when_some(result, |d, result| {
             d.child(heading(if agent.status == Status::Failed { "Error" } else { "Result" }))
@@ -734,6 +780,9 @@ mod tests {
             description: "Find it".into(),
             kind: "Explore".into(),
             prompt: String::new(),
+            model: String::new(),
+            effort: String::new(),
+            codex_child: None,
             background: false,
             output: output.map(|(t, e)| (t.to_owned(), e)),
             steps: Vec::new(),
