@@ -1017,9 +1017,8 @@ fn restart_screen() -> AnyElement {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         super::screen::begin_frame(window, cx);
-        // A translucent `app-bg` (see-through themes) shows the desktop through
-        // the window, blurred as strongly as the blur setting says; an opaque
-        // one doesn't. (GPUI's own `Blurred` has a fixed strength.)
+        // A translucent `app-bg` (see-through themes) reveals the native wallpaper layer
+        // beneath GPUI on macOS.
         let see_through = theme::app_bg().a < 0.999;
         #[cfg(target_os = "macos")]
         let blur = if see_through { crate::ui::backdrop::blur() } else { 0. };
@@ -1034,7 +1033,7 @@ impl Render for Root {
                 });
             }
             #[cfg(target_os = "macos")]
-            crate::ui::backdrop::set_window_blur(window, blur);
+            crate::ui::backdrop::set_wallpaper(window, see_through.then_some(blur));
             self.glass = (see_through, blur);
         }
         self.return_keyboard(window, cx);

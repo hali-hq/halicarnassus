@@ -14,8 +14,8 @@
 //! (its "cutout"), with frosted strips around it. None of these take clicks;
 //! those go through to GPUI's view.
 //!
-//! The window's own see-through background (translucent themes) is blurred
-//! here too, with a radius to match (`set_window_blur`).
+//! The main window reveals a separate, display-aligned wallpaper view under
+//! GPUI when a theme uses a translucent background (`set_wallpaper`).
 
 use std::{
     cell::{Cell, RefCell},
@@ -348,28 +348,17 @@ fn card_view(mtm: MainThreadMarker, card: &Card, boxed_card: bool) -> Retained<N
     view
 }
 
-#[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
-    // The window server's private calls for blurring what's behind a window,
-    // as terminals with a blur setting use them (Alacritty, iTerm2).
-    fn CGSMainConnectionID() -> i32;
-    fn CGSSetWindowBackgroundBlurRadius(connection: i32, window: isize, radius: isize) -> i32;
+    fn hal_set_wallpaper(view: &NSView, radius: f64);
 }
 
-/// Blur what's behind `window` (its see-through parts) by `radius` points;
-/// 0 turns it off.
-pub fn set_window_blur(window: &Window, radius: f32) {
-    let Some((_, gpui_view)) = container(window) else { return };
-    let Some(ns_window) = gpui_view.window() else { return };
-    // SAFETY: both take plain integers; the connection is this process's own, and
-    // the window number is a live window of ours.
-    unsafe {
-        CGSSetWindowBackgroundBlurRadius(
-            CGSMainConnectionID(),
-            ns_window.windowNumber(),
-            radius.round() as isize,
-        );
-    }
+/// Install or update the display-aligned wallpaper under GPUI. A negative
+/// radius removes the native view, while zero shows an unblurred wallpaper.
+pub fn set_wallpaper(window: &Window, blur: Option<f32>) {
+    let Some((_, view)) = container(window) else { return };
+    // SAFETY: the Objective-C function borrows this live AppKit view on the
+    // main thread. AppKit owns the inserted sibling for its on-screen lifetime.
+    unsafe { hal_set_wallpaper(&view, blur.map_or(-1., f64::from)) };
 }
 
 /// Whether a glass with a card of keys is showing (⌘P's ghost): something
