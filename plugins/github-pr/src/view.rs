@@ -174,7 +174,23 @@ fn header(key: &Key, pr: &Pr, st: &PrState, ctx: &PrContext<'_>) -> El {
             .when(on, |d| d.text_color("accent"))
             .on_click("toggle-notify")
     });
-    let to_list = icon_button("arrow-left").tooltip("All pull requests (/)").on_click("other");
+    // Labeled: an arrow alone didn't say where it goes.
+    let to_list = div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .pl(6.)
+        .pr(10.)
+        .py(4.)
+        .rounded(6.)
+        .text_sm()
+        .text_color("text-muted")
+        .hover(|s| s.bg("surface-hover").text_color("text"))
+        .tooltip("Back to the list of pull requests (/)")
+        .on_click("other")
+        .child(icon("arrow-left").size(14.))
+        .child("All pull requests");
     let refresh = if st.asked {
         div().size(24.).flex_row().items_center().justify_center().child(spinner())
     } else {
