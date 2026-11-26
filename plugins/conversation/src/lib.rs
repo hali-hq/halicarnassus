@@ -6,7 +6,7 @@
 //! and the revision of any local UI state (question drafts).
 //!
 //! Back-to-back tool calls fold into one row as they arrive (`groups`):
-//! a folded group is one row in the list, keyed by its first and last items.
+//! a folded group is one row in the list, keyed by its first item and last call.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -658,7 +658,7 @@ fn group_key(
     running: bool,
 ) -> String {
     let first = items[group.items.start].id;
-    let last = &items[group.items.end - 1];
+    let last = &items[group.last_call];
     let count = group.count;
     let status = match group.status {
         Call::Ok => "ok",
@@ -2117,7 +2117,7 @@ fn tool_label(tool: &ToolItem, input: &Value) -> (&'static str, String, String) 
     }
 }
 
-/// A group of tool calls' header (`groups`), from item `first` to `last`.
+/// A group of tool calls' header (`groups`), keyed by its first item and last call.
 /// Folded, it says how many calls there were and shows the last one's row,
 /// with the aggregate status. Unfolded, just the count.
 fn tool_group(thread: &str, header: GroupHeader<'_>) -> El {

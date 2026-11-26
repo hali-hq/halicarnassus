@@ -1,7 +1,7 @@
 //! Back-to-back tool calls fold into one row as they arrive: "4 calls ·
 //! Bash cargo test …". A group is a run of at least [`MIN_CALLS`] tool calls
-//! with nothing but thinking between them; any text Claude writes, a
-//! question card or a message ends it.
+//! and their adjacent thoughts. A message, question card or turn boundary
+//! ends the group.
 //!
 //! Groups start folded even while calls run or after one fails. A pending
 //! approval starts its group open so its controls are visible. Clicking the
@@ -31,11 +31,12 @@ pub enum Call {
     Pending,
 }
 
-/// A group: the range of items from its first call to its last (thinking
-/// before the first or after the last isn't in it).
+/// A run of calls and quiet items, including thoughts at either end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
     pub items: Range<usize>,
+    /// The call shown in the folded header, even while a later thought streams.
+    pub last_call: usize,
     pub count: usize,
     pub status: Call,
 }
@@ -45,11 +46,10 @@ pub fn find(kinds: &[Kind]) -> Vec<Group> {
     let mut groups = Vec::new();
     let mut at = 0;
     while at < kinds.len() {
-        if !matches!(kinds[at], Kind::Call(_)) {
+        if kinds[at] == Kind::Other {
             at += 1;
             continue;
         }
-        // From this call through every call and quiet item after it.
         let mut end = at;
         let mut last_call = at;
         let mut count = 0;
@@ -63,7 +63,7 @@ pub fn find(kinds: &[Kind]) -> Vec<Group> {
             end += 1;
         }
         if count >= MIN_CALLS {
-            groups.push(Group { items: at..last_call + 1, count, status });
+            groups.push(Group { items: at..end, last_call, count, status });
         }
         at = end;
     }
@@ -122,27 +122,30 @@ mod tests {
     }
 
     #[test]
-    fn back_to_back_calls_group_across_thinking() {
+    fn groups_include_leading_intervening_and_trailing_thoughts() {
         let kinds = [TEXT, Q, OK, Q, OK, OK, Q, TEXT, OK, TEXT];
-        assert_eq!(find(&kinds), vec![Group { items: 2..6, count: 3, status: Call::Ok }]);
+        assert_eq!(
+            find(&kinds),
+            vec![Group { items: 1..7, last_call: 5, count: 3, status: Call::Ok }]
+        );
     }
 
     #[test]
     fn a_lone_call_is_no_group() {
-        assert!(find(&[TEXT, OK, Q, TEXT, OK]).is_empty());
+        assert!(find(&[Q, OK, Q, TEXT, Q, OK, Q]).is_empty());
     }
 
     #[test]
     fn live_and_failed_groups_start_folded() {
         for (kinds, status) in [([OK, Q, RUN], Call::Running), ([BAD, Q, OK], Call::Failed)] {
-            let group = Group { items: 0..3, count: 2, status };
+            let group = Group { items: 0..3, last_call: 2, count: 2, status };
             assert_eq!(default_rows(&kinds), vec![Row::Header { group, folded: true }]);
         }
     }
 
     #[test]
     fn pending_approval_starts_open_even_after_a_failure() {
-        let group = Group { items: 0..2, count: 2, status: Call::Pending };
+        let group = Group { items: 0..2, last_call: 1, count: 2, status: Call::Pending };
         assert_eq!(
             default_rows(&[BAD, ASK]),
             vec![Row::Header { group, folded: false }, Row::Item(0), Row::Item(1)]
@@ -151,7 +154,7 @@ mod tests {
 
     #[test]
     fn expanded_group_stays_open_as_it_grows() {
-        for kinds in [&[OK, RUN][..], &[OK, OK, Q, BAD, RUN]] {
+        for kinds in [&[Q, OK, RUN][..], &[Q, OK, OK, Q], &[Q, OK, OK, Q, BAD, RUN]] {
             let groups = find(kinds);
             let open = rows(kinds.len(), &groups, &|first, default| first != 0 && default);
             assert!(matches!(open.first(), Some(Row::Header { folded: false, .. })));
