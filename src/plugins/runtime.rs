@@ -58,6 +58,8 @@ pub enum Effect {
     MoveProject(PathBuf, usize),
     /// `remove-project`: path.
     RemoveProject(PathBuf),
+    /// `set-project-icon`: path, the image to copy (none: back to the default).
+    SetProjectIcon(PathBuf, Option<PathBuf>),
     /// `move-thread`: id, position.
     MoveThread(String, usize),
     /// `move-thread-to-folder`: id, folder.

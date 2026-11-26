@@ -25,6 +25,7 @@ mod locations;
 mod plugins;
 mod processes;
 mod project;
+mod project_icon;
 mod settings;
 mod stall;
 mod store;

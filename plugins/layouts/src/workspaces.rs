@@ -91,7 +91,9 @@ enum Carried {
 
 /// A row of the tab menu, below its name field.
 enum MenuRow {
-    Project(Option<String>, String),
+    /// A project to tag it with (none: "No project"): its folder, name and
+    /// icon image.
+    Project(Option<String>, String, Option<String>),
     Close,
 }
 
@@ -626,8 +628,10 @@ impl Workspaces {
     }
 
     fn menu_rows(&self) -> Vec<MenuRow> {
-        let mut rows = vec![MenuRow::Project(None, "No project".into())];
-        rows.extend(host::projects().into_iter().map(|p| MenuRow::Project(Some(p.path), p.name)));
+        let mut rows = vec![MenuRow::Project(None, "No project".into(), None)];
+        rows.extend(
+            host::projects().into_iter().map(|p| MenuRow::Project(Some(p.path), p.name, p.icon)),
+        );
         if self.has_tabs() {
             rows.push(MenuRow::Close);
         }
@@ -652,7 +656,7 @@ impl Workspaces {
             return false;
         };
         match self.menu_rows().into_iter().nth(row) {
-            Some(MenuRow::Project(project, _)) => {
+            Some(MenuRow::Project(project, ..)) => {
                 self.close_menu();
                 self.set_project(ix, project);
                 true
@@ -958,8 +962,15 @@ impl Workspaces {
             .when_some(badge, |d, status| {
                 d.child(div().text_color(status_color(status.kind)).child(status_mark(&status)))
             })
-            .when(ws.project.is_some() && ws.name.is_none(), |d| {
-                d.child(icon("folder").size(12.).text_color("text-faint"))
+            .when_some(ws.project.as_ref(), |d, path| {
+                let project = projects.iter().find(|p| &p.path == path);
+                // A project no longer listed: its folder's name.
+                let name = project.map_or_else(
+                    || path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path).to_owned(),
+                    |p| p.name.clone(),
+                );
+                let image = project.and_then(|p| p.icon.as_deref());
+                d.child(project_icon(&name, image, 16.))
             })
             .child(div().flex_1().min_w_0().truncate().child(title.clone()))
             .child(
@@ -1071,11 +1082,15 @@ impl Workspaces {
             )
             .child(div().px(10.).pt(8.).pb(2.).text_xs().text_color("text-muted").child("Project"));
         for (row, item) in self.menu_rows().into_iter().enumerate() {
-            let (label, selected) = match &item {
-                MenuRow::Project(path, name) => (name.clone(), ws.project == *path),
+            let (label, selected, badge) = match &item {
+                MenuRow::Project(path, name, image) => (
+                    name.clone(),
+                    ws.project == *path,
+                    path.is_some().then(|| project_icon(name, image.as_deref(), 16.)),
+                ),
                 MenuRow::Close => {
                     menu = menu.child(div().h(1.).my(4.).bg("border"));
-                    ("Close workspace".to_owned(), false)
+                    ("Close workspace".to_owned(), false, None)
                 }
             };
             menu =
@@ -1094,6 +1109,7 @@ impl Workspaces {
                         .child(div().w(14.).flex_none().when(selected, |d| {
                             d.child(icon("check").size(12.).text_color("accent"))
                         }))
+                        .when_some(badge, |d, badge| d.child(badge))
                         .child(div().flex_1().min_w_0().truncate().child(label)),
                 );
         }

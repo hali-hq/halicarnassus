@@ -478,6 +478,78 @@ pub fn status_color(kind: crate::StatusKind) -> &'static str {
     }
 }
 
+/// A project's icon, `size` px square: its image (`Project::icon`, the one
+/// the user picked or a logo in its repository), else its initials on a
+/// color its name picks ([`project_initials`], [`project_color`]).
+pub fn project_icon(name: &str, image_path: Option<&str>, size: f32) -> El {
+    let tile = div()
+        .flex_none()
+        .size(size)
+        .rounded((size * 0.25).round())
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .justify_center();
+    match image_path {
+        Some(path) => tile.child(image(path).size(size)),
+        None => {
+            let color = project_color(name);
+            tile.bg(faded(color, 0.2))
+                .text_color(color)
+                .text_size((size * 0.46).round())
+                .bold()
+                .line_height(1.)
+                .nowrap()
+                .child(project_initials(name))
+        }
+    }
+}
+
+/// Up to two letters for a project called `name`: the first letters of its
+/// first two words ("web-app", "webApp" and "Web App" give "WA"), else the
+/// first two of its one word ("halicarnassus" gives "HA"). Uppercase.
+pub fn project_initials(name: &str) -> String {
+    // Words: runs of letters and digits, also split where a lowercase
+    // letter is followed by an uppercase one.
+    let mut words: Vec<Vec<char>> = Vec::new();
+    let mut prev: Option<char> = None;
+    for c in name.chars() {
+        if c.is_alphanumeric() {
+            let new_word = prev.is_none_or(|p| !p.is_alphanumeric())
+                || prev.is_some_and(|p| p.is_lowercase() && c.is_uppercase());
+            match words.last_mut() {
+                Some(word) if !new_word => word.push(c),
+                _ => words.push(vec![c]),
+            }
+        }
+        prev = Some(c);
+    }
+    let letters: String = match &words[..] {
+        [] => return "?".into(),
+        [one] => one.iter().take(2).collect(),
+        [a, b, ..] => [a[0], b[0]].iter().collect(),
+    };
+    letters.to_uppercase()
+}
+
+/// The theme token a project called `name` is drawn in: one of the series
+/// colors, always the same for a name. Not `series-8`, the themes' grey.
+pub fn project_color(name: &str) -> &'static str {
+    const SERIES: [&str; 7] =
+        ["series-1", "series-2", "series-3", "series-4", "series-5", "series-6", "series-7"];
+    // FNV-1a: stable across builds and platforms, unlike `DefaultHasher`.
+    let mut hash =
+        name.bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    // Murmur3's finalizer: FNV's low bits barely change between short
+    // names, so without it many land on the same color.
+    hash ^= hash >> 16;
+    hash = hash.wrapping_mul(0x85eb_ca6b);
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(0xc2b2_ae35);
+    hash ^= hash >> 16;
+    SERIES[hash as usize % SERIES.len()]
+}
+
 /// A square icon-only button.
 pub fn icon_button(name: &str) -> El {
     div()
@@ -981,5 +1053,36 @@ pub trait Styled: Sized {
     /// nodes it should go under.
     fn halo(self, halo: Halo) -> Self {
         self.with(Style::Halo(halo))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initials_take_two_words_or_two_letters() {
+        assert_eq!(project_initials("halicarnassus"), "HA");
+        assert_eq!(project_initials("web-app"), "WA");
+        assert_eq!(project_initials("webApp"), "WA");
+        assert_eq!(project_initials("Web App Three"), "WA");
+        assert_eq!(project_initials("my_cool.repo"), "MC");
+        assert_eq!(project_initials(".dotfiles"), "DO");
+        assert_eq!(project_initials("x"), "X");
+        assert_eq!(project_initials("2048"), "20");
+        assert_eq!(project_initials("élan vital"), "ÉV");
+        assert_eq!(project_initials("---"), "?");
+        assert_eq!(project_initials(""), "?");
+    }
+
+    #[test]
+    fn colors_are_stable_series_tokens() {
+        assert_eq!(project_color("halicarnassus"), project_color("halicarnassus"));
+        assert!(project_color("web-app").starts_with("series-"));
+        let names = ["dotfiles", "web-app", "api", "frontend", "infra", "docs", "site", "server"];
+        let picked = names.map(project_color);
+        assert!(!picked.contains(&"series-8"), "the grey isn't a project color");
+        let distinct: std::collections::HashSet<_> = picked.into_iter().collect();
+        assert!(distinct.len() >= 5, "names should spread over the palette: {picked:?}");
     }
 }

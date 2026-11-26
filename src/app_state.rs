@@ -44,6 +44,31 @@ pub struct Project {
     /// Its threads whose files this build couldn't read (a newer build's,
     /// say). Not shown, but kept in the index, in their places.
     pub unreadable: Vec<Unreadable>,
+    /// The icon the user picked: a copy in the app's storage, saved.
+    pub picked_icon: Option<PathBuf>,
+    /// A logo found in its folder ([`crate::project_icon::detect`]).
+    pub found_icon: Option<PathBuf>,
+    /// Whether its folder was looked in for one (once per launch).
+    looked_for_icon: bool,
+}
+
+impl Project {
+    fn new(path: PathBuf, threads: Vec<Entity<Thread>>, unreadable: Vec<Unreadable>) -> Self {
+        Project {
+            name: project_name(&path),
+            path,
+            threads,
+            unreadable,
+            picked_icon: None,
+            found_icon: None,
+            looked_for_icon: false,
+        }
+    }
+
+    /// The image to draw for it: the one picked, else the one found.
+    pub fn icon(&self) -> Option<&Path> {
+        self.picked_icon.as_deref().or(self.found_icon.as_deref())
+    }
 }
 
 /// A thread whose file couldn't be read, kept in its project's list.
@@ -290,6 +315,7 @@ impl AppState {
             this.last_mode = mode;
         }
         this.restore(&index, cx);
+        this.find_icons(cx);
         this.archived = index.archived;
         crate::handoff::discard_unclaimed();
 
@@ -351,10 +377,8 @@ impl AppState {
             match fold_into {
                 Some(main) => folded.push((main, threads, unreadable)),
                 None => self.projects.push(Project {
-                    name: project_name(&entry.path),
-                    path: entry.path.clone(),
-                    threads,
-                    unreadable,
+                    picked_icon: entry.icon.clone(),
+                    ..Project::new(entry.path.clone(), threads, unreadable)
                 }),
             }
         }
@@ -364,12 +388,7 @@ impl AppState {
                     project.threads.extend(threads);
                     project.unreadable.extend(unreadable);
                 }
-                None => self.projects.push(Project {
-                    name: project_name(&main),
-                    path: main,
-                    threads,
-                    unreadable,
-                }),
+                None => self.projects.push(Project::new(main, threads, unreadable)),
             }
         }
         if !index.manual_order {
@@ -514,7 +533,98 @@ impl AppState {
     /// thread, an archive): tell observers.
     fn list_changed(&mut self, cx: &mut Context<Self>) {
         self.changes.list = true;
+        self.find_icons(cx);
         cx.notify();
+    }
+
+    /// Look for a logo in the folders of projects not looked in yet, off
+    /// the main thread; the list changes if one turns up.
+    fn find_icons(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<PathBuf> = self
+            .projects
+            .iter_mut()
+            .filter(|p| !p.looked_for_icon)
+            .map(|p| {
+                p.looked_for_icon = true;
+                p.path.clone()
+            })
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let found: Vec<(PathBuf, PathBuf)> = cx
+                .background_spawn(async move {
+                    paths
+                        .into_iter()
+                        .filter_map(|p| crate::project_icon::detect(&p).map(|icon| (p, icon)))
+                        .collect()
+                })
+                .await;
+            if found.is_empty() {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                for (path, icon) in found {
+                    if let Some(project) = this.projects.iter_mut().find(|p| p.path == path) {
+                        project.found_icon = Some(icon);
+                    }
+                }
+                this.list_changed(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Give the project at `path` the image at `source` as its icon (copied
+    /// into the app's storage off the main thread), or none: back to a logo
+    /// found in its folder, else initials. The copy it had is deleted.
+    pub fn set_project_icon(
+        &mut self,
+        path: &Path,
+        source: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.projects.iter().any(|p| p.path == path) {
+            return;
+        }
+        let path = path.to_owned();
+        cx.spawn(async move |this, cx| {
+            let stored = match source {
+                None => None,
+                Some(source) => {
+                    match cx
+                        .background_spawn(async move { crate::project_icon::store(&source) })
+                        .await
+                    {
+                        Ok(stored) => Some(stored),
+                        Err(err) => {
+                            log!("[project-icon] {err:#}");
+                            return;
+                        }
+                    }
+                }
+            };
+            this.update(cx, |this, cx| {
+                let Some(project) = this.projects.iter_mut().find(|p| p.path == path) else {
+                    // Gone while copying: the copy goes too.
+                    if let Some(stored) = stored {
+                        cx.background_spawn(async move { crate::project_icon::remove(&stored) })
+                            .detach();
+                    }
+                    return;
+                };
+                let old = std::mem::replace(&mut project.picked_icon, stored);
+                if let Some(old) = old {
+                    cx.background_spawn(async move { crate::project_icon::remove(&old) }).detach();
+                }
+                this.schedule_save(cx);
+                this.list_changed(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// What changed since the last call, for observers that redraw only
@@ -637,15 +747,7 @@ impl AppState {
         match known {
             Some(ix) => ix,
             None => {
-                self.projects.insert(
-                    0,
-                    Project {
-                        name: project_name(&path),
-                        path,
-                        threads: Vec::new(),
-                        unreadable: Vec::new(),
-                    },
-                );
+                self.projects.insert(0, Project::new(path, Vec::new(), Vec::new()));
                 0
             }
         }
@@ -1099,7 +1201,11 @@ impl AppState {
         let archived = ids.iter().try_for_each(|id| self.archive_thread(id, cx));
         // Still at `pix`: archiving only takes threads out of projects.
         if archived.is_ok() {
-            self.projects.remove(pix);
+            // Restoring one of its threads brings the project back, without
+            // the icon: nothing remembers the copy, so it goes.
+            if let Some(icon) = self.projects.remove(pix).picked_icon {
+                cx.background_spawn(async move { crate::project_icon::remove(&icon) }).detach();
+            }
             self.schedule_save(cx);
             self.list_changed(cx);
         }
@@ -1597,7 +1703,11 @@ impl AppState {
             }
             batch.deleted.extend(orphans);
             place_unreadable(&mut ids, &project.unreadable);
-            index.projects.push(ProjectEntry { path: project.path.clone(), threads: ids });
+            index.projects.push(ProjectEntry {
+                path: project.path.clone(),
+                threads: ids,
+                icon: project.picked_icon.clone(),
+            });
         }
         index.active_thread = self.active.as_ref().map(|t| t.read(cx).id.clone());
         index.manual_order = true;
