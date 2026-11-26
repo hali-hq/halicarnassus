@@ -1,12 +1,11 @@
-//! Back-to-back tool calls fold into one row once they're done: "4 calls ·
+//! Back-to-back tool calls fold into one row as they arrive: "4 calls ·
 //! Bash cargo test …". A group is a run of at least [`MIN_CALLS`] tool calls
 //! with nothing but thinking between them; any text Claude writes, a
 //! question card or a message ends it.
 //!
-//! A group shows its calls as usual while they run. Once something follows
-//! it (or the thread stops), it gets a header row and starts folded, unless
-//! a call failed or waits for approval: those stay in sight. A click on the
-//! header folds or unfolds it, whatever it started as.
+//! Groups start folded even while calls run or after one fails. A pending
+//! approval starts its group open so its controls are visible. Clicking the
+//! header overrides the default for the life of the group.
 
 use std::ops::Range;
 
@@ -23,15 +22,13 @@ pub enum Kind {
     Other,
 }
 
-/// How a tool call stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A group's highest-priority call determines its status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Call {
     Ok,
-    Failed,
-    /// Waiting for the user's approval.
-    Pending,
-    /// No output yet.
     Running,
+    Failed,
+    Pending,
 }
 
 /// A group: the range of items from its first call to its last (thinking
@@ -39,14 +36,12 @@ pub enum Call {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
     pub items: Range<usize>,
-    /// Whether it's finished: something follows it, or the thread stopped.
-    pub done: bool,
-    /// Whether it starts folded once done: no call failed or waits.
-    pub foldable: bool,
+    pub count: usize,
+    pub status: Call,
 }
 
 /// The groups in a transcript whose items are `kinds`, in order.
-pub fn find(kinds: &[Kind], running: bool) -> Vec<Group> {
+pub fn find(kinds: &[Kind]) -> Vec<Group> {
     let mut groups = Vec::new();
     let mut at = 0;
     while at < kinds.len() {
@@ -57,26 +52,18 @@ pub fn find(kinds: &[Kind], running: bool) -> Vec<Group> {
         // From this call through every call and quiet item after it.
         let mut end = at;
         let mut last_call = at;
+        let mut count = 0;
+        let mut status = Call::Ok;
         while end < kinds.len() && kinds[end] != Kind::Other {
-            if matches!(kinds[end], Kind::Call(_)) {
+            if let Kind::Call(call) = kinds[end] {
+                count += 1;
+                status = status.max(call);
                 last_call = end;
             }
             end += 1;
         }
-        let items = at..last_call + 1;
-        let calls: Vec<Call> = kinds[items.clone()]
-            .iter()
-            .filter_map(|k| match k {
-                Kind::Call(c) => Some(*c),
-                _ => None,
-            })
-            .collect();
-        if calls.len() >= MIN_CALLS {
-            groups.push(Group {
-                done: end < kinds.len() || !running,
-                foldable: !calls.iter().any(|c| matches!(c, Call::Failed | Call::Pending)),
-                items,
-            });
+        if count >= MIN_CALLS {
+            groups.push(Group { items: at..last_call + 1, count, status });
         }
         at = end;
     }
@@ -88,22 +75,22 @@ pub fn find(kinds: &[Kind], running: bool) -> Vec<Group> {
 pub enum Row {
     /// The item at this index, drawn as itself.
     Item(usize),
-    /// A finished group's header, folded (its items aren't rows) or not.
-    Header { items: Range<usize>, folded: bool },
+    /// A group's header, folded (its items aren't rows) or not.
+    Header { group: Group, folded: bool },
 }
 
 /// The transcript's rows, for `len` items with these groups. `folded`
-/// says whether a finished group is folded, given whether it would start
+/// says whether a group is folded, given whether it would start
 /// folded and the index of its first item.
 pub fn rows(len: usize, groups: &[Group], folded: &dyn Fn(usize, bool) -> bool) -> Vec<Row> {
     let mut rows = Vec::with_capacity(len);
-    let mut groups = groups.iter().filter(|g| g.done).peekable();
+    let mut groups = groups.iter().peekable();
     let mut at = 0;
     while at < len {
         match groups.peek() {
             Some(group) if group.items.start == at => {
-                let folded = folded(at, group.foldable);
-                rows.push(Row::Header { items: group.items.clone(), folded });
+                let folded = folded(at, group.status != Call::Pending);
+                rows.push(Row::Header { group: (*group).clone(), folded });
                 if folded {
                     at = group.items.end;
                     groups.next();
@@ -130,67 +117,45 @@ mod tests {
     const Q: Kind = Kind::Quiet;
     const TEXT: Kind = Kind::Other;
 
-    fn group(items: Range<usize>, done: bool, foldable: bool) -> Group {
-        Group { items, done, foldable }
+    fn default_rows(kinds: &[Kind]) -> Vec<Row> {
+        rows(kinds.len(), &find(kinds), &|_, folded| folded)
     }
 
     #[test]
     fn back_to_back_calls_group_across_thinking() {
         let kinds = [TEXT, Q, OK, Q, OK, OK, Q, TEXT, OK, TEXT];
-        assert_eq!(find(&kinds, true), vec![group(2..6, true, true)]);
+        assert_eq!(find(&kinds), vec![Group { items: 2..6, count: 3, status: Call::Ok }]);
     }
 
     #[test]
     fn a_lone_call_is_no_group() {
-        assert!(find(&[TEXT, OK, Q, TEXT, OK], false).is_empty());
+        assert!(find(&[TEXT, OK, Q, TEXT, OK]).is_empty());
     }
 
     #[test]
-    fn a_group_at_the_end_is_done_only_once_the_thread_stops() {
-        let kinds = [TEXT, OK, RUN];
-        assert_eq!(find(&kinds, true), vec![group(1..3, false, true)]);
-        assert_eq!(find(&kinds, false), vec![group(1..3, true, true)]);
+    fn live_and_failed_groups_start_folded() {
+        for (kinds, status) in [([OK, Q, RUN], Call::Running), ([BAD, Q, OK], Call::Failed)] {
+            let group = Group { items: 0..3, count: 2, status };
+            assert_eq!(default_rows(&kinds), vec![Row::Header { group, folded: true }]);
+        }
     }
 
     #[test]
-    fn failed_or_waiting_calls_keep_a_group_open() {
-        assert!(!find(&[OK, BAD, TEXT], true)[0].foldable);
-        assert!(!find(&[OK, ASK], false)[0].foldable);
-    }
-
-    #[test]
-    fn folded_groups_are_one_row() {
-        let kinds = [TEXT, OK, Q, OK, TEXT, OK, BAD, TEXT];
-        let groups = find(&kinds, false);
-        let rows = rows(kinds.len(), &groups, &|_, foldable| foldable);
+    fn pending_approval_starts_open_even_after_a_failure() {
+        let group = Group { items: 0..2, count: 2, status: Call::Pending };
         assert_eq!(
-            rows,
-            vec![
-                Row::Item(0),
-                Row::Header { items: 1..4, folded: true },
-                Row::Item(4),
-                Row::Header { items: 5..7, folded: false },
-                Row::Item(5),
-                Row::Item(6),
-                Row::Item(7),
-            ]
+            default_rows(&[BAD, ASK]),
+            vec![Row::Header { group, folded: false }, Row::Item(0), Row::Item(1)]
         );
     }
 
     #[test]
-    fn running_groups_have_no_header() {
-        let kinds = [TEXT, OK, OK];
-        let rows = rows(kinds.len(), &find(&kinds, true), &|_, _| true);
-        assert_eq!(rows, vec![Row::Item(0), Row::Item(1), Row::Item(2)]);
-    }
-
-    #[test]
-    fn the_user_decides_over_the_default() {
-        let kinds = [OK, OK, TEXT];
-        let groups = find(&kinds, false);
-        let open = rows(kinds.len(), &groups, &|_, _| false);
-        assert_eq!(open.len(), 4);
-        let shut = rows(kinds.len(), &groups, &|_, _| true);
-        assert_eq!(shut, vec![Row::Header { items: 0..2, folded: true }, Row::Item(2)]);
+    fn expanded_group_stays_open_as_it_grows() {
+        for kinds in [&[OK, RUN][..], &[OK, OK, Q, BAD, RUN]] {
+            let groups = find(kinds);
+            let open = rows(kinds.len(), &groups, &|first, default| first != 0 && default);
+            assert!(matches!(open.first(), Some(Row::Header { folded: false, .. })));
+            assert_eq!(open.len(), kinds.len() + 1);
+        }
     }
 }
