@@ -291,26 +291,29 @@ impl Claude {
     }
 
     /// Run `claude -p /usage --output-format json --no-session-persistence`
-    /// against `self.usage_dir` (if chosen).
+    /// against `self.usage_dir` (expanding `~/` and unsetting `CLAUDE_CONFIG_DIR`
+    /// for `~/.claude`, as `src/claude/config_dir.rs` does).
     fn fetch_usage(&mut self) {
         self.stop_usage();
         self.usage_error = None;
-        let mut cmd = vec![
+        let cmd = vec![
             "/usr/bin/env".to_owned(),
             "-u".to_owned(),
             "CLAUDECODE".to_owned(),
             "-u".to_owned(),
             "CLAUDE_CODE_ENTRYPOINT".to_owned(),
-        ];
-        if !self.usage_dir.is_empty() {
-            cmd.push(format!("CLAUDE_CONFIG_DIR={}", self.usage_dir));
-        }
-        cmd.extend([
+            format!("HAL_CLAUDE_DIR={}", self.usage_dir),
             "/bin/sh".to_owned(),
             "-c".to_owned(),
-            r#"exec "${CLAUDE_BIN:-claude}" -p /usage --output-format json --no-session-persistence"#
+            r#"case "$HAL_CLAUDE_DIR" in
+  "") ;;
+  "~/.claude"|"$HOME/.claude") unset CLAUDE_CONFIG_DIR ;;
+  "~/"*) export CLAUDE_CONFIG_DIR="$HOME/${HAL_CLAUDE_DIR#"~/"}" ;;
+  *) export CLAUDE_CONFIG_DIR="$HAL_CLAUDE_DIR" ;;
+esac
+exec "${CLAUDE_BIN:-claude}" -p /usage --output-format json --no-session-persistence"#
                 .to_owned(),
-        ]);
+        ];
         let start = Spawn::new(cmd).cwd("/tmp").start(USAGE_PROC);
         if let Err(err) = start {
             self.usage_error = Some(format!("Couldn't run Claude Code: {err}"));
@@ -393,7 +396,20 @@ impl Claude {
                         }),
                 );
             }
-            if let Some(note) = &report.note {
+            if report.non_subscription {
+                let msg = if self.usage_dir.is_empty() {
+                    "Usage allowance is only available for Claude.ai subscriptions (this config \
+                     uses an API token or custom endpoint)."
+                        .to_owned()
+                } else {
+                    format!(
+                        "No subscription allowance for {} — it uses an API token or custom \
+                         endpoint instead of a Claude.ai login.",
+                        self.usage_dir
+                    )
+                };
+                col = col.child(text(msg).text_xs().text_color("text-muted"));
+            } else if let Some(note) = &report.note {
                 col = col.child(text(note.clone()).text_xs().text_color("text-muted"));
             }
         } else if !checking && self.usage_error.is_none() {

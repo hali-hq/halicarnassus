@@ -29,6 +29,9 @@ pub struct Report {
     pub buckets: Vec<Bucket>,
     /// Extra usage spend line when present without a percentage.
     pub extra: Option<String>,
+    /// `/usage` fell back to `/cost` ("Estimated cost: …"), meaning this config
+    /// folder uses an API key or custom endpoint rather than a Claude.ai login.
+    pub non_subscription: bool,
 }
 
 /// Parse `claude -p /usage --output-format json`'s stdout. Returns `Err` when
@@ -77,7 +80,12 @@ pub fn parse_text(text: &str) -> Report {
             note = Some(line.to_owned());
         }
     }
-    Report { note, buckets, extra }
+    let non_subscription =
+        buckets.is_empty() && note.as_deref().is_some_and(|n| n.starts_with("Estimated cost:"));
+    if non_subscription {
+        note = None;
+    }
+    Report { note, buckets, extra, non_subscription }
 }
 
 /// Parse `"<Label>: <N>% used[ · <reset>]"`.
@@ -180,10 +188,18 @@ mod tests {
 
         let api_key = parse_text("Usage limits are only available for Claude.ai subscribers.");
         assert!(api_key.buckets.is_empty());
+        assert!(!api_key.non_subscription);
         assert_eq!(
             api_key.note.as_deref(),
             Some("Usage limits are only available for Claude.ai subscribers.")
         );
+
+        let cost_fallback = parse_text(
+            "Estimated cost:        $0.0000\nTotal duration (API):  0s\nUsage:                 0 input",
+        );
+        assert!(cost_fallback.buckets.is_empty());
+        assert!(cost_fallback.non_subscription);
+        assert_eq!(cost_fallback.note, None);
     }
 
     #[test]
