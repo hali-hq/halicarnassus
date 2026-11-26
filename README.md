@@ -6,12 +6,13 @@
 
 <p align="center">
   <strong>A native macOS workspace for coding agents.</strong><br />
-  Built in Rust with <a href="https://gpui.rs">GPUI</a> — fast, keyboard-first, and customizable down to every panel.
+  Built in Rust with <a href="https://gpui.rs">GPUI</a> — as simple as a single chat, or as dense as a full tiled cockpit.
 </p>
 
 <p align="center">
   <a href="https://github.com/CremboC/halicarnassus/releases">Download</a> ·
   <a href="#features">Features</a> ·
+  <a href="#simple-or-complex">Layouts &amp; Workspaces</a> ·
   <a href="#install">Install</a> ·
   <a href="#shortcuts">Shortcuts</a> ·
   <a href="CONTRIBUTOR.md">Contributing</a>
@@ -24,16 +25,39 @@
 ## Features
 
 - **All your coding agents in one place** — Run conversations with **Claude Code**, **OpenAI Codex**, **Google Antigravity**, and **local models** (Ollama or any OpenAI-compatible server), complete with model and effort pickers, permission controls, context meters, and inline approval cards.
-- **Tiling workspaces & built-in tools** — Split panes freely, organize tabs and workspaces (`⌘1`–`⌘9`), and work beside your agents with a fast file viewer, git diffs and commit history, GitHub pull requests, integrated terminals, a native WebKit browser, full-size media previews, and native Mermaid & Vega-Lite charts.
-- **Everything you see is a live plugin** — The layout, sidebar, conversation, composer, command palette, themes, and providers are all sandboxed WebAssembly plugins. Open **Settings → Plugins** — or just ask an agent in any thread to change a panel or build a new one — and watch the window hot-swap while you keep working.
+- **Simple when you want it, powerhouse when you need it** — Stay in a single distraction-free pane with Focus mode (`⇧⌘F`), or split horizontally and vertically into nested tiling layouts, tabs, and **project-tagged workspaces** (`⌘1`–`⌘9`) that each remember their own panes, sidebar visibility, and default project.
+- **Built-in developer tools** — Work beside your agents with a fast file viewer, file tree, git diffs and commit history, GitHub pull requests, integrated terminals, a native WebKit browser, full-size media previews, and native Mermaid & Vega-Lite charts.
+- **Everything you see is a live plugin** — Every panel, layout, theme, and provider is a sandboxed WebAssembly plugin. Open **Settings → Plugins** — or just ask an agent in any thread to tweak a panel or build a new one — and watch the window hot-swap while you keep working.
 - **Native speed, tailored to you** — GPU-accelerated rendering, `⌘K` command palette, rebindable shortcuts, **Dark**, **Light**, **OLED Black**, and **Glass** themes with custom fonts and blur, desktop notifications, and scheduled background runs.
+
+<h2 id="simple-or-complex">Simple or complex — your call</h2>
+
+Start with one quiet thread, or arrange arbitrary horizontal and vertical splits across multiple project workspaces — each with its own layout, tabs, and sidebar state.
+
+<p align="center">
+  <img src="assets/screenshots/tiling-complex.png" alt="Complex nested horizontal and vertical tiling with conversation, Git history, code viewer, file tree, and live git diff across project-tagged workspaces" />
+  <br />
+  <sub><strong>Nested horizontal &amp; vertical tiling</strong> — conversation, Git history, Rust code, live diff, and file tree side by side inside a project-tagged workspace</sub>
+</p>
 
 <table>
   <tr>
     <td width="50%" align="center">
+      <img src="assets/screenshots/focus-mode.png" alt="Focus mode showing a single centered conversation with zero chrome" />
+      <br />
+      <sub><strong>Focus mode (<code>⇧⌘F</code>)</strong> — strip everything away down to a single centered conversation</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/screenshots/workspaces-project.png" alt="Project-tagged workspaces in the title bar with the project assignment popover open" />
+      <br />
+      <sub><strong>Project workspaces (<code>⌘1</code>–<code>9</code>)</strong> — tag each workspace with a project to scope tabs, layouts, and new threads</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
       <img src="assets/screenshots/palette-light.png" alt="Warm light theme with the Command Palette open" />
       <br />
-      <sub><strong>Light theme &amp; ⌘K Command Palette</strong> — jump to threads, files, layouts, and commands</sub>
+      <sub><strong>Light theme &amp; <code>⌘K</code> Command Palette</strong> — jump to threads, files, layouts, and commands</sub>
     </td>
     <td width="50%" align="center">
       <img src="assets/screenshots/appearance.png" alt="Appearance settings showing Dark, Light, OLED Black, and Glass themes" />
@@ -82,7 +106,8 @@ Every keybinding can be customized in **Settings → Keybindings** — and holdi
 | :--- | :--- |
 | `⌘K` | Open command palette |
 | `⌘,` | Open Settings |
-| `⌘B` | Toggle sidebar |
+| `⌘B` | Toggle sidebar (per workspace) |
+| `⇧⌘F` | Toggle focus mode (single centered pane) |
 | `⌘D` / `⇧⌘D` | Split pane right / down |
 | `⌘T` / `⌘W` | New / close tab (or pane) |
 | `⌘Z` | Reopen closed pane or tab |
