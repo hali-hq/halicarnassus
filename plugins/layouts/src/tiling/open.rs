@@ -181,18 +181,19 @@ impl Tiling {
         changed
     }
 
-    /// ⌘⇧N: a new thread in a new pane beside the one used last (in the
-    /// project of the thread that pane shows, else the workspace's), focused,
-    /// with the composer ready. The thread arrives as the active one (see
-    /// `thread_activated`).
-    pub fn new_thread_pane(&mut self) {
+    /// Start a thread beside the pane last used. The sidebar can supply a
+    /// project, otherwise use the pane's thread project or the workspace's.
+    /// The thread arrives through `thread_activated`.
+    pub fn new_thread_pane(&mut self, project: Option<String>) {
         let beside = self.command_pane();
-        let cwd = self
-            .root
-            .pane(beside)
-            .and_then(|p| p.show.strip_prefix("thread:"))
-            .filter(|t| !t.is_empty())
-            .and_then(|t| project_holding(&host::projects(), t))
+        let cwd = project
+            .or_else(|| {
+                self.root
+                    .pane(beside)
+                    .and_then(|p| p.show.strip_prefix("thread:"))
+                    .filter(|t| !t.is_empty())
+                    .and_then(|t| project_holding(&host::projects(), t))
+            })
             .or_else(|| self.project.clone());
         let pane = Pane::new(self.next_id, "");
         self.next_id += 1;
