@@ -196,6 +196,18 @@ impl El {
         self.on(EventKind::DropReference, action)
     }
 
+    /// Drag an item offered via `host::set_mentionables` into the composer.
+    /// Pass the registered source kind and the item's token.
+    pub fn draggable_mention(self, kind: &str, token: &str) -> Self {
+        self.draggable_reference(format!("mention:{kind}:{token}"))
+    }
+
+    /// Accept mention references from any plugin. `UiEvent::ReferenceDropped`
+    /// carries `mention:<kind>:<token>` and the supplied action.
+    pub fn mention_drop_target(self, action: impl Into<String>) -> Self {
+        self.reference_drop_target(format!("\0mention:{}", action.into()))
+    }
+
     // ---- Input-only options ---------------------------------------------------
 
     /// For [`text_input`]: keystrokes to receive as `UiEvent::InputKey`.
