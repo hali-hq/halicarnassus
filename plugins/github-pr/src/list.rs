@@ -64,20 +64,28 @@ impl ListTab {
     }
 }
 
-/// What a tab searches for in a scope (`None`: all of GitHub). `None` when
-/// there's nothing to search: every open pull request on GitHub isn't a list.
-pub(crate) fn search_query(tab: ListTab, scope: Option<&str>) -> Option<String> {
+/// How long typing in the search box settles before it searches (ms).
+const SEARCH_SETTLE_MS: u32 = 350;
+/// Timer token for a list view's search: this, then the view id.
+pub(crate) const SEARCH_TIMER: &str = "search:";
+
+/// What a tab searches for in a scope (`None`: all of GitHub), with the
+/// words typed in the search box. `None` when there's nothing to search:
+/// every open pull request on GitHub isn't a list.
+pub(crate) fn search_query(tab: ListTab, scope: Option<&str>, words: &str) -> Option<String> {
     let who = match tab {
         ListTab::Mine => Some("author:@me"),
         ListTab::Review => Some("review-requested:@me"),
         ListTab::Open => None,
     };
-    if who.is_none() && scope.is_none() {
+    let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    if who.is_none() && scope.is_none() && words.is_empty() {
         return None;
     }
     let repo = scope.map(|s| format!("repo:{s}"));
     let parts = ["is:pr is:open archived:false"].into_iter().map(str::to_owned);
     let parts = parts.chain(who.map(str::to_owned)).chain(repo);
+    let parts = parts.chain((!words.is_empty()).then_some(words));
     Some(parts.chain(["sort:updated-desc".to_owned()]).collect::<Vec<_>>().join(" "))
 }
 
@@ -92,13 +100,19 @@ pub(crate) struct List {
     error: Option<String>,
     /// When it was last read (Unix seconds; 0: never).
     fetched: u64,
+    /// Words typed in the search box: kept in memory only, not in `kv`.
+    typed: bool,
 }
 
 /// A pane showing the list.
 #[derive(Default)]
 pub(crate) struct Ask {
-    /// `gh` is looking up what was typed in the box.
-    pub resolving: bool,
+    /// What the search box holds now.
+    pub typed: String,
+    /// The words searched for: `typed` once typing settles.
+    pub search: String,
+    /// Counts the box's changes: only the last one's timer searches.
+    pub typing: u32,
     /// `gh` is looking for the branch's pull request (the launcher).
     pub looking: bool,
     /// Why the box's last lookup failed.
@@ -165,13 +179,23 @@ impl Prs {
     /// The search a list view shows now.
     fn query_of(&self, view: u64) -> Option<String> {
         let ask = self.ask(view)?;
-        search_query(ask.tab, ask.scope.as_deref())
+        search_query(ask.tab, ask.scope.as_deref(), &ask.search)
     }
 
-    /// Read a list: never read, or `force`d.
-    fn fetch_list(&mut self, query: &str, force: bool) {
+    /// Read the list view `view` shows: never read, or `force`d.
+    fn fetch_view_list(&mut self, view: u64, force: bool) {
+        let typed = self.ask(view).is_some_and(|a| !a.search.is_empty());
+        if let Some(query) = self.query_of(view) {
+            self.fetch_list(&query, typed, force);
+        }
+    }
+
+    /// Read a list: never read, or `force`d. A `typed` search isn't stored.
+    fn fetch_list(&mut self, query: &str, typed: bool, force: bool) {
         let now = host::now();
-        let list = self.lists.entry(query.to_owned()).or_insert_with(|| stored_list(query));
+        let list = self.lists.entry(query.to_owned()).or_insert_with(|| {
+            if typed { List { typed, ..List::default() } } else { stored_list(query) }
+        });
         if let Some((id, started)) = list.reading.clone() {
             if now < started + GIVE_UP_SECS {
                 self.tick_at(started + GIVE_UP_SECS);
@@ -216,7 +240,9 @@ impl Prs {
         match gh::parse_search(out) {
             Ok((rows, total)) if ok => {
                 let changed = list.rows != rows || list.total != total;
-                remember("list:", LIST_INDEX, STORED_LISTS, query, changed.then_some(out));
+                if !list.typed {
+                    remember("list:", LIST_INDEX, STORED_LISTS, query, changed.then_some(out));
+                }
                 list.rows = rows;
                 list.total = total;
                 list.error = None;
@@ -224,8 +250,10 @@ impl Prs {
             Ok(_) => list.error = Some(gh::failure(out)),
             Err(err) => list.error = Some(err),
         }
-        // Remember the repositories seen, for the picker.
-        let seen: Vec<String> = list.rows.iter().map(|r| r.key.slug()).collect();
+        // Remember the repositories seen, for the picker (not a search's:
+        // it may be anyone's).
+        let seen: Vec<String> =
+            if list.typed { Vec::new() } else { list.rows.iter().map(|r| r.key.slug()).collect() };
         for repo in seen {
             if !self.scopes.contains(&repo) && self.scopes.len() < MAX_SCOPES {
                 self.scopes.push(repo);
@@ -233,7 +261,7 @@ impl Prs {
         }
         let last = list.rows.len().saturating_sub(1);
         for ask in self.panes.values_mut().filter_map(|p| p.ask.as_mut()) {
-            if search_query(ask.tab, ask.scope.as_deref()).as_deref() == Some(query) {
+            if search_query(ask.tab, ask.scope.as_deref(), &ask.search).as_deref() == Some(query) {
                 ask.selected = ask.selected.min(last);
             }
         }
@@ -283,16 +311,14 @@ impl Prs {
             .get(&query)
             .is_some_and(|l| l.fetched > 0 && host::now() >= l.fetched + STALE_SECS);
         if stale {
-            self.fetch_list(&query, true);
+            self.fetch_view_list(view, true);
         }
     }
 
     /// Draw a pane showing the list. `showing`: the pull request it showed
     /// before `/`, if any.
     pub(crate) fn render_list(&mut self, view: &ViewInfo, showing: Option<&str>) -> El {
-        if let Some(query) = self.query_of(view.id) {
-            self.fetch_list(&query, false);
-        }
+        self.fetch_view_list(view.id, false);
         // The workspace's repository, offered first in the picker.
         let folder = self.ask(view.id).and_then(|a| a.folder.clone());
         if let Some(folder) = folder
@@ -322,7 +348,7 @@ impl Prs {
             .map(|k| self.candidate_projects(&k.slug()))
             .unwrap_or_default();
         let Some(ask) = self.ask(view.id) else { return div() };
-        let query = search_query(ask.tab, ask.scope.as_deref());
+        let query = search_query(ask.tab, ask.scope.as_deref(), &ask.search);
         let list = query.as_ref().and_then(|q| self.lists.get(q));
         let keys = self.keys.as_deref().unwrap_or_default();
         let place = Place {
@@ -362,11 +388,7 @@ impl Prs {
                 self.set_scope(view, Some(arg.to_owned()).filter(|a| gh::is_repo(a)));
                 return;
             }
-            "list-refresh" => {
-                if let Some(query) = self.query_of(view) {
-                    self.fetch_list(&query, true);
-                }
-            }
+            "list-refresh" => self.fetch_view_list(view, true),
             _ => return,
         }
         host::request_render();
@@ -459,23 +481,24 @@ impl Prs {
                 return;
             }
         }
+        let picking = self.ask(view.id).is_some_and(|a| a.picking);
         match key {
             "down" => self.step(view.id, 1),
             "up" => self.step(view.id, -1),
-            "enter" if text.is_empty() => self.open_selected(view.id, false),
-            "enter" if self.ask(view.id).is_some_and(|a| a.picking) && gh::is_repo(text) => {
+            "enter" if picking && gh::is_repo(text) => {
                 host::set_input_text(&input_id(&self.panes.key(view.id)), "");
+                self.searched(view.id, "");
                 self.set_scope(view.id, Some(text.to_owned()));
             }
-            "enter" => {
-                // A number, in a repository picked: no need to ask gh.
-                let scope = self.ask(view.id).and_then(|a| a.scope.clone());
-                let scoped = scope.filter(|_| text.parse::<u64>().is_ok());
-                let which = scoped.map_or_else(|| text.to_owned(), |repo| format!("{repo}#{text}"));
-                self.ask_for(view, &which);
+            "enter" if picking => {}
+            // Typed but not searched yet: search now; else open the pick.
+            "enter" if self.ask(view.id).is_some_and(|a| a.search != text) => {
+                self.searched(view.id, text);
             }
+            "enter" => self.open_selected(view.id, false),
             "escape" if !text.is_empty() => {
                 host::set_input_text(&input_id(&self.panes.key(view.id)), "");
+                self.searched(view.id, "");
             }
             "escape" if self.ask(view.id).is_some_and(|a| a.picking) => {
                 self.list_action(view.id, "scope", "");
@@ -484,6 +507,49 @@ impl Prs {
             "escape" => host::focus_view_itself(view.id),
             _ => {}
         }
+    }
+
+    /// Whether `input` is the search box of view `view`'s list.
+    pub(crate) fn is_list_input(&self, view: u64, input: &str) -> bool {
+        let pane_key = self.panes.key(view);
+        input.strip_prefix("which-").is_some_and(|raw| self.panes.resolve_key(raw) == pane_key)
+    }
+
+    /// The search box's text changed: search once typing settles (not
+    /// while it holds a repository for the picker).
+    pub(crate) fn list_input_changed(&mut self, view: u64, text: &str) {
+        let Some(ask) = self.ask_mut(view) else { return };
+        text.trim().clone_into(&mut ask.typed);
+        ask.typing = ask.typing.wrapping_add(1);
+        if !ask.picking && ask.typed != ask.search {
+            host::set_timer(SEARCH_SETTLE_MS, &format!("{SEARCH_TIMER}{view}:{}", ask.typing));
+        }
+    }
+
+    /// A search timer fired (`<view>:<change>`): if nothing was typed in
+    /// that view since, search what's typed.
+    pub(crate) fn search_settled(&mut self, token: &str) {
+        let Some((view, typing)) = token.split_once(':') else { return };
+        let (Ok(view), Ok(typing)) = (view.parse::<u64>(), typing.parse::<u32>()) else { return };
+        let Some(ask) = self.ask(view) else { return };
+        if !ask.picking && ask.typing == typing {
+            let typed = ask.typed.clone();
+            self.searched(view, &typed);
+        }
+    }
+
+    /// Show the list `words` find in `view` (none: the tab's own list).
+    fn searched(&mut self, view: u64, words: &str) {
+        let Some(ask) = self.ask_mut(view) else { return };
+        words.clone_into(&mut ask.typed);
+        if ask.search == words {
+            return;
+        }
+        words.clone_into(&mut ask.search);
+        ask.selected = 0;
+        let pane_key = self.panes.key(view);
+        host::scroll_to_child(&rows_id(&pane_key), 0);
+        host::request_render();
     }
 }
 
@@ -577,9 +643,14 @@ fn draw(
                 .on_click("list-refresh")
         });
     let placeholder = if ask.picking {
-        "owner/repo to list, or a pull request to open"
+        "owner/repo to list"
     } else {
-        "Open: a URL, owner/repo#123, a number or a branch"
+        match ask.tab {
+            ListTab::Mine => "Search your pull requests",
+            ListTab::Review => "Search pull requests waiting on your review",
+            ListTab::Open if scope.is_some() => "Search this repository's pull requests",
+            ListTab::Open => "Search open pull requests on GitHub",
+        }
     };
     // The box takes ↑↓ ↩ Esc, and the tab keys, so Tab switches tabs there too.
     let tab_keys = [keys_of(keys, "next-tab"), keys_of(keys, "prev-tab")].concat();
@@ -606,8 +677,6 @@ fn draw(
         Some(("Waiting for you to let Pull requests run gh.".to_owned(), "warning", false))
     } else if ask.looking {
         Some(("Looking for this branch's pull request…".to_owned(), "text-muted", true))
-    } else if ask.resolving {
-        Some(("Looking it up…".to_owned(), "text-muted", true))
     } else if let Some(error) = &ask.error {
         Some((error.clone(), "danger", false))
     } else {
@@ -642,9 +711,9 @@ fn draw(
                     .child(tab.label())
             }),
         );
-    let body = match (search_query(ask.tab, scope), list) {
+    let body = match (search_query(ask.tab, scope, &ask.search), list) {
         (None, _) => view::message(
-            "Pick a repository to list its open pull requests.",
+            "Pick a repository to list its open pull requests, or search.",
             Some(&format!(
                 "{} picks one; Mine and Review requested search all of GitHub.",
                 key("scope")
@@ -774,8 +843,10 @@ fn rows(
     if list.rows.is_empty() {
         return if list.fetched == 0 {
             view::message("Reading the list…", None)
-        } else {
+        } else if ask.search.is_empty() {
             view::message("No open pull requests here.", None)
+        } else {
+            view::message(&format!("No open pull requests match “{}”.", ask.search), None)
         };
     }
     let more = (list.total > list.rows.len() as u64).then(|| {
@@ -913,17 +984,30 @@ mod tests {
     #[test]
     fn searches() {
         assert_eq!(
-            search_query(ListTab::Mine, None).as_deref(),
+            search_query(ListTab::Mine, None, "").as_deref(),
             Some("is:pr is:open archived:false author:@me sort:updated-desc")
         );
         assert_eq!(
-            search_query(ListTab::Review, Some("o/r")).as_deref(),
+            search_query(ListTab::Review, Some("o/r"), "").as_deref(),
             Some("is:pr is:open archived:false review-requested:@me repo:o/r sort:updated-desc")
         );
         assert_eq!(
-            search_query(ListTab::Open, Some("o/r")).as_deref(),
+            search_query(ListTab::Open, Some("o/r"), "").as_deref(),
             Some("is:pr is:open archived:false repo:o/r sort:updated-desc")
         );
-        assert_eq!(search_query(ListTab::Open, None), None);
+        assert_eq!(search_query(ListTab::Open, None, "  "), None);
+    }
+
+    #[test]
+    fn searches_typed_words() {
+        assert_eq!(
+            search_query(ListTab::Mine, None, "  fix   drafts ").as_deref(),
+            Some("is:pr is:open archived:false author:@me fix drafts sort:updated-desc")
+        );
+        // Words alone search all of GitHub's open pull requests.
+        assert_eq!(
+            search_query(ListTab::Open, None, "keep message").as_deref(),
+            Some("is:pr is:open archived:false keep message sort:updated-desc")
+        );
     }
 }

@@ -326,10 +326,10 @@ enum Job {
     Files(String, u64),
     /// A file's patch: the pull request, its files' generation, the path.
     Patch(String, u64, String),
-    /// Find a pull request's URL; show it in this view (by its id and what
-    /// it shows), or open it where the layout likes. `true`: the branch's
-    /// (the launcher looking), which may well have none.
-    Resolve(Option<(u64, String)>, bool),
+    /// Find a pull request's URL. With a view (by its id and what it
+    /// shows): the branch's, the launcher looking there, which may well
+    /// have none. Without: Claude asked, so open it where the layout likes.
+    Resolve(Option<(u64, String)>),
     /// A list's search.
     List(String),
     /// Which repository a checkout is (its folder path).
@@ -456,7 +456,9 @@ impl Plugin for Prs {
             }
             if let Some(tab) = text("list").as_deref().and_then(list::ListTab::parse) {
                 let scope = text("scope").filter(|s| gh::is_repo(s));
-                state.ask = Some(Ask { tab, scope, ..Ask::default() });
+                let search = text("search").unwrap_or_default();
+                let typed = search.clone();
+                state.ask = Some(Ask { tab, scope, search, typed, ..Ask::default() });
             }
             if state.pr.is_some() || state.ask.is_some() {
                 self.panes.insert_slot(slot.clone(), state);
@@ -493,6 +495,10 @@ impl Plugin for Prs {
                 pane.insert("list".to_owned(), Value::String(ask.tab.name().to_owned()));
                 if let Some(scope) = &ask.scope {
                     pane.insert("scope".to_owned(), Value::String(scope.clone()));
+                }
+                // The box keeps its text over a reload: so does its search.
+                if !ask.search.is_empty() {
+                    pane.insert("search".to_owned(), Value::String(ask.search.clone()));
                 }
             }
             if !pane.is_empty() {
@@ -704,6 +710,8 @@ impl Plugin for Prs {
                         input_id.to_owned()
                     };
                     host::focus_input(&resolved);
+                } else if let Some(rest) = token.strip_prefix(list::SEARCH_TIMER) {
+                    self.search_settled(rest);
                 }
             }
             UiEvent::Command(command) if command == "open" => {
@@ -720,7 +728,10 @@ impl Plugin for Prs {
             }
             UiEvent::Action(action) => self.action(&action),
             UiEvent::InputChanged(input) => {
-                if let Some(view) = view {
+                let Some(view) = view else { return };
+                if self.is_list_input(view.id, &input.id) {
+                    self.list_input_changed(view.id, &input.text);
+                } else {
                     self.pr_input_changed(view.id, &input.id, &input.text);
                 }
             }
@@ -732,12 +743,7 @@ impl Plugin for Prs {
             UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),
             UiEvent::InputKey((input, key)) => {
                 let Some(view) = view else { return };
-                let pane_key = self.panes.key(view.id);
-                if input
-                    .id
-                    .strip_prefix("which-")
-                    .is_some_and(|raw| self.panes.resolve_key(raw) == pane_key)
-                {
+                if self.is_list_input(view.id, &input.id) {
                     self.list_input_key(view, &key, &input.text);
                 } else {
                     self.pr_input_key(view.id, &input.id, &key, &input.text);
@@ -771,7 +777,6 @@ impl Plugin for Prs {
                 for ask in self.panes.values_mut().filter_map(|p| p.ask.as_mut()) {
                     ask.launched = false;
                     ask.looking = false;
-                    ask.resolving = false;
                 }
                 for links in self.thread_links.values_mut() {
                     links.checked_branch = None;
@@ -834,7 +839,7 @@ impl Plugin for Prs {
                     self.open(&key, false);
                     return Ok(format!("Showing {key}."));
                 }
-                self.spawn(gh::resolve_args(which), &caller.cwd, Job::Resolve(None, false))?;
+                self.spawn(gh::resolve_args(which), &caller.cwd, Job::Resolve(None))?;
                 Ok(match which {
                     Some(w) => format!(
                         "Looking up pull request {w} in {}; it opens once found.",
@@ -1486,15 +1491,14 @@ impl Prs {
             Job::ThreadBranch(thread, dir, branch) => {
                 self.thread_branch_resolved(id, &thread, &dir, &branch, &out, ok);
             }
-            Job::Resolve(target, branch) => {
+            Job::Resolve(target) => {
                 let key = out.lines().rev().find_map(Key::parse).filter(|_| ok);
                 match (key, target) {
-                    // The branch's, after the user picked or typed another
-                    // meanwhile (or left the list): theirs wins.
+                    // The branch's, after the user picked another meanwhile
+                    // (or left the list): theirs wins.
                     (Some(_), Some((view, _)))
-                        if branch
-                            && !(self.list_views.contains(&view)
-                                && self.ask(view).is_some_and(|a| a.looking && !a.resolving)) => {}
+                        if !(self.list_views.contains(&view)
+                            && self.ask(view).is_some_and(|a| a.looking)) => {}
                     (Some(key), Some((view, shown))) => {
                         self.leave_list(view);
                         // The keyboard only if it's still in that pane: the
@@ -1505,18 +1509,10 @@ impl Prs {
                     // Claude asked (`call`): don't take the user's keyboard.
                     (Some(key), None) => self.open(&key, false),
                     // The branch has none: the list is what's wanted.
-                    (None, Some((view, _))) if branch => {
+                    (None, Some((view, _))) => {
                         if let Some(ask) = self.ask_mut(view) {
                             ask.looking = false;
                             ask.note = Some(fail(&out));
-                        }
-                    }
-                    (None, Some((view, _))) => {
-                        let key = self.panes.key(view);
-                        if let Some(ask) = self.ask_mut(view) {
-                            ask.resolving = false;
-                            ask.error = Some(fail(&out));
-                            host::focus_input(&list::input_id(&key));
                         }
                     }
                     (None, None) => notify_error("Couldn't find the pull request", &fail(&out)),
@@ -1715,7 +1711,7 @@ impl Prs {
         let mut result = None;
         if let Some(dir) = &folder {
             let shown = Ref::of(view).map(|r| r.as_string()).unwrap_or_default();
-            let job = Job::Resolve(Some((view.id, shown)), true);
+            let job = Job::Resolve(Some((view.id, shown)));
             result = Some(self.spawn(gh::resolve_args(None), dir, job));
         }
         if let Some(ask) = self.ask_mut(view.id) {
@@ -1730,54 +1726,6 @@ impl Prs {
         }
         // The pane, not the box: the list's keys work at once; `/` searches.
         focus_soon(view.id);
-    }
-
-    /// The user typed which pull request to show in `view`.
-    fn ask_for(&mut self, view: &ViewInfo, which: &str) {
-        if which.is_empty() {
-            return;
-        }
-        // `gh` would read it as a flag.
-        if which.starts_with('-') {
-            if let Some(ask) = self.ask_mut(view.id) {
-                ask.error = Some(NOT_A_PR.into());
-            }
-            return;
-        }
-        if let Some(ask) = self.ask_mut(view.id) {
-            ask.looking = false;
-        }
-        let shown = Ref::of(view).map(|r| r.as_string()).unwrap_or_default();
-        if let Some(key) = Key::parse(which) {
-            self.leave_list(view.id);
-            self.show_instead(&shown, &key, true);
-            return;
-        }
-        let Some(ask) = self.ask(view.id) else { return };
-        let Some(folder) = ask.folder.clone() else {
-            if let Some(ask) = self.ask_mut(view.id) {
-                ask.error = Some(
-                    "There's no checkout here to look a number or branch up in: \
-                     give a URL or owner/repo#123."
-                        .into(),
-                );
-            }
-            return;
-        };
-        let result = self.spawn(
-            gh::resolve_args(Some(which)),
-            &folder,
-            Job::Resolve(Some((view.id, shown)), false),
-        );
-        if let Some(ask) = self.ask_mut(view.id) {
-            match result {
-                Ok(_) => {
-                    ask.resolving = true;
-                    ask.error = None;
-                }
-                Err(err) => ask.error = Some(err),
-            }
-        }
     }
 
     /// Esc in the list: back to the pull request `/` left there, if any.
@@ -1804,7 +1752,6 @@ impl Prs {
         self.list_views.remove(&view);
         if let Some(ask) = self.ask_mut(view) {
             ask.looking = false;
-            ask.resolving = false;
             ask.review_target = None;
         }
     }
@@ -1941,13 +1888,16 @@ impl Prs {
                 let number = name.rsplit_once('#').map_or(name.as_str(), |(_, n)| n);
                 CatalogEntry {
                     reference: Ref::new(ID, name.clone()).as_string(),
-                    title: if title.is_empty() {
+                    // Short, for the pane's header and tab: the pane shows
+                    // the repository and title itself. ⌘K reads the title
+                    // in the detail (and finds it by it).
+                    title: if title.is_empty() { name.clone() } else { format!("#{number}") },
+                    icon: Some("git-branch".into()),
+                    detail: Some(if title.is_empty() {
                         name.clone()
                     } else {
-                        format!("#{number} {title}")
-                    },
-                    icon: Some("git-branch".into()),
-                    detail: Some(name.clone()),
+                        format!("{name}  ·  {title}")
+                    }),
                     keywords: KEYWORDS.map(str::to_owned).to_vec(),
                     ..Default::default()
                 }
