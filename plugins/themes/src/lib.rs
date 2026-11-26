@@ -116,8 +116,32 @@ const APP_ICONS: [(&str, &str); 3] =
 const TRANSPARENCY_PRESETS: [u8; 5] = [0, 12, 25, 41, 58];
 const BLUR_PRESETS: &[u8] = &[0, 12, 30, 60];
 const TRANSPARENCY_KEY: &str = "transparency-percent";
+const LIGHT_TRANSPARENCY_KEY: &str = "transparency-percent:light";
 const BLUR_RADIUS_KEY: &str = "blur-radius";
 const SLIDER_MAX: u8 = 100;
+
+fn default_transparency(theme_id: &str) -> u8 {
+    if theme_id == "light" { 0 } else { 12 }
+}
+
+fn transparency_key(theme_id: &str) -> &'static str {
+    if theme_id == "light" { LIGHT_TRANSPARENCY_KEY } else { TRANSPARENCY_KEY }
+}
+
+fn saved_transparency(theme_id: &str) -> u8 {
+    let default = default_transparency(theme_id);
+    if theme_id == "light" {
+        return host::kv_get(LIGHT_TRANSPARENCY_KEY)
+            .and_then(|s| s.parse::<u8>().ok())
+            .map_or(default, |v| v.min(SLIDER_MAX));
+    }
+    // Glass used the Smoky preset when the old Transparency control was Off.
+    let mut legacy_transparency = TRANSPARENCY_PRESETS;
+    if theme_id == "glass" {
+        legacy_transparency[0] = legacy_transparency[2];
+    }
+    saved_slider(TRANSPARENCY_KEY, SEE_THROUGH_KEY, &legacy_transparency, default)
+}
 
 fn saved_slider(key: &str, old_key: &str, presets: &[u8], default: u8) -> u8 {
     if let Some(value) = host::kv_get(key).and_then(|s| s.parse::<u8>().ok()) {
@@ -194,7 +218,7 @@ const THEMES: &[Theme] = &[
     Theme {
         id: "glass",
         name: "Glass",
-        description: "See-through frosted panels over your blurred desktop",
+        description: "Transparent frosted panels over your blurred desktop",
         tokens: GLASS,
         preview: [
             0x2a2d3aff, 0x23252fff, 0x343744ff, 0x4a4d5cff, 0xf2f2f5ff, 0xb4b6c2ff, 0xdfc69aff,
@@ -349,11 +373,12 @@ impl Themes {
     fn apply(&mut self, id: &str) {
         let Some(theme) = find(id) else { return };
         self.current = theme.id.to_owned();
+        self.see_through = saved_transparency(theme.id);
         let alpha = (u32::from(100 - self.see_through) * 255 + 50) / 100;
         let mut tokens: Vec<(String, u32)> =
             theme.tokens.iter().map(|&(t, rgba)| (t.to_owned(), rgba)).collect();
         if self.see_through > 0 || theme.id == "glass" {
-            // The panes go see-through: the background at the level's opacity,
+            // The panes go transparent: the background at the level's opacity,
             // the sidebar a lighter tint over it (it's drawn on top). Glass's
             // sidebar is a tint already.
             let base = |token: &str| {
@@ -380,9 +405,9 @@ impl Themes {
         host::set_theme(&tokens);
     }
 
-    fn set_see_through(&mut self, level: u8) {
+    fn set_transparency(&mut self, level: u8) {
         self.see_through = level.min(SLIDER_MAX);
-        host::kv_set(TRANSPARENCY_KEY, Some(&self.see_through.to_string()));
+        host::kv_set(transparency_key(&self.current), Some(&self.see_through.to_string()));
         let current = self.current.clone();
         self.apply(&current);
     }
@@ -570,7 +595,7 @@ impl Themes {
             .flex_row()
             .items_center()
             .gap(10.)
-            .child(div().w(84.).child(text(label.to_owned()).text_xs().text_color("text-muted")))
+            .child(div().w(92.).child(text(label.to_owned()).text_xs().text_color("text-muted")))
             .child(div().flex_1().min_w_0().max_w(240.).child(slider(prefix, u32::from(value))))
             .child(text(format!("{value}{unit}")).w(48.).text_xs().text_color("text-muted"))
     }
@@ -581,7 +606,7 @@ impl Themes {
             .flex_row()
             .items_center()
             .gap(10.)
-            .child(div().w(84.).child(text(label.to_owned()).text_xs().text_color("text-muted")))
+            .child(div().w(92.).child(text(label.to_owned()).text_xs().text_color("text-muted")))
             .child(
                 div()
                     .flex_row()
@@ -686,7 +711,11 @@ impl Plugin for Themes {
             .description("Color themes: Dark, Light, OLED Black and Glass. Settings → Appearance")
             .settings("themes", "Appearance", "palette")
             .setting("theme", "Theme", "dark light oled black glass colors")
-            .setting("see-through", "See-through", "transparent translucent opacity window desktop")
+            .setting(
+                "transparency",
+                "Transparency",
+                "see-through transparent translucent opacity window desktop",
+            )
             .setting("blur", "Blur", "frosted glass backdrop")
             .setting("motion", "Motion", "animation animate transitions fade glide reduce motion")
             .setting(
@@ -727,8 +756,8 @@ impl Plugin for Themes {
                     None,
                 );
         }
-        m.command("clearer", "Appearance: more see-through", None)
-            .command("frostier", "Appearance: less see-through", None)
+        m.command("clearer", "Appearance: more transparency", None)
+            .command("frostier", "Appearance: less transparency", None)
             .command("more-blur", "Appearance: more blur", None)
             .command("less-blur", "Appearance: less blur", None)
             .build()
@@ -754,13 +783,6 @@ impl Plugin for Themes {
             host::kv_get(key).and_then(|s| s.parse().ok()).filter(|l: &usize| *l < len)
         };
         host::sliders(&[(SEE_THROUGH_KEY.into(), 101), (BLUR_KEY.into(), 101)]);
-        // Glass used the Smoky preset when the old See-through control was Off.
-        let mut legacy_transparency = TRANSPARENCY_PRESETS;
-        if host::kv_get(THEME_KEY).as_deref() == Some("glass") {
-            legacy_transparency[0] = legacy_transparency[2];
-        }
-        self.see_through =
-            saved_slider(TRANSPARENCY_KEY, SEE_THROUGH_KEY, &legacy_transparency, 12);
         self.blur = saved_slider(BLUR_RADIUS_KEY, BLUR_KEY, BLUR_PRESETS, 60);
         host::set_blur(f32::from(self.blur));
         self.motion = saved(MOTION_KEY, MOTION.len()).unwrap_or(MOTION_DEFAULT);
@@ -794,8 +816,8 @@ impl Plugin for Themes {
             .child(div().pt(8.).child(settings_heading("Fonts", hl == Some("fonts"))))
             .child(self.font_picker("Interface", Slot::Ui))
             .child(self.font_picker("Code and terminal", Slot::Mono))
-            .child(div().pt(8.).child(settings_heading("Appearance", matches!(hl, Some("see-through" | "blur")))))
-            .child(Self::slider_row("See-through", SEE_THROUGH_KEY, self.see_through, "%"))
+            .child(div().pt(8.).child(settings_heading("Appearance", matches!(hl, Some("transparency" | "blur")))))
+            .child(Self::slider_row("Transparency", SEE_THROUGH_KEY, self.see_through, "%"))
             .child(Self::slider_row("Blur", BLUR_KEY, self.blur, " pt"))
             .child(div().pt(8.).child(settings_heading("Motion", hl == Some("motion"))))
             .child(Self::levels("Motion", &MOTION.map(|(name, ..)| name), self.motion, "motion"))
@@ -817,10 +839,10 @@ impl Plugin for Themes {
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         match event {
             UiEvent::Command(id) if id == "clearer" => {
-                self.set_see_through(next_preset(self.see_through, &TRANSPARENCY_PRESETS, true))
+                self.set_transparency(next_preset(self.see_through, &TRANSPARENCY_PRESETS, true))
             }
             UiEvent::Command(id) if id == "frostier" => {
-                self.set_see_through(next_preset(self.see_through, &TRANSPARENCY_PRESETS, false))
+                self.set_transparency(next_preset(self.see_through, &TRANSPARENCY_PRESETS, false))
             }
             UiEvent::Command(id) if id == "more-blur" => {
                 self.set_blur(next_preset(self.blur, BLUR_PRESETS, true))
@@ -887,7 +909,7 @@ impl Plugin for Themes {
                 } else if let Some(level) =
                     a.strip_prefix("see-through:").and_then(|l| l.parse().ok())
                 {
-                    self.set_see_through(level);
+                    self.set_transparency(level);
                 } else if let Some(level) = a.strip_prefix("blur:").and_then(|l| l.parse().ok()) {
                     self.set_blur(level);
                 } else if let Some(level) = a.strip_prefix("motion:").and_then(|l| l.parse().ok()) {
@@ -931,5 +953,15 @@ mod tests {
         assert_eq!(parse_size("big"), None);
         assert_eq!(size_text(14.), "14");
         assert_eq!(size_text(13.5), "13.5");
+    }
+
+    #[test]
+    fn light_theme_defaults_to_zero_transparency_and_uses_its_own_key() {
+        assert_eq!(default_transparency("light"), 0);
+        assert_eq!(default_transparency("dark"), 12);
+        assert_eq!(default_transparency("oled"), 12);
+        assert_eq!(default_transparency("glass"), 12);
+        assert_eq!(transparency_key("light"), LIGHT_TRANSPARENCY_KEY);
+        assert_eq!(transparency_key("dark"), TRANSPARENCY_KEY);
     }
 }
