@@ -293,7 +293,13 @@ and returns the node drawing it, stretched to fill its box with strokes and radi
   `hal call preview show <path>…`
 - Threads persist in the data folder (`~/Library/Application Support/Halicarnassus`, or
   `Halicarnassium` for a copy built from source) and resume their Claude Code
-  session (`--resume`)
+  session (`--resume`). The host stores the project index, thread metadata and ordered transcript
+  items in `conversations.sqlite` using embedded Turso. The first launch imports `index.json`
+  and every `threads/*.json` together, checks the reconstructed documents and retains the originals.
+  It also saves the verified import as `conversations.imported.sqlite` before opening the UI.
+  This recovery copy reflects the moment of migration. Later saves go to `conversations.sqlite`.
+  Subsequent launches use the database. Stop the app before copying its database and WAL together
+  for independent SQLite inspection. Attachments remain separate files.
 - **Settings → Providers → Claude → Claude config folder** picks the
   `CLAUDE_CONFIG_DIR` sessions run against, e.g. `~/.claude-work` for another account. It's
   saved in `settings.json` in the data folder. With none chosen, the app's own
