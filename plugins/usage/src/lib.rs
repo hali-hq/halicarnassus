@@ -441,6 +441,7 @@ impl UsagePlugin {
 
     /// The summary in the drawer's Session section.
     fn summary(&mut self, thread: &str) -> El {
+        let codex = host::thread_provider(thread).as_deref() == Some("hal.codex");
         let total = host::thread(thread).map_or(0., |t| t.total_cost);
         let key = self.open_key.get_or_insert_with(|| command_key("open-pane")).clone();
         let data = self.data(thread);
@@ -456,7 +457,23 @@ impl UsagePlugin {
                 .child(div().w(56.).flex_none().text_color("text-faint").child(label.to_owned()))
                 .child(div().flex_1().min_w_0().text_color("text").child(value))
         };
-        let mut cost = div().flex_col().gap(2.).child(sel_text(format_cost(total)));
+        let mut cost = div().flex_col().gap(2.);
+        if codex && !fake {
+            cost = cost.child(mount(
+                Ref::panel("hal.codex/thread-cost"),
+                "provider-cost",
+                props(&[("thread", thread)]),
+            ));
+            let tokens = sub_tokens(&usage.main.tokens);
+            if tokens > 0 {
+                cost = cost.child(
+                    text(format!("{} main-thread tokens", util::format_tokens(tokens)))
+                        .text_color("text-muted"),
+                );
+            }
+        } else {
+            cost = cost.child(sel_text(format_cost(total)));
+        }
         let mut cache = Vec::new();
         if usage.has_cache {
             // Subagents' included, as in the pane.

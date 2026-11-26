@@ -14,8 +14,38 @@ pub struct Children {
     /// Last reported state, retained across reloads so repeated observations
     /// and follow-up turns use the original drawer row.
     states: BTreeMap<String, String>,
+    details: BTreeMap<String, ChildDetails>,
 }
-hal_sdk::persist!(Children { states });
+hal_sdk::persist!(Children { states, details });
+
+#[derive(Clone, Debug, Default)]
+struct ChildDetails {
+    model: Option<String>,
+    effort: Option<String>,
+    path: Option<String>,
+    prompt: Option<String>,
+}
+hal_sdk::persist!(ChildDetails { model, effort, path, prompt });
+
+impl ChildDetails {
+    fn merge(&mut self, item: &Value) -> bool {
+        let mut changed = false;
+        for (key, field) in [
+            ("model", &mut self.model),
+            ("reasoningEffort", &mut self.effort),
+            ("agentPath", &mut self.path),
+            ("prompt", &mut self.prompt),
+        ] {
+            if let Some(value) = item.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+                && field.as_deref() != Some(value)
+            {
+                *field = Some(value.to_owned());
+                changed = true;
+            }
+        }
+        changed
+    }
+}
 
 impl Children {
     pub fn running(&self, child: &str) -> bool {
@@ -36,17 +66,25 @@ impl Children {
         let call = format!("codex-agent-{child}");
         let previous = self.states.get(child);
         // Activity can precede the spawn result that supplies the prompt.
-        let spawn_details = item.get("tool").and_then(Value::as_str) == Some("spawnAgent")
-            && item.get("status").and_then(Value::as_str) == Some("completed")
-            && item.get("prompt").and_then(Value::as_str).is_some();
-        if previous.is_none() || spawn_details {
-            let prompt = str_field(item, "prompt").unwrap_or_default();
-            let description = str_field(item, "agentPath")
+        let details = self.details.entry(child.into()).or_default();
+        let mut changed = false;
+        if item.get("type").and_then(Value::as_str) == Some("subAgentActivity")
+            || item.get("tool").and_then(Value::as_str) == Some("spawnAgent")
+        {
+            changed = details.merge(item);
+        }
+        if previous.is_none() || changed {
+            let prompt = details.prompt.as_deref().unwrap_or_default();
+            let description = details
+                .path
+                .clone()
                 .or_else(|| prompt.lines().next().map(str::to_owned))
                 .unwrap_or_else(|| "Codex agent".into());
             let input = object([
                 ("description", string(&description)),
-                ("prompt", string(&prompt)),
+                ("prompt", string(prompt)),
+                ("model", string(details.model.as_deref().unwrap_or_default())),
+                ("reasoning_effort", string(details.effort.as_deref().unwrap_or_default())),
                 ("run_in_background", Value::Bool(true)),
             ]);
             out.push(Event::Assistant {
@@ -163,6 +201,33 @@ impl Children {
         if !self.states.contains_key(child) {
             return out;
         }
+        if method == "thread/tokenUsage/updated" {
+            let model = self.details.get(child).and_then(|d| d.model.clone());
+            if let Some((usage, total)) = rpc::request_usage(params, model, Some(child)) {
+                out.push(usage);
+                out.push(Event::Task(TaskEvent::Progress {
+                    id: child.into(),
+                    tool_use_id: Some(format!("codex-agent-{child}")),
+                    tokens: Some(total),
+                    tool_uses: None,
+                    last_tool: None,
+                }));
+            }
+            return out;
+        }
+        if method == "item/completed"
+            && let Some(item) = params.get("item")
+            && let Some(report) = rpc::final_answer(item)
+        {
+            out.push(Event::ToolResults {
+                parent_tool_use_id: None,
+                results: vec![ToolResult {
+                    tool_use_id: format!("codex-agent-{child}"),
+                    content: report.into(),
+                    is_error: false,
+                }],
+            });
+        }
         if matches!(method, "item/started" | "item/completed") {
             for mut event in rpc::events(method, params) {
                 match &mut event {
@@ -192,5 +257,35 @@ impl Children {
             turn.get("error").and_then(|e| str_field(e, "message")),
         );
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn child_model_tokens_tools_and_final_answer_stay_with_the_child() {
+        let mut children = Children::default();
+        let activity = Value::parse(r#"{"type":"subAgentActivity","agentThreadId":"c","agentPath":"/root/test","kind":"started","model":"model-x","reasoningEffort":"medium"}"#).unwrap();
+        let launch = children.item(&activity, Some("p"));
+        assert!(
+            matches!(&launch[0], Event::Assistant { blocks,.. } if matches!(&blocks[..], [ContentBlock::ToolUse{input,..}] if str_field(input,"model").as_deref()==Some("model-x") && str_field(input,"reasoning_effort").as_deref()==Some("medium")))
+        );
+        let usage = Value::parse(r#"{"threadId":"c","turnId":"turn","tokenUsage":{"total":{"totalTokens":108},"last":{"inputTokens":100,"cachedInputTokens":80,"outputTokens":8,"reasoningOutputTokens":3}}}"#).unwrap();
+        let events = children.child_notification("c", "thread/tokenUsage/updated", &usage);
+        assert!(
+            matches!(&events[..],[Event::Usage(u),Event::Task(TaskEvent::Progress{tokens:Some(108),..})] if u.tokens.input==20 && u.tokens.output==8 && u.tokens.cache_read==80 && u.parent_tool_use_id.as_deref()==Some("codex-agent-c"))
+        );
+        let sleep =
+            Value::parse(r#"{"item":{"type":"sleep","id":"s","durationMs":60000}}"#).unwrap();
+        assert!(
+            matches!(&children.child_notification("c","item/started",&sleep)[..],[Event::Assistant{parent_tool_use_id: Some(parent),..}] if parent=="codex-agent-c")
+        );
+        let answer = Value::parse(
+            r#"{"item":{"type":"agentMessage","id":"msg","phase":"final_answer","text":"Done."}}"#,
+        )
+        .unwrap();
+        let events = children.child_notification("c", "item/completed", &answer);
+        assert!(events.iter().any(|e| matches!(e,Event::ToolResults{parent_tool_use_id:None,results} if results[0].tool_use_id=="codex-agent-c" && results[0].content=="Done.")));
     }
 }

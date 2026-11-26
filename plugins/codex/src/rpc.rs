@@ -169,6 +169,16 @@ pub fn tool(item: &Value) -> Option<(String, Value)> {
                 ]),
             )
         }
+        "sleep" => {
+            let duration = u64_field(item, "durationMs")?;
+            ("Sleep".into(), object([("duration", string(&format!("{duration} ms")))]))
+        }
+        "dynamicToolCall" => {
+            let tool = str_field(item, "tool")?;
+            let name = str_field(item, "namespace")
+                .map_or_else(|| tool.clone(), |ns| format!("{ns}.{tool}"));
+            (name, item.get("arguments").cloned().unwrap_or(Value::Null))
+        }
         "mcpToolCall" => (
             format!("mcp__{}__{}", str_field(item, "server")?, str_field(item, "tool")?),
             item.get("arguments").cloned().unwrap_or(Value::Null),
@@ -199,6 +209,17 @@ fn tool_result(item: &Value) -> Option<ToolResult> {
             };
             (output, failed || code.is_some_and(|c| c != 0.))
         }
+        "dynamicToolCall" => {
+            let content = item
+                .get("contentItems")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|part| str_field(part, "text"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            (content, failed || item.get("success") == Some(&Value::Bool(false)))
+        }
         "fileChange" => ((if failed { "Not applied" } else { "Applied" }).to_owned(), failed),
         "mcpToolCall" => {
             let error = item.get("error").and_then(|e| str_field(e, "message"));
@@ -212,7 +233,7 @@ fn tool_result(item: &Value) -> Option<ToolResult> {
                 .unwrap_or_default();
             (error.clone().unwrap_or(text), failed || error.is_some())
         }
-        "webSearch" => (String::new(), failed),
+        "sleep" | "webSearch" => (String::new(), failed),
         _ => return None,
     };
     Some(ToolResult { tool_use_id: id, content, is_error })
@@ -325,6 +346,43 @@ fn delta(params: &Value, make: fn(String) -> Delta) -> Vec<Event> {
         .map(|d| Event::BlockDelta { index: 0, delta: make(d) })
         .into_iter()
         .collect()
+}
+
+pub fn final_answer(item: &Value) -> Option<&str> {
+    (item.get("type")?.as_str()? == "agentMessage"
+        && item.get("phase")?.as_str()? == "final_answer")
+        .then(|| item.get("text")?.as_str())
+        .flatten()
+}
+
+/// Thread totals identify repeat deliveries; last contains this single request.
+pub fn request_usage(
+    params: &Value,
+    model: Option<String>,
+    child: Option<&str>,
+) -> Option<(Event, u64)> {
+    let usage = params.get("tokenUsage")?;
+    let total = u64_field(usage.get("total")?, "totalTokens")?;
+    let last = usage.get("last")?;
+    let read = u64_field(last, "cachedInputTokens")?;
+    let input = u64_field(last, "inputTokens")?.saturating_sub(read);
+    let thread = params.get("threadId")?.as_str()?;
+    let turn = params.get("turnId")?.as_str()?;
+    Some((
+        Event::Usage(hal_sdk::agent::RequestUsage {
+            message_id: format!("codex:{thread}:{turn}:{total}"),
+            parent_tool_use_id: child.map(|id| format!("codex-agent-{id}")),
+            model,
+            tokens: hal_sdk::agent::TokenCounts {
+                input,
+                cache_read: read,
+                output: u64_field(last, "outputTokens")?,
+                ..Default::default()
+            },
+            writes_unsplit: false,
+        }),
+        total,
+    ))
 }
 
 /// How full the context window is, from `thread/tokenUsage/updated`: the

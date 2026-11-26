@@ -26,8 +26,11 @@
 //! place) carries on.
 
 mod children;
+mod drawer;
 mod quota;
+mod recorded;
 mod rpc;
+mod terminals;
 
 use std::collections::BTreeMap;
 
@@ -106,6 +109,8 @@ struct Sess {
     /// The tool calls seen, by item: (name, input), for file-change approvals.
     tools: BTreeMap<String, (String, Value)>,
     children: children::Children,
+    terminals: terminals::Terminals,
+    terminal_list_unavailable: bool,
     /// The last context-window report.
     usage: Option<agent::ContextUsage>,
 }
@@ -126,6 +131,8 @@ persist!(Sess {
     last_tool,
     tools,
     children,
+    terminals,
+    terminal_list_unavailable,
     usage
 });
 
@@ -187,6 +194,7 @@ fn interrupted() -> Event {
 
 #[derive(Default)]
 struct Codex {
+    drawer: drawer::DrawerReads,
     sessions: BTreeMap<String, Sess>,
     lines: BTreeMap<String, Lines>,
     /// The model probe's output so far, and anything it said that isn't JSON.
@@ -296,8 +304,8 @@ impl Codex {
         let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
         sess.next_id += 1;
         let n = sess.next_id;
-        sess.pending.insert(n.to_string(), purpose.to_owned());
         Self::write(id, &rpc::request(n, method, params))?;
+        sess.pending.insert(n.to_string(), purpose.to_owned());
         Ok(n.to_string())
     }
 
@@ -323,7 +331,10 @@ impl Codex {
             id,
             "initialize",
             "initialize",
-            object([("clientInfo", client), ("capabilities", Value::Null)]),
+            object([
+                ("clientInfo", client),
+                ("capabilities", object([("experimentalApi", Value::Bool(true))])),
+            ]),
         )?;
         Self::write(id, &rpc::notification("initialized"))?;
         let (approval, sandbox) = rpc::policy(config.permission_mode);
@@ -457,6 +468,17 @@ impl Codex {
                     emit(id, &[Event::ContextUsage(usage)]);
                 }
             }
+            Command::StopTask { task_id } if sess.terminals.process_for(&task_id).is_some() => {
+                let process = sess.terminals.process_for(&task_id).unwrap_or_default();
+                let thread = sess.thread.as_deref().ok_or("No Codex thread for this terminal.")?;
+                let params = object([("threadId", string(thread)), ("processId", string(process))]);
+                self.request(
+                    id,
+                    &format!("stop-terminal:{task_id}"),
+                    "thread/backgroundTerminals/terminate",
+                    params,
+                )?;
+            }
             Command::StopTask { task_id } => {
                 if sess.thread.as_deref() == Some(&task_id) || !sess.children.running(&task_id) {
                     return Err("This Codex agent has no running task.".into());
@@ -585,6 +607,18 @@ impl Codex {
         if let Some(error) = message.get("error") {
             let error = str_field(error, "message").unwrap_or_else(|| error.to_string());
             return match purpose.as_str() {
+                "terminals" => {
+                    sess.terminal_list_unavailable =
+                        message.get("error").and_then(|e| e.get("code")).and_then(Value::as_f64)
+                            == Some(-32601.)
+                            || error.contains("experimentalApi");
+                    host::log(&format!("[codex] background terminals: {error}"));
+                    if sess.terminal_list_unavailable && sess.turn.is_none() {
+                        sess.terminals.after_turn()
+                    } else {
+                        Vec::new()
+                    }
+                }
                 // The message didn't join the turn: it starts the next one,
                 // now if the turn has ended, or when it does
                 // (`turn/completed` flushes the queue).
@@ -613,27 +647,32 @@ impl Codex {
             };
         }
         let result = message.get("result").cloned().unwrap_or(Value::Null);
+        if purpose == "terminals" {
+            let events = sess.terminals.page(&result);
+            if let Some(cursor) = str_field(&result, "nextCursor")
+                && let Some(thread) = sess.thread.clone()
+            {
+                self.list_terminals(id, &thread, Some(cursor));
+            }
+            return events;
+        }
+        if let Some(task) = purpose.strip_prefix("stop-terminal:") {
+            if result.get("terminated") == Some(&Value::Bool(true)) {
+                return sess.terminals.stopped(task);
+            }
+            if sess.terminals.process_for(task).is_some() {
+                return vec![Event::CommandFailed {
+                    command: "stop_task".into(),
+                    error: "Codex could not terminate this terminal.".into(),
+                }];
+            }
+            return Vec::new();
+        }
         if let Some(child) = purpose.strip_prefix("stop-child:") {
             if !sess.children.running(child) {
                 return Vec::new();
             }
-            let turn = result
-                .get("data")
-                .and_then(Value::as_array)
-                .and_then(|turns| turns.first())
-                .filter(|turn| turn.get("status").and_then(Value::as_str) == Some("inProgress"))
-                .and_then(|turn| str_field(turn, "id"));
-            let result = turn
-                .ok_or_else(|| "Codex did not report an active child turn.".to_owned())
-                .and_then(|turn| {
-                    let params = object([("threadId", string(child)), ("turnId", string(&turn))]);
-                    self.request(id, "stop_task", "turn/interrupt", params)
-                });
-            return result
-                .err()
-                .map(|error| Event::CommandFailed { command: "stop_task".into(), error })
-                .into_iter()
-                .collect();
+            return self.stop_child_turn(id, child, &result);
         }
         match purpose.as_str() {
             "thread" => {
@@ -703,6 +742,37 @@ impl Codex {
         }
     }
 
+    fn stop_child_turn(&mut self, id: &str, child: &str, result: &Value) -> Vec<Event> {
+        let turn = result
+            .get("data")
+            .and_then(Value::as_array)
+            .and_then(|turns| turns.first())
+            .filter(|turn| turn.get("status").and_then(Value::as_str) == Some("inProgress"))
+            .and_then(|turn| str_field(turn, "id"));
+        let result = turn
+            .ok_or_else(|| "Codex did not report an active child turn.".to_owned())
+            .and_then(|turn| {
+                let params = object([("threadId", string(child)), ("turnId", string(&turn))]);
+                self.request(id, "stop_task", "turn/interrupt", params)
+            });
+        result
+            .err()
+            .map(|error| Event::CommandFailed { command: "stop_task".into(), error })
+            .into_iter()
+            .collect()
+    }
+
+    fn list_terminals(&mut self, id: &str, thread: &str, cursor: Option<String>) {
+        let params = object([
+            ("threadId", string(thread)),
+            ("cursor", cursor.map_or(Value::Null, Value::String)),
+        ]);
+        if let Err(error) = self.request(id, "terminals", "thread/backgroundTerminals/list", params)
+        {
+            host::log(&format!("[codex] background terminals: {error}"));
+        }
+    }
+
     fn notification(&mut self, id: &str, method: &str, params: &Value) -> Vec<Event> {
         let Some(sess) = self.sessions.get_mut(id) else {
             return Vec::new();
@@ -710,8 +780,31 @@ impl Codex {
         if let Some(thread) = params.get("threadId").and_then(Value::as_str)
             && sess.thread.as_deref().is_some_and(|root| root != thread)
         {
+            if method == "turn/completed" {
+                self.drawer.finished(thread);
+            }
             return sess.children.child_notification(thread, method, params);
         }
+        // Once the parent advances with a command still open, Codex can
+        // distinguish a yielded terminal from an ordinary foreground command.
+        let inspect = matches!(
+            method,
+            "item/started"
+                | "turn/completed"
+                | "thread/tokenUsage/updated"
+                | "item/commandExecution/terminalInteraction"
+        ) && sess.terminals.undiscovered()
+            && !sess.terminal_list_unavailable
+            && !sess.pending.values().any(|p| p == "terminals");
+        let inspect = inspect.then(|| sess.thread.clone()).flatten();
+        let mut extra = Vec::new();
+        if let Some(item) = params.get("item") {
+            extra = sess.terminals.item(method, item);
+        }
+        if let Some(thread) = inspect {
+            self.list_terminals(id, &thread, None);
+        }
+        let Some(sess) = self.sessions.get_mut(id) else { return extra };
         if matches!(method, "item/started" | "item/completed")
             && let Some(item) = params.get("item")
         {
@@ -727,13 +820,19 @@ impl Codex {
                 self.flush(id);
             }
             "turn/completed" => {
+                if let Some(thread) = &sess.thread {
+                    self.drawer.finished(thread);
+                }
                 sess.turn = None;
                 sess.interrupt = false;
                 sess.tools.clear();
-                let events = rpc::events(method, params);
+                if sess.terminal_list_unavailable {
+                    extra.extend(sess.terminals.after_turn());
+                }
+                extra.extend(rpc::events(method, params));
                 // Messages that waited for the turn to end (a steer too late).
                 self.flush(id);
-                return events;
+                return extra;
             }
             "item/started" => {
                 if let Some(item) = params.get("item")
@@ -743,7 +842,12 @@ impl Codex {
                     sess.tools.insert(item_id, tool);
                 }
             }
-            "thread/tokenUsage/updated" => sess.usage = rpc::context_usage(params),
+            "thread/tokenUsage/updated" => {
+                sess.usage = rpc::context_usage(params);
+                if let Some((usage, _)) = rpc::request_usage(params, sess.model.clone(), None) {
+                    extra.push(usage);
+                }
+            }
             "serverRequest/resolved" => {
                 // Answered by someone else, or withdrawn (an interrupt).
                 let key = params.get("requestId").map(|r| format!("a{}", rpc::id_key(r)));
@@ -755,7 +859,8 @@ impl Codex {
             }
             _ => {}
         }
-        rpc::events(method, params)
+        extra.extend(rpc::events(method, params));
+        extra
     }
 
     // ---- On or off -----------------------------------------------------------------
@@ -1017,8 +1122,11 @@ impl Plugin for Codex {
         manifest(ID, "Codex")
             .description("Runs threads on OpenAI's Codex")
             .capability("agent-provider")
+            .capability("read-files")
             .capability("process")
             // Its section is a tab in Settings › Providers (see `init`).
+            .panel("thread-cost", "Codex thread cost")
+            .panel("child-details", "Codex agent details")
             .settings(SETTINGS, "Codex", models::provider_icon(ID))
             .setting(
                 "enabled",
@@ -1038,7 +1146,7 @@ impl Plugin for Codex {
     fn init(&mut self, _previous: Option<String>) {
         // Nothing of the app's: its settings draw only what it knows, and it
         // hears about its own processes whatever it lists.
-        interests::subscribe(&[]);
+        interests::subscribe(&[interests::Interest::all(interests::Topic::Views)]);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
         host::extend(&[settings_subsection(
             SETTINGS_PROVIDERS,
@@ -1057,6 +1165,11 @@ impl Plugin for Codex {
         }
         // What happened while no instance was running (a crash, a reload).
         for info in process::list() {
+            if drawer::owns(&info.id) {
+                process::kill(&info.id);
+                process::forget(&info.id);
+                continue;
+            }
             if info.id == PROBE || info.id == DETECT || info.id == QUOTA {
                 continue;
             }
@@ -1075,6 +1188,7 @@ impl Plugin for Codex {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         match view.surface.as_str() {
+            "thread-cost" | "child-details" => self.drawer.render(view, self.enabled),
             SETTINGS => {
                 if self.settings_view != Some(view.id) {
                     self.settings_view = Some(view.id);
@@ -1089,11 +1203,22 @@ impl Plugin for Codex {
         }
     }
 
-    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         match event {
             // A refusal (the last provider on) shows in Settings.
             UiEvent::Command(c) if c == TOGGLE => drop(self.set_enabled(!self.enabled)),
             UiEvent::Action(a) => match a.as_str() {
+                "open-rollout" => {
+                    if let Some(view) = view {
+                        self.drawer.open_rollout(view);
+                    }
+                }
+                "refresh-drawer" => {
+                    if let Some(view) = view {
+                        self.drawer.refresh(view);
+                        host::request_render();
+                    }
+                }
                 "enabled:on" => drop(self.set_enabled(true)),
                 "enabled:off" => drop(self.set_enabled(false)),
                 "look-again" => self.look(),
@@ -1106,6 +1231,12 @@ impl Plugin for Codex {
 
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
+            HostEvent::WorkerMessage((name, msg)) if name == "recorded-usage" => {
+                self.drawer.recorded(&msg)
+            }
+            HostEvent::ViewsChanged => self.drawer.forget_closed(),
+            HostEvent::ProcessOutput((id, _)) if drawer::owns(&id) => self.drawer.output(&id),
+            HostEvent::ProcessExited((id, _)) if drawer::owns(&id) => self.drawer.exited(&id),
             HostEvent::ProcessOutput((id, _)) if id == PROBE => self.probe_output(),
             HostEvent::ProcessExited((id, _)) if id == PROBE => self.probe_exited(),
             HostEvent::ProcessOutput((id, _)) if id == QUOTA => self.quota_output(),
@@ -1349,7 +1480,7 @@ fn note(body: &str) -> El {
     text(body).text_xs().text_color("text-muted")
 }
 
-export_plugin!(Codex);
+export_plugin!(Codex, worker: recorded::Recorded);
 
 #[cfg(test)]
 mod tests {
