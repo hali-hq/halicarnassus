@@ -347,7 +347,17 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
                     let start = inline.as_ref().map_or(0, |i| i.text.len());
                     style.link = true;
                     style.reference = chip(&dest_url);
-                    link_stack.push((start, dest_url.to_string(), title.to_string()));
+                    let title = if local_file_link(&dest_url) {
+                        let action = format!("Open in a Hali tab · {dest_url}");
+                        if title.trim().is_empty() {
+                            action
+                        } else {
+                            format!("{title} — {action}")
+                        }
+                    } else {
+                        title.to_string()
+                    };
+                    link_stack.push((start, dest_url.to_string(), title));
                 }
                 // Other pictures read as their alt text.
                 Tag::Image { dest_url, .. } => {
@@ -651,9 +661,15 @@ fn app_reference(url: &str) -> Option<&str> {
     (thread || file).then_some(url)
 }
 
+/// An absolute filesystem destination in Markdown. A double slash introduces
+/// a network reference rather than a local path.
+fn local_file_link(url: &str) -> bool {
+    url.starts_with('/') && !url.starts_with("//")
+}
+
 /// A link the app opens without help: one of its references, or a web page.
 pub fn opens_itself(url: &str) -> bool {
-    app_reference(url).is_some() || is_web(url)
+    local_file_link(url) || app_reference(url).is_some() || is_web(url)
 }
 
 /// Open a link someone clicked: an app reference in the app, a web page in
@@ -661,7 +677,9 @@ pub fn opens_itself(url: &str) -> bool {
 /// browser), anything else with `on_link`, or outside the app without one.
 pub fn follow_link(url: &str, on_link: Option<&LinkHandler>, window: &mut Window, cx: &mut App) {
     let plain = !(window.modifiers().platform || window.modifiers().alt);
-    if app_reference(url).is_some() {
+    if local_file_link(url) {
+        crate::plugins::registry::open_in_tab(format!("file:{url}"), "hal", cx);
+    } else if app_reference(url).is_some() {
         crate::plugins::registry::open_link(url, cx)
     } else if routed(url) {
         match on_link {
@@ -687,7 +705,7 @@ fn is_web(url: &str) -> bool {
 /// A link the app doesn't open itself, so a markdown view's `on_link` gets
 /// it: neither a web page nor one of the app's references.
 fn routed(url: &str) -> bool {
-    !is_web(url) && app_reference(url).is_none()
+    !opens_itself(url)
 }
 
 fn render_inline(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla) -> AnyElement {
@@ -910,6 +928,28 @@ mod tests {
             at += len;
         }
         out
+    }
+
+    #[test]
+    fn absolute_file_links_open_in_tabs_and_explain_the_action() {
+        for routed_links in [false, true] {
+            let blocks = parse(
+                r#"[Report](/tmp/report.log) [Notes](</tmp/file with spaces.md> "Build notes")"#,
+                routed_links,
+            );
+            let Block::Paragraph(p) = &blocks[0] else { panic!() };
+            assert_eq!(p.links[0].title, "Open in a Hali tab · /tmp/report.log");
+            assert_eq!(
+                p.links[1].title,
+                "Build notes — Open in a Hali tab · /tmp/file with spaces.md"
+            );
+            for link in &p.links {
+                assert!(local_file_link(&link.url));
+                assert!(opens_itself(&link.url));
+                assert!(!routed(&link.url));
+            }
+        }
+        assert!(!local_file_link("//example.com/report.log"));
     }
 
     #[test]
