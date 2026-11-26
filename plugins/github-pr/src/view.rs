@@ -184,7 +184,20 @@ fn header(key: &Key, pr: &Pr, st: &PrState, ctx: &PrContext<'_>) -> El {
             .when(on, |d| d.text_color("accent"))
             .on_click("toggle-notify")
     });
-    let to_list = icon_button("list").tooltip("All pull requests (/)").on_click("other");
+    // Back to the list of pull requests (the icon set has no left arrow).
+    let to_list = div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .size(24.)
+        .rounded(6.)
+        .text_base()
+        .text_color("text-muted")
+        .hover(|s| s.bg("surface-hover").text_color("text"))
+        .tooltip("All pull requests (/)")
+        .on_click("other")
+        .child("←");
     let refresh = if st.asked {
         div().size(24.).flex_row().items_center().justify_center().child(spinner())
     } else {
@@ -193,13 +206,13 @@ fn header(key: &Key, pr: &Pr, st: &PrState, ctx: &PrContext<'_>) -> El {
     let top = div()
         .flex_row()
         .items_center()
-        .gap(8.)
+        .gap(6.)
+        .child(to_list)
         .child(div().flex_1().min_w_0().flex_row().child(repo))
         .when_some(conflicts, El::child)
         .child(state_pill(pr.state))
         .when_some(notify, El::child)
-        .child(refresh)
-        .child(to_list);
+        .child(refresh);
     let checkout = format!("gh pr checkout {}", key.number);
     let byline = div()
         .flex_row()
