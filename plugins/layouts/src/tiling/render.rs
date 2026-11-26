@@ -206,15 +206,14 @@ impl Tiling {
             None
         };
         // Half the gap around the layout, and half around each pane. The
-        // glow goes first, under the panes.
+        // directional focus rim goes after the panes so it paints cleanly over
+        // the focused island's perimeter.
         let el = div()
             .size_full()
             .relative()
             .p(ISLAND_GAP / 2.)
-            .when_some(cx.glow.as_ref(), |d, at| {
-                d.child(focus_glow(at, Some(glow_clip(tree, cx.focused))))
-            })
             .child(self.tile(tree, titlebar, true, &cx))
+            .when_some(cx.glow.as_ref(), |d, at| d.child(focus_rim(at)))
             .when_some(resizing, |d, overlay| d.child(overlay))
             .when_some(zones, |d, zones| {
                 d.child(div().absolute().inset(0.).p(ISLAND_GAP / 2.).child(zones))
@@ -248,10 +247,8 @@ impl Tiling {
             return Self::ghost().size_full();
         }
         let sidebarish = pane.show == SIDEBAR;
-        // Islands have no line under the header: the focused pane glows
-        // instead (`focus_glow`), its frame the brightest of the light.
         let lit = cx.panes > 1 && cx.focused == id;
-        let frame = if lit { faded("accent", GLOW_PEAK) } else { Color::from("border") };
+        let frame = Color::from("border");
         let el = div()
             .id(island_id(cx.workspace, id))
             .size_full()
@@ -262,6 +259,7 @@ impl Tiling {
             .border_color(frame.clone())
             .overflow_hidden()
             .when(sidebarish, |d| d.bg("sidebar-bg"))
+            .when(lit, |d| d.child(top_radial_sheen(faded("accent", 0.12), 200.)))
             // While a pane is dragged, the zones over the panes take it.
             .when(cx.dragging.is_none(), |d| d.drop_target(action("tile-drop", id)))
             // While a reference dragged in shows where it goes, the zones
@@ -302,7 +300,7 @@ impl Tiling {
             .when_some(cx.numbered.iter().position(|p| *p == id), |d, n| {
                 d.child(number_badge(n, cx.focused == id))
             })
-            .when(fills(&pane.show), |d| d.children(corners(&frame, cx.glow.as_deref())));
+            .when(fills(&pane.show), |d| d.children(corners(&frame)));
         div()
             .id(format!("{GLIDE_PREFIX}{}-{id}", cx.workspace))
             .size_full()
@@ -881,55 +879,45 @@ impl Tiling {
     }
 }
 
-/// The id of pane `pane`'s island in workspace `workspace`: what its glow
+/// The id of pane `pane`'s island in workspace `workspace`: what its focus rim
 /// goes around.
 fn island_id(workspace: u32, pane: u32) -> String {
     format!("island-{workspace}-{pane}")
 }
 
-/// How far the focused pane's light reaches, in px: twice the gap, so it's
-/// mostly faded by the time it's across it.
-const GLOW_REACH: f32 = 2. * ISLAND_GAP;
-
-/// Where the glow around pane `pane` is cut off: a gap out on the sides
-/// with panes beside it, where they start, or with a see-through theme it
-/// would show through them; its whole reach on the layout's own edges, so
-/// it fades out over the window (the workspace bar, above the top row).
-fn glow_clip(tree: &Tile, pane: u32) -> Sides {
-    let r =
-        tree.rects().into_iter().find(|(id, _)| *id == pane).map_or([0., 0., 1., 1.], |(_, r)| r);
-    let side = |at_edge: bool| if at_edge { GLOW_REACH } else { ISLAND_GAP };
-    Sides {
-        top: side(r[1] < 1e-3),
-        right: side(r[2] > 1. - 1e-3),
-        bottom: side(r[3] > 1. - 1e-3),
-        left: side(r[0] < 1e-3),
-    }
-}
-
-/// How bright the focused pane's light is right at its edge (its frame).
-const GLOW_PEAK: f32 = 0.14;
-
-/// The focused pane's glow, around the island with id `target`: a faint
-/// light in the accent color, fading out the way the `glow` icon behind the
-/// new-thread greeting does. The host draws it where the pane is laid out,
-/// so it keeps up with a divider being dragged. Put first, it's under the
-/// panes and shows only in the gaps around this one; `clip` cuts it off
-/// ([`glow_clip`]).
-fn focus_glow(target: &str, clip: Option<Sides>) -> El {
+/// The focused pane's directional architectural rim, drawn by the host over
+/// `target`'s perimeter: brightest at top-center, fading smoothly down the
+/// sides into the quiet base border.
+fn focus_rim(target: &str) -> El {
     div().halo(Halo {
         target: target.to_owned(),
-        color: faded("accent", GLOW_PEAK),
-        reach: GLOW_REACH,
+        color: Color::from("accent"),
+        reach: 0.,
         radius: ISLAND_RADIUS,
-        clip,
+        clip: None,
     })
+}
+
+/// Centered soft radial light wash peeking in from the top edge of the focused
+/// pane, behind its header.
+fn top_radial_sheen(color: Color, diameter: f32) -> El {
+    div()
+        .absolute()
+        .top(0.)
+        .left(0.)
+        .right(0.)
+        .h(diameter / 2.)
+        .overflow_hidden()
+        .flex_row()
+        .justify_center()
+        .child(div().relative().w(diameter).h(diameter / 2.).child(
+            icon("glow").absolute().top(-(diameter / 2.)).left(0.).size(diameter).text_color(color),
+        ))
 }
 
 /// Whether what `show` names fills its pane with a color of its own,
 /// whatever the theme: the file viewer and terminals (`code-bg`, which
-/// see-through themes leave opaque). Through the rest, what's under the
-/// pane shows, the focused pane's glow included.
+/// see-through themes leave opaque).
 fn fills(show: &str) -> bool {
     Ref::parse(show).is_some_and(|r| r.kind == Ref::FILE || r.kind == Ref::TERMINAL)
 }
@@ -937,13 +925,8 @@ fn fills(show: &str) -> bool {
 /// The bottom corners of a pane whose view fills it ([`fills`]), over the
 /// view. The host clips a pane to its box, not its rounded corners, so such
 /// a view paints the bit of each corner outside the curve, and over the
-/// frame's curve. Each gets the focused pane's glow back there (`glow`: its
-/// island's id, while it glows), cut off by the corner's box, and the curve
-/// of the pane's `frame` over it. The top corners are the header's, which
-/// shows what's under it, as other views do: drawing those again would
-/// double a translucent frame or glow. Nothing stands in for the window
-/// outside the curve: with a see-through theme no color can.
-fn corners(frame: &Color, glow: Option<&str>) -> [El; 2] {
+/// frame's curve. Each redraws the curve of the pane's `frame` over it.
+fn corners(frame: &Color) -> [El; 2] {
     [true, false].map(|left| {
         let cap = div().absolute().bottom(0.).size(ISLAND_RADIUS).overflow_hidden();
         let cap = if left { cap.left(0.) } else { cap.right(0.) };
@@ -959,11 +942,7 @@ fn corners(frame: &Color, glow: Option<&str>) -> [El; 2] {
             .rounded(ISLAND_RADIUS)
             .border_1()
             .border_color(frame.clone());
-        cap.when_some(glow, |d, target| d.child(focus_glow(target, None))).child(if left {
-            curve.left(-1.)
-        } else {
-            curve.right(-1.)
-        })
+        cap.child(if left { curve.left(-1.) } else { curve.right(-1.) })
     })
 }
 
