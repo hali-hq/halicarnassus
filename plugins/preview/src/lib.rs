@@ -297,6 +297,14 @@ impl Plugin for Preview {
 
     fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
         let (index, paths) = match method {
+            "preview-link" => {
+                let [path] = args.as_slice() else { return Err("Expected one local path.".into()) };
+                if Kind::of(path) == Kind::Other {
+                    return Ok("unsupported".into());
+                }
+                self.show(args, 0);
+                return Ok("shown".into());
+            }
             "show" => (0, args.as_slice()),
             "show-at" => {
                 let (first, rest) = args.split_first().ok_or("Usage: show-at <n> <path>…")?;
