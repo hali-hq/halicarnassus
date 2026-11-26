@@ -34,7 +34,8 @@ pub const HELP: &str = "\
                                     <path> (added to its system prompt), --allow/--deny/--ask
                                     <rule> (repeatable, Claude Code rule syntax such as
                                     'Bash(git push:*)'), --parent <id>|none (default: the
-                                    thread running `hal`, which it nests under). It keeps the
+                                    thread running `hal`, which it nests under). Omitted model
+                                    and effort choices come from that parent. It keeps the
                                     deny and ask rules of its parent and of the thread running
                                     `hal`. --workspace <n|name|new> or --pane <pane> (show it
                                     there in a new tab, as `hal open --tab` does, leaving the

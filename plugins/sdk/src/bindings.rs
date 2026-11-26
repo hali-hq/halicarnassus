@@ -11132,8 +11132,9 @@ pub mod hal {
                 }
             }
             /// How `start-thread-with` sets a thread up, before its first message.
-            /// Unset fields are as for a new thread: the active thread's model and
-            /// effort, the last permission mode the user picked.
+            /// A thread parent supplies omitted model and effort choices. With no
+            /// thread parent, the usual new-thread defaults apply. Mode uses its
+            /// new-thread default independently.
             #[derive(Clone)]
             pub struct ThreadOptions {
                 /// A model alias or id (`models` lists them).

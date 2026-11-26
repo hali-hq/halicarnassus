@@ -181,7 +181,7 @@ type Pending = (String, u64, bool);
 impl EventEmitter<AppEvent> for AppState {}
 
 /// How a thread is set up before its first message (`start_thread_with`).
-/// Unset fields are as for any new thread.
+/// A thread parent supplies omitted model and effort choices.
 #[derive(Debug, Default)]
 pub struct NewThread {
     pub model: Option<String>,
@@ -881,25 +881,31 @@ impl AppState {
         setup: NewThread,
         cx: &mut Context<Self>,
     ) -> Entity<Thread> {
-        let (model, effort, mode) = self.new_thread_settings(cx);
-        let model = setup.model.or(model);
-        // An effort the model may not take is the CLI's to refuse; the
-        // composer offers the model's levels.
-        let effort = setup.effort.or(effort);
-        // A thread started by another keeps what that one may not do: a
-        // worker barred from pushing can't hand the push to a thread of its
-        // own, through `hal thread new` or a plugin. (Not its mode: an
-        // orchestrator in auto mode may want workers in full access, and
-        // starting one is a command the parent's own mode already checks.)
         let mut rules = setup.rules;
-        if let Some(ThreadParent::Thread(parent)) = &setup.parent
+        let mut new = if let Some(ThreadParent::Thread(parent)) = &setup.parent
             && let Some(parent) = self.thread(parent, cx)
         {
-            let parent = &parent.read(cx).rules;
-            inherit(&mut rules.deny, &parent.deny);
-            inherit(&mut rules.ask, &parent.ask);
-        }
-        let mut new = Thread::new(cwd, model, effort, setup.mode.unwrap_or(mode));
+            let parent = parent.read(cx);
+            inherit(&mut rules.deny, &parent.rules.deny);
+            inherit(&mut rules.ask, &parent.rules.ask);
+            // A provider can be pinned with its default model (no model id).
+            // An explicit model chooses its own provider.
+            let provider = if setup.model.is_none() { parent.provider.clone() } else { None };
+            let model = setup.model.or_else(|| parent.effective_model(cx));
+            let effort = setup.effort.or_else(|| parent.effort.clone());
+            let mode = setup.mode.unwrap_or_else(|| {
+                crate::settings::get(|s| s.new_thread_mode.unwrap_or(self.last_mode))
+            });
+            Thread::with_provider(cwd, model, effort, mode, provider)
+        } else {
+            let (model, effort, mode) = self.new_thread_settings(cx);
+            Thread::new(
+                cwd,
+                setup.model.or(model),
+                setup.effort.or(effort),
+                setup.mode.unwrap_or(mode),
+            )
+        };
         if let Some(id) = id {
             new.id = id;
         }
