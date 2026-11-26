@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795709080,
+  "description": "Let a user continue an existing Hal conversation with a different provider. Hal owns the conversation. Define how the next provider receives prior context, keep historical turns and usage attributed to the provider that produced them, and cover switching back and restoring the thread. Follow-up to T-g9v2; coordinate turn attribution with T-xrxj.",
+  "id": "T-tan9",
+  "labels": [
+    "providers"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Switch agent providers mid-conversation",
+  "updated": 1795709080
+}

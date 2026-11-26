@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795711165,
+  "description": "An onboarding.wasm built from f30fe106 fails to load on a host containing c5308fc9. It imports projects from hal:plugin/host@0.1.0 with three ProjectInfo fields. The newer host returns five after adding icon and icon-picked. Reproduced in an isolated instance by placing the old onboarding.wasm in its plugins folder. Preserve the existing ABI for previously built components and let newer plugins read icons. Verify prebuilt binaries from both sides of the change. Found while checking provider migration in T-g9v2.",
+  "id": "T-bm23",
+  "labels": [
+    "plugins"
+  ],
+  "priority": 0,
+  "size": "m",
+  "status": "todo",
+  "title": "Restore prebuilt plugin compatibility across the project icon API change",
+  "updated": 1795711165
+}
