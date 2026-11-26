@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795708817,
+  "description": "Start with per-turn coverage and a shared read-only turn_usage view for hal query. The seven-day chart contained days with thread activity and no token records. Users need to tell how much usage was measured and how much is unknown.\n\n- Represent token and USD coverage separately. Distinguish a reported zero, provider-reported values, derived values, incomplete turns and unknown historical coverage. Include turns with no measurements in the denominator.\n- Reconcile provider turn totals with request-level fallback, including subagents and cache reads/writes, once. Verify that SQL aggregates and the Usage panel agree on the same fixtures without counting overlapping reports twice.\n- Add stable turn IDs to requests, tool calls and usage records going forward. Capture the provider, requested and resolved model, and effort at the time of the turn.\n- Capture submission, dispatch and first visible response timestamps where observable so queue time and response latency can be analyzed separately.\n- Verify mixed providers, historical records, missing prices, genuine zero usage and interrupted turns. A daily provider query should return token totals, USD where known, and coverage (measured turns out of eligible turns).",
+  "id": "T-xrxj",
+  "labels": [
+    "usage"
+  ],
+  "priority": 0,
+  "size": "l",
+  "status": "todo",
+  "title": "Track per-turn usage coverage and expose consistent token and cost analytics",
+  "updated": 1795708817
+}
