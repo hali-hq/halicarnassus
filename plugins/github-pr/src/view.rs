@@ -80,7 +80,7 @@ pub fn pr(view: &ViewInfo, key: &Key, st: &PrState, ui: &PrUi, ctx: &PrContext<'
         Tab::Timeline => timeline(view.id, key, pr, st, ui),
         Tab::Code => code(view, key, pr, st, ui),
     };
-    let bar = action_bar(pr, st, ui, ctx);
+    let bar = action_bar(key, pr, st, ui, ctx);
     let overlay_panel = match &ui.overlay {
         Some(Overlay::Review) if pr.can_review() => Some(review_card(view.id, st, ui)),
         Some(Overlay::Merge { head_oid }) if pr.can_merge() => {
@@ -290,7 +290,7 @@ fn avatar(login: &str) -> El {
 
 // ---- Review, merge and conflict actions ---------------------------------------------
 
-fn action_bar(pr: &Pr, st: &PrState, ui: &PrUi, ctx: &PrContext<'_>) -> Option<El> {
+fn action_bar(key: &Key, pr: &Pr, st: &PrState, ui: &PrUi, ctx: &PrContext<'_>) -> Option<El> {
     let can_review = pr.can_review();
     let can_merge = pr.can_merge();
     let conflicts = pr.has_conflicts();
@@ -332,14 +332,15 @@ fn action_bar(pr: &Pr, st: &PrState, ui: &PrUi, ctx: &PrContext<'_>) -> Option<E
             .child(if spinning { "Submitting…" } else { kind.label() })
     };
     let thread_btn = match ctx.linked_thread {
-        Some((_, title)) => Some(
+        Some((thread_id, title)) => Some(
             div()
                 .flex_none()
-                .max_w(180.)
+                .max_w(210.)
                 .flex_row()
                 .items_center()
                 .gap(5.)
-                .px(8.)
+                .pl(8.)
+                .pr(4.)
                 .py(4.)
                 .rounded(6.)
                 .text_xs()
@@ -351,7 +352,18 @@ fn action_bar(pr: &Pr, st: &PrState, ui: &PrUi, ctx: &PrContext<'_>) -> Option<E
                 .tooltip(format!("Open linked thread: {title} (t)"))
                 .on_click("open-linked-thread")
                 .child(icon("message").size(12.).text_color("accent").flex_none())
-                .child(text(title.clone()).truncate()),
+                .child(text(title.clone()).truncate())
+                .child(
+                    div()
+                        .flex_none()
+                        .p(2.)
+                        .rounded(4.)
+                        .text_color("text-faint")
+                        .hover(|s| s.bg("surface-raised").text_color("text"))
+                        .tooltip("Unlink thread from this pull request")
+                        .on_click(format!("unlink-thread:{thread_id}|{key}"))
+                        .child(icon("x").size(10.)),
+                ),
         ),
         None if pr.state.is_open() => Some(
             div()

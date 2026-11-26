@@ -1,9 +1,13 @@
 //! Connecting pull requests and conversations.
 //!
-//! A thread links to a pull request in two ways:
-//! - its git checkout is on the pull request's head branch (in that repo), or
-//! - its transcript mentions the pull request's URL or ran `gh pr create` /
-//!   `gh pr checkout` for it.
+//! A thread links to a pull request in two tiers (both scoped strictly to the
+//! thread's own git repository so examples from other repos never cross-link):
+//! - **Strong links:** its git checkout is on the pull request's head branch,
+//!   the plugin created the thread for that PR, or a shell tool ran
+//!   `gh pr create` / `gh pr checkout` for it.
+//! - **User mentions:** the user directly pasted a same-repo PR URL in prose
+//!   (ignoring `<thread-context>` blocks, fenced code blocks, assistant/notice
+//!   text, non-`gh` tool output, and multi-PR list dumps).
 //!
 //! Transcripts are scanned incrementally: each thread remembers the revision
 //! of every item it has already read, so streaming threads don't re-read old
@@ -16,16 +20,28 @@ use hal_sdk::{json::Value, *};
 
 use crate::gh::{self, Key};
 
-/// What a thread's transcript has mentioned so far.
+/// Shell tool names across supported agent providers (Claude Code, Codex,
+/// Antigravity). Only shell calls that run `gh pr create` or `gh pr checkout`
+/// create transcript links.
+const SHELL_TOOLS: [&str; 3] = ["Bash", "run_command", "shell"];
+
+/// If a single user message pastes more than this many distinct PR URLs, treat
+/// it as a list/triage dump rather than linking every PR in it.
+const MAX_USER_URLS_PER_MSG: usize = 2;
+
+/// What a thread's transcript has produced or mentioned so far.
 #[derive(Default)]
 pub struct TranscriptLinks {
     /// Item id → last revision scanned.
     seen: HashMap<u64, u64>,
-    /// Pull requests mentioned explicitly by URL (`owner/repo#n`).
-    keys: Vec<Key>,
-    /// Pull request numbers passed to `gh pr checkout <n>` without a URL,
-    /// paired with an explicit `--repo` if given.
+    /// Pull requests created by `gh pr create` in a shell tool call.
+    created: Vec<Key>,
+    /// Pull request numbers passed to `gh pr checkout <n>` in a shell tool
+    /// call, paired with an explicit `--repo` if given.
     checkouts: Vec<(Option<String>, u64)>,
+    /// Pull requests mentioned directly by URL in user prose (lower confidence
+    /// than branch / `gh pr create` / `gh pr checkout`).
+    mentioned: Vec<Key>,
 }
 
 impl TranscriptLinks {
@@ -40,55 +56,102 @@ impl TranscriptLinks {
                 continue;
             };
             match item {
-                Item::User((text, _)) | Item::Assistant((text, _)) | Item::Notice((text, _)) => {
-                    self.note_text(&text);
+                Item::User((text, _)) => self.note_user_text(&text),
+                Item::Tool(tool) if SHELL_TOOLS.contains(&tool.name.as_str()) => {
+                    self.note_shell_tool(&tool.input, tool.output.as_ref());
                 }
-                Item::Tool(tool) => {
-                    self.note_text(&tool.input);
-                    if tool.name == "Bash" {
-                        self.note_bash_input(&tool.input);
-                    }
-                    if let Some(out) = &tool.output {
-                        self.note_text(&out.content);
-                    }
-                }
-                Item::Thinking(_) | Item::TurnEnd(_) => {}
+                Item::Assistant(_)
+                | Item::Notice(_)
+                | Item::Tool(_)
+                | Item::Thinking(_)
+                | Item::TurnEnd(_) => {}
             }
         }
     }
 
-    fn note_text(&mut self, text: &str) {
-        for key in extract_pr_urls(text) {
-            if !self.keys.contains(&key) {
-                self.keys.push(key);
+    fn note_user_text(&mut self, text: &str) {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with("[Subagent hand-back]") || trimmed.starts_with("<task-notification>")
+        {
+            return;
+        }
+        let cleaned = strip_non_prose(text);
+        let urls = extract_pr_urls(&cleaned);
+        if urls.len() > MAX_USER_URLS_PER_MSG {
+            return;
+        }
+        for key in urls {
+            if !self.mentioned.contains(&key) {
+                self.mentioned.push(key);
             }
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn scan_text_for_test(&mut self, text: &str) {
-        self.note_text(text);
-    }
-
-    fn note_bash_input(&mut self, input_json: &str) {
+    fn note_shell_tool(&mut self, input_json: &str, output: Option<&ToolOutput>) {
         let cmd = Value::parse(input_json)
-            .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_owned))
+            .and_then(|v| {
+                v.get("command")
+                    .or_else(|| v.get("CommandLine"))
+                    .or_else(|| v.get("cmd"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
             .unwrap_or_default();
+        if cmd.is_empty() {
+            return;
+        }
         for item in extract_gh_checkouts(&cmd) {
             if !self.checkouts.contains(&item) {
                 self.checkouts.push(item);
             }
         }
+        if is_gh_pr_create(&cmd)
+            && let Some(out) = output
+            && !out.is_error
+        {
+            for key in extract_pr_urls(&out.content) {
+                if !self.created.contains(&key) {
+                    self.created.push(key);
+                }
+            }
+        }
     }
 
-    /// All pull request keys found in this thread's transcript, resolving bare
-    /// `gh pr checkout <n>` numbers against `repo` (`owner/repo`) when known.
-    pub fn resolved(&self, repo: Option<&str>) -> Vec<Key> {
-        let mut out = self.keys.clone();
+    #[cfg(test)]
+    pub(crate) fn scan_user_text_for_test(&mut self, text: &str) {
+        self.note_user_text(text);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scan_shell_for_test(&mut self, cmd: &str, stdout: Option<&str>) {
+        let input = serde_json_cmd(cmd);
+        let out = stdout.map(|s| ToolOutput { content: s.to_owned(), is_error: false });
+        self.note_shell_tool(&input, out.as_ref());
+    }
+
+    /// Strong transcript links (`gh pr create` / `gh pr checkout`) that match
+    /// the thread's confirmed repository `repo` (`owner/repo`). Returns empty
+    /// until `repo` is known so cross-repo examples can never leak. Returned
+    /// keys use `repo`'s canonical casing.
+    pub fn strong_resolved(&self, repo: Option<&str>) -> Vec<Key> {
+        let Some(repo) = repo else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for key in &self.created {
+            if key.slug().eq_ignore_ascii_case(repo)
+                && let Some(canonical) = Key::parse(&format!("{repo}#{}", key.number))
+                && !out.contains(&canonical)
+            {
+                out.push(canonical);
+            }
+        }
         for (explicit_repo, number) in &self.checkouts {
-            let slug = explicit_repo.as_deref().or(repo);
-            if let Some(slug) = slug
-                && let Some(key) = Key::parse(&format!("{slug}#{number}"))
+            let slug = explicit_repo.as_deref().unwrap_or(repo);
+            if !slug.eq_ignore_ascii_case(repo) {
+                continue;
+            }
+            if let Some(key) = Key::parse(&format!("{repo}#{number}"))
                 && !out.contains(&key)
             {
                 out.push(key);
@@ -96,6 +159,117 @@ impl TranscriptLinks {
         }
         out
     }
+
+    /// Lower-confidence PR URL mentions from user prose that belong to `repo`,
+    /// normalized to `repo`'s canonical casing.
+    pub fn mentioned_resolved(&self, repo: Option<&str>) -> Vec<Key> {
+        let Some(repo) = repo else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for key in &self.mentioned {
+            if key.slug().eq_ignore_ascii_case(repo)
+                && let Some(canonical) = Key::parse(&format!("{repo}#{}", key.number))
+                && !out.contains(&canonical)
+            {
+                out.push(canonical);
+            }
+        }
+        out
+    }
+}
+
+/// Remove injected `<thread-context>` / `<mention-context>` blocks (matched at
+/// line starts with nesting depth, so inline prose mentioning those tags is
+/// preserved) and fenced code blocks (` ``` ` / `~~~`) from a user message.
+pub fn strip_non_prose(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut fence: Option<&str> = None;
+    let mut thread_depth: usize = 0;
+    let mut mention_depth: usize = 0;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if thread_depth > 0 {
+            if trimmed.starts_with("<thread-context ") || trimmed.starts_with("<thread-context>") {
+                thread_depth += 1;
+            } else if trimmed.starts_with("</thread-context>") {
+                thread_depth -= 1;
+            }
+            continue;
+        }
+        if mention_depth > 0 {
+            if trimmed.starts_with("<mention-context ") || trimmed.starts_with("<mention-context>")
+            {
+                mention_depth += 1;
+            } else if trimmed.starts_with("</mention-context>") {
+                mention_depth -= 1;
+            }
+            continue;
+        }
+        if let Some(open) = fence {
+            if trimmed.starts_with(open) {
+                fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("<thread-context ") || trimmed.starts_with("<thread-context>") {
+            if !trimmed.contains("</thread-context>") {
+                thread_depth = 1;
+            }
+            continue;
+        }
+        if trimmed.starts_with("<mention-context ") || trimmed.starts_with("<mention-context>") {
+            if !trimmed.contains("</mention-context>") {
+                mention_depth = 1;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            fence = Some("```");
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            fence = Some("~~~");
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Index of the command word in a shell segment, skipping leading `VAR=val`
+/// environment assignments.
+fn command_start(words: &[&str]) -> usize {
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i];
+        if let Some((name, _)) = w.split_once('=')
+            && !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+/// Whether a shell command invokes `gh pr create` in command position.
+pub fn is_gh_pr_create(cmd: &str) -> bool {
+    cmd.split(['\n', ';', '&', '|']).any(|segment| {
+        let words: Vec<&str> = segment.split_whitespace().collect();
+        let i = command_start(&words);
+        words.get(i..i + 3) == Some(&["gh", "pr", "create"])
+    })
+}
+
+#[cfg(test)]
+fn serde_json_cmd(cmd: &str) -> String {
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("command".to_owned(), Value::String(cmd.to_owned()));
+    Value::Object(map).to_string()
 }
 
 /// Extract GitHub pull request keys from `https://github.com/owner/repo/pull/123`
@@ -121,57 +295,55 @@ pub fn extract_pr_urls(text: &str) -> Vec<Key> {
     keys
 }
 
-/// Extract `(optional --repo, pr_number)` from `gh pr checkout ...` commands.
+/// Extract `(optional --repo, pr_number)` from `gh pr checkout ...` commands
+/// appearing in command position (after optional `VAR=val` assignments).
 pub fn extract_gh_checkouts(cmd: &str) -> Vec<(Option<String>, u64)> {
     let mut out = Vec::new();
     // Split on shell command separators so chained commands each get checked.
     for segment in cmd.split(['\n', ';', '&', '|']) {
         let words: Vec<&str> = segment.split_whitespace().collect();
-        let mut i = 0;
-        while i + 2 < words.len() {
-            if words[i] == "gh" && words[i + 1] == "pr" && words[i + 2] == "checkout" {
-                let mut repo: Option<String> = None;
-                let mut number: Option<u64> = None;
-                let mut j = i + 3;
-                while j < words.len() {
-                    let w = words[j].trim_matches(['"', '\'']);
-                    if (w == "-R" || w == "--repo") && j + 1 < words.len() {
-                        let r = words[j + 1].trim_matches(['"', '\'']);
-                        if gh::is_repo(r) {
-                            repo = Some(r.to_owned());
-                        }
-                        j += 2;
-                        continue;
-                    }
-                    if let Some(r) = w.strip_prefix("--repo=") {
-                        let r = r.trim_matches(['"', '\'']);
-                        if gh::is_repo(r) {
-                            repo = Some(r.to_owned());
-                        }
-                        j += 1;
-                        continue;
-                    }
-                    if !w.starts_with('-') && number.is_none() {
-                        if let Ok(n) = w.trim_start_matches('#').parse::<u64>()
-                            && n > 0
-                        {
-                            number = Some(n);
-                        } else if let Some(key) = Key::parse(w) {
-                            repo = Some(key.slug());
-                            number = Some(key.number);
-                        }
-                    }
-                    j += 1;
+        let i = command_start(&words);
+        if words.get(i..i + 3) != Some(&["gh", "pr", "checkout"]) {
+            continue;
+        }
+        let mut repo: Option<String> = None;
+        let mut number: Option<u64> = None;
+        let mut j = i + 3;
+        while j < words.len() {
+            let w = words[j].trim_matches(['"', '\'']);
+            if (w == "-R" || w == "--repo") && j + 1 < words.len() {
+                let r = words[j + 1].trim_matches(['"', '\'']);
+                if gh::is_repo(r) {
+                    repo = Some(r.to_owned());
                 }
-                if let Some(n) = number {
-                    let pair = (repo, n);
-                    if !out.contains(&pair) {
-                        out.push(pair);
-                    }
-                }
-                break;
+                j += 2;
+                continue;
             }
-            i += 1;
+            if let Some(r) = w.strip_prefix("--repo=") {
+                let r = r.trim_matches(['"', '\'']);
+                if gh::is_repo(r) {
+                    repo = Some(r.to_owned());
+                }
+                j += 1;
+                continue;
+            }
+            if !w.starts_with('-') && number.is_none() {
+                if let Ok(n) = w.trim_start_matches('#').parse::<u64>()
+                    && n > 0
+                {
+                    number = Some(n);
+                } else if let Some(key) = Key::parse(w) {
+                    repo = Some(key.slug());
+                    number = Some(key.number);
+                }
+            }
+            j += 1;
+        }
+        if let Some(n) = number {
+            let pair = (repo, n);
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
         }
     }
     out
@@ -429,5 +601,77 @@ mod tests {
             parent: None,
         }];
         assert!(unprobed_folders(&[], &threads, &probed).is_empty());
+    }
+
+    #[test]
+    fn transcript_links_scope_to_repo_and_ignore_non_prose() {
+        let mut links = TranscriptLinks::default();
+        // Embedded @thread context, @mention context, nested blocks, subagent
+        // hand-backs, and fenced code blocks are ignored; inline prose mentioning
+        // `<thread-context>` still preserves URLs on that line.
+        links.scan_user_text_for_test(
+            "Fix `<thread-context>` for https://github.com/Acme/App/pull/10\n\
+             <thread-context id=\"x\">\n\
+             <thread-context id=\"nested\">\n\
+             https://github.com/acme/app/pull/98\n\
+             </thread-context>\n\
+             https://github.com/acme/app/pull/99\n\
+             </thread-context>\n\
+             <mention-context kind=\"task\">\n\
+             https://github.com/acme/app/pull/97\n\
+             </mention-context>\n\
+             ```\nhttps://github.com/acme/app/pull/88\n```\n\
+             Also unrelated https://github.com/other/repo/pull/4321",
+        );
+        links.scan_user_text_for_test(
+            "[Subagent hand-back] Reviewed https://github.com/acme/app/pull/96",
+        );
+        links.scan_user_text_for_test(
+            "<task-notification>Done https://github.com/acme/app/pull/95</task-notification>",
+        );
+        // Multi-PR triage dump (> 2 URLs) is ignored.
+        links.scan_user_text_for_test(
+            "https://github.com/acme/app/pull/1 https://github.com/acme/app/pull/2 \
+             https://github.com/acme/app/pull/3",
+        );
+        // Shell: command-position gh pr create/checkout link strongly; commit
+        // messages, echo, and gh pr list are ignored.
+        links.scan_shell_for_test("gh pr list", Some("https://github.com/acme/app/pull/77"));
+        links.scan_shell_for_test("git commit -m \"Fix gh pr checkout 76\"", None);
+        links.scan_shell_for_test(
+            "echo \"gh pr create\"",
+            Some("https://github.com/acme/app/pull/75\n"),
+        );
+        links.scan_shell_for_test(
+            "GH_PAGER=cat gh pr create --fill",
+            Some("https://github.com/ACME/APP/pull/55\n"),
+        );
+        links.scan_shell_for_test("cd /repo && gh pr checkout 66", None);
+        links.scan_shell_for_test("gh pr checkout 4321 --repo other/repo", None);
+
+        // Unprobed repo resolves nothing.
+        assert!(links.strong_resolved(None).is_empty());
+        assert!(links.mentioned_resolved(None).is_empty());
+
+        // Matching repo gets canonical-cased strong (55, 66) and mention (10).
+        let strong: Vec<String> =
+            links.strong_resolved(Some("acme/app")).into_iter().map(|k| k.to_string()).collect();
+        let mentioned: Vec<String> =
+            links.mentioned_resolved(Some("acme/app")).into_iter().map(|k| k.to_string()).collect();
+        assert_eq!(strong, ["acme/app#55", "acme/app#66"]);
+        assert_eq!(mentioned, ["acme/app#10"]);
+
+        // Different repo never cross-links explicit URLs or --repo checkouts.
+        let mut cross = TranscriptLinks::default();
+        cross.scan_user_text_for_test(
+            "Example: https://github.com/example-org/example-app/pull/4321",
+        );
+        cross.scan_shell_for_test(
+            "gh pr create --fill",
+            Some("https://github.com/example-org/example-app/pull/4321\n"),
+        );
+        cross.scan_shell_for_test("gh pr checkout 4321 --repo example-org/example-app", None);
+        assert!(cross.strong_resolved(Some("CremboC/halicarnassus")).is_empty());
+        assert!(cross.mentioned_resolved(Some("CremboC/halicarnassus")).is_empty());
     }
 }

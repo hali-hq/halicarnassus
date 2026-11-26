@@ -958,6 +958,16 @@ impl Changes {
         self.show_view(thread);
     }
 
+    /// Show the picked file's diff from the conversation drawer: as a tab in
+    /// the thread's own pane.
+    fn open_from_drawer(&mut self, view: Option<u64>, thread: &str) {
+        let Some(ix) = self.selected(thread) else { return };
+        self.select(thread, ix);
+        let reference = Ref::new(ID, thread.to_owned()).as_string();
+        workspace::open_in_thread_tab(view, thread, &reference);
+        self.publish();
+    }
+
     fn show_view(&mut self, thread: &str) {
         let reference = Ref::new(ID, thread.to_owned()).as_string();
         if !shown(&reference) {
@@ -1024,7 +1034,7 @@ impl Changes {
                     && let Ok(ix) = ix.parse()
                 {
                     self.select(thread, ix);
-                    self.open(thread);
+                    self.open_from_drawer(view, thread);
                 }
             }
             // "step:<subject>|<±1>": the diff's previous/next file.
@@ -1039,7 +1049,11 @@ impl Changes {
                 host::open(&Ref::file(arg.to_owned()).as_string(), Placement::Beside);
             }
             "open-pane" => {
-                host::open(&Source::Thread(arg.to_owned()).reference(), Placement::Beside);
+                workspace::open_in_thread_tab(
+                    view,
+                    arg,
+                    &Source::Thread(arg.to_owned()).reference(),
+                );
             }
             "group" => self.set_grouped(!self.grouped),
             "tree" => self.set_tree(!self.tree),
@@ -1065,16 +1079,24 @@ impl Changes {
 
     /// Open the picked file (not one that was deleted).
     fn open_file(&self, subject: &str) {
-        let Some(Scanned::Ready(scan)) = self.subjects.get(subject).and_then(|s| s.scan.as_ref())
-        else {
-            return;
-        };
-        if let Some(file) = self.selected(subject).map(|ix| &scan.files[ix])
-            && file.status != 'D'
-        {
-            let path = format!("{}/{}", scan.top, file.path);
+        if let Some(path) = self.picked_file_path(subject) {
             host::open(&Ref::file(path).as_string(), Placement::Beside);
         }
+    }
+
+    /// Open the picked file as a tab in the thread's pane (from the drawer).
+    fn open_file_in_tab(&self, view: Option<u64>, thread: &str) {
+        if let Some(path) = self.picked_file_path(thread) {
+            workspace::open_in_thread_tab(view, thread, &Ref::file(path).as_string());
+        }
+    }
+
+    fn picked_file_path(&self, subject: &str) -> Option<String> {
+        let Scanned::Ready(scan) = self.subjects.get(subject).and_then(|s| s.scan.as_ref())? else {
+            return None;
+        };
+        let file = self.selected(subject).map(|ix| &scan.files[ix])?;
+        (file.status != 'D').then(|| format!("{}/{}", scan.top, file.path))
     }
 
     /// "←→ fold", for the hint lines while the list is a tree.
@@ -1124,10 +1146,11 @@ impl Changes {
             ("prev", _) => self.walk(&subject, -1, false),
             ("open", SECTION) => {
                 if !self.toggle_highlighted(&subject) {
-                    self.open(&subject);
+                    self.open_from_drawer(view, &subject);
                 }
             }
             ("open", _) => self.open(&subject),
+            ("open-file", SECTION) => self.open_file_in_tab(view, &subject),
             ("open-file", _) => self.open_file(&subject),
             ("group", _) => self.set_grouped(!self.grouped),
             ("tree", _) => self.set_tree(!self.tree),

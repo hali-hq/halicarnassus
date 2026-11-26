@@ -252,7 +252,11 @@ impl Background {
             "stop" => host::stop_task(thread, &task.id),
             "output" => {
                 if let Some(file) = &task.output_file {
-                    host::open(&Ref::file(file.clone()).to_string(), Placement::Beside);
+                    workspace::open_in_thread_tab(
+                        self.view.as_ref().map(|(v, _)| *v),
+                        thread,
+                        &Ref::file(file.clone()).to_string(),
+                    );
                 }
             }
             "reveal" => {
