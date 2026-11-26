@@ -1073,6 +1073,9 @@ impl Host for HostState {
     fn reload_plugin(&mut self, id: String) {
         self.effects.push(Effect::ReloadPlugin(id));
     }
+    fn recheck_requirements(&mut self) {
+        self.effects.push(Effect::RecheckRequirements);
+    }
     fn set_plugin_enabled(&mut self, id: String, enabled: bool) {
         if self.builtin_only("turn plugins on or off").is_err() {
             return;

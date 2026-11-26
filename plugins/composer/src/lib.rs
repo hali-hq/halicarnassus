@@ -126,6 +126,8 @@ struct Composer {
     model_picked: usize,
     /// The id of the next `import-attachments` call (see [`Imports`]).
     next_import: u64,
+    /// Setup threads start in the background and may first be opened on a later launch.
+    setup_drafts: BTreeMap<String, String>,
 }
 persist!(Composer { threads, worktree, next_import });
 
@@ -453,6 +455,7 @@ impl Plugin for Composer {
         {
             *self = saved;
         }
+        self.setup_drafts = util::restore(host::kv_get("setup-drafts")).unwrap_or_default();
     }
 
     fn save_state(&self) -> Option<String> {
@@ -464,12 +467,7 @@ impl Plugin for Composer {
     /// - `insert <text>…`: the text at the cursor, spaced from the word before.
     /// - `mention <path>…`: an `@mention` per file, relative to the thread's
     ///   folder when it's inside it (absolute paths are best).
-    fn call(
-        &mut self,
-        method: &str,
-        args: Vec<String>,
-        _caller: &Caller,
-    ) -> Result<String, String> {
+    fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
         // The layout's accent moved to pane `slot` (`call-plugin` from the
         // tiling layout). It knows when that's an empty pane's picker or a
         // header it draws itself, which focus alone can't tell us.
@@ -497,6 +495,25 @@ impl Plugin for Composer {
         // A message to edit and send again, in a thread that may not be
         // drawn yet (a fork from before it, `conversation`):
         // `draft <thread> <text> [<path> <media type> <name>]…`.
+        if method == "setup-draft" {
+            let [thread, text] = args.as_slice() else {
+                return Err("Expected a thread and setup instructions.".into());
+            };
+            if caller.plugin.as_deref() != Some("hal.onboarding") {
+                return Err("Setup drafts are prepared by Welcome.".into());
+            }
+            // Additional plugins join the same unsent draft, preserving edits already made.
+            let draft = self.setup_drafts.entry(thread.clone()).or_default();
+            if !draft.is_empty() {
+                draft.push_str("\n\n");
+            }
+            draft.push_str(text);
+            self.save_setup_drafts();
+            if self.threads.get(thread).is_some_and(|s| s.drawn) {
+                host::set_input_text(&input_id(thread), &self.setup_drafts[thread]);
+            }
+            return Ok("Prepared the setup draft.".into());
+        }
         if method == "draft" {
             let [thread, text, attachments @ ..] = args.as_slice() else {
                 return Err("Usage: draft <thread> <text> [<path> <media type> <name>]…".into());
@@ -590,6 +607,9 @@ impl Plugin for Composer {
         let pane_focused =
             self.focused_pane.is_some() && self.panes.get(&view.id) == self.focused_pane.as_ref();
         let st = self.threads.entry(thread.clone()).or_default();
+        if !st.drawn && self.setup_drafts.contains_key(&thread) {
+            host::set_timer(0, &format!("setup-draft:{thread}"));
+        }
         st.drawn = true;
         if st.focus_pending {
             // The input only exists once this render is mounted; focus it
@@ -663,6 +683,9 @@ impl Plugin for Composer {
             }
             HostEvent::ThreadDeleted(id) => {
                 self.threads.remove(&id);
+                if self.setup_drafts.remove(&id).is_some() {
+                    self.save_setup_drafts();
+                }
                 if self.menu.as_ref().is_some_and(|(t, _)| *t == id) {
                     self.menu = None;
                 }
@@ -792,6 +815,12 @@ impl Composer {
                 st.text = state.text;
                 st.cursor = state.cursor as usize;
                 st.span_retries = 0;
+                if let Some(draft) = self.setup_drafts.get_mut(thread)
+                    && *draft != st.text
+                {
+                    draft.clone_from(&st.text);
+                    self.save_setup_drafts();
+                }
                 self.update_completion(thread);
                 self.update_spans(thread);
             }
@@ -910,6 +939,10 @@ impl Composer {
             UiEvent::Timer(token) => {
                 if token == "tick" {
                     self.tick_pending = false;
+                } else if let Some(thread) = token.strip_prefix("setup-draft:") {
+                    if let Some(text) = self.setup_drafts.get(thread) {
+                        host::set_input_text(&input_id(thread), text);
+                    }
                 } else if let Some(thread) = token.strip_prefix("focus:") {
                     let queued =
                         self.threads.get_mut(thread).map(|st| std::mem::take(&mut st.queued));
@@ -1152,8 +1185,11 @@ impl Composer {
         }
     }
 
-    /// Send what's in the input. While Claude works it steers (read at its
-    /// next step), or with `queue` waits for the turn to end.
+    fn save_setup_drafts(&self) {
+        host::kv_set("setup-drafts", util::save(&self.setup_drafts).as_deref());
+    }
+
+    /// Send the input, steer a running turn, or queue for the next turn.
     fn submit(&mut self, thread: &str, queue: bool) {
         // Not while it may not send (as for `hal` input, which the app doesn't
         // let send as the user): keep the draft, and don't start a worktree
@@ -1208,6 +1244,9 @@ impl Composer {
             // Scrolled up, the transcript would stay put: bring it down to
             // what was just sent, and follow the reply.
             host::call_plugin("hal.conversation", "follow", &[thread.to_owned()]);
+        }
+        if self.setup_drafts.remove(thread).is_some() {
+            self.save_setup_drafts();
         }
         host::set_input_text(&input_id(thread), "");
     }

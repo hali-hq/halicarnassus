@@ -1069,8 +1069,24 @@ pub fn quiet(args: Vec<String>) -> Vec<String> {
     wrapped
 }
 
-/// What went wrong, from what `gh` said: its last lines, or what to do
-/// when `gh` isn't there or isn't logged in.
+/// Errors that warrant checking the plugin prerequisites again.
+pub fn setup_failure(out: &str) -> bool {
+    let lower = out.to_ascii_lowercase();
+    [
+        "gh: command not found",
+        "command not found: gh",
+        "no such file or directory: gh",
+        "gh auth login",
+        "http 401",
+        "bad credentials",
+        "env: gh:",
+        "gh: not found",
+    ]
+    .iter()
+    .any(|hint| lower.contains(hint))
+}
+
+/// Explain a failed operation using the relevant diagnostic from gh.
 pub fn failure(out: &str) -> String {
     let lower = out.to_lowercase();
     if lower.contains("command not found") || lower.contains("no such file or directory: gh") {

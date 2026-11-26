@@ -1036,7 +1036,20 @@ interface types {
         items: list<settings-item>,
     }
 
+    /// Probes are host-defined, so checking prerequisites grants no plugin process access.
+    variant requirement-probe {
+        executable(string),
+        github-login,
+    }
+
+    record requirement {
+        probe: requirement-probe,
+        title: string,
+        instructions: string,
+    }
+
     record manifest {
+        requirements: list<requirement>,
         /// Reverse-DNS-ish unique id, e.g. "hal.sidebar". Panels are referred to
         /// as "<id>/<panel>".
         id: string,
@@ -1112,6 +1125,8 @@ interface types {
 
     /// Who ran `hal call` (see the `call` export).
     record caller {
+        /// The originating plugin for call-plugin. Absent for CLI and host calls.
+        plugin: option<string>,
         /// The app's thread whose Claude ran it, if any.
         thread: option<string>,
         /// The folder it ran in.
@@ -1550,6 +1565,9 @@ interface types {
     enum plugin-state { loaded, building, failed, disabled }
 
     record plugin-status {
+        requirements: list<requirement>,
+        checking-requirements: bool,
+        setup-error: option<string>,
         id: string,
         name: string,
         description: string,
@@ -2565,6 +2583,8 @@ interface host {
     reload-plugin: func(id: string);
     /// Built-in plugins only.
     set-plugin-enabled: func(id: string, enabled: bool);
+    /// Check this plugin again following a suspected prerequisite failure.
+    recheck-requirements: func();
     /// Which plugins have unpublished source changes, and which reload
     /// live. One entry per `plugins()` entry with source, same ids, except
     /// the app's own built-ins when it isn't running from their source

@@ -1043,7 +1043,10 @@ fn swap_in(
             copy_loaded.is_some(),
         );
     }
-    if let Err(err) = instance.call_init(cx, previous) {
+    let mut setup = super::requirements::Setup::for_manifest(&manifest, cx);
+    if !setup.ready() {
+        setup.previous = previous;
+    } else if let Err(err) = instance.call_init(cx, previous) {
         return set_error(key, origin, Some(err), cx);
     }
     // It runs as its plugin from here on: what `kv-set` changes is saved. An
@@ -1074,6 +1077,7 @@ fn swap_in(
         {
             entry.instance = Some(Rc::new(RefCell::new(instance)));
             entry.manifest = Some(manifest);
+            entry.setup = setup;
             entry.loaded = Some(build);
             entry.generation += 1;
             // Unless this is the previous build, loaded because building newer
@@ -1108,6 +1112,11 @@ fn swap_in(
     }
     if !effects.is_empty() {
         registry::apply_effects(&plugin_id, effects, cx);
+    }
+    if !cx.global::<config::UiConfig>().disabled.contains(&plugin_id)
+        && cx.global::<PluginRegistry>().installed(&plugin_id).is_some_and(|e| !e.setup.ready())
+    {
+        super::requirements::check(&plugin_id, cx);
     }
     if cx.global::<PluginRegistry>().ready {
         registry::plugins_changed(cx);

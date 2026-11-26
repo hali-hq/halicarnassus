@@ -358,8 +358,11 @@ impl PluginSession {
         request: &StartRequest,
     ) -> anyhow::Result<(Self, UnboundedReceiver<AgentEvent>)> {
         let id = uuid::Uuid::new_v4().to_string();
-        let caller =
-            t::Caller { thread: Some(request.hal.thread.clone()), cwd: request.cwd.clone() };
+        let caller = t::Caller {
+            plugin: None,
+            thread: Some(request.hal.thread.clone()),
+            cwd: request.cwd.clone(),
+        };
         let echoes = lock(&PROVIDERS).get(plugin).is_some_and(|p| p.echoes);
         let (session, events) = Self::open(plugin, id, caller, Vec::new(), 0, echoes);
         session.queue("agent.start", serde_json::to_string(request)?, "agent.start".into())?;
@@ -374,8 +377,11 @@ impl PluginSession {
         input: String,
         source: Option<String>,
     ) -> anyhow::Result<(Self, UnboundedReceiver<AgentEvent>)> {
-        let caller =
-            t::Caller { thread: None, cwd: std::env::temp_dir().to_string_lossy().into_owned() };
+        let caller = t::Caller {
+            plugin: None,
+            thread: None,
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+        };
         let id = format!("utility-{}", uuid::Uuid::new_v4());
         let (session, rx) = Self::open(plugin, id.clone(), caller.clone(), Vec::new(), 0, false);
         queue(Delivery {
@@ -391,7 +397,7 @@ impl PluginSession {
 
     /// Take over a session an earlier build of the app handed over.
     pub fn adopt(handoff: PluginHandoff) -> (Self, UnboundedReceiver<AgentEvent>) {
-        let caller = t::Caller { thread: Some(handoff.thread), cwd: handoff.cwd };
+        let caller = t::Caller { plugin: None, thread: Some(handoff.thread), cwd: handoff.cwd };
         Self::open(&handoff.plugin, handoff.id, caller, handoff.held, handoff.pid, handoff.echoes)
     }
 
@@ -562,7 +568,7 @@ mod tests {
         emit("p", "s-early", r#"[{"type":"stderr","line":"a"},{"type":"from_the_future"}]"#)
             .unwrap();
         assert!(emit("q", "s-early", "[]").is_err(), "another plugin's session");
-        let caller = t::Caller { thread: None, cwd: String::new() };
+        let caller = t::Caller { plugin: None, thread: None, cwd: String::new() };
         let (session, mut events) =
             PluginSession::open("p", "s-early".into(), caller, Vec::new(), 0, false);
         assert_eq!(events.try_recv().ok(), Some(AgentEvent::Stderr { line: "a".into() }));

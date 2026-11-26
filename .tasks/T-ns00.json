@@ -1,5 +1,21 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795721983,
+      "by": "Paulius Imbrasas",
+      "text": "Design agreed: requirements belong in plugin manifests and use a shared setup UI. Check during first-run onboarding and on enable. Unmet requirements prevent enablement. A usable provider is required to finish onboarding; optional plugins can wait. Collect the user's wanted but unavailable plugins into one editable, unsent setup-thread draft, with instructions to install/configure the missing prerequisites, recheck and enable the requested plugins. Recheck suspected runtime setup failures and show the error. Ordinary PR/network failures should not disable Pull requests.",
+      "thread": "Plugin Onboarding Design"
+    },
+    {
+      "at": 1795723130,
+      "by": "Paulius Imbrasas",
+      "files": [
+        "files/T-ns00/1795723130-d09a-hal-ns00-plugins.png"
+      ],
+      "text": "Verified in an isolated release instance: a local provider alone completes onboarding and runs the Hal status tool. Choosing two unavailable plugins and skipping the project produces one unsent setup thread when a project opens. Settings reopens that draft. Verified re-enable after login, confirmed credential loss, and transient network failure.",
+      "thread": "Plugin Onboarding Design"
+    }
+  ],
   "created": 1795640510,
   "description": "Some plugins need something outside the app: the GitHub PR plugin needs the `gh` CLI installed and logged in. Today a plugin just fails. Wanted: an onboarding flow per plugin that explains what it needs, checks for it (is `gh` on PATH? `gh auth status`?), says how to install or log in, and checks again. Decide whether it's a shared host/SDK piece (a manifest declaration of requirements plus a common screen, maybe tied to `hal.onboarding`) or each plugin's own empty state. Raised by the user on 2026-11-25.",
   "id": "T-ns00",
@@ -10,5 +26,5 @@
   "size": "m",
   "status": "todo",
   "title": "Plugin onboarding: explain and check what a plugin needs (e.g. the gh CLI)",
-  "updated": 1795640510
+  "updated": 1795723130
 }

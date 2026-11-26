@@ -51,6 +51,7 @@ mod output;
 pub mod quit;
 pub mod recent;
 pub mod registry;
+mod requirements;
 pub mod root;
 pub mod runtime;
 pub mod screen;

@@ -613,6 +613,25 @@ impl Sess {
             rules::hal(&self.rules, &words, cli, &resolve)
         };
         match job {
+            Job::Hal { args } => {
+                let verdict = rules::hal(&self.rules, args, true, &resolve);
+                let mut files = Vec::new();
+                let mut words = args.iter();
+                while let Some(word) = words.next() {
+                    let (key, value) =
+                        word.split_once('=').map_or((word.as_str(), None), |(k, v)| (k, Some(v)));
+                    if matches!(key, "--file" | "--instructions-file")
+                        && let Some(path) = value.or_else(|| words.next().map(String::as_str))
+                    {
+                        files.push(crate::jobs::absolute(path, &self.cwd));
+                    }
+                }
+                if files.is_empty() {
+                    verdict
+                } else {
+                    self.attach_verdict(env, &files, verdict.as_ref())
+                }
+            }
             Job::Read { path, .. } => self.path_verdict(env, &["Read"], path),
             Job::Search { dir, .. } => self.path_verdict(env, &["Grep", "Read"], dir),
             Job::ReadThread { id, .. } => hal(&["thread", "show", id], false),

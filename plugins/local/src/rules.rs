@@ -123,6 +123,11 @@ fn first_word(s: &str) -> (&str, &str) {
 /// `call` by its full id (`resolve`).
 fn canonical(command: &[String], resolve: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     let mut command = command.to_vec();
+    if command.first().is_some_and(|s| s != "call" && s != "thread")
+        && let Some(i) = command.iter().position(|s| s == "--")
+    {
+        command.remove(i);
+    }
     match command.as_mut_slice() {
         [first, sub, ..] if first == "thread" => {
             let full = match sub.as_str() {
