@@ -8693,7 +8693,7 @@ pub mod hal {
                 /// payload they receive. A `tooltip` labels the drag preview.
                 Drag,
                 /// Accepts your `drag`s: you get `ui-event::dropped`. The host
-                /// highlights the edge (or center) under the pointer while hovering.
+                /// tints the target while hovering, as for a file drop.
                 Drop,
                 /// The node can be dragged onto any plugin's `drop-reference` targets;
                 /// `action` is the `reference` it carries. A `tooltip` labels the drag.

@@ -1109,9 +1109,7 @@ impl PluginView {
         if let Some(outer) = outer {
             self.scroller = outer;
         }
-        if let Some(highlight) = self.drop_highlight(node, cx) {
-            el = el.child(highlight);
-        }
+        let el = self.drop_highlight(el, node, cx);
         let el =
             match node.id.as_ref().filter(|id| {
                 self.glide_prefixes.iter().any(|prefix| id.starts_with(prefix.as_str()))
@@ -2325,10 +2323,13 @@ impl PluginView {
         self.hovered_dividers.iter().any(is) || self.dragged_dividers.iter().any(is)
     }
 
-    /// The highlight over the part of a `drop` target a drag would land in.
-    fn drop_highlight(&self, node: &t::Node, cx: &App) -> Option<Div> {
-        let DropOwner { view_id, action, edge, list, reference, .. } =
-            cx.try_global::<DropState>()?.owner.as_ref()?;
+    /// Style the winning drop target, or add its list insertion line.
+    fn drop_highlight(&self, el: Stateful<Div>, node: &t::Node, cx: &App) -> Stateful<Div> {
+        let Some(DropOwner { view_id, action, edge, list, reference, .. }) =
+            cx.try_global::<DropState>().and_then(|state| state.owner.as_ref())
+        else {
+            return el;
+        };
         if dragged_node(cx).is_none()
             || *view_id != self.view_id
             || !node.on.iter().any(|h| {
@@ -2336,7 +2337,7 @@ impl PluginView {
                     && h.action == *action
             })
         {
-            return None;
+            return el;
         }
         if list.is_some() {
             // Over the dragged item itself: it would stay where it is.
@@ -2345,14 +2346,14 @@ impl PluginView {
                     && is_dragged(&self.plugin, &h.action, cx)
             });
             if dragged {
-                return None;
+                return el;
             }
             // A line along the item's edge, where it would go. Inside the
             // item: the first one's top (or left) is often a scroll box's edge,
             // which would clip a line outside it.
             let line = div().absolute().rounded_full().bg(theme::accent());
             let thick = px(2.);
-            return Some(match edge {
+            return el.child(match edge {
                 t::DropEdge::Top => line.left_0().right_0().top_0().h(thick),
                 t::DropEdge::Bottom | t::DropEdge::Center => {
                     line.left_0().right_0().bottom_0().h(thick)
@@ -2365,27 +2366,15 @@ impl PluginView {
         // drag lands itself (`watch-drags`), or a reference over a target
         // where it shows what it becomes (`watch-reference-drops`).
         if following(&self.plugin, cx).is_some_and(|d| d.watch.draws(action)) {
-            return None;
+            return el;
         }
         let registry = cx.try_global::<registry::PluginRegistry>();
         if reference.is_some()
             && registry.is_some_and(|r| r.reference_watch(&self.plugin, action).is_some())
         {
-            return None;
+            return el;
         }
-        let area = div()
-            .absolute()
-            .rounded(px(6.))
-            .border_2()
-            .border_color(theme::accent())
-            .bg(theme::accent().opacity(0.12));
-        Some(match edge {
-            t::DropEdge::Center => area.inset(px(2.)),
-            t::DropEdge::Left => area.top_0().bottom_0().left_0().w(relative(0.5)),
-            t::DropEdge::Right => area.top_0().bottom_0().right_0().w(relative(0.5)),
-            t::DropEdge::Top => area.left_0().right_0().top_0().h(relative(0.5)),
-            t::DropEdge::Bottom => area.left_0().right_0().bottom_0().h(relative(0.5)),
-        })
+        el.drag_over::<NodeDrag>(|s, _, _, _| s.bg(theme::accent_soft()))
     }
 
     // ---- Lists -------------------------------------------------------------------
