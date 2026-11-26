@@ -1,0 +1,12 @@
+{
+  "comments": [],
+  "created": 1795698094,
+  "description": "Keep shipping P2 and defer P3 integration. Around January 14, check the then-current wasmtime-wasi P3 module documentation and upstream security patch policy. Version 51.0.0 called P3 experimental and excluded P3-only fixes from patch releases. If those conditions persist, keep P2 and revisit later. The November probe on b57b9f5d built all 33 plugins and read their manifests with async Wasmtime calls. Synchronous P3 instantiation failed. If upstream support improves, review how UI calls can suspend safely with GPUI and preserve P2 plugin compatibility.",
+  "id": "T-3hwn",
+  "labels": [],
+  "priority": 0,
+  "size": "s",
+  "status": "todo",
+  "title": "Reassess WASI P3 host support in mid-January 2027",
+  "updated": 1795698094
+}
