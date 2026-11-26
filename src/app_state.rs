@@ -193,6 +193,10 @@ pub struct AppState {
     /// batch's `seq` (each copy's own place set), until it's done: until
     /// then they may be the only copy (see [`AppState::archived_copy`]).
     archiving: Vec<(u64, ThreadWrite)>,
+    saving: bool,
+    in_flight_writes: Vec<String>,
+    in_flight_deletes: Vec<String>,
+    save_again: bool,
     save_task: Option<Task<()>>,
     /// Live threads a save couldn't write, until `retry_task` puts them back
     /// in line (see [`AppState::save_failed`]). Archived ones go straight
@@ -239,7 +243,7 @@ impl AppState {
     /// Restore saved projects/threads. `explicit_project` (from the command
     /// line) gets a fresh thread; otherwise we return to the last active thread,
     /// else a new one in the first project, else there's none.
-    pub fn new(explicit_project: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+    pub fn new(explicit_project: Option<PathBuf>, index: Index, cx: &mut Context<Self>) -> Self {
         let mut this = AppState {
             projects: Vec::new(),
             active: None,
@@ -247,6 +251,10 @@ impl AppState {
             deleted: Vec::new(),
             archived_writes: Vec::new(),
             archiving: Vec::new(),
+            saving: false,
+            in_flight_writes: Vec::new(),
+            in_flight_deletes: Vec::new(),
+            save_again: false,
             save_task: None,
             unsaved: Vec::new(),
             retry_task: None,
@@ -278,7 +286,6 @@ impl AppState {
         });
         this._subscriptions.push(quit);
 
-        let index = store::load_index();
         if let Some(mode) = index.last_mode.filter(|m| *m != PermissionMode::Plan) {
             this.last_mode = mode;
         }
@@ -331,11 +338,11 @@ impl AppState {
                 // A restart in place hands over the thread's live process.
                 let thread = match crate::handoff::take_thread(id) {
                     Some(handoff) => cx.new(|cx| {
-                        let mut thread = Thread::from_snapshot_as_is(snapshot);
+                        let mut thread = Thread::from_store(snapshot, true);
                         thread.adopt(handoff, cx);
                         thread
                     }),
-                    None => cx.new(|_| Thread::from_snapshot(snapshot)),
+                    None => cx.new(|_| Thread::from_store(snapshot, false)),
                 };
                 self.register_thread(&thread, cx);
                 threads.push(thread);
@@ -1330,6 +1337,10 @@ impl AppState {
     // ---- Persistence ---------------------------------------------------------
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        if self.saving {
+            self.save_again = true;
+            return;
+        }
         if self.save_task.is_some() {
             return;
         }
@@ -1343,10 +1354,22 @@ impl AppState {
                 if batch.is_empty() {
                     return;
                 }
+                this.saving = true;
+                this.in_flight_writes = batch.threads.iter().map(|w| w.id.clone()).collect();
+                this.in_flight_deletes.clone_from(&batch.deleted);
                 let seq = batch.seq();
                 cx.spawn(async move |this, cx| {
                     let written = cx.background_spawn(async move { batch.write() }).await;
-                    this.update(cx, |this, cx| this.batch_done(seq, written, cx)).ok();
+                    this.update(cx, |this, cx| {
+                        this.saving = false;
+                        this.in_flight_writes.clear();
+                        this.in_flight_deletes.clear();
+                        this.batch_done(seq, written, cx);
+                        if std::mem::take(&mut this.save_again) {
+                            this.schedule_save(cx);
+                        }
+                    })
+                    .ok();
                 })
                 .detach();
             })
@@ -1419,6 +1442,13 @@ impl AppState {
                 cx,
             );
         }
+        for id in failed.deleted {
+            if self.thread(&id, cx).is_none() && !self.archived.iter().any(|a| a.id == id) {
+                self.deleted.push(id);
+            } else if let Some(t) = self.thread(&id, cx) {
+                t.update(cx, |t, _| t.persisted_empty = true);
+            }
+        }
         self.keep_unsaved(failed.threads, cx);
         // The index needs no keeping: it's in every batch.
         let wait = self.save_retry.delay();
@@ -1432,9 +1462,10 @@ impl AppState {
     /// (`save_now` too) find them; the next save tries them again, in their
     /// old place in the order of writes (`ThreadWrite::seq`), so not over a
     /// newer copy written meanwhile.
-    fn keep_unsaved(&mut self, failed: Vec<ThreadWrite>, cx: &App) {
+    fn keep_unsaved(&mut self, failed: Vec<ThreadWrite>, cx: &mut App) {
         for write in failed {
-            if self.thread(&write.id, cx).is_some() {
+            if let Some(thread) = self.thread(&write.id, cx) {
+                thread.update(cx, |t, _| t.mark_persist_dirty());
                 if !self.unsaved.contains(&write.id) {
                     self.unsaved.push(write.id);
                 }
@@ -1494,6 +1525,18 @@ impl AppState {
         let mut batch = SaveBatch::start();
         let seq = batch.seq();
         batch.deleted = std::mem::take(&mut self.deleted);
+        if all {
+            batch.deleted.extend(
+                self.in_flight_deletes
+                    .iter()
+                    .filter(|id| {
+                        !keep.contains(id)
+                            && self.thread(id, cx).is_none()
+                            && !self.archived.iter().any(|a| &a.id == *id)
+                    })
+                    .cloned(),
+            );
+        }
         // Archived threads' bytes stay reachable while this batch writes
         // them (unarchiving, a failed write: see `archived_copy`)...
         let archived = std::mem::take(&mut self.archived_writes);
@@ -1531,17 +1574,21 @@ impl AppState {
                         && !keep.contains(&thread.id)
                     {
                         // Saved over a restart (see `save_now`): drop the file now.
-                        orphan = store::thread_path(&thread.id).exists().then(|| thread.id.clone());
+                        orphan =
+                            std::mem::take(&mut thread.persisted_empty).then(|| thread.id.clone());
                         return;
                     }
                     ids.push(thread.id.clone());
                     if thread.take_persist_dirty() || all {
-                        match store::encode_thread(&thread.snapshot()) {
-                            Ok(bytes) => {
-                                batch.threads.push(ThreadWrite::new(thread.id.clone(), bytes))
-                            }
+                        match thread.encode_changes(
+                            all && (self.in_flight_writes.contains(&thread.id)
+                                || self.unsaved.contains(&thread.id)),
+                        ) {
+                            Ok(write) => batch.threads.push(write),
                             Err(err) => {
-                                log!("[store] couldn't encode thread {}: {err:#}", thread.id)
+                                thread.mark_persist_dirty();
+                                batch.encoding_error =
+                                    Some(err.context(format!("encoding thread {}", thread.id)));
                             }
                         }
                     }
@@ -1556,7 +1603,10 @@ impl AppState {
         index.manual_order = true;
         index.last_mode = Some(self.last_mode);
         index.archived = self.archived.clone();
-        batch.index = store::encode_index(&index).ok();
+        match store::encode_index(&index) {
+            Ok(index) => batch.index = Some(index),
+            Err(err) => batch.encoding_error = Some(err.context("encoding the project index")),
+        }
         batch
     }
 }
@@ -1848,6 +1898,7 @@ mod tests {
         let write = |id: &str, bytes: &str, seq: Option<u64>| ThreadWrite {
             id: id.into(),
             bytes: bytes.into(),
+            from: 0,
             seq,
         };
         // A failed v1 (batch 5) back in the queue; v2 being written (batch 6).
@@ -1866,6 +1917,7 @@ mod tests {
         let write = |bytes: &str, seq: Option<u64>| ThreadWrite {
             id: "a".into(),
             bytes: bytes.into(),
+            from: 0,
             seq,
         };
         let mut writes = Vec::new();

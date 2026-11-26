@@ -52,6 +52,22 @@ fn main() {
     // Before anything touches the data folder (stopping "leftover" sessions
     // would stop the other copy's).
     refuse_if_data_folder_in_use();
+    let migrate_only = std::env::var_os("HAL_DATA_DIR").is_some()
+        && std::env::args().nth(1).as_deref() == Some("--migrate-conversations");
+    let index = match store::database::initialize(&store::data_dir()) {
+        Ok(index) => index,
+        Err(error) => {
+            let message = format!("{}: {error:#}", store::data_dir().display());
+            log!("[store] {message}");
+            if !migrate_only {
+                show_alert("Could not open conversations", &message);
+            }
+            std::process::exit(1);
+        }
+    };
+    if migrate_only {
+        return;
+    }
     // After a restart in place the environment is already right (and asking a
     // login shell can take a second, which the user would see as a blank gap).
     if !handoff::restarted() {
@@ -72,7 +88,7 @@ fn main() {
         highlight::warm_up();
         ui::fonts::register(cx);
         watcher::init(cx);
-        let state = cx.new(|cx| app_state::AppState::new(explicit, cx));
+        let state = cx.new(|cx| app_state::AppState::new(explicit, index, cx));
         handoff::mark("threads loaded");
         cx.set_global(app_state::AppStateHandle(state.clone()));
         // The model picker works at once: the list saved last time, then a

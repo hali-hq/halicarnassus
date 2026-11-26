@@ -568,6 +568,8 @@ pub struct Thread {
     dirty_from: Option<usize>,
     /// Changed since last saved to disk.
     persist_dirty: bool,
+    persist_from: usize,
+    pub persisted_empty: bool,
 
     session: Option<AgentSession>,
     /// Bumped on every spawn so events from a dead process are ignored.
@@ -770,6 +772,8 @@ impl Thread {
             next_item_id: 0,
             dirty_from: None,
             persist_dirty: false,
+            persist_from: 0,
+            persisted_empty: false,
             session: None,
             generation: 0,
             active_at: now,
@@ -817,7 +821,19 @@ impl Thread {
 
     /// Restore a saved thread exactly as saved, mid-turn state included (for
     /// a thread whose process is being handed over; see [`Thread::adopt`]).
-    pub fn from_snapshot_as_is(mut snapshot: ThreadSnapshot) -> Self {
+    pub fn from_store(snapshot: ThreadSnapshot, handed_over: bool) -> Self {
+        let mut thread = Self::restore_snapshot(snapshot, true);
+        if !handed_over {
+            thread.settle_interrupted();
+        }
+        thread
+    }
+
+    fn from_snapshot_as_is(snapshot: ThreadSnapshot) -> Self {
+        Self::restore_snapshot(snapshot, false)
+    }
+
+    fn restore_snapshot(mut snapshot: ThreadSnapshot, persisted: bool) -> Self {
         // Saved while git was making the worktree it moved into: whether git
         // finished isn't known, so it goes back to where it was.
         let moved_to = snapshot
@@ -853,6 +869,10 @@ impl Thread {
             thread.checkout = Some(claude_worktree_checkout(main, name));
         }
         thread.items = snapshot.items;
+        if persisted {
+            thread.persist_from = usize::MAX;
+            thread.persisted_empty = thread.items.is_empty();
+        }
         thread.next_item_id = thread.items.iter().map(|i| i.id + 1).max().unwrap_or(0);
         thread.unnamed_from = thread.next_item_id;
         thread.outbox = snapshot.outbox;
@@ -899,19 +919,24 @@ impl Thread {
         for outgoing in &mut self.outbox {
             outgoing.state = OutgoingState::Queued;
         }
-        for item in &mut self.items {
+        for (ix, item) in self.items.iter_mut().enumerate() {
             match &mut item.kind {
-                ItemKind::Assistant { streaming, .. } | ItemKind::Thinking { streaming, .. } => {
+                ItemKind::Assistant { streaming, .. } | ItemKind::Thinking { streaming, .. }
+                    if *streaming =>
+                {
+                    self.persist_from = self.persist_from.min(ix);
                     *streaming = false
                 }
                 ItemKind::Tool(tool) => {
                     if matches!(tool.permission, Some(PermissionState::Pending(_))) {
+                        self.persist_from = self.persist_from.min(ix);
                         tool.permission = Some(PermissionState::Denied);
                     }
                     for step in &mut tool.subagent {
                         if let SubStep::Tool { status, .. } = step
                             && *status == SubStatus::Running
                         {
+                            self.persist_from = self.persist_from.min(ix);
                             *status = SubStatus::Failed;
                         }
                     }
@@ -1092,13 +1117,24 @@ impl Thread {
             && !self.has_pending_permission()
     }
 
-    /// Whether the thread changed since the last save (and reset the flag).
+    /// Encode metadata and the changed suffix. A final save may have to supersede an in-flight write.
+    pub fn encode_changes(&mut self, full: bool) -> anyhow::Result<store::ThreadWrite> {
+        let mut snapshot = self.snapshot();
+        let from = if full { 0 } else { self.persist_from.min(snapshot.items.len()) };
+        snapshot.items = &snapshot.items[from..];
+        let bytes = store::encode_thread(&snapshot)?;
+        self.persist_from = usize::MAX;
+        self.persisted_empty = self.items.is_empty();
+        Ok(store::ThreadWrite { id: self.id.clone(), bytes, from, seq: None })
+    }
+
     pub fn take_persist_dirty(&mut self) -> bool {
         std::mem::take(&mut self.persist_dirty)
     }
 
     /// Have the next save write this thread out in full.
     pub fn mark_persist_dirty(&mut self) {
+        self.persist_from = 0;
         self.persist_dirty = true;
     }
 
@@ -1143,6 +1179,7 @@ impl Thread {
     }
 
     fn mark_dirty(&mut self, ix: usize) {
+        self.persist_from = self.persist_from.min(ix);
         self.dirty_from = Some(self.dirty_from.map_or(ix, |d| d.min(ix)));
         self.persist_dirty = true;
     }
@@ -1213,6 +1250,7 @@ impl Thread {
                 if let Some(ix) = thread.item_index(item) {
                     // Nothing draws it: saved, not shown again.
                     thread.items[ix].git = Some(state);
+                    thread.persist_from = thread.persist_from.min(ix);
                     thread.persist_dirty = true;
                 }
             });

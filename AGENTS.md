@@ -88,8 +88,9 @@ The user usually has several threads working on this repo at once.
 - **See what others are doing** before touching host code (`src/`, the WIT, the SDK):
   - `git worktree list`
   - `git -C <worktree> status`
-  - the thread files in `~/Library/Application Support/Halicarnassium/threads/<id>.json`, which
-    hold each thread's title, cwd and items; if the last item is a `TurnEnd`, the thread is idle.
+  - the app's thread list and thread show commands for live status and recent items. For SQL
+    inspection, use a consistent offline copy of `conversations.sqlite` including any outstanding WAL.
+    `threads.metadata` holds title and cwd. `items` holds transcript entries ordered by position.
 - **Do non-trivial or host-side work in a new worktree.** Wait for overlapping work to land
   first when the user asks you to.
 - **Docs edits in worktrees:** issues and history files get edited on several branches,
