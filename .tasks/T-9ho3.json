@@ -1,0 +1,24 @@
+{
+  "comments": [
+    {
+      "at": 1795709376,
+      "by": "Paulius Imbrasas",
+      "text": "",
+      "thread": "Mini-agent · Thu 26 Nov · Codex"
+    },
+    {
+      "at": 1795711389,
+      "by": "Paulius Imbrasas",
+      "text": "Redesigned notification toasts in plugins/notifications/src/lib.rs to match the directional top-lit architectural rim language (Halo rim + subtle top-down semantic gradient wash, bare 16px status icon, 12px radius, improved typography spacing, and removed the redundant source_name footer line).",
+      "thread": "Notification design tweaks"
+    }
+  ],
+  "created": 1795709376,
+  "description": "Improve the design and presentation of notifications. Use the attached image as a reference.",
+  "id": "T-9ho3",
+  "labels": [],
+  "priority": 0,
+  "status": "done",
+  "title": "Improve notification design",
+  "updated": 1795711389
+}
