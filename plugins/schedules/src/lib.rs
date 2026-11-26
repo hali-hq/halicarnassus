@@ -290,14 +290,33 @@ impl Schedules {
                 continue;
             }
             let Ok(when) = cron::parse_when(&s.when, now, offset) else { continue };
-            let Some(due) = when.next_after(s.anchor, offset) else { continue };
+            let Some(due) = when.next_after(s.anchor, offset) else {
+                // A one-off whose time went by while it was off or paused
+                // (resuming lets those times go): it won't come up again.
+                if when.is_once() {
+                    let id = s.id.clone();
+                    self.runs.push(Run {
+                        schedule: id,
+                        at: now,
+                        status: Status::Missed,
+                        note: "Its time went by while it was off or paused".into(),
+                        ..Default::default()
+                    });
+                    self.end(ix, "Its time has passed");
+                    changed = true;
+                }
+                continue;
+            };
             if due > now {
                 continue;
             }
             // The last time it came due: the one a catch-up run stands for.
-            let (times, last) = when.between(s.anchor, now, offset, 1000);
+            // Counting stops at the cap: then the last is recent, and it's
+            // not skipped.
+            const CAP: u32 = 1000;
+            let (times, last) = when.between(s.anchor, now, offset, CAP);
             let last = last.unwrap_or(due);
-            let skip = s.skip_late && now - last > SKIP_LATE_SECS;
+            let skip = s.skip_late && times < CAP && now - last > SKIP_LATE_SECS;
             if now - due > LATE_SECS {
                 let mut note = if times == 1 {
                     format!(
@@ -324,11 +343,16 @@ impl Schedules {
             }
             self.list[ix].anchor = now;
             changed = true;
-            if !skip {
-                self.start_run(ix, false);
-            }
+            let started = !skip && self.start_run(ix, false);
             if when.is_once() {
-                self.end(ix, if skip { "Missed its one run" } else { "Ran its one run" });
+                self.end(
+                    ix,
+                    match (skip, started) {
+                        (true, _) => "Missed its one run",
+                        (false, true) => "Ran its one run",
+                        (false, false) => "Its one run didn't start (see its runs)",
+                    },
+                );
             }
         }
         if changed {
@@ -384,8 +408,10 @@ impl Schedules {
     // ---- Starting runs -------------------------------------------------------
 
     /// Start a run of the schedule at `ix` now, unless its last one is still
-    /// going. Saves nothing: the caller does.
-    fn start_run(&mut self, ix: usize, by_hand: bool) {
+    /// going. Whether it started (or waits for its sidebar thread to be
+    /// made, and starts then); false if it was skipped or couldn't start.
+    /// Saves nothing: the caller does.
+    fn start_run(&mut self, ix: usize, by_hand: bool) -> bool {
         let now = host::now();
         let id = self.list[ix].id.clone();
         let starting = self.pending.waiting.iter().any(|w| w.schedule == id);
@@ -404,7 +430,7 @@ impl Schedules {
                 by_hand,
                 ..Default::default()
             });
-            return;
+            return false;
         }
         let s = &self.list[ix];
         // Its runs nest under its header thread, which has to exist first.
@@ -418,7 +444,7 @@ impl Schedules {
             Some(_) => {
                 self.pending.waiting.push(waiting);
                 self.arm_follow_up();
-                return;
+                return true;
             }
             None => {
                 let options = ThreadOptions {
@@ -427,16 +453,19 @@ impl Schedules {
                     mode: Some(Mode::Plan.wit()),
                     ..Default::default()
                 };
-                match host::start_thread_with(&s.cwd, "", &options) {
+                return match host::start_thread_with(&s.cwd, "", &options) {
                     Ok(h) => {
                         self.list[ix].header = Some(h.clone());
                         self.pending.fresh_headers.push(h);
                         self.pending.waiting.push(waiting);
                         self.arm_follow_up();
+                        true
                     }
-                    Err(err) => self.failed_to_start(&id, by_hand, &err),
-                }
-                return;
+                    Err(err) => {
+                        self.failed_to_start(&id, by_hand, &err);
+                        false
+                    }
+                };
             }
         };
         let s = &self.list[ix];
@@ -483,8 +512,12 @@ impl Schedules {
                         self.end(ix, "Ran as many times as it was set to");
                     }
                 }
+                true
             }
-            Err(err) => self.failed_to_start(&id, by_hand, &err),
+            Err(err) => {
+                self.failed_to_start(&id, by_hand, &err);
+                false
+            }
         }
     }
 
@@ -843,13 +876,17 @@ fn check(s: &mut Schedule, now: u64, offset: i32) -> Result<(), String> {
     }
     let when = cron::parse_when(&s.when, now, offset)?;
     s.when = when.canonical(&s.when);
-    if s.enabled && when.is_once() && when.next_after(now, offset).is_none() {
-        return Err(format!(
-            "{} has passed: pick a time still to come.",
-            s.when.trim_start_matches("on ")
-        ));
+    if !s.enabled || !when.is_once() {
+        return Ok(());
     }
-    Ok(())
+    let shown = s.when.trim_start_matches("on ");
+    match when.next_after(now, offset) {
+        None => Err(format!("{shown} has passed: pick a time still to come.")),
+        Some(at) if s.until.is_some_and(|until| at > until) => {
+            Err(format!("{shown} is after its end date, so it would never run."))
+        }
+        Some(_) => Ok(()),
+    }
 }
 
 /// A schedule id no other uses: `s-` and 6 letters or digits.
@@ -1026,7 +1063,7 @@ mod tests {
         };
         // 2026-11-26 12:00 UTC.
         let now = 1_795_694_400;
-        let check = |s: Schedule| check(&mut s.clone(), now, 0);
+        let check = |mut s: Schedule| check(&mut s, now, 0);
         assert!(check(ok.clone()).is_ok());
         assert!(check(Schedule { name: " ".into(), ..ok.clone() }).is_err());
         assert!(check(Schedule { when: "sometimes".into(), ..ok.clone() }).is_err());
@@ -1039,5 +1076,11 @@ mod tests {
         assert!(check(past.clone()).is_err());
         // Off (it ran already): kept as it is.
         assert!(check(Schedule { enabled: false, ..past }).is_ok());
+        // After its own end date: it would never run.
+        let until = Some(now + 3600);
+        assert!(
+            check(Schedule { when: "in 2h".into(), enabled: true, until, ..ok.clone() }).is_err()
+        );
+        assert!(check(Schedule { when: "in 30m".into(), enabled: true, until, ..ok }).is_ok());
     }
 }

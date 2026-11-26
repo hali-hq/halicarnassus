@@ -336,7 +336,9 @@ fn iso_date(word: &str) -> Option<(i64, u32, u32)> {
     if y.len() != 4 {
         return None;
     }
-    Some((y.parse().ok()?, m.parse().ok()?, d.parse().ok()?))
+    let (y, m, d) = (y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
+    // Month 13 or day 40 isn't a date (30 February is caught later).
+    ((1..=12).contains(&m) && (1..=31).contains(&d)).then_some((y, m, d))
 }
 
 /// `9:00` as (hour, minute), 24-hour.
@@ -399,6 +401,13 @@ fn read_once(words: &[&str], now: u64, offset: i32) -> Result<Option<i64>, Strin
             // The next one to come: this year's, or a later one (29 February).
             let now_local = i64::try_from(now).unwrap_or(0) + i64::from(offset);
             let (this_year, ..) = civil_from_days(now_local.div_euclid(86_400));
+            // Earlier today is a slip, not next year's.
+            if at(this_year).is_some_and(|t| t <= now_local && now_local - t < 86_400) {
+                return Err(format!(
+                    "{day} {name} {h}:{m:02} has passed today. Give the year to mean next \
+                     year's."
+                ));
+            }
             (this_year..this_year + 9)
                 .filter_map(at)
                 .find(|local| *local > now_local)
@@ -407,6 +416,9 @@ fn read_once(words: &[&str], now: u64, offset: i32) -> Result<Option<i64>, Strin
         }
     }
 }
+
+/// The furthest `in …` reaches.
+const MAX_IN_SECS: u64 = 10 * 366 * 86_400;
 
 /// `30m`, `30 minutes`, `1h 30m`, `1 hour and 30 minutes`, `2 days`,
 /// `1 week`, in seconds.
@@ -424,9 +436,9 @@ fn duration(words: &[&str]) -> Result<u64, String> {
         let (digits, unit) = word.split_at(split);
         let n = match (digits, pending.take()) {
             ("", Some(n)) => n,
-            ("", None) => return Err(bad()),
-            (digits, None) => digits.parse().map_err(|_| bad())?,
-            (_, Some(_)) => return Err(bad()),
+            (digits, None) if !digits.is_empty() => digits.parse().map_err(|_| bad())?,
+            // No number, or two in a row.
+            _ => return Err(bad()),
         };
         if unit.is_empty() {
             // `30 minutes`: the unit is the next word.
@@ -444,6 +456,10 @@ fn duration(words: &[&str]) -> Result<u64, String> {
     }
     if pending.is_some() || total == 0 {
         return Err(bad());
+    }
+    // Kept as a date with a 4-digit year: keep it within reach.
+    if total > MAX_IN_SECS {
+        return Err("That's more than ten years off.".into());
     }
     Ok(total)
 }
@@ -639,6 +655,9 @@ mod tests {
         assert_eq!(when("in 30m").unwrap().canonical("in 30m"), "on 2026-11-26 12:30");
         // Local time doesn't move it: 30 minutes is 30 minutes.
         assert_eq!(once_at("in 30m", 7200), Some(at(0, 12, 30)));
+        assert!(when("in 3650 days").is_ok());
+        assert!(when("in 5000000d").is_err());
+        assert!(when("in 99999999999999999999 weeks").is_err());
         for bad in ["in", "in 30", "in soon", "in 0m", "in 30 parsecs", "in m", "in 5 5 minutes"] {
             assert!(when(bad).is_err(), "{bad}");
         }
@@ -661,9 +680,9 @@ mod tests {
             assert_eq!(once_at(text, 0), jan20, "{text}");
         }
         // Without a year: the next one to come. Today's is still ahead at
-        // 13:00, gone at 11:00 (next year's).
+        // 13:00; at 11:00 it's gone, and refused (below) rather than moved
+        // to next year.
         assert_eq!(once_at("nov 26 13:00", 0), Some(at(0, 13, 0)));
-        assert_eq!(once_at("nov 26 11:00", 0), Some(at(365, 11, 0)));
         // Local time: 9:00 in UTC+2 is 7:00 UTC.
         assert_eq!(once_at("2027-01-20 9:00", 7200), Some(at(55, 7, 0)));
         // 29 February: the next year that has one.
@@ -685,6 +704,14 @@ mod tests {
         assert!(when("feb 30 9:00").is_err());
         assert!(when("jan 20").is_err());
         assert!(when("jan 20 25:00").is_err());
+        // Not months: refused, not a panic.
+        assert!(when("2027-13-01 9:00").is_err());
+        assert!(when("on 2027-00-01 9:00").is_err());
+        assert!(when("2027-01-40 9:00").is_err());
+        // Earlier today (noon now): a slip, not next year's.
+        assert!(when("nov 26 9:00").is_err());
+        // Yesterday's is next year's, as any other past date.
+        assert_eq!(once_at("nov 25 9:00", 0), Some(at(364, 9, 0)));
         assert_eq!(when("feb 30 9:00"), Err("There's no 30 February.".into()));
         // Not dates: still the short forms they were.
         assert!(!when("mon 9:00").unwrap().is_once());
@@ -777,6 +804,15 @@ mod tests {
         assert!(Cron::parse("* * * *").is_err());
         assert!(Cron::parse("*/0 * * * *").is_err());
         assert!(Cron::parse("5-1 * * * *").is_err());
+    }
+
+    #[test]
+    fn counting_stops_at_the_cap() {
+        let every = when("every 1m").unwrap();
+        let (count, last) = every.between(at(0, 0, 0), at(3, 0, 0), 0, 1000);
+        assert_eq!(count, 1000);
+        // The 1000th, not the latest: callers mustn't take it for the last.
+        assert_eq!(last, Some(at(0, 0, 0) + 1000 * 60));
     }
 
     #[test]
