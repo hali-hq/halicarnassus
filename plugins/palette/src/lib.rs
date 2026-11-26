@@ -75,6 +75,8 @@ enum Target {
         reference: String,
     },
     Layout(String),
+    /// A Settings section or subsection (`<plugin>/<panel>`).
+    Settings(String),
 }
 
 impl Target {
@@ -90,6 +92,7 @@ impl Target {
             }
             Target::Launch { command: Some(id), .. } => format!("command:{id}"),
             Target::Layout(id) => format!("layout:{id}"),
+            Target::Settings(panel) => format!("settings:{panel}"),
         }
     }
 
@@ -101,7 +104,7 @@ impl Target {
             Target::Thread(_) | Target::Open(_) => Some(self.key()),
             Target::Launch { reference, .. } => Some(reference.clone()),
             Target::Command(id) if id == NEW_THREAD_COMMAND => Some(NEW_THREAD.to_owned()),
-            Target::Command(_) | Target::Layout(_) => None,
+            Target::Command(_) | Target::Layout(_) | Target::Settings(_) => None,
         }
     }
 
@@ -110,7 +113,7 @@ impl Target {
         match self {
             Target::Thread(_) | Target::Open(_) | Target::Launch { .. } => true,
             Target::Command(id) => id == NEW_THREAD_COMMAND,
-            Target::Layout(_) => false,
+            Target::Layout(_) | Target::Settings(_) => false,
         }
     }
 
@@ -126,6 +129,7 @@ impl Target {
                 key.strip_prefix("command:") == Some(id.as_str())
             }
             Target::Layout(id) => key.strip_prefix("layout:") == Some(id.as_str()),
+            Target::Settings(panel) => key.strip_prefix("settings:") == Some(panel.as_str()),
         }
     }
 }
@@ -215,15 +219,17 @@ impl Palette {
             entry.keywords = command.keywords.join(" ");
             all.push(entry);
         }
+        let surfaces = host::surfaces();
         let current = host::current_layout();
-        for surface in host::surfaces().into_iter().filter(|s| s.is_layout) {
+        for surface in surfaces.iter().filter(|s| s.is_layout) {
             let title = format!("Layout: {}", surface.title);
             // A layout plugin may already offer a command for it.
             if all.iter().any(|e| e.look.title == title) {
                 continue;
             }
-            let detail = if surface.id == current { "current".into() } else { surface.description };
-            all.push(Entry::new(Target::Layout(surface.id), title, detail, "layout"));
+            let detail =
+                if surface.id == current { "current".into() } else { surface.description.clone() };
+            all.push(Entry::new(Target::Layout(surface.id.clone()), title, detail, "layout"));
         }
         // Threads come from `threads` (sorted across projects); their
         // statuses from the catalog, where only a few have one.
@@ -323,7 +329,8 @@ impl Palette {
         }
         // Panels that open as windows. One with a "<Title>…" command
         // already has its row.
-        for surface in host::surfaces() {
+        let has_settings = surfaces.iter().any(|s| s.id == SETTINGS);
+        for surface in surfaces {
             if surface.window.is_none()
                 || surface.id.starts_with("hal.palette/")
                 || all.iter().any(|e| {
@@ -341,6 +348,16 @@ impl Palette {
                 detail,
                 "layout",
             ));
+        }
+        // Every Settings section and subsection, so any pane can be reached
+        // straight from ⌘K (`Settings › Providers › Antigravity`).
+        if has_settings {
+            let sections = host::settings_sections();
+            let joined = sections
+                .iter()
+                .flat_map(|g| host::extensions(&g.panel).into_iter().map(|x| (g.panel.clone(), x)))
+                .collect();
+            all.extend(settings_entries(sections, joined));
         }
         // How recently each entry was used: where you are is 0, then the
         // host's list in order (as the tiling layout's pane picker ranks).
@@ -460,6 +477,7 @@ impl Palette {
             Target::Thread(_) | Target::Open(_) => host::open(&key, Placement::Auto),
             Target::Launch { command: None, reference } => host::open(reference, Placement::Auto),
             Target::Layout(id) => host::set_layout(id),
+            Target::Settings(panel) => open_settings(Some(panel)),
         }
     }
 }
@@ -587,6 +605,63 @@ impl Plugin for Palette {
     }
 }
 
+/// Settings sections as ⌘K entries: `Settings › <section>` for each top-level
+/// section, followed by `Settings › <group> › <tab>` for the subsections that
+/// joined it (the same one-level grouping `hal.settings` uses).
+fn settings_entries(
+    mut sections: Vec<SettingsSection>,
+    joined: Vec<(String, ExtensionRef)>,
+) -> Vec<Entry> {
+    let mut subs: Vec<(String, ExtensionRef)> = Vec::new();
+    for (group, x) in joined {
+        let known = sections.iter().any(|s| s.panel == x.panel);
+        if known && x.panel != group && !subs.iter().any(|(_, s)| s.panel == x.panel) {
+            subs.push((group, x));
+        }
+    }
+    let groups: Vec<String> = subs.iter().map(|(g, _)| g.clone()).collect();
+    subs.retain(|(_, x)| !groups.contains(&x.panel));
+    for (_, x) in &subs {
+        if let Some(s) = sections.iter_mut().find(|s| s.panel == x.panel) {
+            s.title.clone_from(&x.title);
+            if !x.icon.is_empty() {
+                s.icon.clone_from(&x.icon);
+            }
+        }
+    }
+    let is_sub = |panel: &str| subs.iter().any(|(_, x)| x.panel == panel);
+    let mut out = Vec::with_capacity(sections.len());
+    for s in sections.iter().filter(|s| !is_sub(&s.panel)) {
+        out.push(settings_entry(s, None));
+        for (_, x) in subs.iter().filter(|(g, _)| g == &s.panel) {
+            if let Some(sub) = sections.iter().find(|sec| sec.panel == x.panel) {
+                out.push(settings_entry(sub, Some(&s.title)));
+            }
+        }
+    }
+    out
+}
+
+fn settings_entry(section: &SettingsSection, group: Option<&str>) -> Entry {
+    let title = match group {
+        Some(g) => format!("Settings › {g} › {}", section.title),
+        None => format!("Settings › {}", section.title),
+    };
+    let icon: Cow<'static, str> = if section.icon.is_empty() {
+        Cow::Borrowed("sliders")
+    } else {
+        Cow::Owned(section.icon.clone())
+    };
+    let mut entry = Entry::new(Target::Settings(section.panel.clone()), title, String::new(), icon);
+    if !section.plugin_name.is_empty()
+        && !section.plugin_name.eq_ignore_ascii_case(&section.title)
+        && !section.plugin_name.eq_ignore_ascii_case("Settings")
+    {
+        entry.keywords = section.plugin_name.clone();
+    }
+    entry
+}
+
 /// Where row `ix` sits among the rows box's children, given which rows are
 /// recent: "Recent" heads the list when the first one is, and "Everything
 /// else" comes after the last recent one. The first row of a section gives
@@ -672,6 +747,31 @@ export_plugin!(Palette);
 mod tests {
     use super::*;
 
+    fn section(panel: &str, title: &str, icon: &str, plugin_name: &str) -> SettingsSection {
+        SettingsSection {
+            panel: panel.into(),
+            title: title.into(),
+            icon: icon.into(),
+            plugin_name: plugin_name.into(),
+            items: Vec::new(),
+        }
+    }
+
+    fn joined(group: &str, panel: &str, title: &str, icon: &str) -> (String, ExtensionRef) {
+        (
+            group.into(),
+            ExtensionRef {
+                plugin: String::new(),
+                plugin_name: String::new(),
+                panel: panel.into(),
+                title: title.into(),
+                icon: icon.into(),
+                summary: String::new(),
+                order: 0,
+            },
+        )
+    }
+
     #[test]
     fn row_children_count_the_headings() {
         // Recent: [heading, r0, r1], Everything else: [heading, e2, e3].
@@ -679,5 +779,61 @@ mod tests {
         assert_eq!((0..4).map(|ix| row_child(&recent, ix)).collect::<Vec<_>>(), vec![0, 2, 3, 5]);
         // Nothing recent: no headings.
         assert_eq!(row_child(&[false, false], 1), 1);
+    }
+
+    #[test]
+    fn settings_entries_group_subsections_under_their_group() {
+        let sections = vec![
+            section("hal.themes/themes", "Appearance", "palette", "Themes"),
+            section("hal.settings/providers", "Providers", "bot", "Settings"),
+            section("hal.settings/claude", "Claude", "sparkle", "Settings"),
+            section("hal.antigravity/settings", "Old", "", "Antigravity"),
+            section("hal.settings/keybindings", "Keybindings", "command", "Settings"),
+        ];
+        let entries = settings_entries(
+            sections,
+            vec![
+                joined("hal.settings/providers", "hal.settings/claude", "Claude", "sparkle"),
+                joined("hal.settings/providers", "hal.antigravity/settings", "Antigravity", "bot"),
+                joined("hal.settings/providers", "hal.settings/providers", "Self", ""),
+                joined("hal.settings/providers", "missing/panel", "Missing", ""),
+            ],
+        );
+        let titles: Vec<&str> = entries.iter().map(|e| e.look.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Settings › Appearance",
+                "Settings › Providers",
+                "Settings › Providers › Claude",
+                "Settings › Providers › Antigravity",
+                "Settings › Keybindings",
+            ]
+        );
+        // Subsections take their extension title and icon, and keep their panel target.
+        assert_eq!(entries[3].look.icon, "bot");
+        assert_eq!(entries[3].target.key(), "settings:hal.antigravity/settings");
+        assert!(entries[3].target.is("settings:hal.antigravity/settings"));
+        assert!(!entries[3].target.opens_in_pane());
+        // Plugin names that differ from the section title become search keywords.
+        assert_eq!(entries[0].keywords, "Themes");
+        assert!(entries[1].keywords.is_empty());
+        assert!(entries[3].keywords.is_empty());
+    }
+
+    #[test]
+    fn settings_entries_keep_grouping_one_level_deep() {
+        let sections = vec![
+            section("a/p", "A", "", "A"),
+            section("b/p", "B", "", "B"),
+            section("c/p", "C", "", "C"),
+        ];
+        let entries = settings_entries(
+            sections,
+            vec![joined("a/p", "b/p", "B", ""), joined("b/p", "c/p", "C", "")],
+        );
+        let titles: Vec<&str> = entries.iter().map(|e| e.look.title.as_str()).collect();
+        assert_eq!(titles, ["Settings › A", "Settings › B", "Settings › B › C"]);
+        assert_eq!(entries[0].look.icon, "sliders");
     }
 }
