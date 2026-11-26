@@ -401,11 +401,15 @@ fn read_once(words: &[&str], now: u64, offset: i32) -> Result<Option<i64>, Strin
             // The next one to come: this year's, or a later one (29 February).
             let now_local = i64::try_from(now).unwrap_or(0) + i64::from(offset);
             let (this_year, ..) = civil_from_days(now_local.div_euclid(86_400));
-            // Earlier today is a slip, not next year's.
-            if at(this_year).is_some_and(|t| t <= now_local && now_local - t < 86_400) {
+            // Within the last day (this year's, or last year's just after New
+            // Year) is a slip, not next year's.
+            let just_passed = [this_year, this_year - 1]
+                .into_iter()
+                .filter_map(at)
+                .any(|t| t <= now_local && now_local - t < 86_400);
+            if just_passed {
                 return Err(format!(
-                    "{day} {name} {h}:{m:02} has passed today. Give the year to mean next \
-                     year's."
+                    "{day} {name} {h}:{m:02} has just passed. Give the year to mean next year's."
                 ));
             }
             (this_year..this_year + 9)
@@ -710,6 +714,11 @@ mod tests {
         assert!(when("2027-01-40 9:00").is_err());
         // Earlier today (noon now): a slip, not next year's.
         assert!(when("nov 26 9:00").is_err());
+        // Yesterday evening, 14 hours ago: just passed too.
+        assert!(when("nov 25 22:00").is_err());
+        // Just after New Year, last night's 31 December.
+        let new_year = u64::try_from(days_from_civil(2027, 1, 1) * 86_400 + 1800).unwrap();
+        assert!(parse_when("dec 31 23:00", new_year, 0).is_err());
         // Yesterday's is next year's, as any other past date.
         assert_eq!(once_at("nov 25 9:00", 0), Some(at(364, 9, 0)));
         assert_eq!(when("feb 30 9:00"), Err("There's no 30 February.".into()));
