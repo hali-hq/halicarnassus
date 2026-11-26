@@ -42,6 +42,7 @@ and watch the window update while you keep working.
 │                markdown shows them; expand to pan and zoom   (window)     │
 │  hal.idle-compact  /compact idle Claude threads before the cache expires  │
 │  hal.task-manager  memory and CPU per thread, plugin, process  (panel)    │
+│  hal.schedules  run a prompt on a cron, a new thread each run  (panel)    │
 │  hal.notifications  toasts and their history (⇧⌘H): threads, plugins      │
 │  hal.import    import conversations: Claude Code, Claude Desktop, T3 Code │
 │  hal.git-history  commit graph, messages, files, diffs  (panes, ⌥⌘G)      │
@@ -277,6 +278,12 @@ and returns the node drawing it, stretched to fill its box with strokes and radi
   scripts and threads (`hal notify`). A click opens what it's about; ⇧⌘J opens the newest,
   ⇧⌘X dismisses them all. **Notification history** (⇧⌘H, or any pane's picker) lists them all,
   newest first, with what's unread, so a toast that faded isn't lost
+- **Schedules** (⌘K › Schedules): run a prompt on a timer (`every 30m`, `weekdays 9:00`, or a
+  cron expression), each run in a new background thread nested in the sidebar under the
+  schedule, with its own model, mode, permission rules and optionally a new git worktree. Runs
+  are unattended; you get a toast only when one fails, waits on you, or starts its reply with
+  `ALERT:`. Runs missed while the app was closed or the Mac asleep run once when it's back.
+  Claude can manage them too (`hal call schedules …`, the `halicarnassus:schedules` skill)
 - Composer with `@` file mentions, `/` slash commands, image attachments (paste or drop),
   model / effort / permission-mode pickers and a context-window meter
 - **Previews**: click an image in a conversation (one you attached, or one Claude read) or in

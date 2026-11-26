@@ -801,6 +801,10 @@ impl AppState {
         new.instructions = setup.instructions.filter(|i| !i.trim().is_empty());
         new.rules = rules;
         new.parent = setup.parent;
+        // Written out even while it's untouched: a thread a plugin or another
+        // thread set up is kept when empty (see `collect_save`), and an
+        // index entry with no file is dropped on the next launch.
+        new.mark_persist_dirty();
         let thread = cx.new(|_| new);
         self.register_thread(&thread, cx);
         self.projects[ix].threads.insert(0, thread.clone());
