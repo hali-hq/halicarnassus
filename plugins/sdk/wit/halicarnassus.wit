@@ -225,6 +225,11 @@ interface types {
         /// A click with the middle button (the wheel), released over the
         /// node: closing a tab, as browsers do.
         middle-click,
+        /// Drag a registered mention. The action is its kind:token.
+        drag-mention,
+        /// Accept mention drags across plugins. Delivers ui-event::dropped
+        /// with the source's kind:token as payload.
+        drop-mention,
     }
 
     record handler {

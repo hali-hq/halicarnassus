@@ -886,6 +886,16 @@ impl Composer {
                     project::folder_picked(&token, &paths);
                 }
             }
+            UiEvent::Dropped(drop) => {
+                if let Some(thread) = drop.action.strip_prefix("mention-drop:")
+                    && let Some((kind, token)) = mention::tagged(&drop.payload)
+                    && let Some(target) = host::thread(thread)
+                    && offered_chip(&host::mentionables(&target.cwd), kind, token).is_some()
+                {
+                    self.insert_at_cursor(thread, &format!("@{} ", drop.payload));
+                    host::focus_input(&input_id(thread));
+                }
+            }
             UiEvent::FilesDropped((action, paths)) => {
                 if let Some(thread) = action.strip_prefix("drop:") {
                     self.attach_paths(thread, paths);
@@ -2048,6 +2058,7 @@ impl Composer {
             .when(!pane_focused, |d| d.hover(|s| s.border_color("border-strong")))
             .shadow()
             .on_drop(action("drop", thread))
+            .mention_drop_target(action("mention-drop", thread))
             .on_click(action("focus", thread))
             .cursor_text()
             .when(!st.attachments.is_empty() || !st.imports.is_empty(), |d| {
