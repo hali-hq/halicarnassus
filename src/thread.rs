@@ -664,7 +664,7 @@ impl Thread {
 
     /// A saved or imported provider is authoritative, including while plugins
     /// are loading. Older Claude models can contain colons (Bedrock ids).
-    fn with_provider(
+    pub(crate) fn with_provider(
         cwd: PathBuf,
         model: Option<String>,
         effort: Option<String>,
