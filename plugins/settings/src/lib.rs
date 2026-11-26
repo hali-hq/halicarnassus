@@ -38,6 +38,9 @@ const IDLE_COMPACT: &str = "hal.idle-compact";
 /// The composer: its `models` panel, at the top of the Claude section, lists
 /// Claude's models to tick or untick for the picker.
 const COMPOSER: &str = "hal.composer";
+/// The Claude Code provider: its `usage` panel shows the subscription's
+/// remaining session and weekly allowance.
+const CLAUDE: &str = "hal.claude";
 /// Search results shown at most.
 const MAX_HITS: usize = 40;
 /// The idle-session slider's preset stops, in minutes (0: never, the last),
@@ -129,6 +132,11 @@ impl Plugin for Settings {
             .settings("providers", "Providers", "bot")
             .settings("claude", "Claude", "sparkle")
             .setting("enabled", "Use Claude Code", "claude provider enable disable turn on off")
+            .setting(
+                "usage",
+                "Usage allowance",
+                "claude quota limit allowance remaining session week reset",
+            )
             .setting(
                 "config-dir",
                 "Claude config folder",
@@ -651,6 +659,12 @@ impl Settings {
                 d.child(text(err).text_xs().text_color("warning"))
             })
             .child(div().h(6.))
+            .when(loaded(CLAUDE) && claude_on, |d| {
+                let props =
+                    props(&[("config_dir", &config.current), ("setting", hl.unwrap_or_default())]);
+                let panel = Ref::panel(format!("{CLAUDE}/usage")).as_string();
+                d.child(mount(panel, "claude-usage", props).h_auto().flex_none()).child(div().h(6.))
+            })
             // Then where a "new model" notification opens Settings (there's
             // no scrolling to a setting).
             .when(loaded(COMPOSER) && claude_on, |d| {

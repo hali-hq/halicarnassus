@@ -25,6 +25,7 @@
 //! next unread line, so a fresh instance (after a crash, reload or restart in
 //! place) carries on.
 
+mod quota;
 mod rpc;
 
 use std::collections::BTreeMap;
@@ -44,6 +45,10 @@ const SESSIONS: &str = "sessions";
 const PROBE: &str = "probe";
 /// `codex --version`, run while Codex is off to tell whether it's installed.
 const DETECT: &str = "detect";
+/// The short-lived app-server that reads `account/rateLimits/read`.
+const QUOTA: &str = "quota";
+/// Re-check the usage allowance when Settings opens again after this many seconds.
+const QUOTA_STALE_SECS: u64 = 60;
 /// Our Settings section, a tab in Settings › Providers.
 const SETTINGS: &str = "settings";
 /// `host::kv_*`: `on` once the user turned Codex on. Unset: off.
@@ -183,6 +188,14 @@ struct Codex {
     lines: BTreeMap<String, Lines>,
     /// The model probe's output so far, and anything it said that isn't JSON.
     probe: Option<(Lines, Vec<String>)>,
+    /// The usage-allowance check running now: its lines and any non-JSON text.
+    quota_proc: Option<(Lines, Vec<String>)>,
+    /// The last usage allowance report read, and when (Unix seconds).
+    quota: Option<(quota::Quota, u64)>,
+    /// Why the last usage-allowance check failed.
+    quota_error: Option<String>,
+    /// The Settings view that last triggered an automatic usage check.
+    settings_view: Option<u64>,
     /// The user turned Codex on (in Settings).
     enabled: bool,
     status: Status,
@@ -730,6 +743,9 @@ impl Codex {
             self.look();
         } else {
             self.stop_probe();
+            self.stop_quota();
+            self.quota = None;
+            self.quota_error = None;
             self.report(Status::Off, Vec::new());
         }
         Ok(())
@@ -814,6 +830,12 @@ impl Codex {
                 Some(result) => {
                     let models = rpc::models(result);
                     self.report(Status::Ready(models.len()), models);
+                    let settings_open = self
+                        .settings_view
+                        .is_some_and(|id| host::views().iter().any(|v| v.id == id));
+                    if settings_open && self.quota_stale() {
+                        self.fetch_quota();
+                    }
                 }
                 None => {
                     let error = message
@@ -843,6 +865,103 @@ impl Codex {
         }
         process::forget(PROBE);
     }
+
+    // ---- Usage allowance ----------------------------------------------------------
+
+    fn quota_stale(&self) -> bool {
+        self.quota_proc.is_none()
+            && self
+                .quota
+                .as_ref()
+                .is_none_or(|(_, at)| host::now().saturating_sub(*at) >= QUOTA_STALE_SECS)
+    }
+
+    fn stop_quota(&mut self) {
+        self.quota_proc = None;
+        process::kill(QUOTA);
+        process::forget(QUOTA);
+    }
+
+    /// Ask a short-lived `codex app-server` for `account/rateLimits/read`.
+    fn fetch_quota(&mut self) {
+        self.stop_quota();
+        self.quota_error = None;
+        let start = Spawn::new(["/usr/bin/env", "codex", "app-server"]).start(QUOTA);
+        if let Err(err) = start {
+            self.quota_error = Some(format!("Couldn't run Codex: {err}"));
+            return;
+        }
+        self.quota_proc = Some((Lines::from_offset(QUOTA, 0), Vec::new()));
+        let client = object([
+            ("name", string("halicarnassus")),
+            ("title", Value::Null),
+            ("version", string("0")),
+        ]);
+        let init = rpc::request(
+            1,
+            "initialize",
+            object([("clientInfo", client), ("capabilities", Value::Null)]),
+        );
+        let limits = rpc::request(2, "account/rateLimits/read", object([]));
+        for message in [init, rpc::notification("initialized"), limits] {
+            if let Err(err) = Self::write(QUOTA, &message) {
+                host::log(&format!("[codex] quota: {err}"));
+            }
+        }
+    }
+
+    fn quota_output(&mut self) {
+        let Some((lines, said)) = &mut self.quota_proc else {
+            return;
+        };
+        for line in lines.read() {
+            let Some(message) = Value::parse(&line) else {
+                said.push(line);
+                continue;
+            };
+            if message.get("id").and_then(Value::as_f64) != Some(2.) {
+                continue;
+            }
+            match message.get("result") {
+                Some(result) => match quota::parse(result) {
+                    Some(report) => {
+                        self.quota = Some((report, host::now()));
+                        self.quota_error = None;
+                    }
+                    None => {
+                        self.quota_error =
+                            Some("Codex didn't report any usage allowance data.".to_owned());
+                    }
+                },
+                None => {
+                    let error = message
+                        .get("error")
+                        .and_then(|e| str_field(e, "message"))
+                        .unwrap_or_default();
+                    self.quota_error = Some(if error.is_empty() {
+                        "Couldn't read the usage allowance.".to_owned()
+                    } else {
+                        format!("Couldn't read the usage allowance: {error}")
+                    });
+                }
+            }
+            self.quota_proc = None;
+            process::kill(QUOTA);
+            return;
+        }
+    }
+
+    fn quota_exited(&mut self) {
+        if let Some((_, said)) = self.quota_proc.take() {
+            let said = said.last().cloned().unwrap_or_default();
+            self.quota_error = Some(if said.is_empty() {
+                "Couldn't read the usage allowance.".to_owned()
+            } else {
+                format!("Couldn't read the usage allowance: {said}")
+            });
+        }
+        process::forget(QUOTA);
+    }
 }
 
 impl Plugin for Codex {
@@ -858,6 +977,11 @@ impl Plugin for Codex {
                 "Use Codex",
                 "codex openai gpt provider enable disable turn on off models",
             )
+            .setting(
+                "usage",
+                "Usage allowance",
+                "codex openai quota limit allowance remaining weekly 5-hour refill reset",
+            )
             .setting("models", "Models in the picker", "codex gpt hide show model list picker")
             .command(TOGGLE, "Codex: Turn on or off", None)
             .build()
@@ -869,6 +993,7 @@ impl Plugin for Codex {
         interests::subscribe(&[]);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
         host::extend(&[settings_subsection(SETTINGS_PROVIDERS, SETTINGS, "Codex", "terminal", 1)]);
+        self.stop_quota();
         self.enabled = host::kv_get(ENABLED_KEY).is_some_and(|v| v == "on");
         if self.enabled {
             self.look();
@@ -878,7 +1003,7 @@ impl Plugin for Codex {
         }
         // What happened while no instance was running (a crash, a reload).
         for info in process::list() {
-            if info.id == PROBE || info.id == DETECT {
+            if info.id == PROBE || info.id == DETECT || info.id == QUOTA {
                 continue;
             }
             if !self.sessions.contains_key(&info.id) {
@@ -896,7 +1021,16 @@ impl Plugin for Codex {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         match view.surface.as_str() {
-            SETTINGS => self.settings(highlighted_setting(view).as_deref()),
+            SETTINGS => {
+                if self.settings_view != Some(view.id) {
+                    self.settings_view = Some(view.id);
+                    if self.enabled && matches!(self.status, Status::Ready(_)) && self.quota_stale()
+                    {
+                        self.fetch_quota();
+                    }
+                }
+                self.settings(highlighted_setting(view).as_deref())
+            }
             _ => div(),
         }
     }
@@ -909,6 +1043,7 @@ impl Plugin for Codex {
                 "enabled:on" => drop(self.set_enabled(true)),
                 "enabled:off" => drop(self.set_enabled(false)),
                 "look-again" => self.look(),
+                "refresh-quota" if self.enabled => self.fetch_quota(),
                 _ => {}
             },
             _ => {}
@@ -919,6 +1054,8 @@ impl Plugin for Codex {
         match event {
             HostEvent::ProcessOutput((id, _)) if id == PROBE => self.probe_output(),
             HostEvent::ProcessExited((id, _)) if id == PROBE => self.probe_exited(),
+            HostEvent::ProcessOutput((id, _)) if id == QUOTA => self.quota_output(),
+            HostEvent::ProcessExited((id, _)) if id == QUOTA => self.quota_exited(),
             HostEvent::ProcessExited((id, code)) if id == DETECT => self.detected(code),
             HostEvent::ProcessOutput((id, _)) if self.sessions.contains_key(&id) => self.read(&id),
             HostEvent::ProcessExited((id, code)) if self.sessions.contains_key(&id) => {
@@ -996,6 +1133,9 @@ impl Codex {
                 d.child(text(why).text_xs().text_color("warning"))
             })
             .when(self.enabled, |d| d.child(div().h(6.)).child(self.status_row()))
+            .when(self.enabled && matches!(self.status, Status::Ready(_)), |d| {
+                d.child(div().h(6.)).child(self.quota_section(hl == Some("usage")))
+            })
             // Which models the picker lists: the composer's panel, which
             // keeps that choice for every provider.
             .when(matches!(self.status, Status::Ready(n) if n > 0), |d| {
@@ -1007,11 +1147,17 @@ impl Codex {
 
     /// What the probe found, with a button to look again.
     fn status_row(&self) -> El {
+        let ready = |n: usize| {
+            let models = if n == 1 { "1 model".to_owned() } else { format!("{n} models") };
+            match self.quota.as_ref().and_then(|(q, _)| q.plan.as_deref()) {
+                Some(plan) => format!("Ready: {models} · {plan}"),
+                None => format!("Ready: {models}"),
+            }
+        };
         let (glyph, color, said) = match &self.status {
             Status::Off => return div(),
             Status::Looking => ("refresh", "text-muted", "Looking for Codex…".to_owned()),
-            Status::Ready(1) => ("check", "success", "Ready: 1 model".to_owned()),
-            Status::Ready(n) => ("check", "success", format!("Ready: {n} models")),
+            Status::Ready(n) => ("check", "success", ready(*n)),
             Status::Unavailable(why) => ("alert", "danger", why.clone()),
         };
         div()
@@ -1024,6 +1170,108 @@ impl Codex {
                 d.child(button("Look again").on_click("look-again"))
             })
     }
+
+    /// Each limit bucket's 5-hour and weekly allowance, with a Refresh button.
+    fn quota_section(&self, highlighted: bool) -> El {
+        let checking = self.quota_proc.is_some();
+        let now = host::now();
+        let updated = self.quota.as_ref().map(|(_, at)| util::ago(*at, now));
+        let header = div()
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .child(settings_heading("Usage allowance", highlighted))
+            .child(div().flex_1())
+            .when_some(updated, |d, ago| {
+                d.child(text(format!("Updated {ago}")).text_xs().text_color("text-faint"))
+            })
+            .child(if checking {
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .child(spinner())
+                    .child(text("Checking…").text_xs().text_color("text-muted"))
+            } else {
+                button("Refresh").on_click("refresh-quota")
+            });
+        let mut col = div().flex_col().gap(8.).child(header);
+        if let Some(err) = &self.quota_error {
+            col = col.child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .child(icon("alert").size(14.).text_color("danger"))
+                    .child(text(err.clone()).flex_1().min_w_0().text_xs().text_color("danger")),
+            );
+        }
+        if let Some((report, _)) = &self.quota {
+            let show_header = report.groups.len() > 1;
+            col = col.children(report.groups.iter().map(|g| quota_group(g, show_header, now)));
+            if report.reset_credits > 0 {
+                let label = if report.reset_credits == 1 {
+                    "1 free rate-limit reset credit available.".to_owned()
+                } else {
+                    format!("{} free rate-limit reset credits available.", report.reset_credits)
+                };
+                col = col.child(note(&label));
+            }
+        } else if !checking && self.quota_error.is_none() {
+            col = col.child(note("Click Refresh to check your remaining allowance."));
+        }
+        col
+    }
+}
+
+fn quota_group(group: &quota::Group, show_name: bool, now: u64) -> El {
+    div()
+        .p(12.)
+        .rounded(8.)
+        .bg("surface")
+        .border_1()
+        .border_color("border")
+        .flex_col()
+        .gap(10.)
+        .when(show_name, |d| {
+            d.child(text(group.name.clone()).text_sm().semibold().text_color("text"))
+        })
+        .children(group.buckets.iter().map(|b| quota_bucket(b, now)))
+        .when_some(group.credits.clone(), |d, credits| {
+            d.child(text(credits).text_xs().text_color("text-muted"))
+        })
+}
+
+fn quota_bucket(bucket: &quota::Bucket, now: u64) -> El {
+    let color = quota::level_color(bucket.remaining);
+    let pct_color = if bucket.remaining < 0.25 { color } else { "text" };
+    let refill = bucket.reset.map(|r| quota::refills(r, now));
+    #[allow(clippy::cast_possible_truncation, reason = "0..=1 progress bar fraction")]
+    let frac = bucket.remaining as f32;
+    div()
+        .flex_col()
+        .gap(5.)
+        .child(
+            div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .child(text(bucket.label.clone()).text_xs().medium().text_color("text-muted"))
+                .child(div().flex_1())
+                .when_some(refill, |d, r| d.child(text(r).text_xs().text_color("text-faint")))
+                .child(
+                    text(quota::left(bucket.remaining)).text_xs().medium().text_color(pct_color),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(6.)
+                .rounded_full()
+                .overflow_hidden()
+                .bg("border")
+                .child(div().h_full().w_frac(frac).rounded_full().bg(color)),
+        )
 }
 
 /// One of a row of options, ticked when `on` (as Settings draws its own).

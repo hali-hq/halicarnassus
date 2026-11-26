@@ -12,13 +12,14 @@
 //! control request's number. A fresh instance carries on from there.
 
 mod protocol;
+mod usage;
 
 use std::collections::BTreeMap;
 
 use hal_sdk::{
     agent::{self, Command, Event, ProviderInfo, Request, StartRequest},
     json::{Persist, Value},
-    process::{self, Spawn},
+    process::{self, Output, Spawn},
     *,
 };
 use protocol::{CONTEXT_USAGE_REQUEST, object};
@@ -27,6 +28,12 @@ const ID: &str = "hal.claude";
 
 /// Session storage key for [`Claude::sessions`].
 const SESSIONS: &str = "sessions";
+/// Mounted inside Settings › Providers › Claude (`hal.settings/claude`).
+const USAGE_PANEL: &str = "usage";
+/// Short-lived `claude -p /usage --output-format json --no-session-persistence`.
+const USAGE_PROC: &str = "usage";
+/// Re-check usage when Settings opens again after this many seconds.
+const USAGE_STALE_SECS: u64 = 60;
 
 /// One agent: the `claude` process whose id is the session id.
 #[derive(Clone, Debug, Default)]
@@ -44,6 +51,16 @@ struct Claude {
     /// Readers of each session's output (a fresh instance starts them at
     /// [`Sess::offset`]).
     lines: BTreeMap<String, process::Lines>,
+    /// The usage check running now: its output reader and buffered stdout/stderr.
+    usage_proc: Option<(Output, String)>,
+    /// The last usage report read, and when (Unix seconds).
+    usage: Option<(usage::Report, u64)>,
+    /// Why the last usage check failed.
+    usage_error: Option<String>,
+    /// The Settings view that last triggered an automatic usage check.
+    usage_view: Option<u64>,
+    /// The `CLAUDE_CONFIG_DIR` the cached usage belongs to.
+    usage_dir: String,
 }
 
 /// Write one message (a line of JSON) to a session's CLI.
@@ -256,6 +273,171 @@ impl Claude {
         emit(id, &events);
         self.save();
     }
+
+    // ---- Usage allowance ----------------------------------------------------------
+
+    fn usage_stale(&self) -> bool {
+        self.usage_proc.is_none()
+            && self
+                .usage
+                .as_ref()
+                .is_none_or(|(_, at)| host::now().saturating_sub(*at) >= USAGE_STALE_SECS)
+    }
+
+    fn stop_usage(&mut self) {
+        self.usage_proc = None;
+        process::kill(USAGE_PROC);
+        process::forget(USAGE_PROC);
+    }
+
+    /// Run `claude -p /usage --output-format json --no-session-persistence`
+    /// against `self.usage_dir` (if chosen).
+    fn fetch_usage(&mut self) {
+        self.stop_usage();
+        self.usage_error = None;
+        let mut cmd = vec![
+            "/usr/bin/env".to_owned(),
+            "-u".to_owned(),
+            "CLAUDECODE".to_owned(),
+            "-u".to_owned(),
+            "CLAUDE_CODE_ENTRYPOINT".to_owned(),
+        ];
+        if !self.usage_dir.is_empty() {
+            cmd.push(format!("CLAUDE_CONFIG_DIR={}", self.usage_dir));
+        }
+        cmd.extend([
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            r#"exec "${CLAUDE_BIN:-claude}" -p /usage --output-format json --no-session-persistence"#
+                .to_owned(),
+        ]);
+        let start = Spawn::new(cmd).cwd("/tmp").start(USAGE_PROC);
+        if let Err(err) = start {
+            self.usage_error = Some(format!("Couldn't run Claude Code: {err}"));
+            return;
+        }
+        process::close_stdin(USAGE_PROC);
+        self.usage_proc = Some((Output::new(USAGE_PROC), String::new()));
+    }
+
+    fn usage_output(&mut self) {
+        let Some((out, buf)) = &mut self.usage_proc else {
+            return;
+        };
+        buf.push_str(&out.read_string());
+    }
+
+    fn usage_exited(&mut self, code: Option<i32>) {
+        if let Some((mut out, mut buf)) = self.usage_proc.take() {
+            buf.push_str(&out.read_string());
+            match usage::parse(&buf) {
+                Some(Ok(report)) => {
+                    self.usage = Some((report, host::now()));
+                    self.usage_error = None;
+                }
+                Some(Err(err)) => self.usage_error = Some(err),
+                None => self.usage_error = Some(usage::failure(&buf, code)),
+            }
+        }
+        process::forget(USAGE_PROC);
+    }
+
+    fn render_usage(&self, highlighted: bool) -> El {
+        let checking = self.usage_proc.is_some();
+        let now = host::now();
+        let updated = self.usage.as_ref().map(|(_, at)| util::ago(*at, now));
+        let header = div()
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .child(settings_heading("Usage allowance", highlighted))
+            .child(div().flex_1())
+            .when_some(updated, |d, ago| {
+                d.child(text(format!("Updated {ago}")).text_xs().text_color("text-faint"))
+            })
+            .child(if checking {
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .child(spinner())
+                    .child(text("Checking…").text_xs().text_color("text-muted"))
+            } else {
+                button("Refresh").on_click("refresh-usage")
+            });
+        let mut col = div().flex_col().gap(8.).child(header);
+        if let Some(err) = &self.usage_error {
+            col = col.child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .child(icon("alert").size(14.).text_color("danger"))
+                    .child(text(err.clone()).flex_1().min_w_0().text_xs().text_color("danger")),
+            );
+        }
+        if let Some((report, _)) = &self.usage {
+            if !report.buckets.is_empty() {
+                col = col.child(
+                    div()
+                        .p(12.)
+                        .rounded(8.)
+                        .bg("surface")
+                        .border_1()
+                        .border_color("border")
+                        .flex_col()
+                        .gap(10.)
+                        .children(report.buckets.iter().map(usage_bucket))
+                        .when_some(report.extra.clone(), |d, extra| {
+                            d.child(text(extra).text_xs().text_color("text-muted"))
+                        }),
+                );
+            }
+            if let Some(note) = &report.note {
+                col = col.child(text(note.clone()).text_xs().text_color("text-muted"));
+            }
+        } else if !checking && self.usage_error.is_none() {
+            col = col.child(
+                text("Click Refresh to check your remaining allowance.")
+                    .text_xs()
+                    .text_color("text-muted"),
+            );
+        }
+        col
+    }
+}
+
+fn usage_bucket(bucket: &usage::Bucket) -> El {
+    let color = usage::level_color(bucket.remaining);
+    let pct_color = if bucket.remaining < 0.25 { color } else { "text" };
+    #[allow(clippy::cast_possible_truncation, reason = "0..=1 progress bar fraction")]
+    let frac = bucket.remaining as f32;
+    div()
+        .flex_col()
+        .gap(5.)
+        .child(
+            div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .child(text(bucket.label.clone()).text_xs().medium().text_color("text-muted"))
+                .child(div().flex_1())
+                .when_some(bucket.reset.clone(), |d, r| {
+                    d.child(text(r).text_xs().text_color("text-faint"))
+                })
+                .child(
+                    text(usage::left(bucket.remaining)).text_xs().medium().text_color(pct_color),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(6.)
+                .rounded_full()
+                .overflow_hidden()
+                .bg("border")
+                .child(div().h_full().w_frac(frac).rounded_full().bg(color)),
+        )
 }
 
 impl Plugin for Claude {
@@ -264,14 +446,16 @@ impl Plugin for Claude {
             .description("Runs threads on Claude Code")
             .capability("agent-provider")
             .capability("process")
+            .panel(USAGE_PANEL, "Usage allowance")
             .build()
     }
 
     fn init(&mut self, _previous: Option<String>) {
-        // Nothing of the app's: it draws nothing, and hears about its own
-        // processes whatever it lists.
+        // Nothing of the app's: it draws only what it knows, and hears about
+        // its own processes whatever it lists.
         interests::subscribe(&[]);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
+        self.stop_usage();
         // Models come from the app's own catalog; the rest is what matters.
         let info = ProviderInfo {
             name: "Claude Code".into(),
@@ -284,6 +468,9 @@ impl Plugin for Claude {
         }
         // What happened while no instance was running (a crash, a reload).
         for info in process::list() {
+            if info.id == USAGE_PROC {
+                continue;
+            }
             if !self.sessions.contains_key(&info.id) {
                 if !info.running {
                     process::forget(&info.id);
@@ -297,12 +484,40 @@ impl Plugin for Claude {
         }
     }
 
-    fn render(&mut self, _view: &ViewInfo) -> El {
-        div()
+    fn render(&mut self, view: &ViewInfo) -> El {
+        match view.surface.as_str() {
+            USAGE_PANEL => {
+                let dir = prop(view, "config_dir").unwrap_or_default();
+                if self.usage_dir != dir {
+                    self.usage_dir = dir;
+                    self.usage_view = Some(view.id);
+                    self.usage = None;
+                    self.usage_error = None;
+                    self.fetch_usage();
+                } else if self.usage_view != Some(view.id) {
+                    self.usage_view = Some(view.id);
+                    if self.usage_stale() {
+                        self.fetch_usage();
+                    }
+                }
+                self.render_usage(highlighted_setting(view).as_deref() == Some("usage"))
+            }
+            _ => div(),
+        }
+    }
+
+    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+        if let UiEvent::Action(a) = event
+            && a == "refresh-usage"
+        {
+            self.fetch_usage();
+        }
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
+            HostEvent::ProcessOutput((id, _)) if id == USAGE_PROC => self.usage_output(),
+            HostEvent::ProcessExited((id, code)) if id == USAGE_PROC => self.usage_exited(code),
             HostEvent::ProcessOutput((id, _)) if self.sessions.contains_key(&id) => self.read(&id),
             HostEvent::ProcessExited((id, code)) if self.sessions.contains_key(&id) => {
                 self.read(&id);
