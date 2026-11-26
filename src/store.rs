@@ -3,6 +3,7 @@
 //! Conversation state lives in conversations.sqlite. Legacy JSON files are
 //! imported together on first open and kept as a recovery copy.
 pub mod database;
+pub mod query;
 
 use std::{
     collections::BTreeMap,

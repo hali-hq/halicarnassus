@@ -48,6 +48,7 @@ pub const TOOL: &str = "mcp__hal__hal";
 /// `thread new`/`thread send` (start work that runs, and costs, on its own).
 pub const PREAPPROVED: &[&str] = &[
     "whoami",
+    "query",
     "status",
     "panels",
     "commands",

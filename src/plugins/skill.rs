@@ -312,6 +312,12 @@ sending, through the tool and the CLI alike; `hal(call tasks done)` covers one p
   `host:` line also says whether the native host is behind that tree. Plugin changes never need
   a restart: publishing one (`hal build <id>`) rebuilds and hot-swaps it. Only host changes
   (`src/`, the WIT, `Cargo.lock`…) need a rebuild and a restart.
+- For graphs over conversation history, use `hal query [--format json|csv] <SQL>`.
+  The default JSON has `columns` and positional `rows`. `hal query --help` lists the schema.
+  For starts per local day and provider, group `thread_stats` by
+  `date(created_at,'unixepoch','localtime')` and `provider`. To count active threads,
+  group timestamped `items` by day and count distinct `thread_id`. Use the chart primitives
+  to display the returned rows.
 - `hal status` lists every plugin: id, state, source folder, unpublished changes, errors,
   pending updates. `hal status <id>` shows one in full.
 - `hal panels` lists layouts, panels, and which kinds of reference plugins show.
