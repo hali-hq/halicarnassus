@@ -121,15 +121,24 @@ const SIDE_FADE_END: f32 = 0.88;
 /// surfaces, contrast deepens the accent slightly so the peak stands out
 /// against cream/white instead of washing out.
 fn rim_endpoints(base: Hsla, light_theme: bool) -> (Hsla, Hsla) {
+    let strength = base.a.clamp(0., 1.);
     if light_theme {
-        let peak =
-            Hsla { l: (base.l - 0.08).max(0.18), s: (base.s + 0.08).min(1.), a: 0.90, ..base };
-        let corner = Hsla { l: base.l, s: base.s, a: 0.56, ..base };
+        let peak = Hsla {
+            l: (base.l - 0.08).max(0.18),
+            s: (base.s + 0.08).min(1.),
+            a: 0.90 * strength,
+            ..base
+        };
+        let corner = Hsla { l: base.l, s: base.s, a: 0.56 * strength, ..base };
         (peak, corner)
     } else {
-        let peak =
-            Hsla { l: (base.l + 0.16).min(0.94), s: (base.s * 0.85).min(1.), a: 0.92, ..base };
-        let corner = Hsla { l: (base.l + 0.05).min(0.90), a: 0.56, ..base };
+        let peak = Hsla {
+            l: (base.l + 0.16).min(0.94),
+            s: (base.s * 0.85).min(1.),
+            a: 0.92 * strength,
+            ..base
+        };
+        let corner = Hsla { l: (base.l + 0.05).min(0.90), a: 0.56 * strength, ..base };
         (peak, corner)
     }
 }
@@ -283,7 +292,7 @@ impl Element for Halo {
 
 #[cfg(test)]
 mod tests {
-    use gpui::rgb;
+    use gpui::{Hsla, rgb};
 
     use super::{rim_endpoints, side_falloff, top_bell};
 
@@ -313,5 +322,12 @@ mod tests {
         let (peak, corner) = rim_endpoints(light_accent, true);
         assert!(peak.l < corner.l);
         assert!(peak.a > corner.a);
+
+        // Alpha scales both endpoints proportionally for quieter nested rims.
+        let half = Hsla { a: 0.5, ..dark_accent };
+        let (half_peak, half_corner) = rim_endpoints(half, false);
+        let (full_peak, full_corner) = rim_endpoints(dark_accent, false);
+        assert!((half_peak.a - full_peak.a * 0.5).abs() < 1e-6);
+        assert!((half_corner.a - full_corner.a * 0.5).abs() < 1e-6);
     }
 }

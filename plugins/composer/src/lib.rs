@@ -1935,8 +1935,12 @@ impl Composer {
                 .items_center()
                 .justify_center()
                 .rounded_full()
-                .bg(if has_content { "accent" } else { "surface-hover" })
-                .when(has_content, |d| d.hover(|s| s.bg("accent-hover")).on_click(action("send", thread)))
+                .when(has_content, |d| {
+                    d.bg_gradient(180., "accent-hover", "accent")
+                        .hover(|s| s.bg("accent-hover"))
+                        .on_click(action("send", thread))
+                })
+                .when(!has_content, |d| d.bg("surface-hover"))
                 .when(running, |d| d.tooltip("Send now: Claude reads it at its next step (⏎). ⌘⏎ queues it for after this turn."))
                 .child(icon("arrow-up").size(16.).text_color(if has_content { "app-bg" } else { "text-faint" }))
         });
@@ -2032,19 +2036,17 @@ impl Composer {
             .when_some(send, |d, send| d.child(send))
             .when_some(stop, |d, stop| d.child(stop));
 
+        let card_id = format!("composer-card-{thread}");
         let card = div()
-            .id(format!("composer-card-{thread}"))
+            .id(card_id.clone())
             .flex_col()
             .gap(8.)
             .p(12.)
             .rounded(16.)
             .bg("surface")
             .border_1()
-            .when(pane_focused, |d| d.border_color("accent"))
-            .when(!pane_focused, |d| {
-                d.border_color(if st.focused { "border-strong" } else { "border" })
-                    .hover(|s| s.border_color("border-strong"))
-            })
+            .border_color(if !pane_focused && st.focused { "border-strong" } else { "border" })
+            .when(!pane_focused, |d| d.hover(|s| s.border_color("border-strong")))
             .shadow()
             .on_drop(action("drop", thread))
             .on_click(action("focus", thread))
@@ -2060,6 +2062,7 @@ impl Composer {
         div()
             .w_full()
             .max_w(CONTENT_MAX_W)
+            .relative()
             .flex_col()
             .when(running, |d| d.child(status_line(thread, info)))
             .when(starting, |d| d.child(starting_line()))
@@ -2074,6 +2077,15 @@ impl Composer {
                     .when_some(st.completion.as_ref(), |d, c| d.child(completion_popup(thread, c))),
             )
             .child(card)
+            .when(pane_focused, |d| {
+                d.child(div().halo(Halo {
+                    target: card_id,
+                    color: faded("accent", 0.65),
+                    reach: 0.,
+                    radius: 16.,
+                    clip: None,
+                }))
+            })
             // A new thread: what the keys do, so nothing needs the mouse.
             .when(fresh, |d| d.child(self.key_hints(worktree_ok)))
     }
