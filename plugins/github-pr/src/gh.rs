@@ -177,10 +177,144 @@ impl Event {
     }
 }
 
+/// Which merge strategies the repository allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MergeMethods {
+    pub merge: bool,
+    pub squash: bool,
+    pub rebase: bool,
+}
+
+impl Default for MergeMethods {
+    fn default() -> Self {
+        Self { merge: true, squash: true, rebase: true }
+    }
+}
+
+impl MergeMethods {
+    pub fn any(self) -> bool {
+        self.merge || self.squash || self.rebase
+    }
+
+    pub fn allows(self, method: MergeMethod) -> bool {
+        match method {
+            MergeMethod::Merge => self.merge,
+            MergeMethod::Squash => self.squash,
+            MergeMethod::Rebase => self.rebase,
+        }
+    }
+
+    pub fn first(self) -> Option<MergeMethod> {
+        MergeMethod::ALL.into_iter().find(|m| self.allows(*m))
+    }
+}
+
+/// How a pull request is merged (`gh pr merge`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MergeMethod {
+    #[default]
+    Merge,
+    Squash,
+    Rebase,
+}
+
+impl MergeMethod {
+    pub const ALL: [MergeMethod; 3] =
+        [MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MergeMethod::Merge => "merge",
+            MergeMethod::Squash => "squash",
+            MergeMethod::Rebase => "rebase",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MergeMethod::Merge => "Merge commit",
+            MergeMethod::Squash => "Squash and merge",
+            MergeMethod::Rebase => "Rebase and merge",
+        }
+    }
+
+    pub fn flag(self) -> &'static str {
+        match self {
+            MergeMethod::Merge => "--merge",
+            MergeMethod::Squash => "--squash",
+            MergeMethod::Rebase => "--rebase",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<MergeMethod> {
+        MergeMethod::ALL.into_iter().find(|m| m.name() == s)
+    }
+}
+
+/// What a pull request review submits (`gh pr review`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReviewKind {
+    #[default]
+    Approve,
+    RequestChanges,
+    Comment,
+}
+
+impl ReviewKind {
+    pub const ALL: [ReviewKind; 3] =
+        [ReviewKind::Approve, ReviewKind::RequestChanges, ReviewKind::Comment];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ReviewKind::Approve => "approve",
+            ReviewKind::RequestChanges => "request-changes",
+            ReviewKind::Comment => "comment",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ReviewKind::Approve => "Approve",
+            ReviewKind::RequestChanges => "Request changes",
+            ReviewKind::Comment => "Comment",
+        }
+    }
+
+    pub fn flag(self) -> &'static str {
+        match self {
+            ReviewKind::Approve => "--approve",
+            ReviewKind::RequestChanges => "--request-changes",
+            ReviewKind::Comment => "--comment",
+        }
+    }
+
+    /// GitHub requires a non-empty body for these review kinds.
+    pub fn needs_body(self) -> bool {
+        self.empty_body_error().is_some()
+    }
+
+    /// Error message when submitting this review kind with an empty body.
+    pub fn empty_body_error(self) -> Option<&'static str> {
+        match self {
+            ReviewKind::Approve => None,
+            ReviewKind::RequestChanges => Some("Explain the changes requested before submitting."),
+            ReviewKind::Comment => Some("Write a review comment before submitting."),
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ReviewKind> {
+        ReviewKind::ALL.into_iter().find(|k| k.name() == s)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pr {
     /// Who `gh` is logged in as.
     pub viewer: String,
+    /// Whether the viewer has write/maintain/admin rights on the repository.
+    pub viewer_can_merge: bool,
+    /// Which merge strategies the repository allows.
+    pub merge_methods: MergeMethods,
     pub title: String,
     pub url: String,
     pub state: State,
@@ -210,12 +344,35 @@ impl Pr {
         let count = |s| self.checks.iter().filter(|c| c.state == s).count();
         (count(CheckState::Running), count(CheckState::Failed), self.checks.len())
     }
+
+    /// The review bar shows only when the pull request is open and wasn't
+    /// opened by the viewer.
+    pub fn can_review(&self) -> bool {
+        self.state.is_open()
+            && !self.viewer.is_empty()
+            && !self.author.is_empty()
+            && !self.author.eq_ignore_ascii_case(&self.viewer)
+    }
+
+    /// Merge shows when you have repository write rights, the pull request is
+    /// open (not a draft, merged or closed) and not conflicting.
+    pub fn can_merge(&self) -> bool {
+        self.state == State::Open
+            && self.viewer_can_merge
+            && self.mergeable != Mergeable::Conflicting
+            && self.merge_methods.any()
+    }
+
+    pub fn has_conflicts(&self) -> bool {
+        self.state.is_open() && self.mergeable == Mergeable::Conflicting
+    }
 }
 
 pub const QUERY: &str = "\
 query($owner: String!, $name: String!, $number: Int!) {
   viewer { login }
   repository(owner: $owner, name: $name) {
+    viewerPermission mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed
     pullRequest(number: $number) {
       title url state isDraft body updatedAt
       author { login }
@@ -281,12 +438,20 @@ pub fn parse_pr(out: &str) -> Result<Pr, String> {
         return Err(message.to_owned());
     }
     let data = json.get("data").ok_or_else(|| failure(out))?;
-    let pr = data
-        .get("repository")
+    let repo = data.get("repository");
+    let pr = repo
         .and_then(|r| r.get("pullRequest"))
         .filter(|p| !p.is_null())
         .ok_or("GitHub has no such pull request.")?;
     let viewer = str_at(data, &["viewer", "login"]);
+    let viewer_can_merge = repo.is_some_and(|r| {
+        matches!(str_at(r, &["viewerPermission"]).as_str(), "ADMIN" | "MAINTAIN" | "WRITE")
+    });
+    let merge_methods = repo.map_or_else(MergeMethods::default, |r| MergeMethods {
+        merge: bool_at_or(r, "mergeCommitAllowed", true),
+        squash: bool_at_or(r, "squashMergeAllowed", true),
+        rebase: bool_at_or(r, "rebaseMergeAllowed", true),
+    });
     let state = match (str_at(pr, &["state"]).as_str(), bool_at(pr, "isDraft")) {
         ("MERGED", _) => State::Merged,
         ("CLOSED", _) => State::Closed,
@@ -343,6 +508,8 @@ pub fn parse_pr(out: &str) -> Result<Pr, String> {
     timeline.sort_by_key(|e| std::cmp::Reverse(e.at()));
     Ok(Pr {
         viewer,
+        viewer_can_merge,
+        merge_methods,
         title: str_at(pr, &["title"]),
         url: str_at(pr, &["url"]),
         state,
@@ -472,7 +639,11 @@ fn num_at(value: &Value, field: &str) -> u64 {
 }
 
 fn bool_at(value: &Value, field: &str) -> bool {
-    value.get(field).and_then(Value::as_bool).unwrap_or(false)
+    bool_at_or(value, field, false)
+}
+
+fn bool_at_or(value: &Value, field: &str, default: bool) -> bool {
+    value.get(field).and_then(Value::as_bool).unwrap_or(default)
 }
 
 fn time_at(value: &Value, field: &str) -> u64 {
@@ -689,7 +860,7 @@ query($q: String!) {
   search(query: $q, type: ISSUE, first: 50) {
     issueCount
     nodes { ... on PullRequest {
-      number title url isDraft updatedAt reviewDecision
+      number title url isDraft updatedAt reviewDecision headRefName
       author { login }
       commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
     } }
@@ -715,6 +886,7 @@ pub struct Row {
     pub key: Key,
     pub title: String,
     pub author: String,
+    pub head: String,
     pub updated: u64,
     pub draft: bool,
     /// Its checks, all told (none: it has none).
@@ -763,6 +935,7 @@ pub fn parse_search(out: &str) -> Result<(Vec<Row>, u64), String> {
                 key,
                 title: str_at(n, &["title"]),
                 author: str_at(n, &["author", "login"]),
+                head: str_at(n, &["headRefName"]),
                 updated: time_at(n, "updatedAt"),
                 draft: bool_at(n, "isDraft"),
                 checks,
@@ -783,6 +956,55 @@ pub fn repo_args() -> Vec<String> {
 /// Whether `s` is an `owner/repo`.
 pub fn is_repo(s: &str) -> bool {
     Key::parse(&format!("{s}#1")).is_some_and(|k| k.slug() == s)
+}
+
+/// `gh` arguments that post a comment on `key`.
+pub fn comment_args(key: &Key, body: &str) -> Vec<String> {
+    vec![
+        "gh".into(),
+        "pr".into(),
+        "comment".into(),
+        key.number.to_string(),
+        "-R".into(),
+        key.slug(),
+        format!("--body={body}"),
+    ]
+}
+
+/// `gh` arguments that submit a review on `key`.
+pub fn review_args(key: &Key, kind: ReviewKind, body: &str) -> Vec<String> {
+    let mut args = vec![
+        "gh".into(),
+        "pr".into(),
+        "review".into(),
+        key.number.to_string(),
+        "-R".into(),
+        key.slug(),
+        kind.flag().into(),
+    ];
+    if !body.trim().is_empty() {
+        args.push(format!("--body={body}"));
+    }
+    args
+}
+
+/// `gh` arguments that merge `key` using `method`. Passing `head_oid` guards
+/// against merging a commit pushed while confirming.
+pub fn merge_args(key: &Key, method: MergeMethod, head_oid: &str) -> Vec<String> {
+    let mut args = vec![
+        "gh".into(),
+        "pr".into(),
+        "merge".into(),
+        key.number.to_string(),
+        "-R".into(),
+        key.slug(),
+        method.flag().into(),
+    ];
+    if !head_oid.is_empty() {
+        args.push("--match-head-commit".into());
+        args.push(head_oid.to_owned());
+    }
+    args
 }
 
 /// `gh` arguments that print the URL of the pull request `which` names (a
@@ -864,7 +1086,9 @@ mod tests {
         assert_eq!(parse_time("nonsense"), None);
     }
 
-    const ANSWER: &str = r#"{"data":{"viewer":{"login":"me"},"repository":{"pullRequest":{
+    const ANSWER: &str = r#"{"data":{"viewer":{"login":"me"},"repository":{
+        "viewerPermission":"WRITE","mergeCommitAllowed":true,"squashMergeAllowed":true,"rebaseMergeAllowed":false,
+        "pullRequest":{
         "title":"Add judges","url":"https://github.com/o/r/pull/4","state":"OPEN","isDraft":false,
         "body":"Why\r\nBecause","updatedAt":"2024-04-25T14:33:55Z","author":{"login":"ann"},
         "baseRefName":"main","headRefName":"ann/judges","headRefOid":"abc",
@@ -962,7 +1186,7 @@ mod tests {
     fn reads_a_list() {
         let answer = r#"{"data":{"search":{"issueCount":117,"nodes":[
             {"number":1,"title":"Events","url":"https://github.com/o/r/pull/1","isDraft":false,
-             "updatedAt":"2024-04-25T14:33:55Z","reviewDecision":"APPROVED","author":{"login":"me"},
+             "updatedAt":"2024-04-25T14:33:55Z","reviewDecision":"APPROVED","headRefName":"feat/events","author":{"login":"me"},
              "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"PENDING"}}}]}},
             {"number":2,"title":"Draft","url":"https://github.com/o/r/pull/2","isDraft":true,
              "updatedAt":"2024-04-25T14:33:55Z","reviewDecision":null,"author":{"login":"ann"},
@@ -973,6 +1197,7 @@ mod tests {
         assert_eq!(total, 117);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].key.to_string(), "o/r#1");
+        assert_eq!(rows[0].head, "feat/events");
         assert_eq!(rows[0].checks, Some(CheckState::Running));
         assert_eq!(rows[0].review, Some(Verdict::Approved));
         assert!(rows[1].draft && rows[1].checks.is_none() && rows[1].review.is_none());
@@ -1035,5 +1260,60 @@ mod tests {
         );
         let args = patch_args(&Key::parse("o/r#1").unwrap(), "a \"b\".rs");
         assert!(args[5].contains(r#"select(.filename == "a \"b\".rs")"#), "{}", args[5]);
+    }
+
+    #[test]
+    fn review_and_merge_permissions_and_args() {
+        let pr = parse_pr(ANSWER).unwrap();
+        assert!(pr.viewer_can_merge);
+        assert!(pr.merge_methods.merge && pr.merge_methods.squash && !pr.merge_methods.rebase);
+        assert!(pr.can_review());
+        assert!(pr.has_conflicts());
+        // Conflicting PRs can't be merged directly.
+        assert!(!pr.can_merge());
+
+        let clean = parse_pr(&ANSWER.replace("CONFLICTING", "MERGEABLE")).unwrap();
+        assert!(clean.can_merge());
+        assert!(!clean.has_conflicts());
+
+        let draft = parse_pr(
+            &ANSWER
+                .replace("CONFLICTING", "MERGEABLE")
+                .replace(r#""isDraft":false"#, r#""isDraft":true"#),
+        )
+        .unwrap();
+        assert!(!draft.can_merge());
+        assert!(draft.can_review());
+
+        let own =
+            parse_pr(&ANSWER.replace(r#""author":{"login":"ann"}"#, r#""author":{"login":"ME"}"#))
+                .unwrap();
+        assert!(!own.can_review());
+
+        let readonly = parse_pr(
+            &ANSWER
+                .replace("CONFLICTING", "MERGEABLE")
+                .replace(r#""viewerPermission":"WRITE""#, r#""viewerPermission":"READ""#),
+        )
+        .unwrap();
+        assert!(!readonly.can_merge());
+
+        let key = Key::parse("o/r#4").unwrap();
+        assert_eq!(
+            comment_args(&key, "- bullet\nsecond"),
+            ["gh", "pr", "comment", "4", "-R", "o/r", "--body=- bullet\nsecond"]
+        );
+        assert_eq!(
+            review_args(&key, ReviewKind::Approve, "   "),
+            ["gh", "pr", "review", "4", "-R", "o/r", "--approve"]
+        );
+        assert_eq!(
+            review_args(&key, ReviewKind::RequestChanges, "Needs a test"),
+            ["gh", "pr", "review", "4", "-R", "o/r", "--request-changes", "--body=Needs a test"]
+        );
+        assert_eq!(
+            merge_args(&key, MergeMethod::Squash, "abc123"),
+            ["gh", "pr", "merge", "4", "-R", "o/r", "--squash", "--match-head-commit", "abc123"]
+        );
     }
 }
