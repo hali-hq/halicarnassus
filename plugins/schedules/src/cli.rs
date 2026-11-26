@@ -42,6 +42,13 @@ Short forms: `every 15m`, `every 2h` (steps that divide the hour or day evenly),
 `"30 8 * * 1-5"` (minute hour day month weekday). Times are 24-hour. Check one with `check`
 first when unsure.
 
+Once, on a date: `jan 20 9:00`, `20 january 9:00`, `on 2027-01-20 9:00`, `jan 20 2027 9:00`.
+Without a year it's the next one to come; it's kept with its year (`on 2027-01-20 09:00`).
+Once, after a while: `in 30m`, `in 2 hours`, `in 1h 30m`, `in 3 days`, counted from when it's
+saved and kept as the time that works out to (to the minute). A
+one-off runs once and then turns itself off. If the app is closed then, it runs when the app is
+next open, unless `--skip-late` says to skip it when it's more than a day late.
+
 ## Options
 
 - `--cwd <folder>`: where runs start. Defaults to your thread's folder.
@@ -58,6 +65,8 @@ first when unsure.
   On `edit`, giving any of these replaces that list.
 - `--worktree` / `--no-worktree`: each run in a new git worktree of the folder's repository,
   so runs that change code don't touch the checkout.
+- `--skip-late` / `--no-skip-late`: skip, rather than catch up, a run missed by more than a
+  day while the app was closed or the Mac asleep (logged as missed either way).
 - `--keep <n>`: run threads kept in the sidebar (default 10); older ones are archived.
 - `--count <n>`: stop after this many scheduled runs. `--until <YYYY-MM-DD>`: stop after that
   day. `--no-count`, `--no-until` clear them.
@@ -140,20 +149,18 @@ pub fn call(
             Ok("Schedules run again.".into())
         }
         "check" => {
-            let when = args.join(" ");
-            let cron = cron::parse_when(&when)?;
+            let text = args.join(" ");
             let (now, offset) = (host::now(), host::utc_offset());
-            let mut at = now;
-            let mut times = Vec::new();
-            for _ in 0..5 {
-                let Some(next) = cron.next_after(at, offset) else { break };
-                times.push(cron::label(next, now, offset));
-                at = next;
+            let when = cron::parse_when(&text, now, offset)?;
+            let times = cron::upcoming(&when, now, offset, 5);
+            match (times.as_slice(), when.is_once()) {
+                ([], true) => Err(format!("“{text}” has passed.")),
+                ([], false) => Err(format!("“{text}” never comes up.")),
+                ([once], true) => {
+                    Ok(format!("“{text}” runs once, {once} (kept as “{}”).", when.canonical(&text)))
+                }
+                _ => Ok(format!("“{text}” next runs: {}.", times.join(", "))),
             }
-            if times.is_empty() {
-                return Err(format!("“{when}” never comes up."));
-            }
-            Ok(format!("“{when}” next runs: {}.", times.join(", ")))
         }
         "help" => Ok(SKILL_BODY.to_owned()),
         _ => Err(format!(
@@ -218,6 +225,9 @@ fn show(p: &Schedules, ix: usize) -> String {
     }
     line(&mut out, "mode", s.mode.name());
     line(&mut out, "worktree", if s.worktree { "yes, a new one per run" } else { "no" });
+    if s.skip_late {
+        line(&mut out, "missed runs", "skipped when more than a day late");
+    }
     for (k, rules) in [("allow", &s.allow), ("deny", &s.deny), ("ask", &s.ask)] {
         if !rules.is_empty() {
             line(&mut out, k, &rules.join(", "));
@@ -268,6 +278,7 @@ struct Opts {
     effort: Option<String>,
     mode: Option<Mode>,
     worktree: Option<bool>,
+    skip_late: Option<bool>,
     allow: Option<Vec<String>>,
     deny: Option<Vec<String>>,
     ask: Option<Vec<String>>,
@@ -303,6 +314,8 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             }
             "--worktree" => o.worktree = Some(true),
             "--no-worktree" => o.worktree = Some(false),
+            "--skip-late" => o.skip_late = Some(true),
+            "--no-skip-late" => o.skip_late = Some(false),
             "--allow" => push(&mut o.allow, value()?),
             "--deny" => push(&mut o.deny, value()?),
             "--ask" => push(&mut o.ask, value()?),
@@ -458,6 +471,7 @@ fn add(p: &mut Schedules, args: &[String], caller: &Caller) -> Result<String, St
         effort: o.effort.filter(|e| !e.is_empty()),
         mode: o.mode.unwrap_or_else(|| limits.default_mode()),
         worktree: o.worktree.unwrap_or(false),
+        skip_late: o.skip_late.unwrap_or(false),
         allow: o.allow.unwrap_or_default(),
         deny,
         ask: o.ask.unwrap_or_default(),
@@ -505,6 +519,9 @@ fn edit(p: &mut Schedules, ix: usize, args: &[String], caller: &Caller) -> Resul
     }
     if let Some(v) = o.worktree {
         s.worktree = v;
+    }
+    if let Some(v) = o.skip_late {
+        s.skip_late = v;
     }
     if let Some(v) = o.allow {
         s.allow = v;

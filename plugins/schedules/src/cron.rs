@@ -106,23 +106,6 @@ impl Cron {
         }
         None
     }
-
-    /// How many times it comes up after `after`, up to and including `until`
-    /// (counting no further than `cap`).
-    pub fn count_between(&self, after: u64, until: u64, offset: i32, cap: u32) -> u32 {
-        let mut count = 0;
-        let mut at = after;
-        while count < cap {
-            match self.next_after(at, offset) {
-                Some(next) if next <= until => {
-                    count += 1;
-                    at = next;
-                }
-                _ => break,
-            }
-        }
-        count
-    }
 }
 
 /// A field's bit set. `base` is the value bit 0 stands for in `names`
@@ -220,36 +203,273 @@ pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// What the user typed for when it runs: a short form or a cron expression.
+/// When a schedule runs: on a cron, or once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum When {
+    Every(Cron),
+    /// Once, at this local date and time: seconds from 1970-01-01 00:00 in
+    /// local time, not UTC, so it stays at 9:00 across a daylight-saving
+    /// change.
+    Once(i64),
+}
+
+impl When {
+    /// The first time strictly after `after` that it comes up (see
+    /// [`Cron::next_after`]).
+    pub fn next_after(&self, after: u64, offset: i32) -> Option<u64> {
+        match self {
+            When::Every(cron) => cron.next_after(after, offset),
+            When::Once(local) => {
+                let at = u64::try_from(local - i64::from(offset)).ok()?;
+                (at > after).then_some(at)
+            }
+        }
+    }
+
+    /// The times it came up after `after`, up to and including `until`: how
+    /// many (no more than `cap`), and the last.
+    pub fn between(&self, after: u64, until: u64, offset: i32, cap: u32) -> (u32, Option<u64>) {
+        let (mut count, mut last, mut at) = (0, None, after);
+        while count < cap {
+            match self.next_after(at, offset) {
+                Some(next) if next <= until => {
+                    count += 1;
+                    last = Some(next);
+                    at = next;
+                }
+                _ => break,
+            }
+        }
+        (count, last)
+    }
+
+    pub fn is_once(&self) -> bool {
+        matches!(self, When::Once(_))
+    }
+
+    /// How to keep `text` (what was typed for it): a one-off with its year
+    /// written in (`on 2027-01-20 09:00`), so "jan 20" doesn't move to the
+    /// next year once it's past; anything else as typed.
+    pub fn canonical(&self, text: &str) -> String {
+        match self {
+            When::Every(_) => text.trim().to_owned(),
+            When::Once(local) => {
+                let (y, m, d) = civil_from_days(local.div_euclid(86_400));
+                let secs = local.rem_euclid(86_400);
+                format!("on {y:04}-{m:02}-{d:02} {:02}:{:02}", secs / 3600, secs % 3600 / 60)
+            }
+        }
+    }
+}
+
+/// What the user typed for when it runs: a short form, a date, or a cron
+/// expression. `now` and `offset` place a date given without its year: the
+/// next one to come.
 ///
-/// Short forms (case doesn't matter, "at" is optional):
+/// Short forms (case doesn't matter, "at" and "on" are optional):
 /// - `every 15m`, `every 15 minutes`, `every 2h`, `every 2 hours`
 /// - `hourly`
 /// - `daily 9:00`, `every day at 9:00`
 /// - `weekdays 9:00`, `weekends 10:30`
 /// - `mon 9:00`, `mon,wed,fri 18:30`, `monday 7:15`
 ///
-/// An expression that never comes up (`0 0 30 feb *`) is refused, so a
-/// schedule can't be saved that silently never runs.
-pub fn parse_when(text: &str) -> Result<Cron, String> {
-    let cron = read_when(text)?;
+/// Once: `on 2027-01-20 9:00`, `jan 20 9:00`, `20 january 9:00`,
+/// `jan 20 2027 9:00`, `20th jan at 9:00`; or after a while from `now`:
+/// `in 30m`, `in 2 hours`, `in 1h 30m`, `in 3 days`.
+///
+/// A cron expression that never comes up (`0 0 30 feb *`) is refused, so a
+/// schedule can't be saved that silently never runs. A one-off in the past
+/// parses (one that has run is kept), and saving checks it's still to come.
+pub fn parse_when(text: &str, now: u64, offset: i32) -> Result<When, String> {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return Err("Say when it runs: \"every 30m\", \"weekdays 9:00\", \"jan 20 9:00\" or a \
+                    cron expression."
+            .into());
+    }
+    let words: Vec<&str> = lower.split_whitespace().filter(|w| *w != "at" && *w != "on").collect();
+    if let Some(once) = read_once(&words, now, offset)? {
+        return Ok(When::Once(once));
+    }
+    let cron = read_cron(&lower, &words, text)?;
     // Any date comes up within the years `next_after` searches (29 February
     // included), so from any start will do.
     if cron.next_after(0, 0).is_none() {
         return Err(format!("\"{}\" never comes up.", text.trim()));
     }
-    Ok(cron)
+    Ok(When::Every(cron))
 }
 
-fn read_when(text: &str) -> Result<Cron, String> {
-    let lower = text.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return Err(
-            "Say when it runs: \"every 30m\", \"weekdays 9:00\" or a cron expression.".into()
-        );
+const MONTH_NAMES: [&str; 12] = [
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+];
+
+/// A month by name: `jan`, `january`, `sept` (1–12).
+fn month_of(word: &str) -> Option<u32> {
+    let word = word.trim_end_matches([',', '.']);
+    let ix = MONTH_NAMES.iter().position(|name| word.len() >= 3 && name.starts_with(word))?;
+    u32::try_from(ix + 1).ok()
+}
+
+/// A day of the month: `20`, `20th`, `1st,`.
+fn day_of(word: &str) -> Option<u32> {
+    let word = word.trim_end_matches([',', '.']);
+    let digits = ["st", "nd", "rd", "th"].iter().find_map(|s| word.strip_suffix(s)).unwrap_or(word);
+    digits.parse().ok().filter(|d| (1..=31).contains(d))
+}
+
+/// `YYYY-MM-DD`.
+fn iso_date(word: &str) -> Option<(i64, u32, u32)> {
+    let mut parts = word.splitn(3, '-');
+    let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
+    if y.len() != 4 {
+        return None;
     }
-    let words: Vec<&str> = lower.split_whitespace().filter(|w| *w != "at").collect();
-    match words.as_slice() {
+    let (y, m, d) = (y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
+    // Month 13 or day 40 isn't a date (30 February is caught later).
+    ((1..=12).contains(&m) && (1..=31).contains(&d)).then_some((y, m, d))
+}
+
+/// `9:00` as (hour, minute), 24-hour.
+fn clock(time: &str) -> Result<(u32, u32), String> {
+    let bad = || format!("\"{time}\" isn't a time like 9:00 (24-hour).");
+    let (h, m) = time.split_once(':').ok_or_else(bad)?;
+    match (h.parse(), m.parse()) {
+        (Ok(h), Ok(m)) if h < 24 && m < 60 => Ok((h, m)),
+        _ => Err(bad()),
+    }
+}
+
+/// A one-off date and time, as local seconds (see [`When::Once`]); None if
+/// `words` aren't a date.
+fn read_once(words: &[&str], now: u64, offset: i32) -> Result<Option<i64>, String> {
+    if let ["in", amount @ ..] = words {
+        let secs =
+            i64::try_from(duration(amount)?).map_err(|_| "That's too far off.".to_owned())?;
+        let now_local = i64::try_from(now).unwrap_or(0) + i64::from(offset);
+        // Up to the whole minute: it's kept as a time of day (09:45).
+        let at = (now_local + secs + 59).div_euclid(60) * 60;
+        return Ok(Some(at));
+    }
+    // Split off the time, if the last word is one.
+    let (time, date) = match words.split_last() {
+        Some((last, rest)) if last.contains(':') => (Some(*last), rest),
+        _ => (None, words),
+    };
+    // (year if given, month, day)
+    let parsed = match date {
+        [iso] => iso_date(iso).map(|(y, m, d)| (Some(y), m, d)),
+        [a, b] => match (month_of(a), day_of(b), day_of(a), month_of(b)) {
+            (Some(m), Some(d), ..) | (_, _, Some(d), Some(m)) => Some((None, m, d)),
+            _ => None,
+        },
+        [a, b, year] if year.len() == 4 => {
+            let year = year.trim_end_matches(',').parse().ok();
+            match (month_of(a), day_of(b), day_of(a), month_of(b)) {
+                (Some(m), Some(d), ..) | (_, _, Some(d), Some(m)) => year.map(|y| (Some(y), m, d)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let Some((year, month, day)) = parsed else { return Ok(None) };
+    let Some(time) = time else {
+        return Err("Say what time on that day, like \"jan 20 9:00\".".into());
+    };
+    let (h, m) = clock(time)?;
+    let at = |year: i64| -> Option<i64> {
+        let days = days_from_civil(year, month, day);
+        // 30 February and the like don't round-trip.
+        (civil_from_days(days) == (year, month, day))
+            .then(|| days * 86_400 + i64::from(h) * 3600 + i64::from(m) * 60)
+    };
+    let name = capitalized(MONTH_NAMES[(month - 1) as usize]);
+    match year {
+        Some(year) => at(year).map(Some).ok_or_else(|| format!("There's no {day} {name} {year}.")),
+        None => {
+            // The next one to come: this year's, or a later one (29 February).
+            let now_local = i64::try_from(now).unwrap_or(0) + i64::from(offset);
+            let (this_year, ..) = civil_from_days(now_local.div_euclid(86_400));
+            // Within the last day (this year's, or last year's just after New
+            // Year) is a slip, not next year's.
+            let just_passed = [this_year, this_year - 1]
+                .into_iter()
+                .filter_map(at)
+                .any(|t| t <= now_local && now_local - t < 86_400);
+            if just_passed {
+                return Err(format!(
+                    "{day} {name} {h}:{m:02} has just passed. Give the year to mean next year's."
+                ));
+            }
+            (this_year..this_year + 9)
+                .filter_map(at)
+                .find(|local| *local > now_local)
+                .map(Some)
+                .ok_or_else(|| format!("There's no {day} {name}."))
+        }
+    }
+}
+
+/// The furthest `in …` reaches.
+const MAX_IN_SECS: u64 = 10 * 366 * 86_400;
+
+/// `30m`, `30 minutes`, `1h 30m`, `1 hour and 30 minutes`, `2 days`,
+/// `1 week`, in seconds.
+fn duration(words: &[&str]) -> Result<u64, String> {
+    let bad = || {
+        format!(
+            "\"in {}\" isn't an amount of time like \"in 30 minutes\", \"in 2h\" or \"in 1h 30m\".",
+            words.join(" ")
+        )
+    };
+    let mut total: u64 = 0;
+    let mut pending: Option<u64> = None;
+    for word in words.iter().filter(|w| **w != "and") {
+        let split = word.find(|c: char| !c.is_ascii_digit()).unwrap_or(word.len());
+        let (digits, unit) = word.split_at(split);
+        let n = match (digits, pending.take()) {
+            ("", Some(n)) => n,
+            (digits, None) if !digits.is_empty() => digits.parse().map_err(|_| bad())?,
+            // No number, or two in a row.
+            _ => return Err(bad()),
+        };
+        if unit.is_empty() {
+            // `30 minutes`: the unit is the next word.
+            pending = Some(n);
+            continue;
+        }
+        let secs = match unit {
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+            "d" | "day" | "days" => 86_400,
+            "w" | "week" | "weeks" => 7 * 86_400,
+            _ => return Err(bad()),
+        };
+        total = n.checked_mul(secs).and_then(|s| total.checked_add(s)).ok_or_else(bad)?;
+    }
+    if pending.is_some() || total == 0 {
+        return Err(bad());
+    }
+    // Kept as a date with a 4-digit year: keep it within reach.
+    if total > MAX_IN_SECS {
+        return Err("That's more than ten years off.".into());
+    }
+    Ok(total)
+}
+
+fn read_cron(lower: &str, words: &[&str], text: &str) -> Result<Cron, String> {
+    match words {
         ["hourly"] => return Cron::parse("0 * * * *"),
         ["daily" | "everyday", time] | ["every", "day", time] => return at_time(time, "*"),
         ["every", amount] if amount.starts_with(|c: char| c.is_ascii_digit()) => {
@@ -267,11 +487,12 @@ fn read_when(text: &str) -> Result<Cron, String> {
         _ => {}
     }
     if words.len() == 5 {
-        return Cron::parse(&lower);
+        return Cron::parse(lower);
     }
     Err(format!(
         "Couldn't read \"{}\". Try \"every 30m\", \"hourly\", \"daily 9:00\", \"weekdays 9:00\", \
-         \"mon,thu 18:30\" or a cron expression (minute hour day month weekday).",
+         \"mon,thu 18:30\", a date such as \"jan 20 9:00\", or a cron expression (minute hour \
+         day month weekday).",
         text.trim()
     ))
 }
@@ -312,12 +533,7 @@ fn every(amount: &str, unit: Option<&str>) -> Result<Cron, String> {
 
 /// `9:00` on the given weekdays (a cron weekday field).
 fn at_time(time: &str, weekdays: &str) -> Result<Cron, String> {
-    let (h, m) =
-        time.split_once(':').ok_or_else(|| format!("\"{time}\" isn't a time like 9:00."))?;
-    let (h, m): (u32, u32) = match (h.parse(), m.parse()) {
-        (Ok(h), Ok(m)) if h < 24 && m < 60 => (h, m),
-        _ => return Err(format!("\"{time}\" isn't a time like 9:00 (24-hour).")),
-    };
+    let (h, m) = clock(time)?;
     Cron::parse(&format!("{m} {h} * * {weekdays}"))
 }
 
@@ -361,6 +577,18 @@ pub fn label(at: u64, now: u64, offset: i32) -> String {
     }
 }
 
+/// The next `n` times `when` comes up after `now`, as [`label`]s.
+pub fn upcoming(when: &When, now: u64, offset: i32, n: usize) -> Vec<String> {
+    let mut at = now;
+    let mut times = Vec::new();
+    while times.len() < n {
+        let Some(next) = when.next_after(at, offset) else { break };
+        times.push(label(next, now, offset));
+        at = next;
+    }
+    times
+}
+
 /// "mon" → "Mon".
 fn capitalized(word: &str) -> String {
     let mut chars = word.chars();
@@ -400,6 +628,106 @@ mod tests {
         u64::try_from(day * 86_400 + h * 3600 + m * 60).unwrap()
     }
 
+    /// `parse_when` at noon UTC on 2026-11-26, in UTC.
+    fn when(text: &str) -> Result<When, String> {
+        parse_when(text, at(0, 12, 0), 0)
+    }
+
+    /// The one-off `text` comes up at, in UTC.
+    fn once_at(text: &str, offset: i32) -> Option<u64> {
+        match parse_when(text, at(0, 12, 0), offset) {
+            Ok(w @ When::Once(_)) => w.next_after(0, offset),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn in_an_amount_of_time() {
+        // From 12:00 UTC; kept to the minute, rounded up.
+        let in_ = |text: &str| once_at(text, 0);
+        assert_eq!(in_("in 30m"), Some(at(0, 12, 30)));
+        assert_eq!(in_("in 30 minutes"), Some(at(0, 12, 30)));
+        assert_eq!(in_("in 2 hours"), Some(at(0, 14, 0)));
+        assert_eq!(in_("in 1h 30m"), Some(at(0, 13, 30)));
+        assert_eq!(in_("in 1 hour and 30 minutes"), Some(at(0, 13, 30)));
+        assert_eq!(in_("in 3 days"), Some(at(3, 12, 0)));
+        assert_eq!(in_("in 1 week"), Some(at(7, 12, 0)));
+        // Mid-minute: up to the next whole one.
+        let w = parse_when("in 1m", at(0, 12, 0) + 20, 0).unwrap();
+        assert_eq!(w.next_after(0, 0), Some(at(0, 12, 2)));
+        // Kept as the time it works out to, not "in 30m" from whenever.
+        assert_eq!(when("in 30m").unwrap().canonical("in 30m"), "on 2026-11-26 12:30");
+        // Local time doesn't move it: 30 minutes is 30 minutes.
+        assert_eq!(once_at("in 30m", 7200), Some(at(0, 12, 30)));
+        assert!(when("in 3650 days").is_ok());
+        assert!(when("in 5000000d").is_err());
+        assert!(when("in 99999999999999999999 weeks").is_err());
+        for bad in ["in", "in 30", "in soon", "in 0m", "in 30 parsecs", "in m", "in 5 5 minutes"] {
+            assert!(when(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn one_offs() {
+        // 2027-01-20 is 55 days after 2026-11-26.
+        let jan20 = Some(at(55, 9, 0));
+        for text in [
+            "on 2027-01-20 9:00",
+            "2027-01-20 09:00",
+            "jan 20 9:00",
+            "January 20 at 9:00",
+            "20 jan 9:00",
+            "20th january 9:00",
+            "jan 20, 2027 9:00",
+            "on 20 jan 2027 at 9:00",
+        ] {
+            assert_eq!(once_at(text, 0), jan20, "{text}");
+        }
+        // Without a year: the next one to come. Today's is still ahead at
+        // 13:00; at 11:00 it's gone, and refused (below) rather than moved
+        // to next year.
+        assert_eq!(once_at("nov 26 13:00", 0), Some(at(0, 13, 0)));
+        // Local time: 9:00 in UTC+2 is 7:00 UTC.
+        assert_eq!(once_at("2027-01-20 9:00", 7200), Some(at(55, 7, 0)));
+        // 29 February: the next year that has one.
+        assert_eq!(
+            once_at("feb 29 9:00", 0),
+            Some(at(days_from_civil(2028, 2, 29) - days_from_civil(2026, 11, 26), 9, 0))
+        );
+        // Once only: nothing after it.
+        let w = when("2027-01-20 9:00").unwrap();
+        assert!(w.is_once());
+        assert_eq!(w.next_after(at(55, 9, 0), 0), None);
+        assert_eq!(w.between(at(0, 0, 0), at(60, 0, 0), 0, 100), (1, jan20));
+        // Kept with its year.
+        assert_eq!(when("jan 20 9:05").unwrap().canonical("jan 20 9:05"), "on 2027-01-20 09:05");
+        assert_eq!(when("hourly").unwrap().canonical(" hourly "), "hourly");
+        // Past ones parse (one that ran is kept); saving checks they're ahead.
+        assert_eq!(when("2020-01-01 9:00").unwrap().next_after(at(0, 0, 0), 0), None);
+        assert!(when("2027-02-30 9:00").is_err());
+        assert!(when("feb 30 9:00").is_err());
+        assert!(when("jan 20").is_err());
+        assert!(when("jan 20 25:00").is_err());
+        // Not months: refused, not a panic.
+        assert!(when("2027-13-01 9:00").is_err());
+        assert!(when("on 2027-00-01 9:00").is_err());
+        assert!(when("2027-01-40 9:00").is_err());
+        // Earlier today (noon now): a slip, not next year's.
+        assert!(when("nov 26 9:00").is_err());
+        // Yesterday evening, 14 hours ago: just passed too.
+        assert!(when("nov 25 22:00").is_err());
+        // Just after New Year, last night's 31 December.
+        let new_year = u64::try_from(days_from_civil(2027, 1, 1) * 86_400 + 1800).unwrap();
+        assert!(parse_when("dec 31 23:00", new_year, 0).is_err());
+        // Yesterday's is next year's, as any other past date.
+        assert_eq!(once_at("nov 25 9:00", 0), Some(at(364, 9, 0)));
+        assert_eq!(when("feb 30 9:00"), Err("There's no 30 February.".into()));
+        // Not dates: still the short forms they were.
+        assert!(!when("mon 9:00").unwrap().is_once());
+        assert!(!when("every 2 hours").unwrap().is_once());
+        assert!(!when("0 9 20 1 *").unwrap().is_once());
+    }
+
     #[test]
     fn civil_round_trips() {
         for day in [-1000, 0, 1, 365, 10_957, 20_000, 20_783] {
@@ -425,7 +753,7 @@ mod tests {
 
     #[test]
     fn days_and_weekdays() {
-        let weekdays = parse_when("weekdays 9:00").unwrap();
+        let weekdays = when("weekdays 9:00").unwrap();
         // Thursday 10:00 → Friday 9:00 → (Sat, Sun skipped) Monday 9:00.
         assert_eq!(weekdays.next_after(at(0, 10, 0), 0), Some(at(1, 9, 0)));
         assert_eq!(weekdays.next_after(at(1, 9, 0), 0), Some(at(4, 9, 0)));
@@ -443,18 +771,19 @@ mod tests {
     #[test]
     fn local_time() {
         // UTC+2: 9:00 local is 7:00 UTC.
-        let daily = parse_when("daily 9:00").unwrap();
+        let daily = when("daily 9:00").unwrap();
         assert_eq!(daily.next_after(at(0, 6, 0), 7200), Some(at(0, 7, 0)));
         assert_eq!(daily.next_after(at(0, 7, 0), 7200), Some(at(1, 7, 0)));
         // UTC-5: 23:30 local on the 26th is 04:30 UTC on the 27th.
-        let late = parse_when("daily 23:30").unwrap();
+        let late = when("daily 23:30").unwrap();
         assert_eq!(late.next_after(at(0, 12, 0), -18_000), Some(at(1, 4, 30)));
     }
 
     #[test]
     fn short_forms() {
-        let same =
-            |a: &str, b: &str| assert_eq!(parse_when(a).unwrap(), Cron::parse(b).unwrap(), "{a}");
+        let same = |a: &str, b: &str| {
+            assert_eq!(when(a).unwrap(), When::Every(Cron::parse(b).unwrap()), "{a}")
+        };
         same("every 15m", "*/15 * * * *");
         same("Every 15 minutes", "*/15 * * * *");
         same("every 1m", "* * * * *");
@@ -468,18 +797,18 @@ mod tests {
         same("mon,wed,fri 7:15", "15 7 * * 1,3,5");
         same("monday 7:15", "15 7 * * 1");
         same("30 9 * * 1-5", "30 9 * * mon-fri");
-        assert!(parse_when("every 90m").is_err());
+        assert!(when("every 90m").is_err());
         // Uneven steps: cron would restart them each hour (or day).
-        assert!(parse_when("every 7m").is_err());
-        assert!(parse_when("every 5h").is_err());
+        assert!(when("every 7m").is_err());
+        assert!(when("every 5h").is_err());
         same("every 20m", "*/20 * * * *");
         same("every 8h", "0 */8 * * *");
         // Never comes up.
-        assert!(parse_when("0 0 30 feb *").is_err());
+        assert!(when("0 0 30 feb *").is_err());
         same("0 0 29 feb *", "0 0 29 2 *");
-        assert!(parse_when("daily 25:00").is_err());
-        assert!(parse_when("whenever").is_err());
-        assert!(parse_when("").is_err());
+        assert!(when("daily 25:00").is_err());
+        assert!(when("whenever").is_err());
+        assert!(when("").is_err());
         assert!(Cron::parse("60 * * * *").is_err());
         assert!(Cron::parse("* * * *").is_err());
         assert!(Cron::parse("*/0 * * * *").is_err());
@@ -487,11 +816,20 @@ mod tests {
     }
 
     #[test]
+    fn counting_stops_at_the_cap() {
+        let every = when("every 1m").unwrap();
+        let (count, last) = every.between(at(0, 0, 0), at(3, 0, 0), 0, 1000);
+        assert_eq!(count, 1000);
+        // The 1000th, not the latest: callers mustn't take it for the last.
+        assert_eq!(last, Some(at(0, 0, 0) + 1000 * 60));
+    }
+
+    #[test]
     fn counts_missed_times() {
-        let hourly = parse_when("hourly").unwrap();
-        assert_eq!(hourly.count_between(at(0, 8, 30), at(0, 12, 10), 0, 100), 4);
-        assert_eq!(hourly.count_between(at(0, 8, 30), at(0, 8, 59), 0, 100), 0);
-        assert_eq!(hourly.count_between(at(0, 0, 0), at(30, 0, 0), 0, 50), 50);
+        let hourly = when("hourly").unwrap();
+        assert_eq!(hourly.between(at(0, 8, 30), at(0, 12, 10), 0, 100).0, 4);
+        assert_eq!(hourly.between(at(0, 8, 30), at(0, 8, 59), 0, 100).0, 0);
+        assert_eq!(hourly.between(at(0, 0, 0), at(30, 0, 0), 0, 50).0, 50);
     }
 
     #[test]
