@@ -73,6 +73,10 @@ pub struct ProjectEntry {
     pub path: PathBuf,
     /// Thread ids, in the user's order (see [`Index::manual_order`]).
     pub threads: Vec<String>,
+    /// The icon the user picked: a copy in the app's storage (see
+    /// [`crate::project_icon`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<PathBuf>,
 }
 
 /// Everything needed to restore a thread.

@@ -78,6 +78,8 @@ impl Host for HostState {
                 path: p.path.display().to_string(),
                 name: p.name.to_string(),
                 threads: p.threads.iter().map(|t| t.read(cx).id.clone()).collect(),
+                icon: p.icon().map(|icon| icon.display().to_string()),
+                icon_picked: p.picked_icon.is_some(),
             })
             .collect()
     }
@@ -489,6 +491,9 @@ impl Host for HostState {
     }
     fn remove_project(&mut self, path: String) {
         self.effects.push(Effect::RemoveProject(PathBuf::from(path)));
+    }
+    fn set_project_icon(&mut self, path: String, image: Option<String>) {
+        self.effects.push(Effect::SetProjectIcon(PathBuf::from(path), image.map(PathBuf::from)));
     }
     fn move_thread(&mut self, id: String, to: u32) {
         self.effects.push(Effect::MoveThread(id, to as usize));

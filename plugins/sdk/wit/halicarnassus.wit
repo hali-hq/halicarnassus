@@ -1129,6 +1129,13 @@ interface types {
         /// In the user's order: new threads go first, and `move-thread`
         /// reorders them.
         threads: list<string>,
+        /// The image file to draw as its icon (for `image`): the one the
+        /// user picked (`set-project-icon`), else a logo found in the
+        /// repository. None: draw its initials (the SDK's `project_icon`).
+        icon: option<string>,
+        /// Whether `icon` is one the user picked, which `set-project-icon`
+        /// with none takes away.
+        icon-picked: bool,
     }
 
     record thread-summary {
@@ -2065,6 +2072,11 @@ interface host {
     /// the project back. If it held the active thread, the next project's
     /// first thread becomes active.
     remove-project: func(path: string);
+    /// Give the project at `path` the image file at `image` as its icon:
+    /// the app copies it into its own storage (in the background; `projects`
+    /// shows it once it's there) and keeps it. None: back to a logo found in
+    /// the repository, else initials.
+    set-project-icon: func(path: string, image: option<string>);
     /// Move a thread to position `to` in its project's `threads` (past the
     /// end: last). The order is saved.
     move-thread: func(id: string, to: u32);

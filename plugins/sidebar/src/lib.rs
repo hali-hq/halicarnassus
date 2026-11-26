@@ -28,6 +28,8 @@ const LIST: &str = "sidebar-scroll";
 /// lists the threads it started there, so they leave the project lists
 /// (the mini-agent's days, say).
 const SECTIONS: &str = "hal.sidebar/sections";
+/// `pick_files` token for a project's icon: this, then the project's path.
+const ICON_PICK: &str = "icon:";
 
 /// Keys the thread list takes while it has the keyboard itself (Sidebar:
 /// Focus the thread list, or a click in it): (name, title, defaults).
@@ -303,7 +305,7 @@ impl Plugin for Sidebar {
                         // here goes to the top of its project.
                         .draggable(action("project", &project.path))
                         .reference_drop_target(action("thread-to-top", &project.path))
-                        .child(icon(if collapsed { "folder" } else { "folder-open" }).size(13.))
+                        .child(project_icon(&project.name, project.icon.as_deref(), 16.))
                         .child(div().flex_1().min_w_0().truncate().child(project.name.clone()))
                         .child(
                             icon_button("plus")
@@ -438,6 +440,10 @@ impl Plugin for Sidebar {
             UiEvent::FilesPicked((token, paths)) => {
                 if let (Some(id), Some(folder)) = (token.strip_prefix("move:"), paths.first()) {
                     move_thread(id, folder);
+                }
+                if let (Some(project), Some(image)) = (token.strip_prefix(ICON_PICK), paths.first())
+                {
+                    host::set_project_icon(project, Some(image));
                 }
                 return;
             }
@@ -612,6 +618,16 @@ impl Plugin for Sidebar {
                 }
             }
             "close-project-menu" => self.project_menu = None,
+            "set-project-icon" => {
+                self.project_menu = None;
+                // Not images-only: that filter leaves out SVG. The host
+                // takes only image types.
+                host::pick_files(&format!("{ICON_PICK}{arg}"), false);
+            }
+            "reset-project-icon" => {
+                self.project_menu = None;
+                host::set_project_icon(arg, None);
+            }
             "clear-filter" => self.clear_filter(),
             // From the menu or the key: an empty project goes at once, one
             // with threads asks first (they're archived).
@@ -1550,6 +1566,11 @@ fn project_menu(project: &Project, confirm: bool, threads: &[ThreadSummary]) -> 
         return menu
             .child(menu_item("New thread", "", action("new-in", path)))
             .child(div().h(1.).my(4.).bg("border"))
+            .child(menu_item("Set icon…", "", action("set-project-icon", path)))
+            .when(project.icon_picked, |d| {
+                d.child(menu_item("Reset icon", "", action("reset-project-icon", path)))
+            })
+            .child(div().h(1.).my(4.).bg("border"))
             .child(menu_item("Archive project", "", action("remove-project", path)));
     }
     let count = project.threads.len();
@@ -1605,7 +1626,7 @@ fn menu_item(label: &str, hint: &str, act: String) -> El {
 /// Where the "Move to project" chooser can move a thread to.
 enum MoveChoice {
     /// Another project, to its folder.
-    Project { path: String, name: String },
+    Project { path: String, name: String, icon: Option<String> },
     /// A folder picker.
     Other,
 }
@@ -1616,7 +1637,7 @@ fn move_choices(id: &str) -> Vec<MoveChoice> {
     host::projects()
         .into_iter()
         .filter(|p| !p.threads.iter().any(|t| t == id))
-        .map(|p| MoveChoice::Project { path: p.path, name: p.name })
+        .map(|p| MoveChoice::Project { path: p.path, name: p.name, icon: p.icon })
         .chain(std::iter::once(MoveChoice::Other))
         .collect()
 }
@@ -1659,13 +1680,26 @@ fn move_menu(moving: &Moving) -> El {
         .flex_col()
         .child(div().px(10.).py(4.).text_xs().text_color("text-faint").child("Move to project"));
     for (ix, choice) in choices.iter().enumerate() {
-        let (label, detail) = match choice {
-            MoveChoice::Project { path, name } => (name.clone(), Some(path.clone())),
-            MoveChoice::Other => ("Other folder…".to_owned(), None),
+        let (label, detail, badge) = match choice {
+            MoveChoice::Project { path, name, icon } => {
+                (name.clone(), Some(path.clone()), project_icon(name, icon.as_deref(), 20.))
+            }
+            MoveChoice::Other => (
+                "Other folder…".to_owned(),
+                None,
+                div()
+                    .size(20.)
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .child(icon("folder-open").size(14.).text_color("text-faint")),
+            ),
         };
         menu = menu.child(
             div()
-                .flex_col()
+                .flex_row()
+                .items_center()
+                .gap(8.)
                 .px(10.)
                 .py(5.)
                 .rounded(6.)
@@ -1674,10 +1708,17 @@ fn move_menu(moving: &Moving) -> El {
                 .hover(|s| s.bg("surface-hover"))
                 .when(ix == moving.cursor, |d| d.bg("selection"))
                 .on_click(action("move-to", ix))
-                .child(div().truncate().child(label))
-                .when_some(detail, |d, path| {
-                    d.child(div().truncate().text_xs().text_color("text-faint").child(path))
-                }),
+                .child(badge)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_col()
+                        .child(div().truncate().child(label))
+                        .when_some(detail, |d, path| {
+                            d.child(div().truncate().text_xs().text_color("text-faint").child(path))
+                        }),
+                ),
         );
     }
     menu
@@ -2058,6 +2099,8 @@ mod tests {
             path: "/p".into(),
             name: "p".into(),
             threads: ids.iter().map(|id| (*id).to_owned()).collect(),
+            icon: None,
+            icon_picked: false,
         };
         let threads = [thread("a", plugin("hal.mini-agent")), thread("d", None)];
         assert!(!project_shown(&project(&["a"]), &threads, &sections));

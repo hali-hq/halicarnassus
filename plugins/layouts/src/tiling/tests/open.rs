@@ -244,6 +244,8 @@ fn a_thread_started_beside_another_goes_in_its_project_not_its_worktree() {
         path: path.into(),
         name: String::new(),
         threads: threads.iter().map(|t| (*t).to_owned()).collect(),
+        icon: None,
+        icon_picked: false,
     };
     // `wt` works in `/repo/.claude/worktrees/wt`, but it's /repo's thread.
     let projects = [project("/other", &["o1"]), project("/repo", &["main", "wt"])];

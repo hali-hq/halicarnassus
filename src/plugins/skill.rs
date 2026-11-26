@@ -624,7 +624,8 @@ that mentions it. The composer writes `@task:T-k3f9`, draws it as a chip (a clic
 it as a chip too, with the label and icon you offer now (a task marked done changes every chip
 for it), and a click runs `open_method` again. Offer them again whenever they change (they're
 dropped when your plugin reloads); no items withdraws them. `folders` limits them to threads
-in those folders (e.g. a repository's checkouts).
+in those folders (e.g. a repository's checkouts). Add `.draggable_mention(kind, token)` to an
+item's row to let users drag that same mention into the composer at its caret.
 
 In `markdown()`, `![](icon:<name>)` draws a built-in icon in the line and a link's title
 (`[a](url "Title")`) shows on hover. `.on_link(action)` on a markdown element sends you the

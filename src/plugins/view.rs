@@ -1568,44 +1568,47 @@ impl PluginView {
         // sidebar row inside the layout's pane): `DropState` picks the one
         // that shows the drop and gets it. GPUI hands the drop to the
         // innermost target, which passes it on.
-        el.can_drop(|value, _, _| value.downcast_ref::<NodeDrag>().is_some())
-            .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<NodeDrag>, _, cx| {
-                let drag = event.drag(cx);
-                let accepts = targets.action_for(drag);
-                // Owned, as `cx` is lent below; only for a target that takes it.
-                let reference =
-                    accepts.and_then(|_| drag.reference().then(|| drag.payload().to_owned()));
-                let view = cx.weak_entity();
-                let mover = Mover { view_id: this.view_id, view, plugin: &this.record.plugin };
-                let check = cx.update_default_global::<DropState, _>(|state, _| {
-                    state.track(mover, accepts, reference, event.bounds, event.event.position)
-                });
-                if check {
-                    cx.defer(DropState::settle);
-                }
-            }))
-            .on_drop(cx.listener(move |this, drag: &NodeDrag, _, cx| {
-                cx.set_global(DraggedNode(None));
-                let Some(owner) = cx.update_default_global::<DropState, _>(|state, _| state.take())
-                else {
-                    return;
-                };
-                let info = t::DropInfo {
-                    action: owner.action,
-                    payload: drag.payload().to_owned(),
-                    edge: owner.edge,
-                };
-                let event = if drag.reference() {
-                    t::UiEvent::ReferenceDropped(info)
-                } else {
-                    t::UiEvent::Dropped(info)
-                };
-                if owner.view_id == this.view_id {
-                    this.fire(event, cx);
-                } else if let Some(view) = owner.view.upgrade() {
-                    view.update(cx, |view, cx| view.fire(event, cx));
-                }
-            }))
+        // GPUI dispatches by payload type. A node may also accept Finder files.
+        el.on_drag_move(cx.listener(move |this, event: &DragMoveEvent<NodeDrag>, _, cx| {
+            let drag = event.drag(cx);
+            let accepts = targets.action_for(drag);
+            // Owned, as `cx` is lent below; only for a target that takes it.
+            let reference =
+                accepts.and_then(|_| drag.reference().then(|| drag.payload().to_owned()));
+            let view = cx.weak_entity();
+            let mover = Mover { view_id: this.view_id, view, plugin: &this.record.plugin };
+            let check = cx.update_default_global::<DropState, _>(|state, _| {
+                state.track(mover, accepts, reference, event.bounds, event.event.position)
+            });
+            if check {
+                cx.defer(DropState::settle);
+            }
+        }))
+        .on_drop(cx.listener(move |this, drag: &NodeDrag, _, cx| {
+            cx.set_global(DraggedNode(None));
+            let Some(owner) = cx.update_default_global::<DropState, _>(|state, _| state.take())
+            else {
+                return;
+            };
+            let action = if drag.reference()
+                && let Some(action) = owner.action.strip_prefix(MENTION_TARGET)
+            {
+                action.to_owned()
+            } else {
+                owner.action
+            };
+            let info = t::DropInfo { action, payload: drag.payload().to_owned(), edge: owner.edge };
+            let event = if drag.reference() {
+                t::UiEvent::ReferenceDropped(info)
+            } else {
+                t::UiEvent::Dropped(info)
+            };
+            if owner.view_id == this.view_id {
+                this.fire(event, cx);
+            } else if let Some(view) = owner.view.upgrade() {
+                view.update(cx, |view, cx| view.fire(event, cx));
+            }
+        }))
     }
 
     /// Frosted glass behind node `id` if the plugin asked for it there
@@ -3188,11 +3191,20 @@ impl NodeDrag {
     fn label(&self) -> SharedString {
         match &self.node.node().tooltip {
             Some(tooltip) => tooltip.clone().into(),
+            None if self.reference()
+                && let Some(tag) = self.payload().strip_prefix("mention:") =>
+            {
+                format!("@{tag}").into()
+            }
             None if self.reference() => "Open".into(),
             None => "Move".into(),
         }
     }
 }
+
+// Private marker added by the SDK's mention_drop_target. Ordinary plugin
+// action names (including "mention:…") keep their existing behavior.
+const MENTION_TARGET: &str = "\0mention:";
 
 /// A node's drop handlers: for its plugin's own drags (`drop`), and for
 /// references (`drop-reference`), each with the axis of the list it's an
@@ -3211,7 +3223,15 @@ impl DropTargets {
     /// so it shouldn't look like it does something.
     fn action_for(&self, drag: &NodeDrag) -> Option<(&str, Option<t::Axis>)> {
         let (handler, axis) = if drag.reference() {
-            self.reference?
+            let target = self.reference?;
+            // Mention references go to opted-in editors. Pane targets accept
+            // references they can open. The SDK marks editor targets.
+            if drag.payload().starts_with("mention:")
+                != self.node.action(target.0).starts_with(MENTION_TARGET)
+            {
+                return None;
+            }
+            target
         } else if drag.plugin == self.plugin {
             self.own?
         } else {
@@ -4023,6 +4043,51 @@ mod tests {
         assert_eq!(target(3).action_for(&drag("layouts", 0)).map(|(a, _)| a), Some("tile-drop:2"));
         // A drag that started on the target node itself (a tab over itself).
         assert!(target(0).action_for(&drag("layouts", 0)).is_none());
+    }
+
+    #[test]
+    fn mention_drags_only_land_on_mention_targets() {
+        use t::EventKind as E;
+        let node_with = |event, action: &str| {
+            node(t::NodeKind::Container, None, vec![t::Handler { event, action: action.into() }])
+        };
+        let tree = Rc::new(
+            Tree::new(vec![
+                node_with(E::DragReference, "mention:bookmark:abc"),
+                node_with(E::DropReference, "\0mention:insert"),
+                node_with(E::DropReference, "open"),
+                node_with(E::DragReference, "file:/readme"),
+                t::Node {
+                    children: vec![0, 1, 2, 3],
+                    ..node(t::NodeKind::Container, None, vec![])
+                },
+            ])
+            .unwrap()
+            .unwrap(),
+        );
+        let at = |ix| NodeAt { tree: tree.clone(), ix };
+        let drag = |ix| NodeDrag {
+            plugin: "bookmarks".into(),
+            node: at(ix),
+            handler: 0,
+            alive: Rc::new(()),
+        };
+        let composer = DropTargets {
+            plugin: "composer".into(),
+            node: at(1),
+            own: None,
+            reference: Some((0, None)),
+        };
+        let pane = DropTargets {
+            plugin: "layouts".into(),
+            node: at(2),
+            own: None,
+            reference: Some((0, None)),
+        };
+        assert_eq!(composer.action_for(&drag(0)).map(|(a, _)| a), Some("\0mention:insert"));
+        assert!(pane.action_for(&drag(0)).is_none());
+        assert!(composer.action_for(&drag(3)).is_none());
+        assert_eq!(pane.action_for(&drag(3)).map(|(a, _)| a), Some("open"));
     }
 
     fn changes(old: &str, new: &str) -> (Vec<usize>, Option<(std::ops::Range<usize>, usize)>) {
