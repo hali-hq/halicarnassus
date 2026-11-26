@@ -132,6 +132,10 @@ pub enum Icon {
     Check,
     X,
     Sparkle,
+    Claude,
+    Codex,
+    Antigravity,
+    Cpu,
     Copy,
     List,
     Bot,
@@ -196,6 +200,10 @@ impl Icon {
             Icon::Globe => "globe",
             Icon::Check => "check",
             Icon::X => "x",
+            Icon::Claude => "claude",
+            Icon::Codex => "codex",
+            Icon::Antigravity => "antigravity",
+            Icon::Cpu => "cpu",
             Icon::Sparkle => "sparkle",
             Icon::Copy => "copy",
             Icon::List => "list",
@@ -264,6 +272,12 @@ impl Icon {
             }
             Icon::Check => r#"<path d="M5 12l5 5L20 7"/>"#,
             Icon::X => r#"<path d="M6 6l12 12M18 6L6 18"/>"#,
+            Icon::Claude => include_str!("../../assets/provider-icons/claude.svg"),
+            Icon::Codex => include_str!("../../assets/provider-icons/codex.svg"),
+            Icon::Antigravity => include_str!("../../assets/provider-icons/antigravity.svg"),
+            Icon::Cpu => {
+                r#"<rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 3v3m6-3v3M9 18v3m6-3v3M3 9h3m-3 6h3m12-6h3m-3 6h3"/>"#
+            }
             Icon::Sparkle => {
                 r#"<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 16l.7 1.8 1.8.7-1.8.7L19 21l-.7-1.8-1.8-.7 1.8-.7z"/>"#
             }
@@ -390,7 +404,7 @@ impl Icon {
         Icon::ALL.iter().copied().find(|i| i.name() == name)
     }
 
-    const ALL: [Icon; 55] = [
+    const ALL: [Icon; 59] = [
         Icon::Plus,
         Icon::ArrowUp,
         Icon::Stop,
@@ -405,6 +419,10 @@ impl Icon {
         Icon::Globe,
         Icon::Check,
         Icon::X,
+        Icon::Claude,
+        Icon::Codex,
+        Icon::Antigravity,
+        Icon::Cpu,
         Icon::Sparkle,
         Icon::Copy,
         Icon::List,

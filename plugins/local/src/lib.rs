@@ -1027,7 +1027,7 @@ impl Plugin for Local {
             .capability("local-network")
             .capability("process")
             .capability("threads")
-            .settings(SETTINGS, NAME, "cpu")
+            .settings(SETTINGS, NAME, models::provider_icon(ID))
             .setting(
                 "enabled",
                 "Use local models",
@@ -1086,7 +1086,13 @@ impl Plugin for Local {
         // it lists, and its model calls come as its own actions.
         Self::subscribe(false);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
-        host::extend(&[settings_subsection(SETTINGS_PROVIDERS, SETTINGS, NAME, "cpu", 2)]);
+        host::extend(&[settings_subsection(
+            SETTINGS_PROVIDERS,
+            SETTINGS,
+            NAME,
+            models::provider_icon(ID),
+            2,
+        )]);
         self.look();
         if let Err(err) = server::find() {
             host::log(&format!("[local] looking for ollama: {err}"));

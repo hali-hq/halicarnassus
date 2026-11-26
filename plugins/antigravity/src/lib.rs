@@ -1061,7 +1061,7 @@ impl Plugin for Antigravity {
             .capability("agent-provider")
             .capability("process")
             // Its section is a tab in Settings › Providers (see `init`).
-            .settings(SETTINGS, NAME, "bot")
+            .settings(SETTINGS, NAME, models::provider_icon(ID))
             .setting(
                 "enabled",
                 "Use Antigravity",
@@ -1086,7 +1086,13 @@ impl Plugin for Antigravity {
         // hears about its own processes whatever it lists.
         interests::subscribe(&[]);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
-        host::extend(&[settings_subsection(SETTINGS_PROVIDERS, SETTINGS, NAME, "bot", 3)]);
+        host::extend(&[settings_subsection(
+            SETTINGS_PROVIDERS,
+            SETTINGS,
+            NAME,
+            models::provider_icon(ID),
+            3,
+        )]);
         self.stop_quota();
         self.enabled = host::kv_get(ENABLED_KEY).is_some_and(|v| v == "on");
         if self.enabled {
