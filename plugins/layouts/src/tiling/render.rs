@@ -645,7 +645,9 @@ impl Tiling {
             } else if sidebar {
                 SIDEBAR_INSET
             } else {
-                10.
+                // As far in as panes put their content (and the tab strip
+                // its first tab's name), so the title lines up with it.
+                16.
             })
             .pr(if sliver { 2. } else { 8. })
             .when(top, |d| d.window_drag())
