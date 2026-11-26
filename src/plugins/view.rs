@@ -1022,7 +1022,14 @@ impl PluginView {
                     // in block layout, so the picture's own aspect ratio sets it:
                     // a square picture in a wide box came out square and was
                     // cropped rather than fitted.
-                    let image = img(std::path::PathBuf::from(path)).object_fit(fit);
+                    let image = if let Some(file) = path.strip_prefix("thumbnail:") {
+                        crate::ui::thumbnail::thumbnail(file)
+                    } else if let Some(file) = path.strip_prefix("scoped-image:") {
+                        crate::ui::thumbnail::scoped_image(file)
+                    } else {
+                        img(std::path::PathBuf::from(path))
+                    }
+                    .object_fit(fit);
                     el = if node.style.iter().any(|s| matches!(s, t::Style::H(_))) {
                         el.relative().child(image.absolute().top_0().left_0().size_full())
                     } else {

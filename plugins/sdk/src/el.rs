@@ -328,6 +328,18 @@ pub fn image(path: impl Into<String>) -> El {
     El::new(NodeKind::Image(path.into()))
 }
 
+/// A file displayed at full resolution while the element is on screen.
+/// Changing the path or removing the element releases its image cache.
+pub fn scoped_image(path: &str) -> El {
+    image(format!("scoped-image:{path}"))
+}
+
+/// A small square center crop of a file's first frame, decoded off the UI
+/// thread. Intended for gallery thumbnails up to 64 points on a 2× display.
+pub fn thumbnail(path: &str) -> El {
+    image(format!("thumbnail:{path}"))
+}
+
 /// A slider at `stop`, as wide as its box allows: the host draws it if
 /// you've registered `prefix` with `host::sliders` (in `init`, e.g.
 /// `host::sliders(&[("idle".into(), 8)])` for stops 0 to 7). Moving it sends
