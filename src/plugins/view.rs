@@ -962,10 +962,10 @@ impl PluginView {
                     }
                 };
                 // GPUI scopes ids by their parents: this one needn't say whose it is.
-                let mut fences = |lang: &str, source: &SharedString| self.fence(lang, source, cx);
                 let image_source = tree.prepared[ix].id.clone().filter(|id| {
                     self.plugin == "hal.conversation" && id.starts_with("transcript-images:")
                 });
+                let mut fences = |lang: &str, source: &SharedString| self.fence(lang, source, cx);
                 let md = markdown::render(
                     "md",
                     doc,
