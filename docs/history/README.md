@@ -3,6 +3,9 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-11-25](2026-11-25.md): Native Mermaid and Vega-Lite diagrams, richer tables; onboarding,
+  Antigravity provider and provider usage allowances; GitHub PRs plugin; sidebar search and
+  archiving; font pickers, focus mode and directional focus rim; wake-freeze recovery.
 - [2026-11-24](2026-11-24.md): Views redraw only on change, declared interests, file events
   over polling, plugin workers, wake freezes; local models and the mini-agent, Usage pane,
   v0.1.0 and Halicarnassium; pane drags, motion, fork from any message.
