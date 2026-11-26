@@ -1,5 +1,7 @@
 //! The project/thread sidebar.
 
+mod scope;
+
 use hal_sdk::{
     interests::{self, Interest, Topic},
     *,
@@ -61,6 +63,7 @@ enum Entry {
 
 #[derive(Default)]
 struct Sidebar {
+    scope: scope::Scope,
     /// The timer set to draw the threads' ages ("5m") again, by token.
     ages_timer: Option<String>,
     /// Thread row under the pointer (shows its buttons).
@@ -135,6 +138,7 @@ impl Plugin for Sidebar {
             .panel("threads", "Threads")
             // New thread and Open folder, for the layout's header.
             .panel("header", "Sidebar header")
+            .command(scope::FOLLOW, "Sidebar: Follow workspace project", None)
             .command("new-thread", "New thread", None)
             .command("open-folder", "Open folder…", Some("cmd-o"))
             .command("archived", "Archived threads", None)
@@ -168,6 +172,7 @@ impl Plugin for Sidebar {
             self.collapsed = collapsed;
         }
         self.limit = parse_limit(host::kv_get(LIMIT_KEY).as_deref());
+        self.scope.load();
         self.expanded = session::load(EXPANDED_KEY).unwrap_or_default();
         // Every thread's title, status, background tasks and place, the
         // projects, the active thread and the archive (`threads`); which
@@ -192,11 +197,27 @@ impl Plugin for Sidebar {
             return self.settings(highlighted_setting(view).as_deref());
         }
         if view.surface == "header" {
-            // A field and two buttons: nothing the list hears about changes
-            // them (they draw again when this plugin handles something).
-            interests::subscribe_view(view.id, &[]);
+            // Only follow mode shows something the layout can change.
+            if self.scope.follow {
+                interests::subscribe_view(view.id, &[Interest::all(Topic::Views)]);
+            } else {
+                interests::subscribe_view(view.id, &[]);
+            }
             let line = prop(view, "line").and_then(|h| h.parse().ok()).unwrap_or(34.);
-            return header_bar(line, !self.filter.is_empty());
+            let project = self.scope.project();
+            let placeholder = project.as_deref().map_or_else(
+                || "Search all projects".to_owned(),
+                |path| {
+                    let name = std::path::Path::new(path).file_name().and_then(|s| s.to_str());
+                    format!("Search {}", name.unwrap_or(path))
+                },
+            );
+            return header_bar(
+                line,
+                !self.filter.is_empty(),
+                placeholder,
+                self.scope.button(view.id, project.as_deref()),
+            );
         }
         // Ages count in minutes, in the list and the archive alike: draw
         // them again once a minute, since nothing else needs to while the
@@ -209,8 +230,16 @@ impl Plugin for Sidebar {
         if let Some(archive) = &self.archive {
             return self.render_archive(archive);
         }
-        let projects = host::projects();
-        let sections = host::extensions(SECTIONS);
+        let project_scope = self.scope.project();
+        let mut projects = host::projects();
+        // A plugin section can span projects. In a scoped list, its threads
+        // appear under their owning project along with the other rows.
+        let sections = if let Some(path) = &project_scope {
+            projects.retain(|project| project.path == *path);
+            Vec::new()
+        } else {
+            host::extensions(SECTIONS)
+        };
         let mut threads = host::threads();
         // A section's plugin lists its own threads.
         threads.retain(|t| !owned_by_section(t, &sections));
@@ -356,11 +385,19 @@ impl Plugin for Sidebar {
             list = list.child(group);
             group_ix += 1;
         }
-        if searching && entries.is_empty() {
-            list = list.child(
-                div().px(8.).py(6.).text_sm().text_color("text-faint").child("No threads match"),
-            );
+        if entries.is_empty() && (searching || project_scope.is_some()) {
+            list =
+                list.child(div().px(8.).py(6.).text_sm().text_color("text-faint").child(
+                    if searching { "No threads match" } else { "No threads in this project" },
+                ));
         }
+        // A chooser whose row disappeared must no longer take the list's keys.
+        self.project_menu.take_if(|menu| {
+            !entries.iter().any(|(e, _)| matches!(e, Entry::Project(p) if *p == menu.path))
+        });
+        self.moving.take_if(|moving| {
+            !entries.iter().any(|(e, _)| matches!(e, Entry::Thread(t) if *t == moving.thread))
+        });
         self.entries = entries;
 
         div()
@@ -368,7 +405,9 @@ impl Plugin for Sidebar {
             .flex_col()
             // In the tiling layout these sit in the pane's header instead
             // (the `header` panel).
-            .when(prop(view, "header").is_none(), |d| d.child(new_buttons()))
+            .when(prop(view, "header").is_none(), |d| {
+                d.child(new_buttons(self.scope.button(view.id, project_scope.as_deref())))
+            })
             .child(list)
             .when(cursor.is_some(), |d| d.child(self.key_hints()))
             .child(
@@ -395,8 +434,14 @@ impl Plugin for Sidebar {
         let action = match event {
             // The thread list's own keys (it has the keyboard, not an input).
             UiEvent::InputKey((state, key)) if state.id.is_empty() => {
-                if view.is_some_and(|v| v.surface != "settings") && self.archive.is_none() {
-                    self.key(&key);
+                if let Some(v) = view.filter(|v| v.surface != "settings")
+                    && let Some(name) = self.keys.as_ref().and_then(|bindings| {
+                        bindings.iter().find(|(_, keys)| keys.contains(&key)).map(|(name, _)| *name)
+                    })
+                    && !self.scope.menu_key(v.id, name)
+                    && self.archive.is_none()
+                {
+                    self.key(name);
                 }
                 return;
             }
@@ -538,6 +583,16 @@ impl Plugin for Sidebar {
         };
         let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
         match name {
+            "scope-menu" => {
+                if let Some(v) = view {
+                    self.sync_keys();
+                    self.scope.toggle_menu(v.id);
+                }
+            }
+            "close-scope" => self.scope.close_menu(),
+            "scope-all" => self.scope.choose(false),
+            "scope-follow" => self.scope.choose(true),
+            scope::FOLLOW => self.scope.choose(!self.scope.follow),
             "sidebar-new-thread" if host::current_layout() == "hal.layouts/tiling" => {
                 host::run_command("hal.layouts/new-thread-pane");
             }
@@ -750,7 +805,7 @@ impl Plugin for Sidebar {
                     step_thread(&id, name == "thread-down");
                 }
             }
-            "project-up" | "project-down" => {
+            "project-up" | "project-down" if self.scope.project().is_none() => {
                 if let Some(id) = host::active_thread() {
                     step_project(&id, name == "project-down");
                 }
@@ -819,7 +874,10 @@ impl Sidebar {
             return false;
         };
         self.archive = None;
-        self.cursor = host::active_thread().map(Entry::Thread);
+        self.cursor = host::active_thread()
+            .map(Entry::Thread)
+            .filter(|active| self.entries.iter().any(|(row, _)| row == active))
+            .or_else(|| self.entries.first().map(|(row, _)| row.clone()));
         self.scroll_to_cursor();
         host::focus_view_itself(view.id);
         true
@@ -839,14 +897,7 @@ impl Sidebar {
     }
 
     /// A key the thread list took (`set_view_keys`).
-    fn key(&mut self, key: &str) {
-        let Some(name) = KEYS
-            .iter()
-            .map(|(name, ..)| *name)
-            .find(|name| self.keys_of(name).iter().any(|k| k == key))
-        else {
-            return;
-        };
+    fn key(&mut self, name: &str) {
         if name == "leave" {
             // View keys come before Esc closing a popup: close ours first.
             if self.menu.take().is_none()
@@ -1918,11 +1969,12 @@ fn small_button(label: &str, color: &str, act: String) -> El {
 }
 
 /// New thread and Open folder, above the list when nothing else shows them.
-fn new_buttons() -> El {
+fn new_buttons(scope: El) -> El {
     div()
         .p(8.)
         .flex_row()
         .gap(6.)
+        .child(scope)
         .child(
             div()
                 .flex_1()
@@ -1971,7 +2023,7 @@ fn new_buttons() -> El {
 /// leaves out its own buttons, and gives this panel the header's height as
 /// `line`; the layout pads the header by as much as the field leaves above
 /// and below it ([`FIELD_H`]), so it's inset evenly.
-fn header_bar(line: f32, filtering: bool) -> El {
+fn header_bar(line: f32, filtering: bool, placeholder: String, scope: El) -> El {
     let button = |name: &str, tip: &str, act: &str| {
         div()
             .flex_row()
@@ -1998,10 +2050,13 @@ fn header_bar(line: f32, filtering: bool) -> El {
         .bg("surface")
         .border_1()
         .border_color("border")
-        .child(icon("search").size(13.).text_color("text-faint"))
-        .child(div().flex_1().min_w_0().child(
-            text_input(FILTER, "Search threads").max_lines(1).intercept(&["escape", "down"]),
-        ))
+        .child(scope)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(text_input(FILTER, placeholder).max_lines(1).intercept(&["escape", "down"])),
+        )
         .when(filtering, |d| {
             d.child(icon_button("x").size(18.).tooltip("Clear (Esc)").on_click("clear-filter"))
         });
