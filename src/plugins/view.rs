@@ -357,13 +357,7 @@ fn is_pressable(node: &t::Node) -> bool {
     node.on.iter().any(|h| {
         matches!(
             h.event,
-            E::Click
-                | E::RightClick
-                | E::CmdClick
-                | E::MiddleClick
-                | E::Drag
-                | E::DragReference
-                | E::DragMention
+            E::Click | E::RightClick | E::CmdClick | E::MiddleClick | E::Drag | E::DragReference
         )
     })
 }
@@ -1360,7 +1354,7 @@ impl PluginView {
                         this.fire(t::UiEvent::Action(format!("{}:{edge}", at.action(h))), cx)
                     }))
                 }
-                t::EventKind::Drag | t::EventKind::DragReference | t::EventKind::DragMention => {
+                t::EventKind::Drag | t::EventKind::DragReference => {
                     if dragging {
                         continue; // one drag source per node
                     }
@@ -1417,12 +1411,11 @@ impl PluginView {
                             ghost
                         })
                 }
-                // A node can accept several drag kinds. Wire its targets together below.
+                // Drops: handled together below, as one node can take both kinds.
                 // A ⌘-click next to a click: part of the click's handler above.
                 // `link` is the markdown's (see `NodeKind::Markdown` above).
                 t::EventKind::Drop
                 | t::EventKind::DropReference
-                | t::EventKind::DropMention
                 | t::EventKind::CmdClick
                 | t::EventKind::Link => el,
             };
@@ -1435,17 +1428,11 @@ impl PluginView {
                 .and_then(|r| r.list_axis(&self.plugin, &node.on[h].action));
             Some((h, axis))
         };
-        let mention = drop_handler(t::EventKind::DropMention);
         let (own, reference) =
             (drop_handler(t::EventKind::Drop), drop_handler(t::EventKind::DropReference));
-        if own.is_some() || reference.is_some() || mention.is_some() {
-            let targets = DropTargets {
-                plugin: self.record.plugin.clone(),
-                node: at(),
-                own,
-                reference,
-                mention,
-            };
+        if own.is_some() || reference.is_some() {
+            let targets =
+                DropTargets { plugin: self.record.plugin.clone(), node: at(), own, reference };
             el = Self::drop_target(el, targets, cx);
         }
         el
@@ -1603,11 +1590,14 @@ impl PluginView {
             else {
                 return;
             };
-            let info = t::DropInfo {
-                action: owner.action,
-                payload: drag.payload().to_owned(),
-                edge: owner.edge,
+            let action = if drag.reference()
+                && let Some(action) = owner.action.strip_prefix(MENTION_TARGET)
+            {
+                action.to_owned()
+            } else {
+                owner.action
             };
+            let info = t::DropInfo { action, payload: drag.payload().to_owned(), edge: owner.edge };
             let event = if drag.reference() {
                 t::UiEvent::ReferenceDropped(info)
             } else {
@@ -2342,10 +2332,8 @@ impl PluginView {
         if dragged_node(cx).is_none()
             || *view_id != self.view_id
             || !node.on.iter().any(|h| {
-                matches!(
-                    h.event,
-                    t::EventKind::Drop | t::EventKind::DropReference | t::EventKind::DropMention
-                ) && h.action == *action
+                matches!(h.event, t::EventKind::Drop | t::EventKind::DropReference)
+                    && h.action == *action
             })
         {
             return None;
@@ -2353,10 +2341,8 @@ impl PluginView {
         if list.is_some() {
             // Over the dragged item itself: it would stay where it is.
             let dragged = node.on.iter().any(|h| {
-                matches!(
-                    h.event,
-                    t::EventKind::Drag | t::EventKind::DragReference | t::EventKind::DragMention
-                ) && is_dragged(&self.plugin, &h.action, cx)
+                matches!(h.event, t::EventKind::Drag | t::EventKind::DragReference)
+                    && is_dragged(&self.plugin, &h.action, cx)
             });
             if dragged {
                 return None;
@@ -3205,8 +3191,10 @@ impl NodeDrag {
     fn label(&self) -> SharedString {
         match &self.node.node().tooltip {
             Some(tooltip) => tooltip.clone().into(),
-            None if self.node.node().on[self.handler].event == t::EventKind::DragMention => {
-                self.payload().to_owned().into()
+            None if self.reference()
+                && let Some(tag) = self.payload().strip_prefix("mention:") =>
+            {
+                format!("@{tag}").into()
             }
             None if self.reference() => "Open".into(),
             None => "Move".into(),
@@ -3214,14 +3202,18 @@ impl NodeDrag {
     }
 }
 
-/// A node's drop handlers for local drags, references and mentions, each
-/// with its list axis when the node belongs to a list.
+// Private marker added by the SDK's mention_drop_target. Ordinary plugin
+// action names (including "mention:…") keep their existing behavior.
+const MENTION_TARGET: &str = "\0mention:";
+
+/// A node's drop handlers: for its plugin's own drags (`drop`), and for
+/// references (`drop-reference`), each with the axis of the list it's an
+/// item of, if it is one (`list-drops`).
 struct DropTargets {
     plugin: SharedString,
     node: NodeAt,
     own: Option<(usize, Option<t::Axis>)>,
     reference: Option<(usize, Option<t::Axis>)>,
-    mention: Option<(usize, Option<t::Axis>)>,
 }
 
 impl DropTargets {
@@ -3230,11 +3222,20 @@ impl DropTargets {
     /// header, a tab over itself): dropping there would leave it where it is,
     /// so it shouldn't look like it does something.
     fn action_for(&self, drag: &NodeDrag) -> Option<(&str, Option<t::Axis>)> {
-        let (handler, axis) = match drag.node.node().on[drag.handler].event {
-            t::EventKind::DragReference => self.reference?,
-            t::EventKind::DragMention => self.mention?,
-            t::EventKind::Drag if drag.plugin == self.plugin => self.own?,
-            _ => return None,
+        let (handler, axis) = if drag.reference() {
+            let target = self.reference?;
+            // Mention references go to opted-in editors. Pane targets accept
+            // references they can open. The SDK marks editor targets.
+            if drag.payload().starts_with("mention:")
+                != self.node.action(target.0).starts_with(MENTION_TARGET)
+            {
+                return None;
+            }
+            target
+        } else if drag.plugin == self.plugin {
+            self.own?
+        } else {
+            return None;
         };
         if drag.plugin == self.plugin && holds_drag(&self.node.tree, self.node.ix, drag) {
             return None;
@@ -4030,7 +4031,6 @@ mod tests {
             node: at(ix),
             own: Some((0, None)),
             reference: None,
-            mention: None,
         };
         let drag = |plugin: &str, ix| NodeDrag {
             plugin: plugin.to_owned().into(),
@@ -4053,8 +4053,8 @@ mod tests {
         };
         let tree = Rc::new(
             Tree::new(vec![
-                node_with(E::DragMention, "bookmark:abc"),
-                node_with(E::DropMention, "insert"),
+                node_with(E::DragReference, "mention:bookmark:abc"),
+                node_with(E::DropReference, "\0mention:insert"),
                 node_with(E::DropReference, "open"),
                 node_with(E::DragReference, "file:/readme"),
                 t::Node {
@@ -4076,17 +4076,15 @@ mod tests {
             plugin: "composer".into(),
             node: at(1),
             own: None,
-            reference: None,
-            mention: Some((0, None)),
+            reference: Some((0, None)),
         };
         let pane = DropTargets {
             plugin: "layouts".into(),
             node: at(2),
             own: None,
             reference: Some((0, None)),
-            mention: None,
         };
-        assert_eq!(composer.action_for(&drag(0)).map(|(a, _)| a), Some("insert"));
+        assert_eq!(composer.action_for(&drag(0)).map(|(a, _)| a), Some("\0mention:insert"));
         assert!(pane.action_for(&drag(0)).is_none());
         assert!(composer.action_for(&drag(3)).is_none());
         assert_eq!(pane.action_for(&drag(3)).map(|(a, _)| a), Some("open"));
