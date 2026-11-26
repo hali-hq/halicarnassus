@@ -948,7 +948,7 @@ mod tests {
     /// The fingerprint of the first table in `markdown`.
     fn fingerprint(markdown: &str) -> u64 {
         let doc = super::super::Document::parse(markdown, false);
-        doc.0
+        doc.blocks
             .iter()
             .find_map(|b| if let Block::Table(t) = b { Some(t.fingerprint) } else { None })
             .unwrap()

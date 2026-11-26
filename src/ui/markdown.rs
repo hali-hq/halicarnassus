@@ -91,6 +91,8 @@ struct Inline {
     links: Vec<Link>,
     /// Icons drawn over `ICON_SPACE`s, by the space's offset in `text`.
     icons: Vec<(usize, Icon)>,
+    /// Gallery index and alt-text range for each local picture in this block.
+    pictures: Vec<(usize, std::ops::Range<usize>)>,
 }
 
 impl Inline {
@@ -106,7 +108,7 @@ impl Inline {
     }
 
     fn is_blank(&self) -> bool {
-        self.text.trim().is_empty()
+        self.text.trim().is_empty() && self.pictures.is_empty()
     }
 
     /// The finished text, shared: made once, not on every frame that draws
@@ -251,7 +253,13 @@ struct TableState {
 }
 
 /// `routed_links`: a plugin handles the links the app doesn't (see `routed`).
+#[cfg(test)]
 fn parse(text: &str, routed_links: bool) -> Vec<Block> {
+    Document::parse(text, routed_links).blocks
+}
+
+fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>) -> Document {
+    let mut gallery = Vec::new();
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut stack = vec![Container::Root(Vec::new())];
@@ -263,6 +271,7 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
     let mut link_stack: Vec<(usize, String, String)> = Vec::new();
     // Inside an inline icon's `![…]`: its alt text isn't drawn.
     let mut in_icon = false;
+    let mut picture_alt = false;
     let chip = |url: &str| app_reference(url).is_some() || (routed_links && routed(url));
 
     // Flush pending inline text as a paragraph (or heading).
@@ -352,6 +361,9 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
                 Tag::Strong => style.bold = true,
                 Tag::Strikethrough => style.strike = true,
                 Tag::Link { dest_url, title, .. } => {
+                    let dest_url = base
+                        .and_then(|base| base.join(&dest_url).ok())
+                        .map_or_else(|| dest_url.into_string(), String::from);
                     let start = inline.as_ref().map_or(0, |i| i.text.len());
                     style.link = true;
                     style.reference = chip(&dest_url);
@@ -374,6 +386,16 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
                         inline.icons.push((inline.text.len(), icon));
                         inline.push(ICON_SPACE, style);
                         in_icon = true;
+                    } else if let Some(path) = base
+                        .and_then(|base| base.join(&dest_url).ok())
+                        .and_then(|url| url.to_file_path().ok())
+                        .and_then(|path| path.into_os_string().into_string().ok())
+                    {
+                        let inline = inline.get_or_insert_default();
+                        let at = inline.text.len();
+                        inline.pictures.push((gallery.len(), at..at));
+                        picture_alt = true;
+                        gallery.push(path);
                     }
                 }
                 _ => {}
@@ -435,6 +457,13 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
                     if let Some(t) = table.take() {
                         let t = Table::new(t.header, t.rows, t.written, t.source);
                         stack.last_mut().unwrap().blocks().push(Block::Table(Rc::new(t)));
+                    }
+                }
+                TagEnd::Image if std::mem::take(&mut picture_alt) => {
+                    if let Some(inline) = inline.as_mut()
+                        && let Some((_, range)) = inline.pictures.last_mut()
+                    {
+                        range.end = inline.text.len();
                     }
                 }
                 TagEnd::Emphasis => style.italic = false,
@@ -501,10 +530,11 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
         let block = Block::Code { lang, text: text.into(), closed: false };
         stack.last_mut().unwrap().blocks().push(block);
     }
-    match stack.pop() {
+    let blocks = match stack.pop() {
         Some(Container::Root(blocks)) => blocks,
         _ => Vec::new(),
-    }
+    };
+    Document { blocks, gallery: gallery.into() }
 }
 
 /// Whether a fenced code block's source (fences included) has its closing
@@ -547,6 +577,7 @@ struct Ctx<'a> {
     id: SharedString,
     counter: usize,
     sel: &'a mut SelCtx,
+    gallery: Rc<[String]>,
     on_link: Option<LinkHandler>,
     image_source: Option<SharedString>,
     fences: Option<FenceHandler<'a>>,
@@ -562,14 +593,23 @@ impl Ctx<'_> {
 }
 
 /// Markdown text, parsed: draw it with `render` as often as it's shown.
-pub struct Document(Vec<Block>);
+pub struct Document {
+    blocks: Vec<Block>,
+    gallery: Rc<[String]>,
+}
 
 impl Document {
     /// With `routed_links`, the links the app doesn't open itself (see
     /// `routed`) are drawn as chips for an `on_link` handler: pass whether
     /// `render` will get one.
     pub fn parse(text: &str, routed_links: bool) -> Self {
-        Document(parse(text, routed_links))
+        Self::for_file(text, routed_links, None)
+    }
+
+    /// Markdown in a file pane resolves local destinations from its document.
+    pub fn for_file(text: &str, routed_links: bool, path: Option<&str>) -> Self {
+        let base = path.and_then(|p| url::Url::from_file_path(p).ok());
+        parse_document(text, routed_links, base.as_ref())
     }
 }
 
@@ -588,8 +628,17 @@ pub fn render<'a>(
     fences: Option<FenceHandler<'a>>,
     window: &'a Window,
 ) -> AnyElement {
-    let blocks = &doc.0;
-    let mut ctx = Ctx { id: id.into(), counter: 0, sel, on_link, image_source, fences, window };
+    let blocks = &doc.blocks;
+    let mut ctx = Ctx {
+        id: id.into(),
+        counter: 0,
+        sel,
+        gallery: doc.gallery.clone(),
+        on_link,
+        image_source,
+        fences,
+        window,
+    };
     div()
         .flex()
         .flex_col()
@@ -686,8 +735,25 @@ fn local_file_link(url: &str) -> Option<Cow<'_, str>> {
     if !url.get(..7)?.eq_ignore_ascii_case("file://") {
         return None;
     }
-    let path = url::Url::parse(url).ok()?.to_file_path().ok()?;
-    Some(Cow::Owned(path.into_os_string().into_string().ok()?))
+    let url = url::Url::parse(url).ok()?;
+    let path = url.to_file_path().ok()?;
+    let markdown = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"));
+    let mut path = path.into_os_string().into_string().ok()?;
+    if markdown
+        && let Some(fragment) = url.fragment()
+        && let Some(line) = fragment
+            .strip_prefix('L')
+            .and_then(|s| s.split('-').next())
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n > 0)
+    {
+        path.push(':');
+        path.push_str(&line.to_string());
+    }
+    Some(Cow::Owned(path))
 }
 
 /// A link the app opens without help: one of its references, or a web page.
@@ -754,7 +820,29 @@ fn render_inline_with(
     adjust: &dyn Fn(&mut Font),
 ) -> AnyElement {
     let runs = text_runs(inline, color, adjust);
-    render_runs(inline, ctx, color, runs)
+    if inline.pictures.is_empty() {
+        return render_runs(inline, ctx, color, runs);
+    }
+    let mut column = div().flex().flex_col().gap_2().w_full();
+    let standalone = matches!(inline.pictures.as_slice(), [(_, alt)] if alt.start == 0 && alt.end == inline.text.len());
+    if !standalone {
+        column = column.child(render_runs(inline, ctx, color, runs));
+    }
+    for (index, alt) in &inline.pictures {
+        let index = *index;
+        let gallery = ctx.gallery.clone();
+        let path = &gallery[index];
+        let label = inline.text.get(alt.clone()).filter(|s| !s.is_empty()).unwrap_or(path);
+        let fallback = SharedString::from(label.to_owned());
+        let image = crate::ui::thumbnail::scoped_image(path)
+            .size_full()
+            .with_fallback(move || div().child(fallback.clone()).into_any_element());
+        column =
+            column.child(div().id(ctx.next_id()).w_full().cursor_pointer().child(image).on_click(
+                move |_, _, cx| crate::plugins::registry::open_image_gallery(&gallery, index, cx),
+            ));
+    }
+    column.into_any_element()
 }
 
 /// How `inline` is drawn, run by run: what drawing it lays out, and what
@@ -991,9 +1079,24 @@ mod tests {
     }
 
     #[test]
+    fn file_document_resolves_images_and_links_relative_to_its_folder() {
+        let text = "![one][img]\n\n`![code](ignored.png)` [notes](../notes.md#L3)\n\n![](../b.png) ![remote](https://example.org/img.png)\n\n[img]: img/a%20b.png";
+        let doc = Document::for_file(text, false, Some("/tmp/report/README.md"));
+        assert_eq!(doc.gallery.as_ref(), ["/tmp/report/img/a b.png", "/tmp/b.png"]);
+        let Block::Paragraph(first) = &doc.blocks[0] else { panic!() };
+        assert_eq!(first.pictures, [(0, 0..3)]);
+        let Block::Paragraph(links) = &doc.blocks[1] else { panic!() };
+        assert_eq!(links.links[0].url, "file:///tmp/notes.md#L3");
+        let Block::Paragraph(last) = &doc.blocks[2] else { panic!() };
+        assert_eq!(last.pictures, [(1, 0..0)]);
+        assert!(Document::parse(text, false).gallery.is_empty());
+    }
+
+    #[test]
     fn local_file_urls_resolve_before_routing() {
         for (url, path) in [
             ("file:///tmp/compare-dark.png", "/tmp/compare-dark.png"),
+            ("file:///tmp/my%20notes.md#L42-L48", "/tmp/my notes.md:42"),
             ("file://localhost/tmp/a%20b%23c.rs#L143-L185", "/tmp/a b#c.rs"),
             ("/tmp/a%20b#c.rs", "/tmp/a%20b#c.rs"),
         ] {

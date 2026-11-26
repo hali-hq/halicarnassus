@@ -23,6 +23,8 @@
 //! `file-view` actions; they're declared here as keys, so the user can
 //! rebind them in Settings, and handed to the host with `file-view-keys`.
 
+mod preview;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use hal_sdk::{
@@ -99,6 +101,8 @@ struct PaneUi {
     /// The file path this pane showed last; switching to a different file
     /// resets its bars.
     path: String,
+    source: bool,
+    pending_line: Option<u64>,
     goto_open: bool,
     goto_focus: bool,
     find_open: bool,
@@ -113,6 +117,7 @@ struct PaneUi {
 
 #[derive(Default)]
 struct Viewer {
+    previews: preview::Previews,
     /// Open files: absolute path → handle.
     files: BTreeMap<String, u32>,
     /// Opening a file failed (not a permission problem), by path.
@@ -177,9 +182,18 @@ impl Plugin for Viewer {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
-        let Some(path) = Ref::of(view).and_then(|r| r.id_of(Ref::FILE).map(str::to_owned)) else {
+        let Some(reference) = Ref::of(view).and_then(|r| r.id_of(Ref::FILE).map(str::to_owned))
+        else {
             return notice("No file to show.", None);
         };
+        let (path, line) = markdown_location(&reference);
+        // A literal filename such as "notes.md:2" still opens from Files.
+        let (path, line) = if line.is_some() && self.handle(&reference).is_some() {
+            (reference.as_str(), None)
+        } else {
+            (path, line)
+        };
+        let path = path.to_owned();
         self.panes.learn(view.id);
         self.views.insert(view.id, path.clone());
         if !self.keys_sent {
@@ -195,11 +209,23 @@ impl Plugin for Viewer {
         let key = self.panes.key(view.id);
         let (goto, find, case_sensitive) = {
             let pane = self.panes.get_or_default(view.id);
-            if pane.path != path {
+            if pane.path != reference {
                 let cs = pane.case_sensitive;
-                *pane = PaneUi { path: path.clone(), case_sensitive: cs, ..PaneUi::default() };
+                *pane = PaneUi {
+                    path: reference.clone(),
+                    source: line.is_some(),
+                    pending_line: line,
+                    case_sensitive: cs,
+                    ..PaneUi::default()
+                };
                 host::set_input_text(&input_id(FIND, &key), "");
                 host::set_input_text(&input_id(GOTO, &key), "");
+            }
+            if let (Some(line), Some(handle), Some(info)) = (pane.pending_line, handle, &info)
+                && (info.done || info.lines >= line)
+            {
+                host::file_view_scroll(handle, line - 1);
+                pane.pending_line = None;
             }
             let goto = pane.goto_open && text_file;
             if goto && std::mem::take(&mut pane.goto_focus) {
@@ -219,7 +245,15 @@ impl Plugin for Viewer {
         if found.as_ref().is_some_and(|f| !f.done) || jumping {
             self.arm_poll();
         }
-        let error = self.errors.get(&path).cloned();
+        let available = preview::is_markdown(&path)
+            && info.as_ref().is_some_and(|i| !i.binary && i.size <= u64::from(preview::MAX_BYTES));
+        let preview = available && self.panes.get(view.id).is_some_and(|p| !p.source);
+        let body = match handle {
+            Some(h) if preview => self.previews.render(view.id, h, &path),
+            _ => {
+                self.body(&path, handle, info.as_ref(), self.errors.get(&path).map(String::as_str))
+            }
+        };
         div()
             .size_full()
             .flex_col()
@@ -231,10 +265,11 @@ impl Plugin for Viewer {
                 handle.and_then(host::file_view_language),
                 self.language_menu(view.id, &key),
                 self.wrap,
+                available.then_some(preview),
             ))
             .when(goto, |d| d.child(goto_bar(&key)))
             .when(find, |d| d.child(find_bar(view.id, &key, found.as_ref(), case_sensitive)))
-            .child(self.body(&path, handle, info.as_ref(), error.as_deref()))
+            .child(body)
     }
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
@@ -248,9 +283,18 @@ impl Plugin for Viewer {
             // Maybe the user answered the "read files" question: try again.
             HostEvent::PluginsChanged => self.waiting = false,
             HostEvent::KeybindingsChanged => self.send_keys(),
-            // A file grew or was replaced: the host draws our views again,
-            // with the header's size and line count.
-            HostEvent::FileChanged(_) => {}
+            // Invalidate rendered Markdown even when an in-place edit kept its size.
+            HostEvent::PathChanged(path) => {
+                if let Some(handle) = self.files.get(&path) {
+                    self.previews.forget(*handle);
+                }
+            }
+            HostEvent::WorkerMessage((name, message)) if name == "markdown" => {
+                self.previews.received(&message)
+            }
+            HostEvent::WorkerError((name, error)) if name == "markdown" => {
+                self.previews.failed(&error)
+            }
             _ => {}
         }
         self.publish();
@@ -345,9 +389,19 @@ impl Viewer {
         }
         let path = target.and_then(|id| self.path_of(id));
         match (name, target, path) {
+            ("toggle-markdown", Some(id), Some(_)) => {
+                let pane = self.panes.get_or_default(id);
+                pane.source = !pane.source;
+                pane.goto_open = false;
+                pane.lang_menu = None;
+                if pane.find_open {
+                    self.close_find(id);
+                }
+            }
             ("go-to-line", Some(id), Some(_)) => {
                 let key = self.panes.key(id);
                 let pane = self.panes.get_or_default(id);
+                pane.source = true;
                 if pane.goto_open {
                     host::focus_input(&input_id(GOTO, &key));
                 } else {
@@ -359,6 +413,7 @@ impl Viewer {
             ("find", Some(id), Some(_)) => {
                 let key = self.panes.key(id);
                 let pane = self.panes.get_or_default(id);
+                pane.source = true;
                 if pane.find_open {
                     host::focus_input(&input_id(FIND, &key));
                 } else {
@@ -369,6 +424,7 @@ impl Viewer {
             ("language", Some(id), Some(_)) => {
                 let key = self.panes.key(id);
                 let pane = self.panes.get_or_default(id);
+                pane.source = true;
                 if pane.lang_menu.is_some() {
                     pane.lang_menu = None;
                 } else {
@@ -455,7 +511,8 @@ impl Viewer {
             return Some(path.clone());
         }
         let view = host::views().into_iter().find(|v| v.id == id && v.plugin == ID)?;
-        let path = Ref::parse(&view.reference)?.id_of(Ref::FILE)?.to_owned();
+        let r = Ref::parse(&view.reference)?;
+        let path = markdown_location(r.id_of(Ref::FILE)?).0.to_owned();
         self.views.insert(id, path.clone());
         Some(path)
     }
@@ -785,11 +842,22 @@ impl Viewer {
             .map(|v| v.reference)
             .chain(host::offscreen())
             .filter_map(|r| Some(Ref::parse(&r)?.id_of(Ref::FILE)?.to_owned()))
+            .flat_map(|path| {
+                let (base, line) = markdown_location(&path);
+                let base = line.map(|_| base.to_owned());
+                std::iter::once(path).chain(base)
+            })
             .collect();
         let before = self.files.len();
         self.files.retain(|path, handle| {
             let keep = shown.contains(path);
             if !keep {
+                self.previews.forget(*handle);
+                if preview::is_markdown(path)
+                    && let Err(error) = host::watch(path, false)
+                {
+                    host::log(&error);
+                }
                 host::file_close(*handle);
             }
             keep
@@ -837,6 +905,7 @@ fn header(
     language: Option<String>,
     menu: Option<El>,
     wrap: bool,
+    preview: Option<bool>,
 ) -> El {
     let status = match info {
         Some(info) if !info.done => {
@@ -872,7 +941,19 @@ fn header(
                 .tooltip(path.to_owned()),
         )
         .child(div().flex_none().child(status))
-        .when(text_file, |d| {
+        .when_some(preview, |d, active| {
+            d.child(
+                div()
+                    .flex_none()
+                    .px(6.)
+                    .py(2.)
+                    .rounded(4.)
+                    .hover(|s| s.bg("surface-hover").text_color("text"))
+                    .on_click(format!("toggle-markdown:{view}"))
+                    .child(if active { "Source" } else { "Preview" }),
+            )
+        })
+        .when(text_file && preview != Some(true), |d| {
             d.child(
                 div()
                     .flex_none()
@@ -1115,11 +1196,36 @@ fn group(n: u64) -> String {
     out
 }
 
-export_plugin!(Viewer);
+fn line_fragment(fragment: &str) -> Option<u64> {
+    let first = fragment.split_once('-').map_or(fragment, |(start, _)| start);
+    first.strip_prefix('L')?.parse().ok().filter(|&n| n > 0)
+}
+
+fn markdown_location(reference: &str) -> (&str, Option<u64>) {
+    let suffix = reference
+        .rsplit_once(':')
+        .and_then(|(p, s)| Some((p, s.parse::<u64>().ok()?)))
+        .or_else(|| reference.rsplit_once('#').and_then(|(p, s)| Some((p, line_fragment(s)?))));
+    match suffix {
+        Some((path, line)) if line > 0 && preview::is_markdown(path) => (path, Some(line)),
+        _ => (reference, None),
+    }
+}
+
+export_plugin!(Viewer, worker: preview::Reader);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_source_locations() {
+        assert_eq!(markdown_location("/tmp/notes.MD:20"), ("/tmp/notes.MD", Some(20)));
+        assert_eq!(markdown_location("/tmp/a.markdown#L4-L7"), ("/tmp/a.markdown", Some(4)));
+        for path in ["/tmp/a.md", "/tmp/a.md:0", "/tmp/a.md#heading", "/tmp/a.rs:3"] {
+            assert_eq!(markdown_location(path), (path, None));
+        }
+    }
 
     #[test]
     fn parses_line_numbers() {

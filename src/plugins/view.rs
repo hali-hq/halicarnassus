@@ -261,7 +261,12 @@ enum Content {
 impl Tree {
     /// `Ok(None)` for no nodes; an error for nodes that aren't a tree (see
     /// `check_tree`).
+    #[cfg(test)]
     fn new(nodes: Vec<t::Node>) -> Result<Option<Self>, String> {
+        Self::for_reference(nodes, "")
+    }
+
+    fn for_reference(nodes: Vec<t::Node>, reference: &str) -> Result<Option<Self>, String> {
         if nodes.is_empty() {
             return Ok(None);
         }
@@ -274,7 +279,11 @@ impl Tree {
                     t::NodeKind::Text(spec) => Content::Text(spec.content.clone().into()),
                     t::NodeKind::Markdown(source) => {
                         let routed = handler_of(node, t::EventKind::Link).is_some();
-                        Content::Markdown(markdown::Document::parse(source, routed))
+                        Content::Markdown(markdown::Document::for_file(
+                            source,
+                            routed,
+                            reference.strip_prefix("file:"),
+                        ))
                     }
                     _ => Content::Nothing,
                 },
@@ -731,7 +740,7 @@ impl PluginView {
         if same {
             return rebuilt;
         }
-        match Tree::new(nodes) {
+        match Tree::for_reference(nodes, &self.reference) {
             Ok(Some(tree)) => {
                 self.tree = Some(Rc::new(tree));
                 self.error = None;
@@ -2488,7 +2497,7 @@ impl PluginView {
                 });
                 match result {
                     Ok(nodes) => {
-                        let tree = match Tree::new(nodes) {
+                        let tree = match Tree::for_reference(nodes, &self.reference) {
                             Ok(Some(tree)) => Rc::new(tree),
                             Ok(None) => return div().into_any_element(),
                             Err(why) => {
