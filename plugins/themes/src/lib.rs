@@ -111,17 +111,33 @@ impl Slot {
 const APP_ICONS: [(&str, &str); 3] =
     [("original", "Original"), ("pale-blue", "Pale blue"), ("blueprint", "Blueprint")];
 
-/// How see-through the window is, for any theme: (name, the background's
-/// opacity). Above "Off" the desktop shows through the panes, blurred.
-const SEE_THROUGH: [(&str, u8); 5] =
-    [("Off", 0xff), ("Frosted", 0xe0), ("Smoky", 0xbe), ("Clear", 0x96), ("Crystal", 0x6c)];
-/// Glass is always see-through: "Off" means this level for it.
-const GLASS_SEE_THROUGH: usize = 2;
-/// New installs start on Frosted.
-const SEE_THROUGH_DEFAULT: usize = 1;
-/// How strongly what shows through is blurred (and ⌘P's glass): (name, radius).
-const BLUR: [(&str, f32); 4] = [("Off", 0.), ("Soft", 12.), ("Medium", 30.), ("Strong", 60.)];
-const BLUR_DEFAULT: usize = 3;
+// The former segmented controls stored indexes. These stops also keep the
+// palette's "more"/"less" commands useful for larger adjustments.
+const TRANSPARENCY_PRESETS: [u8; 5] = [0, 12, 25, 41, 58];
+const BLUR_PRESETS: &[u8] = &[0, 12, 30, 60];
+const TRANSPARENCY_KEY: &str = "transparency-percent";
+const BLUR_RADIUS_KEY: &str = "blur-radius";
+const SLIDER_MAX: u8 = 100;
+
+fn saved_slider(key: &str, old_key: &str, presets: &[u8], default: u8) -> u8 {
+    if let Some(value) = host::kv_get(key).and_then(|s| s.parse::<u8>().ok()) {
+        return value.min(SLIDER_MAX);
+    }
+    let value = host::kv_get(old_key)
+        .and_then(|s| s.parse::<usize>().ok())
+        .and_then(|index| presets.get(index).copied())
+        .unwrap_or(default);
+    host::kv_set(key, Some(&value.to_string()));
+    value
+}
+
+fn next_preset(current: u8, presets: &[u8], increase: bool) -> u8 {
+    if increase {
+        presets.iter().copied().find(|&value| value > current).unwrap_or(SLIDER_MAX)
+    } else {
+        presets.iter().rev().copied().find(|&value| value < current).unwrap_or(0)
+    }
+}
 /// What moves (`host::set_motion`): (name, the command's, windows, panes).
 /// Windows fade and settle in and out as they open and close (⌘K, the
 /// mini-agent, Settings); panes glide to make room as one is dragged.
@@ -294,9 +310,9 @@ fn find(id: &str) -> Option<&'static Theme> {
 #[derive(Default)]
 struct Themes {
     current: String,
-    /// Indexes into `SEE_THROUGH`, `BLUR` and `MOTION`.
-    see_through: usize,
-    blur: usize,
+    /// Transparency in percent and blur radius in points.
+    see_through: u8,
+    blur: u8,
     motion: usize,
     /// The families picked ("" for the app's own).
     ui_font: String,
@@ -333,14 +349,10 @@ impl Themes {
     fn apply(&mut self, id: &str) {
         let Some(theme) = find(id) else { return };
         self.current = theme.id.to_owned();
-        let mut level = self.see_through.min(SEE_THROUGH.len() - 1);
-        if theme.id == "glass" && level == 0 {
-            level = GLASS_SEE_THROUGH;
-        }
-        let alpha = SEE_THROUGH[level].1 as u32;
+        let alpha = (u32::from(100 - self.see_through) * 255 + 50) / 100;
         let mut tokens: Vec<(String, u32)> =
             theme.tokens.iter().map(|&(t, rgba)| (t.to_owned(), rgba)).collect();
-        if level > 0 {
+        if self.see_through > 0 || theme.id == "glass" {
             // The panes go see-through: the background at the level's opacity,
             // the sidebar a lighter tint over it (it's drawn on top). Glass's
             // sidebar is a tint already.
@@ -368,17 +380,17 @@ impl Themes {
         host::set_theme(&tokens);
     }
 
-    fn set_see_through(&mut self, level: usize) {
-        self.see_through = level.min(SEE_THROUGH.len() - 1);
-        host::kv_set(SEE_THROUGH_KEY, Some(&self.see_through.to_string()));
+    fn set_see_through(&mut self, level: u8) {
+        self.see_through = level.min(SLIDER_MAX);
+        host::kv_set(TRANSPARENCY_KEY, Some(&self.see_through.to_string()));
         let current = self.current.clone();
         self.apply(&current);
     }
 
-    fn set_blur(&mut self, level: usize) {
-        self.blur = level.min(BLUR.len() - 1);
-        host::kv_set(BLUR_KEY, Some(&self.blur.to_string()));
-        host::set_blur(BLUR[self.blur].1);
+    fn set_blur(&mut self, level: u8) {
+        self.blur = level.min(SLIDER_MAX);
+        host::kv_set(BLUR_RADIUS_KEY, Some(&self.blur.to_string()));
+        host::set_blur(f32::from(self.blur));
     }
 
     fn set_motion(&mut self, level: usize) {
@@ -551,6 +563,16 @@ impl Themes {
                 .child(icon(&format!("halicarnassus-{name}")).size(56.))
                 .child(text(*label).text_xs().text_color(if on { "text" } else { "text-muted" }))
         }))
+    }
+
+    fn slider_row(label: &str, prefix: &str, value: u8, unit: &str) -> El {
+        div()
+            .flex_row()
+            .items_center()
+            .gap(10.)
+            .child(div().w(84.).child(text(label.to_owned()).text_xs().text_color("text-muted")))
+            .child(div().flex_1().min_w_0().max_w(240.).child(slider(prefix, u32::from(value))))
+            .child(text(format!("{value}{unit}")).w(48.).text_xs().text_color("text-muted"))
     }
 
     /// A row of buttons, one per level, the current one raised.
@@ -731,9 +753,16 @@ impl Plugin for Themes {
         let saved = |key: &str, len: usize| {
             host::kv_get(key).and_then(|s| s.parse().ok()).filter(|l: &usize| *l < len)
         };
-        self.see_through = saved(SEE_THROUGH_KEY, SEE_THROUGH.len()).unwrap_or(SEE_THROUGH_DEFAULT);
-        self.blur = saved(BLUR_KEY, BLUR.len()).unwrap_or(BLUR_DEFAULT);
-        host::set_blur(BLUR[self.blur].1);
+        host::sliders(&[(SEE_THROUGH_KEY.into(), 101), (BLUR_KEY.into(), 101)]);
+        // Glass used the Smoky preset when the old See-through control was Off.
+        let mut legacy_transparency = TRANSPARENCY_PRESETS;
+        if host::kv_get(THEME_KEY).as_deref() == Some("glass") {
+            legacy_transparency[0] = legacy_transparency[2];
+        }
+        self.see_through =
+            saved_slider(TRANSPARENCY_KEY, SEE_THROUGH_KEY, &legacy_transparency, 12);
+        self.blur = saved_slider(BLUR_RADIUS_KEY, BLUR_KEY, BLUR_PRESETS, 60);
+        host::set_blur(f32::from(self.blur));
         self.motion = saved(MOTION_KEY, MOTION.len()).unwrap_or(MOTION_DEFAULT);
         apply_motion(self.motion);
         // A saved name this build doesn't offer is the app's own.
@@ -766,13 +795,8 @@ impl Plugin for Themes {
             .child(self.font_picker("Interface", Slot::Ui))
             .child(self.font_picker("Code and terminal", Slot::Mono))
             .child(div().pt(8.).child(settings_heading("Appearance", matches!(hl, Some("see-through" | "blur")))))
-            .child(Self::levels(
-                "See-through",
-                &SEE_THROUGH.map(|(name, _)| name),
-                if self.current == "glass" && self.see_through == 0 { GLASS_SEE_THROUGH } else { self.see_through },
-                "see-through",
-            ))
-            .child(Self::levels("Blur", &BLUR.map(|(name, _)| name), self.blur, "blur"))
+            .child(Self::slider_row("See-through", SEE_THROUGH_KEY, self.see_through, "%"))
+            .child(Self::slider_row("Blur", BLUR_KEY, self.blur, " pt"))
             .child(div().pt(8.).child(settings_heading("Motion", hl == Some("motion"))))
             .child(Self::levels("Motion", &MOTION.map(|(name, ..)| name), self.motion, "motion"))
             .child(div().pt(8.).child(settings_heading("App icon", hl == Some("app-icon"))))
@@ -792,12 +816,18 @@ impl Plugin for Themes {
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         match event {
-            UiEvent::Command(id) if id == "clearer" => self.set_see_through(self.see_through + 1),
-            UiEvent::Command(id) if id == "frostier" => {
-                self.set_see_through(self.see_through.saturating_sub(1))
+            UiEvent::Command(id) if id == "clearer" => {
+                self.set_see_through(next_preset(self.see_through, &TRANSPARENCY_PRESETS, true))
             }
-            UiEvent::Command(id) if id == "more-blur" => self.set_blur(self.blur + 1),
-            UiEvent::Command(id) if id == "less-blur" => self.set_blur(self.blur.saturating_sub(1)),
+            UiEvent::Command(id) if id == "frostier" => {
+                self.set_see_through(next_preset(self.see_through, &TRANSPARENCY_PRESETS, false))
+            }
+            UiEvent::Command(id) if id == "more-blur" => {
+                self.set_blur(next_preset(self.blur, BLUR_PRESETS, true))
+            }
+            UiEvent::Command(id) if id == "less-blur" => {
+                self.set_blur(next_preset(self.blur, BLUR_PRESETS, false))
+            }
             UiEvent::Command(id) if id == "settings" => open_settings(Some("hal.themes/themes")),
             UiEvent::Command(id) if id.starts_with("size-") => {
                 let Some((slot, step)) = id.trim_start_matches("size-").split_once('-') else {
