@@ -355,12 +355,12 @@ impl Limits {
     /// Whether the calling thread may make, change or start runs of `s`.
     fn allow(&self, s: &Schedule) -> Result<(), String> {
         let Some(mode) = self.mode else { return Ok(()) };
-        if self.deny.iter().any(|r| denies_thread_new(r)) {
-            return Err(
-                "This thread may not start threads (its rules deny `hal thread new`), so it \
-                        can't start scheduled runs either. The user can, in the Schedules pane."
-                    .into(),
-            );
+        // Denied, or only with the user's say: either way, not unattended.
+        if self.deny.iter().chain(&self.ask).any(|r| covers_thread_new(r)) {
+            return Err("This thread may not start threads unasked (its rules deny or ask for \
+                        `hal thread new`), so it can't start scheduled runs either. The user \
+                        can, in the Schedules pane."
+                .into());
         }
         if s.mode.looseness() > mode.looseness() {
             return Err(format!(
@@ -391,19 +391,45 @@ impl Limits {
     }
 }
 
-/// Whether a deny rule covers `hal thread new`: `hal`, `hal(*)`,
-/// `hal(thread)`, `hal(thread new)`, `hal(thread new:*)`.
-fn denies_thread_new(rule: &str) -> bool {
+/// Whether a permission rule covers `hal thread new`, in the grammar the
+/// host reads `hal` rules in (`src/plugins/hal_rules.rs`): `hal` or
+/// `mcp__hal__hal` alone (every command), `hal(<words>)` or
+/// `mcp__hal__hal(<words>)` (commands starting with those words), and
+/// `Bash(hal <words>…)` with `hal` or the CLI's path. A `*` after a word lets
+/// it go on (`hal(thread n*)`). Where the host would read a rule more
+/// narrowly (a `Bash` rule without a wildcard is the exact command), this
+/// still counts it: refusing too much is safe here, too little isn't.
+fn covers_thread_new(rule: &str) -> bool {
     let rule = rule.trim();
-    if rule == "hal" {
-        return true;
-    }
-    let Some(inner) = rule.strip_prefix("hal(").and_then(|r| r.strip_suffix(')')) else {
+    let words = if rule == "hal" || rule == "mcp__hal__hal" {
+        ""
+    } else if let Some(inner) = ["hal(", "mcp__hal__hal("]
+        .iter()
+        .find_map(|tool| rule.strip_prefix(tool))
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        inner
+    } else if let Some(inner) = rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')) {
+        // The program first: `hal`, or the CLI by its path.
+        let (program, rest) = inner.trim().split_once(' ').unwrap_or((inner.trim(), ""));
+        let program = program.trim_end_matches(":*").trim_end_matches('*');
+        if program != "hal" && !program.ends_with("/hal") {
+            return false;
+        }
+        rest
+    } else {
         return false;
     };
-    let inner = inner.trim_end_matches('*').trim_end_matches(':').trim();
-    let words: Vec<&str> = inner.split_whitespace().collect();
-    words.len() <= 2 && words.iter().zip(["thread", "new"]).all(|(a, b)| *a == b)
+    // `:*` and a lone `*` at the end: anything after the words.
+    let words = words.trim().trim_end_matches(":*").trim();
+    let words: Vec<&str> = words.split_whitespace().filter(|w| *w != "*").collect();
+    if words.len() > 2 {
+        return false;
+    }
+    words.iter().zip(["thread", "new"]).all(|(rule_word, word)| match rule_word.strip_suffix('*') {
+        Some(start) => word.starts_with(start),
+        None => *rule_word == word,
+    })
 }
 
 fn add_missing(list: &mut Vec<String>, more: Vec<String>) {
@@ -557,12 +583,45 @@ mod tests {
 
     #[test]
     fn knows_rules_that_bar_new_threads() {
-        for rule in ["hal", "hal(*)", "hal(thread)", "hal(thread new)", "hal(thread new:*)"] {
-            assert!(denies_thread_new(rule), "{rule}");
+        for rule in [
+            "hal",
+            "hal(*)",
+            "hal(thread)",
+            "hal(thread new)",
+            "hal(thread new:*)",
+            "hal(thread n*)",
+            "hal(th*)",
+            "mcp__hal__hal",
+            "mcp__hal__hal(thread new)",
+            "Bash(hal thread new:*)",
+            "Bash(hal thread new)",
+            "Bash(hal:*)",
+            "Bash(hal *)",
+            "Bash(/Applications/Halicarnassium.app/Contents/MacOS/hal thread new:*)",
+        ] {
+            assert!(covers_thread_new(rule), "{rule}");
         }
-        for rule in ["hal(thread send)", "hal(call)", "Bash(hal:*)", "halt", "hal(threads)"] {
-            assert!(!denies_thread_new(rule), "{rule}");
+        for rule in [
+            "hal(thread send)",
+            "hal(call)",
+            "halt",
+            "hal(threads)",
+            "hal(thread new extra)",
+            "mcp__hal__hal(status)",
+            "Bash(git push:*)",
+            "Bash(halt thread new)",
+            "Bash(hal status)",
+        ] {
+            assert!(!covers_thread_new(rule), "{rule}");
         }
+        // Ask rules bar it too.
+        let asking = Limits {
+            mode: Some(Mode::FullAccess),
+            ask: vec!["hal(thread new)".into()],
+            ..Default::default()
+        };
+        let s = Schedule { ask: vec!["hal(thread new)".into()], ..Default::default() };
+        assert!(asking.allow(&s).is_err());
     }
 
     #[test]

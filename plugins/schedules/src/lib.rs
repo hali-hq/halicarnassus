@@ -171,7 +171,7 @@ impl Plugin for Schedules {
                     open_pane();
                     ui::start_new(self);
                 }
-                "pause-all" => self.set_paused(!self.paused),
+                "pause-all" => self.toggle_pause_all(),
                 _ => {}
             },
             event => ui::handle(self, view, event),
@@ -235,6 +235,15 @@ impl Schedules {
                 on: None,
             },
         );
+    }
+
+    /// Pause all, or resume all (from the pane or ⌘K, so not for a thread
+    /// driving the window with `hal`).
+    fn toggle_pause_all(&mut self) {
+        if self.paused && host::refuse_hal_input("resume every schedule") {
+            return;
+        }
+        self.set_paused(!self.paused);
     }
 
     fn set_paused(&mut self, paused: bool) {

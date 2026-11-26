@@ -322,7 +322,7 @@ fn act(p: &mut Schedules, action: &str) {
             return;
         }
         "new" => return start_new(p),
-        "pause-all" => return p.set_paused(!p.paused),
+        "pause-all" => return p.toggle_pause_all(),
         "save" => return save(p),
         "cancel" => return close_draft(p),
         "mode" => {
@@ -375,11 +375,16 @@ fn act(p: &mut Schedules, action: &str) {
             open_draft(p, draft);
         }
         "run" => {
-            p.run_now(ix);
+            if !host::refuse_hal_input("run a schedule") {
+                p.run_now(ix);
+            }
         }
         "toggle" => {
             let on = p.list[ix].enabled;
-            p.set_enabled(ix, !on);
+            // Pausing is always fine; resuming starts unattended runs.
+            if on || !host::refuse_hal_input("resume a schedule") {
+                p.set_enabled(ix, !on);
+            }
         }
         "delete" => {
             if p.ui.confirm_delete.as_deref() == Some(arg) {
@@ -403,6 +408,11 @@ fn act(p: &mut Schedules, action: &str) {
 
 fn save(p: &mut Schedules) {
     let Some(draft) = p.ui.draft.clone() else { return };
+    // A thread driving the pane with `hal` mustn't set up runs looser than
+    // itself: from a thread, schedules go through `hal call`, which checks.
+    if host::refuse_hal_input("save a schedule") {
+        return;
+    }
     let base = draft.id.as_deref().and_then(|id| p.index(id)).map(|ix| p.list[ix].clone());
     let result = draft.build(base.as_ref()).and_then(|s| p.put(s));
     match result {
