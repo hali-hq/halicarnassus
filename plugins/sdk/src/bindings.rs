@@ -33125,6 +33125,64 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
+            /// Ask the user, in a native dialog, to erase the active profile and relaunch.
+            /// Built-ins only. The host owns the final confirmation.
+            #[allow(async_fn_in_trait)]
+            pub fn request_profile_reset() -> ::core::result::Result<(), _rt::String> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 3 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 3
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "request-profile-reset"]
+                        fn wit_import1(_: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8) {
+                        unreachable!()
+                    }
+                    wit_import1(ptr0);
+                    let l2 = i32::from(*ptr0.add(0).cast::<u8>());
+                    let result6 = match l2 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l3 = *ptr0
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l4 = *ptr0
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len5 = l4;
+                                let bytes5 = _rt::Vec::from_raw_parts(
+                                    l3.cast(),
+                                    len5,
+                                    len5,
+                                );
+                                _rt::string_lift(bytes5)
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result6
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
             /// Say what you care about, replacing what you said before.
             ///
             /// Until you first call it, you count as caring about everything: your
@@ -33818,9 +33876,9 @@ macro_rules! __export_plugin_impl {
         "wasm32")] #[unsafe (link_section =
         "component-type:wit-bindgen:0.63.0:hal:plugin@0.1.0:plugin:imports and exports")]
         #[doc(hidden)] #[allow(clippy::octal_escapes)] pub static
-        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 23243] = *
+        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 23270] = *
         b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xcd\xb4\x01\x01A\x02\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xe8\xb4\x01\x01A\x02\
 \x01Ad\x01B\xe7\x02\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\
 \x01s\0\x04rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01r\x04\x03t\
 opv\x05rightv\x06bottomv\x04leftv\x04\0\x05sides\x03\0\x05\x01k\x06\x01r\x05\x06\
@@ -34065,7 +34123,7 @@ input-chip\x02\x03\0\0\x0emessage-sender\x02\x03\0\0\x0dwork-location\x02\x03\0\
 \0\x0adrag-state\x02\x03\0\0\x09drag-card\x02\x03\0\0\x0freference-hover\x02\x03\
 \0\0\x11notification-spec\x02\x03\0\0\x0cnotification\x02\x03\0\0\x12thread-toke\
 n-usage\x02\x03\0\0\x0cvector-scene\x02\x03\0\0\x0ctext-measure\x02\x03\0\0\x0ev\
-ector-zoom-op\x02\x03\0\0\x10capability-state\x02\x03\0\0\x0cusage-sample\x01B\xc4\
+ector-zoom-op\x02\x03\0\0\x10capability-state\x02\x03\0\0\x0cusage-sample\x01B\xc5\
 \x05\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\x02\x01\x02\x04\0\x07\
 project\x03\0\x02\x02\x03\x02\x01\x03\x04\0\x0ethread-summary\x03\0\x04\x02\x03\x02\
 \x01\x04\x04\0\x0farchived-thread\x03\0\x06\x02\x03\x02\x01\x05\x04\0\x0bthread-\
@@ -34329,24 +34387,25 @@ imity\0\xab\x03\x04\0\x09log-lines\x01\xac\x03\x04\0\x0blog-to-disk\x01\x9a\x02\
 \0\x08app-info\x01\xaf\x03\x04\0\x08app-name\x01\xb9\x02\x04\0\x08app-icon\x01\xb9\
 \x02\x01@\x01\x04names\0\xc2\x01\x04\0\x0cset-app-icon\x01\xb0\x03\x01@\0\0\x98\x01\
 \x04\0\x0cdata-folders\x01\xb1\x03\x01@\x01\x06choices\0\xc2\x01\x04\0\x0fset-da\
-ta-folder\x01\xb2\x03\x01p\x9e\x01\x01@\x01\x09interests\xb3\x03\x01\0\x04\0\x09\
-subscribe\x01\xb4\x03\x01@\x02\x04vieww\x09interests\xb3\x03\x01\0\x04\0\x0esubs\
-cribe-view\x01\xb5\x03\x01@\0\0\xa4\x01\x04\0\x0dupdate-status\x01\xb6\x03\x01@\0\
-\0\xc2\x01\x04\0\x11check-for-updates\x01\xb7\x03\x04\0\x0einstall-update\x01\xb7\
-\x03\x01@\x01\x07channels\0\xc2\x01\x04\0\x12set-update-channel\x01\xb8\x03\x03\0\
-\x15hal:plugin/host@0.1.0\x05>\x02\x03\0\0\x08manifest\x03\0\x08manifest\x03\0?\x02\
-\x03\0\0\x04node\x03\0\x04node\x03\0A\x02\x03\0\0\x09view-info\x03\0\x09view-inf\
-o\x03\0C\x02\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\0E\x02\x03\0\0\x0ahost-ev\
-ent\x03\0\x0ahost-event\x03\0G\x02\x03\0\0\x06caller\x03\0\x06caller\x03\0I\x01@\
-\0\0\xc0\0\x04\0\x08manifest\x01K\x01ks\x01@\x01\x08previous\xcc\0\x01\0\x04\0\x04\
-init\x01M\x01p\xc2\0\x01@\x01\x04view\xc4\0\0\xce\0\x04\0\x06render\x01O\x01@\x03\
-\x04view\xc4\0\x04lists\x03keys\0\xce\0\x04\0\x0brender-item\x01P\x01k\xc4\0\x01\
-@\x02\x04view\xd1\0\x05event\xc6\0\x01\0\x04\0\x06handle\x01R\x01@\x01\x05event\xc8\
-\0\x01\0\x04\0\x0don-host-event\x01S\x01@\0\0\xcc\0\x04\0\x0asave-state\x01T\x01\
-ps\x01j\x01s\x01s\x01@\x03\x06methods\x04args\xd5\0\x06caller\xca\0\0\xd6\0\x04\0\
-\x04call\x01W\x01@\x02\x04names\x07messages\x01\0\x04\0\x06worker\x01X\x04\0\x17\
-hal:plugin/plugin@0.1.0\x04\0\x0b\x0c\x01\0\x06plugin\x03\0\0\0G\x09producers\x01\
-\x0cprocessed-by\x02\x0dwit-component\x070.262.0\x10wit-bindgen-rust\x060.63.0";
+ta-folder\x01\xb2\x03\x01@\0\0\xc2\x01\x04\0\x15request-profile-reset\x01\xb3\x03\
+\x01p\x9e\x01\x01@\x01\x09interests\xb4\x03\x01\0\x04\0\x09subscribe\x01\xb5\x03\
+\x01@\x02\x04vieww\x09interests\xb4\x03\x01\0\x04\0\x0esubscribe-view\x01\xb6\x03\
+\x01@\0\0\xa4\x01\x04\0\x0dupdate-status\x01\xb7\x03\x04\0\x11check-for-updates\x01\
+\xb3\x03\x04\0\x0einstall-update\x01\xb3\x03\x01@\x01\x07channels\0\xc2\x01\x04\0\
+\x12set-update-channel\x01\xb8\x03\x03\0\x15hal:plugin/host@0.1.0\x05>\x02\x03\0\
+\0\x08manifest\x03\0\x08manifest\x03\0?\x02\x03\0\0\x04node\x03\0\x04node\x03\0A\
+\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\0C\x02\x03\0\0\x08ui-event\x03\0\
+\x08ui-event\x03\0E\x02\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\0G\x02\x03\
+\0\0\x06caller\x03\0\x06caller\x03\0I\x01@\0\0\xc0\0\x04\0\x08manifest\x01K\x01k\
+s\x01@\x01\x08previous\xcc\0\x01\0\x04\0\x04init\x01M\x01p\xc2\0\x01@\x01\x04vie\
+w\xc4\0\0\xce\0\x04\0\x06render\x01O\x01@\x03\x04view\xc4\0\x04lists\x03keys\0\xce\
+\0\x04\0\x0brender-item\x01P\x01k\xc4\0\x01@\x02\x04view\xd1\0\x05event\xc6\0\x01\
+\0\x04\0\x06handle\x01R\x01@\x01\x05event\xc8\0\x01\0\x04\0\x0don-host-event\x01\
+S\x01@\0\0\xcc\0\x04\0\x0asave-state\x01T\x01ps\x01j\x01s\x01s\x01@\x03\x06metho\
+ds\x04args\xd5\0\x06caller\xca\0\0\xd6\0\x04\0\x04call\x01W\x01@\x02\x04names\x07\
+messages\x01\0\x04\0\x06worker\x01X\x04\0\x17hal:plugin/plugin@0.1.0\x04\0\x0b\x0c\
+\x01\0\x06plugin\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-componen\
+t\x070.262.0\x10wit-bindgen-rust\x060.63.0";
         };
     };
 }
@@ -34359,8 +34418,8 @@ pub use __export_plugin_impl as __export_plugin_world;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 23026] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xd4\xb2\x01\x01A\x02\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 23053] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xef\xb2\x01\x01A\x02\
 \x01AM\x01B\xe7\x02\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\
 \x01s\0\x04rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01r\x04\x03t\
 opv\x05rightv\x06bottomv\x04leftv\x04\0\x05sides\x03\0\x05\x01k\x06\x01r\x05\x06\
@@ -34605,7 +34664,7 @@ input-chip\x02\x03\0\0\x0emessage-sender\x02\x03\0\0\x0dwork-location\x02\x03\0\
 \0\x0adrag-state\x02\x03\0\0\x09drag-card\x02\x03\0\0\x0freference-hover\x02\x03\
 \0\0\x11notification-spec\x02\x03\0\0\x0cnotification\x02\x03\0\0\x12thread-toke\
 n-usage\x02\x03\0\0\x0cvector-scene\x02\x03\0\0\x0ctext-measure\x02\x03\0\0\x0ev\
-ector-zoom-op\x02\x03\0\0\x10capability-state\x02\x03\0\0\x0cusage-sample\x01B\xc4\
+ector-zoom-op\x02\x03\0\0\x10capability-state\x02\x03\0\0\x0cusage-sample\x01B\xc5\
 \x05\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\x02\x01\x02\x04\0\x07\
 project\x03\0\x02\x02\x03\x02\x01\x03\x04\0\x0ethread-summary\x03\0\x04\x02\x03\x02\
 \x01\x04\x04\0\x0farchived-thread\x03\0\x06\x02\x03\x02\x01\x05\x04\0\x0bthread-\
@@ -34869,18 +34928,19 @@ imity\0\xab\x03\x04\0\x09log-lines\x01\xac\x03\x04\0\x0blog-to-disk\x01\x9a\x02\
 \0\x08app-info\x01\xaf\x03\x04\0\x08app-name\x01\xb9\x02\x04\0\x08app-icon\x01\xb9\
 \x02\x01@\x01\x04names\0\xc2\x01\x04\0\x0cset-app-icon\x01\xb0\x03\x01@\0\0\x98\x01\
 \x04\0\x0cdata-folders\x01\xb1\x03\x01@\x01\x06choices\0\xc2\x01\x04\0\x0fset-da\
-ta-folder\x01\xb2\x03\x01p\x9e\x01\x01@\x01\x09interests\xb3\x03\x01\0\x04\0\x09\
-subscribe\x01\xb4\x03\x01@\x02\x04vieww\x09interests\xb3\x03\x01\0\x04\0\x0esubs\
-cribe-view\x01\xb5\x03\x01@\0\0\xa4\x01\x04\0\x0dupdate-status\x01\xb6\x03\x01@\0\
-\0\xc2\x01\x04\0\x11check-for-updates\x01\xb7\x03\x04\0\x0einstall-update\x01\xb7\
-\x03\x01@\x01\x07channels\0\xc2\x01\x04\0\x12set-update-channel\x01\xb8\x03\x03\0\
-\x15hal:plugin/host@0.1.0\x05>\x02\x03\0\0\x08manifest\x03\0\x08manifest\x03\0?\x02\
-\x03\0\0\x04node\x03\0\x04node\x03\0A\x02\x03\0\0\x09view-info\x03\0\x09view-inf\
-o\x03\0C\x02\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\0E\x02\x03\0\0\x0ahost-ev\
-ent\x03\0\x0ahost-event\x03\0G\x02\x03\0\0\x06caller\x03\0\x06caller\x03\0I\x04\0\
-7hal:plugin/plugin-with-all-of-its-exports-removed@0.1.0\x04\0\x0b,\x01\0&plugin\
--with-all-of-its-exports-removed\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\
-\x0dwit-component\x070.262.0\x10wit-bindgen-rust\x060.63.0";
+ta-folder\x01\xb2\x03\x01@\0\0\xc2\x01\x04\0\x15request-profile-reset\x01\xb3\x03\
+\x01p\x9e\x01\x01@\x01\x09interests\xb4\x03\x01\0\x04\0\x09subscribe\x01\xb5\x03\
+\x01@\x02\x04vieww\x09interests\xb4\x03\x01\0\x04\0\x0esubscribe-view\x01\xb6\x03\
+\x01@\0\0\xa4\x01\x04\0\x0dupdate-status\x01\xb7\x03\x04\0\x11check-for-updates\x01\
+\xb3\x03\x04\0\x0einstall-update\x01\xb3\x03\x01@\x01\x07channels\0\xc2\x01\x04\0\
+\x12set-update-channel\x01\xb8\x03\x03\0\x15hal:plugin/host@0.1.0\x05>\x02\x03\0\
+\0\x08manifest\x03\0\x08manifest\x03\0?\x02\x03\0\0\x04node\x03\0\x04node\x03\0A\
+\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\0C\x02\x03\0\0\x08ui-event\x03\0\
+\x08ui-event\x03\0E\x02\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\0G\x02\x03\
+\0\0\x06caller\x03\0\x06caller\x03\0I\x04\07hal:plugin/plugin-with-all-of-its-ex\
+ports-removed@0.1.0\x04\0\x0b,\x01\0&plugin-with-all-of-its-exports-removed\x03\0\
+\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.262.0\x10wit-bi\
+ndgen-rust\x060.63.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

@@ -39,6 +39,7 @@ mod watcher;
 
 use std::path::PathBuf;
 
+use anyhow::Context as _;
 use gpui::{
     App, AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
 };
@@ -82,6 +83,26 @@ fn main() {
         // Before database initialization or GPUI can start worker threads.
         inherit_login_shell_path();
     }
+    let dir = store::data_dir();
+    let _profile_lock = data_folder::lock_profile(&dir)
+        .and_then(|lock| {
+            let mut args = std::env::args_os().skip(1);
+            if !handoff::restarted()
+                && args.next().as_deref() == Some(std::ffi::OsStr::new(data_folder::RESET_ARG))
+            {
+                let token = args.next().context("Missing reset confirmation")?;
+                let token = token.to_str().context("Invalid reset confirmation")?;
+                data_folder::finish_reset(&dir, token)
+            } else {
+                Ok(lock)
+            }
+        })
+        .unwrap_or_else(|err| {
+            let message = format!("{err:#}");
+            log!("[data-folder] {message}");
+            show_alert("Could not open the app profile", &message);
+            std::process::exit(1);
+        });
     let index = match store::database::initialize(&store::data_dir()) {
         Ok(index) => index,
         Err(error) => {

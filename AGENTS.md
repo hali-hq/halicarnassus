@@ -63,7 +63,7 @@ How to use it:
 - **Starting an issue:** claim it (`hal call tasks claim <id>`; by hand, set `in-progress` and
   add a comment naming your thread and worktree/branch). Unclaim it, or set it back to `todo`,
   if you stop partway.
-- **Finished** (merged or committed to `main`): mark it done with a closing comment saying what
+- **Finishing a change for `main`:** mark it done with a closing comment saying what
   changed and where (`hal call tasks done <id> "…"`), commit `.tasks/` with the work, and write
   it up in today's history file. Then push `main` (see "Merge and install", step 4).
 - Looking for something to do? Take the highest-priority unclaimed `todo` issue.
@@ -204,18 +204,16 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    branch's diff from where it left `main`. Fix the "must fix" and "should fix" findings, or
    tell the user why one stays, then run the tests again. Sloppy code shouldn't reach `main`.
    While the work is still on its branch and changing, the review can wait.
-2. Commit the work on its branch, rustfmt-clean: `cargo fmt` at the root and
-   `cargo fmt --all` in `plugins/` (one `rustfmt.toml` covers both).
-3. Merge it into `main` with `--no-ff`. A session in a worktree (ticked "Worktree" when it
-   started, or entered one since) can't run git in the main checkout: Claude Code refuses
-   until the session leaves. That's not a sandbox. Call `ExitWorktree` with `keep` (load it
-   with ToolSearch) and the session moves back to the main checkout, with the branch and
-   worktree kept, then merge from there.
-4. Close out the docs: mark the issue done and log it in today's history file. Commit that,
-   then push: `git push origin main`. Every commit that lands on `main` (merges, docs,
-   plugin-only work committed there directly) is pushed right away; there's no reason to hold
-   it back. If the push is rejected because `origin` moved, `git pull --rebase` isn't safe on
-   merge commits: `git fetch` and `git merge origin/main`, then push.
+2. Format with `cargo fmt` at the root and `cargo fmt --all` in `plugins/`. Append today's history
+   entry and close any tracked issue with a comment describing the change. Commit these
+   alongside the code and tests on the branch so they land together.
+3. **Squash-merge each finished branch into one commit on main.** From the main checkout,
+   run `git merge --squash <branch>`, inspect the staged diff, then `git commit` with a
+   message describing the completed change. A Claude Code session in a worktree can use
+   `ExitWorktree` with `keep` to return to the main checkout for this step.
+4. Push immediately with `git push origin main`. If the remote advanced, fetch it, rebase
+   the unpublished squash commit onto `origin/main`, and verify the result before pushing.
+   Keep published history intact.
    After a push that changes something users notice, update the release summary (see
    "Releases").
 5. Run `scripts/install.sh`. If only plugins changed, it publishes the built-ins with
@@ -233,7 +231,9 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    for the worktree's absolute path or a directory beneath it. Also keep the worktree if
    the current session is running there. An idle thread can resume later in the same folder.
    Keep the checkout and branch while a thread depends on them or if you cannot verify the
-   paths. Once unused, remove the worktree and delete its merged branch.
+   paths. Once unused, verify the branch tip is the one you squash-merged before removing
+   its worktree and deleting the branch. Git's ancestry check cannot recognize a squash
+   merge, so use `git branch -D <branch>` only after verifying that tip landed in full.
 
 "Merge" on its own means steps 1–4 and 6 (pushing included). Skip the install only when the
 user says so.

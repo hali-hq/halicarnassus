@@ -751,6 +751,35 @@ fn data_store(mtm: MainThreadMarker) -> Retained<WKWebsiteDataStore> {
     })
 }
 
+/// Clear the active profile's WebKit records after the old process has quit,
+/// before any new page can open or write another cookie.
+pub(crate) fn clear_profile_data() -> anyhow::Result<()> {
+    use objc2_foundation::{NSDate, NSRunLoop};
+    let mtm =
+        MainThreadMarker::new().ok_or_else(|| anyhow::anyhow!("WebKit needs the main thread"))?;
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flag = done.clone();
+    let completion = RcBlock::new(move || flag.set(true));
+    // SAFETY: this synchronous class method runs on the main thread.
+    let types = unsafe { WKWebsiteDataStore::allWebsiteDataTypes(mtm) };
+    // SAFETY: the store and types belong to this profile and the main thread.
+    // WebKit copies the block and invokes it on this run loop.
+    unsafe {
+        data_store(mtm).removeDataOfTypes_modifiedSince_completionHandler(
+            &types,
+            &NSDate::distantPast(),
+            &completion,
+        );
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let run_loop = NSRunLoop::mainRunLoop();
+    while !done.get() {
+        anyhow::ensure!(std::time::Instant::now() < deadline, "Timed out clearing browser data");
+        run_loop.runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.05));
+    }
+    Ok(())
+}
+
 /// What Safari adds to WebKit's user agent (`Version/26.1 Safari/605.1.15`).
 /// Without it sites see an unknown browser, and some (Google's) serve a basic
 /// page. The version is the installed Safari's, so the agent matches it.

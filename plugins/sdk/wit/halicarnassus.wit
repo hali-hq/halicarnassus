@@ -3299,6 +3299,9 @@ interface host {
     /// when messaged. Fails, changing nothing, while another copy runs on that
     /// folder. Choosing the folder in use does nothing. Built-ins only.
     set-data-folder: func(choice: string) -> result<_, string>;
+    /// Ask the user, in a native dialog, to erase the active profile and relaunch.
+    /// Built-ins only. The host owns the final confirmation.
+    request-profile-reset: func() -> result<_, string>;
 
     // ---- Interests: what you care about ----------------------------------------
 

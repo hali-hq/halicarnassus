@@ -1794,6 +1794,7 @@ fn reach(effect: &Effect) -> Reach {
         // The updater draws views again itself when its state changes.
         | Effect::Update(_)
         // The app quits.
+        | Effect::ConfirmProfileReset
         | Effect::Relaunch
         // Files asks for its project on every render: nothing when it's
         // indexed already, and an index finishing renders plugins again by
@@ -2173,6 +2174,7 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::RefreshHostChanges => crate::instance::refresh_host_changes(cx),
             Effect::Update(request) => crate::updater::handle(request, cx),
             // Not now: let the plugin's call finish first.
+            Effect::ConfirmProfileReset => cx.defer(crate::data_folder::confirm_reset),
             Effect::Relaunch => cx.defer(crate::data_folder::relaunch),
             Effect::SetAppIcon(icon) => {
                 match crate::settings::update(|s| s.app_icon = Some(icon)) {

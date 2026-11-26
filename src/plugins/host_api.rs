@@ -1615,6 +1615,11 @@ impl Host for HostState {
         }
         Ok(())
     }
+    fn request_profile_reset(&mut self) -> Result<(), String> {
+        self.builtin_only("reset all app data")?;
+        self.effects.push(Effect::ConfirmProfileReset);
+        Ok(())
+    }
     fn app_icon(&mut self) -> String {
         crate::settings::AppIcon::current().name().to_owned()
     }

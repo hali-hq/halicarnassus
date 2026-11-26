@@ -10,7 +10,7 @@
 //! (`refuse_if_data_folder_in_use` in `main.rs`).
 
 use std::{
-    os::unix::process::CommandExt as _,
+    os::unix::{fs::MetadataExt as _, process::CommandExt as _},
     path::Path,
     process::{Command, Stdio},
 };
@@ -84,21 +84,228 @@ pub fn choose(choice: DataChoice) -> Result<bool, String> {
 /// Quit, and open the app again once this process is gone: a helper waits
 /// for it, in a process group of its own so it outlives us.
 pub fn relaunch(cx: &mut App) {
+    match spawn_relaunch(&[]) {
+        Ok(()) => cx.quit(),
+        Err(err) => log!("[data-folder] couldn't relaunch, so not quitting: {err}"),
+    }
+}
+
+fn spawn_relaunch(args: &[&str]) -> std::io::Result<()> {
     let app = crate::instance::app_path();
     let pid = std::process::id().to_string();
-    // A bundle opens through Launch Services; a bare binary (`cargo run`) runs.
-    let open = if app.extension().is_some_and(|e| e == "app") { "open \"$1\"" } else { "\"$1\" &" };
-    let script = format!("while kill -0 \"$0\" 2>/dev/null; do sleep 0.2; done; {open}");
-    let spawned = Command::new("/bin/sh")
+    let open = if app.extension().is_some_and(|e| e == "app") {
+        r#"if [ "$#" -eq 0 ]; then exec /usr/bin/open "$app"; else exec /usr/bin/open "$app" --args "$@"; fi"#
+    } else {
+        r#"exec "$app" "$@""#
+    };
+    let script =
+        format!(r#"app="$1"; shift; while kill -0 "$0" 2>/dev/null; do sleep 0.2; done; {open}"#);
+    Command::new("/bin/sh")
         .args(["-c", &script, &pid])
-        .arg(&app)
+        .arg(app)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0)
-        .spawn();
-    match spawned {
-        Ok(_) => cx.quit(),
-        Err(err) => log!("[data-folder] couldn't relaunch, so not quitting: {err}"),
+        .spawn()?;
+    Ok(())
+}
+
+/// A native confirmation, outside plugin control. Cancel is the default.
+pub fn confirm_reset(cx: &mut App) {
+    let Some(window) = cx.active_window() else { return };
+    let dir = crate::store::data_dir();
+    let message = format!(
+        "Everything in {} will be permanently erased, including conversations, attachments, settings, and custom plugins. Browser data for this profile will also be cleared. Running turns and terminals will stop. The app will reopen at first-time setup.",
+        dir.display()
+    );
+    let Ok(answer) = window.update(cx, |_, window, cx| {
+        window.prompt(
+            gpui::PromptLevel::Critical,
+            "Reset all app data?",
+            Some(&message),
+            &[gpui::PromptButton::cancel("Cancel"), gpui::PromptButton::new("Erase and Relaunch")],
+            cx,
+        )
+    }) else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        if answer.await != Ok(1) {
+            return;
+        }
+        let result = cx.background_executor().spawn(async move { prepare_reset(&dir) }).await;
+        cx.update(|cx| match result {
+            Ok(()) => cx.quit(),
+            Err(err) => {
+                log!("[data-folder] reset refused: {err:#}");
+                if let Err(err) = window.update(cx, |_, window, cx| {
+                    drop(window.prompt(
+                        gpui::PromptLevel::Warning,
+                        "Could not reset app data",
+                        Some(&format!("{err:#}")),
+                        &["OK"],
+                        cx,
+                    ));
+                }) {
+                    log!("[data-folder] could not show reset error: {err}");
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+pub const RESET_ARG: &str = "--finish-profile-reset";
+
+/// Bind a single relaunch to the exact folder the dialog named. A normal
+/// launch ignores the token, including after a failed relaunch.
+fn prepare_reset(dir: &Path) -> anyhow::Result<()> {
+    validate_reset_dir(dir)?;
+    let token = uuid::Uuid::new_v4();
+    let marker = dir.join(format!(".reset-{token}"));
+    use std::io::Write as _;
+    std::fs::File::create_new(&marker)?.write_all(profile_id(&dir.metadata()?).as_bytes())?;
+    if let Err(err) = spawn_relaunch(&[RESET_ARG, &token.to_string()]) {
+        std::fs::remove_file(marker)?;
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn validate_reset_dir(dir: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        dir.symlink_metadata()?.is_dir()
+            && dir.join(crate::store::database::NAME).symlink_metadata()?.is_file(),
+        "Expected an app data directory with its own conversation database."
+    );
+    if !managed_profile(dir) {
+        let id = profile_id(&dir.metadata()?);
+        anyhow::ensure!(
+            std::fs::read_to_string(dir.join(DEDICATED)).is_ok_and(|saved| saved == id),
+            "This custom folder wasn't created as an empty app profile. For reset testing, start with an empty data folder."
+        );
+    }
+    Ok(())
+}
+
+const DEDICATED: &str = ".hal-profile";
+
+fn managed_profile(dir: &Path) -> bool {
+    dir == DataChoice::Own.folder() || dir == DataChoice::Other.folder()
+}
+
+fn profile_id(meta: &std::fs::Metadata) -> String {
+    format!("{}:{}", meta.dev(), meta.ino())
+}
+
+/// Lock the directory itself, before either a new database or socket exists.
+/// Mark an empty custom profile so a later reset can distinguish it from
+/// an arbitrary existing directory supplied via HAL_DATA_DIR.
+pub fn lock_profile(dir: &Path) -> anyhow::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    let file = std::fs::File::open(dir)?;
+    file.try_lock().map_err(|e| anyhow::anyhow!("Could not lock {}: {e}", dir.display()))?;
+    let opened = file.metadata()?;
+    let current = dir.metadata()?;
+    anyhow::ensure!(
+        (current.dev(), current.ino()) == (opened.dev(), opened.ino()),
+        "Another launch replaced the data folder."
+    );
+    if !managed_profile(dir) && dir.read_dir()?.next().is_none() {
+        std::fs::write(dir.join(DEDICATED), profile_id(&opened))?;
+    }
+    Ok(file)
+}
+
+/// Called only at cold launch, with exclusive access and before opening the
+/// store. Detach the whole old profile at once, including legacy imports.
+pub fn finish_reset(dir: &Path, token: &str) -> anyhow::Result<std::fs::File> {
+    use anyhow::Context as _;
+    validate_reset_dir(dir)?;
+    let token = confirmed_token(dir, token)?;
+    crate::live::stop_leftovers();
+    #[cfg(target_os = "macos")]
+    crate::ui::webview::clear_profile_data()?;
+    if std::env::var_os("HAL_SUPPORT_DIR").is_none() && std::env::var_os("HAL_DATA_DIR").is_none() {
+        let logs = crate::log::disk_path();
+        for path in [logs.with_file_name("panic.log"), logs] {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                other => other.with_context(|| format!("Removing {}", path.display()))?,
+            }
+        }
+    }
+    replace_profile(dir, token)
+}
+
+fn confirmed_token(dir: &Path, token: &str) -> anyhow::Result<uuid::Uuid> {
+    let token = uuid::Uuid::parse_str(token)?;
+    let marker = dir.join(format!(".reset-{token}"));
+    anyhow::ensure!(
+        marker.symlink_metadata().is_ok_and(|m| m.is_file())
+            && std::fs::read_to_string(marker)? == profile_id(&dir.metadata()?),
+        "This profile has no matching reset confirmation."
+    );
+    Ok(token)
+}
+
+fn replace_profile(dir: &Path, token: uuid::Uuid) -> anyhow::Result<std::fs::File> {
+    use anyhow::Context as _;
+    let old = dir.with_file_name(format!(".erased-profile-{token}"));
+    anyhow::ensure!(!old.try_exists()?, "Reset folder {} already exists.", old.display());
+    std::fs::rename(dir, &old).context("Moving the old profile aside")?;
+    // Even if another launch acquires the new folder first, the retired
+    // profile is ours alone. Never delete from the active path.
+    let lock = lock_profile(dir);
+    std::fs::remove_dir_all(&old).with_context(|| {
+        format!("The profile was reset, but some retired data remains in {}", old.display())
+    })?;
+    lock
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn reset_replaces_only_the_confirmed_dedicated_profile() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join("profile");
+        let lock = lock_profile(&dir).unwrap();
+        assert!(lock_profile(&dir).is_err());
+        fs::write(dir.join(crate::store::database::NAME), "old").unwrap();
+        validate_reset_dir(&dir).unwrap();
+        let sibling = root.join("project");
+        fs::create_dir(&sibling).unwrap();
+        fs::write(sibling.join("keep"), "source").unwrap();
+        symlink(&sibling, dir.join("project-link")).unwrap();
+        let token = uuid::Uuid::new_v4();
+        let marker = format!(".reset-{token}");
+        assert!(confirmed_token(&dir, &token.to_string()).is_err());
+        fs::write(dir.join(&marker), profile_id(&dir.metadata().unwrap())).unwrap();
+        fs::copy(dir.join(&marker), sibling.join(&marker)).unwrap();
+        assert!(confirmed_token(&sibling, &token.to_string()).is_err());
+        let confirmed = confirmed_token(&dir, &token.to_string()).unwrap();
+        let new_lock = replace_profile(&dir, confirmed).unwrap();
+        assert!(confirmed_token(&dir, &token.to_string()).is_err());
+        assert!(lock_profile(&dir).is_err());
+        assert!(!dir.join(crate::store::database::NAME).exists());
+        assert!(sibling.join("keep").exists());
+        drop((new_lock, lock));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn existing_mixed_use_custom_directory_cannot_be_erased() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("work.txt"), "user file").unwrap();
+        let _lock = lock_profile(&dir).unwrap();
+        fs::write(dir.join(crate::store::database::NAME), "db").unwrap();
+        assert!(validate_reset_dir(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

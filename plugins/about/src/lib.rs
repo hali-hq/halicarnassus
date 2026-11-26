@@ -302,6 +302,12 @@ impl About {
                 ))
             })
             .child(footer)
+            .when(in_settings, |d| {
+                d.child(div().flex_col().gap(8.).p(12.).rounded(8.).border(1.).border_color("danger")
+                    .child(text("Danger zone").semibold().text_color("danger"))
+                    .child(text("Erase this profile’s conversations, attachments, project list, settings, and custom plugins, then run first-time setup.").text_sm())
+                    .child(button("Reset all app data…").text_color("danger").on_click("reset-profile")))
+            })
     }
 }
 
@@ -320,6 +326,11 @@ impl Plugin for About {
             .setting("version", "Version and build", "about version build commit update")
             .setting("updates", "Updates", "update release channel install check")
             .setting("data-folder", "Data folder", "data folder threads switch halicarnassium")
+            .setting(
+                "reset-profile",
+                "Reset all app data",
+                "erase delete reset onboarding first run danger",
+            )
             .command("open", "About Halicarnassus", None)
             .command("data-folder", "Data Folder…", None)
             .command("check-updates", "Check for Updates", None)
@@ -362,6 +373,7 @@ impl Plugin for About {
                     self.switch_error = host::set_data_folder(&to).err();
                 }
             }
+            UiEvent::Action(a) if a == "reset-profile" => logged(host::request_profile_reset()),
             UiEvent::Action(a) if a == "copy" => {
                 let info = host::app_info();
                 host::copy_to_clipboard(&details_text(

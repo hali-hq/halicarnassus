@@ -148,6 +148,7 @@ pub enum Effect {
     SetAppIcon(crate::settings::AppIcon),
     /// `set-data-folder`, once the choice is saved: quit and open again.
     Relaunch,
+    ConfirmProfileReset,
     SetInputText(String, String),
     ReplaceInputRange(String, u32, u32, String),
     /// `set-input-spans` (with empty labels) and `set-input-chips`.
