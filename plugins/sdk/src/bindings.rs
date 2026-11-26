@@ -13131,6 +13131,7 @@ pub mod hal {
             pub type NotificationSpec = super::super::super::hal::plugin::types::NotificationSpec;
             pub type Notification = super::super::super::hal::plugin::types::Notification;
             pub type ThreadTokenUsage = super::super::super::hal::plugin::types::ThreadTokenUsage;
+            pub type Color = super::super::super::hal::plugin::types::Color;
             pub type VectorScene = super::super::super::hal::plugin::types::VectorScene;
             pub type TextMeasure = super::super::super::hal::plugin::types::TextMeasure;
             pub type VectorZoomOp = super::super::super::hal::plugin::types::VectorZoomOp;
@@ -20519,6 +20520,27 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
+            /// Put PNG image bytes on the clipboard.
+            #[allow(async_fn_in_trait)]
+            pub fn copy_image_to_clipboard(png: &[u8]) -> () {
+                unsafe {
+                    let vec0 = png;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "copy-image-to-clipboard"]
+                        fn wit_import1(_: *mut u8, _: usize);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8, _: usize) {
+                        unreachable!()
+                    }
+                    wit_import1(ptr0.cast_mut(), len0);
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
             #[allow(async_fn_in_trait)]
             pub fn open_url(url: &str) -> () {
                 unsafe {
@@ -21420,6 +21442,831 @@ pub mod hal {
                     _rt::cabi_dealloc(base9, len9 * 8, 4);
                     let result10 = result9;
                     result10
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Rasterize a vector scene (text included, hotspots omitted) to PNG bytes
+            /// at `scale`× (e.g. `2.0`), with theme colors resolved and an optional
+            /// `background` behind it (none for transparent; a translucent theme token
+            /// is composited over `app-bg` so the result stays opaque). Main thread
+            /// only (a worker can't call it).
+            #[allow(async_fn_in_trait)]
+            pub fn rasterize_vector_scene(
+                scene: &VectorScene,
+                scale: f32,
+                background: ::core::option::Option<&Color>,
+            ) -> ::core::result::Result<_rt::Vec<u8>, _rt::String> {
+                unsafe {
+                    let mut cleanup_list = _rt::Vec::new();
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 3 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 3
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let super::super::super::hal::plugin::types::VectorScene {
+                        width: width0,
+                        height: height0,
+                        shapes: shapes0,
+                        fit: fit0,
+                    } = scene;
+                    let vec52 = shapes0;
+                    let len52 = vec52.len();
+                    let layout52 = _rt::alloc::Layout::from_size_align(
+                            vec52.len()
+                                * (24 + 14 * ::core::mem::size_of::<*const u8>()),
+                            ::core::mem::size_of::<*const u8>(),
+                        )
+                        .unwrap();
+                    let (result52, _cleanup52) = crate::rt::Cleanup::new(layout52);
+                    for (i, e) in vec52.into_iter().enumerate() {
+                        let base = result52
+                            .add(i * (24 + 14 * ::core::mem::size_of::<*const u8>()));
+                        {
+                            use super::super::super::hal::plugin::types::VectorShape as V51;
+                            match e {
+                                V51::Path(e) => {
+                                    *base.add(0).cast::<u8>() = (0i32) as u8;
+                                    let super::super::super::hal::plugin::types::VectorPath {
+                                        start: start1,
+                                        segments: segments1,
+                                        closed: closed1,
+                                        arrow: arrow1,
+                                        paint: paint1,
+                                    } = e;
+                                    let (t2_0, t2_1) = start1;
+                                    *base
+                                        .add(::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(t2_0);
+                                    *base
+                                        .add(4 + 1 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(t2_1);
+                                    let vec9 = segments1;
+                                    let len9 = vec9.len();
+                                    let layout9 = _rt::alloc::Layout::from_size_align(
+                                            vec9.len() * 28,
+                                            4,
+                                        )
+                                        .unwrap();
+                                    let (result9, _cleanup9) = crate::rt::Cleanup::new(layout9);
+                                    cleanup_list.extend(_cleanup9);
+                                    for (i, e) in vec9.into_iter().enumerate() {
+                                        let base = result9.add(i * 28);
+                                        {
+                                            use super::super::super::hal::plugin::types::VectorSegment as V8;
+                                            match e {
+                                                V8::LineTo(e) => {
+                                                    *base.add(0).cast::<u8>() = (0i32) as u8;
+                                                    let (t3_0, t3_1) = e;
+                                                    *base.add(4).cast::<f32>() = _rt::as_f32(t3_0);
+                                                    *base.add(8).cast::<f32>() = _rt::as_f32(t3_1);
+                                                }
+                                                V8::CubicTo(e) => {
+                                                    *base.add(0).cast::<u8>() = (1i32) as u8;
+                                                    let (t4_0, t4_1, t4_2) = e;
+                                                    let (t5_0, t5_1) = t4_0;
+                                                    *base.add(4).cast::<f32>() = _rt::as_f32(t5_0);
+                                                    *base.add(8).cast::<f32>() = _rt::as_f32(t5_1);
+                                                    let (t6_0, t6_1) = t4_1;
+                                                    *base.add(12).cast::<f32>() = _rt::as_f32(t6_0);
+                                                    *base.add(16).cast::<f32>() = _rt::as_f32(t6_1);
+                                                    let (t7_0, t7_1) = t4_2;
+                                                    *base.add(20).cast::<f32>() = _rt::as_f32(t7_0);
+                                                    *base.add(24).cast::<f32>() = _rt::as_f32(t7_1);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    *base
+                                        .add(8 + 2 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<usize>() = len9;
+                                    *base
+                                        .add(8 + 1 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<*mut u8>() = result9;
+                                    *base
+                                        .add(8 + 3 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<u8>() = (match closed1 {
+                                        true => 1,
+                                        false => 0,
+                                    }) as u8;
+                                    *base
+                                        .add(9 + 3 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<u8>() = (match arrow1 {
+                                        true => 1,
+                                        false => 0,
+                                    }) as u8;
+                                    let super::super::super::hal::plugin::types::VectorPaint {
+                                        fill: fill10,
+                                        stroke: stroke10,
+                                        stroke_width: stroke_width10,
+                                        dash: dash10,
+                                    } = paint1;
+                                    match fill10 {
+                                        Some(e) => {
+                                            *base
+                                                .add(8 + 4 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (1i32) as u8;
+                                            use super::super::super::hal::plugin::types::Color as V14;
+                                            match e {
+                                                V14::Token(e) => {
+                                                    *base
+                                                        .add(8 + 5 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<u8>() = (0i32) as u8;
+                                                    let vec11 = e;
+                                                    let ptr11 = vec11.as_ptr().cast::<u8>();
+                                                    let len11 = vec11.len();
+                                                    *base
+                                                        .add(8 + 7 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<usize>() = len11;
+                                                    *base
+                                                        .add(8 + 6 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<*mut u8>() = ptr11.cast_mut();
+                                                }
+                                                V14::Rgba(e) => {
+                                                    *base
+                                                        .add(8 + 5 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<u8>() = (1i32) as u8;
+                                                    *base
+                                                        .add(8 + 6 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<i32>() = _rt::as_i32(e);
+                                                }
+                                                V14::Faded(e) => {
+                                                    *base
+                                                        .add(8 + 5 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<u8>() = (2i32) as u8;
+                                                    let (t12_0, t12_1) = e;
+                                                    let vec13 = t12_0;
+                                                    let ptr13 = vec13.as_ptr().cast::<u8>();
+                                                    let len13 = vec13.len();
+                                                    *base
+                                                        .add(8 + 7 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<usize>() = len13;
+                                                    *base
+                                                        .add(8 + 6 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<*mut u8>() = ptr13.cast_mut();
+                                                    *base
+                                                        .add(8 + 8 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<f32>() = _rt::as_f32(t12_1);
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            *base
+                                                .add(8 + 4 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (0i32) as u8;
+                                        }
+                                    };
+                                    match stroke10 {
+                                        Some(e) => {
+                                            *base
+                                                .add(8 + 9 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (1i32) as u8;
+                                            use super::super::super::hal::plugin::types::Color as V18;
+                                            match e {
+                                                V18::Token(e) => {
+                                                    *base
+                                                        .add(8 + 10 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<u8>() = (0i32) as u8;
+                                                    let vec15 = e;
+                                                    let ptr15 = vec15.as_ptr().cast::<u8>();
+                                                    let len15 = vec15.len();
+                                                    *base
+                                                        .add(8 + 12 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<usize>() = len15;
+                                                    *base
+                                                        .add(8 + 11 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<*mut u8>() = ptr15.cast_mut();
+                                                }
+                                                V18::Rgba(e) => {
+                                                    *base
+                                                        .add(8 + 10 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<u8>() = (1i32) as u8;
+                                                    *base
+                                                        .add(8 + 11 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<i32>() = _rt::as_i32(e);
+                                                }
+                                                V18::Faded(e) => {
+                                                    *base
+                                                        .add(8 + 10 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<u8>() = (2i32) as u8;
+                                                    let (t16_0, t16_1) = e;
+                                                    let vec17 = t16_0;
+                                                    let ptr17 = vec17.as_ptr().cast::<u8>();
+                                                    let len17 = vec17.len();
+                                                    *base
+                                                        .add(8 + 12 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<usize>() = len17;
+                                                    *base
+                                                        .add(8 + 11 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<*mut u8>() = ptr17.cast_mut();
+                                                    *base
+                                                        .add(8 + 13 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<f32>() = _rt::as_f32(t16_1);
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            *base
+                                                .add(8 + 9 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (0i32) as u8;
+                                        }
+                                    };
+                                    *base
+                                        .add(8 + 14 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(stroke_width10);
+                                    match dash10 {
+                                        Some(e) => {
+                                            *base
+                                                .add(12 + 14 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (1i32) as u8;
+                                            let (t19_0, t19_1) = e;
+                                            *base
+                                                .add(16 + 14 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<f32>() = _rt::as_f32(t19_0);
+                                            *base
+                                                .add(20 + 14 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<f32>() = _rt::as_f32(t19_1);
+                                        }
+                                        None => {
+                                            *base
+                                                .add(12 + 14 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (0i32) as u8;
+                                        }
+                                    };
+                                }
+                                V51::Rect(e) => {
+                                    *base.add(0).cast::<u8>() = (1i32) as u8;
+                                    let super::super::super::hal::plugin::types::VectorRect {
+                                        x: x20,
+                                        y: y20,
+                                        w: w20,
+                                        h: h20,
+                                        radius: radius20,
+                                        paint: paint20,
+                                    } = e;
+                                    *base
+                                        .add(::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(x20);
+                                    *base
+                                        .add(4 + 1 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(y20);
+                                    *base
+                                        .add(8 + 1 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(w20);
+                                    *base
+                                        .add(12 + 1 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(h20);
+                                    *base
+                                        .add(16 + 1 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(radius20);
+                                    let super::super::super::hal::plugin::types::VectorPaint {
+                                        fill: fill21,
+                                        stroke: stroke21,
+                                        stroke_width: stroke_width21,
+                                        dash: dash21,
+                                    } = paint20;
+                                    match fill21 {
+                                        Some(e) => {
+                                            *base
+                                                .add(16 + 2 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (1i32) as u8;
+                                            use super::super::super::hal::plugin::types::Color as V25;
+                                            match e {
+                                                V25::Token(e) => {
+                                                    *base
+                                                        .add(16 + 3 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<u8>() = (0i32) as u8;
+                                                    let vec22 = e;
+                                                    let ptr22 = vec22.as_ptr().cast::<u8>();
+                                                    let len22 = vec22.len();
+                                                    *base
+                                                        .add(16 + 5 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<usize>() = len22;
+                                                    *base
+                                                        .add(16 + 4 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<*mut u8>() = ptr22.cast_mut();
+                                                }
+                                                V25::Rgba(e) => {
+                                                    *base
+                                                        .add(16 + 3 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<u8>() = (1i32) as u8;
+                                                    *base
+                                                        .add(16 + 4 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<i32>() = _rt::as_i32(e);
+                                                }
+                                                V25::Faded(e) => {
+                                                    *base
+                                                        .add(16 + 3 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<u8>() = (2i32) as u8;
+                                                    let (t23_0, t23_1) = e;
+                                                    let vec24 = t23_0;
+                                                    let ptr24 = vec24.as_ptr().cast::<u8>();
+                                                    let len24 = vec24.len();
+                                                    *base
+                                                        .add(16 + 5 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<usize>() = len24;
+                                                    *base
+                                                        .add(16 + 4 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<*mut u8>() = ptr24.cast_mut();
+                                                    *base
+                                                        .add(16 + 6 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<f32>() = _rt::as_f32(t23_1);
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            *base
+                                                .add(16 + 2 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (0i32) as u8;
+                                        }
+                                    };
+                                    match stroke21 {
+                                        Some(e) => {
+                                            *base
+                                                .add(16 + 7 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (1i32) as u8;
+                                            use super::super::super::hal::plugin::types::Color as V29;
+                                            match e {
+                                                V29::Token(e) => {
+                                                    *base
+                                                        .add(16 + 8 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<u8>() = (0i32) as u8;
+                                                    let vec26 = e;
+                                                    let ptr26 = vec26.as_ptr().cast::<u8>();
+                                                    let len26 = vec26.len();
+                                                    *base
+                                                        .add(16 + 10 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<usize>() = len26;
+                                                    *base
+                                                        .add(16 + 9 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<*mut u8>() = ptr26.cast_mut();
+                                                }
+                                                V29::Rgba(e) => {
+                                                    *base
+                                                        .add(16 + 8 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<u8>() = (1i32) as u8;
+                                                    *base
+                                                        .add(16 + 9 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<i32>() = _rt::as_i32(e);
+                                                }
+                                                V29::Faded(e) => {
+                                                    *base
+                                                        .add(16 + 8 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<u8>() = (2i32) as u8;
+                                                    let (t27_0, t27_1) = e;
+                                                    let vec28 = t27_0;
+                                                    let ptr28 = vec28.as_ptr().cast::<u8>();
+                                                    let len28 = vec28.len();
+                                                    *base
+                                                        .add(16 + 10 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<usize>() = len28;
+                                                    *base
+                                                        .add(16 + 9 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<*mut u8>() = ptr28.cast_mut();
+                                                    *base
+                                                        .add(16 + 11 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<f32>() = _rt::as_f32(t27_1);
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            *base
+                                                .add(16 + 7 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (0i32) as u8;
+                                        }
+                                    };
+                                    *base
+                                        .add(16 + 12 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(stroke_width21);
+                                    match dash21 {
+                                        Some(e) => {
+                                            *base
+                                                .add(20 + 12 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (1i32) as u8;
+                                            let (t30_0, t30_1) = e;
+                                            *base
+                                                .add(24 + 12 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<f32>() = _rt::as_f32(t30_0);
+                                            *base
+                                                .add(28 + 12 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<f32>() = _rt::as_f32(t30_1);
+                                        }
+                                        None => {
+                                            *base
+                                                .add(20 + 12 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (0i32) as u8;
+                                        }
+                                    };
+                                }
+                                V51::Circle(e) => {
+                                    *base.add(0).cast::<u8>() = (2i32) as u8;
+                                    let super::super::super::hal::plugin::types::VectorCircle {
+                                        x: x31,
+                                        y: y31,
+                                        radius: radius31,
+                                        paint: paint31,
+                                    } = e;
+                                    *base
+                                        .add(::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(x31);
+                                    *base
+                                        .add(4 + 1 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(y31);
+                                    *base
+                                        .add(8 + 1 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(radius31);
+                                    let super::super::super::hal::plugin::types::VectorPaint {
+                                        fill: fill32,
+                                        stroke: stroke32,
+                                        stroke_width: stroke_width32,
+                                        dash: dash32,
+                                    } = paint31;
+                                    match fill32 {
+                                        Some(e) => {
+                                            *base
+                                                .add(8 + 2 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (1i32) as u8;
+                                            use super::super::super::hal::plugin::types::Color as V36;
+                                            match e {
+                                                V36::Token(e) => {
+                                                    *base
+                                                        .add(8 + 3 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<u8>() = (0i32) as u8;
+                                                    let vec33 = e;
+                                                    let ptr33 = vec33.as_ptr().cast::<u8>();
+                                                    let len33 = vec33.len();
+                                                    *base
+                                                        .add(8 + 5 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<usize>() = len33;
+                                                    *base
+                                                        .add(8 + 4 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<*mut u8>() = ptr33.cast_mut();
+                                                }
+                                                V36::Rgba(e) => {
+                                                    *base
+                                                        .add(8 + 3 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<u8>() = (1i32) as u8;
+                                                    *base
+                                                        .add(8 + 4 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<i32>() = _rt::as_i32(e);
+                                                }
+                                                V36::Faded(e) => {
+                                                    *base
+                                                        .add(8 + 3 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<u8>() = (2i32) as u8;
+                                                    let (t34_0, t34_1) = e;
+                                                    let vec35 = t34_0;
+                                                    let ptr35 = vec35.as_ptr().cast::<u8>();
+                                                    let len35 = vec35.len();
+                                                    *base
+                                                        .add(8 + 5 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<usize>() = len35;
+                                                    *base
+                                                        .add(8 + 4 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<*mut u8>() = ptr35.cast_mut();
+                                                    *base
+                                                        .add(8 + 6 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<f32>() = _rt::as_f32(t34_1);
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            *base
+                                                .add(8 + 2 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (0i32) as u8;
+                                        }
+                                    };
+                                    match stroke32 {
+                                        Some(e) => {
+                                            *base
+                                                .add(8 + 7 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (1i32) as u8;
+                                            use super::super::super::hal::plugin::types::Color as V40;
+                                            match e {
+                                                V40::Token(e) => {
+                                                    *base
+                                                        .add(8 + 8 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<u8>() = (0i32) as u8;
+                                                    let vec37 = e;
+                                                    let ptr37 = vec37.as_ptr().cast::<u8>();
+                                                    let len37 = vec37.len();
+                                                    *base
+                                                        .add(8 + 10 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<usize>() = len37;
+                                                    *base
+                                                        .add(8 + 9 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<*mut u8>() = ptr37.cast_mut();
+                                                }
+                                                V40::Rgba(e) => {
+                                                    *base
+                                                        .add(8 + 8 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<u8>() = (1i32) as u8;
+                                                    *base
+                                                        .add(8 + 9 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<i32>() = _rt::as_i32(e);
+                                                }
+                                                V40::Faded(e) => {
+                                                    *base
+                                                        .add(8 + 8 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<u8>() = (2i32) as u8;
+                                                    let (t38_0, t38_1) = e;
+                                                    let vec39 = t38_0;
+                                                    let ptr39 = vec39.as_ptr().cast::<u8>();
+                                                    let len39 = vec39.len();
+                                                    *base
+                                                        .add(8 + 10 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<usize>() = len39;
+                                                    *base
+                                                        .add(8 + 9 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<*mut u8>() = ptr39.cast_mut();
+                                                    *base
+                                                        .add(8 + 11 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<f32>() = _rt::as_f32(t38_1);
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            *base
+                                                .add(8 + 7 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (0i32) as u8;
+                                        }
+                                    };
+                                    *base
+                                        .add(8 + 12 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(stroke_width32);
+                                    match dash32 {
+                                        Some(e) => {
+                                            *base
+                                                .add(12 + 12 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (1i32) as u8;
+                                            let (t41_0, t41_1) = e;
+                                            *base
+                                                .add(16 + 12 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<f32>() = _rt::as_f32(t41_0);
+                                            *base
+                                                .add(20 + 12 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<f32>() = _rt::as_f32(t41_1);
+                                        }
+                                        None => {
+                                            *base
+                                                .add(12 + 12 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (0i32) as u8;
+                                        }
+                                    };
+                                }
+                                V51::Text(e) => {
+                                    *base.add(0).cast::<u8>() = (3i32) as u8;
+                                    let super::super::super::hal::plugin::types::VectorText {
+                                        x: x42,
+                                        y: y42,
+                                        content: content42,
+                                        size: size42,
+                                        color: color42,
+                                        weight: weight42,
+                                        mono: mono42,
+                                        align: align42,
+                                    } = e;
+                                    *base
+                                        .add(::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(x42);
+                                    *base
+                                        .add(4 + 1 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(y42);
+                                    let vec43 = content42;
+                                    let ptr43 = vec43.as_ptr().cast::<u8>();
+                                    let len43 = vec43.len();
+                                    *base
+                                        .add(8 + 2 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<usize>() = len43;
+                                    *base
+                                        .add(8 + 1 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<*mut u8>() = ptr43.cast_mut();
+                                    *base
+                                        .add(8 + 3 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(size42);
+                                    use super::super::super::hal::plugin::types::Color as V47;
+                                    match color42 {
+                                        V47::Token(e) => {
+                                            *base
+                                                .add(8 + 4 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (0i32) as u8;
+                                            let vec44 = e;
+                                            let ptr44 = vec44.as_ptr().cast::<u8>();
+                                            let len44 = vec44.len();
+                                            *base
+                                                .add(8 + 6 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<usize>() = len44;
+                                            *base
+                                                .add(8 + 5 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<*mut u8>() = ptr44.cast_mut();
+                                        }
+                                        V47::Rgba(e) => {
+                                            *base
+                                                .add(8 + 4 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (1i32) as u8;
+                                            *base
+                                                .add(8 + 5 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<i32>() = _rt::as_i32(e);
+                                        }
+                                        V47::Faded(e) => {
+                                            *base
+                                                .add(8 + 4 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>() = (2i32) as u8;
+                                            let (t45_0, t45_1) = e;
+                                            let vec46 = t45_0;
+                                            let ptr46 = vec46.as_ptr().cast::<u8>();
+                                            let len46 = vec46.len();
+                                            *base
+                                                .add(8 + 6 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<usize>() = len46;
+                                            *base
+                                                .add(8 + 5 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<*mut u8>() = ptr46.cast_mut();
+                                            *base
+                                                .add(8 + 7 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<f32>() = _rt::as_f32(t45_1);
+                                        }
+                                    }
+                                    *base
+                                        .add(8 + 8 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<u8>() = (weight42.clone() as i32) as u8;
+                                    *base
+                                        .add(9 + 8 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<u8>() = (match mono42 {
+                                        true => 1,
+                                        false => 0,
+                                    }) as u8;
+                                    *base
+                                        .add(10 + 8 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<u8>() = (align42.clone() as i32) as u8;
+                                }
+                                V51::Hotspot(e) => {
+                                    *base.add(0).cast::<u8>() = (4i32) as u8;
+                                    let super::super::super::hal::plugin::types::VectorHotspot {
+                                        x: x48,
+                                        y: y48,
+                                        w: w48,
+                                        h: h48,
+                                        radius: radius48,
+                                        action: action48,
+                                        tooltip: tooltip48,
+                                    } = e;
+                                    *base
+                                        .add(::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(x48);
+                                    *base
+                                        .add(4 + 1 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(y48);
+                                    *base
+                                        .add(8 + 1 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(w48);
+                                    *base
+                                        .add(12 + 1 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(h48);
+                                    *base
+                                        .add(16 + 1 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<f32>() = _rt::as_f32(radius48);
+                                    let vec49 = action48;
+                                    let ptr49 = vec49.as_ptr().cast::<u8>();
+                                    let len49 = vec49.len();
+                                    *base
+                                        .add(16 + 3 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<usize>() = len49;
+                                    *base
+                                        .add(16 + 2 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<*mut u8>() = ptr49.cast_mut();
+                                    let vec50 = tooltip48;
+                                    let ptr50 = vec50.as_ptr().cast::<u8>();
+                                    let len50 = vec50.len();
+                                    *base
+                                        .add(16 + 5 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<usize>() = len50;
+                                    *base
+                                        .add(16 + 4 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<*mut u8>() = ptr50.cast_mut();
+                                }
+                            }
+                        }
+                    }
+                    let (result58_0, result58_1, result58_2, result58_3, result58_4) = match background {
+                        Some(e) => {
+                            use super::super::super::hal::plugin::types::Color as V56;
+                            let (result57_0, result57_1, result57_2, result57_3) = match e {
+                                V56::Token(e) => {
+                                    let vec53 = e;
+                                    let ptr53 = vec53.as_ptr().cast::<u8>();
+                                    let len53 = vec53.len();
+                                    (0i32, ptr53.cast_mut(), len53, 0.0f32)
+                                }
+                                V56::Rgba(e) => {
+                                    (1i32, _rt::as_i32(e) as *mut u8, 0usize, 0.0f32)
+                                }
+                                V56::Faded(e) => {
+                                    let (t54_0, t54_1) = e;
+                                    let vec55 = t54_0;
+                                    let ptr55 = vec55.as_ptr().cast::<u8>();
+                                    let len55 = vec55.len();
+                                    (2i32, ptr55.cast_mut(), len55, _rt::as_f32(t54_1))
+                                }
+                            };
+                            (1i32, result57_0, result57_1, result57_2, result57_3)
+                        }
+                        None => (0i32, 0i32, ::core::ptr::null_mut(), 0usize, 0.0f32),
+                    };
+                    let ptr59 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "rasterize-vector-scene"]
+                        fn wit_import60(
+                            _: f32,
+                            _: f32,
+                            _: *mut u8,
+                            _: usize,
+                            _: i32,
+                            _: f32,
+                            _: i32,
+                            _: i32,
+                            _: *mut u8,
+                            _: usize,
+                            _: f32,
+                            _: *mut u8,
+                        );
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import60(
+                        _: f32,
+                        _: f32,
+                        _: *mut u8,
+                        _: usize,
+                        _: i32,
+                        _: f32,
+                        _: i32,
+                        _: i32,
+                        _: *mut u8,
+                        _: usize,
+                        _: f32,
+                        _: *mut u8,
+                    ) {
+                        unreachable!()
+                    }
+                    wit_import60(
+                        _rt::as_f32(width0),
+                        _rt::as_f32(height0),
+                        result52,
+                        len52,
+                        fit0.clone() as i32,
+                        _rt::as_f32(&scale),
+                        result58_0,
+                        result58_1,
+                        result58_2,
+                        result58_3,
+                        result58_4,
+                        ptr59,
+                    );
+                    let l61 = i32::from(*ptr59.add(0).cast::<u8>());
+                    let result68 = match l61 {
+                        0 => {
+                            let e = {
+                                let l62 = *ptr59
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l63 = *ptr59
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len64 = l63;
+                                <_ as From<
+                                    _rt::Vec<_>,
+                                >>::from(_rt::Vec::from_raw_parts(l62.cast(), len64, len64))
+                            };
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l65 = *ptr59
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l66 = *ptr59
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len67 = l66;
+                                let bytes67 = _rt::Vec::from_raw_parts(
+                                    l65.cast(),
+                                    len67,
+                                    len67,
+                                );
+                                _rt::string_lift(bytes67)
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result68
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
@@ -33876,10 +34723,10 @@ macro_rules! __export_plugin_impl {
         "wasm32")] #[unsafe (link_section =
         "component-type:wit-bindgen:0.63.0:hal:plugin@0.1.0:plugin:imports and exports")]
         #[doc(hidden)] #[allow(clippy::octal_escapes)] pub static
-        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 23270] = *
+        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 23403] = *
         b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xe8\xb4\x01\x01A\x02\
-\x01Ad\x01B\xe7\x02\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xed\xb5\x01\x01A\x02\
+\x01Ae\x01B\xe7\x02\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\
 \x01s\0\x04rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01r\x04\x03t\
 opv\x05rightv\x06bottomv\x04leftv\x04\0\x05sides\x03\0\x05\x01k\x06\x01r\x05\x06\
 targets\x05color\x04\x05reachv\x06radiusv\x04clip\x07\x04\0\x04halo\x03\0\x08\x01\
@@ -34122,290 +34969,293 @@ input-chip\x02\x03\0\0\x0emessage-sender\x02\x03\0\0\x0dwork-location\x02\x03\0\
 \x03\0\0\x09extension\x02\x03\0\0\x0dextension-ref\x02\x03\0\0\x04axis\x02\x03\0\
 \0\x0adrag-state\x02\x03\0\0\x09drag-card\x02\x03\0\0\x0freference-hover\x02\x03\
 \0\0\x11notification-spec\x02\x03\0\0\x0cnotification\x02\x03\0\0\x12thread-toke\
-n-usage\x02\x03\0\0\x0cvector-scene\x02\x03\0\0\x0ctext-measure\x02\x03\0\0\x0ev\
-ector-zoom-op\x02\x03\0\0\x10capability-state\x02\x03\0\0\x0cusage-sample\x01B\xc5\
-\x05\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\x02\x01\x02\x04\0\x07\
-project\x03\0\x02\x02\x03\x02\x01\x03\x04\0\x0ethread-summary\x03\0\x04\x02\x03\x02\
-\x01\x04\x04\0\x0farchived-thread\x03\0\x06\x02\x03\x02\x01\x05\x04\0\x0bthread-\
-info\x03\0\x08\x02\x03\x02\x01\x06\x04\0\x08item-key\x03\0\x0a\x02\x03\x02\x01\x07\
-\x04\0\x04item\x03\0\x0c\x02\x03\x02\x01\x08\x04\0\x0amodel-info\x03\0\x0e\x02\x03\
-\x02\x01\x09\x04\0\x0dprovider-info\x03\0\x10\x02\x03\x02\x01\x0a\x04\0\x0ethrea\
-d-options\x03\0\x12\x02\x03\x02\x01\x0b\x04\0\x0dslash-command\x03\0\x14\x02\x03\
-\x02\x01\x0c\x04\0\x0fpermission-mode\x03\0\x16\x02\x03\x02\x01\x0d\x04\0\x0dplu\
-gin-status\x03\0\x18\x02\x03\x02\x01\x0e\x04\0\x0dplugin-update\x03\0\x1a\x02\x03\
-\x02\x01\x0f\x04\0\x0cplugin-build\x03\0\x1c\x02\x03\x02\x01\x10\x04\0\x0dplugin\
--source\x03\0\x1e\x02\x03\x02\x01\x11\x04\0\x0asource-git\x03\0\x20\x02\x03\x02\x01\
-\x12\x04\0\x0bsurface-ref\x03\0\"\x02\x03\x02\x01\x13\x04\0\x0bcommand-ref\x03\0\
-$\x02\x03\x02\x01\x14\x04\0\x0dcommand-state\x03\0&\x02\x03\x02\x01\x15\x04\0\x10\
-settings-section\x03\0(\x02\x03\x02\x01\x16\x04\0\x0dsettings-item\x03\0*\x02\x03\
-\x02\x01\x17\x04\0\x0akeybinding\x03\0,\x02\x03\x02\x01\x18\x04\0\x0etoolchain-i\
-nfo\x03\0.\x02\x03\x02\x01\x19\x04\0\x0dspawn-options\x03\00\x02\x03\x02\x01\x1a\
-\x04\0\x0cprocess-info\x03\02\x02\x03\x02\x01\x1b\x04\0\x13process-read-result\x03\
-\04\x02\x03\x02\x01\x1c\x04\0\x12claude-config-info\x03\06\x02\x03\x02\x01\x1d\x04\
-\0\x0fthread-defaults\x03\08\x02\x03\x02\x01\x1e\x04\0\x09file-info\x03\0:\x02\x03\
-\x02\x01\x1f\x04\0\x0efile-view-info\x03\0<\x02\x03\x02\x01\x20\x04\0\x0efile-fi\
-nd-info\x03\0>\x02\x03\x02\x01!\x04\0\x0cfolder-entry\x03\0@\x02\x03\x02\x01\"\x04\
-\0\x09reference\x03\0B\x02\x03\x02\x01#\x04\0\x09placement\x03\0D\x02\x03\x02\x01\
-$\x04\0\x0aview-entry\x03\0F\x02\x03\x02\x01%\x04\0\x11workspace-context\x03\0H\x02\
-\x03\x02\x01&\x04\0\x0dcatalog-entry\x03\0J\x02\x03\x02\x01'\x04\0\x0ccatalog-it\
-em\x03\0L\x02\x03\x02\x01(\x04\0\x0dbackdrop-spec\x03\0N\x02\x03\x02\x01)\x04\0\x0a\
-input-span\x03\0P\x02\x03\x02\x01*\x04\0\x0ainput-chip\x03\0R\x02\x03\x02\x01+\x04\
-\0\x0emessage-sender\x03\0T\x02\x03\x02\x01,\x04\0\x0dwork-location\x03\0V\x02\x03\
-\x02\x01-\x04\0\x0emention-source\x03\0X\x02\x03\x02\x01.\x04\0\x0csend-options\x03\
-\0Z\x02\x03\x02\x01/\x04\0\x0fbackground-task\x03\0\\\x02\x03\x02\x010\x04\0\x09\
-extension\x03\0^\x02\x03\x02\x011\x04\0\x0dextension-ref\x03\0`\x02\x03\x02\x012\
-\x04\0\x04axis\x03\0b\x02\x03\x02\x013\x04\0\x0adrag-state\x03\0d\x02\x03\x02\x01\
-4\x04\0\x09drag-card\x03\0f\x02\x03\x02\x015\x04\0\x0freference-hover\x03\0h\x02\
-\x03\x02\x016\x04\0\x11notification-spec\x03\0j\x02\x03\x02\x017\x04\0\x0cnotifi\
-cation\x03\0l\x02\x03\x02\x018\x04\0\x12thread-token-usage\x03\0n\x02\x03\x02\x01\
-9\x04\0\x0cvector-scene\x03\0p\x02\x03\x02\x01:\x04\0\x0ctext-measure\x03\0r\x02\
-\x03\x02\x01;\x04\0\x0evector-zoom-op\x03\0t\x02\x03\x02\x01<\x04\0\x10capabilit\
-y-state\x03\0v\x02\x03\x02\x01=\x04\0\x0cusage-sample\x03\0x\x01ks\x01r\x09\x03u\
-rls\x05titles\x07loading\x7f\x08progressv\x0bcan-go-back\x7f\x0ecan-go-forward\x7f\
-\x05error\xfa\0\x07focused\x7f\x04zoomv\x04\0\x0cwebview-info\x03\0{\x01r\x04\x04\
-kinds\x07messages\x0cdefault-texts\x06origins\x04\0\x13webview-dialog-info\x03\0\
-}\x01r\x08\x02idy\x04pagey\x03urls\x04names\x08receivedw\x05totalw\x05states\x05\
-error\xfa\0\x04\0\x10webview-download\x03\0\x7f\x01o\x02ss\x01p\x81\x01\x01p}\x01\
-ky\x01r\x05\x06methods\x03urls\x07headers\x82\x01\x04body\x83\x01\x0atimeout-ms\x84\
-\x01\x04\0\x09http-spec\x03\0\x85\x01\x01k{\x01r\x05\x06status\x87\x01\x07header\
-s\x82\x01\x08receivedw\x04done\x7f\x05error\xfa\0\x04\0\x09http-info\x03\0\x88\x01\
-\x01r\x03\x04data\x83\x01\x05startw\x03endw\x04\0\x0ahttp-chunk\x03\0\x8a\x01\x01\
-r\x04\x03seqw\x05at-msw\x04host\x7f\x04texts\x04\0\x08log-line\x03\0\x8c\x01\x01\
-r\x02\x02ids\x05title\xfa\0\x04\0\x0cmenu-command\x03\0\x8e\x01\x01q\x03\x07comm\
-and\x01\x8f\x01\0\x09separator\0\0\x06system\x01s\0\x04\0\x09menu-item\x03\0\x90\
-\x01\x01p\x91\x01\x01r\x02\x05titles\x05items\x92\x01\x04\0\x04menu\x03\0\x93\x01\
-\x01r\x08\x07versions\x06commits\x05builts\x08app-paths\x08data-dirs\x04icon\xfa\
-\0\x0bsource-tree\xfa\0\x0chost-changes\x84\x01\x04\0\x0bapp-details\x03\0\x95\x01\
-\x01r\x04\x07currents\x0aown-folders\x0cother-folders\x0aother-names\x04\0\x10da\
-ta-folder-info\x03\0\x97\x01\x01m\x0b\x07threads\x0cthread-items\x05views\x07cat\
-alog\x0dnotifications\x0bkeybindings\x07plugins\x0cmentionables\x06models\x05fil\
-es\x08settings\x04\0\x05topic\x03\0\x99\x01\x01ps\x01k\x9b\x01\x01r\x02\x05topic\
-\x9a\x01\x07threads\x9c\x01\x04\0\x08interest\x03\0\x9d\x01\x01r\x04\x07versions\
-\x05notess\x09notes-urls\x09publisheds\x04\0\x0bapp-release\x03\0\x9f\x01\x01k\xa0\
-\x01\x01kw\x01r\x06\x09supported\x7f\x07channels\x05phases\x05newer\xa1\x01\x07c\
-hecked\xa2\x01\x05error\xfa\0\x04\0\x0bapp-updates\x03\0\xa3\x01\x01@\x01\x07mes\
-sages\x01\0\x04\0\x03log\x01\xa5\x01\x01p\x03\x01@\0\0\xa6\x01\x04\0\x08projects\
-\x01\xa7\x01\x01p\x05\x01@\0\0\xa8\x01\x04\0\x07threads\x01\xa9\x01\x01@\0\0\xfa\
-\0\x04\0\x0dactive-thread\x01\xaa\x01\x01k\x09\x01@\x01\x02ids\0\xab\x01\x04\0\x06\
-thread\x01\xac\x01\x01k\xd7\0\x01@\x01\x02ids\0\xad\x01\x04\0\x0fthread-location\
-\x01\xae\x01\x01p\xdd\0\x01@\x01\x06threads\0\xaf\x01\x04\0\x0cthread-tasks\x01\xb0\
-\x01\x01@\x01\x06threads\0\x7f\x04\0\x16thread-finished-unseen\x01\xb1\x01\x01@\x02\
-\x06threads\x04tasks\0\xfa\0\x04\0\x0btask-report\x01\xb2\x01\x01p\x0b\x01@\x01\x06\
-threads\0\xb3\x01\x04\0\x0cthread-items\x01\xb4\x01\x01k\x0d\x01@\x02\x06threads\
-\x04itemw\0\xb5\x01\x04\0\x0bthread-item\x01\xb6\x01\x01k\xd5\0\x01@\x02\x06thre\
-ads\x04itemw\0\xb7\x01\x04\0\x0bitem-sender\x01\xb8\x01\x01@\x02\x06threads\x04i\
-temw\0\x82\x01\x04\0\x09item-meta\x01\xb9\x01\x01@\x02\x06threads\x04itemw\0\xa2\
-\x01\x04\0\x09item-time\x01\xba\x01\x01@\x01\x06threads\0\xef\0\x04\0\x0btoken-u\
-sage\x01\xbb\x01\x01@\x01\x06threads\0w\x04\0\x14token-usage-revision\x01\xbc\x01\
-\x01p\x0f\x01@\0\0\xbd\x01\x04\0\x06models\x01\xbe\x01\x01p\x11\x01@\0\0\xbf\x01\
-\x04\0\x09providers\x01\xc0\x01\x01@\x01\x08providers\0\xfa\0\x04\0\x13provider-\
-fast-model\x01\xc1\x01\x01j\0\x01s\x01@\x01\x02on\x7f\0\xc2\x01\x04\0\x12set-cla\
-ude-enabled\x01\xc3\x01\x01@\0\0\x7f\x04\0\x09first-run\x01\xc4\x01\x01@\x01\x06\
-threads\0\xfa\0\x04\0\x0fthread-provider\x01\xc5\x01\x04\0\x0bcli-version\x01\xaa\
-\x01\x01p\x15\x01@\x01\x03cwds\0\xc6\x01\x04\0\x0eslash-commands\x01\xc7\x01\x04\
-\0\x06skills\x01\xc7\x01\x01@\x02\x06threads\x06skills\x7f\0\xc6\x01\x04\0\x0fth\
-read-commands\x01\xc8\x01\x01@\x03\x03cwds\x08commands\xc6\x01\x06skills\x9b\x01\
-\0\xc2\x01\x04\0\x16agent-project-commands\x01\xc9\x01\x01@\x03\x03cwds\x05query\
-s\x05limity\0\x9b\x01\x04\0\x0csearch-files\x01\xca\x01\x01@\0\0w\x04\0\x03now\x01\
-\xcb\x01\x01@\0\0z\x04\0\x0autc-offset\x01\xcc\x01\x01@\x01\x02ids\x01\0\x04\0\x0d\
-select-thread\x01\xcd\x01\x01@\x01\x03cwd\xfa\0\x01\0\x04\0\x0anew-thread\x01\xce\
-\x01\x04\0\x0fnew-pane-thread\x01\xce\x01\x04\0\x0ddelete-thread\x01\xcd\x01\x04\
-\0\x0earchive-thread\x01\xcd\x01\x04\0\x10unarchive-thread\x01\xcd\x01\x01p\x07\x01\
-@\0\0\xcf\x01\x04\0\x10archived-threads\x01\xd0\x01\x01@\x02\x04paths\x02toy\x01\
-\0\x04\0\x0cmove-project\x01\xd1\x01\x01@\x01\x04paths\x01\0\x04\0\x0eremove-pro\
-ject\x01\xd2\x01\x01@\x02\x04paths\x05image\xfa\0\x01\0\x04\0\x10set-project-ico\
-n\x01\xd3\x01\x01@\x02\x02ids\x02toy\x01\0\x04\0\x0bmove-thread\x01\xd4\x01\x01@\
-\x02\x02ids\x06folders\0\xc2\x01\x04\0\x15move-thread-to-folder\x01\xd5\x01\x01@\
-\0\x01\0\x04\0\x0bopen-folder\x01\xd6\x01\x01j\x01s\x01s\x01@\x03\x03cwds\x04nam\
-es\x06prompts\0\xd7\x01\x04\0\x13new-worktree-thread\x01\xd8\x01\x01@\x02\x06thr\
-eads\x04texts\0\xd7\x01\x04\0\x14move-to-new-worktree\x01\xd9\x01\x01p\x01\x01@\x03\
-\x06threads\x04texts\x0battachments\xda\x01\x01\0\x04\0\x04send\x01\xdb\x01\x01@\
-\x04\x06threads\x04texts\x0battachments\xda\x01\x07options\xdb\0\x01\0\x04\0\x09\
-send-with\x01\xdc\x01\x04\0\x0dqueue-message\x01\xdb\x01\x01o\x02s\xda\x01\x01k\xdd\
-\x01\x01@\x02\x06threads\x02idw\0\xde\x01\x04\0\x0funqueue-message\x01\xdf\x01\x01\
-@\x02\x06threads\x02idw\x01\0\x04\0\x0bsend-queued\x01\xe0\x01\x01@\x02\x06threa\
-ds\x02idw\0\xb7\x01\x04\0\x0foutgoing-sender\x01\xe1\x01\x01@\x01\x06threads\x01\
-\0\x04\0\x0bfork-thread\x01\xe2\x01\x01@\x02\x06threads\x04itemw\0\x7f\x04\0\x0d\
-item-forkable\x01\xe3\x01\x01@\x02\x06threads\x04itemw\0\xd7\x01\x04\0\x0efork-t\
-hread-at\x01\xe4\x01\x04\0\x09interrupt\x01\xe2\x01\x01@\x02\x06threads\x04tasks\
-\x01\0\x04\0\x09stop-task\x01\xe5\x01\x01@\x02\x06threads\x05model\xfa\0\x01\0\x04\
-\0\x09set-model\x01\xe6\x01\x01@\x02\x06threads\x06effort\xfa\0\x01\0\x04\0\x0as\
-et-effort\x01\xe7\x01\x01@\x02\x06threads\x05titles\x01\0\x04\0\x0drename-thread\
-\x01\xe8\x01\x01@\x02\x06threads\x04mode\x17\x01\0\x04\0\x08set-mode\x01\xe9\x01\
-\x01@\x04\x06threads\x07tool-ids\x05allow\x7f\x06always\x7f\x01\0\x04\0\x11answe\
-r-permission\x01\xea\x01\x01@\x03\x06threads\x07tool-ids\x07answers\x82\x01\x01\0\
-\x04\0\x0fanswer-question\x01\xeb\x01\x01@\x02\x06threads\x04itemw\x01\0\x04\0\x0f\
-toggle-expanded\x01\xec\x01\x01@\x02\x05tokens\x0bimages-only\x7f\x01\0\x04\0\x0a\
-pick-files\x01\xed\x01\x01@\x02\x05tokens\x06prompts\x01\0\x04\0\x0bpick-folder\x01\
-\xee\x01\x01j\x01\x01\x01s\x01@\x01\x04paths\0\xef\x01\x04\0\x11import-attachmen\
-t\x01\xf0\x01\x01@\x02\x05inputs\x05paths\x9b\x01\x01\0\x04\0\x12import-attachme\
-nts\x01\xf1\x01\x04\0\x0bfocus-input\x01\xcd\x01\x01@\x02\x02ids\x04texts\x01\0\x04\
-\0\x0eset-input-text\x01\xf2\x01\x01@\x04\x02ids\x05starty\x03endy\x04texts\x01\0\
-\x04\0\x13replace-input-range\x01\xf3\x01\x01p\xd1\0\x01@\x02\x02ids\x05spans\xf4\
-\x01\x01\0\x04\0\x0fset-input-spans\x01\xf5\x01\x01p\xd3\0\x01@\x02\x02ids\x05ch\
-ips\xf6\x01\x01\0\x04\0\x0fset-input-chips\x01\xf7\x01\x01@\x01\x06source\xd9\0\x01\
-\0\x04\0\x10set-mentionables\x01\xf8\x01\x01p\xd9\0\x01@\x01\x03cwds\0\xf9\x01\x04\
-\0\x0cmentionables\x01\xfa\x01\x01p\xdf\0\x01@\x01\x0aextensions\xfb\x01\x01\0\x04\
-\0\x06extend\x01\xfc\x01\x01p\xe1\0\x01@\x01\x05points\0\xfd\x01\x04\0\x0aextens\
-ions\x01\xfe\x01\x01@\x03\x06plugins\x04kinds\x05tokens\0\xfa\0\x04\0\x0fmention\
--context\x01\xff\x01\x01@\x01\x04texts\x01\0\x04\0\x11copy-to-clipboard\x01\x80\x02\
-\x01@\x01\x03urls\x01\0\x04\0\x08open-url\x01\x81\x02\x04\0\x0erequest-render\x01\
-\xd6\x01\x01@\x02\x04names\x05scene\xf1\0\x01\0\x04\0\x10set-vector-scene\x01\x82\
-\x02\x01@\x01\x04names\x01\0\x04\0\x12clear-vector-scene\x01\x83\x02\x01@\x02\x04\
-names\x02op\xf5\0\x01\0\x04\0\x0bvector-zoom\x01\x84\x02\x01p\xf3\0\x01o\x02vv\x01\
-p\x86\x02\x01@\x01\x05texts\x85\x02\0\x87\x02\x04\0\x0cmeasure-text\x01\x88\x02\x01\
-@\x02\x02msy\x05tokens\x01\0\x04\0\x09set-timer\x01\x89\x02\x01@\x02\x05panels\x05\
-propss\x01\0\x04\0\x0aopen-modal\x01\x8a\x02\x04\0\x0fopen-fullscreen\x01\x8a\x02\
-\x04\0\x0dopen-blocking\x01\x8a\x02\x04\0\x0bclose-modal\x01\xd6\x01\x01@\x02\x05\
-panel\xfa\0\x08delay-msy\x01\0\x04\0\x11set-modifier-hint\x01\x8b\x02\x01@\x02\x05\
-token\xfa\0\x08delay-msy\x01\0\x04\0\x0fwatch-modifiers\x01\x8c\x02\x01@\0\0\x9b\
-\x01\x04\0\x0eheld-modifiers\x01\x8d\x02\x01j\x01w\x01s\x01@\x01\x04spec\xeb\0\0\
-\x8e\x02\x04\0\x06notify\x01\x8f\x02\x01@\x01\x03keys\x01\0\x04\0\x15withdraw-no\
-tification\x01\x90\x02\x01p\xed\0\x01@\0\0\x91\x02\x04\0\x0dnotifications\x01\x92\
-\x02\x01@\x01\x02idw\x01\0\x04\0\x14dismiss-notification\x01\x93\x02\x01@\x02\x02\
-idw\x06action\xfa\0\x01\0\x04\0\x15activate-notification\x01\x94\x02\x01@\x01\x05\
-panel\xfa\0\x01\0\x04\0\x0fset-toast-panel\x01\x95\x02\x01@\x02\x09reference\xc3\
-\0\x09placement\xc5\0\x01\0\x04\0\x04open\x01\x96\x02\x01@\x01\x09reference\xc3\0\
-\x01\0\x04\0\x0dopen-choosing\x01\x97\x02\x04\0\x0bopen-in-tab\x01\x97\x02\x04\0\
-\x05close\x01\x97\x02\x01p\xc7\0\x01@\0\0\x98\x02\x04\0\x05views\x01\x99\x02\x01\
-@\0\0\xa2\x01\x04\0\x0cfocused-view\x01\x9a\x02\x01p\xc3\0\x01@\x01\x0areference\
-s\x9b\x02\x01\0\x04\0\x0dset-offscreen\x01\x9c\x02\x01@\0\0\x9b\x02\x04\0\x09off\
-screen\x01\x9d\x02\x01k\xc9\0\x01@\x01\x07context\x9e\x02\x01\0\x04\0\x15set-wor\
-kspace-context\x01\x9f\x02\x01@\0\0\x9e\x02\x04\0\x11current-workspace\x01\xa0\x02\
-\x04\0\x0fclick-modifiers\x01\x8d\x02\x04\0\x0euser-input-age\x01\x9a\x02\x01@\x01\
-\x04vieww\x01\0\x04\0\x0afocus-view\x01\xa1\x02\x04\0\x11focus-view-itself\x01\xa1\
-\x02\x01@\x01\x04keys\x9b\x01\x01\0\x04\0\x0dset-view-keys\x01\xa2\x02\x01@\x01\x05\
-names\x9b\x01\x01\0\x04\0\x0escope-commands\x01\xa3\x02\x01@\x02\x04names\x05sta\
-te'\x01\0\x04\0\x11set-command-state\x01\xa4\x02\x01o\x02s\xe3\0\x01p\xa5\x02\x01\
-@\x01\x07targets\xa6\x02\x01\0\x04\0\x0alist-drops\x01\xa7\x02\x01@\x03\x08prefi\
-xes\x9b\x01\x05drawn\x9b\x01\x06actions\x01\0\x04\0\x0bwatch-drags\x01\xa8\x02\x01\
-k\xe5\0\x01@\0\0\xa9\x02\x04\0\x0ccurrent-drag\x01\xaa\x02\x01@\x02\x07targets\x9b\
-\x01\x06actions\x01\0\x04\0\x15watch-reference-drops\x01\xab\x02\x01k\xe9\0\x01@\
-\0\0\xac\x02\x04\0\x11hovered-reference\x01\xad\x02\x01p\xe7\0\x01@\x01\x05cards\
-\xae\x02\x01\0\x04\0\x0adrag-cards\x01\xaf\x02\x01@\x01\x08prefixes\x9b\x01\x01\0\
-\x04\0\x0bglide-nodes\x01\xb0\x02\x01@\x01\x06actions\x01\0\x04\0\x0edivider-cli\
-cks\x01\xb1\x02\x01o\x02sy\x01p\xb2\x02\x01@\x01\x07sliders\xb3\x02\x01\0\x04\0\x07\
-sliders\x01\xb4\x02\x04\0\x0fscoped-commands\x01\x8d\x02\x01p\xcb\0\x01@\x01\x07\
-entries\xb5\x02\x01\0\x04\0\x0fpublish-catalog\x01\xb6\x02\x01p\xcd\0\x01@\0\0\xb7\
-\x02\x04\0\x07catalog\x01\xb8\x02\x04\0\x05visit\x01\x90\x02\x04\0\x06recent\x01\
-\x8d\x02\x01@\0\0s\x04\0\x0ecurrent-layout\x01\xb9\x02\x01@\x01\x06layouts\x01\0\
-\x04\0\x0aset-layout\x01\xba\x02\x01p#\x01@\0\0\xbb\x02\x04\0\x08surfaces\x01\xbc\
-\x02\x01p)\x01@\0\0\xbd\x02\x04\0\x11settings-sections\x01\xbe\x02\x01p-\x01@\0\0\
-\xbf\x02\x04\0\x0bkeybindings\x01\xc0\x02\x01@\x02\x02ids\x04keys\x9c\x01\0\xc2\x01\
-\x04\0\x0eset-keybinding\x01\xc1\x02\x01@\x01\x04names\0\x9b\x01\x04\0\x08keys-f\
-or\x01\xc2\x02\x01@\x01\x02on\x7f\x01\0\x04\0\x0ccapture-keys\x01\xc3\x02\x01p%\x01\
-@\0\0\xc4\x02\x04\0\x08commands\x01\xc5\x02\x04\0\x0brun-command\x01\xcd\x01\x01\
-@\x03\x06plugins\x06methods\x04args\x9b\x01\x01\0\x04\0\x0bcall-plugin\x01\xc6\x02\
-\x01p\x19\x01@\0\0\xc7\x02\x04\0\x07plugins\x01\xc8\x02\x04\0\x0dreload-plugin\x01\
-\xcd\x01\x01@\x02\x02ids\x07enabled\x7f\x01\0\x04\0\x12set-plugin-enabled\x01\xc9\
-\x02\x04\0\x14recheck-requirements\x01\xd6\x01\x01p\x1f\x01@\0\0\xca\x02\x04\0\x0e\
-plugin-sources\x01\xcb\x02\x01@\x02\x02ids\x02on\x7f\x01\0\x04\0\x16set-plugin-l\
-ive-reload\x01\xcc\x02\x04\0\x10customize-plugin\x01\xcd\x01\x01@\x02\x04names\x04\
-ideas\x01\0\x04\0\x0dcreate-plugin\x01\xcd\x02\x04\0\x13merge-plugin-update\x01\xcd\
-\x01\x04\0\x0creset-plugin\x01\xcd\x01\x01@\0\0/\x04\0\x09toolchain\x01\xce\x02\x04\
-\0\x11install-toolchain\x01\xd6\x01\x04\0\x10remove-toolchain\x01\xd6\x01\x01@\x01\
-\x09overrides\xb3\x02\x01\0\x04\0\x09set-theme\x01\xcf\x02\x01@\0\07\x04\0\x0dcl\
-aude-config\x01\xd0\x02\x01o\x02\x7f\xfa\0\x01@\0\0\xd1\x02\x04\0\x16legacy-clau\
-de-settings\x01\xd2\x02\x01@\x01\x03dir\xfa\0\0\xc2\x01\x04\0\x15set-claude-conf\
-ig-dir\x01\xd3\x02\x04\0\x0fprompt-cache-1h\x01\xc4\x01\x04\0\x13set-prompt-cach\
-e-1h\x01\xc3\x01\x01@\0\0y\x04\0\x14idle-session-minutes\x01\xd4\x02\x01@\x01\x07\
-minutesy\0\xc2\x01\x04\0\x18set-idle-session-minutes\x01\xd5\x02\x01o\x02\xfa\0\xfa\
-\0\x01@\x01\x08provider\xfa\0\0\xd6\x02\x04\0\x10mini-agent-model\x01\xd7\x02\x01\
-@\x01\x06choice\xfa\0\0\xc2\x01\x04\0\x14set-mini-agent-model\x01\xd8\x02\x01@\0\
-\09\x04\0\x13new-thread-defaults\x01\xd9\x02\x01@\x01\x08defaults9\0\xc2\x01\x04\
-\0\x17set-new-thread-defaults\x01\xda\x02\x01@\x01\x03keys\0\xfa\0\x04\0\x06kv-g\
-et\x01\xdb\x02\x01@\x02\x03keys\x05value\xfa\0\x01\0\x04\0\x06kv-set\x01\xdc\x02\
-\x04\0\x09state-get\x01\xdb\x02\x04\0\x09state-set\x01\xdc\x02\x04\0\x0astate-ke\
-ys\x01\x8d\x02\x01@\x01\x04names\0\xf7\0\x04\0\x0acapability\x01\xdd\x02\x01@\x01\
-\x05doings\0\x7f\x04\0\x10refuse-hal-input\x01\xde\x02\x01@\x02\x02ids\x04opts1\0\
-\xc2\x01\x04\0\x0dprocess-spawn\x01\xdf\x02\x01p3\x01@\0\0\xe0\x02\x04\0\x09proc\
-esses\x01\xe1\x02\x01k3\x01@\x01\x02ids\0\xe2\x02\x04\0\x07process\x01\xe3\x02\x01\
-@\x01\x02ids\0\x84\x01\x04\0\x0bprocess-pid\x01\xe4\x02\x01k5\x01@\x03\x02ids\x06\
-offsetw\x09max-bytesy\0\xe5\x02\x04\0\x0cprocess-read\x01\xe6\x02\x01@\x02\x02id\
-s\x04data\x83\x01\0\xc2\x01\x04\0\x0dprocess-write\x01\xe7\x02\x04\0\x13process-\
-close-stdin\x01\xcd\x01\x01@\x03\x02ids\x04rows{\x04cols{\x01\0\x04\0\x0eprocess\
--resize\x01\xe8\x02\x01kz\x01@\x02\x02ids\x06signal\xe9\x02\x01\0\x04\0\x0cproce\
-ss-kill\x01\xea\x02\x04\0\x0eprocess-forget\x01\xcd\x01\x01@\x02\x06workers\x07m\
-essages\0\xc2\x01\x04\0\x0bworker-post\x01\xeb\x02\x01@\x01\x06workers\x01\0\x04\
-\0\x0bworker-stop\x01\xec\x02\x04\0\x0bworker-emit\x01\xa5\x01\x01@\x01\x04infos\
-\0\xc2\x01\x04\0\x0dagent-provide\x01\xed\x02\x01@\x02\x07sessions\x06eventss\0\xc2\
-\x01\x04\0\x0aagent-emit\x01\xee\x02\x01@\x02\x06offerss\x08complete\x7f\0\xc2\x01\
-\x04\0\x0cimport-offer\x01\xef\x02\x01@\x02\x02ids\x0cconversation\xd7\x01\0\xc2\
-\x01\x04\0\x0eimport-deliver\x01\xf0\x02\x04\0\x0aimportable\x01\xb9\x02\x04\0\x0e\
-import-refresh\x01\xd6\x01\x01@\x02\x06plugins\x02ids\0\xc2\x01\x04\0\x13import-\
-conversation\x01\xf1\x02\x04\0\x08home-dir\x01\xb9\x02\x01j\x01\x83\x01\x01s\x01\
-@\x03\x04paths\x06offsetw\x09max-bytesy\0\xf2\x02\x04\0\x0fread-file-range\x01\xf3\
-\x02\x01@\0\0\xf9\0\x04\0\x0eresource-usage\x01\xf4\x02\x01@\x02\x03pidy\x05forc\
-e\x7f\0\xc2\x01\x04\0\x0bend-process\x01\xf5\x02\x01p\xc1\0\x01j\x01\xf6\x02\x01\
-s\x01@\x01\x04paths\0\xf7\x02\x04\0\x0bread-folder\x01\xf8\x02\x01j\x01y\x01s\x01\
-@\x01\x04paths\0\xf9\x02\x04\0\x09file-open\x01\xfa\x02\x01k;\x01@\x01\x06handle\
-y\0\xfb\x02\x04\0\x04file\x01\xfc\x02\x01@\x04\x06handley\x05startw\x05county\x0e\
-max-line-bytesy\0\x9b\x01\x04\0\x0afile-lines\x01\xfd\x02\x01@\x02\x06handley\x04\
-linew\x01\0\x04\0\x10file-view-scroll\x01\xfe\x02\x01k=\x01@\x01\x06handley\0\xff\
-\x02\x04\0\x0ffile-view-state\x01\x80\x03\x01@\x01\x04keys\x82\x01\x01\0\x04\0\x0e\
-file-view-keys\x01\x81\x03\x01@\x03\x06handley\x05querys\x0ecase-sensitive\x7f\x01\
-\0\x04\0\x09file-find\x01\x82\x03\x01@\x01\x06handley\0\xfa\0\x04\0\x12file-view\
--language\x01\x83\x03\x01@\x02\x06handley\x08language\xfa\0\x01\0\x04\0\x16set-f\
-ile-view-language\x01\x84\x03\x01@\x02\x06handley\x04wrap\x7f\x01\0\x04\0\x12set\
--file-view-wrap\x01\x85\x03\x04\0\x09languages\x01\x8d\x02\x01k?\x01@\x01\x06han\
-dley\0\x86\x03\x04\0\x0ffile-find-state\x01\x87\x03\x01@\x02\x06handley\x07forwa\
-rd\x7f\0\xa2\x01\x04\0\x0efile-find-next\x01\x88\x03\x01@\x02\x02ids\x05childy\x01\
-\0\x04\0\x0fscroll-to-child\x01\x89\x03\x04\0\x0escroll-to-node\x01\xcd\x01\x01k\
-\xcf\0\x01@\x02\x02ids\x04spec\x8a\x03\x01\0\x04\0\x0dbackdrop-blur\x01\x8b\x03\x01\
-@\x01\x06radiusv\x01\0\x04\0\x08set-blur\x01\x8c\x03\x01@\x02\x07windows\x7f\x05\
-panes\x7f\x01\0\x04\0\x0aset-motion\x01\x8d\x03\x01@\x02\x02uis\x04monos\x01\0\x04\
-\0\x09set-fonts\x01\x8e\x03\x01@\x02\x02uiv\x04monov\x01\0\x04\0\x0dset-text-siz\
-e\x01\x8f\x03\x01@\x01\x06handley\x01\0\x04\0\x0afile-close\x01\x90\x03\x01@\x01\
-\x04paths\0\xf2\x02\x04\0\x09read-file\x01\x91\x03\x01@\x02\x04paths\x02on\x7f\0\
-\xc2\x01\x04\0\x05watch\x01\x92\x03\x01@\x02\x04paths\x04data\x83\x01\0\xc2\x01\x04\
-\0\x0awrite-file\x01\x93\x03\x01@\x02\x03srcs\x03dsts\0\xc2\x01\x04\0\x09copy-fi\
-le\x01\x94\x03\x01@\x01\x04paths\0\xc2\x01\x04\0\x0bremove-file\x01\x95\x03\x01@\
-\x02\x04paths\x09max-widthy\0\xc2\x01\x04\0\x0ascreenshot\x01\x96\x03\x01@\x02\x03\
-cwds\x06prompts\0s\x04\0\x0cstart-thread\x01\x97\x03\x01@\x03\x03cwds\x06prompts\
-\x07options\x13\0\xd7\x01\x04\0\x11start-thread-with\x01\x98\x03\x01@\x02\x03url\
-s\x09on-changes\0\xf9\x02\x04\0\x0cwebview-open\x01\x99\x03\x01@\x02\x02ids\x06h\
-andle\x84\x01\x01\0\x04\0\x0cwebview-show\x01\x9a\x03\x01@\x02\x06handley\x03url\
-s\x01\0\x04\0\x10webview-navigate\x01\x9b\x03\x04\0\x0cwebview-back\x01\x90\x03\x04\
-\0\x0fwebview-forward\x01\x90\x03\x04\0\x0ewebview-reload\x01\x90\x03\x04\0\x0cw\
-ebview-stop\x01\x90\x03\x01k\xfc\0\x01@\x01\x06handley\0\x9c\x03\x04\0\x0dwebvie\
-w-state\x01\x9d\x03\x04\0\x0dwebview-focus\x01\x90\x03\x01@\x02\x06handley\x04zo\
-omv\x01\0\x04\0\x10webview-set-zoom\x01\x9e\x03\x04\0\x0cselect-input\x01\xcd\x01\
-\x01@\x03\x06handley\x05querys\x07forward\x7f\x01\0\x04\0\x0cwebview-find\x01\x9f\
-\x03\x04\0\x0dwebview-close\x01\x90\x03\x01k\xfe\0\x01@\x01\x06handley\0\xa0\x03\
-\x04\0\x0ewebview-dialog\x01\xa1\x03\x01@\x03\x06handley\x02ok\x7f\x04texts\x01\0\
-\x04\0\x15webview-answer-dialog\x01\xa2\x03\x01p\x80\x01\x01@\0\0\xa3\x03\x04\0\x11\
-webview-downloads\x01\xa4\x03\x01@\x01\x02idy\x01\0\x04\0\x17webview-download-ca\
-ncel\x01\xa5\x03\x04\0\x17webview-download-reveal\x01\xa5\x03\x04\0\x17webview-d\
-ownload-forget\x01\xa5\x03\x01@\x02\x07request\x86\x01\x09on-changes\0\xf9\x02\x04\
-\0\x0chttp-request\x01\xa6\x03\x01k\x89\x01\x01@\x01\x06handley\0\xa7\x03\x04\0\x0a\
-http-state\x01\xa8\x03\x01k\x8b\x01\x01@\x03\x06handley\x06offsetw\x09max-bytesy\
-\0\xa9\x03\x04\0\x09http-read\x01\xaa\x03\x04\0\x0bhttp-cancel\x01\x90\x03\x04\0\
-\x0bhttp-forget\x01\x90\x03\x01p\x8d\x01\x01@\x03\x06plugin\xfa\0\x05afterw\x05l\
-imity\0\xab\x03\x04\0\x09log-lines\x01\xac\x03\x04\0\x0blog-to-disk\x01\x9a\x02\x04\
-\0\x08log-file\x01\xb9\x02\x04\0\x0fset-log-to-disk\x01\xd5\x02\x01p\x94\x01\x01\
-@\x01\x05menus\xad\x03\x01\0\x04\0\x09set-menus\x01\xae\x03\x01@\0\0\x96\x01\x04\
-\0\x08app-info\x01\xaf\x03\x04\0\x08app-name\x01\xb9\x02\x04\0\x08app-icon\x01\xb9\
-\x02\x01@\x01\x04names\0\xc2\x01\x04\0\x0cset-app-icon\x01\xb0\x03\x01@\0\0\x98\x01\
-\x04\0\x0cdata-folders\x01\xb1\x03\x01@\x01\x06choices\0\xc2\x01\x04\0\x0fset-da\
-ta-folder\x01\xb2\x03\x01@\0\0\xc2\x01\x04\0\x15request-profile-reset\x01\xb3\x03\
-\x01p\x9e\x01\x01@\x01\x09interests\xb4\x03\x01\0\x04\0\x09subscribe\x01\xb5\x03\
-\x01@\x02\x04vieww\x09interests\xb4\x03\x01\0\x04\0\x0esubscribe-view\x01\xb6\x03\
-\x01@\0\0\xa4\x01\x04\0\x0dupdate-status\x01\xb7\x03\x04\0\x11check-for-updates\x01\
-\xb3\x03\x04\0\x0einstall-update\x01\xb3\x03\x01@\x01\x07channels\0\xc2\x01\x04\0\
-\x12set-update-channel\x01\xb8\x03\x03\0\x15hal:plugin/host@0.1.0\x05>\x02\x03\0\
-\0\x08manifest\x03\0\x08manifest\x03\0?\x02\x03\0\0\x04node\x03\0\x04node\x03\0A\
-\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\0C\x02\x03\0\0\x08ui-event\x03\0\
-\x08ui-event\x03\0E\x02\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\0G\x02\x03\
-\0\0\x06caller\x03\0\x06caller\x03\0I\x01@\0\0\xc0\0\x04\0\x08manifest\x01K\x01k\
-s\x01@\x01\x08previous\xcc\0\x01\0\x04\0\x04init\x01M\x01p\xc2\0\x01@\x01\x04vie\
-w\xc4\0\0\xce\0\x04\0\x06render\x01O\x01@\x03\x04view\xc4\0\x04lists\x03keys\0\xce\
-\0\x04\0\x0brender-item\x01P\x01k\xc4\0\x01@\x02\x04view\xd1\0\x05event\xc6\0\x01\
-\0\x04\0\x06handle\x01R\x01@\x01\x05event\xc8\0\x01\0\x04\0\x0don-host-event\x01\
-S\x01@\0\0\xcc\0\x04\0\x0asave-state\x01T\x01ps\x01j\x01s\x01s\x01@\x03\x06metho\
-ds\x04args\xd5\0\x06caller\xca\0\0\xd6\0\x04\0\x04call\x01W\x01@\x02\x04names\x07\
-messages\x01\0\x04\0\x06worker\x01X\x04\0\x17hal:plugin/plugin@0.1.0\x04\0\x0b\x0c\
-\x01\0\x06plugin\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-componen\
-t\x070.262.0\x10wit-bindgen-rust\x060.63.0";
+n-usage\x02\x03\0\0\x05color\x02\x03\0\0\x0cvector-scene\x02\x03\0\0\x0ctext-mea\
+sure\x02\x03\0\0\x0evector-zoom-op\x02\x03\0\0\x10capability-state\x02\x03\0\0\x0c\
+usage-sample\x01B\xcc\x05\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\
+\x02\x01\x02\x04\0\x07project\x03\0\x02\x02\x03\x02\x01\x03\x04\0\x0ethread-summ\
+ary\x03\0\x04\x02\x03\x02\x01\x04\x04\0\x0farchived-thread\x03\0\x06\x02\x03\x02\
+\x01\x05\x04\0\x0bthread-info\x03\0\x08\x02\x03\x02\x01\x06\x04\0\x08item-key\x03\
+\0\x0a\x02\x03\x02\x01\x07\x04\0\x04item\x03\0\x0c\x02\x03\x02\x01\x08\x04\0\x0a\
+model-info\x03\0\x0e\x02\x03\x02\x01\x09\x04\0\x0dprovider-info\x03\0\x10\x02\x03\
+\x02\x01\x0a\x04\0\x0ethread-options\x03\0\x12\x02\x03\x02\x01\x0b\x04\0\x0dslas\
+h-command\x03\0\x14\x02\x03\x02\x01\x0c\x04\0\x0fpermission-mode\x03\0\x16\x02\x03\
+\x02\x01\x0d\x04\0\x0dplugin-status\x03\0\x18\x02\x03\x02\x01\x0e\x04\0\x0dplugi\
+n-update\x03\0\x1a\x02\x03\x02\x01\x0f\x04\0\x0cplugin-build\x03\0\x1c\x02\x03\x02\
+\x01\x10\x04\0\x0dplugin-source\x03\0\x1e\x02\x03\x02\x01\x11\x04\0\x0asource-gi\
+t\x03\0\x20\x02\x03\x02\x01\x12\x04\0\x0bsurface-ref\x03\0\"\x02\x03\x02\x01\x13\
+\x04\0\x0bcommand-ref\x03\0$\x02\x03\x02\x01\x14\x04\0\x0dcommand-state\x03\0&\x02\
+\x03\x02\x01\x15\x04\0\x10settings-section\x03\0(\x02\x03\x02\x01\x16\x04\0\x0ds\
+ettings-item\x03\0*\x02\x03\x02\x01\x17\x04\0\x0akeybinding\x03\0,\x02\x03\x02\x01\
+\x18\x04\0\x0etoolchain-info\x03\0.\x02\x03\x02\x01\x19\x04\0\x0dspawn-options\x03\
+\00\x02\x03\x02\x01\x1a\x04\0\x0cprocess-info\x03\02\x02\x03\x02\x01\x1b\x04\0\x13\
+process-read-result\x03\04\x02\x03\x02\x01\x1c\x04\0\x12claude-config-info\x03\0\
+6\x02\x03\x02\x01\x1d\x04\0\x0fthread-defaults\x03\08\x02\x03\x02\x01\x1e\x04\0\x09\
+file-info\x03\0:\x02\x03\x02\x01\x1f\x04\0\x0efile-view-info\x03\0<\x02\x03\x02\x01\
+\x20\x04\0\x0efile-find-info\x03\0>\x02\x03\x02\x01!\x04\0\x0cfolder-entry\x03\0\
+@\x02\x03\x02\x01\"\x04\0\x09reference\x03\0B\x02\x03\x02\x01#\x04\0\x09placemen\
+t\x03\0D\x02\x03\x02\x01$\x04\0\x0aview-entry\x03\0F\x02\x03\x02\x01%\x04\0\x11w\
+orkspace-context\x03\0H\x02\x03\x02\x01&\x04\0\x0dcatalog-entry\x03\0J\x02\x03\x02\
+\x01'\x04\0\x0ccatalog-item\x03\0L\x02\x03\x02\x01(\x04\0\x0dbackdrop-spec\x03\0\
+N\x02\x03\x02\x01)\x04\0\x0ainput-span\x03\0P\x02\x03\x02\x01*\x04\0\x0ainput-ch\
+ip\x03\0R\x02\x03\x02\x01+\x04\0\x0emessage-sender\x03\0T\x02\x03\x02\x01,\x04\0\
+\x0dwork-location\x03\0V\x02\x03\x02\x01-\x04\0\x0emention-source\x03\0X\x02\x03\
+\x02\x01.\x04\0\x0csend-options\x03\0Z\x02\x03\x02\x01/\x04\0\x0fbackground-task\
+\x03\0\\\x02\x03\x02\x010\x04\0\x09extension\x03\0^\x02\x03\x02\x011\x04\0\x0dex\
+tension-ref\x03\0`\x02\x03\x02\x012\x04\0\x04axis\x03\0b\x02\x03\x02\x013\x04\0\x0a\
+drag-state\x03\0d\x02\x03\x02\x014\x04\0\x09drag-card\x03\0f\x02\x03\x02\x015\x04\
+\0\x0freference-hover\x03\0h\x02\x03\x02\x016\x04\0\x11notification-spec\x03\0j\x02\
+\x03\x02\x017\x04\0\x0cnotification\x03\0l\x02\x03\x02\x018\x04\0\x12thread-toke\
+n-usage\x03\0n\x02\x03\x02\x019\x04\0\x05color\x03\0p\x02\x03\x02\x01:\x04\0\x0c\
+vector-scene\x03\0r\x02\x03\x02\x01;\x04\0\x0ctext-measure\x03\0t\x02\x03\x02\x01\
+<\x04\0\x0evector-zoom-op\x03\0v\x02\x03\x02\x01=\x04\0\x10capability-state\x03\0\
+x\x02\x03\x02\x01>\x04\0\x0cusage-sample\x03\0z\x01ks\x01r\x09\x03urls\x05titles\
+\x07loading\x7f\x08progressv\x0bcan-go-back\x7f\x0ecan-go-forward\x7f\x05error\xfc\
+\0\x07focused\x7f\x04zoomv\x04\0\x0cwebview-info\x03\0}\x01r\x04\x04kinds\x07mes\
+sages\x0cdefault-texts\x06origins\x04\0\x13webview-dialog-info\x03\0\x7f\x01r\x08\
+\x02idy\x04pagey\x03urls\x04names\x08receivedw\x05totalw\x05states\x05error\xfc\0\
+\x04\0\x10webview-download\x03\0\x81\x01\x01o\x02ss\x01p\x83\x01\x01p}\x01ky\x01\
+r\x05\x06methods\x03urls\x07headers\x84\x01\x04body\x85\x01\x0atimeout-ms\x86\x01\
+\x04\0\x09http-spec\x03\0\x87\x01\x01k{\x01r\x05\x06status\x89\x01\x07headers\x84\
+\x01\x08receivedw\x04done\x7f\x05error\xfc\0\x04\0\x09http-info\x03\0\x8a\x01\x01\
+r\x03\x04data\x85\x01\x05startw\x03endw\x04\0\x0ahttp-chunk\x03\0\x8c\x01\x01r\x04\
+\x03seqw\x05at-msw\x04host\x7f\x04texts\x04\0\x08log-line\x03\0\x8e\x01\x01r\x02\
+\x02ids\x05title\xfc\0\x04\0\x0cmenu-command\x03\0\x90\x01\x01q\x03\x07command\x01\
+\x91\x01\0\x09separator\0\0\x06system\x01s\0\x04\0\x09menu-item\x03\0\x92\x01\x01\
+p\x93\x01\x01r\x02\x05titles\x05items\x94\x01\x04\0\x04menu\x03\0\x95\x01\x01r\x08\
+\x07versions\x06commits\x05builts\x08app-paths\x08data-dirs\x04icon\xfc\0\x0bsou\
+rce-tree\xfc\0\x0chost-changes\x86\x01\x04\0\x0bapp-details\x03\0\x97\x01\x01r\x04\
+\x07currents\x0aown-folders\x0cother-folders\x0aother-names\x04\0\x10data-folder\
+-info\x03\0\x99\x01\x01m\x0b\x07threads\x0cthread-items\x05views\x07catalog\x0dn\
+otifications\x0bkeybindings\x07plugins\x0cmentionables\x06models\x05files\x08set\
+tings\x04\0\x05topic\x03\0\x9b\x01\x01ps\x01k\x9d\x01\x01r\x02\x05topic\x9c\x01\x07\
+threads\x9e\x01\x04\0\x08interest\x03\0\x9f\x01\x01r\x04\x07versions\x05notess\x09\
+notes-urls\x09publisheds\x04\0\x0bapp-release\x03\0\xa1\x01\x01k\xa2\x01\x01kw\x01\
+r\x06\x09supported\x7f\x07channels\x05phases\x05newer\xa3\x01\x07checked\xa4\x01\
+\x05error\xfc\0\x04\0\x0bapp-updates\x03\0\xa5\x01\x01@\x01\x07messages\x01\0\x04\
+\0\x03log\x01\xa7\x01\x01p\x03\x01@\0\0\xa8\x01\x04\0\x08projects\x01\xa9\x01\x01\
+p\x05\x01@\0\0\xaa\x01\x04\0\x07threads\x01\xab\x01\x01@\0\0\xfc\0\x04\0\x0dacti\
+ve-thread\x01\xac\x01\x01k\x09\x01@\x01\x02ids\0\xad\x01\x04\0\x06thread\x01\xae\
+\x01\x01k\xd7\0\x01@\x01\x02ids\0\xaf\x01\x04\0\x0fthread-location\x01\xb0\x01\x01\
+p\xdd\0\x01@\x01\x06threads\0\xb1\x01\x04\0\x0cthread-tasks\x01\xb2\x01\x01@\x01\
+\x06threads\0\x7f\x04\0\x16thread-finished-unseen\x01\xb3\x01\x01@\x02\x06thread\
+s\x04tasks\0\xfc\0\x04\0\x0btask-report\x01\xb4\x01\x01p\x0b\x01@\x01\x06threads\
+\0\xb5\x01\x04\0\x0cthread-items\x01\xb6\x01\x01k\x0d\x01@\x02\x06threads\x04ite\
+mw\0\xb7\x01\x04\0\x0bthread-item\x01\xb8\x01\x01k\xd5\0\x01@\x02\x06threads\x04\
+itemw\0\xb9\x01\x04\0\x0bitem-sender\x01\xba\x01\x01@\x02\x06threads\x04itemw\0\x84\
+\x01\x04\0\x09item-meta\x01\xbb\x01\x01@\x02\x06threads\x04itemw\0\xa4\x01\x04\0\
+\x09item-time\x01\xbc\x01\x01@\x01\x06threads\0\xef\0\x04\0\x0btoken-usage\x01\xbd\
+\x01\x01@\x01\x06threads\0w\x04\0\x14token-usage-revision\x01\xbe\x01\x01p\x0f\x01\
+@\0\0\xbf\x01\x04\0\x06models\x01\xc0\x01\x01p\x11\x01@\0\0\xc1\x01\x04\0\x09pro\
+viders\x01\xc2\x01\x01@\x01\x08providers\0\xfc\0\x04\0\x13provider-fast-model\x01\
+\xc3\x01\x01j\0\x01s\x01@\x01\x02on\x7f\0\xc4\x01\x04\0\x12set-claude-enabled\x01\
+\xc5\x01\x01@\0\0\x7f\x04\0\x09first-run\x01\xc6\x01\x01@\x01\x06threads\0\xfc\0\
+\x04\0\x0fthread-provider\x01\xc7\x01\x04\0\x0bcli-version\x01\xac\x01\x01p\x15\x01\
+@\x01\x03cwds\0\xc8\x01\x04\0\x0eslash-commands\x01\xc9\x01\x04\0\x06skills\x01\xc9\
+\x01\x01@\x02\x06threads\x06skills\x7f\0\xc8\x01\x04\0\x0fthread-commands\x01\xca\
+\x01\x01@\x03\x03cwds\x08commands\xc8\x01\x06skills\x9d\x01\0\xc4\x01\x04\0\x16a\
+gent-project-commands\x01\xcb\x01\x01@\x03\x03cwds\x05querys\x05limity\0\x9d\x01\
+\x04\0\x0csearch-files\x01\xcc\x01\x01@\0\0w\x04\0\x03now\x01\xcd\x01\x01@\0\0z\x04\
+\0\x0autc-offset\x01\xce\x01\x01@\x01\x02ids\x01\0\x04\0\x0dselect-thread\x01\xcf\
+\x01\x01@\x01\x03cwd\xfc\0\x01\0\x04\0\x0anew-thread\x01\xd0\x01\x04\0\x0fnew-pa\
+ne-thread\x01\xd0\x01\x04\0\x0ddelete-thread\x01\xcf\x01\x04\0\x0earchive-thread\
+\x01\xcf\x01\x04\0\x10unarchive-thread\x01\xcf\x01\x01p\x07\x01@\0\0\xd1\x01\x04\
+\0\x10archived-threads\x01\xd2\x01\x01@\x02\x04paths\x02toy\x01\0\x04\0\x0cmove-\
+project\x01\xd3\x01\x01@\x01\x04paths\x01\0\x04\0\x0eremove-project\x01\xd4\x01\x01\
+@\x02\x04paths\x05image\xfc\0\x01\0\x04\0\x10set-project-icon\x01\xd5\x01\x01@\x02\
+\x02ids\x02toy\x01\0\x04\0\x0bmove-thread\x01\xd6\x01\x01@\x02\x02ids\x06folders\
+\0\xc4\x01\x04\0\x15move-thread-to-folder\x01\xd7\x01\x01@\0\x01\0\x04\0\x0bopen\
+-folder\x01\xd8\x01\x01j\x01s\x01s\x01@\x03\x03cwds\x04names\x06prompts\0\xd9\x01\
+\x04\0\x13new-worktree-thread\x01\xda\x01\x01@\x02\x06threads\x04texts\0\xd9\x01\
+\x04\0\x14move-to-new-worktree\x01\xdb\x01\x01p\x01\x01@\x03\x06threads\x04texts\
+\x0battachments\xdc\x01\x01\0\x04\0\x04send\x01\xdd\x01\x01@\x04\x06threads\x04t\
+exts\x0battachments\xdc\x01\x07options\xdb\0\x01\0\x04\0\x09send-with\x01\xde\x01\
+\x04\0\x0dqueue-message\x01\xdd\x01\x01o\x02s\xdc\x01\x01k\xdf\x01\x01@\x02\x06t\
+hreads\x02idw\0\xe0\x01\x04\0\x0funqueue-message\x01\xe1\x01\x01@\x02\x06threads\
+\x02idw\x01\0\x04\0\x0bsend-queued\x01\xe2\x01\x01@\x02\x06threads\x02idw\0\xb9\x01\
+\x04\0\x0foutgoing-sender\x01\xe3\x01\x01@\x01\x06threads\x01\0\x04\0\x0bfork-th\
+read\x01\xe4\x01\x01@\x02\x06threads\x04itemw\0\x7f\x04\0\x0ditem-forkable\x01\xe5\
+\x01\x01@\x02\x06threads\x04itemw\0\xd9\x01\x04\0\x0efork-thread-at\x01\xe6\x01\x04\
+\0\x09interrupt\x01\xe4\x01\x01@\x02\x06threads\x04tasks\x01\0\x04\0\x09stop-tas\
+k\x01\xe7\x01\x01@\x02\x06threads\x05model\xfc\0\x01\0\x04\0\x09set-model\x01\xe8\
+\x01\x01@\x02\x06threads\x06effort\xfc\0\x01\0\x04\0\x0aset-effort\x01\xe9\x01\x01\
+@\x02\x06threads\x05titles\x01\0\x04\0\x0drename-thread\x01\xea\x01\x01@\x02\x06\
+threads\x04mode\x17\x01\0\x04\0\x08set-mode\x01\xeb\x01\x01@\x04\x06threads\x07t\
+ool-ids\x05allow\x7f\x06always\x7f\x01\0\x04\0\x11answer-permission\x01\xec\x01\x01\
+@\x03\x06threads\x07tool-ids\x07answers\x84\x01\x01\0\x04\0\x0fanswer-question\x01\
+\xed\x01\x01@\x02\x06threads\x04itemw\x01\0\x04\0\x0ftoggle-expanded\x01\xee\x01\
+\x01@\x02\x05tokens\x0bimages-only\x7f\x01\0\x04\0\x0apick-files\x01\xef\x01\x01\
+@\x02\x05tokens\x06prompts\x01\0\x04\0\x0bpick-folder\x01\xf0\x01\x01j\x01\x01\x01\
+s\x01@\x01\x04paths\0\xf1\x01\x04\0\x11import-attachment\x01\xf2\x01\x01@\x02\x05\
+inputs\x05paths\x9d\x01\x01\0\x04\0\x12import-attachments\x01\xf3\x01\x04\0\x0bf\
+ocus-input\x01\xcf\x01\x01@\x02\x02ids\x04texts\x01\0\x04\0\x0eset-input-text\x01\
+\xf4\x01\x01@\x04\x02ids\x05starty\x03endy\x04texts\x01\0\x04\0\x13replace-input\
+-range\x01\xf5\x01\x01p\xd1\0\x01@\x02\x02ids\x05spans\xf6\x01\x01\0\x04\0\x0fse\
+t-input-spans\x01\xf7\x01\x01p\xd3\0\x01@\x02\x02ids\x05chips\xf8\x01\x01\0\x04\0\
+\x0fset-input-chips\x01\xf9\x01\x01@\x01\x06source\xd9\0\x01\0\x04\0\x10set-ment\
+ionables\x01\xfa\x01\x01p\xd9\0\x01@\x01\x03cwds\0\xfb\x01\x04\0\x0cmentionables\
+\x01\xfc\x01\x01p\xdf\0\x01@\x01\x0aextensions\xfd\x01\x01\0\x04\0\x06extend\x01\
+\xfe\x01\x01p\xe1\0\x01@\x01\x05points\0\xff\x01\x04\0\x0aextensions\x01\x80\x02\
+\x01@\x03\x06plugins\x04kinds\x05tokens\0\xfc\0\x04\0\x0fmention-context\x01\x81\
+\x02\x01@\x01\x04texts\x01\0\x04\0\x11copy-to-clipboard\x01\x82\x02\x01@\x01\x03\
+png\x85\x01\x01\0\x04\0\x17copy-image-to-clipboard\x01\x83\x02\x01@\x01\x03urls\x01\
+\0\x04\0\x08open-url\x01\x84\x02\x04\0\x0erequest-render\x01\xd8\x01\x01@\x02\x04\
+names\x05scene\xf3\0\x01\0\x04\0\x10set-vector-scene\x01\x85\x02\x01@\x01\x04nam\
+es\x01\0\x04\0\x12clear-vector-scene\x01\x86\x02\x01@\x02\x04names\x02op\xf7\0\x01\
+\0\x04\0\x0bvector-zoom\x01\x87\x02\x01p\xf5\0\x01o\x02vv\x01p\x89\x02\x01@\x01\x05\
+texts\x88\x02\0\x8a\x02\x04\0\x0cmeasure-text\x01\x8b\x02\x01k\xf1\0\x01j\x01\x85\
+\x01\x01s\x01@\x03\x05scene\xf3\0\x05scalev\x0abackground\x8c\x02\0\x8d\x02\x04\0\
+\x16rasterize-vector-scene\x01\x8e\x02\x01@\x02\x02msy\x05tokens\x01\0\x04\0\x09\
+set-timer\x01\x8f\x02\x01@\x02\x05panels\x05propss\x01\0\x04\0\x0aopen-modal\x01\
+\x90\x02\x04\0\x0fopen-fullscreen\x01\x90\x02\x04\0\x0dopen-blocking\x01\x90\x02\
+\x04\0\x0bclose-modal\x01\xd8\x01\x01@\x02\x05panel\xfc\0\x08delay-msy\x01\0\x04\
+\0\x11set-modifier-hint\x01\x91\x02\x01@\x02\x05token\xfc\0\x08delay-msy\x01\0\x04\
+\0\x0fwatch-modifiers\x01\x92\x02\x01@\0\0\x9d\x01\x04\0\x0eheld-modifiers\x01\x93\
+\x02\x01j\x01w\x01s\x01@\x01\x04spec\xeb\0\0\x94\x02\x04\0\x06notify\x01\x95\x02\
+\x01@\x01\x03keys\x01\0\x04\0\x15withdraw-notification\x01\x96\x02\x01p\xed\0\x01\
+@\0\0\x97\x02\x04\0\x0dnotifications\x01\x98\x02\x01@\x01\x02idw\x01\0\x04\0\x14\
+dismiss-notification\x01\x99\x02\x01@\x02\x02idw\x06action\xfc\0\x01\0\x04\0\x15\
+activate-notification\x01\x9a\x02\x01@\x01\x05panel\xfc\0\x01\0\x04\0\x0fset-toa\
+st-panel\x01\x9b\x02\x01@\x02\x09reference\xc3\0\x09placement\xc5\0\x01\0\x04\0\x04\
+open\x01\x9c\x02\x01@\x01\x09reference\xc3\0\x01\0\x04\0\x0dopen-choosing\x01\x9d\
+\x02\x04\0\x0bopen-in-tab\x01\x9d\x02\x04\0\x05close\x01\x9d\x02\x01p\xc7\0\x01@\
+\0\0\x9e\x02\x04\0\x05views\x01\x9f\x02\x01@\0\0\xa4\x01\x04\0\x0cfocused-view\x01\
+\xa0\x02\x01p\xc3\0\x01@\x01\x0areferences\xa1\x02\x01\0\x04\0\x0dset-offscreen\x01\
+\xa2\x02\x01@\0\0\xa1\x02\x04\0\x09offscreen\x01\xa3\x02\x01k\xc9\0\x01@\x01\x07\
+context\xa4\x02\x01\0\x04\0\x15set-workspace-context\x01\xa5\x02\x01@\0\0\xa4\x02\
+\x04\0\x11current-workspace\x01\xa6\x02\x04\0\x0fclick-modifiers\x01\x93\x02\x04\
+\0\x0euser-input-age\x01\xa0\x02\x01@\x01\x04vieww\x01\0\x04\0\x0afocus-view\x01\
+\xa7\x02\x04\0\x11focus-view-itself\x01\xa7\x02\x01@\x01\x04keys\x9d\x01\x01\0\x04\
+\0\x0dset-view-keys\x01\xa8\x02\x01@\x01\x05names\x9d\x01\x01\0\x04\0\x0escope-c\
+ommands\x01\xa9\x02\x01@\x02\x04names\x05state'\x01\0\x04\0\x11set-command-state\
+\x01\xaa\x02\x01o\x02s\xe3\0\x01p\xab\x02\x01@\x01\x07targets\xac\x02\x01\0\x04\0\
+\x0alist-drops\x01\xad\x02\x01@\x03\x08prefixes\x9d\x01\x05drawn\x9d\x01\x06acti\
+ons\x01\0\x04\0\x0bwatch-drags\x01\xae\x02\x01k\xe5\0\x01@\0\0\xaf\x02\x04\0\x0c\
+current-drag\x01\xb0\x02\x01@\x02\x07targets\x9d\x01\x06actions\x01\0\x04\0\x15w\
+atch-reference-drops\x01\xb1\x02\x01k\xe9\0\x01@\0\0\xb2\x02\x04\0\x11hovered-re\
+ference\x01\xb3\x02\x01p\xe7\0\x01@\x01\x05cards\xb4\x02\x01\0\x04\0\x0adrag-car\
+ds\x01\xb5\x02\x01@\x01\x08prefixes\x9d\x01\x01\0\x04\0\x0bglide-nodes\x01\xb6\x02\
+\x01@\x01\x06actions\x01\0\x04\0\x0edivider-clicks\x01\xb7\x02\x01o\x02sy\x01p\xb8\
+\x02\x01@\x01\x07sliders\xb9\x02\x01\0\x04\0\x07sliders\x01\xba\x02\x04\0\x0fsco\
+ped-commands\x01\x93\x02\x01p\xcb\0\x01@\x01\x07entries\xbb\x02\x01\0\x04\0\x0fp\
+ublish-catalog\x01\xbc\x02\x01p\xcd\0\x01@\0\0\xbd\x02\x04\0\x07catalog\x01\xbe\x02\
+\x04\0\x05visit\x01\x96\x02\x04\0\x06recent\x01\x93\x02\x01@\0\0s\x04\0\x0ecurre\
+nt-layout\x01\xbf\x02\x01@\x01\x06layouts\x01\0\x04\0\x0aset-layout\x01\xc0\x02\x01\
+p#\x01@\0\0\xc1\x02\x04\0\x08surfaces\x01\xc2\x02\x01p)\x01@\0\0\xc3\x02\x04\0\x11\
+settings-sections\x01\xc4\x02\x01p-\x01@\0\0\xc5\x02\x04\0\x0bkeybindings\x01\xc6\
+\x02\x01@\x02\x02ids\x04keys\x9e\x01\0\xc4\x01\x04\0\x0eset-keybinding\x01\xc7\x02\
+\x01@\x01\x04names\0\x9d\x01\x04\0\x08keys-for\x01\xc8\x02\x01@\x01\x02on\x7f\x01\
+\0\x04\0\x0ccapture-keys\x01\xc9\x02\x01p%\x01@\0\0\xca\x02\x04\0\x08commands\x01\
+\xcb\x02\x04\0\x0brun-command\x01\xcf\x01\x01@\x03\x06plugins\x06methods\x04args\
+\x9d\x01\x01\0\x04\0\x0bcall-plugin\x01\xcc\x02\x01p\x19\x01@\0\0\xcd\x02\x04\0\x07\
+plugins\x01\xce\x02\x04\0\x0dreload-plugin\x01\xcf\x01\x01@\x02\x02ids\x07enable\
+d\x7f\x01\0\x04\0\x12set-plugin-enabled\x01\xcf\x02\x04\0\x14recheck-requirement\
+s\x01\xd8\x01\x01p\x1f\x01@\0\0\xd0\x02\x04\0\x0eplugin-sources\x01\xd1\x02\x01@\
+\x02\x02ids\x02on\x7f\x01\0\x04\0\x16set-plugin-live-reload\x01\xd2\x02\x04\0\x10\
+customize-plugin\x01\xcf\x01\x01@\x02\x04names\x04ideas\x01\0\x04\0\x0dcreate-pl\
+ugin\x01\xd3\x02\x04\0\x13merge-plugin-update\x01\xcf\x01\x04\0\x0creset-plugin\x01\
+\xcf\x01\x01@\0\0/\x04\0\x09toolchain\x01\xd4\x02\x04\0\x11install-toolchain\x01\
+\xd8\x01\x04\0\x10remove-toolchain\x01\xd8\x01\x01@\x01\x09overrides\xb9\x02\x01\
+\0\x04\0\x09set-theme\x01\xd5\x02\x01@\0\07\x04\0\x0dclaude-config\x01\xd6\x02\x01\
+o\x02\x7f\xfc\0\x01@\0\0\xd7\x02\x04\0\x16legacy-claude-settings\x01\xd8\x02\x01\
+@\x01\x03dir\xfc\0\0\xc4\x01\x04\0\x15set-claude-config-dir\x01\xd9\x02\x04\0\x0f\
+prompt-cache-1h\x01\xc6\x01\x04\0\x13set-prompt-cache-1h\x01\xc5\x01\x01@\0\0y\x04\
+\0\x14idle-session-minutes\x01\xda\x02\x01@\x01\x07minutesy\0\xc4\x01\x04\0\x18s\
+et-idle-session-minutes\x01\xdb\x02\x01o\x02\xfc\0\xfc\0\x01@\x01\x08provider\xfc\
+\0\0\xdc\x02\x04\0\x10mini-agent-model\x01\xdd\x02\x01@\x01\x06choice\xfc\0\0\xc4\
+\x01\x04\0\x14set-mini-agent-model\x01\xde\x02\x01@\0\09\x04\0\x13new-thread-def\
+aults\x01\xdf\x02\x01@\x01\x08defaults9\0\xc4\x01\x04\0\x17set-new-thread-defaul\
+ts\x01\xe0\x02\x01@\x01\x03keys\0\xfc\0\x04\0\x06kv-get\x01\xe1\x02\x01@\x02\x03\
+keys\x05value\xfc\0\x01\0\x04\0\x06kv-set\x01\xe2\x02\x04\0\x09state-get\x01\xe1\
+\x02\x04\0\x09state-set\x01\xe2\x02\x04\0\x0astate-keys\x01\x93\x02\x01@\x01\x04\
+names\0\xf9\0\x04\0\x0acapability\x01\xe3\x02\x01@\x01\x05doings\0\x7f\x04\0\x10\
+refuse-hal-input\x01\xe4\x02\x01@\x02\x02ids\x04opts1\0\xc4\x01\x04\0\x0dprocess\
+-spawn\x01\xe5\x02\x01p3\x01@\0\0\xe6\x02\x04\0\x09processes\x01\xe7\x02\x01k3\x01\
+@\x01\x02ids\0\xe8\x02\x04\0\x07process\x01\xe9\x02\x01@\x01\x02ids\0\x86\x01\x04\
+\0\x0bprocess-pid\x01\xea\x02\x01k5\x01@\x03\x02ids\x06offsetw\x09max-bytesy\0\xeb\
+\x02\x04\0\x0cprocess-read\x01\xec\x02\x01@\x02\x02ids\x04data\x85\x01\0\xc4\x01\
+\x04\0\x0dprocess-write\x01\xed\x02\x04\0\x13process-close-stdin\x01\xcf\x01\x01\
+@\x03\x02ids\x04rows{\x04cols{\x01\0\x04\0\x0eprocess-resize\x01\xee\x02\x01kz\x01\
+@\x02\x02ids\x06signal\xef\x02\x01\0\x04\0\x0cprocess-kill\x01\xf0\x02\x04\0\x0e\
+process-forget\x01\xcf\x01\x01@\x02\x06workers\x07messages\0\xc4\x01\x04\0\x0bwo\
+rker-post\x01\xf1\x02\x01@\x01\x06workers\x01\0\x04\0\x0bworker-stop\x01\xf2\x02\
+\x04\0\x0bworker-emit\x01\xa7\x01\x01@\x01\x04infos\0\xc4\x01\x04\0\x0dagent-pro\
+vide\x01\xf3\x02\x01@\x02\x07sessions\x06eventss\0\xc4\x01\x04\0\x0aagent-emit\x01\
+\xf4\x02\x01@\x02\x06offerss\x08complete\x7f\0\xc4\x01\x04\0\x0cimport-offer\x01\
+\xf5\x02\x01@\x02\x02ids\x0cconversation\xd9\x01\0\xc4\x01\x04\0\x0eimport-deliv\
+er\x01\xf6\x02\x04\0\x0aimportable\x01\xbf\x02\x04\0\x0eimport-refresh\x01\xd8\x01\
+\x01@\x02\x06plugins\x02ids\0\xc4\x01\x04\0\x13import-conversation\x01\xf7\x02\x04\
+\0\x08home-dir\x01\xbf\x02\x01@\x03\x04paths\x06offsetw\x09max-bytesy\0\x8d\x02\x04\
+\0\x0fread-file-range\x01\xf8\x02\x01@\0\0\xfb\0\x04\0\x0eresource-usage\x01\xf9\
+\x02\x01@\x02\x03pidy\x05force\x7f\0\xc4\x01\x04\0\x0bend-process\x01\xfa\x02\x01\
+p\xc1\0\x01j\x01\xfb\x02\x01s\x01@\x01\x04paths\0\xfc\x02\x04\0\x0bread-folder\x01\
+\xfd\x02\x01j\x01y\x01s\x01@\x01\x04paths\0\xfe\x02\x04\0\x09file-open\x01\xff\x02\
+\x01k;\x01@\x01\x06handley\0\x80\x03\x04\0\x04file\x01\x81\x03\x01@\x04\x06handl\
+ey\x05startw\x05county\x0emax-line-bytesy\0\x9d\x01\x04\0\x0afile-lines\x01\x82\x03\
+\x01@\x02\x06handley\x04linew\x01\0\x04\0\x10file-view-scroll\x01\x83\x03\x01k=\x01\
+@\x01\x06handley\0\x84\x03\x04\0\x0ffile-view-state\x01\x85\x03\x01@\x01\x04keys\
+\x84\x01\x01\0\x04\0\x0efile-view-keys\x01\x86\x03\x01@\x03\x06handley\x05querys\
+\x0ecase-sensitive\x7f\x01\0\x04\0\x09file-find\x01\x87\x03\x01@\x01\x06handley\0\
+\xfc\0\x04\0\x12file-view-language\x01\x88\x03\x01@\x02\x06handley\x08language\xfc\
+\0\x01\0\x04\0\x16set-file-view-language\x01\x89\x03\x01@\x02\x06handley\x04wrap\
+\x7f\x01\0\x04\0\x12set-file-view-wrap\x01\x8a\x03\x04\0\x09languages\x01\x93\x02\
+\x01k?\x01@\x01\x06handley\0\x8b\x03\x04\0\x0ffile-find-state\x01\x8c\x03\x01@\x02\
+\x06handley\x07forward\x7f\0\xa4\x01\x04\0\x0efile-find-next\x01\x8d\x03\x01@\x02\
+\x02ids\x05childy\x01\0\x04\0\x0fscroll-to-child\x01\x8e\x03\x04\0\x0escroll-to-\
+node\x01\xcf\x01\x01k\xcf\0\x01@\x02\x02ids\x04spec\x8f\x03\x01\0\x04\0\x0dbackd\
+rop-blur\x01\x90\x03\x01@\x01\x06radiusv\x01\0\x04\0\x08set-blur\x01\x91\x03\x01\
+@\x02\x07windows\x7f\x05panes\x7f\x01\0\x04\0\x0aset-motion\x01\x92\x03\x01@\x02\
+\x02uis\x04monos\x01\0\x04\0\x09set-fonts\x01\x93\x03\x01@\x02\x02uiv\x04monov\x01\
+\0\x04\0\x0dset-text-size\x01\x94\x03\x01@\x01\x06handley\x01\0\x04\0\x0afile-cl\
+ose\x01\x95\x03\x01@\x01\x04paths\0\x8d\x02\x04\0\x09read-file\x01\x96\x03\x01@\x02\
+\x04paths\x02on\x7f\0\xc4\x01\x04\0\x05watch\x01\x97\x03\x01@\x02\x04paths\x04da\
+ta\x85\x01\0\xc4\x01\x04\0\x0awrite-file\x01\x98\x03\x01@\x02\x03srcs\x03dsts\0\xc4\
+\x01\x04\0\x09copy-file\x01\x99\x03\x01@\x01\x04paths\0\xc4\x01\x04\0\x0bremove-\
+file\x01\x9a\x03\x01@\x02\x04paths\x09max-widthy\0\xc4\x01\x04\0\x0ascreenshot\x01\
+\x9b\x03\x01@\x02\x03cwds\x06prompts\0s\x04\0\x0cstart-thread\x01\x9c\x03\x01@\x03\
+\x03cwds\x06prompts\x07options\x13\0\xd9\x01\x04\0\x11start-thread-with\x01\x9d\x03\
+\x01@\x02\x03urls\x09on-changes\0\xfe\x02\x04\0\x0cwebview-open\x01\x9e\x03\x01@\
+\x02\x02ids\x06handle\x86\x01\x01\0\x04\0\x0cwebview-show\x01\x9f\x03\x01@\x02\x06\
+handley\x03urls\x01\0\x04\0\x10webview-navigate\x01\xa0\x03\x04\0\x0cwebview-bac\
+k\x01\x95\x03\x04\0\x0fwebview-forward\x01\x95\x03\x04\0\x0ewebview-reload\x01\x95\
+\x03\x04\0\x0cwebview-stop\x01\x95\x03\x01k\xfe\0\x01@\x01\x06handley\0\xa1\x03\x04\
+\0\x0dwebview-state\x01\xa2\x03\x04\0\x0dwebview-focus\x01\x95\x03\x01@\x02\x06h\
+andley\x04zoomv\x01\0\x04\0\x10webview-set-zoom\x01\xa3\x03\x04\0\x0cselect-inpu\
+t\x01\xcf\x01\x01@\x03\x06handley\x05querys\x07forward\x7f\x01\0\x04\0\x0cwebvie\
+w-find\x01\xa4\x03\x04\0\x0dwebview-close\x01\x95\x03\x01k\x80\x01\x01@\x01\x06h\
+andley\0\xa5\x03\x04\0\x0ewebview-dialog\x01\xa6\x03\x01@\x03\x06handley\x02ok\x7f\
+\x04texts\x01\0\x04\0\x15webview-answer-dialog\x01\xa7\x03\x01p\x82\x01\x01@\0\0\
+\xa8\x03\x04\0\x11webview-downloads\x01\xa9\x03\x01@\x01\x02idy\x01\0\x04\0\x17w\
+ebview-download-cancel\x01\xaa\x03\x04\0\x17webview-download-reveal\x01\xaa\x03\x04\
+\0\x17webview-download-forget\x01\xaa\x03\x01@\x02\x07request\x88\x01\x09on-chan\
+ges\0\xfe\x02\x04\0\x0chttp-request\x01\xab\x03\x01k\x8b\x01\x01@\x01\x06handley\
+\0\xac\x03\x04\0\x0ahttp-state\x01\xad\x03\x01k\x8d\x01\x01@\x03\x06handley\x06o\
+ffsetw\x09max-bytesy\0\xae\x03\x04\0\x09http-read\x01\xaf\x03\x04\0\x0bhttp-canc\
+el\x01\x95\x03\x04\0\x0bhttp-forget\x01\x95\x03\x01p\x8f\x01\x01@\x03\x06plugin\xfc\
+\0\x05afterw\x05limity\0\xb0\x03\x04\0\x09log-lines\x01\xb1\x03\x04\0\x0blog-to-\
+disk\x01\xa0\x02\x04\0\x08log-file\x01\xbf\x02\x04\0\x0fset-log-to-disk\x01\xdb\x02\
+\x01p\x96\x01\x01@\x01\x05menus\xb2\x03\x01\0\x04\0\x09set-menus\x01\xb3\x03\x01\
+@\0\0\x98\x01\x04\0\x08app-info\x01\xb4\x03\x04\0\x08app-name\x01\xbf\x02\x04\0\x08\
+app-icon\x01\xbf\x02\x01@\x01\x04names\0\xc4\x01\x04\0\x0cset-app-icon\x01\xb5\x03\
+\x01@\0\0\x9a\x01\x04\0\x0cdata-folders\x01\xb6\x03\x01@\x01\x06choices\0\xc4\x01\
+\x04\0\x0fset-data-folder\x01\xb7\x03\x01@\0\0\xc4\x01\x04\0\x15request-profile-\
+reset\x01\xb8\x03\x01p\xa0\x01\x01@\x01\x09interests\xb9\x03\x01\0\x04\0\x09subs\
+cribe\x01\xba\x03\x01@\x02\x04vieww\x09interests\xb9\x03\x01\0\x04\0\x0esubscrib\
+e-view\x01\xbb\x03\x01@\0\0\xa6\x01\x04\0\x0dupdate-status\x01\xbc\x03\x04\0\x11\
+check-for-updates\x01\xb8\x03\x04\0\x0einstall-update\x01\xb8\x03\x01@\x01\x07ch\
+annels\0\xc4\x01\x04\0\x12set-update-channel\x01\xbd\x03\x03\0\x15hal:plugin/hos\
+t@0.1.0\x05?\x02\x03\0\0\x08manifest\x03\0\x08manifest\x03\0@\x02\x03\0\0\x04nod\
+e\x03\0\x04node\x03\0B\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\0D\x02\x03\
+\0\0\x08ui-event\x03\0\x08ui-event\x03\0F\x02\x03\0\0\x0ahost-event\x03\0\x0ahos\
+t-event\x03\0H\x02\x03\0\0\x06caller\x03\0\x06caller\x03\0J\x01@\0\0\xc1\0\x04\0\
+\x08manifest\x01L\x01ks\x01@\x01\x08previous\xcd\0\x01\0\x04\0\x04init\x01N\x01p\
+\xc3\0\x01@\x01\x04view\xc5\0\0\xcf\0\x04\0\x06render\x01P\x01@\x03\x04view\xc5\0\
+\x04lists\x03keys\0\xcf\0\x04\0\x0brender-item\x01Q\x01k\xc5\0\x01@\x02\x04view\xd2\
+\0\x05event\xc7\0\x01\0\x04\0\x06handle\x01S\x01@\x01\x05event\xc9\0\x01\0\x04\0\
+\x0don-host-event\x01T\x01@\0\0\xcd\0\x04\0\x0asave-state\x01U\x01ps\x01j\x01s\x01\
+s\x01@\x03\x06methods\x04args\xd6\0\x06caller\xcb\0\0\xd7\0\x04\0\x04call\x01X\x01\
+@\x02\x04names\x07messages\x01\0\x04\0\x06worker\x01Y\x04\0\x17hal:plugin/plugin\
+@0.1.0\x04\0\x0b\x0c\x01\0\x06plugin\x03\0\0\0G\x09producers\x01\x0cprocessed-by\
+\x02\x0dwit-component\x070.262.0\x10wit-bindgen-rust\x060.63.0";
         };
     };
 }
@@ -34418,9 +35268,9 @@ pub use __export_plugin_impl as __export_plugin_world;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 23053] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xef\xb2\x01\x01A\x02\
-\x01AM\x01B\xe7\x02\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 23186] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xf4\xb3\x01\x01A\x02\
+\x01AN\x01B\xe7\x02\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\
 \x01s\0\x04rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01r\x04\x03t\
 opv\x05rightv\x06bottomv\x04leftv\x04\0\x05sides\x03\0\x05\x01k\x06\x01r\x05\x06\
 targets\x05color\x04\x05reachv\x06radiusv\x04clip\x07\x04\0\x04halo\x03\0\x08\x01\
@@ -34663,284 +35513,287 @@ input-chip\x02\x03\0\0\x0emessage-sender\x02\x03\0\0\x0dwork-location\x02\x03\0\
 \x03\0\0\x09extension\x02\x03\0\0\x0dextension-ref\x02\x03\0\0\x04axis\x02\x03\0\
 \0\x0adrag-state\x02\x03\0\0\x09drag-card\x02\x03\0\0\x0freference-hover\x02\x03\
 \0\0\x11notification-spec\x02\x03\0\0\x0cnotification\x02\x03\0\0\x12thread-toke\
-n-usage\x02\x03\0\0\x0cvector-scene\x02\x03\0\0\x0ctext-measure\x02\x03\0\0\x0ev\
-ector-zoom-op\x02\x03\0\0\x10capability-state\x02\x03\0\0\x0cusage-sample\x01B\xc5\
-\x05\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\x02\x01\x02\x04\0\x07\
-project\x03\0\x02\x02\x03\x02\x01\x03\x04\0\x0ethread-summary\x03\0\x04\x02\x03\x02\
-\x01\x04\x04\0\x0farchived-thread\x03\0\x06\x02\x03\x02\x01\x05\x04\0\x0bthread-\
-info\x03\0\x08\x02\x03\x02\x01\x06\x04\0\x08item-key\x03\0\x0a\x02\x03\x02\x01\x07\
-\x04\0\x04item\x03\0\x0c\x02\x03\x02\x01\x08\x04\0\x0amodel-info\x03\0\x0e\x02\x03\
-\x02\x01\x09\x04\0\x0dprovider-info\x03\0\x10\x02\x03\x02\x01\x0a\x04\0\x0ethrea\
-d-options\x03\0\x12\x02\x03\x02\x01\x0b\x04\0\x0dslash-command\x03\0\x14\x02\x03\
-\x02\x01\x0c\x04\0\x0fpermission-mode\x03\0\x16\x02\x03\x02\x01\x0d\x04\0\x0dplu\
-gin-status\x03\0\x18\x02\x03\x02\x01\x0e\x04\0\x0dplugin-update\x03\0\x1a\x02\x03\
-\x02\x01\x0f\x04\0\x0cplugin-build\x03\0\x1c\x02\x03\x02\x01\x10\x04\0\x0dplugin\
--source\x03\0\x1e\x02\x03\x02\x01\x11\x04\0\x0asource-git\x03\0\x20\x02\x03\x02\x01\
-\x12\x04\0\x0bsurface-ref\x03\0\"\x02\x03\x02\x01\x13\x04\0\x0bcommand-ref\x03\0\
-$\x02\x03\x02\x01\x14\x04\0\x0dcommand-state\x03\0&\x02\x03\x02\x01\x15\x04\0\x10\
-settings-section\x03\0(\x02\x03\x02\x01\x16\x04\0\x0dsettings-item\x03\0*\x02\x03\
-\x02\x01\x17\x04\0\x0akeybinding\x03\0,\x02\x03\x02\x01\x18\x04\0\x0etoolchain-i\
-nfo\x03\0.\x02\x03\x02\x01\x19\x04\0\x0dspawn-options\x03\00\x02\x03\x02\x01\x1a\
-\x04\0\x0cprocess-info\x03\02\x02\x03\x02\x01\x1b\x04\0\x13process-read-result\x03\
-\04\x02\x03\x02\x01\x1c\x04\0\x12claude-config-info\x03\06\x02\x03\x02\x01\x1d\x04\
-\0\x0fthread-defaults\x03\08\x02\x03\x02\x01\x1e\x04\0\x09file-info\x03\0:\x02\x03\
-\x02\x01\x1f\x04\0\x0efile-view-info\x03\0<\x02\x03\x02\x01\x20\x04\0\x0efile-fi\
-nd-info\x03\0>\x02\x03\x02\x01!\x04\0\x0cfolder-entry\x03\0@\x02\x03\x02\x01\"\x04\
-\0\x09reference\x03\0B\x02\x03\x02\x01#\x04\0\x09placement\x03\0D\x02\x03\x02\x01\
-$\x04\0\x0aview-entry\x03\0F\x02\x03\x02\x01%\x04\0\x11workspace-context\x03\0H\x02\
-\x03\x02\x01&\x04\0\x0dcatalog-entry\x03\0J\x02\x03\x02\x01'\x04\0\x0ccatalog-it\
-em\x03\0L\x02\x03\x02\x01(\x04\0\x0dbackdrop-spec\x03\0N\x02\x03\x02\x01)\x04\0\x0a\
-input-span\x03\0P\x02\x03\x02\x01*\x04\0\x0ainput-chip\x03\0R\x02\x03\x02\x01+\x04\
-\0\x0emessage-sender\x03\0T\x02\x03\x02\x01,\x04\0\x0dwork-location\x03\0V\x02\x03\
-\x02\x01-\x04\0\x0emention-source\x03\0X\x02\x03\x02\x01.\x04\0\x0csend-options\x03\
-\0Z\x02\x03\x02\x01/\x04\0\x0fbackground-task\x03\0\\\x02\x03\x02\x010\x04\0\x09\
-extension\x03\0^\x02\x03\x02\x011\x04\0\x0dextension-ref\x03\0`\x02\x03\x02\x012\
-\x04\0\x04axis\x03\0b\x02\x03\x02\x013\x04\0\x0adrag-state\x03\0d\x02\x03\x02\x01\
-4\x04\0\x09drag-card\x03\0f\x02\x03\x02\x015\x04\0\x0freference-hover\x03\0h\x02\
-\x03\x02\x016\x04\0\x11notification-spec\x03\0j\x02\x03\x02\x017\x04\0\x0cnotifi\
-cation\x03\0l\x02\x03\x02\x018\x04\0\x12thread-token-usage\x03\0n\x02\x03\x02\x01\
-9\x04\0\x0cvector-scene\x03\0p\x02\x03\x02\x01:\x04\0\x0ctext-measure\x03\0r\x02\
-\x03\x02\x01;\x04\0\x0evector-zoom-op\x03\0t\x02\x03\x02\x01<\x04\0\x10capabilit\
-y-state\x03\0v\x02\x03\x02\x01=\x04\0\x0cusage-sample\x03\0x\x01ks\x01r\x09\x03u\
-rls\x05titles\x07loading\x7f\x08progressv\x0bcan-go-back\x7f\x0ecan-go-forward\x7f\
-\x05error\xfa\0\x07focused\x7f\x04zoomv\x04\0\x0cwebview-info\x03\0{\x01r\x04\x04\
-kinds\x07messages\x0cdefault-texts\x06origins\x04\0\x13webview-dialog-info\x03\0\
-}\x01r\x08\x02idy\x04pagey\x03urls\x04names\x08receivedw\x05totalw\x05states\x05\
-error\xfa\0\x04\0\x10webview-download\x03\0\x7f\x01o\x02ss\x01p\x81\x01\x01p}\x01\
-ky\x01r\x05\x06methods\x03urls\x07headers\x82\x01\x04body\x83\x01\x0atimeout-ms\x84\
-\x01\x04\0\x09http-spec\x03\0\x85\x01\x01k{\x01r\x05\x06status\x87\x01\x07header\
-s\x82\x01\x08receivedw\x04done\x7f\x05error\xfa\0\x04\0\x09http-info\x03\0\x88\x01\
-\x01r\x03\x04data\x83\x01\x05startw\x03endw\x04\0\x0ahttp-chunk\x03\0\x8a\x01\x01\
-r\x04\x03seqw\x05at-msw\x04host\x7f\x04texts\x04\0\x08log-line\x03\0\x8c\x01\x01\
-r\x02\x02ids\x05title\xfa\0\x04\0\x0cmenu-command\x03\0\x8e\x01\x01q\x03\x07comm\
-and\x01\x8f\x01\0\x09separator\0\0\x06system\x01s\0\x04\0\x09menu-item\x03\0\x90\
-\x01\x01p\x91\x01\x01r\x02\x05titles\x05items\x92\x01\x04\0\x04menu\x03\0\x93\x01\
-\x01r\x08\x07versions\x06commits\x05builts\x08app-paths\x08data-dirs\x04icon\xfa\
-\0\x0bsource-tree\xfa\0\x0chost-changes\x84\x01\x04\0\x0bapp-details\x03\0\x95\x01\
-\x01r\x04\x07currents\x0aown-folders\x0cother-folders\x0aother-names\x04\0\x10da\
-ta-folder-info\x03\0\x97\x01\x01m\x0b\x07threads\x0cthread-items\x05views\x07cat\
-alog\x0dnotifications\x0bkeybindings\x07plugins\x0cmentionables\x06models\x05fil\
-es\x08settings\x04\0\x05topic\x03\0\x99\x01\x01ps\x01k\x9b\x01\x01r\x02\x05topic\
-\x9a\x01\x07threads\x9c\x01\x04\0\x08interest\x03\0\x9d\x01\x01r\x04\x07versions\
-\x05notess\x09notes-urls\x09publisheds\x04\0\x0bapp-release\x03\0\x9f\x01\x01k\xa0\
-\x01\x01kw\x01r\x06\x09supported\x7f\x07channels\x05phases\x05newer\xa1\x01\x07c\
-hecked\xa2\x01\x05error\xfa\0\x04\0\x0bapp-updates\x03\0\xa3\x01\x01@\x01\x07mes\
-sages\x01\0\x04\0\x03log\x01\xa5\x01\x01p\x03\x01@\0\0\xa6\x01\x04\0\x08projects\
-\x01\xa7\x01\x01p\x05\x01@\0\0\xa8\x01\x04\0\x07threads\x01\xa9\x01\x01@\0\0\xfa\
-\0\x04\0\x0dactive-thread\x01\xaa\x01\x01k\x09\x01@\x01\x02ids\0\xab\x01\x04\0\x06\
-thread\x01\xac\x01\x01k\xd7\0\x01@\x01\x02ids\0\xad\x01\x04\0\x0fthread-location\
-\x01\xae\x01\x01p\xdd\0\x01@\x01\x06threads\0\xaf\x01\x04\0\x0cthread-tasks\x01\xb0\
-\x01\x01@\x01\x06threads\0\x7f\x04\0\x16thread-finished-unseen\x01\xb1\x01\x01@\x02\
-\x06threads\x04tasks\0\xfa\0\x04\0\x0btask-report\x01\xb2\x01\x01p\x0b\x01@\x01\x06\
-threads\0\xb3\x01\x04\0\x0cthread-items\x01\xb4\x01\x01k\x0d\x01@\x02\x06threads\
-\x04itemw\0\xb5\x01\x04\0\x0bthread-item\x01\xb6\x01\x01k\xd5\0\x01@\x02\x06thre\
-ads\x04itemw\0\xb7\x01\x04\0\x0bitem-sender\x01\xb8\x01\x01@\x02\x06threads\x04i\
-temw\0\x82\x01\x04\0\x09item-meta\x01\xb9\x01\x01@\x02\x06threads\x04itemw\0\xa2\
-\x01\x04\0\x09item-time\x01\xba\x01\x01@\x01\x06threads\0\xef\0\x04\0\x0btoken-u\
-sage\x01\xbb\x01\x01@\x01\x06threads\0w\x04\0\x14token-usage-revision\x01\xbc\x01\
-\x01p\x0f\x01@\0\0\xbd\x01\x04\0\x06models\x01\xbe\x01\x01p\x11\x01@\0\0\xbf\x01\
-\x04\0\x09providers\x01\xc0\x01\x01@\x01\x08providers\0\xfa\0\x04\0\x13provider-\
-fast-model\x01\xc1\x01\x01j\0\x01s\x01@\x01\x02on\x7f\0\xc2\x01\x04\0\x12set-cla\
-ude-enabled\x01\xc3\x01\x01@\0\0\x7f\x04\0\x09first-run\x01\xc4\x01\x01@\x01\x06\
-threads\0\xfa\0\x04\0\x0fthread-provider\x01\xc5\x01\x04\0\x0bcli-version\x01\xaa\
-\x01\x01p\x15\x01@\x01\x03cwds\0\xc6\x01\x04\0\x0eslash-commands\x01\xc7\x01\x04\
-\0\x06skills\x01\xc7\x01\x01@\x02\x06threads\x06skills\x7f\0\xc6\x01\x04\0\x0fth\
-read-commands\x01\xc8\x01\x01@\x03\x03cwds\x08commands\xc6\x01\x06skills\x9b\x01\
-\0\xc2\x01\x04\0\x16agent-project-commands\x01\xc9\x01\x01@\x03\x03cwds\x05query\
-s\x05limity\0\x9b\x01\x04\0\x0csearch-files\x01\xca\x01\x01@\0\0w\x04\0\x03now\x01\
-\xcb\x01\x01@\0\0z\x04\0\x0autc-offset\x01\xcc\x01\x01@\x01\x02ids\x01\0\x04\0\x0d\
-select-thread\x01\xcd\x01\x01@\x01\x03cwd\xfa\0\x01\0\x04\0\x0anew-thread\x01\xce\
-\x01\x04\0\x0fnew-pane-thread\x01\xce\x01\x04\0\x0ddelete-thread\x01\xcd\x01\x04\
-\0\x0earchive-thread\x01\xcd\x01\x04\0\x10unarchive-thread\x01\xcd\x01\x01p\x07\x01\
-@\0\0\xcf\x01\x04\0\x10archived-threads\x01\xd0\x01\x01@\x02\x04paths\x02toy\x01\
-\0\x04\0\x0cmove-project\x01\xd1\x01\x01@\x01\x04paths\x01\0\x04\0\x0eremove-pro\
-ject\x01\xd2\x01\x01@\x02\x04paths\x05image\xfa\0\x01\0\x04\0\x10set-project-ico\
-n\x01\xd3\x01\x01@\x02\x02ids\x02toy\x01\0\x04\0\x0bmove-thread\x01\xd4\x01\x01@\
-\x02\x02ids\x06folders\0\xc2\x01\x04\0\x15move-thread-to-folder\x01\xd5\x01\x01@\
-\0\x01\0\x04\0\x0bopen-folder\x01\xd6\x01\x01j\x01s\x01s\x01@\x03\x03cwds\x04nam\
-es\x06prompts\0\xd7\x01\x04\0\x13new-worktree-thread\x01\xd8\x01\x01@\x02\x06thr\
-eads\x04texts\0\xd7\x01\x04\0\x14move-to-new-worktree\x01\xd9\x01\x01p\x01\x01@\x03\
-\x06threads\x04texts\x0battachments\xda\x01\x01\0\x04\0\x04send\x01\xdb\x01\x01@\
-\x04\x06threads\x04texts\x0battachments\xda\x01\x07options\xdb\0\x01\0\x04\0\x09\
-send-with\x01\xdc\x01\x04\0\x0dqueue-message\x01\xdb\x01\x01o\x02s\xda\x01\x01k\xdd\
-\x01\x01@\x02\x06threads\x02idw\0\xde\x01\x04\0\x0funqueue-message\x01\xdf\x01\x01\
-@\x02\x06threads\x02idw\x01\0\x04\0\x0bsend-queued\x01\xe0\x01\x01@\x02\x06threa\
-ds\x02idw\0\xb7\x01\x04\0\x0foutgoing-sender\x01\xe1\x01\x01@\x01\x06threads\x01\
-\0\x04\0\x0bfork-thread\x01\xe2\x01\x01@\x02\x06threads\x04itemw\0\x7f\x04\0\x0d\
-item-forkable\x01\xe3\x01\x01@\x02\x06threads\x04itemw\0\xd7\x01\x04\0\x0efork-t\
-hread-at\x01\xe4\x01\x04\0\x09interrupt\x01\xe2\x01\x01@\x02\x06threads\x04tasks\
-\x01\0\x04\0\x09stop-task\x01\xe5\x01\x01@\x02\x06threads\x05model\xfa\0\x01\0\x04\
-\0\x09set-model\x01\xe6\x01\x01@\x02\x06threads\x06effort\xfa\0\x01\0\x04\0\x0as\
-et-effort\x01\xe7\x01\x01@\x02\x06threads\x05titles\x01\0\x04\0\x0drename-thread\
-\x01\xe8\x01\x01@\x02\x06threads\x04mode\x17\x01\0\x04\0\x08set-mode\x01\xe9\x01\
-\x01@\x04\x06threads\x07tool-ids\x05allow\x7f\x06always\x7f\x01\0\x04\0\x11answe\
-r-permission\x01\xea\x01\x01@\x03\x06threads\x07tool-ids\x07answers\x82\x01\x01\0\
-\x04\0\x0fanswer-question\x01\xeb\x01\x01@\x02\x06threads\x04itemw\x01\0\x04\0\x0f\
-toggle-expanded\x01\xec\x01\x01@\x02\x05tokens\x0bimages-only\x7f\x01\0\x04\0\x0a\
-pick-files\x01\xed\x01\x01@\x02\x05tokens\x06prompts\x01\0\x04\0\x0bpick-folder\x01\
-\xee\x01\x01j\x01\x01\x01s\x01@\x01\x04paths\0\xef\x01\x04\0\x11import-attachmen\
-t\x01\xf0\x01\x01@\x02\x05inputs\x05paths\x9b\x01\x01\0\x04\0\x12import-attachme\
-nts\x01\xf1\x01\x04\0\x0bfocus-input\x01\xcd\x01\x01@\x02\x02ids\x04texts\x01\0\x04\
-\0\x0eset-input-text\x01\xf2\x01\x01@\x04\x02ids\x05starty\x03endy\x04texts\x01\0\
-\x04\0\x13replace-input-range\x01\xf3\x01\x01p\xd1\0\x01@\x02\x02ids\x05spans\xf4\
-\x01\x01\0\x04\0\x0fset-input-spans\x01\xf5\x01\x01p\xd3\0\x01@\x02\x02ids\x05ch\
-ips\xf6\x01\x01\0\x04\0\x0fset-input-chips\x01\xf7\x01\x01@\x01\x06source\xd9\0\x01\
-\0\x04\0\x10set-mentionables\x01\xf8\x01\x01p\xd9\0\x01@\x01\x03cwds\0\xf9\x01\x04\
-\0\x0cmentionables\x01\xfa\x01\x01p\xdf\0\x01@\x01\x0aextensions\xfb\x01\x01\0\x04\
-\0\x06extend\x01\xfc\x01\x01p\xe1\0\x01@\x01\x05points\0\xfd\x01\x04\0\x0aextens\
-ions\x01\xfe\x01\x01@\x03\x06plugins\x04kinds\x05tokens\0\xfa\0\x04\0\x0fmention\
--context\x01\xff\x01\x01@\x01\x04texts\x01\0\x04\0\x11copy-to-clipboard\x01\x80\x02\
-\x01@\x01\x03urls\x01\0\x04\0\x08open-url\x01\x81\x02\x04\0\x0erequest-render\x01\
-\xd6\x01\x01@\x02\x04names\x05scene\xf1\0\x01\0\x04\0\x10set-vector-scene\x01\x82\
-\x02\x01@\x01\x04names\x01\0\x04\0\x12clear-vector-scene\x01\x83\x02\x01@\x02\x04\
-names\x02op\xf5\0\x01\0\x04\0\x0bvector-zoom\x01\x84\x02\x01p\xf3\0\x01o\x02vv\x01\
-p\x86\x02\x01@\x01\x05texts\x85\x02\0\x87\x02\x04\0\x0cmeasure-text\x01\x88\x02\x01\
-@\x02\x02msy\x05tokens\x01\0\x04\0\x09set-timer\x01\x89\x02\x01@\x02\x05panels\x05\
-propss\x01\0\x04\0\x0aopen-modal\x01\x8a\x02\x04\0\x0fopen-fullscreen\x01\x8a\x02\
-\x04\0\x0dopen-blocking\x01\x8a\x02\x04\0\x0bclose-modal\x01\xd6\x01\x01@\x02\x05\
-panel\xfa\0\x08delay-msy\x01\0\x04\0\x11set-modifier-hint\x01\x8b\x02\x01@\x02\x05\
-token\xfa\0\x08delay-msy\x01\0\x04\0\x0fwatch-modifiers\x01\x8c\x02\x01@\0\0\x9b\
-\x01\x04\0\x0eheld-modifiers\x01\x8d\x02\x01j\x01w\x01s\x01@\x01\x04spec\xeb\0\0\
-\x8e\x02\x04\0\x06notify\x01\x8f\x02\x01@\x01\x03keys\x01\0\x04\0\x15withdraw-no\
-tification\x01\x90\x02\x01p\xed\0\x01@\0\0\x91\x02\x04\0\x0dnotifications\x01\x92\
-\x02\x01@\x01\x02idw\x01\0\x04\0\x14dismiss-notification\x01\x93\x02\x01@\x02\x02\
-idw\x06action\xfa\0\x01\0\x04\0\x15activate-notification\x01\x94\x02\x01@\x01\x05\
-panel\xfa\0\x01\0\x04\0\x0fset-toast-panel\x01\x95\x02\x01@\x02\x09reference\xc3\
-\0\x09placement\xc5\0\x01\0\x04\0\x04open\x01\x96\x02\x01@\x01\x09reference\xc3\0\
-\x01\0\x04\0\x0dopen-choosing\x01\x97\x02\x04\0\x0bopen-in-tab\x01\x97\x02\x04\0\
-\x05close\x01\x97\x02\x01p\xc7\0\x01@\0\0\x98\x02\x04\0\x05views\x01\x99\x02\x01\
-@\0\0\xa2\x01\x04\0\x0cfocused-view\x01\x9a\x02\x01p\xc3\0\x01@\x01\x0areference\
-s\x9b\x02\x01\0\x04\0\x0dset-offscreen\x01\x9c\x02\x01@\0\0\x9b\x02\x04\0\x09off\
-screen\x01\x9d\x02\x01k\xc9\0\x01@\x01\x07context\x9e\x02\x01\0\x04\0\x15set-wor\
-kspace-context\x01\x9f\x02\x01@\0\0\x9e\x02\x04\0\x11current-workspace\x01\xa0\x02\
-\x04\0\x0fclick-modifiers\x01\x8d\x02\x04\0\x0euser-input-age\x01\x9a\x02\x01@\x01\
-\x04vieww\x01\0\x04\0\x0afocus-view\x01\xa1\x02\x04\0\x11focus-view-itself\x01\xa1\
-\x02\x01@\x01\x04keys\x9b\x01\x01\0\x04\0\x0dset-view-keys\x01\xa2\x02\x01@\x01\x05\
-names\x9b\x01\x01\0\x04\0\x0escope-commands\x01\xa3\x02\x01@\x02\x04names\x05sta\
-te'\x01\0\x04\0\x11set-command-state\x01\xa4\x02\x01o\x02s\xe3\0\x01p\xa5\x02\x01\
-@\x01\x07targets\xa6\x02\x01\0\x04\0\x0alist-drops\x01\xa7\x02\x01@\x03\x08prefi\
-xes\x9b\x01\x05drawn\x9b\x01\x06actions\x01\0\x04\0\x0bwatch-drags\x01\xa8\x02\x01\
-k\xe5\0\x01@\0\0\xa9\x02\x04\0\x0ccurrent-drag\x01\xaa\x02\x01@\x02\x07targets\x9b\
-\x01\x06actions\x01\0\x04\0\x15watch-reference-drops\x01\xab\x02\x01k\xe9\0\x01@\
-\0\0\xac\x02\x04\0\x11hovered-reference\x01\xad\x02\x01p\xe7\0\x01@\x01\x05cards\
-\xae\x02\x01\0\x04\0\x0adrag-cards\x01\xaf\x02\x01@\x01\x08prefixes\x9b\x01\x01\0\
-\x04\0\x0bglide-nodes\x01\xb0\x02\x01@\x01\x06actions\x01\0\x04\0\x0edivider-cli\
-cks\x01\xb1\x02\x01o\x02sy\x01p\xb2\x02\x01@\x01\x07sliders\xb3\x02\x01\0\x04\0\x07\
-sliders\x01\xb4\x02\x04\0\x0fscoped-commands\x01\x8d\x02\x01p\xcb\0\x01@\x01\x07\
-entries\xb5\x02\x01\0\x04\0\x0fpublish-catalog\x01\xb6\x02\x01p\xcd\0\x01@\0\0\xb7\
-\x02\x04\0\x07catalog\x01\xb8\x02\x04\0\x05visit\x01\x90\x02\x04\0\x06recent\x01\
-\x8d\x02\x01@\0\0s\x04\0\x0ecurrent-layout\x01\xb9\x02\x01@\x01\x06layouts\x01\0\
-\x04\0\x0aset-layout\x01\xba\x02\x01p#\x01@\0\0\xbb\x02\x04\0\x08surfaces\x01\xbc\
-\x02\x01p)\x01@\0\0\xbd\x02\x04\0\x11settings-sections\x01\xbe\x02\x01p-\x01@\0\0\
-\xbf\x02\x04\0\x0bkeybindings\x01\xc0\x02\x01@\x02\x02ids\x04keys\x9c\x01\0\xc2\x01\
-\x04\0\x0eset-keybinding\x01\xc1\x02\x01@\x01\x04names\0\x9b\x01\x04\0\x08keys-f\
-or\x01\xc2\x02\x01@\x01\x02on\x7f\x01\0\x04\0\x0ccapture-keys\x01\xc3\x02\x01p%\x01\
-@\0\0\xc4\x02\x04\0\x08commands\x01\xc5\x02\x04\0\x0brun-command\x01\xcd\x01\x01\
-@\x03\x06plugins\x06methods\x04args\x9b\x01\x01\0\x04\0\x0bcall-plugin\x01\xc6\x02\
-\x01p\x19\x01@\0\0\xc7\x02\x04\0\x07plugins\x01\xc8\x02\x04\0\x0dreload-plugin\x01\
-\xcd\x01\x01@\x02\x02ids\x07enabled\x7f\x01\0\x04\0\x12set-plugin-enabled\x01\xc9\
-\x02\x04\0\x14recheck-requirements\x01\xd6\x01\x01p\x1f\x01@\0\0\xca\x02\x04\0\x0e\
-plugin-sources\x01\xcb\x02\x01@\x02\x02ids\x02on\x7f\x01\0\x04\0\x16set-plugin-l\
-ive-reload\x01\xcc\x02\x04\0\x10customize-plugin\x01\xcd\x01\x01@\x02\x04names\x04\
-ideas\x01\0\x04\0\x0dcreate-plugin\x01\xcd\x02\x04\0\x13merge-plugin-update\x01\xcd\
-\x01\x04\0\x0creset-plugin\x01\xcd\x01\x01@\0\0/\x04\0\x09toolchain\x01\xce\x02\x04\
-\0\x11install-toolchain\x01\xd6\x01\x04\0\x10remove-toolchain\x01\xd6\x01\x01@\x01\
-\x09overrides\xb3\x02\x01\0\x04\0\x09set-theme\x01\xcf\x02\x01@\0\07\x04\0\x0dcl\
-aude-config\x01\xd0\x02\x01o\x02\x7f\xfa\0\x01@\0\0\xd1\x02\x04\0\x16legacy-clau\
-de-settings\x01\xd2\x02\x01@\x01\x03dir\xfa\0\0\xc2\x01\x04\0\x15set-claude-conf\
-ig-dir\x01\xd3\x02\x04\0\x0fprompt-cache-1h\x01\xc4\x01\x04\0\x13set-prompt-cach\
-e-1h\x01\xc3\x01\x01@\0\0y\x04\0\x14idle-session-minutes\x01\xd4\x02\x01@\x01\x07\
-minutesy\0\xc2\x01\x04\0\x18set-idle-session-minutes\x01\xd5\x02\x01o\x02\xfa\0\xfa\
-\0\x01@\x01\x08provider\xfa\0\0\xd6\x02\x04\0\x10mini-agent-model\x01\xd7\x02\x01\
-@\x01\x06choice\xfa\0\0\xc2\x01\x04\0\x14set-mini-agent-model\x01\xd8\x02\x01@\0\
-\09\x04\0\x13new-thread-defaults\x01\xd9\x02\x01@\x01\x08defaults9\0\xc2\x01\x04\
-\0\x17set-new-thread-defaults\x01\xda\x02\x01@\x01\x03keys\0\xfa\0\x04\0\x06kv-g\
-et\x01\xdb\x02\x01@\x02\x03keys\x05value\xfa\0\x01\0\x04\0\x06kv-set\x01\xdc\x02\
-\x04\0\x09state-get\x01\xdb\x02\x04\0\x09state-set\x01\xdc\x02\x04\0\x0astate-ke\
-ys\x01\x8d\x02\x01@\x01\x04names\0\xf7\0\x04\0\x0acapability\x01\xdd\x02\x01@\x01\
-\x05doings\0\x7f\x04\0\x10refuse-hal-input\x01\xde\x02\x01@\x02\x02ids\x04opts1\0\
-\xc2\x01\x04\0\x0dprocess-spawn\x01\xdf\x02\x01p3\x01@\0\0\xe0\x02\x04\0\x09proc\
-esses\x01\xe1\x02\x01k3\x01@\x01\x02ids\0\xe2\x02\x04\0\x07process\x01\xe3\x02\x01\
-@\x01\x02ids\0\x84\x01\x04\0\x0bprocess-pid\x01\xe4\x02\x01k5\x01@\x03\x02ids\x06\
-offsetw\x09max-bytesy\0\xe5\x02\x04\0\x0cprocess-read\x01\xe6\x02\x01@\x02\x02id\
-s\x04data\x83\x01\0\xc2\x01\x04\0\x0dprocess-write\x01\xe7\x02\x04\0\x13process-\
-close-stdin\x01\xcd\x01\x01@\x03\x02ids\x04rows{\x04cols{\x01\0\x04\0\x0eprocess\
--resize\x01\xe8\x02\x01kz\x01@\x02\x02ids\x06signal\xe9\x02\x01\0\x04\0\x0cproce\
-ss-kill\x01\xea\x02\x04\0\x0eprocess-forget\x01\xcd\x01\x01@\x02\x06workers\x07m\
-essages\0\xc2\x01\x04\0\x0bworker-post\x01\xeb\x02\x01@\x01\x06workers\x01\0\x04\
-\0\x0bworker-stop\x01\xec\x02\x04\0\x0bworker-emit\x01\xa5\x01\x01@\x01\x04infos\
-\0\xc2\x01\x04\0\x0dagent-provide\x01\xed\x02\x01@\x02\x07sessions\x06eventss\0\xc2\
-\x01\x04\0\x0aagent-emit\x01\xee\x02\x01@\x02\x06offerss\x08complete\x7f\0\xc2\x01\
-\x04\0\x0cimport-offer\x01\xef\x02\x01@\x02\x02ids\x0cconversation\xd7\x01\0\xc2\
-\x01\x04\0\x0eimport-deliver\x01\xf0\x02\x04\0\x0aimportable\x01\xb9\x02\x04\0\x0e\
-import-refresh\x01\xd6\x01\x01@\x02\x06plugins\x02ids\0\xc2\x01\x04\0\x13import-\
-conversation\x01\xf1\x02\x04\0\x08home-dir\x01\xb9\x02\x01j\x01\x83\x01\x01s\x01\
-@\x03\x04paths\x06offsetw\x09max-bytesy\0\xf2\x02\x04\0\x0fread-file-range\x01\xf3\
-\x02\x01@\0\0\xf9\0\x04\0\x0eresource-usage\x01\xf4\x02\x01@\x02\x03pidy\x05forc\
-e\x7f\0\xc2\x01\x04\0\x0bend-process\x01\xf5\x02\x01p\xc1\0\x01j\x01\xf6\x02\x01\
-s\x01@\x01\x04paths\0\xf7\x02\x04\0\x0bread-folder\x01\xf8\x02\x01j\x01y\x01s\x01\
-@\x01\x04paths\0\xf9\x02\x04\0\x09file-open\x01\xfa\x02\x01k;\x01@\x01\x06handle\
-y\0\xfb\x02\x04\0\x04file\x01\xfc\x02\x01@\x04\x06handley\x05startw\x05county\x0e\
-max-line-bytesy\0\x9b\x01\x04\0\x0afile-lines\x01\xfd\x02\x01@\x02\x06handley\x04\
-linew\x01\0\x04\0\x10file-view-scroll\x01\xfe\x02\x01k=\x01@\x01\x06handley\0\xff\
-\x02\x04\0\x0ffile-view-state\x01\x80\x03\x01@\x01\x04keys\x82\x01\x01\0\x04\0\x0e\
-file-view-keys\x01\x81\x03\x01@\x03\x06handley\x05querys\x0ecase-sensitive\x7f\x01\
-\0\x04\0\x09file-find\x01\x82\x03\x01@\x01\x06handley\0\xfa\0\x04\0\x12file-view\
--language\x01\x83\x03\x01@\x02\x06handley\x08language\xfa\0\x01\0\x04\0\x16set-f\
-ile-view-language\x01\x84\x03\x01@\x02\x06handley\x04wrap\x7f\x01\0\x04\0\x12set\
--file-view-wrap\x01\x85\x03\x04\0\x09languages\x01\x8d\x02\x01k?\x01@\x01\x06han\
-dley\0\x86\x03\x04\0\x0ffile-find-state\x01\x87\x03\x01@\x02\x06handley\x07forwa\
-rd\x7f\0\xa2\x01\x04\0\x0efile-find-next\x01\x88\x03\x01@\x02\x02ids\x05childy\x01\
-\0\x04\0\x0fscroll-to-child\x01\x89\x03\x04\0\x0escroll-to-node\x01\xcd\x01\x01k\
-\xcf\0\x01@\x02\x02ids\x04spec\x8a\x03\x01\0\x04\0\x0dbackdrop-blur\x01\x8b\x03\x01\
-@\x01\x06radiusv\x01\0\x04\0\x08set-blur\x01\x8c\x03\x01@\x02\x07windows\x7f\x05\
-panes\x7f\x01\0\x04\0\x0aset-motion\x01\x8d\x03\x01@\x02\x02uis\x04monos\x01\0\x04\
-\0\x09set-fonts\x01\x8e\x03\x01@\x02\x02uiv\x04monov\x01\0\x04\0\x0dset-text-siz\
-e\x01\x8f\x03\x01@\x01\x06handley\x01\0\x04\0\x0afile-close\x01\x90\x03\x01@\x01\
-\x04paths\0\xf2\x02\x04\0\x09read-file\x01\x91\x03\x01@\x02\x04paths\x02on\x7f\0\
-\xc2\x01\x04\0\x05watch\x01\x92\x03\x01@\x02\x04paths\x04data\x83\x01\0\xc2\x01\x04\
-\0\x0awrite-file\x01\x93\x03\x01@\x02\x03srcs\x03dsts\0\xc2\x01\x04\0\x09copy-fi\
-le\x01\x94\x03\x01@\x01\x04paths\0\xc2\x01\x04\0\x0bremove-file\x01\x95\x03\x01@\
-\x02\x04paths\x09max-widthy\0\xc2\x01\x04\0\x0ascreenshot\x01\x96\x03\x01@\x02\x03\
-cwds\x06prompts\0s\x04\0\x0cstart-thread\x01\x97\x03\x01@\x03\x03cwds\x06prompts\
-\x07options\x13\0\xd7\x01\x04\0\x11start-thread-with\x01\x98\x03\x01@\x02\x03url\
-s\x09on-changes\0\xf9\x02\x04\0\x0cwebview-open\x01\x99\x03\x01@\x02\x02ids\x06h\
-andle\x84\x01\x01\0\x04\0\x0cwebview-show\x01\x9a\x03\x01@\x02\x06handley\x03url\
-s\x01\0\x04\0\x10webview-navigate\x01\x9b\x03\x04\0\x0cwebview-back\x01\x90\x03\x04\
-\0\x0fwebview-forward\x01\x90\x03\x04\0\x0ewebview-reload\x01\x90\x03\x04\0\x0cw\
-ebview-stop\x01\x90\x03\x01k\xfc\0\x01@\x01\x06handley\0\x9c\x03\x04\0\x0dwebvie\
-w-state\x01\x9d\x03\x04\0\x0dwebview-focus\x01\x90\x03\x01@\x02\x06handley\x04zo\
-omv\x01\0\x04\0\x10webview-set-zoom\x01\x9e\x03\x04\0\x0cselect-input\x01\xcd\x01\
-\x01@\x03\x06handley\x05querys\x07forward\x7f\x01\0\x04\0\x0cwebview-find\x01\x9f\
-\x03\x04\0\x0dwebview-close\x01\x90\x03\x01k\xfe\0\x01@\x01\x06handley\0\xa0\x03\
-\x04\0\x0ewebview-dialog\x01\xa1\x03\x01@\x03\x06handley\x02ok\x7f\x04texts\x01\0\
-\x04\0\x15webview-answer-dialog\x01\xa2\x03\x01p\x80\x01\x01@\0\0\xa3\x03\x04\0\x11\
-webview-downloads\x01\xa4\x03\x01@\x01\x02idy\x01\0\x04\0\x17webview-download-ca\
-ncel\x01\xa5\x03\x04\0\x17webview-download-reveal\x01\xa5\x03\x04\0\x17webview-d\
-ownload-forget\x01\xa5\x03\x01@\x02\x07request\x86\x01\x09on-changes\0\xf9\x02\x04\
-\0\x0chttp-request\x01\xa6\x03\x01k\x89\x01\x01@\x01\x06handley\0\xa7\x03\x04\0\x0a\
-http-state\x01\xa8\x03\x01k\x8b\x01\x01@\x03\x06handley\x06offsetw\x09max-bytesy\
-\0\xa9\x03\x04\0\x09http-read\x01\xaa\x03\x04\0\x0bhttp-cancel\x01\x90\x03\x04\0\
-\x0bhttp-forget\x01\x90\x03\x01p\x8d\x01\x01@\x03\x06plugin\xfa\0\x05afterw\x05l\
-imity\0\xab\x03\x04\0\x09log-lines\x01\xac\x03\x04\0\x0blog-to-disk\x01\x9a\x02\x04\
-\0\x08log-file\x01\xb9\x02\x04\0\x0fset-log-to-disk\x01\xd5\x02\x01p\x94\x01\x01\
-@\x01\x05menus\xad\x03\x01\0\x04\0\x09set-menus\x01\xae\x03\x01@\0\0\x96\x01\x04\
-\0\x08app-info\x01\xaf\x03\x04\0\x08app-name\x01\xb9\x02\x04\0\x08app-icon\x01\xb9\
-\x02\x01@\x01\x04names\0\xc2\x01\x04\0\x0cset-app-icon\x01\xb0\x03\x01@\0\0\x98\x01\
-\x04\0\x0cdata-folders\x01\xb1\x03\x01@\x01\x06choices\0\xc2\x01\x04\0\x0fset-da\
-ta-folder\x01\xb2\x03\x01@\0\0\xc2\x01\x04\0\x15request-profile-reset\x01\xb3\x03\
-\x01p\x9e\x01\x01@\x01\x09interests\xb4\x03\x01\0\x04\0\x09subscribe\x01\xb5\x03\
-\x01@\x02\x04vieww\x09interests\xb4\x03\x01\0\x04\0\x0esubscribe-view\x01\xb6\x03\
-\x01@\0\0\xa4\x01\x04\0\x0dupdate-status\x01\xb7\x03\x04\0\x11check-for-updates\x01\
-\xb3\x03\x04\0\x0einstall-update\x01\xb3\x03\x01@\x01\x07channels\0\xc2\x01\x04\0\
-\x12set-update-channel\x01\xb8\x03\x03\0\x15hal:plugin/host@0.1.0\x05>\x02\x03\0\
-\0\x08manifest\x03\0\x08manifest\x03\0?\x02\x03\0\0\x04node\x03\0\x04node\x03\0A\
-\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\0C\x02\x03\0\0\x08ui-event\x03\0\
-\x08ui-event\x03\0E\x02\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\0G\x02\x03\
-\0\0\x06caller\x03\0\x06caller\x03\0I\x04\07hal:plugin/plugin-with-all-of-its-ex\
-ports-removed@0.1.0\x04\0\x0b,\x01\0&plugin-with-all-of-its-exports-removed\x03\0\
-\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.262.0\x10wit-bi\
-ndgen-rust\x060.63.0";
+n-usage\x02\x03\0\0\x05color\x02\x03\0\0\x0cvector-scene\x02\x03\0\0\x0ctext-mea\
+sure\x02\x03\0\0\x0evector-zoom-op\x02\x03\0\0\x10capability-state\x02\x03\0\0\x0c\
+usage-sample\x01B\xcc\x05\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\
+\x02\x01\x02\x04\0\x07project\x03\0\x02\x02\x03\x02\x01\x03\x04\0\x0ethread-summ\
+ary\x03\0\x04\x02\x03\x02\x01\x04\x04\0\x0farchived-thread\x03\0\x06\x02\x03\x02\
+\x01\x05\x04\0\x0bthread-info\x03\0\x08\x02\x03\x02\x01\x06\x04\0\x08item-key\x03\
+\0\x0a\x02\x03\x02\x01\x07\x04\0\x04item\x03\0\x0c\x02\x03\x02\x01\x08\x04\0\x0a\
+model-info\x03\0\x0e\x02\x03\x02\x01\x09\x04\0\x0dprovider-info\x03\0\x10\x02\x03\
+\x02\x01\x0a\x04\0\x0ethread-options\x03\0\x12\x02\x03\x02\x01\x0b\x04\0\x0dslas\
+h-command\x03\0\x14\x02\x03\x02\x01\x0c\x04\0\x0fpermission-mode\x03\0\x16\x02\x03\
+\x02\x01\x0d\x04\0\x0dplugin-status\x03\0\x18\x02\x03\x02\x01\x0e\x04\0\x0dplugi\
+n-update\x03\0\x1a\x02\x03\x02\x01\x0f\x04\0\x0cplugin-build\x03\0\x1c\x02\x03\x02\
+\x01\x10\x04\0\x0dplugin-source\x03\0\x1e\x02\x03\x02\x01\x11\x04\0\x0asource-gi\
+t\x03\0\x20\x02\x03\x02\x01\x12\x04\0\x0bsurface-ref\x03\0\"\x02\x03\x02\x01\x13\
+\x04\0\x0bcommand-ref\x03\0$\x02\x03\x02\x01\x14\x04\0\x0dcommand-state\x03\0&\x02\
+\x03\x02\x01\x15\x04\0\x10settings-section\x03\0(\x02\x03\x02\x01\x16\x04\0\x0ds\
+ettings-item\x03\0*\x02\x03\x02\x01\x17\x04\0\x0akeybinding\x03\0,\x02\x03\x02\x01\
+\x18\x04\0\x0etoolchain-info\x03\0.\x02\x03\x02\x01\x19\x04\0\x0dspawn-options\x03\
+\00\x02\x03\x02\x01\x1a\x04\0\x0cprocess-info\x03\02\x02\x03\x02\x01\x1b\x04\0\x13\
+process-read-result\x03\04\x02\x03\x02\x01\x1c\x04\0\x12claude-config-info\x03\0\
+6\x02\x03\x02\x01\x1d\x04\0\x0fthread-defaults\x03\08\x02\x03\x02\x01\x1e\x04\0\x09\
+file-info\x03\0:\x02\x03\x02\x01\x1f\x04\0\x0efile-view-info\x03\0<\x02\x03\x02\x01\
+\x20\x04\0\x0efile-find-info\x03\0>\x02\x03\x02\x01!\x04\0\x0cfolder-entry\x03\0\
+@\x02\x03\x02\x01\"\x04\0\x09reference\x03\0B\x02\x03\x02\x01#\x04\0\x09placemen\
+t\x03\0D\x02\x03\x02\x01$\x04\0\x0aview-entry\x03\0F\x02\x03\x02\x01%\x04\0\x11w\
+orkspace-context\x03\0H\x02\x03\x02\x01&\x04\0\x0dcatalog-entry\x03\0J\x02\x03\x02\
+\x01'\x04\0\x0ccatalog-item\x03\0L\x02\x03\x02\x01(\x04\0\x0dbackdrop-spec\x03\0\
+N\x02\x03\x02\x01)\x04\0\x0ainput-span\x03\0P\x02\x03\x02\x01*\x04\0\x0ainput-ch\
+ip\x03\0R\x02\x03\x02\x01+\x04\0\x0emessage-sender\x03\0T\x02\x03\x02\x01,\x04\0\
+\x0dwork-location\x03\0V\x02\x03\x02\x01-\x04\0\x0emention-source\x03\0X\x02\x03\
+\x02\x01.\x04\0\x0csend-options\x03\0Z\x02\x03\x02\x01/\x04\0\x0fbackground-task\
+\x03\0\\\x02\x03\x02\x010\x04\0\x09extension\x03\0^\x02\x03\x02\x011\x04\0\x0dex\
+tension-ref\x03\0`\x02\x03\x02\x012\x04\0\x04axis\x03\0b\x02\x03\x02\x013\x04\0\x0a\
+drag-state\x03\0d\x02\x03\x02\x014\x04\0\x09drag-card\x03\0f\x02\x03\x02\x015\x04\
+\0\x0freference-hover\x03\0h\x02\x03\x02\x016\x04\0\x11notification-spec\x03\0j\x02\
+\x03\x02\x017\x04\0\x0cnotification\x03\0l\x02\x03\x02\x018\x04\0\x12thread-toke\
+n-usage\x03\0n\x02\x03\x02\x019\x04\0\x05color\x03\0p\x02\x03\x02\x01:\x04\0\x0c\
+vector-scene\x03\0r\x02\x03\x02\x01;\x04\0\x0ctext-measure\x03\0t\x02\x03\x02\x01\
+<\x04\0\x0evector-zoom-op\x03\0v\x02\x03\x02\x01=\x04\0\x10capability-state\x03\0\
+x\x02\x03\x02\x01>\x04\0\x0cusage-sample\x03\0z\x01ks\x01r\x09\x03urls\x05titles\
+\x07loading\x7f\x08progressv\x0bcan-go-back\x7f\x0ecan-go-forward\x7f\x05error\xfc\
+\0\x07focused\x7f\x04zoomv\x04\0\x0cwebview-info\x03\0}\x01r\x04\x04kinds\x07mes\
+sages\x0cdefault-texts\x06origins\x04\0\x13webview-dialog-info\x03\0\x7f\x01r\x08\
+\x02idy\x04pagey\x03urls\x04names\x08receivedw\x05totalw\x05states\x05error\xfc\0\
+\x04\0\x10webview-download\x03\0\x81\x01\x01o\x02ss\x01p\x83\x01\x01p}\x01ky\x01\
+r\x05\x06methods\x03urls\x07headers\x84\x01\x04body\x85\x01\x0atimeout-ms\x86\x01\
+\x04\0\x09http-spec\x03\0\x87\x01\x01k{\x01r\x05\x06status\x89\x01\x07headers\x84\
+\x01\x08receivedw\x04done\x7f\x05error\xfc\0\x04\0\x09http-info\x03\0\x8a\x01\x01\
+r\x03\x04data\x85\x01\x05startw\x03endw\x04\0\x0ahttp-chunk\x03\0\x8c\x01\x01r\x04\
+\x03seqw\x05at-msw\x04host\x7f\x04texts\x04\0\x08log-line\x03\0\x8e\x01\x01r\x02\
+\x02ids\x05title\xfc\0\x04\0\x0cmenu-command\x03\0\x90\x01\x01q\x03\x07command\x01\
+\x91\x01\0\x09separator\0\0\x06system\x01s\0\x04\0\x09menu-item\x03\0\x92\x01\x01\
+p\x93\x01\x01r\x02\x05titles\x05items\x94\x01\x04\0\x04menu\x03\0\x95\x01\x01r\x08\
+\x07versions\x06commits\x05builts\x08app-paths\x08data-dirs\x04icon\xfc\0\x0bsou\
+rce-tree\xfc\0\x0chost-changes\x86\x01\x04\0\x0bapp-details\x03\0\x97\x01\x01r\x04\
+\x07currents\x0aown-folders\x0cother-folders\x0aother-names\x04\0\x10data-folder\
+-info\x03\0\x99\x01\x01m\x0b\x07threads\x0cthread-items\x05views\x07catalog\x0dn\
+otifications\x0bkeybindings\x07plugins\x0cmentionables\x06models\x05files\x08set\
+tings\x04\0\x05topic\x03\0\x9b\x01\x01ps\x01k\x9d\x01\x01r\x02\x05topic\x9c\x01\x07\
+threads\x9e\x01\x04\0\x08interest\x03\0\x9f\x01\x01r\x04\x07versions\x05notess\x09\
+notes-urls\x09publisheds\x04\0\x0bapp-release\x03\0\xa1\x01\x01k\xa2\x01\x01kw\x01\
+r\x06\x09supported\x7f\x07channels\x05phases\x05newer\xa3\x01\x07checked\xa4\x01\
+\x05error\xfc\0\x04\0\x0bapp-updates\x03\0\xa5\x01\x01@\x01\x07messages\x01\0\x04\
+\0\x03log\x01\xa7\x01\x01p\x03\x01@\0\0\xa8\x01\x04\0\x08projects\x01\xa9\x01\x01\
+p\x05\x01@\0\0\xaa\x01\x04\0\x07threads\x01\xab\x01\x01@\0\0\xfc\0\x04\0\x0dacti\
+ve-thread\x01\xac\x01\x01k\x09\x01@\x01\x02ids\0\xad\x01\x04\0\x06thread\x01\xae\
+\x01\x01k\xd7\0\x01@\x01\x02ids\0\xaf\x01\x04\0\x0fthread-location\x01\xb0\x01\x01\
+p\xdd\0\x01@\x01\x06threads\0\xb1\x01\x04\0\x0cthread-tasks\x01\xb2\x01\x01@\x01\
+\x06threads\0\x7f\x04\0\x16thread-finished-unseen\x01\xb3\x01\x01@\x02\x06thread\
+s\x04tasks\0\xfc\0\x04\0\x0btask-report\x01\xb4\x01\x01p\x0b\x01@\x01\x06threads\
+\0\xb5\x01\x04\0\x0cthread-items\x01\xb6\x01\x01k\x0d\x01@\x02\x06threads\x04ite\
+mw\0\xb7\x01\x04\0\x0bthread-item\x01\xb8\x01\x01k\xd5\0\x01@\x02\x06threads\x04\
+itemw\0\xb9\x01\x04\0\x0bitem-sender\x01\xba\x01\x01@\x02\x06threads\x04itemw\0\x84\
+\x01\x04\0\x09item-meta\x01\xbb\x01\x01@\x02\x06threads\x04itemw\0\xa4\x01\x04\0\
+\x09item-time\x01\xbc\x01\x01@\x01\x06threads\0\xef\0\x04\0\x0btoken-usage\x01\xbd\
+\x01\x01@\x01\x06threads\0w\x04\0\x14token-usage-revision\x01\xbe\x01\x01p\x0f\x01\
+@\0\0\xbf\x01\x04\0\x06models\x01\xc0\x01\x01p\x11\x01@\0\0\xc1\x01\x04\0\x09pro\
+viders\x01\xc2\x01\x01@\x01\x08providers\0\xfc\0\x04\0\x13provider-fast-model\x01\
+\xc3\x01\x01j\0\x01s\x01@\x01\x02on\x7f\0\xc4\x01\x04\0\x12set-claude-enabled\x01\
+\xc5\x01\x01@\0\0\x7f\x04\0\x09first-run\x01\xc6\x01\x01@\x01\x06threads\0\xfc\0\
+\x04\0\x0fthread-provider\x01\xc7\x01\x04\0\x0bcli-version\x01\xac\x01\x01p\x15\x01\
+@\x01\x03cwds\0\xc8\x01\x04\0\x0eslash-commands\x01\xc9\x01\x04\0\x06skills\x01\xc9\
+\x01\x01@\x02\x06threads\x06skills\x7f\0\xc8\x01\x04\0\x0fthread-commands\x01\xca\
+\x01\x01@\x03\x03cwds\x08commands\xc8\x01\x06skills\x9d\x01\0\xc4\x01\x04\0\x16a\
+gent-project-commands\x01\xcb\x01\x01@\x03\x03cwds\x05querys\x05limity\0\x9d\x01\
+\x04\0\x0csearch-files\x01\xcc\x01\x01@\0\0w\x04\0\x03now\x01\xcd\x01\x01@\0\0z\x04\
+\0\x0autc-offset\x01\xce\x01\x01@\x01\x02ids\x01\0\x04\0\x0dselect-thread\x01\xcf\
+\x01\x01@\x01\x03cwd\xfc\0\x01\0\x04\0\x0anew-thread\x01\xd0\x01\x04\0\x0fnew-pa\
+ne-thread\x01\xd0\x01\x04\0\x0ddelete-thread\x01\xcf\x01\x04\0\x0earchive-thread\
+\x01\xcf\x01\x04\0\x10unarchive-thread\x01\xcf\x01\x01p\x07\x01@\0\0\xd1\x01\x04\
+\0\x10archived-threads\x01\xd2\x01\x01@\x02\x04paths\x02toy\x01\0\x04\0\x0cmove-\
+project\x01\xd3\x01\x01@\x01\x04paths\x01\0\x04\0\x0eremove-project\x01\xd4\x01\x01\
+@\x02\x04paths\x05image\xfc\0\x01\0\x04\0\x10set-project-icon\x01\xd5\x01\x01@\x02\
+\x02ids\x02toy\x01\0\x04\0\x0bmove-thread\x01\xd6\x01\x01@\x02\x02ids\x06folders\
+\0\xc4\x01\x04\0\x15move-thread-to-folder\x01\xd7\x01\x01@\0\x01\0\x04\0\x0bopen\
+-folder\x01\xd8\x01\x01j\x01s\x01s\x01@\x03\x03cwds\x04names\x06prompts\0\xd9\x01\
+\x04\0\x13new-worktree-thread\x01\xda\x01\x01@\x02\x06threads\x04texts\0\xd9\x01\
+\x04\0\x14move-to-new-worktree\x01\xdb\x01\x01p\x01\x01@\x03\x06threads\x04texts\
+\x0battachments\xdc\x01\x01\0\x04\0\x04send\x01\xdd\x01\x01@\x04\x06threads\x04t\
+exts\x0battachments\xdc\x01\x07options\xdb\0\x01\0\x04\0\x09send-with\x01\xde\x01\
+\x04\0\x0dqueue-message\x01\xdd\x01\x01o\x02s\xdc\x01\x01k\xdf\x01\x01@\x02\x06t\
+hreads\x02idw\0\xe0\x01\x04\0\x0funqueue-message\x01\xe1\x01\x01@\x02\x06threads\
+\x02idw\x01\0\x04\0\x0bsend-queued\x01\xe2\x01\x01@\x02\x06threads\x02idw\0\xb9\x01\
+\x04\0\x0foutgoing-sender\x01\xe3\x01\x01@\x01\x06threads\x01\0\x04\0\x0bfork-th\
+read\x01\xe4\x01\x01@\x02\x06threads\x04itemw\0\x7f\x04\0\x0ditem-forkable\x01\xe5\
+\x01\x01@\x02\x06threads\x04itemw\0\xd9\x01\x04\0\x0efork-thread-at\x01\xe6\x01\x04\
+\0\x09interrupt\x01\xe4\x01\x01@\x02\x06threads\x04tasks\x01\0\x04\0\x09stop-tas\
+k\x01\xe7\x01\x01@\x02\x06threads\x05model\xfc\0\x01\0\x04\0\x09set-model\x01\xe8\
+\x01\x01@\x02\x06threads\x06effort\xfc\0\x01\0\x04\0\x0aset-effort\x01\xe9\x01\x01\
+@\x02\x06threads\x05titles\x01\0\x04\0\x0drename-thread\x01\xea\x01\x01@\x02\x06\
+threads\x04mode\x17\x01\0\x04\0\x08set-mode\x01\xeb\x01\x01@\x04\x06threads\x07t\
+ool-ids\x05allow\x7f\x06always\x7f\x01\0\x04\0\x11answer-permission\x01\xec\x01\x01\
+@\x03\x06threads\x07tool-ids\x07answers\x84\x01\x01\0\x04\0\x0fanswer-question\x01\
+\xed\x01\x01@\x02\x06threads\x04itemw\x01\0\x04\0\x0ftoggle-expanded\x01\xee\x01\
+\x01@\x02\x05tokens\x0bimages-only\x7f\x01\0\x04\0\x0apick-files\x01\xef\x01\x01\
+@\x02\x05tokens\x06prompts\x01\0\x04\0\x0bpick-folder\x01\xf0\x01\x01j\x01\x01\x01\
+s\x01@\x01\x04paths\0\xf1\x01\x04\0\x11import-attachment\x01\xf2\x01\x01@\x02\x05\
+inputs\x05paths\x9d\x01\x01\0\x04\0\x12import-attachments\x01\xf3\x01\x04\0\x0bf\
+ocus-input\x01\xcf\x01\x01@\x02\x02ids\x04texts\x01\0\x04\0\x0eset-input-text\x01\
+\xf4\x01\x01@\x04\x02ids\x05starty\x03endy\x04texts\x01\0\x04\0\x13replace-input\
+-range\x01\xf5\x01\x01p\xd1\0\x01@\x02\x02ids\x05spans\xf6\x01\x01\0\x04\0\x0fse\
+t-input-spans\x01\xf7\x01\x01p\xd3\0\x01@\x02\x02ids\x05chips\xf8\x01\x01\0\x04\0\
+\x0fset-input-chips\x01\xf9\x01\x01@\x01\x06source\xd9\0\x01\0\x04\0\x10set-ment\
+ionables\x01\xfa\x01\x01p\xd9\0\x01@\x01\x03cwds\0\xfb\x01\x04\0\x0cmentionables\
+\x01\xfc\x01\x01p\xdf\0\x01@\x01\x0aextensions\xfd\x01\x01\0\x04\0\x06extend\x01\
+\xfe\x01\x01p\xe1\0\x01@\x01\x05points\0\xff\x01\x04\0\x0aextensions\x01\x80\x02\
+\x01@\x03\x06plugins\x04kinds\x05tokens\0\xfc\0\x04\0\x0fmention-context\x01\x81\
+\x02\x01@\x01\x04texts\x01\0\x04\0\x11copy-to-clipboard\x01\x82\x02\x01@\x01\x03\
+png\x85\x01\x01\0\x04\0\x17copy-image-to-clipboard\x01\x83\x02\x01@\x01\x03urls\x01\
+\0\x04\0\x08open-url\x01\x84\x02\x04\0\x0erequest-render\x01\xd8\x01\x01@\x02\x04\
+names\x05scene\xf3\0\x01\0\x04\0\x10set-vector-scene\x01\x85\x02\x01@\x01\x04nam\
+es\x01\0\x04\0\x12clear-vector-scene\x01\x86\x02\x01@\x02\x04names\x02op\xf7\0\x01\
+\0\x04\0\x0bvector-zoom\x01\x87\x02\x01p\xf5\0\x01o\x02vv\x01p\x89\x02\x01@\x01\x05\
+texts\x88\x02\0\x8a\x02\x04\0\x0cmeasure-text\x01\x8b\x02\x01k\xf1\0\x01j\x01\x85\
+\x01\x01s\x01@\x03\x05scene\xf3\0\x05scalev\x0abackground\x8c\x02\0\x8d\x02\x04\0\
+\x16rasterize-vector-scene\x01\x8e\x02\x01@\x02\x02msy\x05tokens\x01\0\x04\0\x09\
+set-timer\x01\x8f\x02\x01@\x02\x05panels\x05propss\x01\0\x04\0\x0aopen-modal\x01\
+\x90\x02\x04\0\x0fopen-fullscreen\x01\x90\x02\x04\0\x0dopen-blocking\x01\x90\x02\
+\x04\0\x0bclose-modal\x01\xd8\x01\x01@\x02\x05panel\xfc\0\x08delay-msy\x01\0\x04\
+\0\x11set-modifier-hint\x01\x91\x02\x01@\x02\x05token\xfc\0\x08delay-msy\x01\0\x04\
+\0\x0fwatch-modifiers\x01\x92\x02\x01@\0\0\x9d\x01\x04\0\x0eheld-modifiers\x01\x93\
+\x02\x01j\x01w\x01s\x01@\x01\x04spec\xeb\0\0\x94\x02\x04\0\x06notify\x01\x95\x02\
+\x01@\x01\x03keys\x01\0\x04\0\x15withdraw-notification\x01\x96\x02\x01p\xed\0\x01\
+@\0\0\x97\x02\x04\0\x0dnotifications\x01\x98\x02\x01@\x01\x02idw\x01\0\x04\0\x14\
+dismiss-notification\x01\x99\x02\x01@\x02\x02idw\x06action\xfc\0\x01\0\x04\0\x15\
+activate-notification\x01\x9a\x02\x01@\x01\x05panel\xfc\0\x01\0\x04\0\x0fset-toa\
+st-panel\x01\x9b\x02\x01@\x02\x09reference\xc3\0\x09placement\xc5\0\x01\0\x04\0\x04\
+open\x01\x9c\x02\x01@\x01\x09reference\xc3\0\x01\0\x04\0\x0dopen-choosing\x01\x9d\
+\x02\x04\0\x0bopen-in-tab\x01\x9d\x02\x04\0\x05close\x01\x9d\x02\x01p\xc7\0\x01@\
+\0\0\x9e\x02\x04\0\x05views\x01\x9f\x02\x01@\0\0\xa4\x01\x04\0\x0cfocused-view\x01\
+\xa0\x02\x01p\xc3\0\x01@\x01\x0areferences\xa1\x02\x01\0\x04\0\x0dset-offscreen\x01\
+\xa2\x02\x01@\0\0\xa1\x02\x04\0\x09offscreen\x01\xa3\x02\x01k\xc9\0\x01@\x01\x07\
+context\xa4\x02\x01\0\x04\0\x15set-workspace-context\x01\xa5\x02\x01@\0\0\xa4\x02\
+\x04\0\x11current-workspace\x01\xa6\x02\x04\0\x0fclick-modifiers\x01\x93\x02\x04\
+\0\x0euser-input-age\x01\xa0\x02\x01@\x01\x04vieww\x01\0\x04\0\x0afocus-view\x01\
+\xa7\x02\x04\0\x11focus-view-itself\x01\xa7\x02\x01@\x01\x04keys\x9d\x01\x01\0\x04\
+\0\x0dset-view-keys\x01\xa8\x02\x01@\x01\x05names\x9d\x01\x01\0\x04\0\x0escope-c\
+ommands\x01\xa9\x02\x01@\x02\x04names\x05state'\x01\0\x04\0\x11set-command-state\
+\x01\xaa\x02\x01o\x02s\xe3\0\x01p\xab\x02\x01@\x01\x07targets\xac\x02\x01\0\x04\0\
+\x0alist-drops\x01\xad\x02\x01@\x03\x08prefixes\x9d\x01\x05drawn\x9d\x01\x06acti\
+ons\x01\0\x04\0\x0bwatch-drags\x01\xae\x02\x01k\xe5\0\x01@\0\0\xaf\x02\x04\0\x0c\
+current-drag\x01\xb0\x02\x01@\x02\x07targets\x9d\x01\x06actions\x01\0\x04\0\x15w\
+atch-reference-drops\x01\xb1\x02\x01k\xe9\0\x01@\0\0\xb2\x02\x04\0\x11hovered-re\
+ference\x01\xb3\x02\x01p\xe7\0\x01@\x01\x05cards\xb4\x02\x01\0\x04\0\x0adrag-car\
+ds\x01\xb5\x02\x01@\x01\x08prefixes\x9d\x01\x01\0\x04\0\x0bglide-nodes\x01\xb6\x02\
+\x01@\x01\x06actions\x01\0\x04\0\x0edivider-clicks\x01\xb7\x02\x01o\x02sy\x01p\xb8\
+\x02\x01@\x01\x07sliders\xb9\x02\x01\0\x04\0\x07sliders\x01\xba\x02\x04\0\x0fsco\
+ped-commands\x01\x93\x02\x01p\xcb\0\x01@\x01\x07entries\xbb\x02\x01\0\x04\0\x0fp\
+ublish-catalog\x01\xbc\x02\x01p\xcd\0\x01@\0\0\xbd\x02\x04\0\x07catalog\x01\xbe\x02\
+\x04\0\x05visit\x01\x96\x02\x04\0\x06recent\x01\x93\x02\x01@\0\0s\x04\0\x0ecurre\
+nt-layout\x01\xbf\x02\x01@\x01\x06layouts\x01\0\x04\0\x0aset-layout\x01\xc0\x02\x01\
+p#\x01@\0\0\xc1\x02\x04\0\x08surfaces\x01\xc2\x02\x01p)\x01@\0\0\xc3\x02\x04\0\x11\
+settings-sections\x01\xc4\x02\x01p-\x01@\0\0\xc5\x02\x04\0\x0bkeybindings\x01\xc6\
+\x02\x01@\x02\x02ids\x04keys\x9e\x01\0\xc4\x01\x04\0\x0eset-keybinding\x01\xc7\x02\
+\x01@\x01\x04names\0\x9d\x01\x04\0\x08keys-for\x01\xc8\x02\x01@\x01\x02on\x7f\x01\
+\0\x04\0\x0ccapture-keys\x01\xc9\x02\x01p%\x01@\0\0\xca\x02\x04\0\x08commands\x01\
+\xcb\x02\x04\0\x0brun-command\x01\xcf\x01\x01@\x03\x06plugins\x06methods\x04args\
+\x9d\x01\x01\0\x04\0\x0bcall-plugin\x01\xcc\x02\x01p\x19\x01@\0\0\xcd\x02\x04\0\x07\
+plugins\x01\xce\x02\x04\0\x0dreload-plugin\x01\xcf\x01\x01@\x02\x02ids\x07enable\
+d\x7f\x01\0\x04\0\x12set-plugin-enabled\x01\xcf\x02\x04\0\x14recheck-requirement\
+s\x01\xd8\x01\x01p\x1f\x01@\0\0\xd0\x02\x04\0\x0eplugin-sources\x01\xd1\x02\x01@\
+\x02\x02ids\x02on\x7f\x01\0\x04\0\x16set-plugin-live-reload\x01\xd2\x02\x04\0\x10\
+customize-plugin\x01\xcf\x01\x01@\x02\x04names\x04ideas\x01\0\x04\0\x0dcreate-pl\
+ugin\x01\xd3\x02\x04\0\x13merge-plugin-update\x01\xcf\x01\x04\0\x0creset-plugin\x01\
+\xcf\x01\x01@\0\0/\x04\0\x09toolchain\x01\xd4\x02\x04\0\x11install-toolchain\x01\
+\xd8\x01\x04\0\x10remove-toolchain\x01\xd8\x01\x01@\x01\x09overrides\xb9\x02\x01\
+\0\x04\0\x09set-theme\x01\xd5\x02\x01@\0\07\x04\0\x0dclaude-config\x01\xd6\x02\x01\
+o\x02\x7f\xfc\0\x01@\0\0\xd7\x02\x04\0\x16legacy-claude-settings\x01\xd8\x02\x01\
+@\x01\x03dir\xfc\0\0\xc4\x01\x04\0\x15set-claude-config-dir\x01\xd9\x02\x04\0\x0f\
+prompt-cache-1h\x01\xc6\x01\x04\0\x13set-prompt-cache-1h\x01\xc5\x01\x01@\0\0y\x04\
+\0\x14idle-session-minutes\x01\xda\x02\x01@\x01\x07minutesy\0\xc4\x01\x04\0\x18s\
+et-idle-session-minutes\x01\xdb\x02\x01o\x02\xfc\0\xfc\0\x01@\x01\x08provider\xfc\
+\0\0\xdc\x02\x04\0\x10mini-agent-model\x01\xdd\x02\x01@\x01\x06choice\xfc\0\0\xc4\
+\x01\x04\0\x14set-mini-agent-model\x01\xde\x02\x01@\0\09\x04\0\x13new-thread-def\
+aults\x01\xdf\x02\x01@\x01\x08defaults9\0\xc4\x01\x04\0\x17set-new-thread-defaul\
+ts\x01\xe0\x02\x01@\x01\x03keys\0\xfc\0\x04\0\x06kv-get\x01\xe1\x02\x01@\x02\x03\
+keys\x05value\xfc\0\x01\0\x04\0\x06kv-set\x01\xe2\x02\x04\0\x09state-get\x01\xe1\
+\x02\x04\0\x09state-set\x01\xe2\x02\x04\0\x0astate-keys\x01\x93\x02\x01@\x01\x04\
+names\0\xf9\0\x04\0\x0acapability\x01\xe3\x02\x01@\x01\x05doings\0\x7f\x04\0\x10\
+refuse-hal-input\x01\xe4\x02\x01@\x02\x02ids\x04opts1\0\xc4\x01\x04\0\x0dprocess\
+-spawn\x01\xe5\x02\x01p3\x01@\0\0\xe6\x02\x04\0\x09processes\x01\xe7\x02\x01k3\x01\
+@\x01\x02ids\0\xe8\x02\x04\0\x07process\x01\xe9\x02\x01@\x01\x02ids\0\x86\x01\x04\
+\0\x0bprocess-pid\x01\xea\x02\x01k5\x01@\x03\x02ids\x06offsetw\x09max-bytesy\0\xeb\
+\x02\x04\0\x0cprocess-read\x01\xec\x02\x01@\x02\x02ids\x04data\x85\x01\0\xc4\x01\
+\x04\0\x0dprocess-write\x01\xed\x02\x04\0\x13process-close-stdin\x01\xcf\x01\x01\
+@\x03\x02ids\x04rows{\x04cols{\x01\0\x04\0\x0eprocess-resize\x01\xee\x02\x01kz\x01\
+@\x02\x02ids\x06signal\xef\x02\x01\0\x04\0\x0cprocess-kill\x01\xf0\x02\x04\0\x0e\
+process-forget\x01\xcf\x01\x01@\x02\x06workers\x07messages\0\xc4\x01\x04\0\x0bwo\
+rker-post\x01\xf1\x02\x01@\x01\x06workers\x01\0\x04\0\x0bworker-stop\x01\xf2\x02\
+\x04\0\x0bworker-emit\x01\xa7\x01\x01@\x01\x04infos\0\xc4\x01\x04\0\x0dagent-pro\
+vide\x01\xf3\x02\x01@\x02\x07sessions\x06eventss\0\xc4\x01\x04\0\x0aagent-emit\x01\
+\xf4\x02\x01@\x02\x06offerss\x08complete\x7f\0\xc4\x01\x04\0\x0cimport-offer\x01\
+\xf5\x02\x01@\x02\x02ids\x0cconversation\xd9\x01\0\xc4\x01\x04\0\x0eimport-deliv\
+er\x01\xf6\x02\x04\0\x0aimportable\x01\xbf\x02\x04\0\x0eimport-refresh\x01\xd8\x01\
+\x01@\x02\x06plugins\x02ids\0\xc4\x01\x04\0\x13import-conversation\x01\xf7\x02\x04\
+\0\x08home-dir\x01\xbf\x02\x01@\x03\x04paths\x06offsetw\x09max-bytesy\0\x8d\x02\x04\
+\0\x0fread-file-range\x01\xf8\x02\x01@\0\0\xfb\0\x04\0\x0eresource-usage\x01\xf9\
+\x02\x01@\x02\x03pidy\x05force\x7f\0\xc4\x01\x04\0\x0bend-process\x01\xfa\x02\x01\
+p\xc1\0\x01j\x01\xfb\x02\x01s\x01@\x01\x04paths\0\xfc\x02\x04\0\x0bread-folder\x01\
+\xfd\x02\x01j\x01y\x01s\x01@\x01\x04paths\0\xfe\x02\x04\0\x09file-open\x01\xff\x02\
+\x01k;\x01@\x01\x06handley\0\x80\x03\x04\0\x04file\x01\x81\x03\x01@\x04\x06handl\
+ey\x05startw\x05county\x0emax-line-bytesy\0\x9d\x01\x04\0\x0afile-lines\x01\x82\x03\
+\x01@\x02\x06handley\x04linew\x01\0\x04\0\x10file-view-scroll\x01\x83\x03\x01k=\x01\
+@\x01\x06handley\0\x84\x03\x04\0\x0ffile-view-state\x01\x85\x03\x01@\x01\x04keys\
+\x84\x01\x01\0\x04\0\x0efile-view-keys\x01\x86\x03\x01@\x03\x06handley\x05querys\
+\x0ecase-sensitive\x7f\x01\0\x04\0\x09file-find\x01\x87\x03\x01@\x01\x06handley\0\
+\xfc\0\x04\0\x12file-view-language\x01\x88\x03\x01@\x02\x06handley\x08language\xfc\
+\0\x01\0\x04\0\x16set-file-view-language\x01\x89\x03\x01@\x02\x06handley\x04wrap\
+\x7f\x01\0\x04\0\x12set-file-view-wrap\x01\x8a\x03\x04\0\x09languages\x01\x93\x02\
+\x01k?\x01@\x01\x06handley\0\x8b\x03\x04\0\x0ffile-find-state\x01\x8c\x03\x01@\x02\
+\x06handley\x07forward\x7f\0\xa4\x01\x04\0\x0efile-find-next\x01\x8d\x03\x01@\x02\
+\x02ids\x05childy\x01\0\x04\0\x0fscroll-to-child\x01\x8e\x03\x04\0\x0escroll-to-\
+node\x01\xcf\x01\x01k\xcf\0\x01@\x02\x02ids\x04spec\x8f\x03\x01\0\x04\0\x0dbackd\
+rop-blur\x01\x90\x03\x01@\x01\x06radiusv\x01\0\x04\0\x08set-blur\x01\x91\x03\x01\
+@\x02\x07windows\x7f\x05panes\x7f\x01\0\x04\0\x0aset-motion\x01\x92\x03\x01@\x02\
+\x02uis\x04monos\x01\0\x04\0\x09set-fonts\x01\x93\x03\x01@\x02\x02uiv\x04monov\x01\
+\0\x04\0\x0dset-text-size\x01\x94\x03\x01@\x01\x06handley\x01\0\x04\0\x0afile-cl\
+ose\x01\x95\x03\x01@\x01\x04paths\0\x8d\x02\x04\0\x09read-file\x01\x96\x03\x01@\x02\
+\x04paths\x02on\x7f\0\xc4\x01\x04\0\x05watch\x01\x97\x03\x01@\x02\x04paths\x04da\
+ta\x85\x01\0\xc4\x01\x04\0\x0awrite-file\x01\x98\x03\x01@\x02\x03srcs\x03dsts\0\xc4\
+\x01\x04\0\x09copy-file\x01\x99\x03\x01@\x01\x04paths\0\xc4\x01\x04\0\x0bremove-\
+file\x01\x9a\x03\x01@\x02\x04paths\x09max-widthy\0\xc4\x01\x04\0\x0ascreenshot\x01\
+\x9b\x03\x01@\x02\x03cwds\x06prompts\0s\x04\0\x0cstart-thread\x01\x9c\x03\x01@\x03\
+\x03cwds\x06prompts\x07options\x13\0\xd9\x01\x04\0\x11start-thread-with\x01\x9d\x03\
+\x01@\x02\x03urls\x09on-changes\0\xfe\x02\x04\0\x0cwebview-open\x01\x9e\x03\x01@\
+\x02\x02ids\x06handle\x86\x01\x01\0\x04\0\x0cwebview-show\x01\x9f\x03\x01@\x02\x06\
+handley\x03urls\x01\0\x04\0\x10webview-navigate\x01\xa0\x03\x04\0\x0cwebview-bac\
+k\x01\x95\x03\x04\0\x0fwebview-forward\x01\x95\x03\x04\0\x0ewebview-reload\x01\x95\
+\x03\x04\0\x0cwebview-stop\x01\x95\x03\x01k\xfe\0\x01@\x01\x06handley\0\xa1\x03\x04\
+\0\x0dwebview-state\x01\xa2\x03\x04\0\x0dwebview-focus\x01\x95\x03\x01@\x02\x06h\
+andley\x04zoomv\x01\0\x04\0\x10webview-set-zoom\x01\xa3\x03\x04\0\x0cselect-inpu\
+t\x01\xcf\x01\x01@\x03\x06handley\x05querys\x07forward\x7f\x01\0\x04\0\x0cwebvie\
+w-find\x01\xa4\x03\x04\0\x0dwebview-close\x01\x95\x03\x01k\x80\x01\x01@\x01\x06h\
+andley\0\xa5\x03\x04\0\x0ewebview-dialog\x01\xa6\x03\x01@\x03\x06handley\x02ok\x7f\
+\x04texts\x01\0\x04\0\x15webview-answer-dialog\x01\xa7\x03\x01p\x82\x01\x01@\0\0\
+\xa8\x03\x04\0\x11webview-downloads\x01\xa9\x03\x01@\x01\x02idy\x01\0\x04\0\x17w\
+ebview-download-cancel\x01\xaa\x03\x04\0\x17webview-download-reveal\x01\xaa\x03\x04\
+\0\x17webview-download-forget\x01\xaa\x03\x01@\x02\x07request\x88\x01\x09on-chan\
+ges\0\xfe\x02\x04\0\x0chttp-request\x01\xab\x03\x01k\x8b\x01\x01@\x01\x06handley\
+\0\xac\x03\x04\0\x0ahttp-state\x01\xad\x03\x01k\x8d\x01\x01@\x03\x06handley\x06o\
+ffsetw\x09max-bytesy\0\xae\x03\x04\0\x09http-read\x01\xaf\x03\x04\0\x0bhttp-canc\
+el\x01\x95\x03\x04\0\x0bhttp-forget\x01\x95\x03\x01p\x8f\x01\x01@\x03\x06plugin\xfc\
+\0\x05afterw\x05limity\0\xb0\x03\x04\0\x09log-lines\x01\xb1\x03\x04\0\x0blog-to-\
+disk\x01\xa0\x02\x04\0\x08log-file\x01\xbf\x02\x04\0\x0fset-log-to-disk\x01\xdb\x02\
+\x01p\x96\x01\x01@\x01\x05menus\xb2\x03\x01\0\x04\0\x09set-menus\x01\xb3\x03\x01\
+@\0\0\x98\x01\x04\0\x08app-info\x01\xb4\x03\x04\0\x08app-name\x01\xbf\x02\x04\0\x08\
+app-icon\x01\xbf\x02\x01@\x01\x04names\0\xc4\x01\x04\0\x0cset-app-icon\x01\xb5\x03\
+\x01@\0\0\x9a\x01\x04\0\x0cdata-folders\x01\xb6\x03\x01@\x01\x06choices\0\xc4\x01\
+\x04\0\x0fset-data-folder\x01\xb7\x03\x01@\0\0\xc4\x01\x04\0\x15request-profile-\
+reset\x01\xb8\x03\x01p\xa0\x01\x01@\x01\x09interests\xb9\x03\x01\0\x04\0\x09subs\
+cribe\x01\xba\x03\x01@\x02\x04vieww\x09interests\xb9\x03\x01\0\x04\0\x0esubscrib\
+e-view\x01\xbb\x03\x01@\0\0\xa6\x01\x04\0\x0dupdate-status\x01\xbc\x03\x04\0\x11\
+check-for-updates\x01\xb8\x03\x04\0\x0einstall-update\x01\xb8\x03\x01@\x01\x07ch\
+annels\0\xc4\x01\x04\0\x12set-update-channel\x01\xbd\x03\x03\0\x15hal:plugin/hos\
+t@0.1.0\x05?\x02\x03\0\0\x08manifest\x03\0\x08manifest\x03\0@\x02\x03\0\0\x04nod\
+e\x03\0\x04node\x03\0B\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\0D\x02\x03\
+\0\0\x08ui-event\x03\0\x08ui-event\x03\0F\x02\x03\0\0\x0ahost-event\x03\0\x0ahos\
+t-event\x03\0H\x02\x03\0\0\x06caller\x03\0\x06caller\x03\0J\x04\07hal:plugin/plu\
+gin-with-all-of-its-exports-removed@0.1.0\x04\0\x0b,\x01\0&plugin-with-all-of-it\
+s-exports-removed\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-compone\
+nt\x070.262.0\x10wit-bindgen-rust\x060.63.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

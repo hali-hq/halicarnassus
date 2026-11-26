@@ -98,6 +98,11 @@ pub fn register(cx: &mut App) {
     }
 }
 
+/// Every bundled font face, for off-screen rasterizers (e.g. `resvg`).
+pub fn bundled() -> &'static [&'static [u8]] {
+    &BUNDLED
+}
+
 /// The interface's family.
 pub fn ui() -> SharedString {
     UI.with_borrow(Clone::clone)

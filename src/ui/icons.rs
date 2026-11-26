@@ -181,6 +181,8 @@ pub enum Icon {
     /// A box with an arrow out of its corner: open elsewhere (a browser).
     ExternalLink,
     ArrowLeft,
+    /// A framed picture: copy or preview as an image.
+    Image,
 }
 
 impl Icon {
@@ -245,6 +247,7 @@ impl Icon {
             Icon::BellOff => "bell-off",
             Icon::ExternalLink => "external-link",
             Icon::ArrowLeft => "arrow-left",
+            Icon::Image => "image",
         }
     }
 
@@ -379,6 +382,9 @@ impl Icon {
                 r#"<path d="M15 3h6v6M10 14L21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>"#
             }
             Icon::ArrowLeft => r#"<path d="M19 12H5M12 19l-7-7 7-7"/>"#,
+            Icon::Image => {
+                r#"<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/>"#
+            }
             Icon::Bell => {
                 r#"<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>"#
             }
@@ -404,7 +410,7 @@ impl Icon {
         Icon::ALL.iter().copied().find(|i| i.name() == name)
     }
 
-    const ALL: [Icon; 59] = [
+    const ALL: [Icon; 60] = [
         Icon::Plus,
         Icon::ArrowUp,
         Icon::Stop,
@@ -464,6 +470,7 @@ impl Icon {
         Icon::BellOff,
         Icon::ExternalLink,
         Icon::ArrowLeft,
+        Icon::Image,
     ];
 }
 

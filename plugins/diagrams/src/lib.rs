@@ -47,9 +47,13 @@ const MIN_INLINE_SCALE: f32 = 0.75;
 const INLINE_PAD: f32 = 12.;
 /// A block's frame (`block`).
 const BORDER: f32 = 1.;
+/// Pixel density for PNG clipboard export.
+const PNG_SCALE: f32 = 2.;
+/// How long the "Copied" confirmation stays on the button.
+const COPIED_MS: u32 = 1500;
 
 /// The window's keys: (name, title, defaults).
-const KEYS: [(&str, &str, &[&str]); 8] = [
+const KEYS: [(&str, &str, &[&str]); 9] = [
     ("diagram-zoom-in", "Diagram: Zoom in", &["cmd-=", "="]),
     ("diagram-zoom-out", "Diagram: Zoom out", &["cmd--", "-"]),
     ("diagram-fit", "Diagram: Fit to the window", &["cmd-0", "0"]),
@@ -58,7 +62,21 @@ const KEYS: [(&str, &str, &[&str]); 8] = [
     ("diagram-up", "Diagram: Look up", &["up", "k"]),
     ("diagram-down", "Diagram: Look down", &["down", "j"]),
     ("diagram-copy", "Diagram: Copy its source", &["c"]),
+    ("diagram-copy-png", "Diagram: Copy as PNG", &["p"]),
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyKind {
+    Source,
+    Png,
+}
+
+/// Brief confirmation on whichever copy button was just pressed.
+struct Copied {
+    key: u64,
+    kind: CopyKind,
+    token: String,
+}
 
 /// A block, drawn or not.
 struct Entry {
@@ -78,6 +96,8 @@ struct Diagrams {
     keys: Option<Vec<(&'static str, Vec<String>)>>,
     /// The window view last given the keyboard: once per opening.
     focused: Option<u64>,
+    /// Last copy confirmation, cleared when its timer fires.
+    copied: Option<Copied>,
 }
 
 impl Plugin for Diagrams {
@@ -122,6 +142,7 @@ impl Plugin for Diagrams {
                 match (name, key) {
                     ("expand", Some(key)) => self.expand(key),
                     ("copy", Some(key)) => self.copy(key),
+                    ("copy-png", Some(key)) => self.copy_png(key),
                     // Hotspots that aren't links (`click X call f()`): nothing yet.
                     _ => {}
                 }
@@ -134,6 +155,9 @@ impl Plugin for Diagrams {
                 if let Some(name) = name {
                     self.run(name);
                 }
+            }
+            UiEvent::Timer(token) if self.copied.as_ref().is_some_and(|c| c.token == token) => {
+                self.copied = None;
             }
             _ => {}
         }
@@ -154,9 +178,10 @@ impl Diagrams {
         let Some((lang, source)) = props(&view.props) else {
             return div();
         };
+        let key = key_of(&lang, &source);
+        let copied = self.copied_kind(key);
         let entry = self.entry(&lang, &source);
-        let key = entry.key;
-        let header = header(entry, key);
+        let header = header(entry, key, copied);
         let body = match &entry.drawn {
             Ok(d) => {
                 let (w, h) = (d.scene.width.max(1.), d.scene.height.max(1.));
@@ -234,6 +259,10 @@ impl Diagrams {
                 .child(text(keys).mono().text_color("text-muted"))
                 .child(text(what.to_owned()))
         };
+        let drawn = entry.drawn.is_ok();
+        let copied = self.copied_kind(entry.key);
+        let copied_png = copied == Some(CopyKind::Png);
+        let copied_source = copied == Some(CopyKind::Source);
         div()
             .flex_row()
             .items_center()
@@ -252,7 +281,24 @@ impl Diagrams {
             ))
             .child(hint(key("diagram-fit"), "fit (or double-click)"))
             .child(hint("← ↑ → ↓".into(), "look about (or drag)"))
-            .child(ghost_button("Copy source").on_click(format!("copy:{:016x}", entry.key)))
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(4.)
+                    .when(drawn, |d| {
+                        d.child(
+                            ghost_button(if copied_png { "Copied PNG" } else { "Copy PNG" })
+                                .when(copied_png, |b| b.text_color("success"))
+                                .on_click(format!("copy-png:{:016x}", entry.key)),
+                        )
+                    })
+                    .child(
+                        ghost_button(if copied_source { "Copied" } else { "Copy source" })
+                            .when(copied_source, |b| b.text_color("success"))
+                            .on_click(format!("copy:{:016x}", entry.key)),
+                    ),
+            )
     }
 
     /// The block `lang`/`source`, drawn now if it's new, as the newest.
@@ -282,10 +328,54 @@ impl Diagrams {
         host::open_modal(&format!("{ID}/{EXPANDED}"), "{}");
     }
 
-    fn copy(&self, key: u64) {
-        if let Some(entry) = self.cache.iter().find(|e| e.key == key) {
-            host::copy_to_clipboard(&entry.source);
+    fn copy(&mut self, key: u64) {
+        let Some(source) = self.cache.iter().find(|e| e.key == key).map(|e| e.source.clone())
+        else {
+            return;
+        };
+        host::copy_to_clipboard(&source);
+        self.mark_copied(key, CopyKind::Source);
+    }
+
+    fn copy_png(&mut self, key: u64) {
+        let Some(scene) = self
+            .cache
+            .iter()
+            .find(|e| e.key == key)
+            .and_then(|e| e.drawn.as_ref().ok())
+            .map(|d| d.scene.clone())
+        else {
+            return;
+        };
+        let bg = Color::Token(diagram::look::LABEL_BG.into());
+        match host::rasterize_vector_scene(&scene, PNG_SCALE, Some(&bg)) {
+            Ok(png) => {
+                host::copy_image_to_clipboard(&png);
+                self.mark_copied(key, CopyKind::Png);
+            }
+            Err(err) => {
+                host::log(&format!("couldn't copy diagram as PNG: {err}"));
+                if let Err(notify_err) = host::notify(&NotificationSpec {
+                    kind: "diagrams.copy-png-failed".into(),
+                    level: NotificationLevel::Error,
+                    title: "Couldn't copy diagram as PNG".into(),
+                    body: Some(err),
+                    ..Default::default()
+                }) {
+                    host::log(&format!("couldn't notify PNG copy failure: {notify_err}"));
+                }
+            }
         }
+    }
+
+    fn mark_copied(&mut self, key: u64, kind: CopyKind) {
+        let token = timer_token("copied");
+        host::set_timer(COPIED_MS, &token);
+        self.copied = Some(Copied { key, kind, token });
+    }
+
+    fn copied_kind(&self, key: u64) -> Option<CopyKind> {
+        self.copied.as_ref().filter(|c| c.key == key).map(|c| c.kind)
     }
 
     fn run(&mut self, name: &str) {
@@ -299,6 +389,7 @@ impl Diagrams {
             "diagram-up" => VectorZoomOp::PanUp,
             "diagram-down" => VectorZoomOp::PanDown,
             "diagram-copy" => return self.copy(key),
+            "diagram-copy-png" => return self.copy_png(key),
             _ => return,
         };
         host::vector_zoom(&scene_name(key, true), op);
@@ -384,9 +475,11 @@ fn block() -> El {
         .overflow_hidden()
 }
 
-/// What it is, and its buttons: expand (when drawn) and copy.
-fn header(entry: &Entry, key: u64) -> El {
+/// What it is, and its buttons: expand, copy as PNG (when drawn), and copy source.
+fn header(entry: &Entry, key: u64, copied: Option<CopyKind>) -> El {
     let drawn = entry.drawn.is_ok();
+    let copied_png = copied == Some(CopyKind::Png);
+    let copied_source = copied == Some(CopyKind::Source);
     div()
         .flex_row()
         .items_center()
@@ -409,9 +502,18 @@ fn header(entry: &Entry, key: u64) -> El {
                             .on_click(format!("expand:{key:016x}"))
                             .tooltip("Expand"),
                     )
+                    .child(
+                        icon_button(if copied_png { "check" } else { "image" })
+                            .when(copied_png, |b| b.text_color("success"))
+                            .on_click(format!("copy-png:{key:016x}"))
+                            .tooltip(if copied_png { "Copied PNG" } else { "Copy as PNG" }),
+                    )
                 })
                 .child(
-                    icon_button("copy").on_click(format!("copy:{key:016x}")).tooltip("Copy source"),
+                    icon_button(if copied_source { "check" } else { "copy" })
+                        .when(copied_source, |b| b.text_color("success"))
+                        .on_click(format!("copy:{key:016x}"))
+                        .tooltip(if copied_source { "Copied source" } else { "Copy source" }),
                 ),
         )
 }

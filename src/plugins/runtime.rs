@@ -156,6 +156,7 @@ pub enum Effect {
     SetMentionables(t::MentionSource),
     Extend(Vec<t::Extension>),
     Copy(String),
+    CopyImage(Vec<u8>),
     OpenUrl(String),
     RequestRender,
     /// `set-vector-scene` or `clear-vector-scene` changed this scene (the

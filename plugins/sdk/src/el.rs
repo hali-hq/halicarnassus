@@ -18,7 +18,7 @@
 //! help, info, puzzle, layout, refresh, command, sidebar, columns, rows, grip,
 //! fork, code, archive, unarchive, sliders, palette, git-branch, panel-right,
 //! details (a panel with lines of text), circle, circle-dashed, circle-half,
-//! circle-check, circle-x (statuses), maximize, bell, bell-off,
+//! circle-check, circle-x (statuses), maximize, image, bell, bell-off,
 //! external-link (a box with an arrow out: open in the browser). `glow` is a
 //! soft round light that fades out to its edge, for behind things: tint it
 //! with `text_color` (e.g. `faded("accent", 0.3)`). And `halicarnassus`, the

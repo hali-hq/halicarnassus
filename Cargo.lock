@@ -2904,6 +2904,7 @@ dependencies = [
  "objc2-web-kit",
  "pulldown-cmark",
  "raw-window-handle",
+ "resvg",
  "schemars",
  "serde",
  "serde_json",

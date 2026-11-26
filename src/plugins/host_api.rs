@@ -748,6 +748,12 @@ impl Host for HostState {
     fn copy_to_clipboard(&mut self, text: String) {
         self.effects.push(Effect::Copy(text));
     }
+    fn copy_image_to_clipboard(&mut self, png: Vec<u8>) {
+        const MAX_CLIPBOARD_PNG: usize = 64 * 1024 * 1024;
+        if png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() <= MAX_CLIPBOARD_PNG {
+            self.effects.push(Effect::CopyImage(png));
+        }
+    }
     fn open_url(&mut self, url: String) {
         self.effects.push(Effect::OpenUrl(url));
     }
@@ -771,6 +777,14 @@ impl Host for HostState {
     }
     fn measure_text(&mut self, texts: Vec<t::TextMeasure>) -> Vec<(f32, f32)> {
         super::vector::measure(&texts, self.app())
+    }
+    fn rasterize_vector_scene(
+        &mut self,
+        scene: t::VectorScene,
+        scale: f32,
+        background: Option<t::Color>,
+    ) -> Result<Vec<u8>, String> {
+        super::vector_export::rasterize(&scene, scale, background.as_ref())
     }
     fn subscribe(&mut self, interests: Vec<h::Interest>) {
         // Check renders against this from now on, this one's rest included:

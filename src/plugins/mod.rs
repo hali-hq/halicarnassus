@@ -63,6 +63,7 @@ pub mod storm;
 pub mod toolchain;
 pub mod upstream;
 pub mod vector;
+pub mod vector_export;
 pub mod view;
 pub mod worker;
 

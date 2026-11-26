@@ -1979,7 +1979,7 @@ interface host {
         input-span, input-chip, message-sender, work-location, mention-source, send-options,
         background-task, extension, extension-ref, axis, drag-state, drag-card, reference-hover,
         notification-spec, notification,
-        thread-token-usage, vector-scene, text-measure, vector-zoom-op,
+        thread-token-usage, color, vector-scene, text-measure, vector-zoom-op,
     };
 
     /// A line in your log, as if printed (see `log-lines`).
@@ -2243,6 +2243,8 @@ interface host {
     /// still offers it.
     mention-context: func(plugin: string, kind: string, token: string) -> option<string>;
     copy-to-clipboard: func(text: string);
+    /// Put PNG image bytes on the clipboard.
+    copy-image-to-clipboard: func(png: list<u8>);
     open-url: func(url: string);
     /// Re-render all your views.
     request-render: func();
@@ -2258,6 +2260,12 @@ interface host {
     /// height) in px, the height `1.25 × size` per line. For laying out
     /// boxes around labels. Main thread only (a worker can't call it).
     measure-text: func(texts: list<text-measure>) -> list<tuple<f32, f32>>;
+    /// Rasterize a vector scene (text included, hotspots omitted) to PNG bytes
+    /// at `scale`× (e.g. `2.0`), with theme colors resolved and an optional
+    /// `background` behind it (none for transparent; a translucent theme token
+    /// is composited over `app-bg` so the result stays opaque). Main thread
+    /// only (a worker can't call it).
+    rasterize-vector-scene: func(scene: vector-scene, scale: f32, background: option<color>) -> result<list<u8>, string>;
     /// Fire `ui-event::timer(token)` after `ms` milliseconds.
     set-timer: func(ms: u32, token: string);
     /// Show a panel ("<plugin-id>/<panel>") in a modal layer over everything,

@@ -1783,6 +1783,7 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::FileViewKeys(_)
         | Effect::SetViewKeys(_)
         | Effect::Copy(_)
+        | Effect::CopyImage(_)
         | Effect::OpenUrl(_)
         | Effect::SetTimer(..)
         | Effect::Screenshot(..)
@@ -2260,6 +2261,9 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             }
             Effect::SetInputChips(id, chips) => inputs::set_chips(plugin_id, &id, chips, cx),
             Effect::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            Effect::CopyImage(png) => cx.write_to_clipboard(ClipboardItem::new_image(
+                &gpui::Image::from_bytes(gpui::ImageFormat::Png, png),
+            )),
             Effect::OpenUrl(url) => cx.open_url(&url),
             Effect::RequestRender => {}
             Effect::VectorScene(name) => super::vector::scene_changed(plugin_id, &name, cx),
