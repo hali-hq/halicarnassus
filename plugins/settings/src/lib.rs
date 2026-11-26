@@ -130,7 +130,7 @@ impl Plugin for Settings {
             .description("Settings, with sections any plugin can add")
             .window("settings", "Settings", WindowSize::Dialog)
             .settings("providers", "Providers", "bot")
-            .settings("claude", "Claude", "sparkle")
+            .settings("claude", "Claude", models::provider_icon(models::CLAUDE))
             .setting("enabled", "Use Claude Code", "claude provider enable disable turn on off")
             .setting(
                 "usage",
@@ -188,7 +188,13 @@ impl Plugin for Settings {
         if let Some(saved) = util::restore(previous) {
             *self = saved;
         }
-        host::extend(&[settings_subsection(SETTINGS_PROVIDERS, "claude", "Claude", "sparkle", 0)]);
+        host::extend(&[settings_subsection(
+            SETTINGS_PROVIDERS,
+            "claude",
+            "Claude",
+            models::provider_icon(models::CLAUDE),
+            0,
+        )]);
     }
 
     fn save_state(&self) -> Option<String> {

@@ -1983,7 +1983,7 @@ impl Composer {
                     thread,
                     Menu::Model,
                     open,
-                    "sparkle",
+                    model_icon(info),
                     if icons_only { String::new() } else { model_label },
                     effort.map(|e| if icons_only { e } else { format!("· {e}") }),
                     "text-muted",
@@ -3502,6 +3502,16 @@ fn offered_models(info: &ThreadInfo, models: &[ModelInfo]) -> Vec<ModelInfo> {
         .filter(|m| plugin_provider(&m.value).map(|(id, _)| id) == provider)
         .cloned()
         .collect()
+}
+
+/// A newly created thread can have a qualified model before its provider is set.
+fn model_icon(info: &ThreadInfo) -> &'static str {
+    if let Some(icon) = PROVIDERS
+        .with(|p| p.borrow().provider_id(info.model.as_deref()?).map(models::provider_icon))
+    {
+        return icon;
+    }
+    models::provider_icon(host::thread_provider(&info.id).as_deref().unwrap_or(CLAUDE))
 }
 
 /// The model a thread runs (see [`models::model_name`]).
