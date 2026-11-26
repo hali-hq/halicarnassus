@@ -49,10 +49,12 @@ impl Thumbnail {
                 })
                 .await;
             // The gallery may have closed while the decoder was running.
-            let _ = this.update(cx, |state, cx| {
-                state.image = Some(image);
-                cx.notify();
-            });
+            if let Some(state) = this.upgrade() {
+                state.update(cx, |state, cx| {
+                    state.image = Some(image);
+                    cx.notify();
+                });
+            }
         });
         cx.on_release(|state, cx| {
             if let Some(Ok(image)) = state.image.take() {
@@ -101,6 +103,6 @@ mod tests {
         let thumbnail = result.unwrap();
         let bytes = thumbnail.as_bytes(0).unwrap();
         assert_eq!(bytes.len(), 128 * 128 * 4);
-        assert!(bytes.chunks_exact(4).all(|p| p == [56, 34, 12, 128]));
+        assert!(bytes.as_chunks::<4>().0.iter().all(|p| *p == [56, 34, 12, 128]));
     }
 }
