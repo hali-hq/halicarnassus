@@ -49,6 +49,7 @@ notify = { version = "9", default-features = false, features = ["macos_fsevent"]
 # Downscale oversized image attachments before sending.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 pulldown-cmark = { version = "0.13", default-features = false }
+html5ever = "0.35"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 turso_parser = "=0.9.0-pre.6"

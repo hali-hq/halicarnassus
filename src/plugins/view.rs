@@ -974,13 +974,18 @@ impl PluginView {
                 let image_source = tree.prepared[ix].id.clone().filter(|id| {
                     self.plugin == "hal.conversation" && id.starts_with("transcript-images:")
                 });
+                let document_scroll = match &self.scroller {
+                    Some(Scroller::Box(handle)) if self.reference.starts_with("file:") => {
+                        Some(handle.clone())
+                    }
+                    _ => None,
+                };
                 let mut fences = |lang: &str, source: &SharedString| self.fence(lang, source, cx);
                 let md = markdown::render(
                     "md",
                     doc,
                     sel,
-                    on_link,
-                    image_source,
+                    markdown::Navigation { on_link, image_source, scroll: document_scroll },
                     Some(&mut fences),
                     window,
                 );

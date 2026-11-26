@@ -6,6 +6,7 @@
 //! `Document`, which is drawn on every frame; streaming text parses each new
 //! version.
 
+mod html;
 mod table;
 
 use std::{borrow::Cow, rc::Rc};
@@ -18,7 +19,7 @@ use gpui::{
     SharedString, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window, div, font,
     prelude::*, px, relative,
 };
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Tag, TagEnd};
 
 use crate::ui::{
     Tooltip, fonts,
@@ -37,6 +38,13 @@ const ICON_SPACE: &str = "\u{2003}";
 
 #[derive(Debug)]
 enum Block {
+    Html(html::Group, Vec<Block>),
+    Picture {
+        index: usize,
+        alt: String,
+        width: Option<html::Width>,
+        link: Option<String>,
+    },
     Paragraph(Inline),
     Heading(u8, Inline),
     /// Shared: drawn (and its copy button made) every frame.
@@ -81,8 +89,16 @@ struct Link {
     chip: bool,
 }
 
+#[derive(Debug, PartialEq)]
+struct InlinePicture {
+    index: usize,
+    alt: std::ops::Range<usize>,
+    width: Option<html::Width>,
+}
+
 #[derive(Debug, Default)]
 struct Inline {
+    anchor: Option<String>,
     text: String,
     /// `text`, shared, once it's drawn (see `Inline::source`).
     source: std::cell::OnceCell<SharedString>,
@@ -92,7 +108,7 @@ struct Inline {
     /// Icons drawn over `ICON_SPACE`s, by the space's offset in `text`.
     icons: Vec<(usize, Icon)>,
     /// Gallery index and alt-text range for each local picture in this block.
-    pictures: Vec<(usize, std::ops::Range<usize>)>,
+    pictures: Vec<InlinePicture>,
 }
 
 impl Inline {
@@ -224,6 +240,7 @@ fn bare_urls(text: &str) -> Vec<std::ops::Range<usize>> {
 }
 
 enum Container {
+    Html(html::Group, Vec<Block>),
     Root(Vec<Block>),
     Quote(Vec<Block>),
     List { start: Option<u64>, items: Vec<Vec<Block>> },
@@ -233,7 +250,10 @@ enum Container {
 impl Container {
     fn blocks(&mut self) -> &mut Vec<Block> {
         match self {
-            Container::Root(b) | Container::Quote(b) | Container::Item(b) => b,
+            Container::Html(_, b)
+            | Container::Root(b)
+            | Container::Quote(b)
+            | Container::Item(b) => b,
             // Stray blocks directly in a list become their own item.
             Container::List { items, .. } => {
                 items.push(Vec::new());
@@ -260,6 +280,7 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
 
 fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>) -> Document {
     let mut gallery = Vec::new();
+    let mut section_links = false;
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut stack = vec![Container::Root(Vec::new())];
@@ -288,7 +309,86 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>) -> Do
         }
     }
 
-    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+    let mut excess_groups = 0usize;
+    for (item, range) in html::events(text, options, base.is_some()) {
+        let event = match item {
+            html::Item::Markdown(event) => event,
+            html::Item::Text(s) => {
+                let inline = inline.get_or_insert_default();
+                let mut normalized = String::new();
+                let mut space =
+                    inline.text.is_empty() || inline.text.ends_with(char::is_whitespace);
+                for c in s.chars() {
+                    if c.is_ascii_whitespace() {
+                        if !space {
+                            normalized.push(' ');
+                        }
+                        space = true;
+                    } else {
+                        normalized.push(c);
+                        space = false;
+                    }
+                }
+                inline.push(&normalized, style);
+                continue;
+            }
+            html::Item::Open(group) => {
+                flush(&mut stack, &mut inline, &mut heading);
+                if stack.len() < 128 {
+                    stack.push(Container::Html(group, vec![]));
+                } else {
+                    excess_groups += 1;
+                }
+                continue;
+            }
+            html::Item::Close(name) => {
+                if excess_groups > 0 {
+                    excess_groups -= 1;
+                    continue;
+                }
+                if matches!(stack.last(), Some(Container::Html(g, _)) if g.name == name) {
+                    flush(&mut stack, &mut inline, &mut heading);
+                    if let Some(Container::Html(group, blocks)) = stack.pop()
+                        && let Some(parent) = stack.last_mut()
+                    {
+                        parent.blocks().push(Block::Html(group, blocks));
+                    }
+                }
+                continue;
+            }
+            html::Item::Picture { src, alt, width } => {
+                if let Some(path) = base
+                    .and_then(|base| base.join(&src).ok())
+                    .and_then(|url| url.to_file_path().ok())
+                    .and_then(|p| p.into_os_string().into_string().ok())
+                {
+                    if table.is_some() || heading.is_some() {
+                        let content = inline.get_or_insert_default();
+                        let at = content.text.len();
+                        content.push(&alt, style);
+                        content.pictures.push(InlinePicture {
+                            index: gallery.len(),
+                            alt: at..content.text.len(),
+                            width,
+                        });
+                    } else {
+                        flush(&mut stack, &mut inline, &mut heading);
+                        if let Some(parent) = stack.last_mut() {
+                            parent.blocks().push(Block::Picture {
+                                index: gallery.len(),
+                                alt,
+                                width,
+                                link: link_stack.last().map(|(_, link, _)| link.clone()),
+                            });
+                        }
+                    }
+                    gallery.push(path);
+                } else {
+                    inline.get_or_insert_default().push(&alt, style);
+                }
+                continue;
+            }
+        };
         if in_icon {
             in_icon = !matches!(event, Event::End(TagEnd::Image));
             continue;
@@ -361,7 +461,13 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>) -> Do
                 Tag::Strong => style.bold = true,
                 Tag::Strikethrough => style.strike = true,
                 Tag::Link { dest_url, title, .. } => {
+                    let section = dest_url.starts_with('#')
+                        && !dest_url
+                            .strip_prefix("#L")
+                            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+                    section_links |= section && base.is_some();
                     let dest_url = base
+                        .filter(|_| !section)
                         .and_then(|base| base.join(&dest_url).ok())
                         .map_or_else(|| dest_url.into_string(), String::from);
                     let start = inline.as_ref().map_or(0, |i| i.text.len());
@@ -393,7 +499,11 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>) -> Do
                     {
                         let inline = inline.get_or_insert_default();
                         let at = inline.text.len();
-                        inline.pictures.push((gallery.len(), at..at));
+                        inline.pictures.push(InlinePicture {
+                            index: gallery.len(),
+                            alt: at..at,
+                            width: None,
+                        });
                         picture_alt = true;
                         gallery.push(path);
                     }
@@ -461,9 +571,9 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>) -> Do
                 }
                 TagEnd::Image if std::mem::take(&mut picture_alt) => {
                     if let Some(inline) = inline.as_mut()
-                        && let Some((_, range)) = inline.pictures.last_mut()
+                        && let Some(pic) = inline.pictures.last_mut()
                     {
-                        range.end = inline.text.len();
+                        pic.alt.end = inline.text.len();
                     }
                 }
                 TagEnd::Emphasis => style.italic = false,
@@ -519,6 +629,7 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>) -> Do
     // Unclosed containers (mid-stream) collapse into their parents.
     while stack.len() > 1 {
         let block = match stack.pop().unwrap() {
+            Container::Html(group, blocks) => Block::Html(group, blocks),
             Container::Quote(b) => Block::Quote(b),
             Container::List { start, items } => Block::List { start, items },
             Container::Item(b) => Block::List { start: None, items: vec![b] },
@@ -530,11 +641,14 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>) -> Do
         let block = Block::Code { lang, text: text.into(), closed: false };
         stack.last_mut().unwrap().blocks().push(block);
     }
-    let blocks = match stack.pop() {
+    let mut blocks = match stack.pop() {
         Some(Container::Root(blocks)) => blocks,
         _ => Vec::new(),
     };
-    Document { blocks, gallery: gallery.into() }
+    if section_links {
+        html::name_headings(&mut blocks);
+    }
+    Document { blocks, gallery: gallery.into(), section_links }
 }
 
 /// Whether a fenced code block's source (fences included) has its closing
@@ -576,6 +690,7 @@ pub type FenceHandler<'a> = &'a mut dyn FnMut(&str, &SharedString) -> Option<Any
 struct Ctx<'a> {
     id: SharedString,
     counter: usize,
+    anchors: Option<html::Anchors>,
     sel: &'a mut SelCtx,
     gallery: Rc<[String]>,
     on_link: Option<LinkHandler>,
@@ -594,6 +709,7 @@ impl Ctx<'_> {
 
 /// Markdown text, parsed: draw it with `render` as often as it's shown.
 pub struct Document {
+    section_links: bool,
     blocks: Vec<Block>,
     gallery: Rc<[String]>,
 }
@@ -613,6 +729,14 @@ impl Document {
     }
 }
 
+/// Destinations supplied by the containing view for interactive links.
+#[derive(Default)]
+pub struct Navigation {
+    pub on_link: Option<LinkHandler>,
+    pub image_source: Option<SharedString>,
+    pub scroll: Option<gpui::ScrollHandle>,
+}
+
 /// Draw parsed markdown. `id` must be unique among siblings (e.g. the item
 /// id); all text is made selectable through `sel`. `on_link` gets clicks on
 /// the links the app doesn't open itself, which are drawn as chips when the
@@ -623,15 +747,16 @@ pub fn render<'a>(
     id: impl Into<SharedString>,
     doc: &Document,
     sel: &'a mut SelCtx,
-    on_link: Option<LinkHandler>,
-    image_source: Option<SharedString>,
+    navigation: Navigation,
     fences: Option<FenceHandler<'a>>,
     window: &'a Window,
 ) -> AnyElement {
+    let Navigation { on_link, image_source, scroll } = navigation;
     let blocks = &doc.blocks;
     let mut ctx = Ctx {
         id: id.into(),
         counter: 0,
+        anchors: scroll.filter(|_| doc.section_links).map(html::Anchors::new),
         sel,
         gallery: doc.gallery.clone(),
         on_link,
@@ -650,6 +775,10 @@ pub fn render<'a>(
 
 fn render_block(block: &Block, ctx: &mut Ctx<'_>) -> AnyElement {
     match block {
+        Block::Html(group, blocks) => html::render(group, blocks, ctx),
+        Block::Picture { index, alt, width, link } => {
+            picture(*index, alt, *width, link.as_deref(), ctx)
+        }
         Block::Paragraph(inline) => render_inline(inline, ctx, theme::text()).into_any_element(),
         Block::Heading(level, inline) => {
             let size = fonts::scaled(match level {
@@ -658,12 +787,17 @@ fn render_block(block: &Block, ctx: &mut Ctx<'_>) -> AnyElement {
                 3 => 15.,
                 _ => 14.,
             });
-            div()
+            let element = div()
                 .pt_1()
                 .text_size(size)
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(render_inline(inline, ctx, theme::text()))
-                .into_any_element()
+                .child(render_inline(inline, ctx, theme::text()));
+            if let Some((anchors, key)) = ctx.anchors.as_ref().zip(inline.anchor.as_deref()) {
+                let anchor = anchors.heading(key);
+                element.id(ctx.next_id()).anchor_scroll(Some(anchor)).into_any_element()
+            } else {
+                element.into_any_element()
+            }
         }
         Block::Code { lang, text, closed } => {
             let drawn = match (lang, *closed, ctx.fences.as_mut()) {
@@ -824,25 +958,52 @@ fn render_inline_with(
         return render_runs(inline, ctx, color, runs);
     }
     let mut column = div().flex().flex_col().gap_2().w_full();
-    let standalone = matches!(inline.pictures.as_slice(), [(_, alt)] if alt.start == 0 && alt.end == inline.text.len());
+    let standalone =
+        matches!(inline.pictures.as_slice(), [pic] if pic.alt == (0..inline.text.len()));
     if !standalone {
         column = column.child(render_runs(inline, ctx, color, runs));
     }
-    for (index, alt) in &inline.pictures {
-        let index = *index;
-        let gallery = ctx.gallery.clone();
-        let path = &gallery[index];
-        let label = inline.text.get(alt.clone()).filter(|s| !s.is_empty()).unwrap_or(path);
-        let fallback = SharedString::from(label.to_owned());
-        let image = crate::ui::thumbnail::scoped_image(path)
-            .size_full()
-            .with_fallback(move || div().child(fallback.clone()).into_any_element());
-        column =
-            column.child(div().id(ctx.next_id()).w_full().cursor_pointer().child(image).on_click(
-                move |_, _, cx| crate::plugins::registry::open_image_gallery(&gallery, index, cx),
-            ));
+    for pic in &inline.pictures {
+        column = column.child(picture(
+            pic.index,
+            inline.text.get(pic.alt.clone()).unwrap_or_default(),
+            pic.width,
+            None,
+            ctx,
+        ));
     }
     column.into_any_element()
+}
+
+fn picture(
+    index: usize,
+    alt: &str,
+    width: Option<html::Width>,
+    link: Option<&str>,
+    ctx: &mut Ctx<'_>,
+) -> AnyElement {
+    let gallery = ctx.gallery.clone();
+    let path = &gallery[index];
+    let fallback = SharedString::from(if alt.is_empty() { path.clone() } else { alt.to_owned() });
+    let image = crate::ui::thumbnail::scoped_image(path)
+        .size_full()
+        .with_fallback(move || div().child(fallback.clone()).into_any_element());
+    let el = width.map_or_else(|| div().w_full(), |w| w.apply(div()));
+    let link = link.map(str::to_owned);
+    let anchors = ctx.anchors.clone();
+    el.id(ctx.next_id())
+        .cursor_pointer()
+        .child(image)
+        .on_click(move |_, window, cx| {
+            if let Some(link) = &link {
+                if !anchors.as_ref().is_some_and(|a| a.follow(link, window, cx)) {
+                    follow_link(link, None, window, cx);
+                }
+            } else {
+                crate::plugins::registry::open_image_gallery(&gallery, index, cx);
+            }
+        })
+        .into_any_element()
 }
 
 /// How `inline` is drawn, run by run: what drawing it lays out, and what
@@ -921,9 +1082,13 @@ fn render_runs(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla, runs: Vec<TextRu
         .collect();
     let on_link = ctx.on_link.clone();
     let image_source = ctx.image_source.clone();
+    let anchors = ctx.anchors.clone();
     let mut interactive =
         InteractiveText::new(ctx.next_id(), text).on_click(ranges, move |ix, window, cx| {
             if let Some((url, offset)) = urls.get(ix) {
+                if anchors.as_ref().is_some_and(|a| a.follow(url, window, cx)) {
+                    return;
+                }
                 follow_link_from(
                     url,
                     on_link.as_ref(),
@@ -1084,11 +1249,11 @@ mod tests {
         let doc = Document::for_file(text, false, Some("/tmp/report/README.md"));
         assert_eq!(doc.gallery.as_ref(), ["/tmp/report/img/a b.png", "/tmp/b.png"]);
         let Block::Paragraph(first) = &doc.blocks[0] else { panic!() };
-        assert_eq!(first.pictures, [(0, 0..3)]);
+        assert_eq!(first.pictures, [InlinePicture { index: 0, alt: 0..3, width: None }]);
         let Block::Paragraph(links) = &doc.blocks[1] else { panic!() };
         assert_eq!(links.links[0].url, "file:///tmp/notes.md#L3");
         let Block::Paragraph(last) = &doc.blocks[2] else { panic!() };
-        assert_eq!(last.pictures, [(1, 0..0)]);
+        assert_eq!(last.pictures, [InlinePicture { index: 1, alt: 0..0, width: None }]);
         assert!(Document::parse(text, false).gallery.is_empty());
     }
 
