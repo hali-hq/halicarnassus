@@ -24,8 +24,9 @@ pub const HELP: &str = "\
   hal thread archive <id>           put it away: out of the sidebar, kept on disk
   hal thread unarchive <id>         bring an archived thread back (and show it)
   hal thread delete <id>            delete an archived thread for good
-  hal thread new [options] <prompt…>  start a thread in the background and send it the prompt;
-                                    prints its id. Options: --cwd <dir> (default: here),
+  hal thread new [options] <prompt…>  start a thread and send it the prompt;
+                                    from another thread it opens as a tab in the caller's pane.
+                                    --background skips opening the tab. Options: --cwd <dir> (default: here),
                                     --worktree <name> (in a new git worktree of that repository,
                                     <main checkout>/.hal/worktrees/<name>, on branch <name>;
                                     the thread stays in the main checkout's project),
@@ -290,6 +291,7 @@ struct Options {
     effort: Option<String>,
     mode: Option<PermissionMode>,
     focus: bool,
+    background: bool,
     wait: bool,
     archived: bool,
     queue: bool,
@@ -352,6 +354,7 @@ impl Options {
                 "--workspace" => opts.workspace = Some(value("--workspace")?),
                 "--pane" => opts.pane = Some(value("--pane")?),
                 "--focus" => opts.focus = true,
+                "--background" => opts.background = true,
                 "--wait" => opts.wait = true,
                 "--queue" => opts.queue = true,
                 "--archived" => opts.archived = true,
@@ -618,6 +621,7 @@ async fn new(
     let sender = cx.update(|cx| caller_sender(caller, cx));
     // The thread running `hal`, if it's still here (not archived mid-turn).
     let caller = caller.and_then(|id| cx.update(|cx| find(id, cx).ok()));
+    let caller_id = caller.as_ref().map(|t| cx.update(|cx| t.read(cx).id.clone()));
     // The parent is the caller unless told otherwise.
     let parent = match opts.parent.take() {
         Some(p) if p == "none" => None,
@@ -625,7 +629,7 @@ async fn new(
             Ok(thread) => Some(cx.update(|cx| thread.read(cx).id.clone())),
             Err(err) => return fail(err),
         },
-        None => caller.as_ref().map(|t| cx.update(|cx| t.read(cx).id.clone())),
+        None => caller_id.clone(),
     };
     let mut rules = crate::thread::PermissionRules {
         allow: std::mem::take(&mut opts.allow),
@@ -661,6 +665,10 @@ async fn new(
         focus: opts.focus,
     };
     let targeted = show.targeted();
+    if opts.background && (opts.focus || targeted) {
+        return fail("Choose --background or a visible destination.");
+    }
+    let near = caller_id.as_deref().filter(|_| !targeted && !opts.background);
     if let Err(err) = cx.update(|cx| super::cli::check_target(&show, cx)) {
         return fail(err);
     }
@@ -677,7 +685,7 @@ async fn new(
             thread.update(cx, |t, cx| t.send_from(prompt.clone(), Vec::new(), sender, cx));
         }
         // Shown somewhere in particular, `--focus` goes there below.
-        if opts.focus && !targeted {
+        if opts.focus && !targeted && near.is_none() {
             state.update(cx, |state, cx| state.activate(thread.clone(), cx));
         }
         Ok::<_, String>(thread)
@@ -703,10 +711,9 @@ async fn new(
         let branch = branch.map(|b| format!(" on branch {b}")).unwrap_or_default();
         header = format!("{header} It works in the new worktree {}{branch}.", root.display());
     }
-    if targeted {
+    if targeted || near.is_some() {
         show.reference = format!("thread:{id}");
-        // Aimed at a workspace or pane: the caller doesn't choose where.
-        match cx.update(|cx| super::cli::open(&show, None, cx)) {
+        match cx.update(|cx| super::cli::open(&show, near, cx)) {
             Ok(shown) => header = format!("{header}\n{shown}"),
             Err(err) => return fail(format!("{header}\nBut it isn't shown: {err}")),
         }
