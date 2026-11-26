@@ -115,9 +115,13 @@ impl Plugin for Manager {
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
-        if let HostEvent::KeybindingsChanged = event {
-            self.logs.keybindings_changed();
-            host::request_render();
+        match event {
+            HostEvent::KeybindingsChanged => {
+                self.logs.keybindings_changed();
+                host::request_render();
+            }
+            HostEvent::ViewsChanged => self.logs.views_changed(),
+            _ => {}
         }
     }
 

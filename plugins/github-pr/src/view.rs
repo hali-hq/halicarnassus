@@ -20,8 +20,8 @@ const PAD: f32 = 16.;
 
 type Keys = [(&'static str, Vec<String>)];
 
-pub fn files_list(name: &str) -> String {
-    format!("files:{name}")
+pub fn files_list(pane_key: &str, name: &str) -> String {
+    format!("files:{pane_key}:{name}")
 }
 
 pub fn message(title: &str, detail: Option<&str>) -> El {
@@ -47,7 +47,7 @@ fn loading(what: &str) -> El {
 
 // ---- The pull request -----------------------------------------------------------
 
-pub fn pr(view: &ViewInfo, key: &Key, st: &PrState, ui: &PrUi, keys: &Keys) -> El {
+pub fn pr(view: &ViewInfo, pane_key: &str, key: &Key, st: &PrState, ui: &PrUi, keys: &Keys) -> El {
     let Some(pr) = &st.pr else {
         let head = div().px(PAD).pt(14.).child(
             text(format!("{} #{}", key.slug(), key.number)).text_sm().text_color("text-muted"),
@@ -60,7 +60,7 @@ pub fn pr(view: &ViewInfo, key: &Key, st: &PrState, ui: &PrUi, keys: &Keys) -> E
     let body = match ui.tab {
         Tab::Summary => summary(key, pr, ui),
         Tab::Timeline => timeline(key, pr, st),
-        Tab::Code => code(view, key, pr, st, ui),
+        Tab::Code => code(view, pane_key, key, pr, st, ui),
     };
     div()
         .size_full()
@@ -577,7 +577,7 @@ fn inline_comments(comments: &[InlineComment]) -> El {
 
 // ---- Code ---------------------------------------------------------------------------
 
-fn code(view: &ViewInfo, key: &Key, pr: &Pr, st: &PrState, ui: &PrUi) -> El {
+fn code(view: &ViewInfo, pane_key: &str, key: &Key, pr: &Pr, st: &PrState, ui: &PrUi) -> El {
     let name = key.to_string();
     let files = match &st.files {
         None | Some(Loaded::Loading) => return loading("Listing the changed files…"),
@@ -600,7 +600,7 @@ fn code(view: &ViewInfo, key: &Key, pr: &Pr, st: &PrState, ui: &PrUi) -> El {
     let list_box = div()
         .flex_col()
         .min_h_0()
-        .child(div().flex_1().min_h_0().child(list(files_list(&name), rows, false)))
+        .child(div().flex_1().min_h_0().child(list(files_list(pane_key, &name), rows, false)))
         .when_some(more, El::child);
     let file = files.get(ui.file);
     let diff = || {

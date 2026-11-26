@@ -119,12 +119,12 @@ pub(crate) struct Ask {
     pub picking: bool,
 }
 
-pub(crate) fn input_id(view: u64) -> String {
-    format!("which-{view}")
+pub(crate) fn input_id(pane_key: &str) -> String {
+    format!("which-{pane_key}")
 }
 
-fn rows_id(view: u64) -> String {
-    format!("rows-{view}")
+fn rows_id(pane_key: &str) -> String {
+    format!("rows-{pane_key}")
 }
 
 impl Prs {
@@ -228,7 +228,7 @@ impl Prs {
             }
         }
         let last = list.rows.len().saturating_sub(1);
-        for ask in self.asks.values_mut() {
+        for ask in self.panes.values_mut().filter_map(|p| p.ask.as_mut()) {
             if search_query(ask.tab, ask.scope.as_deref()).as_deref() == Some(query) {
                 ask.selected = ask.selected.min(last);
             }
@@ -277,13 +277,14 @@ impl Prs {
                 Err(err) => host::log(&format!("can't tell {folder}'s repository: {err}")),
             }
         }
+        let pane_key = self.panes.key(view.id);
         let Some(ask) = self.ask(view.id) else { return div() };
         let query = search_query(ask.tab, ask.scope.as_deref());
         let list = query.as_ref().and_then(|q| self.lists.get(q));
         let keys = self.keys.as_deref().unwrap_or_default();
         let place =
             Place { scope: ask.scope.as_deref(), scopes: &self.scopes, waiting: self.waiting };
-        draw(view.id, ask, list, &place, showing, keys)
+        draw(&pane_key, ask, list, &place, showing, keys)
     }
 
     /// An action from a list view.
@@ -341,7 +342,7 @@ impl Prs {
             "web" => self.open_selected(view, true),
             "refresh" => self.list_action(view, "list-refresh", ""),
             "scope" => self.list_action(view, "scope", ""),
-            "other" => host::focus_input(&input_id(view)),
+            "other" => host::focus_input(&input_id(&self.panes.key(view))),
             "list-back" => self.list_back(view),
             _ => {}
         }
@@ -350,12 +351,13 @@ impl Prs {
     /// Move the highlight.
     fn step(&mut self, view: u64, by: isize) {
         let len = self.query_of(view).and_then(|q| self.lists.get(&q)).map_or(0, |l| l.rows.len());
+        let pane_key = self.panes.key(view);
         let Some(ask) = self.ask_mut(view) else { return };
         if len == 0 {
             return;
         }
         ask.selected = ask.selected.saturating_add_signed(by).min(len - 1);
-        host::scroll_to_child(&rows_id(view), ask.selected as u32);
+        host::scroll_to_child(&rows_id(&pane_key), ask.selected as u32);
         host::request_render();
     }
 
@@ -389,7 +391,7 @@ impl Prs {
             "up" => self.step(view.id, -1),
             "enter" if text.is_empty() => self.open_selected(view.id, false),
             "enter" if self.ask(view.id).is_some_and(|a| a.picking) && gh::is_repo(text) => {
-                host::set_input_text(&input_id(view.id), "");
+                host::set_input_text(&input_id(&self.panes.key(view.id)), "");
                 self.set_scope(view.id, Some(text.to_owned()));
             }
             "enter" => {
@@ -399,7 +401,9 @@ impl Prs {
                 let which = scoped.map_or_else(|| text.to_owned(), |repo| format!("{repo}#{text}"));
                 self.ask_for(view, &which);
             }
-            "escape" if !text.is_empty() => host::set_input_text(&input_id(view.id), ""),
+            "escape" if !text.is_empty() => {
+                host::set_input_text(&input_id(&self.panes.key(view.id)), "");
+            }
             "escape" if self.ask(view.id).is_some_and(|a| a.picking) => {
                 self.list_action(view.id, "scope", "");
             }
@@ -432,7 +436,7 @@ struct Place<'a> {
 }
 
 fn draw(
-    view: u64,
+    pane_key: &str,
     ask: &Ask,
     list: Option<&List>,
     place: &Place<'_>,
@@ -506,22 +510,21 @@ fn draw(
         .into_iter()
         .chain(tab_keys.iter().map(String::as_str))
         .collect();
-    let field =
-        div()
-            .flex_none()
-            .flex_row()
-            .items_center()
-            .gap(8.)
-            .px(10.)
-            .py(6.)
-            .rounded(8.)
-            .bg("surface")
-            .border_1()
-            .border_color("border-strong")
-            .child(icon("search").size(14.).text_color("text-faint"))
-            .child(div().flex_1().min_w_0().text_sm().child(
-                text_input(input_id(view), placeholder).max_lines(1).intercept(&intercepted),
-            ));
+    let field = div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .px(10.)
+        .py(6.)
+        .rounded(8.)
+        .bg("surface")
+        .border_1()
+        .border_color("border-strong")
+        .child(icon("search").size(14.).text_color("text-faint"))
+        .child(div().flex_1().min_w_0().text_sm().child(
+            text_input(input_id(pane_key), placeholder).max_lines(1).intercept(&intercepted),
+        ));
     let status = if place.waiting {
         Some(("Waiting for you to let Pull requests run gh.".to_owned(), "warning", false))
     } else if ask.looking {
@@ -567,7 +570,7 @@ fn draw(
             )),
         ),
         (Some(_), None) => view::message("Reading the list…", None),
-        (Some(_), Some(list)) => rows(view, ask, list),
+        (Some(_), Some(list)) => rows(pane_key, ask, list),
     };
     let hints = format!(
         "↑↓ {} {}  ·  ↩ open  ·  {} search  ·  {} or {} {} {} tabs  ·  {} repository  ·  {} GitHub  ·  {} refresh{}",
@@ -654,7 +657,7 @@ fn picker(scope: Option<&str>, scopes: &[String]) -> El {
         )
 }
 
-fn rows(view: u64, ask: &Ask, list: &List) -> El {
+fn rows(pane_key: &str, ask: &Ask, list: &List) -> El {
     if let Some(error) = &list.error
         && list.rows.is_empty()
     {
@@ -683,7 +686,7 @@ fn rows(view: u64, ask: &Ask, list: &List) -> El {
             .py(8.)
     });
     div()
-        .id(rows_id(view))
+        .id(rows_id(pane_key))
         .flex_1()
         .min_h_0()
         .scroll_y()

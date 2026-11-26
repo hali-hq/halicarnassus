@@ -23,6 +23,7 @@ use std::{
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
+    panes::Panes,
     process::{self, Output, Spawn},
     util::short_age,
     *,
@@ -41,9 +42,9 @@ const LAUNCHER: &str = "new";
 /// Its title, the command's too, so ⌘K lists them as one row.
 const TITLE: &str = "Git history";
 const HISTORY: &str = "history";
-const SEARCH: &str = "search";
+const SEARCH_PREFIX: &str = "search:";
 /// The commit's info, a scrolling box (for `scroll_to_child`).
-const INFO: &str = "info";
+const INFO_PREFIX: &str = "info:";
 /// Commits read first, then per page.
 const FIRST_PAGE: usize = 400;
 const PAGE: usize = 2000;
@@ -133,9 +134,47 @@ fn row_key(generation: u64, ix: usize, selected: bool) -> String {
     format!("{generation}#{ix}{}", if selected { "*" } else { "" })
 }
 
-/// One repository's history, shared by the views that show it.
+/// Shared cached git data for one repository (commit details and diffs are
+/// immutable per commit hash and shared across panes).
 #[derive(Default)]
-struct Repo {
+struct RepoCache {
+    /// Asked the host to index its folder (`search_files`), so it says
+    /// `git-changed` when the repository's state moves.
+    indexed: bool,
+    /// A view has drawn it: until then it isn't dropped for not being shown.
+    drawn: bool,
+    details: HashMap<String, Loaded<Detail>>,
+    /// (commit, file) → its diff.
+    diffs: HashMap<(String, usize), Loaded<Diff>>,
+}
+
+impl RepoCache {
+    fn detail(&self, hash: &str) -> Option<&Detail> {
+        match self.details.get(hash) {
+            Some(Loaded::Ready(d)) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// Drop cached details and diffs once there are many, keeping any commit
+    /// selected in a pane.
+    fn trim(&mut self, keep: &HashSet<String>) {
+        if self.details.len() > MAX_CACHED {
+            self.details.retain(|h, _| keep.contains(h));
+        }
+        if self.diffs.len() > MAX_CACHED {
+            self.diffs.retain(|(h, _), _| keep.contains(h));
+        }
+    }
+}
+
+/// One pane's view of a repository's history (keyed by slot via [`Panes`]):
+/// its own search, branch toggle, commit list, selected commit, picked file
+/// per commit and split ratios, so two panes (even on the same repository)
+/// never move together and workspace switches don't reset them.
+#[derive(Default)]
+struct PaneState {
+    dir: String,
     query: Query,
     commits: Vec<Commit>,
     row_keys: RefCell<RowKeys>,
@@ -151,9 +190,6 @@ struct Repo {
     loading: Option<String>,
     /// Read from the start again (picked up by the timer).
     stale: bool,
-    /// Asked the host to index its folder (`search_files`), so it says
-    /// `git-changed` when the repository's state moves.
-    indexed: bool,
     /// Wants the next page.
     more: bool,
     /// The pick was in the list before a refresh: page on until it is again
@@ -169,35 +205,36 @@ struct Repo {
     head: Option<String>,
     /// The picked commit; it may not be in the list (opened by hash).
     selected: Option<String>,
-    /// A view has drawn it: until then it isn't dropped for not being shown.
-    drawn: bool,
-    details: HashMap<String, Loaded<Detail>>,
     /// The file picked per commit.
     files: HashMap<String, usize>,
-    /// (commit, file) → its diff.
-    diffs: HashMap<(String, usize), Loaded<Diff>>,
+    /// Shares of the list and the commit, and of the commit's info and diff.
+    split: Vec<f32>,
+    detail_split: Vec<f32>,
+    /// The search input id we last synced `query.search` into, so a restored
+    /// pane puts its query back into its search box once.
+    search_synced: Option<String>,
 }
 
-impl Repo {
-    fn new(all: bool) -> Self {
-        Repo { query: Query { all, search: String::new() }, stale: true, ..Repo::default() }
+impl PaneState {
+    fn new(dir: String, all: bool, split: Vec<f32>, detail_split: Vec<f32>) -> Self {
+        PaneState {
+            dir,
+            query: Query { all, search: String::new() },
+            stale: true,
+            split,
+            detail_split,
+            ..PaneState::default()
+        }
     }
 
     fn selected_ix(&self) -> Option<usize> {
         self.selected.as_ref().and_then(|h| self.index.get(h).copied())
     }
 
-    fn detail(&self, hash: &str) -> Option<&Detail> {
-        match self.details.get(hash) {
-            Some(Loaded::Ready(d)) => Some(d),
-            _ => None,
-        }
-    }
-
     /// The picked file of the picked commit, if its details are in.
-    fn picked_file(&self) -> Option<(String, usize)> {
+    fn picked_file(&self, repo: &RepoCache) -> Option<(String, usize)> {
         let hash = self.selected.clone()?;
-        let detail = self.detail(&hash)?;
+        let detail = repo.detail(&hash)?;
         if detail.files.is_empty() {
             return None;
         }
@@ -269,17 +306,6 @@ impl Repo {
         self.read = true;
     }
 
-    /// Drop cached details and diffs once there are many.
-    fn trim(&mut self) {
-        let keep = self.selected.clone().unwrap_or_default();
-        if self.details.len() > MAX_CACHED {
-            self.details.retain(|h, _| *h == keep);
-        }
-        if self.diffs.len() > MAX_CACHED {
-            self.diffs.retain(|(h, _), _| *h == keep);
-        }
-    }
-
     /// The branch HEAD is on, or "HEAD" when it's detached.
     fn find_head(&self) -> Option<String> {
         self.commits.iter().take(PAGE).flat_map(|c| &c.refs).find_map(|r| match r {
@@ -292,14 +318,19 @@ impl Repo {
 
 /// What a process of ours is for.
 enum Job {
-    Log { dir: String, generation: u64, skip: usize, asked: usize },
+    Log { slot: String, dir: String, generation: u64, skip: usize, asked: usize },
     Detail { dir: String, hash: String },
     Diff { dir: String, hash: String, file: usize },
 }
 
 #[derive(Default)]
 struct History {
-    repos: HashMap<String, Repo>,
+    /// Shared per-repository commit detail/diff caches.
+    repos: HashMap<String, RepoCache>,
+    /// Per-pane UI state, keyed by layout slot.
+    panes: Panes<PaneState>,
+    /// Commit requested by `open(dir, Some(commit))` for a repo not yet drawn.
+    pending_commit: HashMap<String, String>,
     jobs: HashMap<String, Job>,
     next: u64,
     /// A diff's rev → (repo, commit, file).
@@ -308,14 +339,14 @@ struct History {
     timer: bool,
     /// Spawning waits for the user to allow running programs.
     waiting: bool,
-    /// Every branch, not just HEAD's history (for every repository).
+    /// Default "all branches" setting for new panes (persisted in `kv`).
     all: bool,
     keys: Option<Vec<(&'static str, Vec<String>)>>,
     /// The view that last handled an event: (view id, repository).
     view: Option<(u64, String)>,
     /// Give the next history view drawn the keyboard (just opened).
     focus_next: bool,
-    /// Shares of the list and the commit, and of the commit's info and diff.
+    /// Default shares for new panes (updated when any pane resizes).
     split: Vec<f32>,
     detail_split: Vec<f32>,
     /// What the catalog lists now (`None` before the first publish).
@@ -348,20 +379,44 @@ impl Plugin for History {
         self.all = host::kv_get(ALL_KEY).is_some();
         self.split = vec![0.45, 0.55];
         self.detail_split = vec![0.4, 0.6];
-        // The commit picked per repository, and the splits, kept over a reload.
-        if let Some(json::Value::Object(picked)) = previous.as_deref().and_then(json::Value::parse)
-        {
-            for (dir, hash) in picked {
-                if let Some(sizes) = split_sizes(&hash) {
-                    match dir.as_str() {
-                        SPLIT_KEY => self.split = sizes,
-                        DETAIL_SPLIT_KEY => self.detail_split = sizes,
-                        _ => {}
+        // Per-pane state and default splits, kept over a reload.
+        if let Some(json::Value::Object(saved)) = previous.as_deref().and_then(json::Value::parse) {
+            if let Some(sizes) = saved.get(SPLIT_KEY).and_then(split_sizes) {
+                self.split = sizes;
+            }
+            if let Some(sizes) = saved.get(DETAIL_SPLIT_KEY).and_then(split_sizes) {
+                self.detail_split = sizes;
+            }
+            if let Some(panes) = saved.get("panes").and_then(json::Value::as_object) {
+                for (slot, value) in panes {
+                    let Some(dir) = value.get("dir").and_then(json::Value::as_str) else {
+                        continue;
+                    };
+                    let all = value.get("all").and_then(json::Value::as_bool).unwrap_or(self.all);
+                    let split = value
+                        .get(SPLIT_KEY)
+                        .and_then(split_sizes)
+                        .unwrap_or_else(|| self.split.clone());
+                    let detail_split = value
+                        .get(DETAIL_SPLIT_KEY)
+                        .and_then(split_sizes)
+                        .unwrap_or_else(|| self.detail_split.clone());
+                    let mut pane = PaneState::new(dir.to_owned(), all, split, detail_split);
+                    pane.selected =
+                        value.get("selected").and_then(json::Value::as_str).map(str::to_owned);
+                    if let Some(search) = value.get("search").and_then(json::Value::as_str) {
+                        pane.query.search = search.to_owned();
                     }
-                } else if let Some(hash) = hash.as_str() {
-                    let mut repo = Repo::new(self.all);
-                    repo.selected = Some(hash.to_owned());
-                    self.repos.insert(dir, repo);
+                    self.panes.insert_slot(slot.clone(), pane);
+                }
+            } else {
+                // Older saves: repo path → selected commit.
+                for (dir, hash) in &saved {
+                    if dir.starts_with('/')
+                        && let Some(hash) = hash.as_str()
+                    {
+                        self.pending_commit.insert(dir.clone(), hash.to_owned());
+                    }
                 }
             }
         }
@@ -376,13 +431,28 @@ impl Plugin for History {
     }
 
     fn save_state(&self) -> Option<String> {
-        // Repositories by their (absolute) paths, so the splits' names can't
-        // be taken for one; older builds skip what isn't a string.
-        let mut state: BTreeMap<String, json::Value> = self
-            .repos
-            .iter()
-            .filter_map(|(dir, r)| Some((dir.clone(), json::Value::String(r.selected.clone()?))))
-            .collect();
+        let mut panes: BTreeMap<String, json::Value> = BTreeMap::new();
+        for (slot, pane) in self.panes.iter_slots() {
+            if pane.dir.is_empty() {
+                continue;
+            }
+            let mut entry: BTreeMap<String, json::Value> = BTreeMap::new();
+            entry.insert("dir".to_owned(), json::Value::String(pane.dir.clone()));
+            entry.insert("all".to_owned(), json::Value::Bool(pane.query.all));
+            if !pane.query.search.is_empty() {
+                entry.insert("search".to_owned(), json::Value::String(pane.query.search.clone()));
+            }
+            if let Some(selected) = &pane.selected {
+                entry.insert("selected".to_owned(), json::Value::String(selected.clone()));
+            }
+            for (key, sizes) in [(SPLIT_KEY, &pane.split), (DETAIL_SPLIT_KEY, &pane.detail_split)] {
+                let sizes = sizes.iter().map(|&s| json::Value::Number(f64::from(s))).collect();
+                entry.insert(key.to_owned(), json::Value::Array(sizes));
+            }
+            panes.insert(slot.to_owned(), json::Value::Object(entry));
+        }
+        let mut state: BTreeMap<String, json::Value> = BTreeMap::new();
+        state.insert("panes".to_owned(), json::Value::Object(panes));
         for (key, sizes) in [(SPLIT_KEY, &self.split), (DETAIL_SPLIT_KEY, &self.detail_split)] {
             let sizes = sizes.iter().map(|&s| json::Value::Number(f64::from(s))).collect();
             state.insert(key.to_owned(), json::Value::Array(sizes));
@@ -391,6 +461,7 @@ impl Plugin for History {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
+        self.panes.learn(view.id);
         if is_launcher(view) && !self.launched.contains_key(&view.id) {
             self.launch(view.id);
         }
@@ -409,27 +480,62 @@ impl Plugin for History {
             host::focus_view_itself(view.id);
         }
         if !self.repos.contains_key(&dir) {
-            self.repos.insert(dir.clone(), Repo::new(self.all));
+            self.repos.insert(dir.clone(), RepoCache::default());
             self.publish();
         }
         if let Some(repo) = self.repos.get_mut(&dir) {
             repo.drawn = true;
             let index = !std::mem::replace(&mut repo.indexed, true);
-            if repo.stale && repo.loading.is_none() {
-                self.kick(0);
-            }
             // The list isn't wanted, only `git-changed` for the folder.
             if index {
                 host::search_files(&dir, "", 1);
                 self.declare();
             }
         }
-        self.history(view, &dir)
+        let key = self.panes.key(view.id);
+        let default_all = self.all;
+        let default_split = self.split.clone();
+        let default_detail = self.detail_split.clone();
+        let pending = self.pending_commit.remove(&dir);
+        let needs_kick = {
+            let pane = self.panes.get_or_insert_with(view.id, || {
+                PaneState::new(
+                    dir.clone(),
+                    default_all,
+                    default_split.clone(),
+                    default_detail.clone(),
+                )
+            });
+            if pane.dir != dir {
+                let split = if pane.split.len() >= 2 { pane.split.clone() } else { default_split };
+                let detail_split = if pane.detail_split.len() >= 2 {
+                    pane.detail_split.clone()
+                } else {
+                    default_detail
+                };
+                *pane = PaneState::new(dir.clone(), default_all, split, detail_split);
+            }
+            if let Some(commit) = pending {
+                pane.selected = Some(commit);
+            }
+            let input_id = search_input(&key);
+            if pane.search_synced.as_deref() != Some(input_id.as_str()) {
+                if !pane.query.search.is_empty() {
+                    host::set_input_text(&input_id, &pane.query.search);
+                }
+                pane.search_synced = Some(input_id);
+            }
+            pane.stale && pane.loading.is_none()
+        };
+        if needs_kick {
+            self.kick(0);
+        }
+        self.history(view, &key, &dir)
     }
 
     fn render_item(&mut self, view: &ViewInfo, list: &str, key: &str) -> El {
-        if let Some(dir) = list.strip_prefix("log:") {
-            return self.commit_row(view, dir, key);
+        if let Some(pane_key) = list.strip_prefix("log:") {
+            return self.commit_row(view, pane_key, key);
         }
         let Some((rev, ix)) = key.split_once('#') else { return div() };
         let (Ok(rev), Ok(ix)) = (rev.parse::<u64>(), ix.parse::<usize>()) else { return div() };
@@ -442,10 +548,11 @@ impl Plugin for History {
     }
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
-        if let Some(view) = view
-            && let Some(dir) = self.repo_of(view)
-        {
-            self.view = Some((view.id, dir));
+        if let Some(view) = view {
+            self.panes.learn(view.id);
+            if let Some(dir) = self.repo_of(view) {
+                self.view = Some((view.id, dir));
+            }
         }
         match event {
             UiEvent::Timer(_) => {
@@ -463,29 +570,39 @@ impl Plugin for History {
             UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),
             // In the search box: ↩ searches and hands the keyboard back,
             // Esc hands it back (and clears an empty search), ↑↓ pick commits.
-            UiEvent::InputKey((input, key)) if input.id == SEARCH => {
-                let Some((_, dir)) = self.view.clone() else { return };
+            UiEvent::InputKey((input, key)) if input.id.starts_with(SEARCH_PREFIX) => {
+                let Some(pane_key) = input.id.strip_prefix(SEARCH_PREFIX).map(str::to_owned) else {
+                    return;
+                };
                 match key.as_str() {
                     "enter" => {
-                        self.search(&dir, input.text.trim());
-                        self.focus_view();
+                        self.search(&pane_key, input.text.trim());
+                        self.focus_pane(&pane_key);
                     }
                     "escape" => {
                         if input.text.is_empty() {
-                            self.search(&dir, "");
+                            self.search(&pane_key, "");
                         }
-                        self.focus_view();
+                        self.focus_pane(&pane_key);
                     }
-                    "down" => self.step(&dir, 1),
-                    "up" => self.step(&dir, -1),
+                    "down" => self.step(&pane_key, 1),
+                    "up" => self.step(&pane_key, -1),
                     _ => {}
                 }
             }
-            UiEvent::SplitResized((id, sizes)) => match id.as_str() {
-                "split" => self.split = sizes,
-                "detail-split" => self.detail_split = sizes,
-                _ => {}
-            },
+            UiEvent::SplitResized((id, sizes)) => {
+                if let Some(pane_key) = id.strip_prefix("split:") {
+                    self.split = sizes.clone();
+                    if let Some(pane) = self.panes.by_key_mut(pane_key) {
+                        pane.split = sizes;
+                    }
+                } else if let Some(pane_key) = id.strip_prefix("detail-split:") {
+                    self.detail_split = sizes.clone();
+                    if let Some(pane) = self.panes.by_key_mut(pane_key) {
+                        pane.detail_split = sizes;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -497,18 +614,20 @@ impl Plugin for History {
             // anyone: read it again, now if it's on screen, else once it's
             // drawn.
             HostEvent::GitChanged(dir) => {
-                if let Some(repo) = self.repos.get_mut(&dir) {
-                    repo.restart();
-                    if shown(&Ref::new(ID, dir).as_string()) {
-                        self.kick(0);
-                    }
+                let mut any = false;
+                for pane in self.panes.values_mut().filter(|p| p.dir == dir) {
+                    pane.restart();
+                    any = true;
+                }
+                if any && shown(&Ref::new(ID, dir).as_string()) {
+                    self.kick(0);
                 }
             }
             // The user answered whether we may run programs.
             HostEvent::PluginsChanged if self.waiting => {
                 self.waiting = false;
-                for repo in self.repos.values_mut() {
-                    repo.restart();
+                for pane in self.panes.values_mut() {
+                    pane.restart();
                 }
                 self.kick(0);
             }
@@ -620,15 +739,29 @@ impl History {
 
     /// Show a repository's history, and pick a commit in it.
     fn open(&mut self, dir: &str, commit: Option<String>) {
-        let all = self.all;
-        let repo = self.repos.entry(dir.to_owned()).or_insert_with(|| Repo::new(all));
+        self.repos.entry(dir.to_owned()).or_default();
         if let Some(commit) = commit {
-            // A short hash is made full once it's found in the list.
-            let found =
-                repo.commits.iter().find(|c| c.hash.starts_with(&commit)).map(|c| c.hash.clone());
-            repo.selected = Some(found.unwrap_or(commit));
-            if let Some(ix) = repo.selected_ix() {
-                host::scroll_to_child(&log_list(dir), ix as u32);
+            // Update any live pane showing this repo; otherwise remember for
+            // the pane that opens.
+            let mut applied = false;
+            for key in self.panes.live_keys() {
+                if let Some(pane) = self.panes.by_key_mut(&key)
+                    && pane.dir == dir
+                {
+                    let found = pane
+                        .commits
+                        .iter()
+                        .find(|c| c.hash.starts_with(&commit))
+                        .map(|c| c.hash.clone());
+                    pane.selected = Some(found.unwrap_or_else(|| commit.clone()));
+                    if let Some(ix) = pane.selected_ix() {
+                        host::scroll_to_child(&log_list(&key), ix as u32);
+                    }
+                    applied = true;
+                }
+            }
+            if !applied {
+                self.pending_commit.insert(dir.to_owned(), commit);
             }
             self.kick(0);
         }
@@ -641,50 +774,54 @@ impl History {
     /// Read what's due: lists to read, pages to add, the picked commit's
     /// details and its picked file's diff.
     fn run_pending(&mut self) {
-        let dirs: Vec<String> = self.repos.keys().cloned().collect();
-        for dir in dirs {
-            self.run_log(&dir);
-            self.run_detail(&dir);
+        let keys = self.panes.live_keys();
+        for key in keys {
+            self.run_log(&key);
+            self.run_detail(&key);
         }
     }
 
-    fn run_log(&mut self, dir: &str) {
-        let Some(repo) = self.repos.get_mut(dir) else { return };
-        let (skip, asked) = if repo.stale {
+    fn run_log(&mut self, pane_key: &str) {
+        let Some(pane) = self.panes.by_key_mut(pane_key) else { return };
+        let dir = pane.dir.clone();
+        if dir.is_empty() {
+            return;
+        }
+        let (skip, asked) = if pane.stale {
             // Again from the start: kill a page still coming.
-            if let Some(id) = repo.loading.take() {
+            if let Some(id) = pane.loading.take() {
                 process::kill(&id);
                 process::forget(&id);
                 self.jobs.remove(&id);
             }
-            repo.stale = false;
-            repo.more = false;
-            repo.generation += 1;
-            let picked = repo.selected_ix();
-            repo.refind = picked.is_some() && !repo.query.searching();
-            (0, refresh_count(repo.commits.len(), picked))
-        } else if repo.more && !repo.done && repo.loading.is_none() {
-            repo.more = false;
-            (repo.commits.len(), PAGE)
+            pane.stale = false;
+            pane.more = false;
+            pane.generation += 1;
+            let picked = pane.selected_ix();
+            pane.refind = picked.is_some() && !pane.query.searching();
+            (0, refresh_count(pane.commits.len(), picked))
+        } else if pane.more && !pane.done && pane.loading.is_none() {
+            pane.more = false;
+            (pane.commits.len(), PAGE)
         } else {
             return;
         };
-        let args = git::log_args(&repo.query, skip, asked);
-        let generation = repo.generation;
-        let job = Job::Log { dir: dir.to_owned(), generation, skip, asked };
-        match self.spawn(args, dir, job) {
+        let args = git::log_args(&pane.query, skip, asked);
+        let generation = pane.generation;
+        let job = Job::Log { slot: pane_key.to_owned(), dir: dir.clone(), generation, skip, asked };
+        match self.spawn(args, &dir, job) {
             Ok(id) => {
-                if let Some(repo) = self.repos.get_mut(dir) {
-                    repo.loading = Some(id);
+                if let Some(pane) = self.panes.by_key_mut(pane_key) {
+                    pane.loading = Some(id);
                 }
             }
             Err(err) => {
-                if let Some(repo) = self.repos.get_mut(dir) {
+                if let Some(pane) = self.panes.by_key_mut(pane_key) {
                     if self.waiting {
-                        repo.stale = true;
+                        pane.stale = true;
                     } else {
-                        repo.error = Some(err);
-                        repo.read = true;
+                        pane.error = Some(err);
+                        pane.read = true;
                     }
                 }
             }
@@ -692,11 +829,19 @@ impl History {
         host::request_render();
     }
 
-    fn run_detail(&mut self, dir: &str) {
-        let Some(repo) = self.repos.get_mut(dir) else { return };
-        let Some(hash) = repo.selected.clone() else { return };
+    fn run_detail(&mut self, pane_key: &str) {
+        let Some(pane) = self.panes.by_key(pane_key) else { return };
+        let dir = pane.dir.clone();
+        let Some(hash) = pane.selected.clone() else { return };
+        let keep: HashSet<String> = self
+            .panes
+            .values()
+            .filter(|p| p.dir == dir)
+            .filter_map(|p| p.selected.clone())
+            .collect();
+        let Some(repo) = self.repos.get_mut(&dir) else { return };
         if !repo.details.contains_key(&hash) {
-            repo.trim();
+            repo.trim(&keep);
             repo.details.insert(hash.clone(), Loaded::Loading);
             let args = vec![
                 "sh".to_owned(),
@@ -705,9 +850,9 @@ impl History {
                 "sh".to_owned(),
                 hash.clone(),
             ];
-            let job = Job::Detail { dir: dir.to_owned(), hash: hash.clone() };
-            if let Err(err) = self.spawn(args, dir, job)
-                && let Some(repo) = self.repos.get_mut(dir)
+            let job = Job::Detail { dir: dir.clone(), hash: hash.clone() };
+            if let Err(err) = self.spawn(args, &dir, job)
+                && let Some(repo) = self.repos.get_mut(&dir)
             {
                 if self.waiting {
                     repo.details.remove(&hash);
@@ -717,7 +862,9 @@ impl History {
             }
             return;
         }
-        let Some((hash, file)) = repo.picked_file() else { return };
+        let Some(pane) = self.panes.by_key(pane_key) else { return };
+        let Some(repo) = self.repos.get(&dir) else { return };
+        let Some((hash, file)) = pane.picked_file(repo) else { return };
         let key = (hash.clone(), file);
         if repo.diffs.contains_key(&key) {
             return;
@@ -735,10 +882,12 @@ impl History {
             change.from.clone().unwrap_or_default(),
             git::DIFF_BYTES.to_string(),
         ];
-        repo.diffs.insert(key.clone(), Loaded::Loading);
-        let job = Job::Diff { dir: dir.to_owned(), hash, file };
-        if let Err(err) = self.spawn(args, dir, job)
-            && let Some(repo) = self.repos.get_mut(dir)
+        if let Some(repo) = self.repos.get_mut(&dir) {
+            repo.diffs.insert(key.clone(), Loaded::Loading);
+        }
+        let job = Job::Diff { dir: dir.clone(), hash, file };
+        if let Err(err) = self.spawn(args, &dir, job)
+            && let Some(repo) = self.repos.get_mut(&dir)
         {
             if self.waiting {
                 repo.diffs.remove(&key);
@@ -782,23 +931,33 @@ impl History {
             if cut { "git said more than the app can read.".to_owned() } else { git::failure(out) }
         };
         match job {
-            Job::Log { dir, generation, skip, asked } => {
-                let Some(repo) = self.repos.get_mut(&dir) else { return };
-                if repo.loading.as_deref() == Some(id) {
-                    repo.loading = None;
+            Job::Log { slot, dir, generation, skip, asked } => {
+                let Some(pane) = self.panes.by_key_mut(&slot) else { return };
+                if pane.dir != dir {
+                    return;
                 }
-                if repo.generation != generation {
+                if pane.loading.as_deref() == Some(id) {
+                    pane.loading = None;
+                }
+                if pane.generation != generation {
                     return;
                 }
                 if ok {
-                    repo.take(skip, asked, git::parse_log(&out));
-                    if let Some(ix) = repo.selected_ix() {
-                        host::scroll_to_child(&log_list(&dir), ix as u32);
+                    pane.take(skip, asked, git::parse_log(&out));
+                    if let Some(ix) = pane.selected_ix() {
+                        // Resolve current slot key in case the view moved from
+                        // interim `"view-<id>"` to its real slot while running.
+                        let list_key = self
+                            .panes
+                            .view_for_key(&slot)
+                            .map(|v| self.panes.key(v))
+                            .unwrap_or(slot);
+                        host::scroll_to_child(&log_list(&list_key), ix as u32);
                     }
                 } else {
-                    repo.error = Some(failure(&out));
-                    repo.read = true;
-                    repo.done = true;
+                    pane.error = Some(failure(&out));
+                    pane.read = true;
+                    pane.done = true;
                 }
                 self.kick(0);
             }
@@ -810,13 +969,18 @@ impl History {
                         // Opened by a short hash or a name: from now on it's known by its full hash.
                         let full = detail.hash.clone();
                         repo.details.remove(&hash);
-                        if repo.selected.as_ref() == Some(&hash) {
-                            repo.selected = Some(full.clone());
-                            if let Some(&ix) = repo.index.get(&full) {
-                                host::scroll_to_child(&log_list(&dir), ix as u32);
+                        repo.details.insert(full.clone(), Loaded::Ready(detail));
+                        for key in self.panes.live_keys() {
+                            if let Some(pane) = self.panes.by_key_mut(&key)
+                                && pane.dir == dir
+                                && pane.selected.as_ref() == Some(&hash)
+                            {
+                                pane.selected = Some(full.clone());
+                                if let Some(&ix) = pane.index.get(&full) {
+                                    host::scroll_to_child(&log_list(&key), ix as u32);
+                                }
                             }
                         }
-                        repo.details.insert(full, Loaded::Ready(detail));
                         self.kick(0);
                         host::request_render();
                         return;
@@ -869,6 +1033,7 @@ impl History {
     /// Stop following repositories no pane shows any more.
     fn forget_closed(&mut self) {
         let views = host::views();
+        self.panes.sync_views(&views, ID);
         self.launched.retain(|id, _| views.iter().any(|v| v.id == *id));
         let offscreen = host::offscreen();
         let before = self.repos.len();
@@ -933,154 +1098,184 @@ impl History {
 // ---- Picking and keys --------------------------------------------------------------
 
 impl History {
-    fn focus_view(&self) {
-        if let Some((view, _)) = &self.view {
+    fn focus_pane(&self, pane_key: &str) {
+        if let Some(view) = self.panes.view_for_key(pane_key) {
+            host::focus_view_itself(view);
+        } else if let Some((view, _)) = &self.view {
             host::focus_view_itself(*view);
         }
     }
 
+    fn current_pane_key(&self) -> Option<String> {
+        self.view.as_ref().map(|(v, _)| self.panes.key(*v))
+    }
+
     /// Pick the `ix`-th commit of the list.
-    fn select(&mut self, dir: &str, ix: usize) {
-        let Some(repo) = self.repos.get_mut(dir) else { return };
-        let Some(commit) = repo.commits.get(ix) else { return };
-        repo.selected = Some(commit.hash.clone());
-        if ix + NEAR_END >= repo.commits.len() && !repo.done {
-            repo.more = true;
+    fn select(&mut self, pane_key: &str, ix: usize) {
+        let Some(pane) = self.panes.by_key_mut(pane_key) else { return };
+        let Some(commit) = pane.commits.get(ix) else { return };
+        pane.selected = Some(commit.hash.clone());
+        if ix + NEAR_END >= pane.commits.len() && !pane.done {
+            pane.more = true;
         }
-        host::scroll_to_child(&log_list(dir), ix as u32);
+        host::scroll_to_child(&log_list(pane_key), ix as u32);
         self.kick(DETAIL_MS);
     }
 
-    fn step(&mut self, dir: &str, step: isize) {
-        let Some(repo) = self.repos.get(dir) else { return };
-        let len = repo.commits.len();
+    fn step(&mut self, pane_key: &str, step: isize) {
+        let Some(pane) = self.panes.by_key(pane_key) else { return };
+        let len = pane.commits.len();
         if len == 0 {
             return;
         }
         // Nothing picked in the list yet: any step picks the first commit.
-        let next = match repo.selected_ix() {
+        let next = match pane.selected_ix() {
             Some(here) => here.saturating_add_signed(step).min(len - 1),
             None => 0,
         };
-        self.select(dir, next);
+        self.select(pane_key, next);
     }
 
     /// Pick the commit with this hash, if the list has it (a parent).
-    fn go_to(&mut self, dir: &str, hash: &str) {
-        let Some(repo) = self.repos.get_mut(dir) else { return };
-        match repo.index.get(hash).copied() {
-            Some(ix) => self.select(dir, ix),
+    fn go_to(&mut self, pane_key: &str, hash: &str) {
+        let Some(pane) = self.panes.by_key_mut(pane_key) else { return };
+        match pane.index.get(hash).copied() {
+            Some(ix) => self.select(pane_key, ix),
             None => {
-                repo.selected = Some(hash.to_owned());
+                pane.selected = Some(hash.to_owned());
                 self.kick(0);
             }
         }
     }
 
     /// Pick the commit's `ix`-th file and show its diff.
-    fn pick_file(&mut self, dir: &str, ix: usize) {
-        let Some(repo) = self.repos.get_mut(dir) else { return };
-        let Some(hash) = repo.selected.clone() else { return };
-        let Some(count) = repo.detail(&hash).map(|d| d.files.len()) else { return };
+    fn pick_file(&mut self, pane_key: &str, ix: usize) {
+        let Some((dir, hash)) =
+            self.panes.by_key(pane_key).and_then(|p| Some((p.dir.clone(), p.selected.clone()?)))
+        else {
+            return;
+        };
+        let Some(count) = self.repos.get(&dir).and_then(|r| r.detail(&hash)).map(|d| d.files.len())
+        else {
+            return;
+        };
         if ix >= count {
             return;
         }
-        repo.files.insert(hash, ix);
+        if let Some(pane) = self.panes.by_key_mut(pane_key) {
+            pane.files.insert(hash, ix);
+        }
         // The info box's children: the commit, the files' heading, then a row per file.
-        host::scroll_to_child(INFO, (ix + 2) as u32);
+        host::scroll_to_child(&info_box(pane_key), (ix + 2) as u32);
         self.kick(0);
     }
 
-    fn step_file(&mut self, dir: &str, step: isize) {
-        let Some((_, file)) = self.repos.get(dir).and_then(Repo::picked_file) else { return };
+    fn step_file(&mut self, pane_key: &str, step: isize) {
+        let Some(pane) = self.panes.by_key(pane_key) else { return };
+        let Some(repo) = self.repos.get(&pane.dir) else { return };
+        let Some((_, file)) = pane.picked_file(repo) else { return };
         if let Some(ix) = file.checked_add_signed(step) {
-            self.pick_file(dir, ix);
+            self.pick_file(pane_key, ix);
         }
     }
 
-    fn search(&mut self, dir: &str, text: &str) {
-        let Some(repo) = self.repos.get_mut(dir) else { return };
-        if repo.query.search == text {
+    fn search(&mut self, pane_key: &str, text: &str) {
+        let Some(pane) = self.panes.by_key_mut(pane_key) else { return };
+        if pane.query.search == text {
             return;
         }
-        repo.query.search = text.to_owned();
-        repo.restart();
+        pane.query.search = text.to_owned();
+        pane.restart();
         // Cleared by the ✕ or Esc; typed text is already there.
         if text.is_empty() {
-            host::set_input_text(SEARCH, "");
+            host::set_input_text(&search_input(pane_key), "");
         }
         self.kick(0);
     }
 
-    fn set_all(&mut self, all: bool) {
+    fn toggle_all(&mut self, pane_key: &str) {
+        let Some(pane) = self.panes.by_key_mut(pane_key) else { return };
+        let all = !pane.query.all;
+        pane.query.all = all;
+        pane.restart();
+        // Remember as the default for new panes.
         self.all = all;
         host::kv_set(ALL_KEY, all.then_some("on"));
-        for repo in self.repos.values_mut() {
-            repo.query.all = all;
-            repo.restart();
-        }
         self.kick(0);
     }
 
-    fn picked_commit(&self, dir: &str) -> Option<(String, String)> {
-        let repo = self.repos.get(dir)?;
-        let hash = repo.selected.clone()?;
-        let subject = match repo.index.get(&hash) {
-            Some(&ix) => repo.commits[ix].subject.clone(),
-            None => repo.detail(&hash).map(|d| d.subject.clone()).unwrap_or_default(),
+    fn picked_commit(&self, pane_key: &str) -> Option<(String, String)> {
+        let pane = self.panes.by_key(pane_key)?;
+        let hash = pane.selected.clone()?;
+        let subject = match pane.index.get(&hash) {
+            Some(&ix) => pane.commits[ix].subject.clone(),
+            None => self
+                .repos
+                .get(&pane.dir)
+                .and_then(|r| r.detail(&hash))
+                .map(|d| d.subject.clone())
+                .unwrap_or_default(),
         };
         Some((hash, subject))
     }
 
     fn action(&mut self, action: &str) {
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
-        // Most carry "<repo>|<what>".
-        let (dir, what) = arg.rsplit_once('|').unwrap_or((arg, ""));
         // The file's whole path, which may have a `|` of its own.
         if name == "open-file" {
             host::open(&Ref::file(arg.to_owned()).as_string(), Placement::Beside);
             return;
         }
+        if name == "focus" {
+            if let Ok(view) = arg.parse() {
+                host::focus_view_itself(view);
+            }
+            return;
+        }
+        if name == "copy" {
+            copy_hash(arg);
+            return;
+        }
+        let Some(pane_key) = self.current_pane_key() else { return };
         match name {
-            "focus" => {
-                if let Ok(view) = arg.parse() {
-                    host::focus_view_itself(view);
-                }
-            }
             "select" => {
-                if let Ok(ix) = what.parse() {
-                    self.select(dir, ix);
+                if let Ok(ix) = arg.parse() {
+                    self.select(&pane_key, ix);
                 }
             }
-            "go" => self.go_to(dir, what),
+            "go" => self.go_to(&pane_key, arg),
             "file" => {
-                if let Ok(ix) = what.parse() {
-                    self.pick_file(dir, ix);
+                if let Ok(ix) = arg.parse() {
+                    self.pick_file(&pane_key, ix);
                 }
             }
             "step-file" => {
-                if let Ok(step) = what.parse() {
-                    self.step_file(dir, step);
+                if let Ok(step) = arg.parse() {
+                    self.step_file(&pane_key, step);
                 }
             }
             "more" => {
-                if let Some(repo) = self.repos.get_mut(dir) {
-                    repo.more = true;
+                if let Some(pane) = self.panes.by_key_mut(&pane_key) {
+                    pane.more = true;
                     self.kick(0);
                 }
             }
             "refresh" => {
-                if let Some(repo) = self.repos.get_mut(dir) {
-                    repo.restart();
+                let dir = self.panes.by_key_mut(&pane_key).map(|p| {
+                    p.restart();
+                    p.dir.clone()
+                });
+                if let Some(dir) = dir
+                    && let Some(repo) = self.repos.get_mut(&dir)
+                {
                     // Errors may have been passing (a lock); details don't change.
                     repo.details.retain(|_, d| !matches!(d, Loaded::Failed(_)));
                     repo.diffs.retain(|_, d| !matches!(d, Loaded::Failed(_)));
-                    self.kick(0);
                 }
+                self.kick(0);
             }
-            "all" => self.set_all(!self.all),
-            "clear-search" => self.search(dir, ""),
-            "copy" => copy_hash(what),
+            "all" => self.toggle_all(&pane_key),
+            "clear-search" => self.search(&pane_key, ""),
             _ => {}
         }
     }
@@ -1109,44 +1304,44 @@ impl History {
         else {
             return;
         };
-        let Some((_, dir)) = self.view.clone() else { return };
+        let Some(pane_key) = self.current_pane_key() else { return };
         let page = PAGE_ROWS as isize;
         match *name {
-            "next" => self.step(&dir, 1),
-            "prev" => self.step(&dir, -1),
-            "page-down" => self.step(&dir, page),
-            "page-up" => self.step(&dir, -page),
-            "first" => self.select(&dir, 0),
+            "next" => self.step(&pane_key, 1),
+            "prev" => self.step(&pane_key, -1),
+            "page-down" => self.step(&pane_key, page),
+            "page-up" => self.step(&pane_key, -page),
+            "first" => self.select(&pane_key, 0),
             "last" => {
-                let len = self.repos.get(&dir).map_or(0, |r| r.commits.len());
+                let len = self.panes.by_key(&pane_key).map_or(0, |p| p.commits.len());
                 if len > 0 {
-                    self.select(&dir, len - 1);
+                    self.select(&pane_key, len - 1);
                 }
             }
-            "next-file" => self.step_file(&dir, 1),
-            "prev-file" => self.step_file(&dir, -1),
+            "next-file" => self.step_file(&pane_key, 1),
+            "prev-file" => self.step_file(&pane_key, -1),
             "parent" => {
-                let parent = self.repos.get(&dir).and_then(|r| {
-                    let hash = r.selected.as_ref()?;
-                    match r.index.get(hash) {
-                        Some(&ix) => r.commits[ix].parents.first().cloned(),
-                        None => r.detail(hash)?.parents.first().cloned(),
+                let parent = self.panes.by_key(&pane_key).and_then(|p| {
+                    let hash = p.selected.as_ref()?;
+                    match p.index.get(hash) {
+                        Some(&ix) => p.commits[ix].parents.first().cloned(),
+                        None => self.repos.get(&p.dir)?.detail(hash)?.parents.first().cloned(),
                     }
                 });
                 if let Some(parent) = parent {
-                    self.go_to(&dir, &parent);
+                    self.go_to(&pane_key, &parent);
                 }
             }
-            "search" => host::focus_input(SEARCH),
-            "all" => self.set_all(!self.all),
-            "refresh" => self.action(&action("refresh", format!("{dir}|"))),
+            "search" => host::focus_input(&search_input(&pane_key)),
+            "all" => self.toggle_all(&pane_key),
+            "refresh" => self.action("refresh"),
             "copy" => {
-                if let Some((hash, _)) = self.picked_commit(&dir) {
+                if let Some((hash, _)) = self.picked_commit(&pane_key) {
                     copy_hash(&hash);
                 }
             }
             "mention" => {
-                if let Some((hash, subject)) = self.picked_commit(&dir) {
+                if let Some((hash, subject)) = self.picked_commit(&pane_key) {
                     let text = format!("commit {} (“{subject}”)", git::short(&hash));
                     host::call_plugin("hal.composer", "insert", &[text]);
                 }
@@ -1168,24 +1363,45 @@ fn copy_hash(hash: &str) {
     );
 }
 
-/// The commit list of a repository (one per repository, for `scroll_to_child`).
-fn log_list(dir: &str) -> String {
-    format!("log:{dir}")
+/// Per-pane element ids (inputs, scroll containers, lists and splits).
+fn log_list(pane_key: &str) -> String {
+    format!("log:{pane_key}")
+}
+
+fn search_input(pane_key: &str) -> String {
+    format!("{SEARCH_PREFIX}{pane_key}")
+}
+
+fn info_box(pane_key: &str) -> String {
+    format!("{INFO_PREFIX}{pane_key}")
+}
+
+fn split_id(pane_key: &str) -> String {
+    format!("split:{pane_key}")
+}
+
+fn detail_split_id(pane_key: &str) -> String {
+    format!("detail-split:{pane_key}")
+}
+
+fn diff_list(pane_key: &str, rev: u64) -> String {
+    format!("diff:{pane_key}:{rev}")
 }
 
 // ---- Views ---------------------------------------------------------------------------
 
 impl History {
-    fn history(&mut self, view: &ViewInfo, dir: &str) -> El {
+    fn history(&mut self, view: &ViewInfo, pane_key: &str, dir: &str) -> El {
+        let Some(pane) = self.panes.by_key(pane_key) else { return div() };
         let Some(repo) = self.repos.get(dir) else { return div() };
         let wide = view.width == 0. || view.width >= 760.;
-        let toolbar = self.toolbar(dir, repo);
-        let log = self.log_pane(dir, repo);
-        let detail = self.detail_pane(dir, repo);
+        let toolbar = self.toolbar(pane_key, dir, pane);
+        let log = self.log_pane(pane_key, dir, pane);
+        let detail = self.detail_pane(pane_key, dir, pane, repo);
         let body = if wide {
-            split("split", Axis::Horizontal, self.split.clone()).child(log).child(detail)
+            split(split_id(pane_key), Axis::Horizontal, pane.split.clone()).child(log).child(detail)
         } else {
-            split("split", Axis::Vertical, self.split.clone()).child(log).child(detail)
+            split(split_id(pane_key), Axis::Vertical, pane.split.clone()).child(log).child(detail)
         };
         let hints = [
             format!(
@@ -1223,11 +1439,11 @@ impl History {
             )
     }
 
-    fn toolbar(&self, dir: &str, repo: &Repo) -> El {
-        let searching = repo.query.searching();
-        let found = if searching && repo.read && repo.loading.is_none() {
-            let n = repo.commits.len();
-            let more = if repo.done { "" } else { "+" };
+    fn toolbar(&self, pane_key: &str, dir: &str, pane: &PaneState) -> El {
+        let searching = pane.query.searching();
+        let found = if searching && pane.read && pane.loading.is_none() {
+            let n = pane.commits.len();
+            let more = if pane.done { "" } else { "+" };
             Some(format!("{n}{more} found"))
         } else {
             None
@@ -1248,7 +1464,7 @@ impl History {
             .child(icon("git-branch").size(14.).text_color("text-faint"))
             .child(div().flex_none().max_w(200.).truncate().text_sm().medium().text_color("text").child(file_name(dir).to_owned()))
             // Squeezed first when the pane is narrow.
-            .when_some(repo.head.clone(), |d, head| {
+            .when_some(pane.head.clone(), |d, head| {
                 d.child(div().shrink(1.).min_w(0.).max_w(220.).truncate().text_xs().text_color("text-muted").tooltip(head.clone()).child(head))
             })
             .child(
@@ -1269,31 +1485,34 @@ impl History {
                     .child(icon("search").size(12.).text_color("text-faint"))
                     .child(
                         div().flex_1().min_w_0().text_sm().child(
-                            text_input(SEARCH, format!("Search messages ({})", key_label(self.keys_of("search"))))
-                                .max_lines(1)
-                                .intercept(&["escape", "enter", "up", "down"]),
+                            text_input(
+                                search_input(pane_key),
+                                format!("Search messages ({})", key_label(self.keys_of("search"))),
+                            )
+                            .max_lines(1)
+                            .intercept(&["escape", "enter", "up", "down"]),
                         ),
                     )
                     .when(searching, |d| {
                         d.child(
-                            icon_button("x").tooltip("Clear the search").on_click(action("clear-search", format!("{dir}|"))),
+                            icon_button("x").tooltip("Clear the search").on_click("clear-search"),
                         )
                     }),
             )
             .when_some(found, |d, found| d.child(text(found).text_xs().text_color("text-muted").nowrap()))
             .child(div().flex_1())
-            .when(repo.loading.is_some(), |d| d.child(spinner()))
-            .child(tick("All branches", self.all).tooltip(all_tip).on_click(action("all", "")))
-            .child(icon_button("refresh").tooltip("Ask git again (r)").on_click(action("refresh", format!("{dir}|"))))
+            .when(pane.loading.is_some(), |d| d.child(spinner()))
+            .child(tick("All branches", pane.query.all).tooltip(all_tip).on_click("all"))
+            .child(icon_button("refresh").tooltip("Ask git again (r)").on_click("refresh"))
     }
 
-    fn log_pane(&self, dir: &str, repo: &Repo) -> El {
+    fn log_pane(&self, pane_key: &str, dir: &str, pane: &PaneState) -> El {
         let body = if self.waiting {
             message(
                 "Waiting for you to let Git history run git.",
                 Some("The app asked; it only reads the repository."),
             )
-        } else if !repo.read {
+        } else if !pane.read {
             div()
                 .p(16.)
                 .flex_row()
@@ -1301,7 +1520,7 @@ impl History {
                 .items_center()
                 .child(spinner())
                 .child(text("Reading the history…").text_sm().text_color("text-muted"))
-        } else if let (Some(err), true) = (&repo.error, repo.commits.is_empty()) {
+        } else if let (Some(err), true) = (&pane.error, pane.commits.is_empty()) {
             if err.contains("not a git repository") {
                 message(
                     "Not in a git checkout.",
@@ -1312,8 +1531,8 @@ impl History {
             } else {
                 message("git didn't answer.", Some(err))
             }
-        } else if repo.commits.is_empty() {
-            match repo.query.searching() {
+        } else if pane.commits.is_empty() {
+            match pane.query.searching() {
                 true => message(
                     "No commits match.",
                     Some(
@@ -1323,23 +1542,23 @@ impl History {
                 false => message("No commits yet.", None),
             }
         } else {
-            let mut keys = repo.row_keys();
-            if !repo.done {
-                keys.push(format!("more#{}#{}", repo.generation, repo.loading.is_some()));
+            let mut keys = pane.row_keys();
+            if !pane.done {
+                keys.push(format!("more#{}#{}", pane.generation, pane.loading.is_some()));
             }
-            list(log_list(dir), keys, false)
+            list(log_list(pane_key), keys, false)
         };
         div().size_full().flex_col().child(div().flex_1().min_h_0().child(body))
     }
 
     /// A row of the commit list: `<generation>#<index>[*]`, or the
     /// "more" row at the end.
-    fn commit_row(&mut self, view: &ViewInfo, dir: &str, key: &str) -> El {
-        let Some(repo) = self.repos.get_mut(dir) else { return div() };
+    fn commit_row(&mut self, view: &ViewInfo, pane_key: &str, key: &str) -> El {
+        let Some(pane) = self.panes.by_key_mut(pane_key) else { return div() };
         if let Some(rest) = key.strip_prefix("more#") {
             let loading = rest.ends_with("true");
-            if !loading && !repo.done {
-                repo.more = true;
+            if !loading && !pane.done {
+                pane.more = true;
                 self.kick(0);
             }
             return div()
@@ -1352,7 +1571,7 @@ impl History {
                 .text_color("text-faint")
                 .when(loading, |d| d.child(spinner()))
                 .child(if loading { "Reading more commits…" } else { "More commits" })
-                .on_click(action("more", format!("{dir}|")));
+                .on_click("more");
         }
         let selected = key.ends_with('*');
         let Some(ix) =
@@ -1361,16 +1580,16 @@ impl History {
             return div();
         };
         // Drawing near the end: read the next page.
-        if ix + NEAR_END >= repo.commits.len() && !repo.done && repo.loading.is_none() && !repo.more
+        if ix + NEAR_END >= pane.commits.len() && !pane.done && pane.loading.is_none() && !pane.more
         {
-            repo.more = true;
+            pane.more = true;
             self.kick(0);
         }
-        let Some(repo) = self.repos.get(dir) else { return div() };
-        let (Some(commit), Some(row)) = (repo.commits.get(ix), repo.rows.get(ix)) else {
+        let Some(pane) = self.panes.by_key(pane_key) else { return div() };
+        let (Some(commit), Some(row)) = (pane.commits.get(ix), pane.rows.get(ix)) else {
             return div();
         };
-        let width = view.width * self.split.first().copied().unwrap_or(0.5);
+        let width = view.width * pane.split.first().copied().unwrap_or(0.5);
         let roomy = view.width == 0. || width >= 560.;
         let age = host::now().saturating_sub(commit.time);
         let when = if age < 7 * 86_400 { short_age(age) } else { commit.date.clone() };
@@ -1385,8 +1604,8 @@ impl History {
             .pr(10.)
             .when(selected, |d| d.bg("selection"))
             .when(!selected, |d| d.hover(|s| s.bg("surface-hover")))
-            .on_click(action("select", format!("{dir}|{ix}")))
-            .when(!repo.query.searching(), |d| d.child(graph_cell(row, repo.widest, merge)))
+            .on_click(action("select", ix))
+            .when(!pane.query.searching(), |d| d.child(graph_cell(row, pane.widest, merge)))
             .child(
                 div()
                     .flex_1()
@@ -1452,8 +1671,8 @@ impl History {
             })
     }
 
-    fn detail_pane(&self, dir: &str, repo: &Repo) -> El {
-        let Some(hash) = repo.selected.as_deref() else {
+    fn detail_pane(&self, pane_key: &str, dir: &str, pane: &PaneState, repo: &RepoCache) -> El {
+        let Some(hash) = pane.selected.as_deref() else {
             return div();
         };
         let detail = match repo.details.get(hash) {
@@ -1463,26 +1682,37 @@ impl History {
             }
             _ => return div().p(16.).child(spinner()),
         };
-        let picked = repo.picked_file().map(|(_, ix)| ix);
-        let mut info = vec![commit_info(dir, detail)];
+        let picked = pane.picked_file(repo).map(|(_, ix)| ix);
+        let mut info = vec![commit_info(detail)];
         info.push(files_heading(detail));
         info.extend(
-            detail.files.iter().enumerate().map(|(ix, f)| file_row(dir, ix, f, Some(ix) == picked)),
+            detail.files.iter().enumerate().map(|(ix, f)| file_row(ix, f, Some(ix) == picked)),
         );
-        let info = div().id(INFO).size_full().scroll_y().flex_col().pb(8.).children(info);
+        let info =
+            div().id(info_box(pane_key)).size_full().scroll_y().flex_col().pb(8.).children(info);
         let diff = match picked {
-            Some(ix) => diff_pane(dir, repo.diffs.get(&(hash.to_owned(), ix)), detail, ix),
+            Some(ix) => {
+                diff_pane(pane_key, dir, repo.diffs.get(&(hash.to_owned(), ix)), detail, ix)
+            }
             None => message(
                 "No files changed.",
                 Some("An empty commit, or a merge that took its first parent as it was."),
             ),
         };
-        split("detail-split", Axis::Vertical, self.detail_split.clone()).child(info).child(diff)
+        split(detail_split_id(pane_key), Axis::Vertical, pane.detail_split.clone())
+            .child(info)
+            .child(diff)
     }
 }
 
 /// The commit's `ix`-th file, and its diff (`None` until it's asked for).
-fn diff_pane(dir: &str, diff: Option<&Loaded<Diff>>, detail: &Detail, ix: usize) -> El {
+fn diff_pane(
+    pane_key: &str,
+    dir: &str,
+    diff: Option<&Loaded<Diff>>,
+    detail: &Detail,
+    ix: usize,
+) -> El {
     let file = &detail.files[ix];
     let (folder, name) = split_path(&file.path);
     let header = div()
@@ -1518,11 +1748,8 @@ fn diff_pane(dir: &str, diff: Option<&Loaded<Diff>>, detail: &Detail, ix: usize)
                 .text_xs()
                 .text_color("text-faint"),
         )
-        .child(
-            arrow_button("↑", "Previous file ([)")
-                .on_click(action("step-file", format!("{dir}|-1"))),
-        )
-        .child(arrow_button("↓", "Next file (])").on_click(action("step-file", format!("{dir}|1"))))
+        .child(arrow_button("↑", "Previous file ([)").on_click(action("step-file", -1)))
+        .child(arrow_button("↓", "Next file (])").on_click(action("step-file", 1)))
         .when(file.status != 'D', |d| {
             d.child(
                 icon_button("file")
@@ -1538,7 +1765,7 @@ fn diff_pane(dir: &str, diff: Option<&Loaded<Diff>>, detail: &Detail, ix: usize)
                 .size_full()
                 .flex_col()
                 .child(div().flex_1().min_h_0().child(list(
-                    format!("diff:{}", diff.rev),
+                    diff_list(pane_key, diff.rev),
                     keys,
                     false,
                 )))
@@ -1556,14 +1783,14 @@ fn diff_pane(dir: &str, diff: Option<&Loaded<Diff>>, detail: &Detail, ix: usize)
 }
 
 /// The commit's subject, names, author, hashes and message.
-fn commit_info(dir: &str, d: &Detail) -> El {
+fn commit_info(d: &Detail) -> El {
     let hash =
         div().flex_row().items_center().gap(6.).text_xs().mono().text_color("text-faint").child(
             div()
                 .text_color("text-muted")
                 .hover(|s| s.text_color("text"))
                 .tooltip("Copy the hash (y)")
-                .on_click(action("copy", format!("{dir}|{}", d.hash)))
+                .on_click(action("copy", &d.hash))
                 .child(d.hash.clone()),
         );
     let parents = (!d.parents.is_empty()).then(|| {
@@ -1582,7 +1809,7 @@ fn commit_info(dir: &str, d: &Detail) -> El {
                     .text_color("accent")
                     .hover(|s| s.underline())
                     .tooltip("Go to it (p for the first)")
-                    .on_click(action("go", format!("{dir}|{p}")))
+                    .on_click(action("go", p))
                     .child(git::short(p).to_owned())
             }))
     });
@@ -1642,7 +1869,7 @@ fn files_heading(d: &Detail) -> El {
         .child(text(against).text_color("text-faint"))
 }
 
-fn file_row(dir: &str, ix: usize, file: &FileChange, selected: bool) -> El {
+fn file_row(ix: usize, file: &FileChange, selected: bool) -> El {
     let (folder, name) = split_path(&file.path);
     let tip = match &file.from {
         Some(from) => format!("{from} → {}", file.path),
@@ -1659,7 +1886,7 @@ fn file_row(dir: &str, ix: usize, file: &FileChange, selected: bool) -> El {
         .when(selected, |d| d.bg("surface-hover"))
         .hover(|s| s.bg("surface-hover"))
         .tooltip(tip)
-        .on_click(action("file", format!("{dir}|{ix}")))
+        .on_click(action("file", ix))
         .child(status_mark(file.status))
         .child(
             div()
@@ -1914,27 +2141,27 @@ mod tests {
         }
     }
 
-    fn fresh(repo: &Repo) -> Vec<String> {
-        let selected = repo.selected_ix();
-        (0..repo.commits.len())
-            .map(|ix| row_key(repo.generation, ix, Some(ix) == selected))
+    fn fresh(pane: &PaneState) -> Vec<String> {
+        let selected = pane.selected_ix();
+        (0..pane.commits.len())
+            .map(|ix| row_key(pane.generation, ix, Some(ix) == selected))
             .collect()
     }
 
     #[test]
     fn row_keys_follow_the_list_and_the_pick() {
-        let mut repo = Repo::new(false);
-        repo.take(0, 2, vec![commit("a"), commit("b")]);
-        assert_eq!(repo.row_keys(), fresh(&repo));
-        assert!(repo.row_keys()[0].ends_with('*'));
-        repo.selected = Some("b".into());
-        assert_eq!(repo.row_keys(), fresh(&repo));
-        repo.take(2, 2, vec![commit("c")]);
-        assert_eq!(repo.row_keys(), fresh(&repo));
+        let mut pane = PaneState::new("/r".into(), false, vec![0.45, 0.55], vec![0.4, 0.6]);
+        pane.take(0, 2, vec![commit("a"), commit("b")]);
+        assert_eq!(pane.row_keys(), fresh(&pane));
+        assert!(pane.row_keys()[0].ends_with('*'));
+        pane.selected = Some("b".into());
+        assert_eq!(pane.row_keys(), fresh(&pane));
+        pane.take(2, 2, vec![commit("c")]);
+        assert_eq!(pane.row_keys(), fresh(&pane));
         // Read again from the start: a new generation, fewer commits.
-        repo.take(0, 2, vec![commit("c")]);
-        assert_eq!(repo.row_keys(), fresh(&repo));
-        assert_eq!(repo.row_keys().len(), 1);
+        pane.take(0, 2, vec![commit("c")]);
+        assert_eq!(pane.row_keys(), fresh(&pane));
+        assert_eq!(pane.row_keys().len(), 1);
     }
 
     #[test]
@@ -1947,17 +2174,17 @@ mod tests {
 
     #[test]
     fn a_pick_lost_by_a_refresh_is_paged_back_to() {
-        let mut repo = Repo::new(false);
-        repo.take(0, 2, vec![commit("a"), commit("b")]);
-        repo.selected = Some("z".into());
-        repo.refind = true;
+        let mut pane = PaneState::new("/r".into(), false, vec![0.45, 0.55], vec![0.4, 0.6]);
+        pane.take(0, 2, vec![commit("a"), commit("b")]);
+        pane.selected = Some("z".into());
+        pane.refind = true;
         // Read again: two commits, more to come, the pick not among them.
-        repo.take(0, 2, vec![commit("a"), commit("b")]);
-        assert!(repo.refind && repo.more);
-        repo.more = false;
-        repo.take(2, 2, vec![commit("y"), commit("z")]);
-        assert!(!repo.refind && !repo.more);
-        assert_eq!(repo.selected_ix(), Some(3));
+        pane.take(0, 2, vec![commit("a"), commit("b")]);
+        assert!(pane.refind && pane.more);
+        pane.more = false;
+        pane.take(2, 2, vec![commit("y"), commit("z")]);
+        assert!(!pane.refind && !pane.more);
+        assert_eq!(pane.selected_ix(), Some(3));
     }
 
     #[test]

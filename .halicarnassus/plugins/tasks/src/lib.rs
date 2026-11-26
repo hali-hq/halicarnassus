@@ -1,12 +1,14 @@
 //! Tasks: a lightweight issue tracker kept in the repo, for you and Claude.
 //!
-//! The panel shows the repository of the workspace you're in (its main
-//! checkout, plus who has claimed what), or the project picked in its
-//! project menu (`p`), which sticks until another pick or "Follow
-//! workspace". Claude works through `hal call tasks …` (see `cli.rs`),
-//! taught by a skill this plugin declares. Data layout: `store.rs`.
-//! The composer offers the shown repository's issues as `@task:<id>`
-//! mentions (`offer_mentions`); a mention sends Claude the issue.
+//! Each Tasks pane keeps its own UI state (pinned project, filter, selection,
+//! open issue, sort, menus, edit/comment drafts) keyed by its layout slot so
+//! multiple panes don't collide and switching workspaces restores each pane.
+//! Loaded issues and claims are shared per repository (`place.main`).
+//!
+//! Claude works through `hal call tasks …` (see `cli.rs`), taught by a skill
+//! this plugin declares. Data layout: `store.rs`. The composer offers the
+//! active repository's issues as `@task:<id>` mentions (`offer_mentions`);
+//! a mention sends Claude the issue.
 
 mod cli;
 mod deps;
@@ -14,9 +16,9 @@ mod scan;
 mod store;
 mod who;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use hal_sdk::*;
+use hal_sdk::{json::Value, panes::Panes, *};
 
 use crate::store::{Claim, Comment, Issue, Place, Sort, Status};
 
@@ -73,8 +75,43 @@ const MIN_PAGE_ROWS: usize = 3;
 /// About how tall a row of the list is, for page keys.
 const ROW_HEIGHT: f32 = 30.;
 
+/// A scan not back after this many seconds is taken as lost (its worker
+/// was stopped, say) and posted again.
+const SCAN_LOST_SECS: u64 = 10;
+
+/// Shared data for one repository's `.tasks/` directory (keyed by `place.main`).
 #[derive(Default)]
-struct Tasks {
+struct RepoData {
+    issues: Vec<Issue>,
+    claims: BTreeMap<String, Claim>,
+    errors: Vec<String>,
+    /// Why nothing can be shown (e.g. waiting for file access).
+    blocked: Option<String>,
+    /// The checkout has a `.tasks/` folder (checked on reload).
+    has_tracker: bool,
+    /// A scan of `.tasks/` is with the worker (see `scan`): when it was
+    /// posted, and `reloads` then.
+    scanning: Option<(u64, u64)>,
+    /// Something changed while it was: scan again when it's back.
+    rescan: bool,
+    /// Reloads done here (`reload_repo_now`): a scan posted before the last one
+    /// is older than what's shown.
+    reloads: u64,
+}
+
+impl RepoData {
+    fn status_of(&self, issue: &Issue) -> Status {
+        cli::shown_status(issue, self.claims.get(&issue.id))
+    }
+
+    fn issue(&self, id: &str) -> Option<&Issue> {
+        self.issues.iter().find(|i| i.id == id)
+    }
+}
+
+/// UI state owned by one Tasks pane (keyed by layout slot).
+#[derive(Default)]
+struct PaneUi {
     /// The repository shown: the picked project's, else the workspace's.
     place: Option<Place>,
     /// The project picked in the project menu (its path): shown whatever
@@ -84,16 +121,10 @@ struct Tasks {
     project_menu: bool,
     /// The highlighted row of a project list (`choices`).
     menu_ix: usize,
-    /// Paths being watched for changes.
-    watched: Vec<String>,
-    issues: Vec<Issue>,
-    claims: BTreeMap<String, Claim>,
-    errors: Vec<String>,
-    /// Why nothing can be shown (e.g. waiting for file access).
-    blocked: Option<String>,
-    /// The shown checkout has a `.tasks/` folder (checked on reload).
-    has_tracker: bool,
     filter: String,
+    /// Last `(pane_key, text)` synced to the filter text input so returning
+    /// from another workspace restores a non-empty filter into its input.
+    filter_synced: Option<(String, String)>,
     selected: usize,
     /// The issue open in the detail view.
     open: Option<String>,
@@ -108,72 +139,309 @@ struct Tasks {
     sort_menu: bool,
     /// Something to say at the bottom (last action's error).
     notice: Option<String>,
-    /// This plugin's views, and what each shows: those on screen, and those
-    /// kept for a pane in another workspace (`host::offscreen`), so coming
-    /// back to it doesn't count as it appearing. `None` until the first
-    /// look, so views there at launch don't take the focus.
-    views: Option<BTreeMap<u64, String>>,
-    /// An action that failed while the user was being asked for access:
-    /// run again once they answer (`plugins-changed`).
-    retry: Option<String>,
-    /// What `DETAIL_KEYS` are bound to now (read on first render: `keys_for`
-    /// is empty during `init`), and what we last asked the host for.
-    keys: Option<Vec<(&'static str, Vec<String>)>>,
-    view_keys: Vec<String>,
     /// Rows a page key moves (from the view's height).
     page_rows: usize,
-    /// The view that last handled an event, to give the keyboard back to.
-    view: Option<u64>,
-    /// A scan of `.tasks/` is with the worker (see `scan`): when it was
-    /// posted, and `reloads` then.
-    scanning: Option<(u64, u64)>,
-    /// Something changed while it was: scan again when it's back.
-    rescan: bool,
-    /// Reloads done here (`reload_now`): a scan posted before the last one
-    /// is older than what's shown.
-    reloads: u64,
 }
 
-/// A scan not back after this many seconds is taken as lost (its worker
-/// was stopped, say) and posted again.
-const SCAN_LOST_SECS: u64 = 10;
+impl PaneUi {
+    fn shown(&self) -> Place {
+        let main = self.place.as_ref().map(|p| p.main.clone()).unwrap_or_default();
+        Place { checkout: main.clone(), main }
+    }
+
+    /// Issues in the list, in display order (grouped by status, then `sort`).
+    fn visible<'a>(&self, repo: &'a RepoData) -> Vec<&'a Issue> {
+        let q = self.filter.trim().to_lowercase();
+        let mut rows: Vec<&'a Issue> = repo
+            .issues
+            .iter()
+            .filter(|i| self.show_closed || !repo.status_of(i).closed())
+            .filter(|i| {
+                q.is_empty()
+                    || i.title.to_lowercase().contains(&q)
+                    || i.id.to_lowercase().contains(&q)
+                    || i.labels.iter().any(|l| l.to_lowercase().contains(&q))
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            repo.status_of(a).cmp(&repo.status_of(b)).then_with(|| self.sort.compare(a, b))
+        });
+        rows
+    }
+
+    /// The rows of a project list: "Follow workspace" (unless there's
+    /// nothing to follow and nothing picked), then the projects.
+    fn choices(&self) -> Vec<Choice> {
+        let follow = (self.pinned.is_some() || self.place.is_some()).then_some(Choice::Follow);
+        follow
+            .into_iter()
+            .chain(host::projects().into_iter().map(|p| Choice::Project(p.path, p.name)))
+            .collect()
+    }
+
+    /// The row of `choices` in effect now, if any.
+    fn current_choice(&self, choices: &[Choice]) -> Option<usize> {
+        choices.iter().position(|c| match c {
+            Choice::Follow => self.pinned.is_none(),
+            Choice::Project(path, _) => self.pinned.as_ref() == Some(path),
+        })
+    }
+
+    /// Highlight the project list's row in effect now (else the first).
+    fn reset_menu_ix(&mut self) {
+        let choices = self.choices();
+        self.menu_ix = self.current_choice(&choices).unwrap_or(0);
+    }
+
+    /// A project list is up and takes the keys: the menu, or the empty view's.
+    fn picking(&self, repo: Option<&RepoData>) -> bool {
+        let blocked = repo.is_some_and(|r| r.blocked.is_some());
+        let has_tracker = repo.is_some_and(|r| r.has_tracker);
+        !blocked && !self.editing && (self.project_menu || !has_tracker)
+    }
+
+    /// True if this pane has any persisted settings worth saving.
+    fn has_saved_state(&self) -> bool {
+        self.open.is_some()
+            || self.sort != Sort::default()
+            || self.pinned.is_some()
+            || self.show_closed
+    }
+}
+
+#[derive(Default)]
+struct Tasks {
+    /// Per-pane UI state keyed by layout slot.
+    panes: Panes<PaneUi>,
+    /// Shared per-repository data keyed by `place.main`.
+    repos: BTreeMap<String, RepoData>,
+    /// The active workspace's repository (for mentions even when no pane is open).
+    workspace_place: Option<Place>,
+    /// `.tasks` folders currently watched for changes.
+    watched: BTreeSet<String>,
+    /// Known panes (`slot_or_key -> reference`): those on screen and those kept
+    /// offscreen in another workspace, so coming back to a workspace doesn't
+    /// count as a new pane appearing. `None` until the first look, so views
+    /// there at launch don't take focus.
+    known_views: Option<BTreeMap<String, String>>,
+    /// An action that failed while the user was being asked for access:
+    /// `(pane_key, action)`, run again once they answer (`plugins-changed`).
+    retry: Option<(String, String)>,
+    /// What `DETAIL_KEYS` and `LIST_KEYS` are bound to now (read on first
+    /// render: `keys_for` is empty during `init`), and what we last asked for.
+    keys: Option<Vec<(&'static str, Vec<String>)>>,
+    view_keys: Vec<String>,
+    /// The view that last handled an event or rendered, used as fallback when
+    /// `host::focused_view()` isn't one of ours.
+    active_view: Option<u64>,
+    /// An issue id requested by `hal call tasks open <id>` when no pane was on
+    /// screen yet, consumed by the newly opened pane.
+    pending_open: Option<String>,
+    /// Legacy 3-line saved state (pre-slot), applied to the first pane created
+    /// if no per-slot state existed.
+    legacy_state: Option<PaneUi>,
+}
+
+fn filter_id(key: &str) -> String {
+    format!("{FILTER}:{key}")
+}
+
+fn comment_id(key: &str) -> String {
+    format!("{COMMENT}:{key}")
+}
+
+fn edit_title_id(key: &str) -> String {
+    format!("{EDIT_TITLE}:{key}")
+}
+
+fn edit_desc_id(key: &str) -> String {
+    format!("{EDIT_DESC}:{key}")
+}
+
+fn rows_id(key: &str) -> String {
+    format!("{ROWS}:{key}")
+}
+
+fn detail_id(key: &str) -> String {
+    format!("{DETAIL}:{key}")
+}
+
+fn sort_menu_id(key: &str) -> String {
+    format!("sort-menu:{key}")
+}
+
+fn project_menu_id(key: &str) -> String {
+    format!("project-menu:{key}")
+}
+
+fn main_place(main: &str) -> Place {
+    Place { checkout: main.to_owned(), main: main.to_owned() }
+}
 
 impl Tasks {
-    /// Show the picked project, else follow the workspace you're in
-    /// (`workspace_folder`). Reload if it changed.
-    fn sync_place(&mut self) {
-        let cwd = self.pinned.clone().or_else(workspace_folder);
-        let place = cwd.map(|cwd| store::locate(&cwd));
-        if place != self.place {
-            // The first time (after loading) keeps the issue a reload restored.
-            if self.place.is_some() {
-                self.open = None;
+    /// Ensure a `PaneUi` exists for `key`, seeding from legacy state if any.
+    fn ensure_pane(&mut self, view_id: u64) -> String {
+        self.panes.learn(view_id);
+        let key = self.panes.key(view_id);
+        if self.panes.by_key(&key).is_none() {
+            let legacy = self.legacy_state.take().unwrap_or_default();
+            self.panes.get_or_insert_with(view_id, || legacy);
+        }
+        key
+    }
+
+    /// Resolve a pane key from a timer/input suffix (migrating `view-<id>` if
+    /// that view has since learned its slot).
+    fn resolve_key(&self, raw: &str) -> String {
+        self.panes.resolve_key(raw)
+    }
+
+    /// Best on-screen pane key: focused view if ours, else `active_view` if
+    /// live, else the first live pane.
+    fn active_pane_key(&self) -> Option<String> {
+        let live = self.panes.live_keys();
+        if let Some(focused) = host::focused_view() {
+            let key = self.panes.key(focused);
+            if live.contains(&key) {
+                return Some(key);
             }
-            self.place = place;
-            self.editing = false;
-            self.selected = 0;
-            // Not the last project's issues while this one's are read.
-            self.issues.clear();
-            self.claims.clear();
-            self.errors.clear();
-            self.reload();
+        }
+        if let Some(view) = self.active_view {
+            let key = self.panes.key(view);
+            if live.contains(&key) {
+                return Some(key);
+            }
+        }
+        live.into_iter().next()
+    }
+
+    /// Pane key to use for `sync_keys`: focused view if ours, else `active_view`,
+    /// else any live pane.
+    fn focused_pane_key(&self) -> Option<String> {
+        if let Some(focused) = host::focused_view()
+            && self.panes.get(focused).is_some()
+        {
+            return Some(self.panes.key(focused));
+        }
+        if let Some(view) = self.active_view
+            && self.panes.get(view).is_some()
+        {
+            return Some(self.panes.key(view));
+        }
+        self.panes.live_keys().into_iter().next()
+    }
+
+    fn pane_repo(&self, key: &str) -> Option<&RepoData> {
+        let main = self.panes.by_key(key)?.place.as_ref()?.main.as_str();
+        self.repos.get(main)
+    }
+
+    /// Sync the workspace's repo (for `@task:` mentions) and every currently
+    /// on-screen pane's `place` (off-screen panes keep their own workspace's
+    /// place and open issue untouched).
+    fn sync_places(&mut self) {
+        let ws = workspace_folder().map(|cwd| store::locate(&cwd));
+        let ws_changed = ws != self.workspace_place;
+        self.workspace_place = ws.clone();
+        if let Some(place) = &ws
+            && (ws_changed || !self.repos.contains_key(&place.main))
+        {
+            let main = place.main.clone();
+            self.repos.entry(main.clone()).or_default();
+            self.reload_repo(&main);
+        }
+        let live: Vec<String> = self.panes.live_keys().into_iter().collect();
+        for key in live {
+            self.sync_pane_place(&key);
+        }
+        self.prune_repos();
+        self.sync_watches();
+        self.offer_mentions();
+    }
+
+    /// Update one pane's `place` from its `pinned` project or the workspace's
+    /// folder, loading its repo if needed.
+    fn sync_pane_place(&mut self, key: &str) {
+        let Some(pane) = self.panes.by_key_mut(key) else { return };
+        let cwd = pane.pinned.clone().or_else(workspace_folder);
+        let place = cwd.map(|cwd| store::locate(&cwd));
+        if place != pane.place {
+            // The first time (after loading) keeps the issue a reload restored.
+            if pane.place.is_some() {
+                pane.open = None;
+            }
+            pane.place = place.clone();
+            pane.editing = false;
+            pane.selected = 0;
+        }
+        if let Some(place) = place {
+            let main = place.main;
+            let fresh = !self.repos.contains_key(&main);
+            self.repos.entry(main.clone()).or_default();
+            if fresh {
+                self.reload_repo(&main);
+            }
+        }
+        self.sync_watches();
+        self.offer_mentions();
+    }
+
+    /// Drop cached repos no longer referenced by the workspace or any kept pane.
+    fn prune_repos(&mut self) {
+        let mut keep: BTreeSet<String> = BTreeSet::new();
+        if let Some(place) = &self.workspace_place {
+            keep.insert(place.main.clone());
+        }
+        for pane in self.panes.values() {
+            if let Some(place) = &pane.place {
+                keep.insert(place.main.clone());
+            }
+        }
+        self.repos.retain(|main, _| keep.contains(main));
+    }
+
+    /// Watch `.tasks/` for the workspace and every kept pane's repo.
+    fn sync_watches(&mut self) {
+        let mut want: BTreeSet<String> = BTreeSet::new();
+        if let Some(place) = &self.workspace_place {
+            want.insert(main_place(&place.main).tasks());
+        }
+        for pane in self.panes.values() {
+            if let Some(place) = &pane.place {
+                want.insert(main_place(&place.main).tasks());
+            }
+        }
+        if want != self.watched {
+            for path in self.watched.difference(&want) {
+                let _ = host::watch(path, false);
+            }
+            // Watch the checkout's .tasks even before it exists: `init` makes it.
+            for path in want.difference(&self.watched) {
+                let _ = host::watch(path, true);
+            }
+            self.watched = want;
         }
     }
 
-    /// Read the issues again, in the worker when we may read files (it
-    /// lists `.tasks/` and reads what changed, off the main thread; see
+    /// Read one repository's issues again, in the worker when we may read files
+    /// (it lists `.tasks/` and reads what changed, off the main thread; see
     /// `scan`), else here.
-    fn reload(&mut self) {
-        if self.place.is_some() && host::capability("read-files") == CapabilityState::Allowed {
+    fn reload_repo(&mut self, main: &str) {
+        if main.is_empty() {
+            return;
+        }
+        let tasks_dir = main_place(main).tasks();
+        if host::capability("read-files") == CapabilityState::Allowed {
             let now = host::now();
-            if let Some((posted, _)) = self.scanning
+            let repo = self.repos.entry(main.to_owned()).or_default();
+            if let Some((posted, _)) = repo.scanning
                 && now.saturating_sub(posted) < SCAN_LOST_SECS
             {
-                self.rescan = true;
+                repo.rescan = true;
                 return;
             }
-            if worker::post(scan::WORKER, &scan::request(&self.shown().tasks())).is_ok() {
-                self.scanning = Some((now, self.reloads));
+            if worker::post(scan::WORKER, &scan::request(&tasks_dir)).is_ok() {
+                repo.scanning = Some((now, repo.reloads));
                 // Its worker may be stopped (the plugin turned off) with no
                 // answer: then this posts again.
                 host::set_timer(
@@ -183,115 +451,160 @@ impl Tasks {
                 return;
             }
         }
-        self.reload_now();
+        self.reload_repo_now(main);
     }
 
-    /// The worker's scan is back: show what it found.
+    /// Reload all currently tracked repositories (via worker when allowed).
+    fn reload_all_repos(&mut self) {
+        let mains: Vec<String> = self.repos.keys().cloned().collect();
+        for main in mains {
+            self.reload_repo(&main);
+        }
+    }
+
+    /// The worker's scan is back: show what it found in its repository.
     fn scanned(&mut self, message: &str) {
-        let Some((_, reloads)) = self.scanning.take() else { return };
-        let shown = self.shown();
-        match scan::Scan::parse(message) {
-            // Another project is shown now (the next scan is for it).
-            Some(scan) if scan.dir != shown.tasks() => self.rescan = true,
-            // Read here since it was posted (the user changed an issue):
-            // what's shown is newer.
-            Some(_) if reloads != self.reloads => {}
-            Some(scan) => {
-                self.blocked = None;
-                self.has_tracker = scan.error.is_none();
-                let (issues, errors) = scan.load();
-                self.loaded(shown, issues, errors);
+        let Some(scan) = scan::Scan::parse(message) else {
+            host::log("[tasks] the scan worker's answer made no sense");
+            let mains: Vec<String> = self
+                .repos
+                .iter()
+                .filter(|(_, r)| r.scanning.is_some())
+                .map(|(m, _)| m.clone())
+                .collect();
+            for main in mains {
+                if let Some(repo) = self.repos.get_mut(&main) {
+                    repo.scanning = None;
+                    repo.rescan = false;
+                }
+                self.reload_repo_now(&main);
             }
-            None => {
-                host::log("[tasks] the scan worker's answer made no sense");
-                self.reload_now();
-            }
-        }
-        if std::mem::take(&mut self.rescan) {
-            self.reload();
-        }
-    }
-
-    /// Read the issues again, here and now.
-    fn reload_now(&mut self) {
-        self.reloads += 1;
-        let Some(place) = self.place.clone() else {
-            self.issues.clear();
-            self.has_tracker = false;
-            self.offer_mentions();
             return;
         };
-        // The main checkout: worktrees' changes show once merged.
-        let shown = Place { checkout: place.main.clone(), main: place.main.clone() };
+        let Some(main) =
+            self.repos.keys().find(|main| main_place(main).tasks() == scan.dir).cloned()
+        else {
+            return;
+        };
+        let Some(repo) = self.repos.get_mut(&main) else { return };
+        let Some((_, reloads)) = repo.scanning.take() else { return };
+        let rescan = std::mem::take(&mut repo.rescan);
+        if reloads == repo.reloads {
+            repo.blocked = None;
+            repo.has_tracker = scan.error.is_none();
+            let (issues, errors) = scan.load();
+            self.loaded(&main, issues, errors);
+        }
+        if rescan {
+            self.reload_repo(&main);
+        }
+    }
+
+    /// Read one repository's issues again, here and now.
+    fn reload_repo_now(&mut self, main: &str) {
+        if main.is_empty() {
+            return;
+        }
+        let shown = main_place(main);
+        let repo = self.repos.entry(main.to_owned()).or_default();
+        repo.reloads += 1;
         // Also how we learn that file access isn't allowed (yet).
         match host::read_folder(&shown.tasks()) {
             Err(err) if host::capability("read-files") != CapabilityState::Allowed => {
-                self.blocked = Some(err);
-                self.issues.clear();
+                repo.blocked = Some(err);
+                repo.issues.clear();
                 self.offer_mentions();
                 return;
             }
             result => {
-                self.blocked = None;
-                self.has_tracker = result.is_ok();
+                repo.blocked = None;
+                repo.has_tracker = result.is_ok();
             }
         }
         let (issues, errors) = store::load_all(&shown.tasks());
-        self.loaded(shown, issues, errors);
+        self.loaded(main, issues, errors);
     }
 
-    /// Show the issues read from `shown`.
-    fn loaded(&mut self, shown: Place, issues: Vec<Issue>, errors: Vec<String>) {
-        // Keep the same issue selected, wherever it moved to.
-        let selected = self.visible().get(self.selected).map(|i| i.id.clone());
-        self.issues = issues;
-        if let Some(ix) = selected.and_then(|id| self.visible().iter().position(|i| i.id == id)) {
-            self.selected = ix;
+    /// Store the issues read from `main` and keep each pane's selection on the
+    /// same issue, wherever it moved to.
+    fn loaded(&mut self, main: &str, issues: Vec<Issue>, errors: Vec<String>) {
+        // Remember which issue each pane viewing `main` had selected.
+        let selected_ids: Vec<(String, String)> = {
+            let Some(repo) = self.repos.get(main) else { return };
+            self.panes
+                .iter_slots()
+                .filter(|(_, p)| p.place.as_ref().is_some_and(|pl| pl.main == main))
+                .filter_map(|(slot, p)| {
+                    let id = p.visible(repo).get(p.selected)?.id.clone();
+                    Some((slot.to_owned(), id))
+                })
+                .collect()
+        };
+        let shown = main_place(main);
+        let claims = store::load_claims(&shown);
+        if let Some(repo) = self.repos.get_mut(main) {
+            repo.issues = issues;
+            repo.errors = errors;
+            repo.claims = claims;
         }
-        self.errors = errors;
-        self.claims = store::load_claims(&shown);
-        let want = vec![shown.tasks()];
-        if want != self.watched {
-            for path in &self.watched {
-                let _ = host::watch(path, false);
+        if let Some(repo) = self.repos.get(main) {
+            for (slot, id) in selected_ids {
+                if let Some(pane) = self.panes.by_slot_mut(&slot)
+                    && let Some(ix) = pane.visible(repo).iter().position(|i| i.id == id)
+                {
+                    pane.selected = ix;
+                }
             }
-            // Watch the checkout's .tasks even before it exists: `init` makes it.
-            for path in &want {
-                let _ = host::watch(path, true);
-            }
-            self.watched = want;
         }
+        self.sync_watches();
         self.offer_mentions();
     }
 
-    /// Offer the issues to `@`-mention in the composer, in threads working in
-    /// the shown repository: open ones first (by priority), then closed ones,
-    /// most recently updated first. A mention sends Claude the issue.
+    /// Offer the active repository's issues to `@`-mention in the composer:
+    /// open ones first (by priority), then closed ones, most recently updated
+    /// first. A mention sends Claude the issue.
     fn offer_mentions(&self) {
-        let mut issues: Vec<(&Issue, Status)> =
-            self.issues.iter().map(|i| (i, self.status_of(i))).collect();
-        issues.sort_by_key(|(i, status)| {
-            (status.closed(), store::priority_rank(i.priority), std::cmp::Reverse(i.updated))
-        });
-        let items = issues
-            .into_iter()
-            .map(|(issue, status)| Mentionable {
-                token: issue.id.clone(),
-                title: issue.title.clone(),
-                detail: format!(
-                    "{} · {} · {}",
-                    issue.id,
-                    status.title(),
-                    store::priority_title(issue.priority)
-                ),
-                label: chip_label(issue),
-                icon: status_icon(status).into(),
-                context: mention_context(issue, status),
+        let onscreen_place =
+            self.active_pane_key().and_then(|k| self.panes.by_key(&k)?.place.as_ref());
+        let place = self
+            .workspace_place
+            .as_ref()
+            .filter(|p| self.repos.get(&p.main).is_some_and(|r| r.has_tracker))
+            .or(onscreen_place)
+            .or(self.workspace_place.as_ref());
+        let items = place
+            .and_then(|p| self.repos.get(&p.main))
+            .map(|repo| {
+                let mut issues: Vec<(&Issue, Status)> =
+                    repo.issues.iter().map(|i| (i, repo.status_of(i))).collect();
+                issues.sort_by_key(|(i, status)| {
+                    (
+                        status.closed(),
+                        store::priority_rank(i.priority),
+                        std::cmp::Reverse(i.updated),
+                    )
+                });
+                issues
+                    .into_iter()
+                    .map(|(issue, status)| Mentionable {
+                        token: issue.id.clone(),
+                        title: issue.title.clone(),
+                        detail: format!(
+                            "{} · {} · {}",
+                            issue.id,
+                            status.title(),
+                            store::priority_title(issue.priority)
+                        ),
+                        label: chip_label(issue),
+                        icon: status_icon(status).into(),
+                        context: mention_context(issue, status),
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
         // The checkout shown, and the one the active thread is in.
         let mut folders: Vec<String> =
-            self.place.iter().flat_map(|p| [p.main.clone(), p.checkout.clone()]).collect();
+            place.iter().flat_map(|p| [p.main.clone(), p.checkout.clone()]).collect();
         folders.dedup();
         host::set_mentionables(&MentionSource {
             plugin: String::new(),
@@ -300,131 +613,144 @@ impl Tasks {
             icon: "check".into(),
             folders,
             open_method: "open".into(),
-            items: if self.place.is_some() { items } else { Vec::new() },
+            items,
         });
     }
 
-    /// Focus the filter when a new Tasks panel appears (opened, or a layout
-    /// preset made one), not when it was already there, came with the
-    /// launch, or comes back on screen with its workspace: switching
-    /// workspaces, the layout gives the keyboard back to the pane that had
-    /// it, and that may not be this one.
-    fn note_views(&mut self) {
-        let now: BTreeMap<u64, String> = host::views()
-            .into_iter()
-            .filter(|v| v.plugin == ID)
-            .map(|v| (v.id, v.reference))
+    /// Sync mounted views with `Panes`, clear transient UI on panes that went
+    /// off-screen, and focus the filter when a brand-new Tasks pane appears
+    /// (not when it came with launch or returned with its workspace).
+    fn views_changed(&mut self) {
+        let views = host::views();
+        let _ = self.panes.sync_views(&views, ID);
+        let live = self.panes.live_keys();
+        // Reset filter sync & transient popups for panes currently off-screen so
+        // returning to their workspace restores filter text cleanly without
+        // leaving a stale menu open.
+        let offscreen_slots: Vec<String> = self
+            .panes
+            .iter_slots()
+            .map(|(s, _)| s.to_owned())
+            .filter(|s| !live.contains(s))
             .collect();
-        let appeared =
-            self.views.as_ref().is_some_and(|before| now.keys().any(|v| !before.contains_key(v)));
-        let mut known = self.views.take().unwrap_or_default();
+        for slot in offscreen_slots {
+            if let Some(pane) = self.panes.by_slot_mut(&slot) {
+                pane.filter_synced = None;
+                pane.project_menu = false;
+                pane.sort_menu = false;
+            }
+        }
+        let now: BTreeMap<String, String> = views
+            .iter()
+            .filter(|v| v.plugin == ID)
+            .map(|v| (self.panes.key(v.id), v.reference.clone()))
+            .collect();
+        let appeared: Vec<String> = match &self.known_views {
+            Some(before) => now.keys().filter(|k| !before.contains_key(*k)).cloned().collect(),
+            None => Vec::new(),
+        };
+        let mut known = self.known_views.take().unwrap_or_default();
         let offscreen = host::offscreen();
         known.retain(|_, reference| offscreen.contains(reference));
         known.extend(now);
-        self.views = Some(known);
-        if appeared && self.open.is_none() {
-            focus_filter_soon();
+        self.known_views = Some(known);
+
+        // Apply any queued `open <id>` to the newly appeared pane.
+        if let Some(first) = appeared.first()
+            && let Some(id) = self.pending_open.take()
+        {
+            if let Some(view) = self.panes.view_for_key(first) {
+                self.ensure_pane(view);
+            }
+            self.sync_pane_place(first);
+            self.open_issue(first, id);
+        } else {
+            for key in &appeared {
+                let open_is_none = self.panes.by_key(key).is_none_or(|p| p.open.is_none());
+                if open_is_none {
+                    focus_filter_soon(key);
+                }
+            }
+        }
+
+        self.sync_places();
+        self.sync_keys();
+    }
+
+    /// After the user changed an issue: read its repo again now, so what they
+    /// did shows at once (a new issue opens, say).
+    fn act(&mut self, key: &str, result: Result<(), String>) {
+        let main = self.panes.by_key(key).and_then(|p| p.place.as_ref().map(|pl| pl.main.clone()));
+        if let Some(pane) = self.panes.by_key_mut(key) {
+            pane.notice = result.err();
+        }
+        if let Some(main) = main {
+            self.reload_repo_now(&main);
         }
     }
 
-    fn shown(&self) -> Place {
-        let main = self.place.as_ref().map(|p| p.main.clone()).unwrap_or_default();
-        Place { checkout: main.clone(), main }
-    }
-
-    fn status_of(&self, issue: &Issue) -> Status {
-        cli::shown_status(issue, self.claims.get(&issue.id))
-    }
-
-    /// Issues in the list, in display order (grouped by status, then `sort`).
-    fn visible(&self) -> Vec<&Issue> {
-        let q = self.filter.trim().to_lowercase();
-        let mut rows: Vec<&Issue> = self
-            .issues
-            .iter()
-            .filter(|i| self.show_closed || !self.status_of(i).closed())
-            .filter(|i| {
-                q.is_empty()
-                    || i.title.to_lowercase().contains(&q)
-                    || i.id.to_lowercase().contains(&q)
-                    || i.labels.iter().any(|l| l.to_lowercase().contains(&q))
-            })
-            .collect();
-        rows.sort_by(|a, b| {
-            self.status_of(a).cmp(&self.status_of(b)).then_with(|| self.sort.compare(a, b))
-        });
-        rows
-    }
-
-    fn issue(&self, id: &str) -> Option<&Issue> {
-        self.issues.iter().find(|i| i.id == id)
-    }
-
-    /// After the user changed an issue: read them again now, so what they
-    /// did shows at once (a new issue opens, say).
-    fn act(&mut self, result: Result<(), String>) {
-        self.notice = result.err();
-        self.reload_now();
-    }
-
-    fn create(&mut self) {
-        let title = self.filter.trim().to_owned();
+    fn create(&mut self, key: &str) {
+        let Some(pane) = self.panes.by_key_mut(key) else { return };
+        let title = pane.filter.trim().to_owned();
         if title.is_empty() {
-            self.notice = Some("Type a title in the box, then ⌘⏎ to create it.".into());
-            host::focus_input(FILTER);
+            pane.notice = Some("Type a title in the box, then ⌘⏎ to create it.".into());
+            host::focus_input(&filter_id(key));
             return;
         }
-        let dir = self.shown().tasks();
+        let dir = pane.shown().tasks();
         let issue = Issue::new(store::new_id(&dir), title);
         let id = issue.id.clone();
         let result = store::save(&dir, &issue);
         if result.is_ok() {
-            self.filter.clear();
-            host::set_input_text(FILTER, "");
-            self.open = Some(id);
+            pane.filter.clear();
+            pane.filter_synced = Some((key.to_owned(), String::new()));
+            host::set_input_text(&filter_id(key), "");
+            pane.open = Some(id);
         }
-        self.act(result);
+        self.act(key, result);
     }
 
-    fn update(&mut self, id: &str, f: impl FnOnce(&mut Issue)) {
-        let dir = self.shown().tasks();
+    fn update(&mut self, key: &str, id: &str, f: impl FnOnce(&mut Issue)) {
+        let Some(shown) = self.panes.by_key(key).map(PaneUi::shown) else { return };
+        let dir = shown.tasks();
         let result = store::load(&dir, id).and_then(|mut issue| {
             f(&mut issue);
             issue.updated = host::now();
             store::save(&dir, &issue)?;
             if issue.status.closed() {
-                cli::unclaim(&self.shown(), id)?;
+                cli::unclaim(&shown, id)?;
             }
             Ok(())
         });
-        self.act(result);
+        self.act(key, result);
     }
 
-    fn post_comment(&mut self, id: &str, screenshot: bool) {
-        let text = self.comment.trim().to_owned();
+    fn post_comment(&mut self, key: &str, id: &str, screenshot: bool) {
+        let Some(pane) = self.panes.by_key_mut(key) else { return };
+        let text = pane.comment.trim().to_owned();
         if text.is_empty() && !screenshot {
             return;
         }
-        let place = self.shown();
+        let place = pane.shown();
         let (by, thread) = who::sign(&place, None);
         let files = match cli::attach(&place, &place.checkout, id, screenshot, &[]) {
             Ok(files) => files,
             Err(err) => {
-                self.notice = Some(err);
+                pane.notice = Some(err);
                 return;
             }
         };
-        self.comment.clear();
-        host::set_input_text(COMMENT, "");
-        self.update(id, |issue| {
+        pane.comment.clear();
+        host::set_input_text(&comment_id(key), "");
+        self.update(key, id, |issue| {
             issue.comments.push(Comment { at: host::now(), by, thread, text, files })
         });
     }
 
     /// Start a thread on the issue, claimed for it, and show it.
-    fn start(&mut self, id: &str) {
-        let Some(issue) = self.issue(id).cloned() else { return };
-        let place = self.shown();
+    fn start(&mut self, key: &str, id: &str) {
+        let Some(issue) = self.pane_repo(key).and_then(|r| r.issue(id)).cloned() else { return };
+        let Some(place) = self.panes.by_key(key).map(PaneUi::shown) else { return };
         let prompt = format!(
             "Work on task {}: {}. Start with `hal call tasks show {}` (the halicarnassus:tasks skill \
              explains the tracker), and finish with `hal call tasks done`.",
@@ -436,26 +762,39 @@ impl Tasks {
         };
         let thread = match host::start_thread_with(&place.main, &prompt, &options) {
             Ok(thread) => thread,
-            Err(err) => return self.act(Err(err)),
+            Err(err) => return self.act(key, Err(err)),
         };
         let mut issue = issue;
         let result = cli::claim(&place, &mut issue, &thread);
         host::open(&Ref::thread(thread).to_string(), Placement::Auto);
-        self.act(result);
+        self.act(key, result);
     }
 
     // ---- Rendering --------------------------------------------------------------------
 
-    fn list_view(&mut self) -> El {
-        let count = self.visible().len();
-        self.selected = self.selected.min(count.saturating_sub(1));
-        let rows = self.visible();
-        let mut body = div().id(ROWS).flex_col().scroll_y().flex_1().min_h_0().pb(8.);
+    fn list_view(&mut self, key: &str) -> El {
+        let main = self
+            .panes
+            .by_key(key)
+            .and_then(|p| p.place.as_ref().map(|pl| pl.main.clone()))
+            .unwrap_or_default();
+        let count = self
+            .panes
+            .by_key(key)
+            .zip(self.repos.get(&main))
+            .map_or(0, |(pane, repo)| pane.visible(repo).len());
+        if let Some(pane) = self.panes.by_key_mut(key) {
+            pane.selected = pane.selected.min(count.saturating_sub(1));
+        }
+        let Some(pane) = self.panes.by_key(key) else { return div() };
+        let Some(repo) = self.repos.get(&main) else { return div() };
+        let rows = pane.visible(repo);
+        let mut body = div().id(rows_id(key)).flex_col().scroll_y().flex_1().min_h_0().pb(8.);
         let mut last: Option<Status> = None;
         for (ix, issue) in rows.iter().enumerate() {
-            let status = self.status_of(issue);
+            let status = repo.status_of(issue);
             if last != Some(status) {
-                let count = rows.iter().filter(|i| self.status_of(i) == status).count();
+                let count = rows.iter().filter(|i| repo.status_of(i) == status).count();
                 body = body.child(
                     div()
                         .flex_row()
@@ -470,20 +809,25 @@ impl Tasks {
                 );
                 last = Some(status);
             }
-            body = body.child(self.row(issue, ix == self.selected));
+            body = body.child(row_el(repo, issue, ix == pane.selected));
         }
         if rows.is_empty() {
-            let hint = if self.issues.is_empty() {
+            let hint = if repo.issues.is_empty() {
                 "No issues yet. Type a title above and press ⌘⏎."
             } else {
                 "Nothing matches."
             };
             body = body.child(text(hint).text_sm().text_color("text-faint").p(16.));
         }
-        div().flex_col().size_full().child(self.toolbar()).child(body).child(self.footer())
+        div()
+            .flex_col()
+            .size_full()
+            .child(self.toolbar(key, pane))
+            .child(body)
+            .child(self.footer(pane, repo))
     }
 
-    fn toolbar(&self) -> El {
+    fn toolbar(&self, key: &str, pane: &PaneUi) -> El {
         div()
             .flex_row()
             .items_center()
@@ -493,7 +837,7 @@ impl Tasks {
             .border_color("border")
             .child(
                 div().flex_1().min_w_0().child(
-                    text_input(FILTER, "Filter, or type a title and ⌘⏎ to create")
+                    text_input(filter_id(key), "Filter, or type a title and ⌘⏎ to create")
                         .intercept(&[
                             "up",
                             "down",
@@ -506,12 +850,12 @@ impl Tasks {
                         .max_lines(1),
                 ),
             )
-            .child(self.project_control())
-            .child(self.sort_control())
+            .child(self.project_control(key, pane))
+            .child(self.sort_control(key, pane))
             .child(icon_button("plus").tooltip("New issue (⌘⏎)").on_click("create"))
             .child(
-                icon_button(if self.show_closed { "archive" } else { "unarchive" })
-                    .tooltip(if self.show_closed {
+                icon_button(if pane.show_closed { "archive" } else { "unarchive" })
+                    .tooltip(if pane.show_closed {
                         "Hide done and canceled"
                     } else {
                         "Show done and canceled"
@@ -521,7 +865,7 @@ impl Tasks {
     }
 
     /// "Priority ▾": what the list is sorted by, opening a menu to change it.
-    fn sort_control(&self) -> El {
+    fn sort_control(&self, key: &str, pane: &PaneUi) -> El {
         let trigger = div()
             .flex_row()
             .items_center()
@@ -533,16 +877,16 @@ impl Tasks {
             .text_color("text-muted")
             .cursor_pointer()
             .hover(|h| h.bg("surface-hover").text_color("text"))
-            .when(self.sort_menu, |d| d.bg("surface-hover"))
+            .when(pane.sort_menu, |d| d.bg("surface-hover"))
             .tooltip("Sort within each status")
             .on_click("sort-menu")
-            .child(text(self.sort.title()).text_xs().flex_none())
+            .child(text(pane.sort.title()).text_xs().flex_none())
             .child(text("▾").text_xs().text_color("text-faint"));
         let mut out = div().relative().flex_none().child(trigger);
-        if self.sort_menu {
+        if pane.sort_menu {
             let mut menu = overlay(OverlayAnchor::BelowRight)
                 .on_click_outside("sort-close")
-                .id("sort-menu")
+                .id(sort_menu_id(key))
                 .mt(4.)
                 .w(180.)
                 .flex_col()
@@ -554,7 +898,7 @@ impl Tasks {
                 .shadow()
                 .child(text("Sort by").text_xs().text_color("text-faint").px(8.).py(4.));
             for sort in Sort::ALL {
-                let on = sort == self.sort;
+                let on = sort == pane.sort;
                 menu = menu.child(
                     div()
                         .flex_row()
@@ -586,11 +930,11 @@ impl Tasks {
     }
 
     /// "📁 halicarnassus ▾": the project shown, opening a menu to pick another.
-    fn project_control(&self) -> El {
+    fn project_control(&self, key: &str, pane: &PaneUi) -> El {
         let name =
-            self.place.as_ref().map_or_else(|| "No project".to_owned(), |p| project_name(&p.main));
+            pane.place.as_ref().map_or_else(|| "No project".to_owned(), |p| project_name(&p.main));
         // An accent folder says it's pinned: it won't follow the workspace.
-        let (tooltip, folder_color) = if self.pinned.is_some() {
+        let (tooltip, folder_color) = if pane.pinned.is_some() {
             ("The project picked (it stays when you switch workspaces)", "accent")
         } else {
             ("The workspace's project", "text-faint")
@@ -608,17 +952,17 @@ impl Tasks {
             .text_color("text-muted")
             .cursor_pointer()
             .hover(|h| h.bg("surface-hover").text_color("text"))
-            .when(self.project_menu, |d| d.bg("surface-hover"))
+            .when(pane.project_menu, |d| d.bg("surface-hover"))
             .tooltip(tooltip)
             .on_click("project-menu")
             .child(icon("folder").size(12.).flex_none().text_color(folder_color))
             .child(text(name).text_xs().truncate())
             .child(text("▾").text_xs().text_color("text-faint").flex_none());
         let mut out = div().relative().flex_none().min_w_0().child(trigger);
-        if self.project_menu {
+        if pane.project_menu {
             let menu = overlay(OverlayAnchor::BelowRight)
                 .on_click_outside("project-close")
-                .id("project-menu")
+                .id(project_menu_id(key))
                 .mt(4.)
                 .w(240.)
                 .flex_col()
@@ -629,178 +973,49 @@ impl Tasks {
                 .border_color("border-strong")
                 .shadow()
                 .child(text("Show the tasks of").text_xs().text_color("text-faint").px(8.).py(4.));
-            out = out.child(self.choice_rows().into_iter().fold(menu, El::child));
+            out = out.child(choice_rows(pane).into_iter().fold(menu, El::child));
         }
         out
     }
 
-    /// The rows of a project list: "Follow workspace" (unless there's
-    /// nothing to follow and nothing picked), then the projects.
-    fn choices(&self) -> Vec<Choice> {
-        let follow = (self.pinned.is_some() || self.place.is_some()).then_some(Choice::Follow);
-        follow
-            .into_iter()
-            .chain(host::projects().into_iter().map(|p| Choice::Project(p.path, p.name)))
-            .collect()
-    }
-
-    /// The row of `choices` in effect now, if any.
-    fn current_choice(&self, choices: &[Choice]) -> Option<usize> {
-        choices.iter().position(|c| match c {
-            Choice::Follow => self.pinned.is_none(),
-            Choice::Project(path, _) => self.pinned.as_ref() == Some(path),
-        })
-    }
-
-    /// A project list's rows, ✓ on the one in effect, the highlighted one
-    /// (`menu_ix`) shaded.
-    fn choice_rows(&self) -> Vec<El> {
-        let choices = self.choices();
-        let current = self.current_choice(&choices);
-        let highlighted = self.menu_ix.min(choices.len().saturating_sub(1));
-        choices
-            .iter()
-            .enumerate()
-            .map(|(ix, choice)| {
-                let on = current == Some(ix);
-                let (label, detail) = match choice {
-                    Choice::Follow => (
-                        "Follow workspace".to_owned(),
-                        workspace_folder()
-                            .map_or_else(|| "nothing here".to_owned(), |f| project_name(&f)),
-                    ),
-                    Choice::Project(path, name) => (name.clone(), path.clone()),
-                };
-                let follow = matches!(choice, Choice::Follow);
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(6.)
-                    .px(8.)
-                    .py(5.)
-                    .rounded(6.)
-                    .cursor_pointer()
-                    .hover(|h| h.bg("surface-hover"))
-                    .when(ix == highlighted, |d| d.bg("selection"))
-                    .tooltip(detail.clone())
-                    .on_click(choice.action())
-                    .child(
-                        text(if on { "✓" } else { "" })
-                            .text_xs()
-                            .text_color("accent")
-                            .w(12.)
-                            .flex_none(),
-                    )
-                    .child(text(label).text_sm().flex_none().text_color(if on {
-                        "text"
-                    } else {
-                        "text-muted"
-                    }))
-                    .when(follow, |d| {
-                        d.child(text(detail).text_xs().text_color("text-faint").truncate())
-                    })
-            })
-            .collect()
-    }
-
-    /// A project list is up and takes the keys: the menu, or the empty view's.
-    fn picking(&self) -> bool {
-        self.blocked.is_none() && !self.editing && (self.project_menu || !self.has_tracker)
-    }
-
     /// One of `MENU_KEYS`, in a project list.
-    fn menu_key(&mut self, key: &str) {
-        let choices = self.choices();
+    fn menu_key(&mut self, key: &str, stroke: &str) {
+        let Some(pane) = self.panes.by_key_mut(key) else { return };
+        let choices = pane.choices();
         let last = choices.len().saturating_sub(1);
-        match key {
-            "up" | "k" => self.menu_ix = self.menu_ix.min(last).saturating_sub(1),
-            "down" | "j" => self.menu_ix = (self.menu_ix + 1).min(last),
+        match stroke {
+            "up" | "k" => pane.menu_ix = pane.menu_ix.min(last).saturating_sub(1),
+            "down" | "j" => pane.menu_ix = (pane.menu_ix + 1).min(last),
             "enter" => {
-                if let Some(choice) = choices.get(self.menu_ix) {
-                    self.action(&choice.action());
+                if let Some(action) = choices.get(pane.menu_ix).map(Choice::action) {
+                    self.action(key, &action);
                 }
             }
-            "escape" if self.project_menu => self.project_menu = false,
+            "escape" if pane.project_menu => pane.project_menu = false,
             _ => {}
         }
     }
 
-    /// Highlight the project list's row in effect now (else the first).
-    fn reset_menu_ix(&mut self) {
-        let choices = self.choices();
-        self.menu_ix = self.current_choice(&choices).unwrap_or(0);
+    /// Show project `path`'s tasks in this pane, or (`None`) the workspace's.
+    fn pin(&mut self, key: &str, path: Option<String>) {
+        if let Some(pane) = self.panes.by_key_mut(key) {
+            pane.pinned = path;
+            pane.project_menu = false;
+            pane.notice = None;
+        }
+        self.sync_pane_place(key);
+        if let Some(pane) = self.panes.by_key_mut(key) {
+            pane.reset_menu_ix();
+        }
     }
 
-    /// Show project `path`'s tasks from now on, or (`None`) the workspace's.
-    fn pin(&mut self, path: Option<String>) {
-        self.pinned = path;
-        self.project_menu = false;
-        self.notice = None;
-        self.sync_place();
-        self.reset_menu_ix();
-    }
-
-    fn row(&self, issue: &Issue, selected: bool) -> El {
-        let mut row = div()
-            .flex_row()
-            .items_center()
-            .gap(8.)
-            .px(12.)
-            .py(5.)
-            .mx(4.)
-            .rounded(6.)
-            .cursor_pointer()
-            .on_click(format!("open:{}", issue.id))
-            .hover(|h| h.bg("surface-hover"))
-            .child(priority_icon(issue.priority))
-            .child(text(issue.id.clone()).text_xs().mono().text_color("text-faint").flex_none())
-            .child(text(issue.title.clone()).text_sm().truncate().flex_1().min_w_0());
-        if issue.size != 0 {
-            row = row.child(size_badge(issue.size));
-        }
-        for label in issue.labels.iter().take(2) {
-            row = row.child(chip(label));
-        }
-        let waiting = deps::open_blockers(issue, &self.issues);
-        if !waiting.is_empty() && !issue.status.closed() {
-            row = row.child(
-                text("blocked")
-                    .text_xs()
-                    .text_color("warning")
-                    .flex_none()
-                    .tooltip(format!("Blocked by {}", waiting.join(", "))),
-            );
-        }
-        if let Some(claim) = self.claims.get(&issue.id).filter(|_| !issue.status.closed()) {
-            let (color, tip) = if claim.finished {
-                ("success", "Done on its branch: shows as done once merged")
-            } else {
-                ("accent", "Claimed by a thread")
-            };
-            row = row.child(icon("bot").text_color(color).tooltip(tip));
-        }
-        if !issue.comments.is_empty() {
-            row = row.child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(2.)
-                    .child(icon("message").text_color("text-faint"))
-                    .child(
-                        text(issue.comments.len().to_string()).text_xs().text_color("text-faint"),
-                    ),
-            );
-        }
-        row.when(selected, |r| r.bg("selection"))
-    }
-
-    fn footer(&self) -> El {
-        let place = self.place.as_ref();
+    fn footer(&self, pane: &PaneUi, repo: &RepoData) -> El {
+        let place = pane.place.as_ref();
         let mut out = div().flex_col().gap(4.).px(12.).py(6.).border_t(1.).border_color("border");
-        if let Some(notice) = &self.notice {
+        if let Some(notice) = &pane.notice {
             out = out.child(text(notice.clone()).text_xs().text_color("danger"));
         }
-        for e in &self.errors {
+        for e in &repo.errors {
             out = out.child(text(e.clone()).text_xs().text_color("warning"));
         }
         let mut line = div().flex_row().items_center().gap(6.);
@@ -836,8 +1051,10 @@ impl Tasks {
         text(hints.join(" · ")).text_xs().text_color("text-faint").truncate()
     }
 
-    fn detail_view(&self, id: &str) -> El {
-        let Some(issue) = self.issue(id) else {
+    fn detail_view(&self, key: &str, id: &str) -> El {
+        let Some(pane) = self.panes.by_key(key) else { return div() };
+        let Some(repo) = self.pane_repo(key) else { return div() };
+        let Some(issue) = repo.issue(id) else {
             return div()
                 .p(16.)
                 .flex_col()
@@ -845,8 +1062,8 @@ impl Tasks {
                 .child(text(format!("{id} is gone (deleted, or not on this branch).")).text_sm())
                 .child(button("Back").on_click("back"));
         };
-        let status = self.status_of(issue);
-        let tasks_dir = self.shown().tasks();
+        let status = repo.status_of(issue);
+        let tasks_dir = pane.shown().tasks();
         let header = div()
             .flex_row()
             .items_center()
@@ -867,15 +1084,15 @@ impl Tasks {
         // Everything above the comment box, which is `DETAIL`'s second child
         // (the `comment` key scrolls to it).
         let mut body = div().flex_col().gap(12.);
-        if self.editing {
+        if pane.editing {
             body = body
                 .child(
-                    text_input(EDIT_TITLE, "Title")
+                    text_input(edit_title_id(key), "Title")
                         .max_lines(2)
                         .intercept(&["escape", "cmd-enter"]),
                 )
                 .child(
-                    text_input(EDIT_DESC, "Description (markdown)")
+                    text_input(edit_desc_id(key), "Description (markdown)")
                         .max_lines(16)
                         .intercept(&["escape", "cmd-enter"]),
                 )
@@ -918,7 +1135,7 @@ impl Tasks {
             .text_color("text-faint"),
         );
         body = body.child(meta);
-        if let Some(claim) = self.claims.get(&issue.id).filter(|_| !issue.status.closed()) {
+        if let Some(claim) = repo.claims.get(&issue.id).filter(|_| !issue.status.closed()) {
             // A thread archived since (it finished and was put away): name
             // it, and bring it back rather than open it.
             let live = host::thread(&claim.thread);
@@ -954,8 +1171,8 @@ impl Tasks {
                     .child(ghost_button("Unclaim").on_click(format!("unclaim:{}", issue.id))),
             );
         }
-        body = self.dependencies(body, issue);
-        if !self.editing && !issue.description.trim().is_empty() {
+        body = dependencies_el(repo, body, issue);
+        if !pane.editing && !issue.description.trim().is_empty() {
             body = body.child(markdown(issue.description.clone()));
         }
 
@@ -967,7 +1184,7 @@ impl Tasks {
             .flex_col()
             .gap(6.)
             .child(
-                text_input(COMMENT, "Leave a comment… (⏎ to post, esc to leave)")
+                text_input(comment_id(key), "Leave a comment… (⏎ to post, esc to leave)")
                     .intercept(&["escape"]),
             )
             .child(
@@ -982,7 +1199,7 @@ impl Tasks {
                     ),
             );
         let scroller = div()
-            .id(DETAIL)
+            .id(detail_id(key))
             .flex_col()
             .gap(12.)
             .p(14.)
@@ -996,10 +1213,10 @@ impl Tasks {
             .size_full()
             .child(header)
             .child(scroller)
-            .when_some(self.notice.clone(), |el, n| {
+            .when_some(pane.notice.clone(), |el, n| {
                 el.child(text(n).text_xs().text_color("danger").px(12.).py(6.))
             })
-            .when(!self.editing, |el| el.child(self.key_hints()))
+            .when(!pane.editing, |el| el.child(self.key_hints()))
     }
 
     /// The issue view's keys, as bound now, in a faint line at the bottom.
@@ -1029,7 +1246,7 @@ impl Tasks {
             .border_color("border")
     }
 
-    /// What one of `DETAIL_KEYS` is bound to now.
+    /// What one of `DETAIL_KEYS` or `LIST_KEYS` is bound to now.
     fn keys_of(&self, name: &str) -> &[String] {
         self.keys
             .as_ref()
@@ -1038,9 +1255,9 @@ impl Tasks {
     }
 
     /// Read the keys (the first render after loading, or after they were
-    /// rebound), and tell the host which ones the view takes: the issue
-    /// view's while it shows an issue (not while editing), the list's while
-    /// it shows the list, `MENU_KEYS` while a project list is up.
+    /// rebound), and tell the host which ones the focused Tasks pane takes:
+    /// the issue view's while it shows an issue (not while editing), the
+    /// list's while it shows the list, `MENU_KEYS` while a project list is up.
     fn sync_keys(&mut self) {
         if self.keys.is_none() {
             let names = DETAIL_KEYS.iter().chain(&LIST_KEYS).map(|(name, ..)| *name);
@@ -1049,14 +1266,23 @@ impl Tasks {
         let named = |keys: &[(&'static str, &str, &[&str], &str)]| -> Vec<String> {
             keys.iter().flat_map(|(name, ..)| self.keys_of(name).iter().cloned()).collect()
         };
-        let want: Vec<String> = if self.picking() {
-            MENU_KEYS.iter().map(|&k| k.to_owned()).collect()
-        } else if self.blocked.is_some() || self.editing {
-            Vec::new()
-        } else if self.open.is_some() {
-            named(&DETAIL_KEYS)
-        } else {
-            named(&LIST_KEYS)
+        let want: Vec<String> = match self.focused_pane_key() {
+            Some(key) => {
+                let pane = self.panes.by_key(&key);
+                let repo = self.pane_repo(&key);
+                match pane {
+                    Some(pane) if pane.picking(repo) => {
+                        MENU_KEYS.iter().map(|&k| k.to_owned()).collect()
+                    }
+                    Some(pane) if repo.is_some_and(|r| r.blocked.is_some()) || pane.editing => {
+                        Vec::new()
+                    }
+                    Some(pane) if pane.open.is_some() => named(&DETAIL_KEYS),
+                    Some(_) => named(&LIST_KEYS),
+                    None => Vec::new(),
+                }
+            }
+            None => Vec::new(),
         };
         if want != self.view_keys {
             host::set_view_keys(&want);
@@ -1066,40 +1292,65 @@ impl Tasks {
 
     /// Put the issue's title and description in the edit inputs, and focus
     /// the title.
-    fn fill_edit(&self) {
-        host::set_input_text(EDIT_TITLE, &self.edit_title);
-        host::set_input_text(EDIT_DESC, &self.edit_desc);
-        host::focus_input(EDIT_TITLE);
+    fn fill_edit(&self, key: &str) {
+        let Some(pane) = self.panes.by_key(key) else { return };
+        host::set_input_text(&edit_title_id(key), &pane.edit_title);
+        host::set_input_text(&edit_desc_id(key), &pane.edit_desc);
+        host::focus_input(&edit_title_id(key));
     }
 
     /// Give the keyboard to the view itself (not an input in it), so the
     /// issue view's keys and the arrows work.
-    fn focus_view_itself(&self) {
-        if let Some(view) = self.view {
+    fn focus_view_itself(&self, key: &str) {
+        if let Some(view) = self.panes.view_for_key(key).or(self.active_view) {
             host::focus_view_itself(view);
         }
     }
 
-    /// Show issue `id`, from the top, with the keyboard on the view.
-    fn open_issue(&mut self, id: String) {
-        if let Some(ix) = self.visible().iter().position(|i| i.id == id) {
-            self.selected = ix;
+    /// Show issue `id` in pane `key`, from the top, with the keyboard on the view.
+    fn open_issue(&mut self, key: &str, id: String) {
+        let ix = self
+            .panes
+            .by_key(key)
+            .zip(self.pane_repo(key))
+            .and_then(|(pane, repo)| pane.visible(repo).iter().position(|i| i.id == id));
+        if let Some(pane) = self.panes.by_key_mut(key) {
+            if let Some(ix) = ix {
+                pane.selected = ix;
+            }
+            pane.open = Some(id);
+            pane.editing = false;
+            pane.notice = None;
         }
-        self.open = Some(id);
-        self.editing = false;
-        self.notice = None;
-        host::scroll_to_child(DETAIL, 0);
-        self.focus_view_itself();
+        host::scroll_to_child(&detail_id(key), 0);
+        self.focus_view_itself(key);
+        self.sync_keys();
     }
 
     /// `open <id>`: show the issue in a Tasks pane (opening one if none is on
-    /// screen), from the workspace's repository.
+    /// screen), from the active pane's or workspace's repository.
     fn show_issue(&mut self, args: &[String]) -> Result<String, String> {
         let [raw] = args else { return Err("Usage: open <id>".into()) };
-        self.sync_place();
+        self.sync_places();
         let id = store::normalize_id(raw);
-        if !self.issues.iter().any(|i| i.id == id) {
-            let picked = match (&self.pinned, &self.place) {
+        let target = self.active_pane_key();
+        let (place, pinned) = match target.as_deref().and_then(|k| self.panes.by_key(k)) {
+            Some(pane) => (pane.place.clone(), pane.pinned.clone()),
+            None => (self.workspace_place.clone(), None),
+        };
+        if let Some(place) = &place {
+            let needs_load =
+                self.repos.get(&place.main).is_none_or(|r| !r.has_tracker && r.issues.is_empty());
+            if needs_load {
+                self.reload_repo_now(&place.main);
+            }
+        }
+        let exists = place
+            .as_ref()
+            .and_then(|p| self.repos.get(&p.main))
+            .is_some_and(|r| r.issues.iter().any(|i| i.id == id));
+        if !exists {
+            let picked = match (&pinned, &place) {
                 (Some(_), Some(place)) => {
                     format!(
                         " (Tasks shows {}, picked in its project menu)",
@@ -1111,182 +1362,164 @@ impl Tasks {
             return Err(format!("There's no issue {id} here{picked}."));
         }
         host::open(&Ref::panel(format!("{ID}/tasks")).to_string(), Placement::Auto);
-        self.open_issue(id.clone());
+        if let Some(key) = target {
+            self.open_issue(&key, id.clone());
+        } else {
+            self.pending_open = Some(id.clone());
+        }
         Ok(format!("Opened {id} in Tasks."))
     }
 
-    /// The issue `delta` rows away in the list (as filtered and sorted).
-    fn step_issue(&mut self, delta: isize) {
-        let rows = self.visible();
-        let here = self
-            .open
-            .as_ref()
-            .and_then(|id| rows.iter().position(|i| &i.id == id))
-            .unwrap_or(self.selected);
-        let Some(next) = here.checked_add_signed(delta).and_then(|ix| rows.get(ix)) else {
-            return;
+    /// The issue `delta` rows away in the pane's list (as filtered and sorted).
+    fn step_issue(&mut self, key: &str, delta: isize) {
+        let next_id = {
+            let Some(pane) = self.panes.by_key(key) else { return };
+            let Some(repo) = self.pane_repo(key) else { return };
+            let rows = pane.visible(repo);
+            let here = pane
+                .open
+                .as_ref()
+                .and_then(|id| rows.iter().position(|i| &i.id == id))
+                .unwrap_or(pane.selected);
+            here.checked_add_signed(delta).and_then(|ix| rows.get(ix)).map(|i| i.id.clone())
         };
-        let id = next.id.clone();
-        self.open_issue(id);
+        if let Some(id) = next_id {
+            self.open_issue(key, id);
+        }
     }
 
-    /// Select row `ix` of the list (clamped to it), scrolled into view.
-    fn select(&mut self, ix: usize) {
-        let rows = self.visible();
-        let Some(last) = rows.len().checked_sub(1) else { return };
-        let ix = ix.min(last);
-        // The scroller's children are the rows, with a heading before each
-        // status group: count the headings up to this row's.
-        let statuses: Vec<Status> = rows[..=ix].iter().map(|i| self.status_of(i)).collect();
-        let headings = 1 + statuses.windows(2).filter(|w| w[0] != w[1]).count();
-        // A group's first row brings its heading into view with it.
-        let first_in_group = ix == 0 || statuses[ix - 1] != statuses[ix];
-        let child = ix + headings - usize::from(first_in_group);
-        self.selected = ix;
-        host::scroll_to_child(ROWS, u32::try_from(child).unwrap_or(u32::MAX));
+    /// Select row `ix` of pane `key`'s list (clamped to it), scrolled into view.
+    fn select(&mut self, key: &str, ix: usize) {
+        let result = {
+            let Some(pane) = self.panes.by_key(key) else { return };
+            let Some(repo) = self.pane_repo(key) else { return };
+            let rows = pane.visible(repo);
+            let Some(last) = rows.len().checked_sub(1) else { return };
+            let ix = ix.min(last);
+            // The scroller's children are the rows, with a heading before each
+            // status group: count the headings up to this row's.
+            let statuses: Vec<Status> = rows[..=ix].iter().map(|i| repo.status_of(i)).collect();
+            let headings = 1 + statuses.windows(2).filter(|w| w[0] != w[1]).count();
+            // A group's first row brings its heading into view with it.
+            let first_in_group = ix == 0 || statuses[ix - 1] != statuses[ix];
+            let child = ix + headings - usize::from(first_in_group);
+            (ix, child)
+        };
+        if let Some(pane) = self.panes.by_key_mut(key) {
+            pane.selected = result.0;
+        }
+        host::scroll_to_child(&rows_id(key), u32::try_from(result.1).unwrap_or(u32::MAX));
     }
 
     /// One of `LIST_KEYS` (by name), from the list or the filter.
-    fn list_key(&mut self, name: &str) {
-        let page = self.page_rows.max(MIN_PAGE_ROWS);
+    fn list_key(&mut self, key: &str, name: &str) {
+        let (page, selected, sort_menu, sort) = match self.panes.by_key(key) {
+            Some(p) => (p.page_rows.max(MIN_PAGE_ROWS), p.selected, p.sort_menu, p.sort),
+            None => return,
+        };
         match name {
-            "select-next" => self.select(self.selected + 1),
-            "select-prev" => self.select(self.selected.saturating_sub(1)),
-            "select-page-down" => self.select(self.selected + page),
-            "select-page-up" => self.select(self.selected.saturating_sub(page)),
-            "select-first" => self.select(0),
-            "select-last" => self.select(usize::MAX),
+            "select-next" => self.select(key, selected + 1),
+            "select-prev" => self.select(key, selected.saturating_sub(1)),
+            "select-page-down" => self.select(key, selected + page),
+            "select-page-up" => self.select(key, selected.saturating_sub(page)),
+            "select-first" => self.select(key, 0),
+            "select-last" => self.select(key, usize::MAX),
             "open-selected" => {
-                if let Some(id) = self.visible().get(self.selected).map(|i| i.id.clone()) {
-                    self.open_issue(id);
+                let id = self
+                    .panes
+                    .by_key(key)
+                    .zip(self.pane_repo(key))
+                    .and_then(|(p, r)| p.visible(r).get(p.selected).map(|i| i.id.clone()));
+                if let Some(id) = id {
+                    self.open_issue(key, id);
                 }
             }
-            "filter" => host::focus_input(FILTER),
+            "filter" => host::focus_input(&filter_id(key)),
             // View keys come before Esc closing a popup: close ours first.
-            "clear-filter" if self.sort_menu => self.sort_menu = false,
-            "clear-filter" => {
-                self.filter.clear();
-                self.selected = 0;
-                host::set_input_text(FILTER, "");
+            "clear-filter" if sort_menu => {
+                if let Some(pane) = self.panes.by_key_mut(key) {
+                    pane.sort_menu = false;
+                }
             }
-            "toggle-closed" => self.action("toggle-closed"),
-            "project-menu" => self.action("project-menu"),
+            "clear-filter" => {
+                if let Some(pane) = self.panes.by_key_mut(key) {
+                    pane.filter.clear();
+                    pane.filter_synced = Some((key.to_owned(), String::new()));
+                    pane.selected = 0;
+                }
+                host::set_input_text(&filter_id(key), "");
+            }
+            "toggle-closed" => self.action(key, "toggle-closed"),
+            "project-menu" => self.action(key, "project-menu"),
             "sort-next" => {
-                let sort = cycle(&Sort::ALL, self.sort, true);
-                self.action(&format!("sort:{}", sort.key()));
+                let next = cycle(&Sort::ALL, sort, true);
+                self.action(key, &format!("sort:{}", next.key()));
             }
             _ => {}
         }
     }
 
     /// A key the view took (`set_view_keys`): the list's or the issue view's.
-    fn view_key(&mut self, key: &str) {
-        if self.picking() {
-            return self.menu_key(key);
+    fn view_key(&mut self, key: &str, stroke: &str) {
+        let Some(pane) = self.panes.by_key(key) else { return };
+        let repo = self.pane_repo(key);
+        if pane.picking(repo) {
+            return self.menu_key(key, stroke);
         }
+        let open = pane.open.clone();
         let bound = |keys: &[(&'static str, &str, &[&str], &str)]| {
             keys.iter()
                 .map(|(name, ..)| *name)
-                .find(|name| self.keys_of(name).iter().any(|k| k == key))
+                .find(|name| self.keys_of(name).iter().any(|k| k == stroke))
         };
-        if self.open.is_none() {
+        if open.is_none() {
             if let Some(name) = bound(&LIST_KEYS) {
-                self.list_key(name);
+                self.list_key(key, name);
             }
             return;
         }
         let Some(name) = bound(&DETAIL_KEYS) else { return };
         // Back works on an issue that's gone too.
         if name == "back" {
-            return self.action("back");
+            return self.action(key, "back");
         }
-        let Some(issue) = self.open.as_deref().and_then(|id| self.issue(id)) else {
-            return;
+        let (status, priority, size) = {
+            let Some(repo) = self.pane_repo(key) else { return };
+            let Some(issue) = open.as_deref().and_then(|id| repo.issue(id)) else { return };
+            (repo.status_of(issue), issue.priority, issue.size)
         };
         let forward = name.ends_with("-next");
         let action = match name.split_once('-').map_or(name, |(stem, _)| stem) {
-            "next" => return self.step_issue(1),
-            "prev" => return self.step_issue(-1),
-            "status" => {
-                format!("status:{}", cycle(&Status::ALL, self.status_of(issue), forward).key())
-            }
-            "priority" => format!("priority:{}", cycle(&[1, 2, 3, 4, 0], issue.priority, forward)),
+            "next" => return self.step_issue(key, 1),
+            "prev" => return self.step_issue(key, -1),
+            "status" => format!("status:{}", cycle(&Status::ALL, status, forward).key()),
+            "priority" => format!("priority:{}", cycle(&[1, 2, 3, 4, 0], priority, forward)),
             "size" => {
                 let sizes: Vec<u8> = store::SIZES.into_iter().chain([0]).collect();
-                format!("size:{}", cycle(&sizes, issue.size, forward))
+                format!("size:{}", cycle(&sizes, size, forward))
             }
             "edit" => "edit".to_owned(),
             "comment" => {
-                host::scroll_to_child(DETAIL, 1);
-                host::focus_input(COMMENT);
+                host::scroll_to_child(&detail_id(key), 1);
+                host::focus_input(&comment_id(key));
                 return;
             }
             _ => return,
         };
-        self.action(&action);
+        self.action(key, &action);
     }
 
-    /// "Blocked by" and "Blocks" lists, each issue a link to it.
-    fn dependencies(&self, mut body: El, issue: &Issue) -> El {
-        let blocks = deps::blocks(&self.issues, &issue.id);
-        if !issue.blocked_by.is_empty() {
-            let waiting = deps::open_blockers(issue, &self.issues).len();
-            let heading = if waiting == 0 || issue.status.closed() {
-                "Blocked by".to_owned()
-            } else {
-                format!("Blocked by · {waiting} still open")
-            };
-            body = body.child(section_heading(heading));
-            for id in &issue.blocked_by {
-                body = body.child(self.link_row(id));
-            }
-        }
-        if !blocks.is_empty() {
-            body = body.child(section_heading("Blocks".to_owned()));
-            for other in blocks {
-                body = body.child(self.link_row(&other.id));
-            }
-        }
-        body
-    }
-
-    /// One linked issue: its status, id and title; missing ones say so.
-    fn link_row(&self, id: &str) -> El {
-        let row = div()
-            .flex_row()
-            .items_center()
-            .gap(8.)
-            .px(8.)
-            .py(3.)
-            .rounded(6.)
-            .child(text(id.to_owned()).text_xs().mono().text_color("text-faint").flex_none());
-        match self.issue(id) {
-            Some(other) => {
-                let status = self.status_of(other);
-                row.cursor_pointer()
-                    .hover(|h| h.bg("surface-hover"))
-                    .on_click(format!("open:{id}"))
-                    .child(status_dot(status).flex_none())
-                    .child(text(other.title.clone()).text_sm().truncate().flex_1().min_w_0())
-                    .child(text(status.title()).text_xs().text_color("text-faint").flex_none())
-            }
-            None => row.child(
-                text("Not in .tasks/ (deleted, or on another branch): blocks until it's back")
-                    .text_xs()
-                    .text_color("warning"),
-            ),
-        }
-    }
-
-    fn empty_view(&self) -> El {
+    fn empty_view(&self, key: &str) -> El {
+        let Some(pane) = self.panes.by_key(key) else { return div() };
+        let repo = self.pane_repo(key);
         let mut out = div().flex_col().gap(10.).p(16.);
-        if let Some(blocked) = &self.blocked {
+        if let Some(blocked) = repo.and_then(|r| r.blocked.as_ref()) {
             return out
                 .child(text("Tasks needs to read and write files in your projects.").text_sm())
                 .child(text(blocked.clone()).text_xs().text_color("text-faint"));
         }
         // Pick a project here too (↑↓ and ⏎ work): nothing else is on screen.
-        let rows = self.choice_rows();
+        let rows = choice_rows(pane);
         let no_projects = rows.is_empty();
         let list = |heading: &str| {
             let list = div()
@@ -1295,7 +1528,7 @@ impl Tasks {
                 .child(text(heading).text_xs().text_color("text-faint").py(4.));
             rows.into_iter().fold(list, El::child)
         };
-        let Some(place) = &self.place else {
+        let Some(place) = &pane.place else {
             if no_projects {
                 let hint =
                     "Open a thread here, or tag this workspace with a project, to see its tasks.";
@@ -1311,10 +1544,165 @@ impl Tasks {
                     .text_color("text-faint"),
             )
             .child(primary_button("Start tracking tasks here").on_click("init"))
-            .when_some(self.notice.clone(), |el, n| {
+            .when_some(pane.notice.clone(), |el, n| {
                 el.child(text(n).text_xs().text_color("danger"))
             });
         out.child(list("Or show another project's tasks:").mt(8.))
+    }
+}
+
+/// A project list's rows, ✓ on the one in effect, the highlighted one
+/// (`menu_ix`) shaded.
+fn choice_rows(pane: &PaneUi) -> Vec<El> {
+    let choices = pane.choices();
+    let current = pane.current_choice(&choices);
+    let highlighted = pane.menu_ix.min(choices.len().saturating_sub(1));
+    choices
+        .iter()
+        .enumerate()
+        .map(|(ix, choice)| {
+            let on = current == Some(ix);
+            let (label, detail) = match choice {
+                Choice::Follow => (
+                    "Follow workspace".to_owned(),
+                    workspace_folder()
+                        .map_or_else(|| "nothing here".to_owned(), |f| project_name(&f)),
+                ),
+                Choice::Project(path, name) => (name.clone(), path.clone()),
+            };
+            let follow = matches!(choice, Choice::Follow);
+            div()
+                .flex_row()
+                .items_center()
+                .gap(6.)
+                .px(8.)
+                .py(5.)
+                .rounded(6.)
+                .cursor_pointer()
+                .hover(|h| h.bg("surface-hover"))
+                .when(ix == highlighted, |d| d.bg("selection"))
+                .tooltip(detail.clone())
+                .on_click(choice.action())
+                .child(
+                    text(if on { "✓" } else { "" })
+                        .text_xs()
+                        .text_color("accent")
+                        .w(12.)
+                        .flex_none(),
+                )
+                .child(text(label).text_sm().flex_none().text_color(if on {
+                    "text"
+                } else {
+                    "text-muted"
+                }))
+                .when(follow, |d| {
+                    d.child(text(detail).text_xs().text_color("text-faint").truncate())
+                })
+        })
+        .collect()
+}
+
+fn row_el(repo: &RepoData, issue: &Issue, selected: bool) -> El {
+    let mut row = div()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .px(12.)
+        .py(5.)
+        .mx(4.)
+        .rounded(6.)
+        .cursor_pointer()
+        .on_click(format!("open:{}", issue.id))
+        .hover(|h| h.bg("surface-hover"))
+        .child(priority_icon(issue.priority))
+        .child(text(issue.id.clone()).text_xs().mono().text_color("text-faint").flex_none())
+        .child(text(issue.title.clone()).text_sm().truncate().flex_1().min_w_0());
+    if issue.size != 0 {
+        row = row.child(size_badge(issue.size));
+    }
+    for label in issue.labels.iter().take(2) {
+        row = row.child(chip(label));
+    }
+    let waiting = deps::open_blockers(issue, &repo.issues);
+    if !waiting.is_empty() && !issue.status.closed() {
+        row = row.child(
+            text("blocked")
+                .text_xs()
+                .text_color("warning")
+                .flex_none()
+                .tooltip(format!("Blocked by {}", waiting.join(", "))),
+        );
+    }
+    if let Some(claim) = repo.claims.get(&issue.id).filter(|_| !issue.status.closed()) {
+        let (color, tip) = if claim.finished {
+            ("success", "Done on its branch: shows as done once merged")
+        } else {
+            ("accent", "Claimed by a thread")
+        };
+        row = row.child(icon("bot").text_color(color).tooltip(tip));
+    }
+    if !issue.comments.is_empty() {
+        row = row.child(
+            div()
+                .flex_row()
+                .items_center()
+                .gap(2.)
+                .child(icon("message").text_color("text-faint"))
+                .child(text(issue.comments.len().to_string()).text_xs().text_color("text-faint")),
+        );
+    }
+    row.when(selected, |r| r.bg("selection"))
+}
+
+/// "Blocked by" and "Blocks" lists, each issue a link to it.
+fn dependencies_el(repo: &RepoData, mut body: El, issue: &Issue) -> El {
+    let blocks = deps::blocks(&repo.issues, &issue.id);
+    if !issue.blocked_by.is_empty() {
+        let waiting = deps::open_blockers(issue, &repo.issues).len();
+        let heading = if waiting == 0 || issue.status.closed() {
+            "Blocked by".to_owned()
+        } else {
+            format!("Blocked by · {waiting} still open")
+        };
+        body = body.child(section_heading(heading));
+        for id in &issue.blocked_by {
+            body = body.child(link_row(repo, id));
+        }
+    }
+    if !blocks.is_empty() {
+        body = body.child(section_heading("Blocks".to_owned()));
+        for other in blocks {
+            body = body.child(link_row(repo, &other.id));
+        }
+    }
+    body
+}
+
+/// One linked issue: its status, id and title; missing ones say so.
+fn link_row(repo: &RepoData, id: &str) -> El {
+    let row = div()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .px(8.)
+        .py(3.)
+        .rounded(6.)
+        .child(text(id.to_owned()).text_xs().mono().text_color("text-faint").flex_none());
+    match repo.issue(id) {
+        Some(other) => {
+            let status = repo.status_of(other);
+            row.cursor_pointer()
+                .hover(|h| h.bg("surface-hover"))
+                .on_click(format!("open:{id}"))
+                .child(status_dot(status).flex_none())
+                .child(text(other.title.clone()).text_sm().truncate().flex_1().min_w_0())
+                .child(text(status.title()).text_xs().text_color("text-faint").flex_none())
+        }
+        None => row.child(
+            text("Not in .tasks/ (deleted, or on another branch): blocks until it's back")
+                .text_xs()
+                .text_color("warning"),
+        ),
     }
 }
 
@@ -1347,7 +1735,7 @@ fn project_name(path: &str) -> String {
 
 /// A row of a project list.
 enum Choice {
-    /// Show the workspace's repository (`Tasks::pinned` cleared).
+    /// Show the workspace's repository (`PaneUi::pinned` cleared).
     Follow,
     /// Show this project's, whatever the workspace (its path and name).
     Project(String, String),
@@ -1362,13 +1750,14 @@ impl Choice {
     }
 }
 
-/// Focus the filter once it's drawn: the field doesn't exist until the
+/// Focus a pane's filter once it's drawn: the field doesn't exist until the
 /// panel's first render, and the layout focuses a new pane's view itself a
 /// moment after opening it, so a later try wins that.
-fn focus_filter_soon() {
-    host::focus_input(FILTER);
-    host::set_timer(30, "focus-filter");
-    host::set_timer(300, "focus-filter");
+fn focus_filter_soon(key: &str) {
+    host::focus_input(&filter_id(key));
+    let timer = format!("focus-filter:{key}");
+    host::set_timer(30, &timer);
+    host::set_timer(300, &timer);
 }
 
 fn status_dot(status: Status) -> El {
@@ -1598,34 +1987,93 @@ impl Plugin for Tasks {
             .build()
     }
 
-    /// The saved state: the open issue's id (or nothing), then on a second
-    /// line the sort, on a third the picked project's path (or nothing).
-    /// Older saves have fewer lines.
+    /// Saved state: JSON `{"panes": { "<slot>": { "open", "sort", "pinned", "show_closed" } }}`,
+    /// falling back to the legacy 3-line format (`open\nsort\npinned`).
     fn init(&mut self, previous: Option<String>) {
-        let previous = previous.unwrap_or_default();
-        let mut lines = previous.lines();
-        if let Some(open) = lines.next().map(str::trim).filter(|o| !o.is_empty()) {
-            self.open = Some(open.to_owned());
+        if let Some(previous) = previous.filter(|s| !s.trim().is_empty()) {
+            if let Some(panes) = previous
+                .trim_start()
+                .starts_with('{')
+                .then(|| Value::parse(&previous))
+                .flatten()
+                .and_then(|v| v.get("panes")?.as_object().cloned())
+            {
+                for (slot, val) in panes {
+                    let mut pane = PaneUi::default();
+                    if let Some(open) = val.get("open").and_then(Value::as_str)
+                        && !open.is_empty()
+                    {
+                        pane.open = Some(open.to_owned());
+                    }
+                    if let Some(sort) =
+                        val.get("sort").and_then(Value::as_str).and_then(Sort::parse)
+                    {
+                        pane.sort = sort;
+                    }
+                    if let Some(pinned) = val.get("pinned").and_then(Value::as_str)
+                        && !pinned.is_empty()
+                    {
+                        pane.pinned = Some(pinned.to_owned());
+                    }
+                    if let Some(show_closed) = val.get("show_closed").and_then(Value::as_bool) {
+                        pane.show_closed = show_closed;
+                    }
+                    self.panes.insert_slot(slot, pane);
+                }
+            } else {
+                let mut pane = PaneUi::default();
+                let mut lines = previous.lines();
+                if let Some(open) = lines.next().map(str::trim).filter(|o| !o.is_empty()) {
+                    pane.open = Some(open.to_owned());
+                }
+                if let Some(sort) = lines.next().and_then(Sort::parse) {
+                    pane.sort = sort;
+                }
+                pane.pinned = lines.next().filter(|p| !p.is_empty()).map(str::to_owned);
+                if pane.has_saved_state() {
+                    self.legacy_state = Some(pane);
+                }
+            }
         }
-        if let Some(sort) = lines.next().and_then(Sort::parse) {
-            self.sort = sort;
-        }
-        self.pinned = lines.next().filter(|p| !p.is_empty()).map(str::to_owned);
         // Load the issues (and offer them as mentions) right after loading,
         // without waiting for a pane or a thread switch.
         host::set_timer(0, "sync");
     }
 
     fn save_state(&self) -> Option<String> {
-        Some(format!(
-            "{}\n{}\n{}",
-            self.open.as_deref().unwrap_or_default(),
-            self.sort.key(),
-            self.pinned.as_deref().unwrap_or_default()
-        ))
+        let mut panes = BTreeMap::new();
+        for (slot, pane) in self.panes.iter_slots() {
+            if !pane.has_saved_state() {
+                continue;
+            }
+            let mut fields = BTreeMap::new();
+            if let Some(open) = &pane.open {
+                fields.insert("open".to_owned(), Value::String(open.clone()));
+            }
+            if pane.sort != Sort::default() {
+                fields.insert("sort".to_owned(), Value::String(pane.sort.key().to_owned()));
+            }
+            if let Some(pinned) = &pane.pinned {
+                fields.insert("pinned".to_owned(), Value::String(pinned.clone()));
+            }
+            if pane.show_closed {
+                fields.insert("show_closed".to_owned(), Value::Bool(true));
+            }
+            panes.insert(slot.to_owned(), Value::Object(fields));
+        }
+        if panes.is_empty() {
+            return None;
+        }
+        let mut root = BTreeMap::new();
+        root.insert("panes".to_owned(), Value::Object(panes));
+        Some(Value::Object(root).to_string())
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
+        let key = self.ensure_pane(view.id);
+        if self.active_view.is_none() {
+            self.active_view = Some(view.id);
+        }
         // The list's rows: the view less its toolbar and footer.
         #[expect(
             clippy::cast_possible_truncation,
@@ -1633,126 +2081,244 @@ impl Plugin for Tasks {
             reason = "a row count, floored at 0 and far below usize::MAX"
         )]
         let page_rows = ((view.height - 4. * ROW_HEIGHT) / ROW_HEIGHT).max(0.) as usize;
-        self.page_rows = page_rows;
-        if self.place.is_none() {
-            self.sync_place();
+        if let Some(pane) = self.panes.by_key_mut(&key) {
+            pane.page_rows = page_rows;
+            if let Some(id) = self.pending_open.take() {
+                pane.open = Some(id);
+            }
+        }
+        if self.panes.by_key(&key).is_some_and(|p| p.place.is_none()) {
+            self.sync_pane_place(&key);
+        }
+        // Sync filter text back into this pane's native input when it returns
+        // on screen or migrates from its interim view id to a layout slot.
+        if let Some(pane) = self.panes.by_key_mut(&key) {
+            let want = (key.clone(), pane.filter.clone());
+            if pane.filter_synced.as_ref() != Some(&want) {
+                if !pane.filter.is_empty() || pane.filter_synced.is_some() {
+                    host::set_input_text(&filter_id(&key), &pane.filter);
+                }
+                pane.filter_synced = Some(want);
+            }
         }
         self.sync_keys();
+        let repo = self.pane_repo(&key);
         // Not "no tracker here" while the first scan of this project is out.
-        if self.blocked.is_none() && !self.has_tracker && self.scanning.is_some() {
+        if repo.is_some_and(|r| r.blocked.is_none() && !r.has_tracker && r.scanning.is_some()) {
             return div();
         }
-        if self.blocked.is_some() || !self.has_tracker {
-            return self.empty_view();
+        if repo.is_none_or(|r| r.blocked.is_some() || !r.has_tracker) {
+            return self.empty_view(&key);
         }
-        match self.open.clone() {
-            Some(id) => self.detail_view(&id),
-            None => self.list_view(),
+        let open = self.panes.by_key(&key).and_then(|p| p.open.clone());
+        match open {
+            Some(id) => self.detail_view(&key, &id),
+            None => self.list_view(&key),
         }
     }
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
-        if let Some(view) = view {
-            self.view = Some(view.id);
-        }
+        let view_key = view.map(|v| {
+            self.active_view = Some(v.id);
+            self.ensure_pane(v.id)
+        });
         match event {
             UiEvent::Command(c) if c == "open" => {
                 host::open(&Ref::panel(format!("{ID}/tasks")).to_string(), Placement::Auto);
-                if self.open.is_none() {
-                    focus_filter_soon();
+                if let Some(key) = self.active_pane_key()
+                    && self.panes.by_key(&key).is_some_and(|p| p.open.is_none())
+                {
+                    focus_filter_soon(&key);
                 }
             }
-            UiEvent::InputChanged(s) => match s.id.as_str() {
-                FILTER => {
-                    self.filter = s.text;
-                    self.selected = 0;
+            UiEvent::InputChanged(s) => {
+                let Some((field, raw_key)) = s.id.split_once(':') else { return };
+                let key = view_key.unwrap_or_else(|| self.resolve_key(raw_key));
+                let Some(pane) = self.panes.by_key_mut(&key) else { return };
+                match field {
+                    FILTER => {
+                        pane.filter = s.text.clone();
+                        pane.filter_synced = Some((key, s.text));
+                        pane.selected = 0;
+                    }
+                    COMMENT => pane.comment = s.text,
+                    EDIT_TITLE => pane.edit_title = s.text,
+                    EDIT_DESC => pane.edit_desc = s.text,
+                    _ => {}
                 }
-                COMMENT => self.comment = s.text,
-                EDIT_TITLE => self.edit_title = s.text,
-                EDIT_DESC => self.edit_desc = s.text,
-                _ => {}
-            },
-            UiEvent::InputSubmit(s) if s.id == COMMENT => {
-                self.comment = s.text;
-                if let Some(id) = self.open.clone() {
-                    self.post_comment(&id, false);
+            }
+            UiEvent::InputSubmit(s) => {
+                let Some((field, raw_key)) = s.id.split_once(':') else { return };
+                if field != COMMENT {
+                    return;
+                }
+                let key = view_key.unwrap_or_else(|| self.resolve_key(raw_key));
+                let open = match self.panes.by_key_mut(&key) {
+                    Some(pane) => {
+                        pane.comment = s.text;
+                        pane.open.clone()
+                    }
+                    None => None,
+                };
+                if let Some(id) = open {
+                    self.post_comment(&key, &id, false);
                 }
             }
             // The view's own keys (it has the keyboard, not an input).
-            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.view_key(&key),
-            UiEvent::InputKey((input, key)) if input.id == COMMENT && key == "escape" => {
-                self.focus_view_itself()
-            }
-            UiEvent::InputKey((input, key)) if input.id == EDIT_TITLE || input.id == EDIT_DESC => {
-                self.action(if key == "cmd-enter" { "save" } else { "cancel-edit" });
-                self.focus_view_itself();
-            }
-            // The menu opened by a click while the filter had the keyboard.
-            UiEvent::InputKey((input, key)) if input.id == FILTER && self.project_menu => {
-                self.menu_key(&key)
-            }
-            UiEvent::InputKey((input, key)) if input.id == FILTER => match key.as_str() {
-                "up" => self.list_key("select-prev"),
-                "down" => self.list_key("select-next"),
-                "pageup" => self.list_key("select-page-up"),
-                "pagedown" => self.list_key("select-page-down"),
-                "enter" => match self.visible().get(self.selected).map(|i| i.id.clone()) {
-                    Some(id) => self.open_issue(id),
-                    None => self.create(),
-                },
-                "cmd-enter" => self.create(),
-                // Esc clears the filter, then hands the keyboard to the list.
-                "escape" if self.filter.is_empty() => self.focus_view_itself(),
-                "escape" => {
-                    self.filter.clear();
-                    self.selected = 0;
-                    host::set_input_text(FILTER, "");
+            UiEvent::InputKey((input, stroke)) if input.id.is_empty() => {
+                if let Some(key) = view_key.or_else(|| self.focused_pane_key()) {
+                    self.view_key(&key, &stroke);
                 }
-                _ => {}
-            },
-            UiEvent::Action(a) => self.action(&a),
-            UiEvent::Timer(t) if t == "sync" => self.sync_place(),
+            }
+            UiEvent::InputKey((input, stroke)) => {
+                let Some((field, raw_key)) = input.id.split_once(':') else { return };
+                let key = view_key.unwrap_or_else(|| self.resolve_key(raw_key));
+                match field {
+                    COMMENT if stroke == "escape" => self.focus_view_itself(&key),
+                    EDIT_TITLE | EDIT_DESC => {
+                        self.action(
+                            &key,
+                            if stroke == "cmd-enter" { "save" } else { "cancel-edit" },
+                        );
+                        self.focus_view_itself(&key);
+                    }
+                    // The menu opened by a click while the filter had the keyboard.
+                    FILTER if self.panes.by_key(&key).is_some_and(|p| p.project_menu) => {
+                        self.menu_key(&key, &stroke);
+                    }
+                    FILTER => match stroke.as_str() {
+                        "up" => self.list_key(&key, "select-prev"),
+                        "down" => self.list_key(&key, "select-next"),
+                        "pageup" => self.list_key(&key, "select-page-up"),
+                        "pagedown" => self.list_key(&key, "select-page-down"),
+                        "enter" => {
+                            let id = self.panes.by_key(&key).zip(self.pane_repo(&key)).and_then(
+                                |(p, r)| p.visible(r).get(p.selected).map(|i| i.id.clone()),
+                            );
+                            match id {
+                                Some(id) => self.open_issue(&key, id),
+                                None => self.create(&key),
+                            }
+                        }
+                        "cmd-enter" => self.create(&key),
+                        // Esc clears the filter, then hands the keyboard to the list.
+                        "escape"
+                            if self.panes.by_key(&key).is_some_and(|p| p.filter.is_empty()) =>
+                        {
+                            self.focus_view_itself(&key);
+                        }
+                        "escape" => {
+                            if let Some(pane) = self.panes.by_key_mut(&key) {
+                                pane.filter.clear();
+                                pane.filter_synced = Some((key.clone(), String::new()));
+                                pane.selected = 0;
+                            }
+                            host::set_input_text(&filter_id(&key), "");
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            UiEvent::Action(a) => {
+                if let Some(key) = view_key.or_else(|| self.active_pane_key()) {
+                    self.action(&key, &a);
+                }
+            }
+            UiEvent::Timer(t) if t == "sync" => self.sync_places(),
             UiEvent::Timer(t) if t == "scan-lost" => {
-                if self
-                    .scanning
-                    .is_some_and(|(posted, _)| host::now().saturating_sub(posted) >= SCAN_LOST_SECS)
-                {
-                    self.reload();
+                let now = host::now();
+                let lost: Vec<String> = self
+                    .repos
+                    .iter()
+                    .filter(|(_, r)| {
+                        r.scanning
+                            .is_some_and(|(posted, _)| now.saturating_sub(posted) >= SCAN_LOST_SECS)
+                    })
+                    .map(|(m, _)| m.clone())
+                    .collect();
+                for main in lost {
+                    self.reload_repo(&main);
                 }
             }
-            UiEvent::Timer(t) if t == "focus-filter" && self.open.is_none() => {
-                host::focus_input(FILTER)
+            UiEvent::Timer(t) => {
+                if let Some(raw) = t.strip_prefix("focus-filter:") {
+                    let key = self.resolve_key(raw);
+                    if self.panes.by_key(&key).is_some_and(|p| p.open.is_none()) {
+                        host::focus_input(&filter_id(&key));
+                    }
+                } else if let Some(raw) = t.strip_prefix("fill-edit:") {
+                    let key = self.resolve_key(raw);
+                    if self.panes.by_key(&key).is_some_and(|p| p.editing) {
+                        self.fill_edit(&key);
+                    }
+                }
             }
-            UiEvent::Timer(t) if t == "fill-edit" && self.editing => self.fill_edit(),
             _ => {}
         }
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
-            HostEvent::ActiveThreadChanged(_) => self.sync_place(),
+            HostEvent::ActiveThreadChanged(_) => self.sync_places(),
             HostEvent::PluginsChanged => {
                 // Perhaps the user just answered an access prompt.
-                if let Some(action) = self.retry.take() {
-                    self.notice = None;
-                    self.action(&action);
+                if let Some((key, action)) = self.retry.take() {
+                    if let Some(pane) = self.panes.by_key_mut(&key) {
+                        pane.notice = None;
+                    }
+                    self.action(&key, &action);
                 }
-                self.reload();
+                self.reload_all_repos();
             }
-            HostEvent::PathChanged(_) => self.reload(),
+            HostEvent::PathChanged(path) => {
+                let matched: Vec<String> = self
+                    .repos
+                    .keys()
+                    .filter(|main| {
+                        let tasks_dir = main_place(main).tasks();
+                        path == tasks_dir
+                            || path.starts_with(&format!("{tasks_dir}/"))
+                            || tasks_dir.starts_with(&format!("{path}/"))
+                    })
+                    .cloned()
+                    .collect();
+                if matched.is_empty() {
+                    self.reload_all_repos();
+                } else {
+                    for main in matched {
+                        self.reload_repo(&main);
+                    }
+                }
+            }
             HostEvent::WorkerMessage((name, message)) if name == scan::WORKER => {
                 self.scanned(&message);
             }
             HostEvent::WorkerError((name, error)) if name == scan::WORKER => {
                 host::log(&format!("[tasks] scanning in the worker failed: {error}"));
-                self.scanning = None;
-                self.rescan = false;
-                self.reload_now();
+                let mains: Vec<String> = self
+                    .repos
+                    .iter()
+                    .filter(|(_, r)| r.scanning.is_some())
+                    .map(|(m, _)| m.clone())
+                    .collect();
+                for main in mains {
+                    if let Some(repo) = self.repos.get_mut(&main) {
+                        repo.scanning = None;
+                        repo.rescan = false;
+                    }
+                    self.reload_repo_now(&main);
+                }
             }
             // Perhaps another workspace, or this one got a project.
-            HostEvent::ViewsChanged => {
-                self.sync_place();
-                self.note_views();
+            HostEvent::ViewsChanged => self.views_changed(),
+            HostEvent::FocusChanged(id) => {
+                if let Some(id) = id
+                    && self.panes.get(id).is_some()
+                {
+                    self.active_view = Some(id);
+                }
+                self.sync_keys();
             }
             // Read them again on the next render.
             HostEvent::KeybindingsChanged => self.keys = None,
@@ -1767,93 +2333,146 @@ impl Plugin for Tasks {
             return self.show_issue(&args);
         }
         let result = cli::run(method, args, caller);
-        self.reload();
+        self.reload_all_repos();
         result
     }
 }
 
 impl Tasks {
-    fn action(&mut self, a: &str) {
-        self.run_action(a);
+    fn action(&mut self, key: &str, a: &str) {
+        self.run_action(key, a);
         // Asked for access mid-action: say so plainly, and retry when answered.
         let waiting = || {
             ["read-files", "write-files", "threads"]
                 .into_iter()
                 .any(|c| host::capability(c) == CapabilityState::Waiting)
         };
-        if self.notice.is_some() && waiting() {
-            self.notice = Some("Allow Tasks access in the prompt; it carries on by itself.".into());
-            self.retry = Some(a.to_owned());
+        if self.panes.by_key(key).is_some_and(|p| p.notice.is_some()) && waiting() {
+            if let Some(pane) = self.panes.by_key_mut(key) {
+                pane.notice =
+                    Some("Allow Tasks access in the prompt; it carries on by itself.".into());
+            }
+            self.retry = Some((key.to_owned(), a.to_owned()));
         }
+        self.sync_keys();
     }
 
-    fn run_action(&mut self, a: &str) {
+    fn run_action(&mut self, key: &str, a: &str) {
         let (verb, arg) = a.split_once(':').unwrap_or((a, ""));
-        let open = self.open.clone().unwrap_or_default();
+        let open = self.panes.by_key(key).and_then(|p| p.open.clone()).unwrap_or_default();
         match verb {
             "init" => {
-                let result = store::init(&self.shown());
-                self.act(result);
+                let Some(shown) = self.panes.by_key(key).map(PaneUi::shown) else { return };
+                let result = store::init(&shown);
+                self.act(key, result);
             }
-            "create" => self.create(),
+            "create" => self.create(key),
             "toggle-closed" => {
                 // Keep the selected issue selected if it's still shown.
-                let selected = self.visible().get(self.selected).map(|i| i.id.clone());
-                self.show_closed = !self.show_closed;
-                self.selected = selected
-                    .and_then(|id| self.visible().iter().position(|i| i.id == id))
+                let selected_id = self
+                    .panes
+                    .by_key(key)
+                    .zip(self.pane_repo(key))
+                    .and_then(|(p, r)| p.visible(r).get(p.selected).map(|i| i.id.clone()));
+                if let Some(pane) = self.panes.by_key_mut(key) {
+                    pane.show_closed = !pane.show_closed;
+                }
+                let next_ix = selected_id
+                    .and_then(|id| {
+                        let pane = self.panes.by_key(key)?;
+                        let repo = self.pane_repo(key)?;
+                        pane.visible(repo).iter().position(|i| i.id == id)
+                    })
                     .unwrap_or(0);
+                if let Some(pane) = self.panes.by_key_mut(key) {
+                    pane.selected = next_ix;
+                }
             }
             "sort-menu" => {
-                self.sort_menu = !self.sort_menu;
-                self.project_menu = false;
+                if let Some(pane) = self.panes.by_key_mut(key) {
+                    pane.sort_menu = !pane.sort_menu;
+                    pane.project_menu = false;
+                }
             }
             "project-menu" => {
-                self.project_menu = !self.project_menu;
-                self.sort_menu = false;
-                self.reset_menu_ix();
+                let opened = match self.panes.by_key_mut(key) {
+                    Some(pane) => {
+                        pane.project_menu = !pane.project_menu;
+                        pane.sort_menu = false;
+                        pane.reset_menu_ix();
+                        pane.project_menu
+                    }
+                    None => false,
+                };
                 // Clicked open from anywhere: its keys work at once.
-                if self.project_menu {
-                    self.focus_view_itself();
+                if opened {
+                    self.focus_view_itself(key);
                 }
             }
-            "project-close" => self.project_menu = false,
-            "follow" => self.pin(None),
-            "pin" if !arg.is_empty() => self.pin(Some(arg.to_owned())),
-            "sort-close" => self.sort_menu = false,
+            "project-close" => {
+                if let Some(pane) = self.panes.by_key_mut(key) {
+                    pane.project_menu = false;
+                }
+            }
+            "follow" => self.pin(key, None),
+            "pin" if !arg.is_empty() => self.pin(key, Some(arg.to_owned())),
+            "sort-close" => {
+                if let Some(pane) = self.panes.by_key_mut(key) {
+                    pane.sort_menu = false;
+                }
+            }
             "sort" => {
-                if let Some(sort) = Sort::parse(arg) {
-                    self.sort = sort;
-                    self.selected = 0;
+                if let Some(pane) = self.panes.by_key_mut(key) {
+                    if let Some(sort) = Sort::parse(arg) {
+                        pane.sort = sort;
+                        pane.selected = 0;
+                    }
+                    pane.sort_menu = false;
                 }
-                self.sort_menu = false;
             }
-            "open" => self.open_issue(arg.to_owned()),
+            "open" => self.open_issue(key, arg.to_owned()),
             "back" => {
-                self.open = None;
-                self.editing = false;
-                self.notice = None;
-                self.select(self.selected);
-                focus_filter_soon();
+                let selected = match self.panes.by_key_mut(key) {
+                    Some(pane) => {
+                        pane.open = None;
+                        pane.editing = false;
+                        pane.notice = None;
+                        pane.selected
+                    }
+                    None => 0,
+                };
+                self.select(key, selected);
+                focus_filter_soon(key);
             }
             "edit" => {
-                if let Some((title, desc)) =
-                    self.issue(&open).map(|i| (i.title.clone(), i.description.clone()))
-                {
-                    self.edit_title = title;
-                    self.edit_desc = desc;
-                    self.editing = true;
+                let fields = self
+                    .pane_repo(key)
+                    .and_then(|r| r.issue(&open))
+                    .map(|i| (i.title.clone(), i.description.clone()));
+                if let Some((title, desc)) = fields {
+                    if let Some(pane) = self.panes.by_key_mut(key) {
+                        pane.edit_title = title;
+                        pane.edit_desc = desc;
+                        pane.editing = true;
+                    }
                     // The inputs exist once drawn (the first edit draws them).
-                    self.fill_edit();
-                    host::set_timer(30, "fill-edit");
+                    self.fill_edit(key);
+                    host::set_timer(30, &format!("fill-edit:{key}"));
                 }
             }
-            "cancel-edit" => self.editing = false,
+            "cancel-edit" => {
+                if let Some(pane) = self.panes.by_key_mut(key) {
+                    pane.editing = false;
+                }
+            }
             "save" => {
-                let (title, desc) =
-                    (self.edit_title.trim().to_owned(), self.edit_desc.trim().to_owned());
-                self.editing = false;
-                self.update(&open, |i| {
+                let Some((title, desc)) = self.panes.by_key_mut(key).map(|pane| {
+                    pane.editing = false;
+                    (pane.edit_title.trim().to_owned(), pane.edit_desc.trim().to_owned())
+                }) else {
+                    return;
+                };
+                self.update(key, &open, |i| {
                     if !title.is_empty() {
                         i.title = title;
                     }
@@ -1863,28 +2482,31 @@ impl Tasks {
             "status" => {
                 if let Some(status) = Status::parse(arg) {
                     // Picking "In progress" doesn't claim; leaving it clears a claim.
-                    if status != Status::InProgress {
-                        let _ = cli::unclaim(&self.shown(), &open);
+                    if status != Status::InProgress
+                        && let Some(shown) = self.panes.by_key(key).map(PaneUi::shown)
+                    {
+                        let _ = cli::unclaim(&shown, &open);
                     }
-                    self.update(&open, |i| i.status = status);
+                    self.update(key, &open, |i| i.status = status);
                 }
             }
             "priority" => {
                 if let Ok(p) = arg.parse::<u8>() {
-                    self.update(&open, |i| i.priority = p.min(4));
+                    self.update(key, &open, |i| i.priority = p.min(4));
                 }
             }
             "size" => {
                 if let Ok(z) = arg.parse::<u8>() {
-                    self.update(&open, |i| i.size = z.min(5));
+                    self.update(key, &open, |i| i.size = z.min(5));
                 }
             }
-            "comment" => self.post_comment(arg, false),
-            "screenshot" => self.post_comment(arg, true),
-            "start" => self.start(arg),
+            "comment" => self.post_comment(key, arg, false),
+            "screenshot" => self.post_comment(key, arg, true),
+            "start" => self.start(key, arg),
             "unclaim" => {
-                let result = cli::unclaim(&self.shown(), arg);
-                self.act(result);
+                let Some(shown) = self.panes.by_key(key).map(PaneUi::shown) else { return };
+                let result = cli::unclaim(&shown, arg);
+                self.act(key, result);
             }
             "thread" => host::open(&Ref::thread(arg).to_string(), Placement::Auto),
             // An archived thread that claimed an issue: back in its project,
@@ -1900,3 +2522,39 @@ impl Tasks {
 }
 
 export_plugin!(Tasks, worker: scan::Scanner);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_state_round_trips_per_slot() {
+        let mut tasks = Tasks::default();
+        tasks.panes.insert_slot(
+            "pane-1".into(),
+            PaneUi {
+                open: Some("T-1p2j".into()),
+                sort: Sort::Updated,
+                pinned: Some("/repo/a".into()),
+                show_closed: true,
+                ..PaneUi::default()
+            },
+        );
+        tasks
+            .panes
+            .insert_slot("pane-2".into(), PaneUi { sort: Sort::Created, ..PaneUi::default() });
+        // A pane with all defaults isn't serialized.
+        tasks.panes.insert_slot("pane-3".into(), PaneUi::default());
+
+        let saved = tasks.save_state().expect("should serialize");
+        let parsed = Value::parse(&saved).expect("valid JSON");
+        let panes = parsed.get("panes").and_then(Value::as_object).expect("panes object");
+        assert_eq!(panes.len(), 2);
+        assert_eq!(panes["pane-1"].get("open").and_then(Value::as_str), Some("T-1p2j"));
+        assert_eq!(panes["pane-1"].get("sort").and_then(Value::as_str), Some("updated"));
+        assert_eq!(panes["pane-1"].get("pinned").and_then(Value::as_str), Some("/repo/a"));
+        assert_eq!(panes["pane-1"].get("show_closed").and_then(Value::as_bool), Some(true));
+        assert_eq!(panes["pane-2"].get("sort").and_then(Value::as_str), Some("created"));
+        assert!(!panes.contains_key("pane-3"));
+    }
+}

@@ -10,12 +10,13 @@
 
 use std::{
     cmp::Reverse,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Write as _,
 };
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
+    panes::Panes,
     *,
 };
 
@@ -23,6 +24,10 @@ const ID: &str = "hal.task-manager";
 const PANEL: &str = "main";
 /// The scrolling box of rows, for `scroll_to_child`.
 const ROWS: &str = "rows";
+
+fn rows_id(pane_key: &str) -> String {
+    format!("{ROWS}:{pane_key}")
+}
 /// How often the figures refresh.
 const TICK_MS: u32 = 1000;
 /// Below this width the PID column goes.
@@ -72,9 +77,29 @@ struct Saved {
 }
 persist!(Saved { sort, expanded, collapsed, selected });
 
+/// Per-pane UI state (keyed by layout slot via [`Panes`]), so two Task Manager
+/// panes can sort, expand and select independently and workspace switches don't
+/// reset them.
+#[derive(Default)]
+struct PaneUi {
+    saved: Saved,
+    /// A line under the table: what just happened, or what a key needs.
+    status: Option<String>,
+    /// A thread's session the user pressed "end" on once: pressing again ends it.
+    confirm_end: Option<String>,
+    /// Where the selected row was last shown: where the selection stays when
+    /// that row goes away (its process ended).
+    last_selected: usize,
+}
+
 #[derive(Default)]
 struct TaskManager {
-    saved: Saved,
+    /// Per-pane UI state, keyed by layout slot.
+    panes: Panes<PaneUi>,
+    /// Legacy single-pane saved state, handed to the first pane that opens.
+    legacy: Option<Saved>,
+    /// The view that last handled an event.
+    view: Option<u64>,
     /// The newest reading and the one before it (for CPU rates).
     now: Option<UsageSample>,
     before: Option<UsageSample>,
@@ -84,13 +109,6 @@ struct TaskManager {
     /// instance armed has another token and is dropped, so the chains
     /// don't double up.
     ticking: Option<String>,
-    /// A line under the table: what just happened, or what a key needs.
-    status: Option<String>,
-    /// A thread's session the user pressed "end" on once: pressing again ends it.
-    confirm_end: Option<String>,
-    /// Where the selected row was last shown: where the selection stays when
-    /// that row goes away (its process ended).
-    last_selected: usize,
 }
 
 /// What a row stands for, and so what its keys do.
@@ -173,33 +191,56 @@ impl Plugin for TaskManager {
 
     fn init(&mut self, _previous: Option<String>) {
         // The figures refresh on the panel's own timer. Rows are named
-        // after their threads (`threads`), and the footer shows the keys
-        // (`keybindings`).
-        interests::subscribe(&[Interest::all(Topic::Threads), Interest::all(Topic::Keybindings)]);
-        if let Some(saved) = session::load::<Saved>("view") {
-            self.saved = saved;
+        // after their threads (`threads`), panes are keyed by slot (`views`),
+        // and the footer shows the keys (`keybindings`).
+        interests::subscribe(&[
+            Interest::all(Topic::Threads),
+            Interest::all(Topic::Views),
+            Interest::all(Topic::Keybindings),
+        ]);
+        if let Some(saved) = session::load::<BTreeMap<String, Saved>>("panes") {
+            for (slot, saved) in saved {
+                self.panes.insert_slot(slot, PaneUi { saved, ..PaneUi::default() });
+            }
+        } else if let Some(saved) = session::load::<Saved>("view") {
+            self.legacy = Some(saved);
         }
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
         self.sync_keys();
+        self.panes.learn(view.id);
         if self.now.is_none() {
             self.refresh();
         }
         self.tick();
-        let rows = self.rows();
+        let legacy = self.legacy.take();
+        let _ = self.panes.get_or_insert_with(view.id, || PaneUi {
+            saved: legacy.unwrap_or_default(),
+            ..PaneUi::default()
+        });
+        let rows = self.rows(view.id);
         let wide = view.width == 0. || view.width >= NARROW;
-        let selected = self.selected_index(&rows);
-        if let Some(ix) = selected {
-            self.last_selected = ix;
-            self.saved.selected.clone_from(&rows[ix].node.key);
+        let selected = self.selected_index(view.id, &rows);
+        if let Some(ix) = selected
+            && let Some(pane) = self.panes.get_mut(view.id)
+        {
+            pane.last_selected = ix;
+            pane.saved.selected.clone_from(&rows[ix].node.key);
         }
+        let key = self.panes.key(view.id);
         let body = match &self.now {
-            Some(now) if now.sampled_at > 0 => {
-                div().id(ROWS).flex_1().min_h_0().scroll_y().flex_col().px(6.).py(4.).children(
+            Some(now) if now.sampled_at > 0 => div()
+                .id(rows_id(&key))
+                .flex_1()
+                .min_h_0()
+                .scroll_y()
+                .flex_col()
+                .px(6.)
+                .py(4.)
+                .children(
                     rows.iter().enumerate().map(|(ix, r)| row(r, Some(ix) == selected, wide)),
-                )
-            }
+                ),
             _ => div()
                 .flex_1()
                 .flex_row()
@@ -214,12 +255,16 @@ impl Plugin for TaskManager {
             .flex_col()
             .on_click(action("focus", view.id))
             .child(self.summary())
-            .child(self.header(wide))
+            .child(self.header(view.id, wide))
             .child(body)
-            .child(self.footer())
+            .child(self.footer(view.id))
     }
 
-    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
+        if let Some(view) = view {
+            self.panes.learn(view.id);
+            self.view = Some(view.id);
+        }
         match event {
             UiEvent::Timer(t) => {
                 if self.ticking.as_ref() == Some(&t) {
@@ -231,16 +276,26 @@ impl Plugin for TaskManager {
             UiEvent::Command(command) if command == "open" => {
                 host::open(&Ref::panel(format!("{ID}/{PANEL}")).to_string(), Placement::Auto);
             }
-            UiEvent::Action(action) => self.action(&action),
-            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),
+            UiEvent::Action(action) => self.action(view.map(|v| v.id).or(self.view), &action),
+            UiEvent::InputKey((input, key)) if input.id.is_empty() => {
+                if let Some(id) = view.map(|v| v.id).or(self.view) {
+                    self.key(id, &key);
+                }
+            }
             _ => {}
         }
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
-        if matches!(event, HostEvent::KeybindingsChanged) {
-            self.keys = None;
-            host::request_render();
+        match event {
+            HostEvent::KeybindingsChanged => {
+                self.keys = None;
+                host::request_render();
+            }
+            HostEvent::ViewsChanged => {
+                self.panes.sync(ID);
+            }
+            _ => {}
         }
     }
 
@@ -286,7 +341,9 @@ impl TaskManager {
     }
 
     fn save(&self) {
-        session::save("view", &self.saved);
+        let saved: BTreeMap<String, Saved> =
+            self.panes.iter_slots().map(|(slot, p)| (slot.to_owned(), p.saved.clone())).collect();
+        session::save("panes", &saved);
     }
 
     fn keys_of(&self, name: &str) -> &[String] {
@@ -309,78 +366,89 @@ impl TaskManager {
 
     // ---- The model ---------------------------------------------------------------
 
-    fn rows(&self) -> Vec<Row> {
+    fn rows(&self, view: u64) -> Vec<Row> {
         let Some(now) = &self.now else {
             return Vec::new();
         };
+        let saved = self.panes.get(view).map(|p| &p.saved);
+        let sort = saved.map_or(Sort::Memory, |s| s.sort);
         let titles: HashMap<String, String> =
             host::threads().into_iter().map(|t| (t.id, t.title.unwrap_or_default())).collect();
         let nodes = tree(now, self.before.as_ref(), &titles);
         let mut rows = Vec::new();
-        let expanded: HashSet<&str> = self.saved.expanded.iter().map(String::as_str).collect();
-        let collapsed: HashSet<&str> = self.saved.collapsed.iter().map(String::as_str).collect();
+        let expanded: HashSet<&str> =
+            saved.into_iter().flat_map(|s| s.expanded.iter().map(String::as_str)).collect();
+        let collapsed: HashSet<&str> =
+            saved.into_iter().flat_map(|s| s.collapsed.iter().map(String::as_str)).collect();
         let is_open = |node: &Node| {
             !node.children.is_empty()
                 && (expanded.contains(node.key.as_str())
                     || (node.open_by_default && !collapsed.contains(node.key.as_str())))
         };
-        flatten(nodes, 0, self.saved.sort, &is_open, &mut rows);
+        flatten(nodes, 0, sort, &is_open, &mut rows);
         rows
     }
 
-    fn selected_index(&self, rows: &[Row]) -> Option<usize> {
+    fn selected_index(&self, view: u64, rows: &[Row]) -> Option<usize> {
         if rows.is_empty() {
             return None;
         }
-        let gone = self.last_selected.min(rows.len() - 1);
-        Some(rows.iter().position(|r| r.node.key == self.saved.selected).unwrap_or(gone))
+        let (selected, last) =
+            self.panes.get(view).map_or(("", 0), |p| (p.saved.selected.as_str(), p.last_selected));
+        let gone = last.min(rows.len() - 1);
+        Some(rows.iter().position(|r| r.node.key == selected).unwrap_or(gone))
     }
 
-    fn select(&mut self, key: &str) {
-        if self.saved.selected != key {
-            self.saved.selected = key.to_owned();
-            self.confirm_end = None;
+    fn select(&mut self, view: u64, key: &str) {
+        let pane = self.panes.get_or_default(view);
+        if pane.saved.selected != key {
+            pane.saved.selected = key.to_owned();
+            pane.confirm_end = None;
             self.save();
         }
     }
 
-    fn set_open(&mut self, key: &str, open: bool) {
-        self.saved.expanded.retain(|k| k != key);
-        self.saved.collapsed.retain(|k| k != key);
+    fn set_open(&mut self, view: u64, key: &str, open: bool) {
+        let pane = self.panes.get_or_default(view);
+        pane.saved.expanded.retain(|k| k != key);
+        pane.saved.collapsed.retain(|k| k != key);
         if open {
-            self.saved.expanded.push(key.to_owned());
+            pane.saved.expanded.push(key.to_owned());
         } else {
-            self.saved.collapsed.push(key.to_owned());
+            pane.saved.collapsed.push(key.to_owned());
         }
         self.save();
     }
 
     // ---- Doing things -----------------------------------------------------------------
 
-    fn action(&mut self, action: &str) {
+    fn action(&mut self, view: Option<u64>, action: &str) {
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
-        match name {
-            "focus" => {
-                if let Ok(view) = arg.parse() {
-                    host::focus_view_itself(view);
-                }
+        if name == "focus" {
+            if let Ok(view) = arg.parse() {
+                host::focus_view_itself(view);
             }
+            host::request_render();
+            return;
+        }
+        let Some(view) = view else { return };
+        match name {
             "sort" => {
-                self.saved.sort = match arg {
+                self.panes.get_or_default(view).saved.sort = match arg {
                     "cpu" => Sort::Cpu,
                     "name" => Sort::Name,
                     _ => Sort::Memory,
                 };
                 self.save();
             }
-            "select" => self.select(arg),
+            "select" => self.select(view, arg),
             "toggle" => {
-                self.select(arg);
-                self.run("toggle");
+                self.select(view, arg);
+                self.run(view, "toggle");
             }
             "open" | "end" | "force" | "reload" => {
-                self.select(arg);
-                self.run(name);
+                self.select(view, arg);
+                self.run(view, name);
             }
             _ => {}
         }
@@ -388,111 +456,128 @@ impl TaskManager {
     }
 
     /// A key the panel took while it had the keyboard.
-    fn key(&mut self, key: &str) {
+    fn key(&mut self, view: u64, key: &str) {
         let Some((name, ..)) =
             KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key))
         else {
             return;
         };
         match *name {
-            "next" => self.step(1),
-            "prev" => self.step(-1),
+            "next" => self.step(view, 1),
+            "prev" => self.step(view, -1),
             "sort" => {
-                self.saved.sort = self.saved.sort.next();
+                let pane = self.panes.get_or_default(view);
+                pane.saved.sort = pane.saved.sort.next();
                 self.save();
             }
-            other => self.run(other),
+            other => self.run(view, other),
         }
         host::request_render();
     }
 
-    fn step(&mut self, by: isize) {
-        let rows = self.rows();
-        let Some(here) = self.selected_index(&rows) else {
+    fn step(&mut self, view: u64, by: isize) {
+        let rows = self.rows(view);
+        let Some(here) = self.selected_index(view, &rows) else {
             return;
         };
         let Some(next) = here.checked_add_signed(by).filter(|ix| *ix < rows.len()) else {
             return;
         };
-        self.select(&rows[next].node.key.clone());
-        host::scroll_to_child(ROWS, u32::try_from(next).unwrap_or(u32::MAX));
+        self.select(view, &rows[next].node.key.clone());
+        let key = self.panes.key(view);
+        host::scroll_to_child(&rows_id(&key), u32::try_from(next).unwrap_or(u32::MAX));
     }
 
     /// Do `what` to the selected row.
-    fn run(&mut self, what: &str) {
-        let rows = self.rows();
-        let Some(ix) = self.selected_index(&rows) else {
+    fn run(&mut self, view: u64, what: &str) {
+        let rows = self.rows(view);
+        let Some(ix) = self.selected_index(view, &rows) else {
             return;
         };
         let row = &rows[ix];
         let key = row.node.key.clone();
         match what {
-            "expand" if row.expandable => self.set_open(&key, true),
-            "collapse" if row.open => self.set_open(&key, false),
+            "expand" if row.expandable => self.set_open(view, &key, true),
+            "collapse" if row.open => self.set_open(view, &key, false),
             // On a row inside another: go up to it.
             "collapse" if row.depth > 0 => {
                 if let Some(parent) = rows[..ix].iter().rev().find(|r| r.depth < row.depth) {
                     let parent = parent.node.key.clone();
-                    self.select(&parent);
+                    self.select(view, &parent);
                     if let Some(at) = rows.iter().position(|r| r.node.key == parent) {
-                        host::scroll_to_child(ROWS, u32::try_from(at).unwrap_or(u32::MAX));
+                        let pane_key = self.panes.key(view);
+                        host::scroll_to_child(
+                            &rows_id(&pane_key),
+                            u32::try_from(at).unwrap_or(u32::MAX),
+                        );
                     }
                 }
             }
-            "toggle" if row.expandable => self.set_open(&key, !row.open),
+            "toggle" if row.expandable => self.set_open(view, &key, !row.open),
             "open" => match &row.node.target {
                 Target::Thread { id, .. } => {
                     host::open(&Ref::thread(id.clone()).to_string(), Placement::Auto)
                 }
-                _ if row.expandable => self.set_open(&key, !row.open),
+                _ if row.expandable => self.set_open(view, &key, !row.open),
                 _ => {}
             },
             "reload" => match &row.node.target {
                 Target::Plugin(id) => {
                     host::reload_plugin(id);
-                    self.status = Some(format!("Reloaded {}.", row.node.label));
+                    self.panes.get_or_default(view).status =
+                        Some(format!("Reloaded {}.", row.node.label));
                 }
-                _ => self.status = Some("Only a plugin can be reloaded.".into()),
+                _ => {
+                    self.panes.get_or_default(view).status =
+                        Some("Only a plugin can be reloaded.".into());
+                }
             },
-            "end" | "force" => self.end(row.clone(), what == "force"),
+            "end" | "force" => self.end(view, row.clone(), what == "force"),
             _ => {}
         }
     }
 
-    fn end(&mut self, row: Row, force: bool) {
+    fn end(&mut self, view: u64, row: Row, force: bool) {
         let (pid, thread) = match &row.node.target {
             Target::Thread { pid, .. } => (*pid, true),
             Target::Process(pid) => (*pid, false),
             _ => {
-                self.status =
+                self.panes.get_or_default(view).status =
                     Some("That's part of the app itself: there's no process to end.".into());
                 return;
             }
         };
         // Ending a session stops the thread's turn: make sure.
-        if thread && self.confirm_end.as_deref() != Some(row.node.key.as_str()) {
+        let confirmed = self
+            .panes
+            .get(view)
+            .is_some_and(|p| p.confirm_end.as_deref() == Some(row.node.key.as_str()));
+        if thread && !confirmed {
             let key = self
                 .keys_of(if force { "force" } else { "end" })
                 .first()
                 .cloned()
                 .unwrap_or_default();
-            self.status = Some(format!(
+            let pane = self.panes.get_or_default(view);
+            pane.status = Some(format!(
                 "Ending “{}” stops its Claude session and any turn in progress. Press {} again to end it.",
                 row.node.label,
                 util::pretty_keys(&key)
             ));
-            self.confirm_end = Some(row.node.key);
+            pane.confirm_end = Some(row.node.key);
             return;
         }
-        self.confirm_end = None;
-        self.status = Some(match host::end_process(pid, force) {
+        let status = match host::end_process(pid, force) {
             Ok(()) => format!(
                 "{} {} (pid {pid}).",
                 if force { "Killed" } else { "Ended" },
                 row.node.label
             ),
             Err(err) => err,
-        });
+        };
+        let pane = self.panes.get_or_default(view);
+        pane.confirm_end = None;
+        pane.status = Some(status);
     }
 
     // ---- Drawing --------------------------------------------------------------------
@@ -533,8 +618,8 @@ impl TaskManager {
             .child(text(parts.join(" · ")).text_xs().text_color("text-muted").nowrap())
     }
 
-    fn header(&self, wide: bool) -> El {
-        let sort = self.saved.sort;
+    fn header(&self, view: u64, wide: bool) -> El {
+        let sort = self.panes.get(view).map_or(Sort::Memory, |p| p.saved.sort);
         let column = |label: &str, by: Sort, arg: &str| {
             let on = sort == by;
             div()
@@ -570,7 +655,7 @@ impl TaskManager {
             .child(div().w(54.))
     }
 
-    fn footer(&self) -> El {
+    fn footer(&self, view: u64) -> El {
         let key = |name: &str| {
             self.keys_of(name).first().map(|k| util::pretty_keys(k)).unwrap_or_default()
         };
@@ -582,12 +667,13 @@ impl TaskManager {
             format!("{} reload plugin", key("reload")),
             format!("{} sort", key("sort")),
         ];
+        let status = self.panes.get(view).and_then(|p| p.status.clone());
         div()
             .flex_none()
             .flex_col()
             .border_t(1.)
             .border_color("border")
-            .when_some(self.status.clone(), |d, status| {
+            .when_some(status, |d, status| {
                 d.child(div().px(12.).pt(6.).text_xs().text_color("text-muted").child(status))
             })
             .child(

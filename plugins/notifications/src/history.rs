@@ -7,7 +7,7 @@
 //! [`MAX_KEPT`]). An entry is unread until the user clicks or dismisses it
 //! (as a toast or here) or marks them all read.
 
-use hal_sdk::*;
+use hal_sdk::{panes::Panes, *};
 
 /// The panel's name.
 pub const PANEL: &str = "history";
@@ -16,6 +16,10 @@ const KV: &str = "history";
 const MAX_KEPT: usize = 200;
 /// The scrolling list, for `scroll_to_child`.
 const ROWS: &str = "history-rows";
+
+fn rows_id(pane_key: &str) -> String {
+    format!("{ROWS}:{pane_key}")
+}
 /// The longest body a row shows.
 const MAX_BODY: usize = 300;
 /// The timer that draws the ages again.
@@ -52,12 +56,18 @@ pub struct Entry {
 
 persist!(Entry { id, source, source_name, kind, level, title, body, open, at, closed, read });
 
+/// Per-pane selection state for Notification history, keyed by layout slot.
+#[derive(Default)]
+struct PaneUi {
+    selected: Option<u64>,
+}
+
 #[derive(Default)]
 pub struct History {
     /// Oldest first.
     entries: Vec<Entry>,
-    /// The selected entry's id.
-    selected: Option<u64>,
+    /// Per-pane selection, keyed by layout slot.
+    panes: Panes<PaneUi>,
     /// The keys bound to [`KEYS`] now, once asked.
     keys: Option<Vec<(&'static str, Vec<String>)>>,
     /// The timer set to draw the ages ("4m") again, by token.
@@ -129,6 +139,10 @@ impl History {
         self.keys = None;
     }
 
+    pub fn views_changed(&mut self) {
+        self.panes.sync(super::ID);
+    }
+
     /// The entries newest first, as the panel lists them.
     fn newest_first(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter().rev()
@@ -136,11 +150,13 @@ impl History {
 
     /// Open entry `id`: still live, it's as if its toast were clicked;
     /// otherwise what it's about is shown, if anything.
-    fn open(&mut self, id: u64) {
+    fn open(&mut self, view: Option<u64>, id: u64) {
         let Some(e) = self.entries.iter().find(|e| e.id == id).cloned() else {
             return;
         };
-        self.selected = Some(id);
+        if let Some(view) = view {
+            self.panes.get_or_default(view).selected = Some(id);
+        }
         self.mark_read(id);
         if !e.closed {
             host::activate_notification(id, None);
@@ -160,7 +176,12 @@ impl History {
         let below = at.checked_sub(1).and_then(|i| self.entries.get(i)).map(|e| e.id);
         let above = self.entries.get(at + 1).map(|e| e.id);
         self.entries.remove(at);
-        self.selected = below.or(above);
+        let next = below.or(above);
+        for pane in self.panes.values_mut() {
+            if pane.selected == Some(id) {
+                pane.selected = next;
+            }
+        }
         self.save();
     }
 
@@ -177,38 +198,47 @@ impl History {
         for e in &mut self.entries {
             e.read = true;
         }
-        self.selected = None;
+        for pane in self.panes.values_mut() {
+            pane.selected = None;
+        }
         self.save();
     }
 
     /// Move the selection `step` rows down the panel (towards older ones).
-    fn step(&mut self, step: isize) {
+    fn step(&mut self, view: u64, step: isize) {
         let ids: Vec<u64> = self.newest_first().map(|e| e.id).collect();
         if ids.is_empty() {
             return;
         }
-        let here = self.selected.and_then(|id| ids.iter().position(|&i| i == id));
+        let selected = self.panes.get(view).and_then(|p| p.selected);
+        let here = selected.and_then(|id| ids.iter().position(|&i| i == id));
         let next = match here {
             None => 0,
             Some(ix) => ix.saturating_add_signed(step).min(ids.len() - 1),
         };
-        self.selected = Some(ids[next]);
-        host::scroll_to_child(ROWS, u32::try_from(next).unwrap_or(u32::MAX));
+        self.panes.get_or_default(view).selected = Some(ids[next]);
+        let key = self.panes.key(view);
+        host::scroll_to_child(&rows_id(&key), u32::try_from(next).unwrap_or(u32::MAX));
     }
 
-    /// The selected entry, or the newest.
-    fn current(&self) -> Option<u64> {
-        self.selected
+    /// The selected entry in `view`, or the newest.
+    fn current(&self, view: u64) -> Option<u64> {
+        self.panes
+            .get(view)
+            .and_then(|p| p.selected)
             .filter(|id| self.entries.iter().any(|e| e.id == *id))
             .or_else(|| self.newest_first().next().map(|e| e.id))
     }
 
     /// An action from the panel ("history-open:<id>", …); whether it was one.
-    pub fn action(&mut self, name: &str, arg: &str) -> bool {
+    pub fn action(&mut self, view: Option<&ViewInfo>, name: &str, arg: &str) -> bool {
+        if let Some(view) = view {
+            self.panes.learn(view.id);
+        }
         let id = arg.parse::<u64>().ok();
         match (name, id) {
             ("history-focus", Some(view)) => host::focus_view_itself(view),
-            ("history-open", Some(id)) => self.open(id),
+            ("history-open", Some(id)) => self.open(view.map(|v| v.id), id),
             ("history-remove", Some(id)) => self.remove(id),
             ("history-read", _) => self.mark_all_read(),
             ("history-clear", _) => self.clear(),
@@ -218,7 +248,9 @@ impl History {
     }
 
     /// A key pressed while the panel has the keyboard.
-    pub fn key(&mut self, key: &str) {
+    pub fn key(&mut self, view: Option<&ViewInfo>, key: &str) {
+        let Some(view) = view else { return };
+        self.panes.learn(view.id);
         let Some(name) = KEYS
             .iter()
             .map(|(name, ..)| *name)
@@ -227,15 +259,15 @@ impl History {
             return;
         };
         match name {
-            "history-next" => self.step(1),
-            "history-prev" => self.step(-1),
+            "history-next" => self.step(view.id, 1),
+            "history-prev" => self.step(view.id, -1),
             "history-open" => {
-                if let Some(id) = self.current() {
-                    self.open(id);
+                if let Some(id) = self.current(view.id) {
+                    self.open(Some(view.id), id);
                 }
             }
             "history-remove" => {
-                if let Some(id) = self.current() {
+                if let Some(id) = self.current(view.id) {
                     self.remove(id);
                 }
             }
@@ -266,6 +298,8 @@ impl History {
     /// The panel. `toasts`: the notifications whose toasts are up now.
     pub fn render(&mut self, view: &ViewInfo, toasts: &[u64]) -> El {
         self.sync_keys();
+        self.panes.learn(view.id);
+        let key = self.panes.key(view.id);
         // Ages count in minutes: draw them again once a minute while the
         // panel is drawn. Nothing else does while the list is quiet.
         if self.ages_timer.is_none() {
@@ -275,7 +309,7 @@ impl History {
         }
         let now_ms = host::now().saturating_mul(1000);
         // The selection shows only while the panel has the keyboard.
-        let selected = self.current().filter(|_| host::focused_view() == Some(view.id));
+        let selected = self.current(view.id).filter(|_| host::focused_view() == Some(view.id));
         let unread = self.unread();
         let rows: Vec<El> = self
             .newest_first()
@@ -337,7 +371,7 @@ impl History {
             .flex_col()
             .on_click(action("history-focus", view.id))
             .child(header)
-            .child(div().id(ROWS).flex_1().min_h(0.).scroll_y().flex_col().child(body))
+            .child(div().id(rows_id(&key)).flex_1().min_h(0.).scroll_y().flex_col().child(body))
             .child(
                 div()
                     .flex_none()

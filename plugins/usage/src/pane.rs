@@ -111,7 +111,9 @@ pub fn followed() -> Option<String> {
     workspace::here().or_active_thread().thread().map(str::to_owned).or_else(host::active_thread)
 }
 
-/// A pane on screen.
+/// A pane's own state (keyed by layout slot via `Panes`), so two panes never
+/// share zoom, scroll, selection, expanded turns or units, and workspace
+/// switches don't reset them.
 #[derive(Default)]
 pub struct PaneView {
     /// What it was drawn for last (its reference).
@@ -121,6 +123,8 @@ pub struct PaneView {
     launched: bool,
     /// The thread drawn last: another one starts over.
     thread: Option<String>,
+    /// Bars in tokens rather than dollars for this pane.
+    pub tokens: bool,
     /// The header's menu is open, and the row its highlight is on.
     pub menu: bool,
     menu_at: usize,
@@ -139,17 +143,18 @@ pub struct PaneView {
     expanded_rev: u64,
     /// The chart as last built, and what it was built from: a thread
     /// streaming renders the pane often with nothing new to show.
-    chart: Option<(ChartKey, El)>,
+    pub(crate) chart: Option<(ChartKey, El)>,
 }
 
 /// What a pane's chart depends on: the data's version, dollars or tokens,
 /// width, zoom, scroll, selection, the picked marker, what's expanded and
 /// the time zone (its labels).
-type ChartKey = (u64, bool, u64, Option<u64>, u64, Option<BarId>, Option<usize>, u64, i32);
+pub(crate) type ChartKey =
+    (u64, bool, u64, Option<u64>, u64, Option<BarId>, Option<usize>, u64, i32);
 
-/// The vector scene of pane `view`'s lines.
-pub fn scene_name(view: u64) -> String {
-    format!("lines-{view}")
+/// The vector scene of pane `key`'s lines.
+pub fn scene_name(key: &str) -> String {
+    format!("lines-{key}")
 }
 
 /// A row of the thread menu.
@@ -261,37 +266,53 @@ struct Labels {
 impl UsagePlugin {
     pub(crate) fn pane(&mut self, view: &ViewInfo) -> El {
         self.sync_keys();
+        self.panes.learn(view.id);
+        let key = self.panes.key(view.id);
         let reference = view.reference.clone();
-        let pane = self.panes.entry(view.id).or_default();
-        if pane.reference != reference {
-            if pane.chart.is_some() {
-                host::clear_vector_scene(&scene_name(view.id));
+        let default_tokens = self.tokens;
+        let (source, menu, tokens) = {
+            let pane = self.panes.get_or_insert_with(view.id, || PaneView {
+                tokens: default_tokens,
+                ..PaneView::default()
+            });
+            if pane.reference != reference {
+                if pane.chart.take().is_some() {
+                    host::clear_vector_scene(&scene_name(&key));
+                }
+                pane.reference = reference.clone();
+                pane.launched = false;
+                pane.menu = false;
+                pane.menu_at = 0;
             }
-            *pane = PaneView { reference: reference.clone(), ..PaneView::default() };
-        }
-        let mut source = Source::of(view);
-        if source == Source::Launcher {
-            // The launcher becomes a pane following the thread you're in.
-            if !pane.launched {
-                pane.launched = true;
-                host::call_plugin(
-                    LAYOUTS,
-                    "show-instead",
-                    &[reference, Source::Follow.reference()],
-                );
+            let mut source = Source::of(view);
+            let mut focus = false;
+            if source == Source::Launcher {
+                // The launcher becomes a pane following the thread you're in.
+                if !pane.launched {
+                    pane.launched = true;
+                    host::call_plugin(
+                        LAYOUTS,
+                        "show-instead",
+                        &[reference, Source::Follow.reference()],
+                    );
+                    focus = true;
+                }
+                source = Source::Follow;
+            }
+            pane.source = source.clone();
+            let result = (source, pane.menu.then_some(pane.menu_at), pane.tokens);
+            if focus {
                 self.focus_next = true;
             }
-            source = Source::Follow;
-        }
-        pane.source = source.clone();
-        let menu = pane.menu.then_some(pane.menu_at);
+            result
+        };
         if std::mem::take(&mut self.focus_next) {
             host::focus_view_itself(view.id);
         }
         let labels = self.labels();
         let thread = source.thread();
-        let header = self.header(view.id, &source, thread.as_deref(), menu, &labels);
-        let moved = self.panes.get(&view.id).is_some_and(|p| p.thread != thread);
+        let header = self.header(view.id, &source, thread.as_deref(), menu, tokens, &labels);
+        let moved = self.panes.get(view.id).is_some_and(|p| p.thread != thread);
         let body = match thread {
             None => message(
                 "No thread to show.",
@@ -299,7 +320,7 @@ impl UsagePlugin {
             ),
             Some(thread) => {
                 self.data(&thread);
-                self.body(view, &thread, &labels)
+                self.body(view, &key, &thread, &labels)
             }
         };
         // A following pane moved on: drop the thread it showed, unless
@@ -358,6 +379,7 @@ impl UsagePlugin {
         source: &Source,
         thread: Option<&str>,
         menu: Option<usize>,
+        show_tokens: bool,
         labels: &Labels,
     ) -> El {
         let title = thread
@@ -429,8 +451,8 @@ impl UsagePlugin {
                     .border_color("border")
                     .tooltip(format!("Bars in dollars or tokens ({})", labels.units))
                     .on_click(action("units", ""))
-                    .child(units("$", !self.tokens))
-                    .child(units("Tokens", self.tokens)),
+                    .child(units("$", !show_tokens))
+                    .child(units("Tokens", show_tokens)),
             )
             .child(
                 div()
@@ -445,19 +467,21 @@ impl UsagePlugin {
             )
     }
 
-    fn body(&mut self, view: &ViewInfo, thread: &str, labels: &Labels) -> El {
+    fn body(&mut self, view: &ViewInfo, pane_key: &str, thread: &str, labels: &Labels) -> El {
         let width = if view.width > 0. { f64::from(view.width) - 24. } else { 800. };
         let Some(data) = self.threads.get(thread) else { return div() };
-        let Some(pane) = self.panes.get_mut(&view.id) else { return div() };
+        let Some(pane) = self.panes.get_mut(view.id) else { return div() };
         if pane.thread.as_deref() != Some(thread) {
             if pane.chart.is_some() {
-                host::clear_vector_scene(&scene_name(view.id));
+                host::clear_vector_scene(&scene_name(pane_key));
             }
             let reference = std::mem::take(&mut pane.reference);
+            let tokens = pane.tokens;
             *pane = PaneView {
                 reference,
                 source: pane.source.clone(),
                 launched: true,
+                tokens,
                 ..PaneView::default()
             };
             pane.thread = Some(thread.to_owned());
@@ -475,7 +499,7 @@ impl UsagePlugin {
         let Some(axis) = &data.axis else {
             // Nothing to draw: let the host drop the lines' scene.
             if pane.chart.take().is_some() {
-                host::clear_vector_scene(&scene_name(view.id));
+                host::clear_vector_scene(&scene_name(pane_key));
             }
             let why = if usage.timeless > 0 {
                 "Its turns are from before the app recorded when they ended: only their cost is known."
@@ -487,7 +511,7 @@ impl UsagePlugin {
         pane.clamp(axis);
         let key: ChartKey = (
             data.version,
-            self.tokens,
+            pane.tokens,
             pane.width.to_bits(),
             pane.pps.map(f64::to_bits),
             pane.offset.to_bits(),
@@ -500,7 +524,7 @@ impl UsagePlugin {
             Some((built, chart)) if *built == key => chart.clone(),
             _ => {
                 crate::STATS.charts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let chart = chart(usage, axis, pane, self.tokens, &scene_name(view.id));
+                let chart = chart(usage, axis, pane, pane.tokens, &scene_name(pane_key));
                 pane.chart = Some((key, chart.clone()));
                 chart
             }
@@ -514,14 +538,14 @@ impl UsagePlugin {
             "focus" => host::focus_view_itself(view),
             // The menu's keys are taken only while it's open.
             "menu" => {
-                if let Some(pane) = self.panes.get_mut(&view) {
+                if let Some(pane) = self.panes.get_mut(view) {
                     pane.menu = !pane.menu;
                     pane.menu_at = 0;
                 }
                 self.keys = None;
             }
             "close-menu" => {
-                if let Some(pane) = self.panes.get_mut(&view) {
+                if let Some(pane) = self.panes.get_mut(view) {
                     pane.menu = false;
                 }
                 self.keys = None;
@@ -532,10 +556,10 @@ impl UsagePlugin {
                 let Some((turn, req)) = arg.split_once('|') else { return };
                 let Ok(turn) = turn.parse() else { return };
                 let id = BarId { turn, request: req.parse().ok() };
-                let again = self.panes.get(&view).is_some_and(|p| p.selected == Some(id));
+                let again = self.panes.get(view).is_some_and(|p| p.selected == Some(id));
                 if again {
                     self.pane_key(view, "expand");
-                } else if let Some(pane) = self.panes.get_mut(&view) {
+                } else if let Some(pane) = self.panes.get_mut(view) {
                     pane.selected = Some(id);
                     pane.marker = None;
                 }
@@ -544,7 +568,7 @@ impl UsagePlugin {
             // "item:<id>": a marker's message.
             "item" => {
                 if let (Ok(item), Some(thread)) =
-                    (arg.parse::<u64>(), self.panes.get(&view).and_then(|p| p.thread.clone()))
+                    (arg.parse::<u64>(), self.panes.get(view).and_then(|p| p.thread.clone()))
                 {
                     reveal(&thread, item);
                 }
@@ -560,17 +584,17 @@ impl UsagePlugin {
             return;
         }
         match name {
-            "units" => return self.set_tokens(!self.tokens),
+            "units" => return self.toggle_tokens(Some(view)),
             "follow" => return self.switch(view, &Source::Follow),
             "this-thread" => {
-                if let Some(thread) = self.panes.get(&view).and_then(|p| p.thread.clone()) {
+                if let Some(thread) = self.panes.get(view).and_then(|p| p.thread.clone()) {
                     self.switch(view, &Source::Thread(thread));
                 }
                 return;
             }
             _ => {}
         }
-        let Some(pane) = self.panes.get_mut(&view) else { return };
+        let Some(pane) = self.panes.get_mut(view) else { return };
         let Some(thread) = pane.thread.clone() else { return };
         let Some(data) = self.threads.get(&thread) else { return };
         let (usage, Some(axis)) = (&data.usage, &data.axis) else { return };
@@ -651,7 +675,7 @@ impl UsagePlugin {
     /// The thread menu's keys: open it, move through it, pick, close.
     /// `false` when the key isn't the menu's (it's closed).
     fn menu_key(&mut self, view: u64, name: &str) -> bool {
-        let Some(pane) = self.panes.get_mut(&view) else { return false };
+        let Some(pane) = self.panes.get_mut(view) else { return false };
         if name == "menu" {
             pane.menu = !pane.menu;
             pane.menu_at = 0;
@@ -665,7 +689,7 @@ impl UsagePlugin {
         let source = pane.source.clone();
         let thread = source.thread();
         let entries = menu_entries(&source, thread.as_deref(), &self.labels());
-        let Some(pane) = self.panes.get_mut(&view) else { return false };
+        let Some(pane) = self.panes.get_mut(view) else { return false };
         match name {
             "menu-down" => pane.menu_at = (pane.menu_at + 1).min(entries.len().saturating_sub(1)),
             "menu-up" => pane.menu_at = pane.menu_at.saturating_sub(1),
@@ -686,7 +710,7 @@ impl UsagePlugin {
 
     /// Have pane `view` show `to` instead.
     fn switch(&mut self, view: u64, to: &Source) {
-        let Some(pane) = self.panes.get_mut(&view) else { return };
+        let Some(pane) = self.panes.get_mut(view) else { return };
         pane.menu = false;
         self.keys = None;
         let to = to.reference();

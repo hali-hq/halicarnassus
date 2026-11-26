@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
+    panes::Panes,
     *,
 };
 
@@ -90,6 +91,26 @@ const VIEW_KEYS: [(&str, &str, &[&str]); 17] = [
     ("scroll-right", "Viewer: Scroll right", &["right"]),
 ];
 
+/// Per-pane UI state (keyed by layout slot via [`Panes`]), so two file panes
+/// never share their Find/Go-to-line/Match-case state and switching workspaces
+/// doesn't reset them.
+#[derive(Default)]
+struct PaneUi {
+    /// The file path this pane showed last; switching to a different file
+    /// resets its bars.
+    path: String,
+    goto_open: bool,
+    goto_focus: bool,
+    find_open: bool,
+    find_focus: bool,
+    find_jump: bool,
+    find_query: String,
+    case_sensitive: bool,
+    /// Open language menu: (filter text, highlighted entry).
+    lang_menu: Option<(String, usize)>,
+    lang_focus: bool,
+}
+
 #[derive(Default)]
 struct Viewer {
     /// Open files: absolute path → handle.
@@ -100,28 +121,14 @@ struct Viewer {
     waiting: bool,
     /// The user declined to let this plugin read files.
     declined: bool,
-    /// What each of our views shows, as of its last render: view id → path.
+    /// What each live view shows, as of its last render: view id → path.
     views: BTreeMap<u64, String>,
-    /// Views showing their Go to line box.
-    goto_open: BTreeSet<u64>,
-    /// Views whose Go to line box should get the keyboard once drawn.
-    goto_focus: BTreeSet<u64>,
-    /// Views showing their Find bar, and those whose bar should get the
-    /// keyboard once drawn.
-    find_open: BTreeSet<u64>,
-    find_focus: BTreeSet<u64>,
-    /// Views to take to their file's first match once the search finds one.
-    find_jump: BTreeSet<u64>,
-    /// Match case in searches.
-    case_sensitive: bool,
+    /// Per-pane UI state, keyed by layout slot.
+    panes: Panes<PaneUi>,
     /// A `find-poll` timer is armed.
     polling: bool,
     /// The file view's keys went to the host since this build loaded.
     keys_sent: bool,
-    /// The open language menu: its view, filter and highlighted entry.
-    lang_menu: Option<(u64, String, usize)>,
-    /// Focus the language menu's filter once it's drawn.
-    lang_focus: bool,
     /// Every language the host highlights (fetched when first needed).
     languages: Vec<String>,
     /// Soft wrap (a setting, for every file pane).
@@ -173,6 +180,7 @@ impl Plugin for Viewer {
         let Some(path) = Ref::of(view).and_then(|r| r.id_of(Ref::FILE).map(str::to_owned)) else {
             return notice("No file to show.", None);
         };
+        self.panes.learn(view.id);
         self.views.insert(view.id, path.clone());
         if !self.keys_sent {
             self.send_keys();
@@ -184,22 +192,29 @@ impl Plugin for Viewer {
         }
         let info = handle.and_then(host::file);
         let text_file = info.as_ref().is_some_and(|i| !i.binary);
-        let goto = self.goto_open.contains(&view.id) && text_file;
-        if goto && self.goto_focus.remove(&view.id) {
-            host::focus_input(&input_id(GOTO, view.id));
-        }
-        let find = self.find_open.contains(&view.id) && text_file;
-        if find && self.find_focus.remove(&view.id) {
-            host::focus_input(&input_id(FIND, view.id));
-        }
+        let key = self.panes.key(view.id);
+        let (goto, find, case_sensitive) = {
+            let pane = self.panes.get_or_default(view.id);
+            if pane.path != path {
+                let cs = pane.case_sensitive;
+                *pane = PaneUi { path: path.clone(), case_sensitive: cs, ..PaneUi::default() };
+            }
+            let goto = pane.goto_open && text_file;
+            if goto && std::mem::take(&mut pane.goto_focus) {
+                host::focus_input(&input_id(GOTO, &key));
+            }
+            let find = pane.find_open && text_file;
+            if find && std::mem::take(&mut pane.find_focus) {
+                host::focus_input(&input_id(FIND, &key));
+            }
+            if pane.lang_menu.is_some() && std::mem::take(&mut pane.lang_focus) {
+                host::focus_input(&input_id(LANG, &key));
+            }
+            (goto, find, pane.case_sensitive)
+        };
         let found = handle.filter(|_| find).and_then(host::file_find_state);
-        if found.as_ref().is_some_and(|f| !f.done) || !self.find_jump.is_empty() {
+        if found.as_ref().is_some_and(|f| !f.done) || self.panes.values().any(|p| p.find_jump) {
             self.arm_poll();
-        }
-        if self.lang_menu.as_ref().is_some_and(|(v, _, _)| *v == view.id)
-            && std::mem::take(&mut self.lang_focus)
-        {
-            host::focus_input(&input_id(LANG, view.id));
         }
         let error = self.errors.get(&path).cloned();
         div()
@@ -211,11 +226,11 @@ impl Plugin for Viewer {
                 &path,
                 info.as_ref(),
                 handle.and_then(host::file_view_language),
-                self.language_menu(view.id),
+                self.language_menu(view.id, &key),
                 self.wrap,
             ))
-            .when(goto, |d| d.child(goto_bar(view.id)))
-            .when(find, |d| d.child(find_bar(view.id, found.as_ref(), self.case_sensitive)))
+            .when(goto, |d| d.child(goto_bar(&key)))
+            .when(find, |d| d.child(find_bar(view.id, &key, found.as_ref(), case_sensitive)))
             .child(self.body(&path, handle, info.as_ref(), error.as_deref()))
     }
 
@@ -241,21 +256,35 @@ impl Plugin for Viewer {
 
 impl Viewer {
     fn handle_event(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
+        if let Some(view) = view {
+            self.panes.learn(view.id);
+        }
         let action = match event {
             UiEvent::Action(a) | UiEvent::Command(a) => a,
             UiEvent::InputKey((state, key)) => {
-                if let Some(id) = parse_view(&state.id, GOTO) {
-                    match key.as_str() {
-                        "enter" => {
-                            self.go_to(id, &state.text);
-                            self.close_goto(id);
+                if let Some(pane_key) = parse_key(&state.id, GOTO) {
+                    if let Some(id) =
+                        view.map(|v| v.id).or_else(|| self.panes.view_for_key(pane_key))
+                    {
+                        match key.as_str() {
+                            "enter" => {
+                                self.go_to(id, &state.text);
+                                self.close_goto(id);
+                            }
+                            "escape" => self.close_goto(id),
+                            _ => {}
                         }
-                        "escape" => self.close_goto(id),
-                        _ => {}
                     }
-                } else if let Some(id) = parse_view(&state.id, LANG) {
-                    self.language_key(id, &key);
-                } else if let Some(id) = parse_view(&state.id, FIND) {
+                } else if let Some(pane_key) = parse_key(&state.id, LANG) {
+                    if let Some(id) =
+                        view.map(|v| v.id).or_else(|| self.panes.view_for_key(pane_key))
+                    {
+                        self.language_key(id, &key);
+                    }
+                } else if let Some(pane_key) = parse_key(&state.id, FIND)
+                    && let Some(id) =
+                        view.map(|v| v.id).or_else(|| self.panes.view_for_key(pane_key))
+                {
                     match key.as_str() {
                         "enter" => self.find_next(id, true),
                         "shift-enter" => self.find_next(id, false),
@@ -266,10 +295,15 @@ impl Viewer {
                 return;
             }
             UiEvent::InputChanged(state) => {
-                if let Some(id) = parse_view(&state.id, FIND) {
-                    self.search(id, &state.text);
-                } else if parse_view(&state.id, LANG).is_some()
-                    && let Some((_, filter, at)) = &mut self.lang_menu
+                if let Some(pane_key) = parse_key(&state.id, FIND) {
+                    if let Some(id) =
+                        view.map(|v| v.id).or_else(|| self.panes.view_for_key(pane_key))
+                    {
+                        self.search(id, &state.text);
+                    }
+                } else if let Some(pane_key) = parse_key(&state.id, LANG)
+                    && let Some(pane) = self.panes.by_key_mut(pane_key)
+                    && let Some((filter, at)) = &mut pane.lang_menu
                 {
                     filter.clone_from(&state.text);
                     *at = 0;
@@ -278,8 +312,10 @@ impl Viewer {
             }
             // Clicking away (into the file, say) puts the box away.
             UiEvent::InputFocus((input, false)) => {
-                if let Some(id) = parse_view(&input, GOTO) {
-                    self.goto_open.remove(&id);
+                if let Some(pane_key) = parse_key(&input, GOTO)
+                    && let Some(pane) = self.panes.by_key_mut(pane_key)
+                {
+                    pane.goto_open = false;
                 }
                 return;
             }
@@ -304,31 +340,46 @@ impl Viewer {
         let path = target.and_then(|id| self.path_of(id));
         match (name, target, path) {
             ("go-to-line", Some(id), Some(_)) => {
-                if self.goto_open.contains(&id) {
-                    host::focus_input(&input_id(GOTO, id));
+                let key = self.panes.key(id);
+                let pane = self.panes.get_or_default(id);
+                if pane.goto_open {
+                    host::focus_input(&input_id(GOTO, &key));
                 } else {
-                    self.goto_open.insert(id);
-                    self.goto_focus.insert(id);
+                    pane.goto_open = true;
+                    pane.goto_focus = true;
                 }
             }
             ("find", Some(id), Some(_)) => {
-                if self.find_open.contains(&id) {
-                    host::focus_input(&input_id(FIND, id));
+                let key = self.panes.key(id);
+                let pane = self.panes.get_or_default(id);
+                if pane.find_open {
+                    host::focus_input(&input_id(FIND, &key));
                 } else {
-                    self.find_open.insert(id);
-                    self.find_focus.insert(id);
+                    pane.find_open = true;
+                    pane.find_focus = true;
                 }
             }
             ("language", Some(id), Some(_)) => {
-                if self.lang_menu.as_ref().is_some_and(|(v, _, _)| *v == id) {
-                    self.lang_menu = None;
+                let key = self.panes.key(id);
+                let pane = self.panes.get_or_default(id);
+                if pane.lang_menu.is_some() {
+                    pane.lang_menu = None;
                 } else {
-                    self.lang_menu = Some((id, String::new(), 0));
-                    self.lang_focus = true;
-                    host::set_input_text(&input_id(LANG, id), "");
+                    pane.lang_menu = Some((String::new(), 0));
+                    pane.lang_focus = true;
+                    host::set_input_text(&input_id(LANG, &key), "");
                 }
             }
-            ("close-language", _, _) => self.lang_menu = None,
+            ("close-language", Some(id), _) => {
+                if let Some(pane) = self.panes.get_mut(id) {
+                    pane.lang_menu = None;
+                }
+            }
+            ("close-language", None, _) => {
+                for pane in self.panes.values_mut() {
+                    pane.lang_menu = None;
+                }
+            }
             ("toggle-wrap", _, _) => {
                 self.wrap = !self.wrap;
                 host::kv_set(WRAP_KEY, self.wrap.then_some("on"));
@@ -341,11 +392,17 @@ impl Viewer {
             ("find-previous", Some(id), Some(_)) => self.find_next(id, false),
             ("close-find", Some(id), Some(_)) => self.close_find(id),
             ("match-case", Some(id), Some(_)) => {
-                self.case_sensitive = !self.case_sensitive;
-                if let Some(handle) = self.handle_of(id)
-                    && let Some(found) = host::file_find_state(handle)
-                {
-                    host::file_find(handle, &found.query, self.case_sensitive);
+                let (case_sensitive, query) = {
+                    let pane = self.panes.get_or_default(id);
+                    pane.case_sensitive = !pane.case_sensitive;
+                    (pane.case_sensitive, pane.find_query.clone())
+                };
+                if let Some(handle) = self.handle_of(id) {
+                    let q = host::file_find_state(handle)
+                        .map(|f| f.query)
+                        .filter(|q| !q.is_empty())
+                        .unwrap_or(query);
+                    host::file_find(handle, &q, case_sensitive);
                 }
             }
             ("mention", _, Some(path)) => host::call_plugin("hal.composer", "mention", &[path]),
@@ -430,10 +487,10 @@ impl Viewer {
     }
 
     /// View `id`'s language menu, if it's open there.
-    fn language_menu(&mut self, id: u64) -> Option<El> {
-        let (view, filter, at) = self.lang_menu.clone().filter(|(v, _, _)| *v == id)?;
+    fn language_menu(&mut self, id: u64, key: &str) -> Option<El> {
+        let (filter, at) = self.panes.get(id)?.lang_menu.clone()?;
         let entries = self.language_entries(&filter);
-        let mut list = div().id(format!("lang-list:{view}")).max_h(320.).scroll_y().flex_col();
+        let mut list = div().id(format!("lang-list:{key}")).max_h(320.).scroll_y().flex_col();
         for (ix, name) in entries.iter().enumerate() {
             list = list.child(
                 div()
@@ -444,7 +501,7 @@ impl Viewer {
                     .text_color("text")
                     .when(ix == at, |d| d.bg("surface-hover"))
                     .hover(|s| s.bg("surface-hover"))
-                    .on_click(format!("set-language:{view}:{name}"))
+                    .on_click(format!("set-language:{id}:{name}"))
                     .child(name.clone()),
             );
         }
@@ -454,8 +511,8 @@ impl Viewer {
         }
         Some(
             overlay(OverlayAnchor::BelowRight)
-                .on_click_outside("close-language")
-                .id(format!("lang-menu:{view}"))
+                .on_click_outside(format!("close-language:{id}"))
+                .id(format!("lang-menu:{key}"))
                 .mt(4.)
                 .w(240.)
                 .p(4.)
@@ -476,7 +533,7 @@ impl Viewer {
                         .border_1()
                         .border_color("border")
                         .child(
-                            text_input(input_id(LANG, view), "Filter languages")
+                            text_input(input_id(LANG, key), "Filter languages")
                                 .max_lines(1)
                                 .intercept(&["up", "down", "enter", "escape"]),
                         ),
@@ -487,7 +544,7 @@ impl Viewer {
 
     /// Up / down / Enter / Escape in the language menu's filter.
     fn language_key(&mut self, id: u64, key: &str) {
-        let Some((_, filter, at)) = self.lang_menu.clone() else {
+        let Some((filter, at)) = self.panes.get(id).and_then(|p| p.lang_menu.clone()) else {
             return;
         };
         let entries = self.language_entries(&filter);
@@ -502,22 +559,29 @@ impl Viewer {
                 return;
             }
             "escape" => {
-                self.lang_menu = None;
+                if let Some(pane) = self.panes.get_mut(id) {
+                    pane.lang_menu = None;
+                }
                 host::set_timer(REFOCUS_MS, &format!("{REFOCUS}{id}"));
                 return;
             }
             _ => return,
         };
-        if let Some((_, _, highlighted)) = &mut self.lang_menu {
+        let pane_key = self.panes.key(id);
+        if let Some(pane) = self.panes.get_mut(id)
+            && let Some((_, highlighted)) = &mut pane.lang_menu
+        {
             *highlighted = at;
         }
-        host::scroll_to_child(&format!("lang-list:{id}"), u32::try_from(at).unwrap_or(0));
+        host::scroll_to_child(&format!("lang-list:{pane_key}"), u32::try_from(at).unwrap_or(0));
     }
 
     /// Highlight view `id`'s file as `name` (or guess, or plain), close the
     /// menu and give the keyboard back to the file.
     fn set_language(&mut self, id: u64, name: &str) {
-        self.lang_menu = None;
+        if let Some(pane) = self.panes.get_mut(id) {
+            pane.lang_menu = None;
+        }
         if let Some(handle) = self.handle_of(id) {
             host::set_file_view_language(handle, (name != AUTO).then_some(name));
         }
@@ -527,20 +591,25 @@ impl Viewer {
     /// Search view `id`'s file for `query` as it's typed, and go to the
     /// first match after the cursor once there is one.
     fn search(&mut self, id: u64, query: &str) {
+        let case_sensitive = {
+            let pane = self.panes.get_or_default(id);
+            pane.find_query = query.to_owned();
+            pane.find_jump = !query.is_empty();
+            pane.case_sensitive
+        };
         let Some(handle) = self.handle_of(id) else {
             return;
         };
-        host::file_find(handle, query, self.case_sensitive);
-        if query.is_empty() {
-            self.find_jump.remove(&id);
-        } else {
-            self.find_jump.insert(id);
+        host::file_find(handle, query, case_sensitive);
+        if !query.is_empty() {
             self.arm_poll();
         }
     }
 
     fn find_next(&mut self, id: u64, forward: bool) {
-        self.find_jump.remove(&id);
+        if let Some(pane) = self.panes.get_mut(id) {
+            pane.find_jump = false;
+        }
         if let Some(handle) = self.handle_of(id) {
             host::file_find_next(handle, forward);
         }
@@ -549,30 +618,43 @@ impl Viewer {
     /// Put view `id`'s Find bar away, stop its search (and the highlights),
     /// and give the keyboard back to the file.
     fn close_find(&mut self, id: u64) {
-        self.find_open.remove(&id);
-        self.find_focus.remove(&id);
-        self.find_jump.remove(&id);
+        let key = self.panes.key(id);
+        if let Some(pane) = self.panes.get_mut(id) {
+            pane.find_open = false;
+            pane.find_focus = false;
+            pane.find_jump = false;
+            pane.find_query.clear();
+        }
         if let Some(handle) = self.handle_of(id) {
             host::file_find(handle, "", false);
         }
-        host::set_input_text(&input_id(FIND, id), "");
+        host::set_input_text(&input_id(FIND, &key), "");
         host::set_timer(REFOCUS_MS, &format!("{REFOCUS}{id}"));
     }
 
     /// Take the views waiting for a first match to it, once their search
     /// has one (or give up once it's done without).
     fn jump_to_first_matches(&mut self) {
-        let waiting: Vec<u64> = self.find_jump.iter().copied().collect();
+        let waiting: Vec<u64> = self
+            .views
+            .keys()
+            .copied()
+            .filter(|&id| self.panes.get(id).is_some_and(|p| p.find_jump))
+            .collect();
         for id in waiting {
             let found = self.handle_of(id).and_then(|h| Some((h, host::file_find_state(h)?)));
             match found {
                 Some((handle, found)) if found.matches > 0 => {
                     host::file_find_next(handle, true);
-                    self.find_jump.remove(&id);
+                    if let Some(pane) = self.panes.get_mut(id) {
+                        pane.find_jump = false;
+                    }
                 }
                 Some((_, found)) if !found.done => {}
                 _ => {
-                    self.find_jump.remove(&id);
+                    if let Some(pane) = self.panes.get_mut(id) {
+                        pane.find_jump = false;
+                    }
                 }
             }
         }
@@ -588,9 +670,12 @@ impl Viewer {
     /// Put view `id`'s Go to line box away and give the keyboard back to
     /// its file once a frame without the box is drawn.
     fn close_goto(&mut self, id: u64) {
-        self.goto_open.remove(&id);
-        self.goto_focus.remove(&id);
-        host::set_input_text(&input_id(GOTO, id), "");
+        let key = self.panes.key(id);
+        if let Some(pane) = self.panes.get_mut(id) {
+            pane.goto_open = false;
+            pane.goto_focus = false;
+        }
+        host::set_input_text(&input_id(GOTO, &key), "");
         host::set_timer(REFOCUS_MS, &format!("{REFOCUS}{id}"));
     }
 
@@ -670,13 +755,9 @@ impl Viewer {
     /// more (another workspace's panes count: their views come back).
     fn close_unshown(&mut self) {
         let views = host::views();
+        self.panes.sync_views(&views, ID);
         let ours: BTreeSet<u64> = views.iter().filter(|v| v.plugin == ID).map(|v| v.id).collect();
         self.views.retain(|id, _| ours.contains(id));
-        self.goto_open.retain(|id| ours.contains(id));
-        self.goto_focus.retain(|id| ours.contains(id));
-        self.find_open.retain(|id| ours.contains(id));
-        self.find_focus.retain(|id| ours.contains(id));
-        self.find_jump.retain(|id| ours.contains(id));
         let shown: BTreeSet<String> = views
             .into_iter()
             .filter(|v| v.plugin == ID)
@@ -826,7 +907,7 @@ fn header(
 }
 
 /// The Go to line box, under the header.
-fn goto_bar(view: u64) -> El {
+fn goto_bar(key: &str) -> El {
     div()
         .flex_none()
         .flex_row()
@@ -849,7 +930,7 @@ fn goto_bar(view: u64) -> El {
                 .border_1()
                 .border_color("border")
                 .child(
-                    text_input(input_id(GOTO, view), "Line number")
+                    text_input(input_id(GOTO, key), "Line number")
                         .max_lines(1)
                         .intercept(&["enter", "escape"]),
                 ),
@@ -872,7 +953,7 @@ fn notice(message: &str, button_action: Option<(&str, &str)>) -> El {
 
 /// The Find bar, under the header: the query, how many lines match and
 /// which one the cursor is on, Match case, previous / next and close.
-fn find_bar(view: u64, found: Option<&FileFindInfo>, case_sensitive: bool) -> El {
+fn find_bar(view: u64, key: &str, found: Option<&FileFindInfo>, case_sensitive: bool) -> El {
     let status = match found {
         None => String::new(),
         Some(f) if f.matches == 0 && !f.done => "Searching…".into(),
@@ -907,7 +988,7 @@ fn find_bar(view: u64, found: Option<&FileFindInfo>, case_sensitive: bool) -> El
                 .bg("app-bg")
                 .border_1()
                 .border_color("border")
-                .child(text_input(input_id(FIND, view), "Find").max_lines(1).intercept(&[
+                .child(text_input(input_id(FIND, key), "Find").max_lines(1).intercept(&[
                     "enter",
                     "shift-enter",
                     "escape",
@@ -947,9 +1028,14 @@ fn find_bar(view: u64, found: Option<&FileFindInfo>, case_sensitive: bool) -> El
         )
 }
 
-/// A pane's input: `<prefix><view id>`.
-fn input_id(prefix: &str, view: u64) -> String {
-    format!("{prefix}{view}")
+/// A pane's input: `<prefix><pane key>`.
+fn input_id(prefix: &str, key: &str) -> String {
+    format!("{prefix}{key}")
+}
+
+/// The pane key in `<prefix><key>`.
+fn parse_key<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.strip_prefix(prefix).filter(|rest| !rest.is_empty())
 }
 
 /// The view id in `<prefix><id>`.

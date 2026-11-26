@@ -113,6 +113,7 @@ pub mod interests;
 pub mod json;
 pub mod mention;
 pub mod models;
+pub mod panes;
 pub mod process;
 mod reference;
 pub mod session;
