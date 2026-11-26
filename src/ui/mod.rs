@@ -12,6 +12,7 @@ pub mod selection;
 pub mod terminal;
 pub mod text_input;
 pub mod theme;
+pub mod thumbnail;
 #[cfg(target_os = "macos")]
 pub mod webview;
 

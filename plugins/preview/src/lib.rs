@@ -196,7 +196,7 @@ impl Plugin for Preview {
             self.close_page();
         }
         let stage = match kind {
-            Kind::Image => image(&path).size_full(),
+            Kind::Image => scoped_image(&path).size_full(),
             _ if kind.in_page() => match (&self.page, &self.page_error) {
                 (Some(_), _) => {
                     // Not the whole stage for audio: its controls are a bar.
@@ -537,7 +537,7 @@ impl Preview {
                         .tooltip(file_name(path))
                         .on_click(format!("go:{ix}"));
                     if kind == Kind::Image {
-                        thumb.child(image(path).size_full().object_cover())
+                        thumb.child(thumbnail(path).size_full().object_cover())
                     } else {
                         thumb
                             .flex_row()
@@ -612,7 +612,7 @@ fn backdrop() -> El {
 /// One file in a pane (`hal.preview:<path>`): images here, the rest full size.
 fn in_pane(path: &str) -> El {
     let body = if Kind::of(path) == Kind::Image {
-        image(path).size_full()
+        scoped_image(path).size_full()
     } else {
         div()
             .flex_col()
