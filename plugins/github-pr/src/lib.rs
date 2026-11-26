@@ -456,7 +456,9 @@ impl Plugin for Prs {
             }
             if let Some(tab) = text("list").as_deref().and_then(list::ListTab::parse) {
                 let scope = text("scope").filter(|s| gh::is_repo(s));
-                state.ask = Some(Ask { tab, scope, ..Ask::default() });
+                let search = text("search").unwrap_or_default();
+                let typed = search.clone();
+                state.ask = Some(Ask { tab, scope, search, typed, ..Ask::default() });
             }
             if state.pr.is_some() || state.ask.is_some() {
                 self.panes.insert_slot(slot.clone(), state);
@@ -493,6 +495,10 @@ impl Plugin for Prs {
                 pane.insert("list".to_owned(), Value::String(ask.tab.name().to_owned()));
                 if let Some(scope) = &ask.scope {
                     pane.insert("scope".to_owned(), Value::String(scope.clone()));
+                }
+                // The box keeps its text over a reload: so does its search.
+                if !ask.search.is_empty() {
+                    pane.insert("search".to_owned(), Value::String(ask.search.clone()));
                 }
             }
             if !pane.is_empty() {
