@@ -131,8 +131,8 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
 - **Settings** (⌘, or the sidebar footer) has a section list that plugins add to: a manifest's
   `.settings(panel, title, icon)` puts that panel in Settings, and `.setting(id, title,
   keywords)` lists what's in it for Settings' search box. Built in: **Appearance** (themes,
-  see-through, blur, motion: windows like ⌘K fading in and out, panes gliding as you drag
-  one; off while macOS's Reduce motion is on), **Providers › Claude** (config folder, prompt cache, and compacting an idle
+  see-through and blur over the Mac’s wallpaper anchored to each display, and motion for windows
+  like ⌘K and panes you drag, respecting macOS Reduce Motion), **Providers › Claude** (config folder, prompt cache, and compacting an idle
   Claude thread just before its cache expires, off by default), **Providers › Codex** (off by
   default: turning it on adds Codex's models to the picker, and it says whether Codex was
   found), **Providers › Local models** (a model server on this Mac at any OpenAI-compatible
