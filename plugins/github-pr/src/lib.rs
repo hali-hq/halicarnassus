@@ -251,6 +251,8 @@ struct PrUi {
     tab: Tab,
     /// The description is folded.
     body_folded: bool,
+    /// Timeline comments and reviews expanded in this pane (collapsed by default).
+    expanded_comments: HashSet<String>,
     checks_open: bool,
     /// The picked file, and whether its diff is shown (in a narrow pane,
     /// instead of the list).
@@ -592,8 +594,10 @@ impl Plugin for Prs {
             if row == view::OLDER {
                 return view::older(pr);
             }
-            let ix: usize = row.parse().unwrap_or(usize::MAX);
-            return pr.timeline.get(ix).map_or_else(div, |e| view::event(pr, e));
+            let Some((ix, expanded)) = view::parse_timeline_row_key(key) else {
+                return div();
+            };
+            return pr.timeline.get(ix).map_or_else(div, |e| view::event(pr, e, expanded));
         }
         if let Some(name) = list.strip_prefix("files:") {
             let Some(st) = self.prs.get(name) else { return div() };
@@ -1896,6 +1900,11 @@ impl Prs {
             "tab-step" => ui.tab = ui.tab.step(arg.parse().unwrap_or(1)),
             "checks" => ui.checks_open = !ui.checks_open,
             "description" => ui.body_folded = !ui.body_folded,
+            "toggle-comment" if !arg.is_empty() => {
+                if !ui.expanded_comments.remove(arg) {
+                    ui.expanded_comments.insert(arg.to_owned());
+                }
+            }
             "web" => host::open_url(&key.url()),
             "copy-checkout" => {
                 host::copy_to_clipboard(&format!(
