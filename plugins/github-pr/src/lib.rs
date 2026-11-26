@@ -40,13 +40,15 @@ use hal_sdk::{
     *,
 };
 
+mod drawer;
 mod gh;
 mod list;
+mod threads;
 mod view;
 
 use list::{Ask, List};
 
-use gh::{DiffLine, FileChange, Key, Pr};
+use gh::{DiffLine, FileChange, Key, MergeMethod, Pr, ReviewKind};
 
 const ID: &str = "hal.github-pr";
 const PANE: &str = "pr";
@@ -91,7 +93,7 @@ const MAX_DIFF_LINES: usize = 20_000;
 
 /// Keys taken while a pull request view has the keyboard: (name, title,
 /// defaults). The arrows are left to scroll the view.
-const KEYS: [(&str, &str, &[&str]); 19] = [
+const KEYS: [(&str, &str, &[&str]); 24] = [
     ("summary", "Pull request: Summary tab (in the list: Mine)", &["1"]),
     ("timeline", "Pull request: Timeline tab (in the list: Review requested)", &["2"]),
     ("code", "Pull request: Code tab (in the list: Open)", &["3"]),
@@ -102,16 +104,21 @@ const KEYS: [(&str, &str, &[&str]); 19] = [
     ("back", "Pull request: Back to the changed files", &["h", "backspace"]),
     ("checks", "Pull request: Show or hide the checks", &["c"]),
     ("description", "Pull request: Fold or unfold the description", &["d"]),
+    ("review", "Pull request: Review (approve, request changes, comment)", &["a"]),
+    ("comment", "Pull request: Write a comment", &["shift-c"]),
+    ("merge", "Pull request: Merge (asks to confirm)", &["m"]),
+    ("resolve-conflicts", "Pull request: Resolve conflicts in a thread", &["x"]),
+    ("review-thread", "Pull requests: Open linked thread or review in a new thread", &["t"]),
     ("refresh", "Pull request: Refresh", &["r"]),
     ("next-tab", "Pull request: Next tab (in the list: Mine, Review requested, Open)", &["tab"]),
     ("prev-tab", "Pull request: Previous tab", &["shift-tab"]),
     ("web", "Pull request: Open it on GitHub", &["o"]),
     ("copy-checkout", "Pull request: Copy its `gh pr checkout` command", &["y"]),
     ("other", "Pull request: The list of pull requests (in the list: search)", &["/"]),
-    // Claimed only while a list has the keyboard: elsewhere they scroll.
+    // Claimed only while a list has the keyboard (or Esc dismisses a form): elsewhere they scroll.
     ("list-down", "Pull requests: Next in the list", &["down"]),
     ("list-up", "Pull requests: Previous in the list", &["up"]),
-    ("list-back", "Pull requests: Back to the pull request the list came from", &["escape"]),
+    ("list-back", "Pull requests: Back to the pull request (or cancel review/merge)", &["escape"]),
 ];
 
 /// Keys a pull request view leaves alone (they scroll it, or close things).
@@ -162,6 +169,22 @@ struct Patch {
     cut: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MutationKind {
+    Comment,
+    Review(ReviewKind),
+    Merge(MergeMethod),
+}
+
+struct PendingMutation {
+    id: String,
+    kind: MutationKind,
+    started: u64,
+    slot: String,
+    view: u64,
+    input: Option<String>,
+}
+
 /// One pull request, as shown.
 #[derive(Default)]
 struct PrState {
@@ -171,6 +194,10 @@ struct PrState {
     error: Option<String>,
     /// The read under way: its process, and when it started (Unix seconds).
     reading: Option<(String, u64)>,
+    /// A write under way (comment, review, merge): at most one per PR.
+    mutating: Option<PendingMutation>,
+    /// The last comment, review, merge or conflict-resolution error.
+    action_error: Option<String>,
     /// The user asked for the read under way (`r`): the header shows it.
     asked: bool,
     /// When it was last read (Unix seconds; 0: never).
@@ -202,6 +229,19 @@ struct PrState {
     last_shown: u64,
 }
 
+/// Inline action panel open in a pull request pane (mutually exclusive).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Overlay {
+    Review,
+    /// Snapshots `head_oid` when the user opens confirmation, so a push
+    /// arriving while they confirm can never be merged silently.
+    Merge {
+        head_oid: String,
+    },
+    Resolve,
+    ReviewThread,
+}
+
 /// How one pane shows the pull request it shows: its own, so two panes
 /// (in two workspaces, say) don't move together. Kept by the pane's slot
 /// (`pane-3`), which outlives its view while its workspace is off screen.
@@ -217,6 +257,19 @@ struct PrUi {
     /// instead of the list).
     file: usize,
     showing_diff: bool,
+    /// Inline review, merge confirmation or conflict-resolution card open now.
+    overlay: Option<Overlay>,
+    review_kind: ReviewKind,
+    review_draft: String,
+    /// The Timeline's comment box draft.
+    comment_draft: String,
+    merge_method: Option<MergeMethod>,
+}
+
+impl PrUi {
+    fn has_overlay(&self) -> bool {
+        self.overlay.is_some()
+    }
 }
 
 /// Per-pane UI state (keyed by layout slot via [`Panes`]): both how the pane
@@ -259,8 +312,12 @@ enum Job {
     Resolve(Option<(u64, String)>, bool),
     /// A list's search.
     List(String),
-    /// Which repository a checkout is.
-    Repo,
+    /// Which repository a checkout is (its folder path).
+    Repo(String),
+    /// A write action on a pull request (comment, review, merge).
+    Mutate(String),
+    /// Look up the pull request of a thread's checked-out branch: `(thread, dir, branch)`.
+    ThreadBranch(String, String, String),
 }
 
 #[derive(Default)]
@@ -302,6 +359,19 @@ struct Prs {
     scopes: Vec<String>,
     /// Checkouts whose repository `gh` was asked for (it goes in `scopes`).
     repo_folders: HashSet<String>,
+    /// Checkout folder → `owner/repo`.
+    repo_by_folder: HashMap<String, String>,
+    /// Tracked pull-request links per thread (transcript + branch PR).
+    thread_links: HashMap<String, drawer::ThreadLinks>,
+    /// Threads currently shown in conversation drawer / summary views (drives
+    /// narrowed `Topic::ThreadItems` subscription).
+    drawer_threads: HashSet<String>,
+    /// Cached `owner/repo#n` → `(thread_id, title)` for O(1) lookup in `render`.
+    pr_to_thread: HashMap<String, (String, String)>,
+    /// Debounce timer token for background thread link scanning.
+    thread_settling: Option<String>,
+    /// Whether an open list view has triggered its initial thread scan.
+    list_scanned: bool,
 }
 
 /// The pull requests `references` show (by name or by link).
@@ -317,11 +387,14 @@ impl Plugin for Prs {
         let mut m = manifest(ID, "Pull requests")
             .description("A GitHub pull request in a pane: its summary, timeline, checks and changed files")
             .panel(PANE, TITLE)
+            .panel(drawer::SECTION, "Pull requests")
+            .panel(drawer::SUMMARY, "Pull requests: summary")
             .viewer(ID, PANE)
             .link(LINKS, ID)
             .command("open", TITLE, Some("alt-cmd-p"))
             .command_keywords("open", &KEYWORDS)
             .capability("process")
+            .capability("threads")
             .skill(
                 "github-pr",
                 "Use to show the user a GitHub pull request (its summary, timeline, checks and changed files) in the app.",
@@ -358,15 +431,15 @@ impl Plugin for Prs {
             process::kill(&info.id);
             process::forget(&info.id);
         }
-        interests::subscribe(&[
-            // The workspace's folder (`workspace::here`), and pull requests
-            // closed (`ViewsChanged`).
-            Interest::all(Topic::Threads),
-            Interest::all(Topic::Views),
-            // The user letting us run `gh` (`PluginsChanged`, while `waiting`).
-            Interest::all(Topic::Plugins),
-            Interest::all(Topic::Keybindings),
-        ]);
+        host::extend(&[Extension {
+            point: drawer::POINT.into(),
+            panel: drawer::SECTION.into(),
+            title: "Pull requests".into(),
+            icon: "git-branch".into(),
+            summary: drawer::SUMMARY.into(),
+            order: 20,
+        }]);
+        self.declare();
         // What the panes show, behind tabs too: the catalog names them.
         self.forget_closed();
     }
@@ -396,6 +469,20 @@ impl Plugin for Prs {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
+        if view.surface == drawer::SECTION || view.surface == drawer::SUMMARY {
+            return self.render_drawer_view(view);
+        }
+        // PR and list panes don't read `Topic::ThreadItems`, so streaming
+        // conversations shouldn't redraw them.
+        interests::subscribe_view(
+            view.id,
+            &[
+                Interest::all(Topic::Views),
+                Interest::all(Topic::Threads),
+                Interest::all(Topic::Plugins),
+                Interest::all(Topic::Keybindings),
+            ],
+        );
         self.sync_keys();
         let Some(shows) = Ref::of(view).and_then(|r| r.id_of(ID).map(str::to_owned)) else {
             return view::message("Nothing to show.", None);
@@ -486,13 +573,26 @@ impl Plugin for Prs {
             self.fetch_patch(&key, &path);
         }
         let pane_key = self.panes.key(view.id);
+        let needs_projects = self
+            .panes
+            .get(view.id)
+            .and_then(|p| p.pr.as_ref())
+            .is_some_and(|u| matches!(u.overlay, Some(Overlay::Resolve | Overlay::ReviewThread)));
+        let projects =
+            if needs_projects { self.candidate_projects(&key.slug()) } else { Vec::new() };
         let Some(st) = self.prs.get(&name) else { return div() };
         let Some(ui) = self.panes.get(view.id).and_then(|p| p.pr.as_ref()) else { return div() };
-        view::pr(view, &pane_key, &key, st, ui, self.keys.as_deref().unwrap_or_default())
+        let ctx = view::PrContext {
+            keys: self.keys.as_deref().unwrap_or_default(),
+            linked_thread: self.pr_to_thread.get(&name),
+            projects,
+        };
+        view::pr(view, &pane_key, &key, st, ui, &ctx)
     }
 
     fn render_item(&mut self, view: &ViewInfo, list: &str, key: &str) -> El {
-        if let Some(name) = list.strip_prefix("timeline:") {
+        if let Some(rest) = list.strip_prefix("timeline:") {
+            let name = rest.split_once(':').map_or(rest, |(_, n)| n);
             let Some(pr) = self.prs.get(name).and_then(|st| st.pr.as_ref()) else {
                 return div();
             };
@@ -532,14 +632,20 @@ impl Plugin for Prs {
             UiEvent::Timer(token) => {
                 if self.ticking.as_ref().is_some_and(|(t, _)| *t == token) {
                     self.ticking = None;
+                    self.expire_drawer_timeouts();
                     host::request_render();
                 } else if self.settling.as_ref() == Some(&token) {
                     self.settling = None;
                     self.read_stale();
+                } else if self.thread_settling.as_ref() == Some(&token) {
+                    self.thread_settling = None;
+                    self.run_thread_scans();
                 } else if let Some(view) =
                     token.strip_prefix(FOCUS_TIMER).and_then(|v| v.parse().ok())
                 {
                     host::focus_view_itself(view);
+                } else if let Some(input_id) = token.strip_prefix(FOCUS_INPUT_TIMER) {
+                    host::focus_input(input_id);
                 }
             }
             UiEvent::Command(command) if command == "open" => {
@@ -554,11 +660,23 @@ impl Plugin for Prs {
                 host::open(&launcher, Placement::Auto);
             }
             UiEvent::Action(action) => self.action(&action),
+            UiEvent::InputChanged(input) => {
+                if let Some(view) = view {
+                    self.pr_input_changed(view.id, &input.id, &input.text);
+                }
+            }
+            UiEvent::InputSubmit(input) => {
+                if let Some(view) = view {
+                    self.pr_input_submit(view.id, &input.id, &input.text, false);
+                }
+            }
             UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),
             UiEvent::InputKey((input, key)) => {
                 let Some(view) = view else { return };
                 if input.id == list::input_id(&self.panes.key(view.id)) {
                     self.list_input_key(view, &key, &input.text);
+                } else {
+                    self.pr_input_key(view.id, &input.id, &key, &input.text);
                 }
             }
             _ => {}
@@ -591,6 +709,13 @@ impl Plugin for Prs {
                     ask.looking = false;
                     ask.resolving = false;
                 }
+                for links in self.thread_links.values_mut() {
+                    links.checked_branch = None;
+                    links.dirty = true;
+                }
+                if !self.thread_links.is_empty() || !self.list_views.is_empty() {
+                    self.schedule_thread_scan(0);
+                }
                 host::request_render();
             }
             HostEvent::KeybindingsChanged => {
@@ -598,6 +723,32 @@ impl Plugin for Prs {
                 host::request_render();
             }
             HostEvent::ViewsChanged => self.forget_closed(),
+            HostEvent::ThreadItemsChanged((thread, _)) | HostEvent::TurnFinished(thread) => {
+                self.mark_thread_dirty(&thread);
+            }
+            HostEvent::ThreadCreated(id) => {
+                if self.thread_links.contains_key(&id) && self.rebuild_pr_thread_map() {
+                    host::request_render();
+                }
+                if !self.list_views.is_empty() {
+                    self.schedule_thread_scan(drawer::THREAD_SETTLE_MS);
+                }
+            }
+            HostEvent::ThreadDeleted(thread) => {
+                if let Some(links) = self.thread_links.remove(&thread)
+                    && let Some((id, _, _, _)) = links.resolving
+                {
+                    process::kill(&id);
+                    process::forget(&id);
+                    self.jobs.remove(&id);
+                }
+                if self.drawer_threads.remove(&thread) {
+                    self.declare();
+                }
+                if self.rebuild_pr_thread_map() {
+                    host::request_render();
+                }
+            }
             _ => {}
         }
     }
@@ -632,10 +783,17 @@ impl Plugin for Prs {
 
 /// The timer that gives a view just shown the keyboard: this, then its id.
 const FOCUS_TIMER: &str = "focus:";
+/// The timer that gives an input just mounted the keyboard: this, then its id.
+const FOCUS_INPUT_TIMER: &str = "focus-input:";
 
 /// Give view `view` the keyboard just after this frame (see [`FOCUS_TIMER`]).
 fn focus_soon(view: u64) {
     host::set_timer(0, &format!("{FOCUS_TIMER}{view}"));
+}
+
+/// Give input `id` the keyboard just after this frame (see [`FOCUS_INPUT_TIMER`]).
+fn focus_input_soon(id: &str) {
+    host::set_timer(0, &format!("{FOCUS_INPUT_TIMER}{id}"));
 }
 
 /// What view `view` shows now.
@@ -754,6 +912,23 @@ impl Prs {
         }
     }
 
+    /// Expire a hung PR fetch past [`GIVE_UP_SECS`], returning whether one timed out.
+    pub(crate) fn expire_pr_read(&mut self, name: &str, now: u64) -> bool {
+        let Some(st) = self.prs.get_mut(name) else { return false };
+        let Some((id, started)) = st.reading.clone() else { return false };
+        if now < started + GIVE_UP_SECS {
+            return false;
+        }
+        process::kill(&id);
+        process::forget(&id);
+        self.jobs.remove(&id);
+        st.reading = None;
+        st.asked = false;
+        st.fetched = now;
+        st.error = Some("GitHub didn't answer within a minute.".into());
+        true
+    }
+
     /// Read the pull request if it's shown and due: never read, or read
     /// longer ago than its refresh time. Then ask for a render when it's
     /// next due, so a view still on screen reads it again. A read that
@@ -764,19 +939,24 @@ impl Prs {
         let name = key.to_string();
         let now = host::now();
         let Some(st) = self.prs.get_mut(&name) else { return };
-        if let Some((id, started)) = st.reading.clone() {
-            if now < started + GIVE_UP_SECS {
-                self.tick_at(started + GIVE_UP_SECS);
-                return;
+        if let Some(deadline) = st.mutating.as_ref().map(|m| m.started + GIVE_UP_SECS) {
+            if now < deadline {
+                self.tick_at(deadline);
+            } else if let Some(m) = st.mutating.take() {
+                process::kill(&m.id);
+                process::forget(&m.id);
+                self.jobs.remove(&m.id);
+                st.action_error = Some("GitHub didn't answer within a minute.".into());
             }
-            process::kill(&id);
-            process::forget(&id);
-            self.jobs.remove(&id);
-            st.reading = None;
-            st.asked = false;
-            st.fetched = now;
-            st.error = Some("GitHub didn't answer within a minute.".into());
         }
+        if !self.expire_pr_read(&name, now)
+            && let Some(started) =
+                self.prs.get(&name).and_then(|st| st.reading.as_ref().map(|(_, s)| *s))
+        {
+            self.tick_at(started + GIVE_UP_SECS);
+            return;
+        }
+        let Some(st) = self.prs.get_mut(&name) else { return };
         if self.waiting {
             return;
         }
@@ -1067,6 +1247,17 @@ impl Prs {
                     }
                 }
                 self.publish();
+                if changed {
+                    if self
+                        .prs
+                        .get(&name)
+                        .and_then(|s| s.pr.as_ref())
+                        .is_some_and(Pr::has_conflicts)
+                    {
+                        self.probe_project_repos();
+                    }
+                    self.rebuild_pr_thread_map();
+                }
                 if reread {
                     // An event came while it was being read.
                     self.settle();
@@ -1125,7 +1316,11 @@ impl Prs {
                 }
             }
             Job::List(query) => self.listed(id, &query, &out, ok),
-            Job::Repo => self.repo_found(&out, ok),
+            Job::Repo(folder) => self.repo_found(&folder, &out, ok),
+            Job::Mutate(name) => self.mutated(id, &name, &out, ok, cut),
+            Job::ThreadBranch(thread, dir, branch) => {
+                self.thread_branch_resolved(id, &thread, &dir, &branch, &out, ok);
+            }
             Job::Resolve(target, branch) => {
                 let key = out.lines().rev().find_map(Key::parse).filter(|_| ok);
                 match (key, target) {
@@ -1171,7 +1366,6 @@ impl Prs {
         host::request_render();
     }
 
-    /// Show a pull request where the layout likes, with the keyboard.
     /// Show a pull request where the layout likes; `focus`: with the keyboard.
     fn open(&mut self, key: &Key, focus: bool) {
         if focus {
@@ -1288,11 +1482,22 @@ impl Prs {
         if let Some(ask) = self.ask_mut(view) {
             ask.looking = false;
             ask.resolving = false;
+            ask.review_target = None;
         }
     }
 
     /// How view `view`'s pane shows pull request `name` (afresh for another).
     fn ui_mut(&mut self, view: u64, name: &str) -> &mut PrUi {
+        let pane_key = self.panes.key(view);
+        let reset = self
+            .panes
+            .get(view)
+            .and_then(|p| p.pr.as_ref())
+            .is_some_and(|ui| !ui.name.is_empty() && ui.name != name);
+        if reset {
+            host::set_input_text(&view::comment_input_id(&pane_key), "");
+            host::set_input_text(&view::review_input_id(&pane_key), "");
+        }
         let ui = self.panes.get_or_default(view).pr.get_or_insert_with(PrUi::default);
         if ui.name != name {
             *ui = PrUi { name: name.to_owned(), ..PrUi::default() };
@@ -1307,7 +1512,24 @@ impl Prs {
         let views = host::views();
         self.panes.sync_views(&views, ID);
         self.list_views.retain(|id| views.iter().any(|v| v.id == *id));
+        if self.list_views.is_empty() {
+            self.list_scanned = false;
+        }
         self.redirected.retain(|id| views.iter().any(|v| v.id == *id));
+        let next_drawer: HashSet<String> = views
+            .iter()
+            .filter(|v| {
+                v.plugin == ID && (v.surface == drawer::SECTION || v.surface == drawer::SUMMARY)
+            })
+            .filter_map(|v| {
+                let thread = json::Value::parse(&v.props)?.get("thread")?.as_str()?.to_owned();
+                (!thread.is_empty()).then_some(thread)
+            })
+            .collect();
+        if next_drawer != self.drawer_threads {
+            self.drawer_threads = next_drawer;
+            self.declare();
+        }
         let shown = shown_names(views.iter().map(|v| v.reference.as_str()));
         let offscreen = host::offscreen();
         let behind = shown_names(offscreen.iter().map(String::as_str));
@@ -1338,12 +1560,19 @@ impl Prs {
             panes_changed |= in_panes != std::mem::replace(&mut st.in_panes, in_panes);
         }
         // Closed ones stay, for showing at once when opened again: the
-        // MEMORY_PRS shown most lately.
+        // MEMORY_PRS shown most lately. Never evict PRs shown in drawers or
+        // with an in-flight read/mutation.
         if self.prs.len() > MEMORY_PRS {
+            let drawer_prs = self.drawer_pr_names();
             let mut ages: Vec<(u64, String)> = self
                 .prs
                 .iter()
-                .filter(|(_, st)| !st.in_panes)
+                .filter(|(name, st)| {
+                    !st.in_panes
+                        && st.reading.is_none()
+                        && st.mutating.is_none()
+                        && !drawer_prs.contains(*name)
+                })
                 .map(|(name, st)| (st.last_shown, name.clone()))
                 .collect();
             ages.sort();
@@ -1426,20 +1655,25 @@ impl Prs {
 
     /// Claim the keys for whichever of our views has the keyboard: the
     /// list's (arrows, Esc) only while a list has it, so the arrows still
-    /// scroll a pull request. The host keeps one claim for all our views.
+    /// scroll a pull request. Esc is also claimed while a PR review, merge or
+    /// conflict-resolution card is open, so Esc cancels it.
     fn sync_list_keys(&mut self) {
         let Some(keys) = &self.keys else { return };
-        let focused = host::focused_view().filter(|v| self.list_views.contains(v));
-        let back = focused.is_some_and(|v| {
+        let focused_view = host::focused_view();
+        let focused_list = focused_view.filter(|v| self.list_views.contains(v));
+        let back = focused_list.is_some_and(|v| {
             let list = Ref::parse(&reference_of(v)).is_some_and(|r| r.id_of(ID) == Some(LIST));
-            list && self.ask(v).is_some_and(|a| a.back.is_some())
+            self.ask(v).is_some_and(|a| a.review_target.is_some() || (list && a.back.is_some()))
+        }) || focused_view.is_some_and(|v| {
+            !self.list_views.contains(&v)
+                && self.panes.get(v).and_then(|p| p.pr.as_ref()).is_some_and(PrUi::has_overlay)
         });
-        let now = (focused.is_some(), back);
+        let now = (focused_list.is_some(), back);
         if self.list_keys == Some(now) {
             return;
         }
         let (list, back) = now;
-        // Esc only where it goes back somewhere; elsewhere it's the app's.
+        // Esc only where it goes back or cancels a card; elsewhere it's the app's.
         let claimed: Vec<String> = keys
             .iter()
             .filter(|(name, _)| match *name {
@@ -1485,6 +1719,70 @@ impl Prs {
             host::open_url(arg);
             return;
         }
+        if verb == "open-thread" {
+            if !arg.is_empty() {
+                host::open(&Ref::thread(arg.to_owned()).as_string(), Placement::Auto);
+            }
+            return;
+        }
+        if verb == "drawer-open" {
+            if let Some(key) = Key::parse(arg) {
+                self.open(&key, true);
+            }
+            return;
+        }
+        if verb == "drawer-refresh" {
+            if !arg.is_empty() {
+                self.refresh_drawer_thread(arg);
+            }
+            return;
+        }
+        if verb == "review-thread" {
+            if let Some((view_id, _)) = self.view {
+                if self.list_views.contains(&view_id) {
+                    if let Some(key) = Key::parse(arg) {
+                        self.start_review_in_thread(view_id, &key, true);
+                    }
+                } else if let Some(key) = self.current() {
+                    let name = key.to_string();
+                    if let Some((tid, _)) = self.pr_to_thread.get(&name).cloned() {
+                        host::open(&Ref::thread(tid).as_string(), Placement::Auto);
+                    } else {
+                        self.start_review_in_thread(view_id, &key, false);
+                    }
+                }
+            }
+            return;
+        }
+        if verb == "review-thread-start" {
+            if let Some((view_id, _)) = self.view {
+                if self.list_views.contains(&view_id) {
+                    if let Some(target) = self.ask(view_id).and_then(|a| a.review_target.clone()) {
+                        self.launch_review_thread(view_id, &target, arg, true);
+                    }
+                } else if let Some(key) = self.current() {
+                    self.launch_review_thread(view_id, &key, arg, false);
+                }
+            }
+            return;
+        }
+        if verb == "review-thread-cancel" {
+            if let Some((view_id, _)) = self.view {
+                if self.list_views.contains(&view_id) {
+                    if let Some(ask) = self.ask_mut(view_id) {
+                        ask.review_target = None;
+                    }
+                } else if let Some(ui) = self.panes.get_mut(view_id).and_then(|p| p.pr.as_mut())
+                    && matches!(ui.overlay, Some(Overlay::ReviewThread))
+                {
+                    ui.overlay = None;
+                }
+                self.sync_list_keys();
+                host::focus_view_itself(view_id);
+                host::request_render();
+            }
+            return;
+        }
         if verb == "other" {
             let Some((view_id, name)) = self.view.clone() else { return };
             if self.list_views.contains(&view_id) {
@@ -1509,7 +1807,11 @@ impl Prs {
         }
         if verb == "list-back" {
             if let Some((view_id, _)) = self.view {
-                self.list_back(view_id);
+                if self.list_views.contains(&view_id) {
+                    self.list_back(view_id);
+                } else {
+                    self.cancel_pr_overlays(view_id);
+                }
             }
             return;
         }
@@ -1533,6 +1835,41 @@ impl Prs {
                 self.fetch(&key);
             }
             host::request_render();
+            return;
+        }
+        if verb == "dismiss-error" {
+            if let Some(st) = self.prs.get_mut(&name) {
+                st.action_error = None;
+            }
+            host::request_render();
+            return;
+        }
+        if verb == "open-linked-thread" {
+            if let Some((thread_id, _)) = self.pr_to_thread.get(&name).cloned() {
+                host::open(&Ref::thread(thread_id).as_string(), Placement::Auto);
+            }
+            return;
+        }
+        if verb == "review-in-thread" {
+            self.start_review_in_thread(view_id, &key, false);
+            return;
+        }
+        if matches!(
+            verb,
+            "review"
+                | "review-cancel"
+                | "review-submit"
+                | "comment"
+                | "comment-submit"
+                | "merge"
+                | "merge-method"
+                | "merge-cancel"
+                | "merge-confirm"
+                | "resolve-conflicts"
+                | "resolve-start"
+                | "resolve-cancel"
+        ) {
+            self.pr_write_action(view_id, &key, verb, arg);
             return;
         }
         let files = match self.prs.get(&name).map(|st| &st.files) {
@@ -1581,6 +1918,619 @@ impl Prs {
             _ => return,
         }
         host::request_render();
+    }
+}
+
+// ---- Review, comment, merge and conflict resolution ---------------------------------
+
+impl Prs {
+    /// Update saved drafts as the user types in a PR pane's inputs.
+    fn pr_input_changed(&mut self, view_id: u64, input_id: &str, text: &str) {
+        let Some(key) = self.current() else { return };
+        let name = key.to_string();
+        let pane_key = self.panes.key(view_id);
+        let comment_id = view::comment_input_id(&pane_key);
+        let review_id = view::review_input_id(&pane_key);
+        let was_empty;
+        if input_id == comment_id {
+            let ui = self.ui_mut(view_id, &name);
+            was_empty = ui.comment_draft.trim().is_empty();
+            text.clone_into(&mut ui.comment_draft);
+            if was_empty != text.trim().is_empty() {
+                host::request_render();
+            }
+        } else if input_id == review_id {
+            let ui = self.ui_mut(view_id, &name);
+            was_empty = ui.review_draft.trim().is_empty();
+            text.clone_into(&mut ui.review_draft);
+            if was_empty != text.trim().is_empty() {
+                host::request_render();
+            }
+        }
+    }
+
+    fn pr_input_key(&mut self, view_id: u64, input_id: &str, key: &str, text: &str) {
+        let pane_key = self.panes.key(view_id);
+        match key {
+            "cmd-enter" | "ctrl-enter" => self.pr_input_submit(view_id, input_id, text, true),
+            "escape" => {
+                if input_id == view::review_input_id(&pane_key) {
+                    if let Some(ui) = self.panes.get_mut(view_id).and_then(|p| p.pr.as_mut())
+                        && matches!(ui.overlay, Some(Overlay::Review))
+                    {
+                        ui.overlay = None;
+                    }
+                    self.sync_list_keys();
+                    host::request_render();
+                }
+                host::focus_view_itself(view_id);
+            }
+            _ => {}
+        }
+    }
+
+    fn pr_input_submit(&mut self, view_id: u64, input_id: &str, text: &str, force: bool) {
+        let Some(key) = self.current() else { return };
+        let name = key.to_string();
+        let pane_key = self.panes.key(view_id);
+        if input_id == view::comment_input_id(&pane_key) {
+            text.clone_into(&mut self.ui_mut(view_id, &name).comment_draft);
+            self.pr_write_action(view_id, &key, "comment-submit", "");
+        } else if input_id == view::review_input_id(&pane_key) {
+            text.clone_into(&mut self.ui_mut(view_id, &name).review_draft);
+            // Bare Enter submits when a comment was written; ⌘↩ submits even
+            // an empty approval so pressing `a` then Enter can't approve by accident.
+            if force || !text.trim().is_empty() {
+                self.pr_write_action(view_id, &key, "review-submit", "");
+            }
+        }
+    }
+
+    fn cancel_pr_overlays(&mut self, view_id: u64) {
+        if let Some(ui) = self.panes.get_mut(view_id).and_then(|p| p.pr.as_mut()) {
+            ui.overlay = None;
+        }
+        self.sync_list_keys();
+        host::request_render();
+    }
+
+    fn pr_write_action(&mut self, view_id: u64, key: &Key, verb: &str, arg: &str) {
+        match verb {
+            "review" | "review-cancel" | "review-submit" => {
+                self.review_action(view_id, key, verb, arg);
+            }
+            "comment" | "comment-submit" => self.comment_action(view_id, key, verb),
+            "merge" | "merge-method" | "merge-cancel" | "merge-confirm" => {
+                self.merge_action(view_id, key, verb, arg);
+            }
+            "resolve-conflicts" | "resolve-start" | "resolve-cancel" => {
+                self.resolve_action(view_id, key, verb, arg);
+            }
+            _ => return,
+        }
+        self.sync_list_keys();
+        host::request_render();
+    }
+
+    fn review_action(&mut self, view_id: u64, key: &Key, verb: &str, arg: &str) {
+        let name = key.to_string();
+        let busy = self.prs.get(&name).is_some_and(|s| s.mutating.is_some());
+        match verb {
+            "review" => {
+                let can_review =
+                    self.prs.get(&name).and_then(|s| s.pr.as_ref()).is_some_and(Pr::can_review);
+                if !can_review || busy {
+                    return;
+                }
+                let pane_key = self.panes.key(view_id);
+                let kind = ReviewKind::parse(arg);
+                let ui = self.ui_mut(view_id, &name);
+                let was_open = matches!(ui.overlay, Some(Overlay::Review));
+                match kind {
+                    Some(k) if was_open && ui.review_kind == k => ui.overlay = None,
+                    Some(k) => {
+                        ui.overlay = Some(Overlay::Review);
+                        ui.review_kind = k;
+                    }
+                    None => ui.overlay = (!was_open).then_some(Overlay::Review),
+                }
+                if matches!(ui.overlay, Some(Overlay::Review)) {
+                    focus_input_soon(&view::review_input_id(&pane_key));
+                } else {
+                    host::focus_view_itself(view_id);
+                }
+                if let Some(st) = self.prs.get_mut(&name) {
+                    st.action_error = None;
+                }
+            }
+            "review-cancel" => {
+                if busy {
+                    return;
+                }
+                if let Some(ui) = self.panes.get_mut(view_id).and_then(|p| p.pr.as_mut()) {
+                    ui.overlay = None;
+                }
+                if let Some(st) = self.prs.get_mut(&name) {
+                    st.action_error = None;
+                }
+                host::focus_view_itself(view_id);
+            }
+            "review-submit" => {
+                let can_review =
+                    self.prs.get(&name).and_then(|s| s.pr.as_ref()).is_some_and(Pr::can_review);
+                if !can_review || busy {
+                    return;
+                }
+                let pane_key = self.panes.key(view_id);
+                let (kind, body) = {
+                    let ui = self.ui_mut(view_id, &name);
+                    (ui.review_kind, ui.review_draft.clone())
+                };
+                if let Some(err) = kind.empty_body_error()
+                    && body.trim().is_empty()
+                {
+                    if let Some(st) = self.prs.get_mut(&name) {
+                        st.action_error = Some(err.into());
+                    }
+                    focus_input_soon(&view::review_input_id(&pane_key));
+                    return;
+                }
+                if host::refuse_hal_input("submit a pull request review") {
+                    return;
+                }
+                self.start_mutation(
+                    view_id,
+                    key,
+                    MutationKind::Review(kind),
+                    gh::review_args(key, kind, &body),
+                    Some(view::review_input_id(&pane_key)),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn comment_action(&mut self, view_id: u64, key: &Key, verb: &str) {
+        let name = key.to_string();
+        let pane_key = self.panes.key(view_id);
+        match verb {
+            "comment" => {
+                self.ui_mut(view_id, &name).tab = Tab::Timeline;
+                focus_input_soon(&view::comment_input_id(&pane_key));
+            }
+            "comment-submit" => {
+                if self.prs.get(&name).is_some_and(|s| s.mutating.is_some()) {
+                    return;
+                }
+                let body = self.ui_mut(view_id, &name).comment_draft.clone();
+                if body.trim().is_empty() {
+                    return;
+                }
+                if host::refuse_hal_input("post a pull request comment") {
+                    return;
+                }
+                self.start_mutation(
+                    view_id,
+                    key,
+                    MutationKind::Comment,
+                    gh::comment_args(key, &body),
+                    Some(view::comment_input_id(&pane_key)),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn merge_action(&mut self, view_id: u64, key: &Key, verb: &str, arg: &str) {
+        let name = key.to_string();
+        let busy = self.prs.get(&name).is_some_and(|s| s.mutating.is_some());
+        match verb {
+            "merge" => {
+                let info = self
+                    .prs
+                    .get(&name)
+                    .and_then(|s| s.pr.as_ref())
+                    .filter(|pr| pr.can_merge())
+                    .map(|pr| (pr.merge_methods, pr.head_oid.clone()));
+                let Some((methods, head_oid)) = info else { return };
+                if busy {
+                    return;
+                }
+                let ui = self.ui_mut(view_id, &name);
+                if matches!(ui.overlay, Some(Overlay::Merge { .. })) {
+                    ui.overlay = None;
+                } else {
+                    ui.overlay = Some(Overlay::Merge { head_oid });
+                    if ui.merge_method.is_none_or(|m| !methods.allows(m)) {
+                        ui.merge_method = methods.first();
+                    }
+                }
+                if let Some(st) = self.prs.get_mut(&name) {
+                    st.action_error = None;
+                }
+            }
+            "merge-method" => {
+                if let Some(method) = MergeMethod::parse(arg)
+                    && self
+                        .prs
+                        .get(&name)
+                        .and_then(|s| s.pr.as_ref())
+                        .is_some_and(|pr| pr.merge_methods.allows(method))
+                {
+                    self.ui_mut(view_id, &name).merge_method = Some(method);
+                }
+            }
+            "merge-cancel" => {
+                if busy {
+                    return;
+                }
+                if let Some(ui) = self.panes.get_mut(view_id).and_then(|p| p.pr.as_mut()) {
+                    ui.overlay = None;
+                }
+                if let Some(st) = self.prs.get_mut(&name) {
+                    st.action_error = None;
+                }
+                host::focus_view_itself(view_id);
+            }
+            "merge-confirm" => {
+                if busy {
+                    return;
+                }
+                let info = self
+                    .prs
+                    .get(&name)
+                    .and_then(|s| s.pr.as_ref())
+                    .filter(|pr| pr.can_merge())
+                    .map(|pr| (pr.merge_methods, pr.head_oid.clone()));
+                let Some((methods, current_oid)) = info else { return };
+                let (head_oid, method) = {
+                    let Some(ui) = self.panes.get(view_id).and_then(|p| p.pr.as_ref()) else {
+                        return;
+                    };
+                    let Some(Overlay::Merge { head_oid }) = &ui.overlay else { return };
+                    if !head_oid.is_empty() && !current_oid.is_empty() && *head_oid != current_oid {
+                        return;
+                    }
+                    let method =
+                        ui.merge_method.filter(|m| methods.allows(*m)).or_else(|| methods.first());
+                    let Some(method) = method else { return };
+                    (head_oid.clone(), method)
+                };
+                if host::refuse_hal_input("merge a pull request") {
+                    return;
+                }
+                self.start_mutation(
+                    view_id,
+                    key,
+                    MutationKind::Merge(method),
+                    gh::merge_args(key, method, &head_oid),
+                    None,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn resolve_action(&mut self, view_id: u64, key: &Key, verb: &str, arg: &str) {
+        let name = key.to_string();
+        match verb {
+            "resolve-conflicts" => {
+                let info = self
+                    .prs
+                    .get(&name)
+                    .and_then(|s| s.pr.as_ref())
+                    .filter(|pr| pr.has_conflicts())
+                    .map(|pr| (pr.base.clone(), pr.head.clone()));
+                let Some((base, head)) = info else { return };
+                if let Some(thread) = self.linked_thread_for(key, &head) {
+                    if host::refuse_hal_input("send conflict resolution to a thread") {
+                        return;
+                    }
+                    if let Some(ui) = self.panes.get_mut(view_id).and_then(|p| p.pr.as_mut()) {
+                        ui.overlay = None;
+                    }
+                    let msg = format!(
+                        "Merge the base branch (`{base}`) into `{head}` and resolve any conflicts."
+                    );
+                    host::send(&thread.id, &msg, &[]);
+                    host::open(&Ref::thread(thread.id).as_string(), Placement::Auto);
+                    return;
+                }
+                self.probe_project_repos();
+                let ui = self.ui_mut(view_id, &name);
+                ui.overlay =
+                    (!matches!(ui.overlay, Some(Overlay::Resolve))).then_some(Overlay::Resolve);
+                if let Some(st) = self.prs.get_mut(&name) {
+                    st.action_error = None;
+                }
+            }
+            "resolve-start" => {
+                let info = self
+                    .prs
+                    .get(&name)
+                    .and_then(|s| s.pr.as_ref())
+                    .map(|pr| (pr.base.clone(), pr.head.clone()));
+                let Some((base, head)) = info else { return };
+                if arg.is_empty() || host::refuse_hal_input("start a thread to resolve conflicts") {
+                    return;
+                }
+                let prompt = format!(
+                    "Check out pull request {} (`gh pr checkout {} --repo {}`), merge `{}` into `{}`, and resolve any conflicts.",
+                    key.url(),
+                    key.number,
+                    key.slug(),
+                    base,
+                    head,
+                );
+                match threads::start_worktree_thread(arg, key, Some("conflicts"), &prompt) {
+                    Ok(thread_id) => {
+                        if let Some(ui) = self.panes.get_mut(view_id).and_then(|p| p.pr.as_mut()) {
+                            ui.overlay = None;
+                        }
+                        if let Some(st) = self.prs.get_mut(&name) {
+                            st.action_error = None;
+                        }
+                        self.thread_links.entry(thread_id.clone()).or_default().pinned_pr =
+                            Some(key.clone());
+                        self.rebuild_pr_thread_map();
+                        host::open(&Ref::thread(thread_id).as_string(), Placement::Auto);
+                    }
+                    Err(err) => {
+                        if let Some(st) = self.prs.get_mut(&name) {
+                            st.action_error = Some(err);
+                        }
+                    }
+                }
+            }
+            "resolve-cancel" => {
+                if let Some(ui) = self.panes.get_mut(view_id).and_then(|p| p.pr.as_mut()) {
+                    ui.overlay = None;
+                }
+                if let Some(st) = self.prs.get_mut(&name) {
+                    st.action_error = None;
+                }
+                host::focus_view_itself(view_id);
+            }
+            _ => {}
+        }
+    }
+
+    fn start_mutation(
+        &mut self,
+        view_id: u64,
+        key: &Key,
+        kind: MutationKind,
+        args: Vec<String>,
+        input: Option<String>,
+    ) {
+        let name = key.to_string();
+        let slot = self.panes.key(view_id);
+        let now = host::now();
+        let result = self.spawn(args, "", Job::Mutate(name.clone()));
+        let Some(st) = self.prs.get_mut(&name) else { return };
+        match result {
+            Ok(id) => {
+                st.action_error = None;
+                st.mutating =
+                    Some(PendingMutation { id, kind, started: now, slot, view: view_id, input });
+                self.tick_at(now + GIVE_UP_SECS);
+            }
+            Err(err) => st.action_error = Some(err),
+        }
+    }
+
+    fn mutated(&mut self, id: &str, name: &str, out: &str, ok: bool, cut: bool) {
+        let Some(st) = self.prs.get_mut(name) else { return };
+        if st.mutating.as_ref().is_none_or(|m| m.id != id) {
+            return;
+        }
+        let Some(m) = st.mutating.take() else { return };
+        if !ok {
+            st.action_error = Some(if cut {
+                "gh said more than the app can read.".to_owned()
+            } else {
+                gh::failure(out)
+            });
+            return;
+        }
+        st.action_error = None;
+        if let Some(ui) = self.panes.by_key_mut(&m.slot).and_then(|p| p.pr.as_mut())
+            && ui.name == name
+        {
+            if let Some(input_id) = &m.input {
+                host::set_input_text(input_id, "");
+            }
+            match m.kind {
+                MutationKind::Comment => ui.comment_draft.clear(),
+                MutationKind::Review(_) => {
+                    ui.review_draft.clear();
+                    if matches!(ui.overlay, Some(Overlay::Review)) {
+                        ui.overlay = None;
+                    }
+                }
+                MutationKind::Merge(_) => {
+                    if matches!(ui.overlay, Some(Overlay::Merge { .. })) {
+                        ui.overlay = None;
+                    }
+                }
+            }
+        }
+        if matches!(m.kind, MutationKind::Merge(_)) {
+            self.mark_lists_stale();
+        }
+        if let Some(key) = Key::parse(name) {
+            let reading = self.prs.get(name).is_some_and(|st| st.reading.is_some());
+            if reading {
+                if let Some(st) = self.prs.get_mut(name) {
+                    st.stale = true;
+                }
+            } else {
+                self.fetch(&key);
+                self.tick_at(host::now() + GIVE_UP_SECS);
+            }
+        }
+        self.sync_list_keys();
+        if host::focused_view() == Some(m.view) {
+            host::focus_view_itself(m.view);
+        }
+    }
+
+    /// Declare plugin-wide interests: `Topic::ThreadItems` only for the threads
+    /// whose conversation drawer or summary is currently on screen.
+    pub(crate) fn declare(&self) {
+        let mut wanted = vec![
+            Interest::all(Topic::Threads),
+            Interest::all(Topic::Views),
+            Interest::all(Topic::Plugins),
+            Interest::all(Topic::Keybindings),
+        ];
+        if !self.drawer_threads.is_empty() {
+            wanted.push(Interest::threads(Topic::ThreadItems, self.drawer_threads.iter().cloned()));
+        }
+        interests::subscribe(&wanted);
+    }
+
+    /// Start "Review in new thread" for `key`: if a single local project matches
+    /// its repository, start the worktree thread immediately; otherwise show the
+    /// project picker (inline in the list or as an overlay in the PR pane).
+    pub(crate) fn start_review_in_thread(&mut self, view_id: u64, key: &Key, in_list: bool) {
+        if !in_list
+            && !self
+                .prs
+                .get(&key.to_string())
+                .and_then(|s| s.pr.as_ref())
+                .is_some_and(|pr| pr.state.is_open())
+        {
+            return;
+        }
+        self.probe_project_repos();
+        let projects = host::projects();
+        if let Some(matched) =
+            threads::matching_project(&projects, &self.repo_by_folder, &key.slug())
+        {
+            let path = matched.path.clone();
+            self.launch_review_thread(view_id, key, &path, in_list);
+            return;
+        }
+        if in_list {
+            if let Some(ask) = self.ask_mut(view_id) {
+                ask.review_target = Some(key.clone());
+                ask.picking = false;
+                ask.error = None;
+            }
+        } else {
+            let name = key.to_string();
+            let ui = self.ui_mut(view_id, &name);
+            ui.overlay = (!matches!(ui.overlay, Some(Overlay::ReviewThread)))
+                .then_some(Overlay::ReviewThread);
+            if let Some(st) = self.prs.get_mut(&name) {
+                st.action_error = None;
+            }
+        }
+        self.sync_list_keys();
+        host::request_render();
+    }
+
+    fn launch_review_thread(&mut self, view_id: u64, key: &Key, project_path: &str, in_list: bool) {
+        if project_path.is_empty()
+            || host::refuse_hal_input("start a thread to review a pull request")
+        {
+            return;
+        }
+        let prompt = format!(
+            "Check out pull request {} by running `gh pr checkout {} --repo {}`, then review the changes.",
+            key.url(),
+            key.number,
+            key.slug(),
+        );
+        match threads::start_worktree_thread(project_path, key, Some("review"), &prompt) {
+            Ok(thread_id) => {
+                if in_list {
+                    if let Some(ask) = self.ask_mut(view_id) {
+                        ask.review_target = None;
+                        ask.error = None;
+                    }
+                } else {
+                    if let Some(ui) = self.panes.get_mut(view_id).and_then(|p| p.pr.as_mut())
+                        && matches!(ui.overlay, Some(Overlay::ReviewThread))
+                    {
+                        ui.overlay = None;
+                    }
+                    if let Some(st) = self.prs.get_mut(&key.to_string()) {
+                        st.action_error = None;
+                    }
+                }
+                let entry = self.thread_links.entry(thread_id.clone()).or_default();
+                entry.pinned_pr = Some(key.clone());
+                self.rebuild_pr_thread_map();
+                self.sync_list_keys();
+                host::open(&Ref::thread(thread_id).as_string(), Placement::Auto);
+                host::request_render();
+            }
+            Err(err) => {
+                if in_list {
+                    if let Some(ask) = self.ask_mut(view_id) {
+                        ask.error = Some(err);
+                    }
+                } else if let Some(st) = self.prs.get_mut(&key.to_string()) {
+                    st.action_error = Some(err);
+                }
+                host::request_render();
+            }
+        }
+    }
+
+    /// Ask `gh repo view` for open projects/threads whose repository isn't known yet.
+    pub(crate) fn probe_project_repos(&mut self) {
+        if self.waiting {
+            return;
+        }
+        let folders =
+            threads::unprobed_folders(&host::projects(), &host::threads(), &self.repo_folders);
+        for folder in folders {
+            match self.spawn(gh::repo_args(), &folder, Job::Repo(folder.clone())) {
+                Err(_) if self.waiting => break,
+                Ok(_) | Err(_) => {
+                    self.repo_folders.insert(folder);
+                }
+            }
+        }
+    }
+
+    /// The newest live thread linked to pull request `key` (by checked-out head
+    /// branch or by a PR URL / `gh pr checkout` in its transcript). Called on
+    /// demand from actions, never during `render`.
+    fn linked_thread_for(&mut self, key: &Key, head_branch: &str) -> Option<ThreadSummary> {
+        let slug = key.slug();
+        let mut all = host::threads();
+        all.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        for t in all {
+            let location = host::thread_location(&t.id);
+            if let Some(loc) = &location
+                && threads::branch_matches(&t.cwd, loc, &self.repo_by_folder, &slug, head_branch)
+            {
+                return Some(t);
+            }
+            let repo = threads::repo_of_thread(&t.cwd, location.as_ref(), &self.repo_by_folder);
+            let links = self.thread_links.entry(t.id.clone()).or_default();
+            links.transcript.scan(&t.id);
+            links.scanned = true;
+            if links.linked_keys(repo).contains(key) {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    /// Candidate local projects for starting a thread on `slug`: matching
+    /// repository checkouts if any are known, else every open project.
+    pub(crate) fn candidate_projects(&self, slug: &str) -> Vec<(String, String)> {
+        let projects = host::projects();
+        let matched = threads::matching_projects(&projects, &self.repo_by_folder, slug);
+        if !matched.is_empty() {
+            return matched.into_iter().map(|p| (p.path.clone(), p.name.clone())).collect();
+        }
+        projects.into_iter().map(|p| (p.path, p.name)).collect()
     }
 }
 

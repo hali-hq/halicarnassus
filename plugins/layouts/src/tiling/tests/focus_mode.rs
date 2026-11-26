@@ -58,3 +58,59 @@ fn toggling_the_sidebar_leaves_focus_mode_with_it_shown() {
     assert!(!t.in_focus_mode());
     assert!(t.showing(SIDEBAR).is_some());
 }
+
+fn empty_ctx() -> Ctx {
+    Ctx {
+        catalog: Vec::new(),
+        recent: OnceCell::new(),
+        active: OnceCell::new(),
+        live: OnceCell::new(),
+        threads: OnceCell::new(),
+        open: Vec::new(),
+        panes: 3,
+        focused: 3,
+        ghost: None,
+        widths: Vec::new(),
+        glow: None,
+        bare: false,
+        numbered: Vec::new(),
+        workspace: 0,
+        dragging: None,
+    }
+}
+
+fn has_click(nodes: &[hal_sdk::Node], action: &str) -> bool {
+    nodes.iter().any(|n| n.on.iter().any(|h| h.event == EventKind::Click && h.action == action))
+}
+
+#[test]
+fn pane_header_has_focus_mode_button_beside_splits() {
+    let mut t = three_panes();
+    t.leave_focus_mode();
+    let cx = empty_ctx();
+    assert!(has_click(&t.tools(t.root.pane(3).unwrap(), &cx).into_nodes(), "tile-focus-mode:3"));
+    assert!(has_click(&t.tools(t.root.pane(10).unwrap(), &cx).into_nodes(), "tile-focus-mode:10"));
+    // The sidebar is fixed, so its split and focus-mode buttons stay out of the header.
+    assert!(!has_click(&t.tools(t.root.pane(2).unwrap(), &cx).into_nodes(), "tile-focus-mode:2"));
+    // Cramped panes drop the split and focus-mode buttons too.
+    let mut cramped = empty_ctx();
+    cramped.widths = vec![(10, CRAMPED_BELOW - 1.)];
+    assert!(!has_click(
+        &t.tools(t.root.pane(10).unwrap(), &cramped).into_nodes(),
+        "tile-focus-mode:10"
+    ));
+}
+
+#[test]
+fn focus_mode_top_bar_has_exit_button_and_action_leaves_focus_mode() {
+    let mut t = three_panes();
+    let mut cx = empty_ctx();
+    let nodes = t.focus_mode_view(t.root.pane(3).unwrap(), 1200., &mut cx).into_nodes();
+    assert!(has_click(&nodes, "tile-exit-focus-mode"));
+
+    assert!(t.action("tile-exit-focus-mode"));
+    assert!(!t.in_focus_mode());
+    assert!(!t.action("tile-exit-focus-mode"));
+    assert!(!t.action("tile-focus-mode:999"));
+    assert!(!t.in_focus_mode());
+}

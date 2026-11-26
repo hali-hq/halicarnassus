@@ -212,6 +212,17 @@ pub fn option_value(result: &Value, option: &str) -> Option<String> {
         .and_then(|o| str_field(o, "currentValue"))
 }
 
+/// The account's subscription tier ("Google AI Pro"), from `session/new`'s
+/// `_meta.antigravity.tier.name`.
+pub fn tier(result: &Value) -> Option<String> {
+    result
+        .get("_meta")?
+        .get("antigravity")?
+        .get("tier")
+        .and_then(|t| str_field(t, "name"))
+        .filter(|n| !n.is_empty())
+}
+
 /// A tool call as the app shows it: (name, input). `servers` are the MCP
 /// servers we gave the agent: it names their tools `mcp_<server>_<tool>`.
 pub fn tool(call: &Value, servers: &[String]) -> (String, Value) {
@@ -604,6 +615,9 @@ mod tests {
         assert!(models[2].effort_levels.is_empty());
         assert_eq!(option_value(&result, "model").as_deref(), Some("gemini-4-neon"));
         assert_eq!(option_value(&result, "thought_level").as_deref(), Some("high"));
+        let with_tier = parse(r#"{"_meta":{"antigravity":{"tier":{"name":"Google AI Pro"}}}}"#);
+        assert_eq!(tier(&with_tier).as_deref(), Some("Google AI Pro"));
+        assert_eq!(tier(&result), None);
 
         // No config options: the ids as they are.
         let bare = parse(
