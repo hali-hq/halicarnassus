@@ -140,40 +140,65 @@ fn level_look(level: NotificationLevel) -> (&'static str, &'static str) {
     }
 }
 
+const TOAST_RADIUS: f32 = 12.;
+
 fn toast(n: &Notification) -> El {
     let (glyph, color) = level_look(n.level);
-    let from = (n.source != ID).then(|| n.source_name.clone());
+    let urgent = !fades(n);
     let body = n.body.as_deref().map(|b| clip(b, MAX_BODY));
-    div()
-        .id(format!("toast-{}", n.id))
+    let card_id = format!("toast-{}", n.id);
+    let wash_alpha = if urgent { 0.11 } else { 0.06 };
+    let rim_strength = if urgent { 0.88 } else { 0.50 };
+    let wash = div().absolute().inset(0.).rounded(TOAST_RADIUS).bg_gradient(
+        180.,
+        faded(color, wash_alpha),
+        faded(color, 0.),
+    );
+    let dismiss = div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .size(22.)
+        .rounded(6.)
+        .text_color("text-faint")
+        .hover(|s| s.bg("surface-hover").text_color("text"))
+        .tooltip("Dismiss")
+        .on_click(action("dismiss", n.id))
+        .child(icon("x").size(13.));
+    let card = div()
+        .id(card_id.clone())
         .w_full()
+        .relative()
         .flex_row()
         .items_start()
         .gap(10.)
-        .pl(12.)
-        .pr(6.)
-        .py(10.)
-        .rounded(10.)
+        .pl(13.)
+        .pr(10.)
+        .py(11.)
+        .rounded(TOAST_RADIUS)
         .bg("surface-raised")
         .border_1()
-        .border_color(if fades(n) { "border-strong" } else { color })
+        .border_color("border")
         .shadow()
         .cursor_pointer()
         .hover(|s| s.bg("surface-hover"))
         .on_click(action("open", n.id))
         .tooltip(if n.open.is_some() { "Open" } else { "Dismiss" })
-        .child(icon(glyph).size(16.).text_color(color).mt(1.).flex_none())
+        .child(wash)
+        .child(icon(glyph).size(16.).text_color(color).mt(2.).flex_none())
         .child(
             div()
                 .flex_1()
                 .min_w(0.)
                 .flex_col()
-                .gap(2.)
+                .gap(4.)
                 .child(text(n.title.clone()).text_sm().semibold().truncate())
-                .when_some(body, |d, body| d.child(text(body).text_xs().text_color("text-muted")))
-                .when_some(from, |d, from| d.child(text(from).text_xs().text_color("text-faint")))
+                .when_some(body, |d, body| {
+                    d.child(text(body).text_xs().line_height(1.4).text_color("text-muted"))
+                })
                 .when(!n.actions.is_empty(), |d| {
-                    d.child(div().flex_row().flex_wrap().gap(6.).pt(6.).children(
+                    d.child(div().flex_row().flex_wrap().gap(6.).pt(8.).children(
                         n.actions.iter().map(|a| {
                             button(a.label.clone())
                                 .on_click(action("act", format!("{}:{}", n.id, a.id)))
@@ -181,7 +206,14 @@ fn toast(n: &Notification) -> El {
                     ))
                 }),
         )
-        .child(icon_button("x").flex_none().tooltip("Dismiss").on_click(action("dismiss", n.id)))
+        .child(dismiss);
+    div().w_full().relative().child(card).child(div().halo(Halo {
+        target: card_id,
+        color: faded(color, rim_strength),
+        reach: 0.,
+        radius: TOAST_RADIUS,
+        clip: None,
+    }))
 }
 
 fn clip(text: &str, max: usize) -> String {
