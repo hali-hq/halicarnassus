@@ -2897,6 +2897,7 @@ dependencies = [
  "syntect",
  "tokio",
  "turso",
+ "turso_parser",
  "two-face",
  "unicode-segmentation",
  "unicode-width 0.2.3",

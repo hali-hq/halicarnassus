@@ -223,6 +223,13 @@ fn tool_decision(command: &[String], thread: Option<&str>, cx: &App) -> Option<D
 const HELP: &str = "\
 hal: drive the running Halicarnassus app.
 
+  hal query [--format json|csv] <SQL>  run one read-only SELECT on saved conversation data (WITH is supported).
+                                    JSON returns column names and positional rows. CSV includes a header.
+                                    thread_stats: id, title, provider, cwd, project, archived, created_at, updated_at.
+                                    Times are Unix seconds. items: thread_id, position, item_id, payload (JSON).
+                                    Use json_extract(payload,'$.at') for an item timestamp; older items can lack it.
+                                    Up to 10,000 rows or 4 MiB. Aggregate or LIMIT larger results.
+                                    Example: SELECT provider, count(*) AS threads FROM thread_stats GROUP BY provider
   hal whoami                        this instance: version, build, app path, data dir, and whether
                                     its host is behind its source (host changes need a rebuild and
                                     restart; plugin changes only `hal build`)
@@ -335,6 +342,7 @@ pub(super) fn usage(help: &str, command: &str) -> Option<String> {
 /// (before a `--`) is refused, rather than taken as a name or text.
 fn known_options(command: &str) -> &'static [&'static str] {
     match command {
+        "query" => &["--format"],
         "open" => &["--beside", "--replace", "--tab", "--workspace", "--pane", "--focus"],
         "ui" => &["--text"],
         "mouse" => &["--fast", "--cmd", "--right", "--middle", "--pressed"],
@@ -387,6 +395,13 @@ async fn run(
     let rest = |i: usize| args.get(i..).map(|a| a.join(" ")).unwrap_or_default();
     match (arg(0), arg(1)) {
         (None | Some("help" | "-h" | "--help"), _) => ok(HELP),
+        (Some("query"), _) => {
+            let args = args[1..].to_vec();
+            match cx.background_spawn(async move { crate::store::query::run(&args).await }).await {
+                Ok(result) => ok(result),
+                Err(error) => fail(format!("{error:#}")),
+            }
+        }
         (Some("whoami"), _) => ok(crate::instance::describe(cx).await),
         (Some("thread"), _) => super::cli_thread::run(&args[1..], cwd, thread.as_deref(), progress, cx).await,
         (Some("call"), None | Some("-h" | "--help")) => {

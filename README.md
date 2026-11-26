@@ -169,6 +169,7 @@ over a socket in its data folder. Claude uses it from the skill; it works from y
 ```
 hal whoami                         this instance: version, build, app path, data dir, host behind its source?
 hal restart                        restart in place on the current binary (keeps conversations running)
+hal query [--format json|csv] '<SELECT …>'  query saved conversation history for summaries and charts
 hal thread new|send|show|wait|list  start Claude threads in the app, message them, read their replies
 hal status [id]                    plugins: state, source, which build (when, git commit, worktree), errors
 hal panels                         layouts, panels, and the kinds of reference plugins show
