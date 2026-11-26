@@ -14,7 +14,8 @@
 //!   starts, resumes or forks a Codex thread; its id is the session id the
 //!   app resumes by. A message starts a turn (`turn/start`), or joins the
 //!   running one (`turn/steer`). Approvals are permission cards. Permission
-//!   modes map onto Codex's approval policy and sandbox (`rpc::policy`).
+//!   modes map onto Codex's approval policy, sandbox and approvals reviewer
+//!   (`rpc::policy`, `rpc::approvals_reviewer`).
 //! - **The `hal` tool** is given to Codex as an MCP server (`-c mcp_servers.hal…`),
 //!   whose calls Codex makes without asking (`default_tools_approval_mode`),
 //!   unless the thread's rules ask before `hal` commands: then each call is
@@ -169,6 +170,14 @@ impl Sess {
             _ if !self.queued.is_empty() || self.thread.is_none() => StopPlan::DropQueued,
             _ => StopPlan::Nothing,
         }
+    }
+
+    /// Whether to approve an incoming server request without prompting:
+    /// switching to Full access mid-turn takes effect on the next `turn/start`,
+    /// so non-elicitation approvals arriving during the current turn are
+    /// allowed directly.
+    fn allows_by_itself(&self, elicitation: bool) -> bool {
+        self.mode == Some(PermissionMode::FullAccess) && !elicitation
     }
 }
 
@@ -364,6 +373,10 @@ impl Codex {
         let mut params = BTreeMap::from([
             ("cwd".to_owned(), string(&config.cwd)),
             ("approvalPolicy".to_owned(), string(approval)),
+            (
+                "approvalsReviewer".to_owned(),
+                string(rpc::approvals_reviewer(config.permission_mode)),
+            ),
             ("sandbox".to_owned(), string(sandbox)),
         ]);
         if let Some(model) = &config.model {
@@ -428,6 +441,7 @@ impl Codex {
                     ("threadId".to_owned(), string(&thread)),
                     ("input".to_owned(), input),
                     ("approvalPolicy".to_owned(), string(rpc::policy(mode).0)),
+                    ("approvalsReviewer".to_owned(), string(rpc::approvals_reviewer(mode))),
                     ("sandboxPolicy".to_owned(), rpc::sandbox_policy(mode)),
                 ]);
                 if let Some(model) = sess.model.clone().filter(|m| m != "default") {
@@ -768,6 +782,13 @@ impl Codex {
             rpc::permission_request(&ours, method, params, &sess.tools)
         };
         match request {
+            Some(_) if sess.allows_by_itself(elicitation) => {
+                let answer = object([("decision", string("accept"))]);
+                if let Err(err) = Self::write(id, &rpc::response(rpc_id, answer)) {
+                    host::log(&format!("[codex] {err}"));
+                }
+                Vec::new()
+            }
             Some(request) => {
                 sess.approvals.insert(ours, (rpc_id, elicitation));
                 vec![Event::PermissionRequest(request)]
@@ -1713,5 +1734,16 @@ mod tests {
         let sess = <Sess as json::Persist>::from_json(&old).unwrap();
         assert!(!sess.interrupt);
         assert_eq!(sess.thread.as_deref(), Some("t"));
+    }
+
+    #[test]
+    fn full_access_allows_non_elicitation_approvals_mid_turn() {
+        let mut s = sess(Some("t"), Some("u"), 0);
+        s.mode = Some(PermissionMode::Auto);
+        assert!(!s.allows_by_itself(false));
+        assert!(!s.allows_by_itself(true));
+        s.mode = Some(PermissionMode::FullAccess);
+        assert!(s.allows_by_itself(false));
+        assert!(!s.allows_by_itself(true));
     }
 }

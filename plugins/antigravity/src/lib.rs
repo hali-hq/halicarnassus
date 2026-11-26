@@ -98,6 +98,15 @@ struct Open {
 }
 persist!(Open { message_id, thinking, text });
 
+/// A startup JSON-RPC request waiting for the previous step to answer.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RpcStep {
+    purpose: String,
+    method: String,
+    params: Value,
+}
+persist!(RpcStep { purpose, method, params });
+
 /// One agent: the `agy acp` process whose id is the session id.
 #[derive(Clone, Debug, Default)]
 struct Sess {
@@ -108,6 +117,12 @@ struct Sess {
     session: Option<String>,
     /// The session being picked up, while `session/resume` hasn't answered.
     resume: Option<String>,
+    /// Startup requests (`authenticate`, `session/new` or `session/resume`)
+    /// waiting for the previous one to answer.
+    open_steps: Vec<RpcStep>,
+    /// Config options (`model`, `thought_level`, `mode`) waiting to be sent
+    /// one by one before the next turn starts.
+    config_queue: Vec<(String, String)>,
     /// A `session/prompt` is running: a turn.
     prompting: bool,
     cwd: String,
@@ -144,6 +159,8 @@ persist!(Sess {
     next_id,
     session,
     resume,
+    open_steps,
+    config_queue,
     prompting,
     cwd,
     mode,
@@ -163,9 +180,25 @@ persist!(Sess {
 });
 
 impl Sess {
-    /// `session/new` or `session/resume` is waiting for its answer.
+    /// `initialize`, `authenticate`, `session/new` or `session/resume` is
+    /// still running or queued.
     fn starting(&self) -> bool {
-        self.pending.values().any(|p| p == "session")
+        self.pending
+            .values()
+            .any(|p| matches!(p.as_str(), "initialize" | "authenticate" | "session"))
+            || !self.open_steps.is_empty()
+    }
+
+    /// A `session/set_config_option` is in flight or queued.
+    fn configuring(&self) -> bool {
+        self.pending.values().any(|p| p == "config") || !self.config_queue.is_empty()
+    }
+
+    /// Queue a config option, replacing any older queued value for the same
+    /// option while keeping newer options after it.
+    fn queue_config(&mut self, option: &str, value: String) {
+        self.config_queue.retain(|(existing, _)| existing != option);
+        self.config_queue.push((option.to_owned(), value));
     }
 
     fn servers(&self) -> Vec<String> {
@@ -210,9 +243,10 @@ impl Sess {
     fn stop_plan(&self) -> StopPlan {
         match (&self.session, self.prompting) {
             (Some(_), true) => StopPlan::Cancel,
-            // Messages wait for a session still opening: the host counts
-            // them as a running turn, which only a Result ends.
-            (None, _) if !self.queued.is_empty() => StopPlan::DropQueued,
+            // Messages wait for a session still opening or config still
+            // applying: the host counts them as a running turn, which only a
+            // Result ends.
+            (_, false) if !self.queued.is_empty() => StopPlan::DropQueued,
             _ => StopPlan::Nothing,
         }
     }
@@ -408,11 +442,16 @@ impl Antigravity {
         method: &str,
         params: Value,
     ) -> Result<(), String> {
-        let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
-        sess.next_id += 1;
-        let n = sess.next_id;
-        sess.pending.insert(n.to_string(), purpose.to_owned());
-        Self::write(id, &acp::request(n, method, params))
+        let n = {
+            let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
+            sess.next_id += 1;
+            sess.next_id
+        };
+        Self::write(id, &acp::request(n, method, params))?;
+        if let Some(sess) = self.sessions.get_mut(id) {
+            sess.pending.insert(n.to_string(), purpose.to_owned());
+        }
+        Ok(())
     }
 
     fn start(&mut self, id: &str, config: &StartRequest) -> Result<(), String> {
@@ -447,9 +486,9 @@ impl Antigravity {
     }
 
     /// Log in and open (or pick up) the session in a process just started.
+    /// `agy acp` handles each JSON-RPC request in its own goroutine, so we wait
+    /// for each startup step before sending the next.
     fn open(&mut self, id: &str, config: &StartRequest) -> Result<(), String> {
-        self.request(id, "initialize", "initialize", acp::initialize())?;
-        self.request(id, "authenticate", "authenticate", acp::authenticate())?;
         let mut params = BTreeMap::from([
             ("cwd".to_owned(), string(&config.cwd)),
             ("mcpServers".to_owned(), Value::Array(vec![acp::mcp_server(&config.hal.mcp)])),
@@ -468,7 +507,48 @@ impl Antigravity {
                 "session/new"
             }
         };
-        self.request(id, "session", method, Value::Object(params))
+        if let Some(sess) = self.sessions.get_mut(id) {
+            sess.open_steps = vec![
+                RpcStep {
+                    purpose: "authenticate".into(),
+                    method: "authenticate".into(),
+                    params: acp::authenticate(),
+                },
+                RpcStep {
+                    purpose: "session".into(),
+                    method: method.into(),
+                    params: Value::Object(params),
+                },
+            ];
+        }
+        self.request(id, "initialize", "initialize", acp::initialize())
+    }
+
+    /// Send the next queued startup step (`authenticate`, then `session/new` or
+    /// `session/resume`). If writing fails, fail any queued turn and end the
+    /// process so the thread doesn't hang.
+    fn advance_open(&mut self, id: &str) -> Vec<Event> {
+        let step = self.sessions.get_mut(id).and_then(|s| {
+            if s.open_steps.is_empty() { None } else { Some(s.open_steps.remove(0)) }
+        });
+        let Some(step) = step else {
+            return Vec::new();
+        };
+        if let Err(error) = self.request(id, &step.purpose, &step.method, step.params) {
+            let mut queued = false;
+            if let Some(sess) = self.sessions.get_mut(id) {
+                sess.open_steps.clear();
+                sess.resume = None;
+                queued = !std::mem::take(&mut sess.queued).is_empty();
+            }
+            process::kill(id);
+            return if queued {
+                failed_turn("start", error)
+            } else {
+                vec![Event::CommandFailed { command: "start".into(), error }]
+            };
+        }
+        Vec::new()
     }
 
     /// Set one of the session's options (`model`, `thought_level`, `mode`).
@@ -495,9 +575,9 @@ impl Antigravity {
         }
     }
 
-    /// The thread's model, thinking level and mode, for a session just open
-    /// or a model just picked. The model first: picking one resets the level.
-    /// Returns what failed, to go out with the events around it.
+    /// Queue the thread's model, thinking level and mode, and start sending
+    /// them one by one. `model` goes first (picking one resets `thought_level`),
+    /// and `mode` finishes before the next `session/prompt` starts.
     fn apply_settings(&mut self, id: &str, model: bool, effort: bool, mode: bool) -> Vec<Event> {
         let Some(sess) = self.sessions.get(id).cloned() else {
             return Vec::new();
@@ -515,11 +595,41 @@ impl Antigravity {
         if mode && let Some(mode) = sess.mode {
             options.push(("mode", acp::mode_id(mode).to_owned()));
         }
-        options
-            .into_iter()
-            .filter_map(|(option, value)| self.set_option(id, option, &value).err())
-            .map(|error| Event::CommandFailed { command: "set_config".into(), error })
-            .collect()
+        if let Some(sess) = self.sessions.get_mut(id) {
+            for (option, value) in options {
+                sess.queue_config(option, value);
+            }
+        }
+        self.pump_config(id)
+    }
+
+    /// Send the next queued config option, if none is already in flight.
+    /// `agy acp` handles requests concurrently, so serializing them ensures
+    /// `mode` and `thought_level` take effect before `session/prompt` runs.
+    fn pump_config(&mut self, id: &str) -> Vec<Event> {
+        let mut events = Vec::new();
+        loop {
+            let next = match self.sessions.get_mut(id) {
+                Some(sess)
+                    if sess.session.is_some()
+                        && !sess.pending.values().any(|p| p == "config")
+                        && !sess.config_queue.is_empty() =>
+                {
+                    Some(sess.config_queue.remove(0))
+                }
+                _ => None,
+            };
+            let Some((option, value)) = next else {
+                break;
+            };
+            match self.set_option(id, &option, &value) {
+                Ok(()) => break,
+                Err(error) => {
+                    events.push(Event::CommandFailed { command: "set_config".into(), error });
+                }
+            }
+        }
+        events
     }
 
     /// Start a turn with these messages (the app's content blocks each).
@@ -540,7 +650,7 @@ impl Antigravity {
         Ok(vec![Event::UserEcho { text: echo.join("\n") }])
     }
 
-    /// Start a turn, or wait for the session or the running turn.
+    /// Start a turn, or wait for the session, pending config, or running turn.
     fn send(&mut self, id: &str, content: Vec<Value>) -> Result<Vec<Event>, String> {
         let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
         if sess.session.is_none() {
@@ -553,7 +663,7 @@ impl Antigravity {
             sess.queued.push(content);
             return Ok(Vec::new());
         }
-        if sess.prompting {
+        if sess.prompting || sess.configuring() {
             sess.queued.push(content);
             return Ok(Vec::new());
         }
@@ -565,7 +675,8 @@ impl Antigravity {
         let Some(sess) = self.sessions.get_mut(id) else {
             return Vec::new();
         };
-        if sess.session.is_none() || sess.prompting || sess.queued.is_empty() {
+        if sess.session.is_none() || sess.prompting || sess.configuring() || sess.queued.is_empty()
+        {
             return Vec::new();
         }
         let messages = std::mem::take(&mut sess.queued);
@@ -730,16 +841,33 @@ impl Antigravity {
                 // A login that failed shows when the session is refused.
                 "initialize" | "authenticate" => {
                     host::log(&format!("[antigravity] {purpose}: {error}"));
-                    Vec::new()
+                    self.advance_open(id)
+                }
+                "config" => {
+                    let mut events = vec![Event::CommandFailed { command: purpose, error }];
+                    events.extend(self.pump_config(id));
+                    events.extend(self.flush(id));
+                    events
                 }
                 _ => vec![Event::CommandFailed { command: purpose, error }],
             };
         }
         match purpose.as_str() {
+            "initialize" | "authenticate" => self.advance_open(id),
             "session" => {
                 let session = str_field(&result, "sessionId").or_else(|| sess.resume.take());
                 sess.session = session.clone();
                 sess.current_model = acp::option_value(&result, "model");
+                let need_model = sess
+                    .model
+                    .as_deref()
+                    .is_some_and(|m| acp::option_value(&result, "model").as_deref() != Some(m));
+                let need_effort = sess.effort.as_deref().is_some_and(|e| {
+                    need_model || acp::option_value(&result, "thought_level").as_deref() != Some(e)
+                });
+                let need_mode = sess.mode.is_some_and(|m| {
+                    acp::option_value(&result, "mode").as_deref() != Some(acp::mode_id(m))
+                });
                 let mut events: Vec<Event> = session
                     .map(|session_id| Event::SessionInfo {
                         session_id,
@@ -750,7 +878,7 @@ impl Antigravity {
                     })
                     .into_iter()
                     .collect();
-                events.extend(self.apply_settings(id, true, true, true));
+                events.extend(self.apply_settings(id, need_model, need_effort, need_mode));
                 events.extend(self.flush(id));
                 events
             }
@@ -758,7 +886,9 @@ impl Antigravity {
                 if let Some(model) = acp::option_value(&result, "model") {
                     sess.current_model = Some(model);
                 }
-                Vec::new()
+                let mut events = self.pump_config(id);
+                events.extend(self.flush(id));
+                events
             }
             "prompt" => {
                 let mut events = sess.end_turn();
@@ -953,6 +1083,7 @@ impl Antigravity {
     }
 
     /// Open a session in a short-lived `agy acp`: its answer lists the models.
+    /// Steps are serialized because `agy acp` handles requests concurrently.
     fn probe(&mut self) {
         let start = Spawn::new(["/usr/bin/env", "agy", "acp"]).cwd("/tmp").start(PROBE);
         if let Err(err) = start {
@@ -963,15 +1094,8 @@ impl Antigravity {
             return;
         }
         self.probe = Some((Lines::from_offset(PROBE, 0), Vec::new()));
-        let session = object([("cwd", string("/tmp")), ("mcpServers", Value::Array(Vec::new()))]);
-        for message in [
-            acp::request(1, "initialize", acp::initialize()),
-            acp::request(2, "authenticate", acp::authenticate()),
-            acp::request(PROBE_SESSION, "session/new", session),
-        ] {
-            if let Err(err) = Self::write(PROBE, &message) {
-                host::log(&format!("[antigravity] probe: {err}"));
-            }
+        if let Err(err) = Self::write(PROBE, &acp::request(1, "initialize", acp::initialize())) {
+            host::log(&format!("[antigravity] probe: {err}"));
         }
     }
 
@@ -979,38 +1103,61 @@ impl Antigravity {
         let Some((lines, said)) = &mut self.probe else {
             return;
         };
+        let mut next_writes = Vec::new();
+        let mut done = None;
         for line in lines.read() {
             let Some(message) = Value::parse(&line) else {
                 said.push(line);
                 continue;
             };
-            if message.get("id").and_then(Value::as_f64) != Some(PROBE_SESSION as f64) {
+            if message.get("method").is_some() {
                 continue;
             }
-            match (message.get("result"), message.get("error")) {
-                (Some(result), _) => {
-                    let models = acp::models(result);
-                    self.tier = acp::tier(result);
-                    self.report(Status::Ready(models.len()), models);
-                    let settings_open = self
-                        .settings_view
-                        .is_some_and(|id| host::views().iter().any(|v| v.id == id));
-                    if settings_open && self.quota_stale() {
-                        self.fetch_quota();
-                    }
+            match message.get("id").and_then(Value::as_f64) {
+                Some(1.) => {
+                    next_writes.push(acp::request(2, "authenticate", acp::authenticate()));
                 }
-                (None, error) => {
-                    let why = match error.map(error_text) {
-                        Some(e) if e == LOG_IN => e,
-                        e => format!("{NAME} couldn't list its models: {}", e.unwrap_or_default()),
-                    };
-                    self.report(Status::Unavailable(why), Vec::new());
+                Some(2.) => {
+                    let session =
+                        object([("cwd", string("/tmp")), ("mcpServers", Value::Array(Vec::new()))]);
+                    next_writes.push(acp::request(PROBE_SESSION, "session/new", session));
+                }
+                Some(id) if id == PROBE_SESSION as f64 => {
+                    done = Some(message);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        for message in next_writes {
+            if let Err(err) = Self::write(PROBE, &message) {
+                host::log(&format!("[antigravity] probe: {err}"));
+            }
+        }
+        let Some(message) = done else {
+            return;
+        };
+        match (message.get("result"), message.get("error")) {
+            (Some(result), _) => {
+                let models = acp::models(result);
+                self.tier = acp::tier(result);
+                self.report(Status::Ready(models.len()), models);
+                let settings_open =
+                    self.settings_view.is_some_and(|id| host::views().iter().any(|v| v.id == id));
+                if settings_open && self.quota_stale() {
+                    self.fetch_quota();
                 }
             }
-            self.probe = None;
-            process::kill(PROBE);
-            return;
+            (None, error) => {
+                let why = match error.map(error_text) {
+                    Some(e) if e == LOG_IN => e,
+                    e => format!("{NAME} couldn't list its models: {}", e.unwrap_or_default()),
+                };
+                self.report(Status::Unavailable(why), Vec::new());
+            }
         }
+        self.probe = None;
+        process::kill(PROBE);
     }
 
     fn probe_exited(&mut self) {
@@ -1571,30 +1718,79 @@ mod tests {
         assert_eq!(s.stop_plan(), StopPlan::Nothing);
         s.queued.push(Vec::new());
         assert_eq!(s.stop_plan(), StopPlan::DropQueued);
+        // Queued while config options are still applying on an open session.
         s.session = Some("s".into());
+        assert_eq!(s.stop_plan(), StopPlan::DropQueued);
+        s.queued.clear();
         assert_eq!(s.stop_plan(), StopPlan::Nothing);
         s.prompting = true;
         assert_eq!(s.stop_plan(), StopPlan::Cancel);
     }
 
     #[test]
-    fn a_session_request_in_flight_counts_as_starting() {
+    fn startup_and_config_steps_count_as_in_flight() {
         let mut s = sess();
         assert!(!s.starting());
+        assert!(!s.configuring());
+        s.open_steps.push(RpcStep {
+            purpose: "authenticate".into(),
+            method: "authenticate".into(),
+            params: Value::Null,
+        });
+        assert!(s.starting());
+        s.open_steps.clear();
+        s.pending.insert("1".into(), "initialize".into());
+        assert!(s.starting());
+        s.pending.clear();
         s.pending.insert("3".into(), "session".into());
         assert!(s.starting());
+        s.pending.clear();
+        assert!(!s.starting());
+
+        s.queue_config("model", "gemini-4-neon".into());
+        s.queue_config("thought_level", "low".into());
+        s.queue_config("mode", "default".into());
+        s.queue_config("mode", "auto".into());
+        assert!(s.configuring());
+        assert_eq!(
+            s.config_queue,
+            [
+                ("model".into(), "gemini-4-neon".into()),
+                ("thought_level".into(), "low".into()),
+                ("mode".into(), "auto".into()),
+            ]
+        );
+        s.config_queue.clear();
+        s.pending.insert("4".into(), "config".into());
+        assert!(s.configuring());
+        s.pending.clear();
+        assert!(!s.configuring());
     }
 
     #[test]
     fn sessions_round_trip() {
         let mut s = sess();
+        s.open_steps.push(RpcStep {
+            purpose: "authenticate".into(),
+            method: "authenticate".into(),
+            params: acp::authenticate(),
+        });
+        s.queue_config("mode", "auto".into());
         s.queued.push(vec![parse(r#"{"type":"text","text":"hi"}"#)]);
         s.approvals.insert("a1".into(), (Value::String("1".into()), parse(r#"{"options":[]}"#)));
         s.chunk("p", false, "x".into());
         let back = <Sess as json::Persist>::from_json(&json::Persist::to_json(&s)).unwrap();
+        assert_eq!(back.open_steps, s.open_steps);
+        assert_eq!(back.config_queue, s.config_queue);
         assert_eq!(back.queued, s.queued);
         assert_eq!(back.approvals, s.approvals);
         assert_eq!(back.open, s.open);
+
+        // Older persisted state without `open_steps` or `config_queue` still loads.
+        let legacy = parse(r#"{"cwd":"/repo","mode":"auto"}"#);
+        let restored = <Sess as json::Persist>::from_json(&legacy).unwrap();
+        assert!(restored.open_steps.is_empty());
+        assert!(restored.config_queue.is_empty());
     }
 
     #[test]

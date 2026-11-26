@@ -72,6 +72,18 @@ pub fn policy(mode: PermissionMode) -> (&'static str, &'static str) {
     }
 }
 
+/// Where Codex routes approval requests for a permission mode: its built-in
+/// safety reviewer in Auto mode (`auto_review`), else the user.
+pub fn approvals_reviewer(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Auto => "auto_review",
+        PermissionMode::Ask
+        | PermissionMode::AcceptEdits
+        | PermissionMode::Plan
+        | PermissionMode::FullAccess => "user",
+    }
+}
+
 /// A turn's sandbox (`turn/start` takes a policy, not a mode).
 pub fn sandbox_policy(mode: PermissionMode) -> Value {
     match policy(mode).1 {
@@ -640,5 +652,20 @@ mod tests {
         let items = input.as_array().unwrap();
         assert_eq!(items[0].get("text").and_then(Value::as_str), Some("hi"));
         assert_eq!(items[1].get("url").and_then(Value::as_str), Some("data:image/png;base64,AAA"));
+    }
+
+    #[test]
+    fn permission_modes_map_policy_sandbox_and_reviewer() {
+        assert_eq!(policy(PermissionMode::Ask), ("untrusted", "workspace-write"));
+        assert_eq!(policy(PermissionMode::Auto), ("on-request", "workspace-write"));
+        assert_eq!(policy(PermissionMode::AcceptEdits), ("on-request", "workspace-write"));
+        assert_eq!(policy(PermissionMode::Plan), ("on-request", "read-only"));
+        assert_eq!(policy(PermissionMode::FullAccess), ("never", "danger-full-access"));
+
+        assert_eq!(approvals_reviewer(PermissionMode::Auto), "auto_review");
+        assert_eq!(approvals_reviewer(PermissionMode::Ask), "user");
+        assert_eq!(approvals_reviewer(PermissionMode::AcceptEdits), "user");
+        assert_eq!(approvals_reviewer(PermissionMode::Plan), "user");
+        assert_eq!(approvals_reviewer(PermissionMode::FullAccess), "user");
     }
 }
