@@ -1165,6 +1165,16 @@ pub fn claimed_link(reference: &str, cx: &App) -> Option<String> {
         .filter(|r| resolve_reference(r, cx).is_ok())
 }
 
+/// Open a document picture with the other pictures in reading order.
+pub fn open_image_gallery(paths: &[String], index: usize, cx: &mut App) {
+    let args = std::iter::once(index.to_string()).chain(paths.iter().cloned()).collect::<Vec<_>>();
+    if call_method("hal.preview", "show-at", &args, &host_caller(), cx).is_err()
+        && let Some(path) = paths.get(index)
+    {
+        open_file_link(path.clone(), None, cx);
+    }
+}
+
 /// Let Preview handle media links. A disabled or older Preview leaves
 /// the normal file viewer available.
 pub fn open_file_link(path: String, image_source: Option<(&str, usize)>, cx: &mut App) {
