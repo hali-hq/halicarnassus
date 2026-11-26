@@ -12,7 +12,7 @@
 //! another. Handles belong to the plugin id and the map of them is kept in
 //! session state, so they survive reloads and crashes.
 //!
-//! Go to line and Find are per pane: their input ids carry the view id, so
+//! Go to line and Find are per pane: their input ids carry the pane key, so
 //! two panes never share them. Go to line shows on ⌘L and hides again
 //! on Enter or Escape; Find (⌘F) stays until Escape, and Enter / ⇧Enter (or
 //! ⌘G / ⌘⇧G anywhere) go to the next and previous matching line. Either way
@@ -34,7 +34,7 @@ use hal_sdk::{
 const ID: &str = "hal.viewer";
 /// Session-state key for the open files: absolute path → handle.
 const FILES_KEY: &str = "files";
-/// A pane's Go to line input is `goto:<view id>`.
+/// A pane's Go to line input is `goto:<pane key>`.
 const GOTO: &str = "goto:";
 /// Timer token to give pane `<view id>`'s keyboard back to its file once the
 /// Go to line box is gone: `refocus:<view id>`.
@@ -42,9 +42,9 @@ const REFOCUS: &str = "refocus:";
 /// Long enough for a frame without the box to be drawn, so the host picks
 /// the file view as the pane's focusable rather than the gone input.
 const REFOCUS_MS: u32 = 50;
-/// A pane's Find input is `find:<view id>`.
+/// A pane's Find input is `find:<pane key>`.
 const FIND: &str = "find:";
-/// A pane's language menu filter is `lang:<view id>`.
+/// A pane's language menu filter is `lang:<pane key>`.
 const LANG: &str = "lang:";
 /// The language menu's first two entries.
 const AUTO: &str = "Detect automatically";
@@ -198,6 +198,8 @@ impl Plugin for Viewer {
             if pane.path != path {
                 let cs = pane.case_sensitive;
                 *pane = PaneUi { path: path.clone(), case_sensitive: cs, ..PaneUi::default() };
+                host::set_input_text(&input_id(FIND, &key), "");
+                host::set_input_text(&input_id(GOTO, &key), "");
             }
             let goto = pane.goto_open && text_file;
             if goto && std::mem::take(&mut pane.goto_focus) {
@@ -213,7 +215,8 @@ impl Plugin for Viewer {
             (goto, find, pane.case_sensitive)
         };
         let found = handle.filter(|_| find).and_then(host::file_find_state);
-        if found.as_ref().is_some_and(|f| !f.done) || self.panes.values().any(|p| p.find_jump) {
+        let jumping = self.views.keys().any(|&id| self.panes.get(id).is_some_and(|p| p.find_jump));
+        if found.as_ref().is_some_and(|f| !f.done) || jumping {
             self.arm_poll();
         }
         let error = self.errors.get(&path).cloned();
@@ -337,6 +340,9 @@ impl Viewer {
         let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
         let ours = view.filter(|v| v.surface == "file").map(|v| v.id);
         let target = arg.parse().ok().or(ours).or_else(|| self.command_target());
+        if let Some(id) = target {
+            self.panes.learn(id);
+        }
         let path = target.and_then(|id| self.path_of(id));
         match (name, target, path) {
             ("go-to-line", Some(id), Some(_)) => {
@@ -347,6 +353,7 @@ impl Viewer {
                 } else {
                     pane.goto_open = true;
                     pane.goto_focus = true;
+                    host::set_input_text(&input_id(GOTO, &key), "");
                 }
             }
             ("find", Some(id), Some(_)) => {
@@ -756,6 +763,20 @@ impl Viewer {
     fn close_unshown(&mut self) {
         let views = host::views();
         self.panes.sync_views(&views, ID);
+        let on_screen: BTreeSet<&str> = views
+            .iter()
+            .filter(|v| v.plugin == ID && !v.slot.is_empty())
+            .map(|v| v.slot.as_str())
+            .collect();
+        for (slot, pane) in self.panes.iter_slots_mut() {
+            if !on_screen.contains(slot) {
+                pane.find_jump = false;
+                pane.goto_focus = false;
+                pane.find_focus = false;
+                pane.lang_focus = false;
+                pane.lang_menu = None;
+            }
+        }
         let ours: BTreeSet<u64> = views.iter().filter(|v| v.plugin == ID).map(|v| v.id).collect();
         self.views.retain(|id, _| ours.contains(id));
         let shown: BTreeSet<String> = views

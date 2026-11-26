@@ -114,6 +114,9 @@ impl RepoData {
 struct PaneUi {
     /// The repository shown: the picked project's, else the workspace's.
     place: Option<Place>,
+    /// Whether `place` has been resolved at least once for this pane (so a
+    /// workspace with no project doesn't re-run sync on every frame).
+    place_synced: bool,
     /// The project picked in the project menu (its path): shown whatever
     /// the workspace is, until another pick or "Follow workspace".
     pinned: Option<String>,
@@ -340,6 +343,21 @@ impl Tasks {
     /// on-screen pane's `place` (off-screen panes keep their own workspace's
     /// place and open issue untouched).
     fn sync_places(&mut self) {
+        self.sync_workspace_place();
+        let live: Vec<String> = self.panes.live_keys();
+        for key in live {
+            self.sync_pane_place(&key);
+        }
+        self.prune_repos();
+        self.sync_watches();
+        self.offer_mentions();
+    }
+
+    /// Sync only `workspace_place` (for `@task:` mentions) without touching
+    /// panes — used on `ActiveThreadChanged` in workspace layouts, where
+    /// `workspace_folder()` switches before `ViewsChanged` unmounts the old
+    /// workspace's panes.
+    fn sync_workspace_place(&mut self) {
         let ws = workspace_folder().map(|cwd| store::locate(&cwd));
         let ws_changed = ws != self.workspace_place;
         self.workspace_place = ws.clone();
@@ -350,21 +368,17 @@ impl Tasks {
             self.repos.entry(main.clone()).or_default();
             self.reload_repo(&main);
         }
-        let live: Vec<String> = self.panes.live_keys().into_iter().collect();
-        for key in live {
-            self.sync_pane_place(&key);
-        }
-        self.prune_repos();
-        self.sync_watches();
-        self.offer_mentions();
     }
 
     /// Update one pane's `place` from its `pinned` project or the workspace's
-    /// folder, loading its repo if needed.
-    fn sync_pane_place(&mut self, key: &str) {
-        let Some(pane) = self.panes.by_key_mut(key) else { return };
+    /// folder, loading its repo if needed. Returns `true` if the pane's place
+    /// changed or a repository was freshly registered.
+    fn sync_pane_place(&mut self, key: &str) -> bool {
+        let Some(pane) = self.panes.by_key_mut(key) else { return false };
+        pane.place_synced = true;
         let cwd = pane.pinned.clone().or_else(workspace_folder);
         let place = cwd.map(|cwd| store::locate(&cwd));
+        let mut changed = false;
         if place != pane.place {
             // The first time (after loading) keeps the issue a reload restored.
             if pane.place.is_some() {
@@ -373,6 +387,7 @@ impl Tasks {
             pane.place = place.clone();
             pane.editing = false;
             pane.selected = 0;
+            changed = true;
         }
         if let Some(place) = place {
             let main = place.main;
@@ -380,10 +395,10 @@ impl Tasks {
             self.repos.entry(main.clone()).or_default();
             if fresh {
                 self.reload_repo(&main);
+                changed = true;
             }
         }
-        self.sync_watches();
-        self.offer_mentions();
+        changed
     }
 
     /// Drop cached repos no longer referenced by the workspace or any kept pane.
@@ -623,19 +638,11 @@ impl Tasks {
     fn views_changed(&mut self) {
         let views = host::views();
         let _ = self.panes.sync_views(&views, ID);
-        let live = self.panes.live_keys();
-        // Reset filter sync & transient popups for panes currently off-screen so
-        // returning to their workspace restores filter text cleanly without
-        // leaving a stale menu open.
-        let offscreen_slots: Vec<String> = self
-            .panes
-            .iter_slots()
-            .map(|(s, _)| s.to_owned())
-            .filter(|s| !live.contains(s))
-            .collect();
-        for slot in offscreen_slots {
-            if let Some(pane) = self.panes.by_slot_mut(&slot) {
-                pane.filter_synced = None;
+        let live: BTreeSet<String> = self.panes.live_keys().into_iter().collect();
+        // Close transient menus on off-screen slots without disturbing LRU
+        // order or clearing `filter_synced` (host Inputs preserves `"filter:pane-N"`).
+        for (slot, pane) in self.panes.iter_slots_mut() {
+            if !live.contains(slot) {
                 pane.project_menu = false;
                 pane.sort_menu = false;
             }
@@ -652,18 +659,19 @@ impl Tasks {
         let mut known = self.known_views.take().unwrap_or_default();
         let offscreen = host::offscreen();
         known.retain(|_, reference| offscreen.contains(reference));
-        known.extend(now);
+        known.extend(now.clone());
         self.known_views = Some(known);
 
-        // Apply any queued `open <id>` to the newly appeared pane.
-        if let Some(first) = appeared.first()
+        // Apply any queued `open <id>` to a newly appeared or revealed pane.
+        let open_target = appeared.first().or_else(|| now.keys().next()).cloned();
+        if let Some(target) = open_target
             && let Some(id) = self.pending_open.take()
         {
-            if let Some(view) = self.panes.view_for_key(first) {
+            if let Some(view) = self.panes.view_for_key(&target) {
                 self.ensure_pane(view);
             }
-            self.sync_pane_place(first);
-            self.open_issue(first, id);
+            self.sync_pane_place(&target);
+            self.open_issue(&target, id);
         } else {
             for key in &appeared {
                 let open_is_none = self.panes.by_key(key).is_none_or(|p| p.open.is_none());
@@ -1003,7 +1011,11 @@ impl Tasks {
             pane.project_menu = false;
             pane.notice = None;
         }
-        self.sync_pane_place(key);
+        if self.sync_pane_place(key) {
+            self.prune_repos();
+            self.sync_watches();
+            self.offer_mentions();
+        }
         if let Some(pane) = self.panes.by_key_mut(key) {
             pane.reset_menu_ix();
         }
@@ -2081,24 +2093,30 @@ impl Plugin for Tasks {
             reason = "a row count, floored at 0 and far below usize::MAX"
         )]
         let page_rows = ((view.height - 4. * ROW_HEIGHT) / ROW_HEIGHT).max(0.) as usize;
+        let has_slot = self.panes.slot(view.id).is_some();
         if let Some(pane) = self.panes.by_key_mut(&key) {
             pane.page_rows = page_rows;
-            if let Some(id) = self.pending_open.take() {
+            if has_slot && let Some(id) = self.pending_open.take() {
                 pane.open = Some(id);
             }
         }
-        if self.panes.by_key(&key).is_some_and(|p| p.place.is_none()) {
-            self.sync_pane_place(&key);
+        if self.panes.by_key(&key).is_some_and(|p| !p.place_synced) && self.sync_pane_place(&key) {
+            self.sync_watches();
+            self.offer_mentions();
         }
-        // Sync filter text back into this pane's native input when it returns
-        // on screen or migrates from its interim view id to a layout slot.
+        // If a non-empty filter was typed while interim (`view-<id>`) and the
+        // pane just migrated to its real slot, schedule a short timer to push
+        // it into the newly mounted `filter:<slot>` input once it exists.
         if let Some(pane) = self.panes.by_key_mut(&key) {
             let want = (key.clone(), pane.filter.clone());
             if pane.filter_synced.as_ref() != Some(&want) {
-                if !pane.filter.is_empty() || pane.filter_synced.is_some() {
-                    host::set_input_text(&filter_id(&key), &pane.filter);
-                }
+                let migrated_nonempty = !pane.filter.is_empty()
+                    && pane.filter_synced.as_ref().is_some_and(|(k, _)| k != &key);
                 pane.filter_synced = Some(want);
+                if migrated_nonempty {
+                    host::set_input_text(&filter_id(&key), &pane.filter);
+                    host::set_timer(30, &format!("sync-filter:{key}"));
+                }
             }
         }
         self.sync_keys();
@@ -2137,9 +2155,11 @@ impl Plugin for Tasks {
                 let Some(pane) = self.panes.by_key_mut(&key) else { return };
                 match field {
                     FILTER => {
+                        if pane.filter != s.text {
+                            pane.selected = 0;
+                        }
                         pane.filter = s.text.clone();
                         pane.filter_synced = Some((key, s.text));
-                        pane.selected = 0;
                     }
                     COMMENT => pane.comment = s.text,
                     EDIT_TITLE => pane.edit_title = s.text,
@@ -2252,6 +2272,16 @@ impl Plugin for Tasks {
                     if self.panes.by_key(&key).is_some_and(|p| p.editing) {
                         self.fill_edit(&key);
                     }
+                } else if let Some(raw) = t.strip_prefix("sync-filter:") {
+                    let key = self.resolve_key(raw);
+                    if let Some(filter) = self
+                        .panes
+                        .by_key(&key)
+                        .filter(|p| !p.filter.is_empty())
+                        .map(|p| p.filter.clone())
+                    {
+                        host::set_input_text(&filter_id(&key), &filter);
+                    }
                 }
             }
             _ => {}
@@ -2260,10 +2290,23 @@ impl Plugin for Tasks {
 
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
-            HostEvent::ActiveThreadChanged(_) => self.sync_places(),
+            HostEvent::ActiveThreadChanged(_) => {
+                // In workspace layouts, `ActiveThreadChanged` fires before
+                // `ViewsChanged` unmounts the previous workspace's panes: only
+                // refresh mentions here and let `ViewsChanged` sync the new
+                // workspace's live panes so off-screen panes keep their place.
+                if matches!(workspace::here(), workspace::Here::Unknown) {
+                    self.sync_places();
+                } else {
+                    self.sync_workspace_place();
+                    self.sync_watches();
+                    self.offer_mentions();
+                }
+            }
             HostEvent::PluginsChanged => {
                 // Perhaps the user just answered an access prompt.
-                if let Some((key, action)) = self.retry.take() {
+                if let Some((raw_key, action)) = self.retry.take() {
+                    let key = self.resolve_key(&raw_key);
                     if let Some(pane) = self.panes.by_key_mut(&key) {
                         pane.notice = None;
                     }

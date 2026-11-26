@@ -235,6 +235,7 @@ impl Plugin for Browser {
             let pane = self.panes.get_or_default(view.id);
             if pane.reference != reference {
                 *pane = PaneUi { reference: reference.clone(), ..PaneUi::default() };
+                host::set_input_text(&input_id(FIND, &key), "");
             }
         }
         let handle = self.page(&reference);
@@ -613,10 +614,12 @@ impl Browser {
     }
 
     fn close_find(&mut self, id: u64) {
+        let key = self.panes.key(id);
         if let Some(pane) = self.panes.get_mut(id) {
             pane.find_open = None;
             pane.find_focus = false;
         }
+        host::set_input_text(&input_id(FIND, &key), "");
         if let Some(handle) = self.handle_of(id) {
             host::webview_find(handle, "", true);
             host::webview_focus(handle);
@@ -737,6 +740,7 @@ impl Browser {
     /// Keep the address input showing where the page is, unless the user is
     /// typing in it. A blank page's input gets the keyboard.
     fn sync_address(&mut self, view: u64, key: &str, info: Option<&WebviewInfo>, reference: &str) {
+        let has_slot = self.panes.slot(view).is_some();
         let pane = self.panes.get_or_default(view);
         if pane.editing {
             return;
@@ -748,7 +752,12 @@ impl Browser {
         let shown = if url.starts_with(BLANK) { String::new() } else { url };
         let input = input_id(ADDR, key);
         if pane.addr_synced.as_ref().is_none_or(|(id, text)| id != &input || text != &shown) {
-            if shown.is_empty() && pane.addr_synced.as_ref().is_none_or(|(id, _)| id != &input) {
+            // Only auto-focus a blank page once its slot is known so returning
+            // from another workspace doesn't steal focus on Frame 1.
+            if has_slot
+                && shown.is_empty()
+                && pane.addr_synced.as_ref().is_none_or(|(id, _)| id != &input)
+            {
                 pane.addr_focus = true;
             }
             host::set_input_text(&input, &shown);
@@ -833,15 +842,10 @@ impl Browser {
             .filter(|v| v.plugin == ID && !v.slot.is_empty())
             .map(|v| v.slot.as_str())
             .collect();
-        let offscreen_slots: Vec<String> = self
-            .panes
-            .iter_slots()
-            .filter(|(slot, p)| p.editing && !on_screen.contains(*slot))
-            .map(|(slot, _)| slot.to_owned())
-            .collect();
-        for slot in offscreen_slots {
-            if let Some(pane) = self.panes.by_slot_mut(&slot) {
+        for (slot, pane) in self.panes.iter_slots_mut() {
+            if pane.editing && !on_screen.contains(slot) {
                 pane.editing = false;
+                pane.addr_synced = None;
             }
         }
         let ours: BTreeSet<u64> = views.iter().filter(|v| v.plugin == ID).map(|v| v.id).collect();

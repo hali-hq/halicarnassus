@@ -182,7 +182,6 @@ struct PendingMutation {
     started: u64,
     slot: String,
     view: u64,
-    input: Option<String>,
 }
 
 /// One pull request, as shown.
@@ -505,7 +504,10 @@ impl Plugin for Prs {
             if std::mem::take(&mut ask.focus_pending) {
                 focus_soon(view.id);
             }
-            if shows == LAUNCHER && !ask.launched {
+            // Wait until the view's slot is learned before auto-launching so
+            // returning to an off-screen workspace whose launcher already ran
+            // doesn't re-run `gh pr view` or steal focus on Frame 1.
+            if shows == LAUNCHER && !ask.launched && self.panes.slot(view.id).is_some() {
                 self.launch(view);
             }
         } else {
@@ -573,11 +575,10 @@ impl Plugin for Prs {
             self.fetch_patch(&key, &path);
         }
         let pane_key = self.panes.key(view.id);
-        let needs_projects = self
-            .panes
-            .get(view.id)
-            .and_then(|p| p.pr.as_ref())
-            .is_some_and(|u| matches!(u.overlay, Some(Overlay::Resolve | Overlay::ReviewThread)));
+        let needs_projects =
+            self.panes.get(view.id).and_then(|p| p.pr.as_ref()).is_some_and(|u| {
+                matches!(u.overlay, Some(Overlay::Resolve | Overlay::ReviewThread))
+            });
         let projects =
             if needs_projects { self.candidate_projects(&key.slug()) } else { Vec::new() };
         let Some(st) = self.prs.get(&name) else { return div() };
@@ -592,7 +593,7 @@ impl Plugin for Prs {
 
     fn render_item(&mut self, view: &ViewInfo, list: &str, key: &str) -> El {
         if let Some(rest) = list.strip_prefix("timeline:") {
-            let name = rest.split_once(':').map_or(rest, |(_, n)| n);
+            let name = rest.rsplit_once(':').map_or(rest, |(_, n)| n);
             let Some(pr) = self.prs.get(name).and_then(|st| st.pr.as_ref()) else {
                 return div();
             };
@@ -604,7 +605,7 @@ impl Plugin for Prs {
             return pr.timeline.get(ix).map_or_else(div, |e| view::event(pr, e));
         }
         if let Some(rest) = list.strip_prefix("files:") {
-            let name = rest.split_once(':').map_or(rest, |(_, n)| n);
+            let name = rest.rsplit_once(':').map_or(rest, |(_, n)| n);
             let Some(st) = self.prs.get(name) else { return div() };
             let Some(Loaded::Ready(files)) = &st.files else { return div() };
             let picked =
@@ -645,15 +646,25 @@ impl Plugin for Prs {
                 {
                     host::focus_view_itself(view);
                 } else if let Some(input_id) = token.strip_prefix(FOCUS_INPUT_TIMER) {
-                    host::focus_input(input_id);
+                    let resolved = if let Some(raw) = input_id.strip_prefix("pr-comment-") {
+                        view::comment_input_id(&self.panes.resolve_key(raw))
+                    } else if let Some(raw) = input_id.strip_prefix("pr-review-") {
+                        view::review_input_id(&self.panes.resolve_key(raw))
+                    } else if let Some(raw) = input_id.strip_prefix("which-") {
+                        list::input_id(&self.panes.resolve_key(raw))
+                    } else {
+                        input_id.to_owned()
+                    };
+                    host::focus_input(&resolved);
                 }
             }
             UiEvent::Command(command) if command == "open" => {
                 // A launcher already on screen looks again.
                 let launcher = Ref::new(ID, LAUNCHER).as_string();
-                for v in host::views().into_iter().filter(|v| v.reference == launcher) {
-                    if let Some(ask) = self.panes.by_slot_mut(&v.slot).and_then(|p| p.ask.as_mut())
-                    {
+                let views = host::views();
+                for v in views.iter().filter(|v| v.reference == launcher) {
+                    self.panes.learn_from(v.id, &views);
+                    if let Some(ask) = self.panes.get_mut(v.id).and_then(|p| p.ask.as_mut()) {
                         ask.launched = false;
                     }
                 }
@@ -673,7 +684,12 @@ impl Plugin for Prs {
             UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),
             UiEvent::InputKey((input, key)) => {
                 let Some(view) = view else { return };
-                if input.id == list::input_id(&self.panes.key(view.id)) {
+                let pane_key = self.panes.key(view.id);
+                if input
+                    .id
+                    .strip_prefix("which-")
+                    .is_some_and(|raw| self.panes.resolve_key(raw) == pane_key)
+                {
                     self.list_input_key(view, &key, &input.text);
                 } else {
                     self.pr_input_key(view.id, &input.id, &key, &input.text);
@@ -1924,22 +1940,33 @@ impl Prs {
 // ---- Review, comment, merge and conflict resolution ---------------------------------
 
 impl Prs {
+    fn is_comment_input(&self, view_id: u64, input_id: &str) -> bool {
+        let pane_key = self.panes.key(view_id);
+        input_id
+            .strip_prefix("pr-comment-")
+            .is_some_and(|raw| self.panes.resolve_key(raw) == pane_key)
+    }
+
+    fn is_review_input(&self, view_id: u64, input_id: &str) -> bool {
+        let pane_key = self.panes.key(view_id);
+        input_id
+            .strip_prefix("pr-review-")
+            .is_some_and(|raw| self.panes.resolve_key(raw) == pane_key)
+    }
+
     /// Update saved drafts as the user types in a PR pane's inputs.
     fn pr_input_changed(&mut self, view_id: u64, input_id: &str, text: &str) {
         let Some(key) = self.current() else { return };
         let name = key.to_string();
-        let pane_key = self.panes.key(view_id);
-        let comment_id = view::comment_input_id(&pane_key);
-        let review_id = view::review_input_id(&pane_key);
         let was_empty;
-        if input_id == comment_id {
+        if self.is_comment_input(view_id, input_id) {
             let ui = self.ui_mut(view_id, &name);
             was_empty = ui.comment_draft.trim().is_empty();
             text.clone_into(&mut ui.comment_draft);
             if was_empty != text.trim().is_empty() {
                 host::request_render();
             }
-        } else if input_id == review_id {
+        } else if self.is_review_input(view_id, input_id) {
             let ui = self.ui_mut(view_id, &name);
             was_empty = ui.review_draft.trim().is_empty();
             text.clone_into(&mut ui.review_draft);
@@ -1950,11 +1977,10 @@ impl Prs {
     }
 
     fn pr_input_key(&mut self, view_id: u64, input_id: &str, key: &str, text: &str) {
-        let pane_key = self.panes.key(view_id);
         match key {
             "cmd-enter" | "ctrl-enter" => self.pr_input_submit(view_id, input_id, text, true),
             "escape" => {
-                if input_id == view::review_input_id(&pane_key) {
+                if self.is_review_input(view_id, input_id) {
                     if let Some(ui) = self.panes.get_mut(view_id).and_then(|p| p.pr.as_mut())
                         && matches!(ui.overlay, Some(Overlay::Review))
                     {
@@ -1972,11 +1998,10 @@ impl Prs {
     fn pr_input_submit(&mut self, view_id: u64, input_id: &str, text: &str, force: bool) {
         let Some(key) = self.current() else { return };
         let name = key.to_string();
-        let pane_key = self.panes.key(view_id);
-        if input_id == view::comment_input_id(&pane_key) {
+        if self.is_comment_input(view_id, input_id) {
             text.clone_into(&mut self.ui_mut(view_id, &name).comment_draft);
             self.pr_write_action(view_id, &key, "comment-submit", "");
-        } else if input_id == view::review_input_id(&pane_key) {
+        } else if self.is_review_input(view_id, input_id) {
             text.clone_into(&mut self.ui_mut(view_id, &name).review_draft);
             // Bare Enter submits when a comment was written; ⌘↩ submits even
             // an empty approval so pressing `a` then Enter can't approve by accident.
@@ -2083,7 +2108,6 @@ impl Prs {
                     key,
                     MutationKind::Review(kind),
                     gh::review_args(key, kind, &body),
-                    Some(view::review_input_id(&pane_key)),
                 );
             }
             _ => {}
@@ -2114,7 +2138,6 @@ impl Prs {
                     key,
                     MutationKind::Comment,
                     gh::comment_args(key, &body),
-                    Some(view::comment_input_id(&pane_key)),
                 );
             }
             _ => {}
@@ -2204,7 +2227,6 @@ impl Prs {
                     key,
                     MutationKind::Merge(method),
                     gh::merge_args(key, method, &head_oid),
-                    None,
                 );
             }
             _ => {}
@@ -2295,14 +2317,7 @@ impl Prs {
         }
     }
 
-    fn start_mutation(
-        &mut self,
-        view_id: u64,
-        key: &Key,
-        kind: MutationKind,
-        args: Vec<String>,
-        input: Option<String>,
-    ) {
+    fn start_mutation(&mut self, view_id: u64, key: &Key, kind: MutationKind, args: Vec<String>) {
         let name = key.to_string();
         let slot = self.panes.key(view_id);
         let now = host::now();
@@ -2311,8 +2326,7 @@ impl Prs {
         match result {
             Ok(id) => {
                 st.action_error = None;
-                st.mutating =
-                    Some(PendingMutation { id, kind, started: now, slot, view: view_id, input });
+                st.mutating = Some(PendingMutation { id, kind, started: now, slot, view: view_id });
                 self.tick_at(now + GIVE_UP_SECS);
             }
             Err(err) => st.action_error = Some(err),
@@ -2334,15 +2348,17 @@ impl Prs {
             return;
         }
         st.action_error = None;
-        if let Some(ui) = self.panes.by_key_mut(&m.slot).and_then(|p| p.pr.as_mut())
+        let slot = self.panes.resolve_key(&m.slot);
+        if let Some(ui) = self.panes.by_key_mut(&slot).and_then(|p| p.pr.as_mut())
             && ui.name == name
         {
-            if let Some(input_id) = &m.input {
-                host::set_input_text(input_id, "");
-            }
             match m.kind {
-                MutationKind::Comment => ui.comment_draft.clear(),
+                MutationKind::Comment => {
+                    host::set_input_text(&view::comment_input_id(&slot), "");
+                    ui.comment_draft.clear();
+                }
                 MutationKind::Review(_) => {
+                    host::set_input_text(&view::review_input_id(&slot), "");
                     ui.review_draft.clear();
                     if matches!(ui.overlay, Some(Overlay::Review)) {
                         ui.overlay = None;

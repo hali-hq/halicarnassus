@@ -144,6 +144,9 @@ pub struct PaneView {
     /// The chart as last built, and what it was built from: a thread
     /// streaming renders the pane often with nothing new to show.
     pub(crate) chart: Option<(ChartKey, El)>,
+    /// The host vector scene name currently uploaded for this pane (may differ
+    /// from `scene_name(slot)` if first built while interim as `view-<id>`).
+    pub(crate) scene: Option<String>,
 }
 
 /// What a pane's chart depends on: the data's version, dollars or tokens,
@@ -472,8 +475,8 @@ impl UsagePlugin {
         let Some(data) = self.threads.get(thread) else { return div() };
         let Some(pane) = self.panes.get_mut(view.id) else { return div() };
         if pane.thread.as_deref() != Some(thread) {
-            if pane.chart.is_some() {
-                host::clear_vector_scene(&scene_name(pane_key));
+            if let Some(scene) = pane.scene.take() {
+                host::clear_vector_scene(&scene);
             }
             let reference = std::mem::take(&mut pane.reference);
             let tokens = pane.tokens;
@@ -498,8 +501,9 @@ impl UsagePlugin {
         }
         let Some(axis) = &data.axis else {
             // Nothing to draw: let the host drop the lines' scene.
-            if pane.chart.take().is_some() {
-                host::clear_vector_scene(&scene_name(pane_key));
+            pane.chart = None;
+            if let Some(scene) = pane.scene.take() {
+                host::clear_vector_scene(&scene);
             }
             let why = if usage.timeless > 0 {
                 "Its turns are from before the app recorded when they ended: only their cost is known."
@@ -509,6 +513,7 @@ impl UsagePlugin {
             return col.child(div().text_color("text-muted").child(why));
         };
         pane.clamp(axis);
+        let target_scene = scene_name(pane_key);
         let key: ChartKey = (
             data.version,
             pane.tokens,
@@ -521,10 +526,20 @@ impl UsagePlugin {
             host::utc_offset(),
         );
         let chart = match &pane.chart {
-            Some((built, chart)) if *built == key => chart.clone(),
+            Some((built, chart))
+                if *built == key && pane.scene.as_deref() == Some(target_scene.as_str()) =>
+            {
+                chart.clone()
+            }
             _ => {
+                if let Some(old) = pane.scene.take()
+                    && old != target_scene
+                {
+                    host::clear_vector_scene(&old);
+                }
                 crate::STATS.charts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let chart = chart(usage, axis, pane, pane.tokens, &scene_name(pane_key));
+                let chart = chart(usage, axis, pane, pane.tokens, &target_scene);
+                pane.scene = Some(target_scene);
                 pane.chart = Some((key, chart.clone()));
                 chart
             }

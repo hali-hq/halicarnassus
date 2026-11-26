@@ -211,15 +211,62 @@ impl Plugin for Changes {
     }
 
     fn init(&mut self, previous: Option<String>) {
-        // The files picked per thread: what the diff views show.
-        if let Some(picked) = previous.as_deref().and_then(json::Value::parse).and_then(|v| match v
-        {
-            json::Value::Object(map) => Some(map),
-            _ => None,
-        }) {
-            for (thread, path) in picked {
-                if let Some(path) = path.as_str() {
-                    self.subjects.entry(thread).or_default().selected = Some(path.to_owned());
+        // Restore drawer selected files per thread and per-slot Changes pane
+        // state, accepting both the structured format and the legacy flat
+        // `{ "<thread>": "<path>" }` object.
+        if let Some(json::Value::Object(map)) = previous.as_deref().and_then(json::Value::parse) {
+            if map.get("subjects").and_then(json::Value::as_object).is_some()
+                || map.get("panes").and_then(json::Value::as_object).is_some()
+            {
+                if let Some(subjects) = map.get("subjects").and_then(json::Value::as_object) {
+                    for (thread, path) in subjects {
+                        if let Some(path) = path.as_str() {
+                            self.subjects.entry(thread.clone()).or_default().selected =
+                                Some(path.to_owned());
+                        }
+                    }
+                }
+                if let Some(panes) = map.get("panes").and_then(json::Value::as_object) {
+                    for (slot, val) in panes {
+                        let Some(obj) = val.as_object() else { continue };
+                        let split: Vec<f32> = obj
+                            .get("split")
+                            .and_then(json::Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(json::Value::as_f64)
+                                    .map(|f| f as f32)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let collapsed: HashSet<String> = obj
+                            .get("collapsed")
+                            .and_then(json::Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(json::Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut pane = PaneView::default();
+                        pane.folder =
+                            obj.get("folder").and_then(json::Value::as_str).map(str::to_owned);
+                        pane.selected =
+                            obj.get("selected").and_then(json::Value::as_str).map(str::to_owned);
+                        pane.grouped =
+                            obj.get("grouped").and_then(json::Value::as_bool).unwrap_or(false);
+                        pane.tree = obj.get("tree").and_then(json::Value::as_bool).unwrap_or(false);
+                        pane.split = split;
+                        pane.collapsed = collapsed;
+                        self.panes.insert_slot(slot.clone(), pane);
+                    }
+                }
+            } else {
+                for (thread, path) in map {
+                    if let Some(path) = path.as_str() {
+                        self.subjects.entry(thread).or_default().selected = Some(path.to_owned());
+                    }
                 }
             }
         }
@@ -259,12 +306,53 @@ impl Plugin for Changes {
     }
 
     fn save_state(&self) -> Option<String> {
-        let picked: Vec<(&str, &str)> = self
-            .subjects
-            .iter()
-            .filter_map(|(t, s)| Some((t.as_str(), s.selected.as_deref()?)))
-            .collect();
-        Some(props(&picked))
+        let mut subjects = std::collections::BTreeMap::new();
+        for (t, s) in &self.subjects {
+            if let Some(path) = &s.selected {
+                subjects.insert(t.clone(), json::Value::String(path.clone()));
+            }
+        }
+        let mut panes = std::collections::BTreeMap::new();
+        for (slot, p) in self.panes.iter_slots() {
+            let mut fields = std::collections::BTreeMap::new();
+            if let Some(folder) = &p.folder {
+                fields.insert("folder".into(), json::Value::String(folder.clone()));
+            }
+            if let Some(selected) = &p.selected {
+                fields.insert("selected".into(), json::Value::String(selected.clone()));
+            }
+            if p.grouped {
+                fields.insert("grouped".into(), json::Value::Bool(true));
+            }
+            if p.tree {
+                fields.insert("tree".into(), json::Value::Bool(true));
+            }
+            if p.split.len() >= 2 {
+                fields.insert(
+                    "split".into(),
+                    json::Value::Array(
+                        p.split.iter().map(|&f| json::Value::Number(f64::from(f))).collect(),
+                    ),
+                );
+            }
+            if !p.collapsed.is_empty() {
+                let mut dirs: Vec<&str> = p.collapsed.iter().map(String::as_str).collect();
+                dirs.sort_unstable();
+                fields.insert(
+                    "collapsed".into(),
+                    json::Value::Array(
+                        dirs.into_iter().map(|d| json::Value::String(d.to_owned())).collect(),
+                    ),
+                );
+            }
+            if !fields.is_empty() {
+                panes.insert(slot.to_owned(), json::Value::Object(fields));
+            }
+        }
+        let mut root = std::collections::BTreeMap::new();
+        root.insert("subjects".into(), json::Value::Object(subjects));
+        root.insert("panes".into(), json::Value::Object(panes));
+        Some(json::Value::Object(root).to_string())
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -347,7 +435,26 @@ impl Plugin for Changes {
             }
             HostEvent::ViewsChanged => {
                 let views = host::views();
-                self.panes.sync_views(&views, ID);
+                let is_pane = |v: &ViewEntry| {
+                    v.plugin == ID
+                        && (v.surface == PANE
+                            || (v.surface == SECTION
+                                && json::Value::parse(&v.props)
+                                    .and_then(|val| val.get("thread")?.as_str().map(str::to_owned))
+                                    .filter(|t| !t.is_empty())
+                                    .is_none()))
+                };
+                self.panes.sync_views_matching(&views, is_pane);
+                let on_screen: HashSet<&str> = views
+                    .iter()
+                    .filter(|v| is_pane(v) && !v.slot.is_empty())
+                    .map(|v| v.slot.as_str())
+                    .collect();
+                for (slot, pane) in self.panes.iter_slots_mut() {
+                    if !on_screen.contains(slot) {
+                        pane.menu = false;
+                    }
+                }
                 self.forget_checkouts();
                 self.publish();
                 // The last pane closed: back to the threads followed.

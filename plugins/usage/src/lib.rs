@@ -251,26 +251,25 @@ impl Plugin for UsagePlugin {
         match event {
             HostEvent::ViewsChanged => {
                 let views = host::views();
-                let pruned = self.panes.sync_views(&views, ID);
-                for (slot, pane) in pruned {
-                    if pane.chart.is_some() {
-                        host::clear_vector_scene(&pane::scene_name(&slot));
+                let dropped =
+                    self.panes.sync_views_matching(&views, |v| v.plugin == ID && v.surface == PANE);
+                for (_, mut pane) in dropped {
+                    if let Some(scene) = pane.scene.take() {
+                        host::clear_vector_scene(&scene);
                     }
                 }
                 // Off-screen panes keep their zoom, scroll, selection and
                 // expanded turns, but drop their vector scenes until shown again.
-                let offscreen: Vec<String> = self
-                    .panes
-                    .iter_slots()
-                    .filter(|(slot, p)| {
-                        self.panes.view_for_slot(slot).is_none() && (p.chart.is_some() || p.menu)
-                    })
-                    .map(|(slot, _)| slot.to_owned())
+                let on_screen: std::collections::HashSet<&str> = views
+                    .iter()
+                    .filter(|v| v.plugin == ID && v.surface == PANE && !v.slot.is_empty())
+                    .map(|v| v.slot.as_str())
                     .collect();
-                for slot in offscreen {
-                    if let Some(pane) = self.panes.by_slot_mut(&slot) {
-                        if pane.chart.take().is_some() {
-                            host::clear_vector_scene(&pane::scene_name(&slot));
+                for (slot, pane) in self.panes.iter_slots_mut() {
+                    if !on_screen.contains(slot) {
+                        pane.chart = None;
+                        if let Some(scene) = pane.scene.take() {
+                            host::clear_vector_scene(&scene);
                         }
                         pane.menu = false;
                     }

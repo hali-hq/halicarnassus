@@ -164,9 +164,13 @@ impl Plugin for Terminal {
             "settings" => return self.settings(highlighted_setting(view).as_deref()),
             _ => {}
         }
-        // Drawn before `views-changed` told us of it (or that was missed).
-        self.panes.learn(view.id);
-        self.panel_mounted(view.id);
+        // Only run `panel_mounted` once the slot is known: on Frame 1 after
+        // switching workspaces back to a panel whose tabs were all closed,
+        // `learn` is `None` until `ViewsChanged` binds the restored slot
+        // (with `seen == true`), avoiding an unwanted shell spawn.
+        if self.panes.learn(view.id).is_some() {
+            self.panel_mounted(view.id);
+        }
         let active = self.active_for(view.id);
         if let Some(id) = active.clone()
             && self.moving_out.as_deref() != Some(id.as_str())
@@ -315,7 +319,16 @@ impl Terminal {
             HostEvent::ViewsChanged => {
                 self.moving_out = None;
                 let views = host::views();
-                self.panes.sync_views(&views, ID);
+                self.panes.sync_views_matching(&views, |v| v.plugin == ID && v.reference == PANEL);
+                let next_active: BTreeMap<String, String> = self
+                    .panes
+                    .iter_slots()
+                    .filter_map(|(slot, p)| Some((slot.to_owned(), p.active.clone()?)))
+                    .collect();
+                if next_active != self.pane_active {
+                    self.pane_active = next_active;
+                    host::state_set(STATE_KEY, util::save(self).as_deref());
+                }
                 if !self.launched.is_empty() {
                     let live: Vec<u64> = views.iter().map(|v| v.id).collect();
                     self.launched.retain(|view, _| live.contains(view));

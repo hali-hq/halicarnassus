@@ -496,7 +496,11 @@ impl Plugin for History {
         let default_all = self.all;
         let default_split = self.split.clone();
         let default_detail = self.detail_split.clone();
-        let pending = self.pending_commit.remove(&dir);
+        let pending = if self.panes.slot(view.id).is_some() {
+            self.pending_commit.remove(&dir)
+        } else {
+            self.pending_commit.get(&dir).cloned()
+        };
         let needs_kick = {
             let pane = self.panes.get_or_insert_with(view.id, || {
                 PaneState::new(
@@ -520,9 +524,7 @@ impl Plugin for History {
             }
             let input_id = search_input(&key);
             if pane.search_synced.as_deref() != Some(input_id.as_str()) {
-                if !pane.query.search.is_empty() {
-                    host::set_input_text(&input_id, &pane.query.search);
-                }
+                host::set_input_text(&input_id, &pane.query.search);
                 pane.search_synced = Some(input_id);
             }
             pane.stale && pane.loading.is_none()
@@ -571,9 +573,10 @@ impl Plugin for History {
             // In the search box: ↩ searches and hands the keyboard back,
             // Esc hands it back (and clears an empty search), ↑↓ pick commits.
             UiEvent::InputKey((input, key)) if input.id.starts_with(SEARCH_PREFIX) => {
-                let Some(pane_key) = input.id.strip_prefix(SEARCH_PREFIX).map(str::to_owned) else {
+                let Some(raw_key) = input.id.strip_prefix(SEARCH_PREFIX) else {
                     return;
                 };
+                let pane_key = self.panes.resolve_key(raw_key);
                 match key.as_str() {
                     "enter" => {
                         self.search(&pane_key, input.text.trim());
@@ -932,27 +935,34 @@ impl History {
         };
         match job {
             Job::Log { slot, dir, generation, skip, asked } => {
-                let Some(pane) = self.panes.by_key_mut(&slot) else { return };
-                if pane.dir != dir {
+                // Prefer the pane that owns this exact in-flight process id
+                // (handles interim `"view-<id>"` jobs whose pane migrated to a
+                // real slot and went off screen before `git` exited).
+                let resolved_slot = self.panes.resolve_key(&slot);
+                let owner_slot = if self
+                    .panes
+                    .by_key(&resolved_slot)
+                    .is_some_and(|p| p.loading.as_deref() == Some(id))
+                {
+                    Some(resolved_slot)
+                } else {
+                    self.panes
+                        .iter_slots()
+                        .find_map(|(s, p)| (p.loading.as_deref() == Some(id)).then(|| s.to_owned()))
+                };
+                let Some(owner_slot) = owner_slot else { return };
+                let Some(pane) = self.panes.by_key_mut(&owner_slot) else { return };
+                if pane.loading.as_deref() != Some(id) {
                     return;
                 }
-                if pane.loading.as_deref() == Some(id) {
-                    pane.loading = None;
-                }
-                if pane.generation != generation {
+                pane.loading = None;
+                if pane.dir != dir || pane.generation != generation {
                     return;
                 }
                 if ok {
                     pane.take(skip, asked, git::parse_log(&out));
                     if let Some(ix) = pane.selected_ix() {
-                        // Resolve current slot key in case the view moved from
-                        // interim `"view-<id>"` to its real slot while running.
-                        let list_key = self
-                            .panes
-                            .view_for_key(&slot)
-                            .map(|v| self.panes.key(v))
-                            .unwrap_or(slot);
-                        host::scroll_to_child(&log_list(&list_key), ix as u32);
+                        host::scroll_to_child(&log_list(&owner_slot), ix as u32);
                     }
                 } else {
                     pane.error = Some(failure(&out));

@@ -8,14 +8,17 @@
 //! and stops workspace switches from resetting them.
 //!
 //! A view isn't in `host::views()` yet on its first render: until the host
-//! lists it (on a later render, an event, or [`HostEvent::ViewsChanged`]),
+//! lists it (on a later render, an event, or [`crate::HostEvent::ViewsChanged`]),
 //! [`Panes`] keeps its state in an interim bucket keyed by view id and moves it
 //! to the real slot once known. If that slot already had state (switching back
 //! to a workspace), the existing state wins over the first-render default.
 //!
 //! Subscribe to [`crate::interests::Topic::Views`] and call [`Panes::sync`] (or
-//! [`Panes::sync_views`]) on [`HostEvent::ViewsChanged`], and [`Panes::learn`]
-//! at the start of `render` and `handle`.
+//! [`Panes::sync_views`] / [`Panes::sync_views_matching`]) on
+//! [`crate::HostEvent::ViewsChanged`], and [`Panes::learn`] at the start of
+//! `render` and `handle`. Multi-surface plugins (those with drawer sections or
+//! summaries alongside panes) should use [`Panes::sync_matching`] or
+//! [`Panes::sync_views_matching`] so non-pane views aren't tracked as panes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,6 +32,7 @@ const INTERIM_PREFIX: &str = "view-";
 
 /// Per-pane UI state `T`, keyed by layout slot with first-render fallback and
 /// bounded pruning of closed panes.
+#[derive(Debug, Clone)]
 pub struct Panes<T> {
     /// Live view id → its pane's slot (`view-entry.slot`).
     slots: BTreeMap<u64, String>,
@@ -80,22 +84,31 @@ impl<T> Panes<T> {
         }
     }
 
+    fn bind_inner(&mut self, view: u64, slot: String) -> (bool, Option<T>) {
+        if slot.is_empty() {
+            return (false, None);
+        }
+        let had = self.panes.contains_key(&slot);
+        self.slots.insert(view, slot.clone());
+        self.touch(&slot);
+        let discarded = match self.interim.remove(&view) {
+            Some(pending) if had => Some(pending),
+            Some(pending) => {
+                self.panes.insert(slot, pending);
+                None
+            }
+            None => None,
+        };
+        (had, discarded)
+    }
+
     /// Bind live view `view` to `slot`, moving any first-render state stored
     /// under `view` into `slot` unless `slot` already had state (e.g. a pane
     /// returning from an off-screen workspace).
     ///
     /// Returns `true` if `slot` already had saved state before this bind.
     pub fn bind(&mut self, view: u64, slot: String) -> bool {
-        if slot.is_empty() {
-            return false;
-        }
-        let had = self.panes.contains_key(&slot);
-        self.slots.insert(view, slot.clone());
-        self.touch(&slot);
-        if let Some(pending) = self.interim.remove(&view) {
-            self.panes.entry(slot).or_insert(pending);
-        }
-        had
+        self.bind_inner(view, slot).0
     }
 
     /// Learn `view`'s slot from `host::views()`, if not already known.
@@ -124,7 +137,12 @@ impl<T> Panes<T> {
     /// learn slots for `plugin`'s newly mounted views, forget dead view ids,
     /// and prune the oldest off-screen panes past `max_kept`.
     ///
-    /// Returns any `(slot, state)` entries that were pruned.
+    /// Returns any `(key, state)` entries that were dropped (pruned off-screen
+    /// slots, dead interim views, and interim entries superseded by existing
+    /// slot state) so callers can release associated host resources.
+    ///
+    /// Multi-surface plugins should use [`Self::sync_matching`] instead so
+    /// non-pane surfaces (e.g. summaries or drawer sections) aren't tracked.
     pub fn sync(&mut self, plugin: &str) -> Vec<(String, T)> {
         let views = host::views();
         self.sync_views(&views, plugin)
@@ -132,26 +150,53 @@ impl<T> Panes<T> {
 
     /// Like [`Self::sync`], using an already-fetched `views` snapshot.
     pub fn sync_views(&mut self, views: &[ViewEntry], plugin: &str) -> Vec<(String, T)> {
-        for v in views.iter().filter(|v| v.plugin == plugin && !v.slot.is_empty()) {
+        self.sync_views_matching(views, |v| v.plugin == plugin)
+    }
+
+    /// Like [`Self::sync`], tracking only views for which `keep` returns `true`
+    /// (for multi-surface plugins that only want pane surfaces in `Panes`).
+    pub fn sync_matching(&mut self, keep: impl FnMut(&ViewEntry) -> bool) -> Vec<(String, T)> {
+        let views = host::views();
+        self.sync_views_matching(&views, keep)
+    }
+
+    /// Like [`Self::sync_views`], tracking only views for which `keep` returns
+    /// `true`.
+    ///
+    /// Returns every `(key, state)` entry dropped during reconciliation:
+    /// superseded interim entries (`"view-<id>"`), dead interim views, and
+    /// pruned off-screen slots.
+    pub fn sync_views_matching(
+        &mut self,
+        views: &[ViewEntry],
+        mut keep: impl FnMut(&ViewEntry) -> bool,
+    ) -> Vec<(String, T)> {
+        let matched: Vec<&ViewEntry> = views.iter().filter(|v| keep(v)).collect();
+        let mut dropped = Vec::new();
+        for v in matched.iter().filter(|v| !v.slot.is_empty()) {
             if !self.slots.contains_key(&v.id) {
-                self.bind(v.id, v.slot.clone());
+                let (_, discarded) = self.bind_inner(v.id, v.slot.clone());
+                if let Some(state) = discarded {
+                    dropped.push((format!("{INTERIM_PREFIX}{}", v.id), state));
+                }
             }
         }
-        let live: BTreeSet<u64> =
-            views.iter().filter(|v| v.plugin == plugin).map(|v| v.id).collect();
+        let live: BTreeSet<u64> = matched.iter().map(|v| v.id).collect();
         self.slots.retain(|id, _| live.contains(id));
-        self.interim.retain(|id, _| live.contains(id));
-        let on_screen: BTreeSet<&str> = views
-            .iter()
-            .filter(|v| v.plugin == plugin && !v.slot.is_empty())
-            .map(|v| v.slot.as_str())
-            .collect();
+        let dead_interim: Vec<u64> =
+            self.interim.keys().copied().filter(|id| !live.contains(id)).collect();
+        for id in dead_interim {
+            if let Some(state) = self.interim.remove(&id) {
+                dropped.push((format!("{INTERIM_PREFIX}{id}"), state));
+            }
+        }
+        let on_screen: BTreeSet<&str> =
+            matched.iter().filter(|v| !v.slot.is_empty()).map(|v| v.slot.as_str()).collect();
         for slot in &on_screen {
             if self.panes.contains_key(*slot) {
                 self.touch(slot);
             }
         }
-        let mut pruned = Vec::new();
         if self.panes.len() > self.max_kept {
             let mut offscreen: Vec<(u64, String)> = self
                 .panes
@@ -164,11 +209,11 @@ impl<T> Panes<T> {
             for (_, slot) in offscreen.into_iter().take(extra) {
                 self.seen.remove(&slot);
                 if let Some(state) = self.panes.remove(&slot) {
-                    pruned.push((slot, state));
+                    dropped.push((slot, state));
                 }
             }
         }
-        pruned
+        dropped
     }
 
     /// The learned slot of `view`, or `None` before it has been seen in
@@ -198,13 +243,14 @@ impl<T> Panes<T> {
         self.slots.iter().find_map(|(&id, s)| (s == slot).then_some(id))
     }
 
-    /// The live view matching a [`Self::key`] string (either a slot name or an
-    /// interim `"view-<id>"`).
+    /// The live view matching a [`Self::key`] string (either a slot name or a
+    /// live interim `"view-<id>"`), if any.
     pub fn view_for_key(&self, key: &str) -> Option<u64> {
         if let Some(view) = self.view_for_slot(key) {
             return Some(view);
         }
-        key.strip_prefix(INTERIM_PREFIX).and_then(|s| s.parse().ok())
+        let id: u64 = key.strip_prefix(INTERIM_PREFIX)?.parse().ok()?;
+        (self.slots.contains_key(&id) || self.interim.contains_key(&id)).then_some(id)
     }
 
     /// State for `view`'s pane, if any.
@@ -219,7 +265,9 @@ impl<T> Panes<T> {
     pub fn get_mut(&mut self, view: u64) -> Option<&mut T> {
         match self.slots.get(&view).cloned() {
             Some(slot) => {
-                self.touch(&slot);
+                if self.panes.contains_key(&slot) {
+                    self.touch(&slot);
+                }
                 self.panes.get_mut(&slot)
             }
             None => self.interim.get_mut(&view),
@@ -280,8 +328,11 @@ impl<T> Panes<T> {
     }
 
     /// Insert or replace state for a known slot (e.g. when restoring saved
-    /// state in `init`).
+    /// state in `init`). Empty slot names are ignored.
     pub fn insert_slot(&mut self, slot: String, value: T) {
+        if slot.is_empty() {
+            return;
+        }
         self.touch(&slot);
         self.panes.insert(slot, value);
     }
@@ -319,18 +370,26 @@ impl<T> Panes<T> {
         self.panes.iter().map(|(k, v)| (k.as_str(), v))
     }
 
+    /// Iterate mutably over `(slot, state)` pairs for all known slots without
+    /// altering LRU recency (use this for off-screen cleanup during
+    /// [`crate::HostEvent::ViewsChanged`]).
+    pub fn iter_slots_mut(&mut self) -> impl Iterator<Item = (&str, &mut T)> {
+        self.panes.iter_mut().map(|(k, v)| (k.as_str(), v))
+    }
+
     /// Iterate over all pane states (known slots and interim first-render views).
     pub fn values(&self) -> impl Iterator<Item = &T> {
         self.panes.values().chain(self.interim.values())
     }
 
     /// Iterate mutably over all pane states (known slots and interim
-    /// first-render views).
+    /// first-render views) without altering LRU recency.
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.panes.values_mut().chain(self.interim.values_mut())
     }
 
-    /// Whether there are any live views currently bound to slots.
+    /// Whether there are any live views currently tracked (bound to slots or
+    /// interim first-render views).
     pub fn has_live_views(&self) -> bool {
         !self.slots.is_empty() || !self.interim.is_empty()
     }
@@ -361,10 +420,14 @@ mod tests {
     use super::*;
 
     fn entry(id: u64, plugin: &str, slot: &str) -> ViewEntry {
+        entry_surface(id, plugin, "main", slot)
+    }
+
+    fn entry_surface(id: u64, plugin: &str, surface: &str, slot: &str) -> ViewEntry {
         ViewEntry {
             id,
             plugin: plugin.into(),
-            surface: "main".into(),
+            surface: surface.into(),
             reference: String::new(),
             props: String::new(),
             parent: Some(1),
@@ -381,6 +444,7 @@ mod tests {
         *panes.get_or_default(10) = "hello".into();
         assert_eq!(panes.get(10).map(String::as_str), Some("hello"));
         assert_eq!(panes.by_key("view-10").map(String::as_str), Some("hello"));
+        assert_eq!(panes.view_for_key("view-10"), Some(10));
         assert!(panes.slots_map().is_empty());
 
         // Next frame: view 10 is listed in slot "pane-3".
@@ -403,17 +467,20 @@ mod tests {
         *panes.get_or_default(10) = 42;
 
         // Switch away: view 10 disappears, but pane-3 state survives.
-        panes.sync_views(&[], "hal.test");
+        assert!(panes.sync_views(&[], "hal.test").is_empty());
         assert_eq!(panes.slot(10), None);
+        assert_eq!(panes.view_for_key("view-10"), None);
         assert_eq!(panes.by_slot("pane-3"), Some(&42));
 
         // Switch back: new view id 25 renders before host::views() lists it.
         *panes.get_or_default(25) = 0;
         assert_eq!(panes.get(25), Some(&0));
 
-        // ViewsChanged binds view 25 to pane-3: saved 42 wins over interim 0.
+        // ViewsChanged binds view 25 to pane-3: saved 42 wins over interim 0,
+        // and the discarded interim entry is returned for resource cleanup.
         let ws1_again = [entry(25, "hal.test", "pane-3")];
-        panes.sync_views(&ws1_again, "hal.test");
+        let dropped = panes.sync_views(&ws1_again, "hal.test");
+        assert_eq!(dropped, vec![("view-25".to_owned(), 0)]);
         assert_eq!(panes.slot(25), Some("pane-3"));
         assert_eq!(panes.get(25), Some(&42));
         assert_eq!(panes.len(), 1);
@@ -427,26 +494,57 @@ mod tests {
         panes.insert_slot("pane-3".into(), 3);
         // Touch pane-1 so pane-2 is the oldest off-screen slot.
         let _ = panes.by_slot_mut("pane-1");
+        // Non-touching iter_slots_mut must not disturb LRU order.
+        for (_, v) in panes.iter_slots_mut() {
+            *v += 10;
+        }
 
         let views = [entry(7, "hal.test", "pane-4")];
         // First sync: 3 off-screen slots > max_kept (2), so oldest (pane-2) goes.
         let pruned = panes.sync_views(&views, "hal.test");
-        assert_eq!(pruned, vec![("pane-2".to_owned(), 2)]);
+        assert_eq!(pruned, vec![("pane-2".to_owned(), 12)]);
 
         // Now pane-4 gets state (3 slots total, pane-4 on screen); next sync
         // prunes pane-3, keeping on-screen pane-4 and touched pane-1.
         *panes.get_or_default(7) = 4;
         let pruned = panes.sync_views(&views, "hal.test");
-        assert_eq!(pruned, vec![("pane-3".to_owned(), 3)]);
-        assert_eq!(panes.by_slot("pane-1"), Some(&1));
+        assert_eq!(pruned, vec![("pane-3".to_owned(), 13)]);
+        assert_eq!(panes.by_slot("pane-1"), Some(&11));
         assert_eq!(panes.by_slot("pane-4"), Some(&4));
+    }
+
+    #[test]
+    fn sync_views_matching_ignores_non_pane_surfaces() {
+        let mut panes: Panes<u32> = Panes::new();
+        let views = [
+            entry_surface(1, "hal.test", "summary", "header-1"),
+            entry_surface(2, "hal.test", "pane", "pane-1"),
+        ];
+        panes.sync_views_matching(&views, |v| v.plugin == "hal.test" && v.surface == "pane");
+        assert_eq!(panes.slot(1), None);
+        assert_eq!(panes.slot(2), Some("pane-1"));
+        assert!(panes.has_live_views());
+
+        // Only summary remains -> no live pane views.
+        let summary_only = [entry_surface(1, "hal.test", "summary", "header-1")];
+        panes.sync_views_matching(&summary_only, |v| v.plugin == "hal.test" && v.surface == "pane");
+        assert!(!panes.has_live_views());
     }
 
     #[test]
     fn dead_interim_views_are_cleaned_up_on_sync() {
         let mut panes: Panes<u32> = Panes::new();
         *panes.get_or_default(99) = 7;
-        panes.sync_views(&[], "hal.test");
+        let dropped = panes.sync_views(&[], "hal.test");
+        assert_eq!(dropped, vec![("view-99".to_owned(), 7)]);
+        assert!(panes.is_empty());
+        assert_eq!(panes.view_for_key("view-99"), None);
+    }
+
+    #[test]
+    fn empty_slot_is_ignored() {
+        let mut panes: Panes<u32> = Panes::new();
+        panes.insert_slot(String::new(), 1);
         assert!(panes.is_empty());
     }
 }

@@ -214,9 +214,9 @@ impl Plugin for TaskManager {
             self.refresh();
         }
         self.tick();
-        let legacy = self.legacy.take();
+        let legacy = &mut self.legacy;
         let _ = self.panes.get_or_insert_with(view.id, || PaneUi {
-            saved: legacy.unwrap_or_default(),
+            saved: legacy.take().unwrap_or_default(),
             ..PaneUi::default()
         });
         let rows = self.rows(view.id);

@@ -83,7 +83,7 @@ pub fn pr(
         });
     };
     let body = match ui.tab {
-        Tab::Summary => summary(key, pr, ui),
+        Tab::Summary => summary(pane_key, key, pr, ui),
         Tab::Timeline => timeline(pane_key, key, pr, st, ui),
         Tab::Code => code(view, pane_key, key, pr, st, ui),
     };
@@ -121,7 +121,7 @@ pub fn pr(
         .when_some(overlay_panel, El::child)
         .when_some(action_err, El::child)
         .child(tabs(pr, ui))
-        .when(ui.checks_open, |d| d.child(checks(pr)))
+        .when(ui.checks_open, |d| d.child(checks(pane_key, pr)))
         .when_some(st.error.as_deref(), |d, error| {
             d.child(
                 div()
@@ -826,7 +826,7 @@ fn check_icon(state: CheckState) -> El {
     icon(glyph).size(13.).text_color(color).flex_none()
 }
 
-fn checks(pr: &Pr) -> El {
+fn checks(pane_key: &str, pr: &Pr) -> El {
     // Failed first, then running, then the rest, each by name.
     let mut checks: Vec<_> = pr.checks.iter().collect();
     let rank = |s: CheckState| match s {
@@ -852,7 +852,7 @@ fn checks(pr: &Pr) -> El {
             .child(text(check.name.clone()).truncate())
     });
     div()
-        .id("checks")
+        .id(format!("checks:{pane_key}"))
         .flex_none()
         .max_h(260.)
         .scroll_y()
@@ -865,7 +865,7 @@ fn checks(pr: &Pr) -> El {
 
 // ---- Summary ------------------------------------------------------------------------
 
-fn summary(key: &Key, pr: &Pr, ui: &PrUi) -> El {
+fn summary(pane_key: &str, key: &Key, pr: &Pr, ui: &PrUi) -> El {
     let field = |label: &str, value: El| {
         div()
             .flex_row()
@@ -928,7 +928,7 @@ fn summary(key: &Key, pr: &Pr, ui: &PrUi) -> El {
         markdown(pr.body.clone())
     };
     div()
-        .id(format!("summary:{key}"))
+        .id(format!("summary:{pane_key}:{key}"))
         .flex_1()
         .min_h_0()
         .scroll_y()
@@ -1016,11 +1016,11 @@ fn timeline(pane_key: &str, key: &Key, pr: &Pr, st: &PrState, ui: &PrUi) -> El {
         if pr.timeline_total > pr.timeline.len() as u64 {
             rows.push(format!("{}#{OLDER}", st.timeline_rev));
         }
-        div()
-            .flex_1()
-            .min_h_0()
-            .py(4.)
-            .child(list(format!("timeline:{pane_key}:{key}"), rows, false))
+        div().flex_1().min_h_0().py(4.).child(list(
+            format!("timeline:{pane_key}:{key}"),
+            rows,
+            false,
+        ))
     };
     div().flex_1().min_h_0().flex_col().child(comment_box).child(body)
 }
@@ -1176,6 +1176,7 @@ fn code(view: &ViewInfo, pane_key: &str, key: &Key, pr: &Pr, st: &PrState, ui: &
     let file = files.get(ui.file);
     let diff = || {
         diff_pane(
+            pane_key,
             file,
             st.patches.get(file.map_or("", |f| f.path.as_str())),
             view.width < SIDE_BY_SIDE,
@@ -1234,7 +1235,12 @@ pub fn file_row(file: &FileChange, ix: usize, picked: bool) -> El {
         })
 }
 
-fn diff_pane(file: Option<&FileChange>, patch: Option<&Loaded<Patch>>, narrow: bool) -> El {
+fn diff_pane(
+    pane_key: &str,
+    file: Option<&FileChange>,
+    patch: Option<&Loaded<Patch>>,
+    narrow: bool,
+) -> El {
     let Some(file) = file else { return message("Pick a file.", None) };
     let head = div()
         .flex_none()
@@ -1276,7 +1282,7 @@ fn diff_pane(file: Option<&FileChange>, patch: Option<&Loaded<Patch>>, narrow: b
                 .min_h_0()
                 .flex_col()
                 .child(div().flex_1().min_h_0().child(list(
-                    format!("diff:{}", patch.rev),
+                    format!("diff:{pane_key}:{}", patch.rev),
                     rows,
                     false,
                 )))

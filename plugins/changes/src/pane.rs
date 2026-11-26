@@ -118,7 +118,7 @@ pub struct PaneView {
     /// The checkout it shows, once known.
     pub folder: Option<String>,
     /// The header's menu is open.
-    menu: bool,
+    pub menu: bool,
     /// The file picked in this pane, whose diff is shown.
     pub selected: Option<String>,
     /// The tree's folders folded in this pane (paths from the top).
