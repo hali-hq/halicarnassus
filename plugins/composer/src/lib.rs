@@ -3214,8 +3214,7 @@ mod tests {
 }
 
 thread_local! {
-    /// The provider plugins' ids (not Claude Code's), as of the last
-    /// [`all_models`]: their models' values are `<id>:<model>`.
+    /// The provider ids and display names at the last catalog refresh.
     static PROVIDERS: std::cell::RefCell<models::Providers> = std::cell::RefCell::new(models::Providers::default());
     /// [`KNOWN_MODELS_KEY`], read on first use.
     static KNOWN: std::cell::RefCell<Option<Known>> = const { std::cell::RefCell::new(None) };
@@ -3363,9 +3362,9 @@ fn notify_new_model(provider: &str, m: &ModelInfo, id: &str) {
     }
 }
 
-/// Whose a model is: a provider plugin's id, else Claude Code's.
+/// Legacy unqualified model ids belong to Claude.
 fn provider_of(value: &str) -> String {
-    plugin_provider(value).map_or_else(|| CLAUDE.to_owned(), |(id, _)| id)
+    PROVIDERS.with(|p| p.borrow().provider_id(value).unwrap_or(CLAUDE).to_owned())
 }
 
 /// The Settings section contributed by a provider.

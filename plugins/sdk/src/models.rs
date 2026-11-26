@@ -1,7 +1,6 @@
 //! Model names and ids, as the composer and the conversation show them: a
 //! thread's model by its exact id and versioned name ("claude-opus-5-5",
-//! "Opus 5.5"), whether it came from Claude Code's catalog or a provider
-//! plugin's.
+//! "Opus 5.5"), across provider catalogs.
 //!
 //! ```ignore
 //! let providers = models::Providers::load();
@@ -46,14 +45,10 @@ impl Providers {
         self.0.iter().find(|(p, _)| p == id).map(|(id, name)| (id.as_str(), name.as_str()))
     }
 
-    /// The provider plugin a model value is for, loaded or not: the id it's
-    /// qualified with, when that's a loaded provider's or a built-in's
-    /// (`hal.…`). A model of a provider that isn't running now still isn't
-    /// Claude Code's. `None` for Claude Code's values, which aren't
-    /// qualified (Bedrock's `anthropic.…-v1:0` has a colon, but no plugin id).
+    /// Provider of a qualified model, including a plugin that is currently
+    /// unavailable. Legacy unqualified Claude and Bedrock ids return `None`.
     pub fn provider_id<'v>(&self, value: &'v str) -> Option<&'v str> {
-        let (id, _) = value.split_once(':')?;
-        (self.0.iter().any(|(p, _)| p == id) || id.starts_with("hal.")).then_some(id)
+        qualified_provider(value)
     }
 
     /// A provider plugin's name, by id.
@@ -62,16 +57,16 @@ impl Providers {
     }
 }
 
+fn qualified_provider(value: &str) -> Option<&str> {
+    let (p, _) = value.split_once(':')?;
+    (!p.is_empty() && p != "arn" && !p.starts_with("anthropic.") && !p.contains(".anthropic."))
+        .then_some(p)
+}
+
 /// Qualify an id from an older saved picker preference. Claude used bare
 /// ids, including Bedrock and inference-profile ids with a colon.
 pub fn saved_model_id(value: &str) -> String {
-    let prefix = value.split_once(':').map(|(prefix, _)| prefix);
-    if prefix.is_none_or(|p| p == "arn" || p.starts_with("anthropic.") || p.contains(".anthropic."))
-    {
-        format!("{CLAUDE}:{value}")
-    } else {
-        value.to_owned()
-    }
+    if qualified_provider(value).is_none() { format!("{CLAUDE}:{value}") } else { value.to_owned() }
 }
 
 fn claude_id(value: &str) -> &str {
@@ -134,7 +129,7 @@ pub fn selected_model_name(
         Some(m) => (Some(model_id(m, providers)), m.display_name.clone()),
         // A provider plugin's model it no longer lists: its own name for it,
         // not a Claude-style one made up from the value.
-        None if providers.plugin_of(bare).is_some() => {
+        None if qualified_provider(bare).is_some() => {
             let name = bare.split_once(':').map_or(bare, |(_, model)| model);
             (Some(bare.to_owned()), name.to_owned())
         }
@@ -333,6 +328,7 @@ mod tests {
     fn provider_ids_hold_for_plugins_not_loaded() {
         let providers = Providers::new([("user.llm".to_owned(), "LLM".to_owned())]);
         assert_eq!(providers.provider_id("user.llm:x"), Some("user.llm"));
+        assert_eq!(Providers::default().provider_id("user.llm:x"), Some("user.llm"));
         assert_eq!(providers.provider_id("hal.codex:gpt-5.5"), Some("hal.codex"));
         assert_eq!(providers.provider_id("anthropic.claude-v1:0"), None);
         assert_eq!(providers.provider_id("claude-haiku-5-5"), None);
