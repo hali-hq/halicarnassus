@@ -1,0 +1,196 @@
+//! Codex reports children both through collaboration calls and as activity in
+//! the parent thread. Both refer to the same child by its Codex thread id.
+use std::collections::BTreeMap;
+
+use hal_sdk::{
+    agent::{ContentBlock, Event, TaskEvent, ToolResult},
+    json::Value,
+};
+
+use crate::rpc::{self, object, str_field, string};
+
+#[derive(Clone, Debug, Default)]
+pub struct Children {
+    /// Last reported state, retained across reloads so repeated observations
+    /// and follow-up turns use the original drawer row.
+    states: BTreeMap<String, String>,
+}
+hal_sdk::persist!(Children { states });
+
+impl Children {
+    pub fn running(&self, child: &str) -> bool {
+        self.states.get(child).is_some_and(|s| s == "running")
+    }
+
+    fn observe(
+        &mut self,
+        child: &str,
+        status: &str,
+        item: &Value,
+        out: &mut Vec<Event>,
+        report: Option<String>,
+    ) {
+        if child.is_empty() {
+            return;
+        }
+        let call = format!("codex-agent-{child}");
+        let previous = self.states.get(child);
+        // Activity can precede the spawn result that supplies the prompt.
+        let spawn_details = item.get("tool").and_then(Value::as_str) == Some("spawnAgent")
+            && item.get("status").and_then(Value::as_str) == Some("completed")
+            && item.get("prompt").and_then(Value::as_str).is_some();
+        if previous.is_none() || spawn_details {
+            let prompt = str_field(item, "prompt").unwrap_or_default();
+            let description = str_field(item, "agentPath")
+                .or_else(|| prompt.lines().next().map(str::to_owned))
+                .unwrap_or_else(|| "Codex agent".into());
+            let input = object([
+                ("description", string(&description)),
+                ("prompt", string(&prompt)),
+                ("run_in_background", Value::Bool(true)),
+            ]);
+            out.push(Event::Assistant {
+                message_id: call.clone(),
+                parent_tool_use_id: None,
+                cache: None,
+                blocks: vec![ContentBlock::ToolUse {
+                    id: call.clone(),
+                    name: "Agent".into(),
+                    input,
+                }],
+            });
+            if previous.is_none() {
+                out.push(Event::Task(TaskEvent::Started {
+                    id: child.into(),
+                    tool_use_id: Some(call.clone()),
+                    description,
+                    kind: "local_agent".into(),
+                    background: true,
+                }));
+                out.push(Event::ToolResults {
+                    parent_tool_use_id: None,
+                    results: vec![ToolResult {
+                        tool_use_id: call.clone(),
+                        content: "Agent launched".into(),
+                        is_error: false,
+                    }],
+                });
+            }
+        }
+        if previous.is_some_and(|s| s == status) && report.is_none() {
+            return;
+        }
+        if status != "running" {
+            out.push(Event::Task(TaskEvent::Ended {
+                id: child.into(),
+                tool_use_id: Some(call),
+                status: status.into(),
+                output_file: None,
+                // Task summaries travel with every drawer refresh.
+                summary: report.map(|text| text.chars().take(1600).collect()),
+            }));
+        } else if previous.is_some() {
+            out.push(Event::Task(TaskEvent::Status { id: child.into(), status: status.into() }));
+        }
+        self.states.insert(child.into(), status.into());
+    }
+
+    /// Parent-thread items. The call's completion and the child's completion
+    /// are independent. Waiting can report several children's states at once.
+    pub fn item(&mut self, item: &Value, root: Option<&str>) -> Vec<Event> {
+        let mut out = Vec::new();
+        match item.get("type").and_then(Value::as_str) {
+            Some("subAgentActivity") => {
+                let Some(child) = item.get("agentThreadId").and_then(Value::as_str) else {
+                    return out;
+                };
+                if Some(child) == root {
+                    return out;
+                }
+                let status = match item.get("kind").and_then(Value::as_str) {
+                    Some("started") => "running",
+                    Some("interrupted") => "stopped",
+                    Some("completed")
+                        if self
+                            .states
+                            .get(child)
+                            .is_some_and(|s| s == "failed" || s == "stopped") =>
+                    {
+                        return out;
+                    }
+                    Some("completed") => "completed",
+                    _ => return out,
+                };
+                self.observe(child, status, item, &mut out, None);
+            }
+            Some("collabAgentToolCall") => {
+                let states = item.get("agentsStates").and_then(Value::as_object);
+                if item.get("tool").and_then(Value::as_str) == Some("spawnAgent")
+                    && item.get("status").and_then(Value::as_str) == Some("completed")
+                    && let Some(children) = item.get("receiverThreadIds").and_then(Value::as_array)
+                {
+                    for child in children.iter().filter_map(Value::as_str) {
+                        if Some(child) != root && !states.is_some_and(|s| s.contains_key(child)) {
+                            let status =
+                                self.states.get(child).cloned().unwrap_or_else(|| "running".into());
+                            self.observe(child, &status, item, &mut out, None);
+                        }
+                    }
+                }
+                if let Some(states) = states {
+                    for (child, state) in states {
+                        if Some(child.as_str()) == root {
+                            continue;
+                        }
+                        let status = match state.get("status").and_then(Value::as_str) {
+                            Some("running" | "pendingInit") => "running",
+                            Some("interrupted" | "shutdown") => "stopped",
+                            Some("errored" | "notFound") => "failed",
+                            Some("completed") => "completed",
+                            _ => continue,
+                        };
+                        self.observe(child, status, item, &mut out, str_field(state, "message"));
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    pub fn child_notification(&mut self, child: &str, method: &str, params: &Value) -> Vec<Event> {
+        let mut out = Vec::new();
+        if !self.states.contains_key(child) {
+            return out;
+        }
+        if matches!(method, "item/started" | "item/completed") {
+            for mut event in rpc::events(method, params) {
+                match &mut event {
+                    Event::Assistant { parent_tool_use_id, .. }
+                    | Event::ToolResults { parent_tool_use_id, .. } => {
+                        *parent_tool_use_id = Some(format!("codex-agent-{child}"));
+                        out.push(event);
+                    }
+                    _ => {}
+                }
+            }
+            return out;
+        }
+        let Some(turn) = params.get("turn") else { return out };
+        let status = match (method, turn.get("status").and_then(Value::as_str)) {
+            ("turn/started", _) => "running",
+            ("turn/completed", Some("completed")) => "completed",
+            ("turn/completed", Some("interrupted")) => "stopped",
+            ("turn/completed", Some("failed")) => "failed",
+            _ => return out,
+        };
+        self.observe(
+            child,
+            status,
+            turn,
+            &mut out,
+            turn.get("error").and_then(|e| str_field(e, "message")),
+        );
+        out
+    }
+}
