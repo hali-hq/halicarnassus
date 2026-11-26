@@ -345,6 +345,11 @@ impl Pr {
         (count(CheckState::Running), count(CheckState::Failed), self.checks.len())
     }
 
+    /// Whether the PR's author is the signed-in `gh` user.
+    pub fn is_authored_by_viewer(&self) -> bool {
+        !self.viewer.is_empty() && self.author.eq_ignore_ascii_case(&self.viewer)
+    }
+
     /// The review bar shows only when the pull request is open and wasn't
     /// opened by the viewer.
     pub fn can_review(&self) -> bool {
@@ -822,6 +827,12 @@ fn hunk_starts(line: &str) -> Option<(u32, u32)> {
     Some((old, new))
 }
 
+/// Event emitted by `gh event listen` when a review is submitted.
+pub const REVIEW_SUBMITTED_EVENT: &str = "com.github.pull_request.review.submitted.v1";
+/// Event emitted by `gh event listen` when a pull request's state changes
+/// (merged, closed, reopened, ready for review, converted to draft).
+pub const STATE_CHANGED_EVENT: &str = "com.github.pull_request.state.changed.v1";
+
 /// What a pull request's listener follows: everything `gh event listen`
 /// offers.
 pub const EVENTS: &str = "com.github.pull_request.review.submitted.v1,\
@@ -829,6 +840,37 @@ com.github.pull_request.state.changed.v1,\
 com.github.pull_request.head.changed.v1,\
 com.github.pull_request.merge_conflict.v1,\
 com.github.pull_request.check_suite.status.changed.v1";
+
+/// Reviews present in `after`'s timeline that weren't in `before`'s, excluding
+/// reviews authored by `after.viewer` (self-reviews). Returned newest first.
+pub fn new_reviews<'a>(before: &Pr, after: &'a Pr) -> Vec<&'a Event> {
+    fn review_id(ev: &Event) -> Option<(&str, &str, u64)> {
+        match ev {
+            Event::Review { author, at, url, .. } => Some((url.as_str(), author.as_str(), *at)),
+            _ => None,
+        }
+    }
+    let existed = |url: &str, author: &str, at: u64| {
+        before.timeline.iter().filter_map(review_id).any(|(b_url, b_author, b_at)| {
+            if !url.is_empty() && !b_url.is_empty() {
+                url == b_url
+            } else {
+                b_author.eq_ignore_ascii_case(author) && b_at == at
+            }
+        })
+    };
+    after
+        .timeline
+        .iter()
+        .filter(|ev| {
+            let Some((url, author, at)) = review_id(ev) else { return false };
+            if !after.viewer.is_empty() && author.eq_ignore_ascii_case(&after.viewer) {
+                return false;
+            }
+            !existed(url, author, at)
+        })
+        .collect()
+}
 
 /// How [`listen_args`] prints an event (`event <type>`)…
 pub const EVENT_LINE: &str = "event ";
@@ -1315,5 +1357,47 @@ mod tests {
             merge_args(&key, MergeMethod::Squash, "abc123"),
             ["gh", "pr", "merge", "4", "-R", "o/r", "--squash", "--match-head-commit", "abc123"]
         );
+    }
+
+    #[test]
+    fn detects_newly_submitted_reviews_and_skips_self_reviews() {
+        let mut before = parse_pr(ANSWER).unwrap();
+        assert!(!before.is_authored_by_viewer());
+        before.viewer = before.author.clone();
+        assert!(before.is_authored_by_viewer());
+
+        let mut after = before.clone();
+        // Self-review must be ignored.
+        after.timeline.insert(
+            0,
+            Event::Review {
+                author: before.viewer.clone(),
+                verdict: Verdict::Commented,
+                body: "self note".into(),
+                at: 999,
+                url: "https://github.com/o/r/pull/1#pullrequestreview-self".into(),
+                comments: vec![],
+            },
+        );
+        assert!(new_reviews(&before, &after).is_empty());
+
+        // Another reviewer's approval is detected.
+        after.timeline.insert(
+            0,
+            Event::Review {
+                author: "reviewer".into(),
+                verdict: Verdict::Approved,
+                body: "Ship it!".into(),
+                at: 1000,
+                url: "https://github.com/o/r/pull/1#pullrequestreview-99".into(),
+                comments: vec![],
+            },
+        );
+        let found = new_reviews(&before, &after);
+        assert_eq!(found.len(), 1);
+        assert!(matches!(
+            found[0],
+            Event::Review { author, verdict: Verdict::Approved, .. } if author == "reviewer"
+        ));
     }
 }

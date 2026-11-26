@@ -24,11 +24,12 @@
 //! (if it's [`FOCUS_STALE_SECS`] old), and `r` reads it now. Where `gh` can't
 //! listen (an older `gh`, events not enabled for the account, GitHub
 //! Enterprise), it's read every minute instead, every 15 s while checks
-//! run. Nothing is read or followed while it's hidden: the listener stops
-//! when no pane shows it, the timer only asks for a render, and only a
-//! drawn view reads. Changed files are read when the Code tab is first
-//! shown, and again when the head commit moves; a file's patch when it's
-//! picked.
+//! run. Listeners stop once no pane or tab shows the pull request (or when it
+//! merges/closes); watched open pull requests keep listening across hidden
+//! tabs and workspaces so submitted reviews notify via `host::notify`, while
+//! non-review events wait until the pane returns on screen. Changed files are
+//! read when the Code tab is first shown, and again when the head commit
+//! moves; a file's patch when it's picked.
 
 use std::collections::{HashMap, HashSet};
 
@@ -86,6 +87,14 @@ const MEMORY_PRS: usize = 40;
 const STORED_PRS: usize = 20;
 /// `kv`: the newest stored pull requests' names, a line each.
 const PR_INDEX: &str = "pr-index";
+/// Settings panel name.
+const SETTINGS: &str = "settings";
+/// `kv`: global toggle for submitted-review notifications ("off" disables; default on).
+const NOTIFY_REVIEWS_KEY: &str = "notify-reviews";
+/// `kv`: per-PR watch/mute overrides (`owner/repo#n\ton|off`, newest first).
+const WATCH_OVERRIDES_KEY: &str = "notify-pr-overrides";
+/// Maximum per-PR notification overrides kept in `kv`.
+const MAX_WATCH_OVERRIDES: usize = 100;
 /// `kv`: thread↔PR links the user explicitly unlinked (`thread_id\tpr_name`).
 const DISMISSED_LINKS_KEY: &str = "unlinked-threads";
 /// Maximum dismissed links kept in `kv`.
@@ -217,12 +226,16 @@ struct PrState {
     /// Bumped when the pull request read differs, so the timeline's rows
     /// are drawn again.
     timeline_rev: u64,
-    /// `gh event listen` following it while it's on screen.
+    /// `gh event listen` following it while on screen or watched in a tab.
     listener: Option<Listener>,
     /// `gh` couldn't listen for its events: it's read on a timer instead.
     no_events: bool,
     /// An event said it changed: read it once the burst settles.
     stale: bool,
+    /// A `review.submitted` event arrived and hasn't been fetched yet.
+    review_event_pending: bool,
+    /// A `state.changed` event arrived (so hidden tabs notice merges/closes).
+    state_event_pending: bool,
     /// A pane shows it, on screen or behind a tab (the catalog lists it).
     in_panes: bool,
     /// It was drawn since it last left the screen (cleared then, so being
@@ -306,7 +319,9 @@ impl PrState {
 }
 
 enum Job {
-    Pr(String),
+    /// Reading a pull request; `bool` is true when triggered by a live
+    /// `review.submitted` event so newly submitted reviews notify the user.
+    Pr(String, bool),
     /// The files of a pull request, for its files' generation.
     Files(String, u64),
     /// A file's patch: the pull request, its files' generation, the path.
@@ -376,6 +391,11 @@ struct Prs {
     /// `(thread_id, owner/repo#n)` pairs the user explicitly unlinked (newest
     /// first, PR name lowercased, persisted in `kv`).
     dismissed_links: Vec<(String, String)>,
+    /// Global setting: notify when a review is submitted on one of your open
+    /// PRs while it's open in a pane or tab (default `true`, stored in `kv`).
+    notify_reviews: bool,
+    /// Per-PR notification overrides (`(pr_name_lowercase, watch)`, newest first).
+    watch_overrides: Vec<(String, bool)>,
     /// Debounce timer token for background thread link scanning.
     thread_settling: Option<String>,
     /// Whether an open list view has triggered its initial thread scan.
@@ -397,6 +417,12 @@ impl Plugin for Prs {
             .panel(PANE, TITLE)
             .panel(drawer::SECTION, "Pull requests")
             .panel(drawer::SUMMARY, "Pull requests: summary")
+            .settings(SETTINGS, "Pull requests", "git-branch")
+            .setting(
+                "review-notifications",
+                "Review notifications",
+                "github pr pull request review notify notification bell alert",
+            )
             .viewer(ID, PANE)
             .link(LINKS, ID)
             .command("open", TITLE, Some("alt-cmd-p"))
@@ -417,6 +443,7 @@ impl Plugin for Prs {
     fn init(&mut self, previous: Option<String>) {
         self.load_scope();
         self.load_dismissed_links();
+        self.load_notify_settings();
         // Each pane's tabs and repository, kept over a reload.
         let panes = previous.as_deref().and_then(json::Value::parse);
         let panes = panes.as_ref().and_then(|p| p.get("panes")).and_then(json::Value::as_object);
@@ -478,6 +505,10 @@ impl Plugin for Prs {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
+        if view.surface == SETTINGS {
+            interests::subscribe_view(view.id, &[]);
+            return view::settings(self.notify_reviews, highlighted_setting(view).as_deref());
+        }
         if view.surface == drawer::SECTION || view.surface == drawer::SUMMARY {
             return self.render_drawer_view(view);
         }
@@ -564,8 +595,7 @@ impl Plugin for Prs {
                 // listener attaches; this starts sooner, and covers the rest.)
                 let revalidate = newly
                     && st.reading.is_none()
-                    && st.fetched > 0
-                    && now >= st.fetched + REVALIDATE_SECS;
+                    && (st.stale || (st.fetched > 0 && now >= st.fetched + REVALIDATE_SECS));
                 (revalidate, !std::mem::replace(&mut st.in_panes, true))
             }
             None => (false, false),
@@ -593,10 +623,16 @@ impl Plugin for Prs {
             if needs_projects { self.candidate_projects(&key.slug()) } else { Vec::new() };
         let Some(st) = self.prs.get(&name) else { return div() };
         let Some(ui) = self.panes.get(view.id).and_then(|p| p.pr.as_ref()) else { return div() };
+        let watching = st
+            .pr
+            .as_ref()
+            .filter(|pr| pr.state.is_open())
+            .map(|pr| self.should_notify_pr(&name, pr));
         let ctx = view::PrContext {
             keys: self.keys.as_deref().unwrap_or_default(),
             linked_thread: self.pr_to_thread.get(&name),
             projects,
+            watching,
         };
         view::pr(view, &pane_key, &key, st, ui, &ctx)
     }
@@ -741,6 +777,7 @@ impl Plugin for Prs {
                     links.checked_branch = None;
                     links.dirty = true;
                 }
+                self.sync_listeners();
                 if !self.thread_links.is_empty() || !self.list_views.is_empty() {
                     self.schedule_thread_scan(0);
                 }
@@ -896,6 +933,52 @@ mod tests {
         );
         assert_eq!(bump(Some("\na\n"), "a", 3), ("a".to_owned(), vec![]));
     }
+
+    #[test]
+    fn review_notification_rules_respect_author_state_global_and_override() {
+        let mut pr = gh::Pr {
+            viewer: "me".into(),
+            viewer_can_merge: true,
+            merge_methods: gh::MergeMethods::default(),
+            title: "Fix".into(),
+            url: "https://github.com/o/r/pull/1".into(),
+            state: gh::State::Open,
+            body: String::new(),
+            author: "me".into(),
+            base: "main".into(),
+            head: "fix".into(),
+            head_oid: "abc".into(),
+            updated: 0,
+            additions: 1,
+            deletions: 0,
+            changed_files: 1,
+            mergeable: gh::Mergeable::Yes,
+            reviewers: vec![],
+            labels: vec![],
+            checks: vec![],
+            timeline: vec![],
+            timeline_total: 0,
+        };
+        // Own open PR follows the global setting unless overridden.
+        assert!(should_notify(true, None, &pr));
+        assert!(!should_notify(false, None, &pr));
+        assert!(!should_notify(true, Some(false), &pr));
+        assert!(should_notify(false, Some(true), &pr));
+
+        // Someone else's PR is off by default, watchable via bell override.
+        pr.author = "other".into();
+        assert!(!should_notify(true, None, &pr));
+        assert!(should_notify(true, Some(true), &pr));
+
+        // Merged/closed PRs never notify, even with an override.
+        pr.author = "me".into();
+        pr.state = gh::State::Merged;
+        assert!(!should_notify(true, None, &pr));
+        assert!(!should_notify(true, Some(true), &pr));
+
+        assert_eq!(clip_chars("hello", 10), "hello");
+        assert_eq!(clip_chars("héllo world", 5), "héllo…");
+    }
 }
 
 /// Listener processes' ids start with this (other `gh` runs are `gh-…`).
@@ -994,8 +1077,11 @@ impl Prs {
             return;
         }
         if !st.no_events && st.pr.as_ref().is_none_or(|pr| pr.state.is_open()) {
-            // GitHub says when it changes: no timer.
-            if st.listener.is_none() {
+            // GitHub says when it changes: no timer. Wait for the first read to
+            // confirm the PR is open before starting a listener (`finished`
+            // calls `sync_listeners`), so closed PRs never spawn one and
+            // `sync_listeners` never kills an uncached listener on frame 1.
+            if st.pr.is_some() && st.listener.is_none() {
                 self.listen(key);
             }
             if self.prs.get(&name).is_some_and(|st| st.fetched == 0) {
@@ -1056,18 +1142,25 @@ impl Prs {
         for st in self.prs.values_mut() {
             let Some(listener) = st.listener.as_mut().filter(|l| l.id == id) else { continue };
             for line in listener.lines.read() {
-                if line.starts_with(gh::EVENT_LINE) {
+                if let Some(ev) = line.strip_prefix(gh::EVENT_LINE) {
+                    let ev = ev.trim();
                     st.stale = true;
+                    if ev == gh::REVIEW_SUBMITTED_EVENT {
+                        st.review_event_pending = true;
+                    } else if ev == gh::STATE_CHANGED_EVENT {
+                        st.state_event_pending = true;
+                    }
                 } else if line.starts_with(gh::LISTENING) {
                     // Events from before aren't sent. On the first attach, a
                     // read that ended after the listener started covers them;
                     // on a reconnect, some may have been lost.
                     let covered = !listener.attached && st.fetched >= listener.started;
                     listener.attached = true;
-                    st.stale |= !covered && st.reading.is_none();
+                    st.stale |= st.on_screen && !covered && st.reading.is_none();
                 }
             }
-            any |= st.stale;
+            any |= (st.on_screen && st.stale)
+                || (st.in_panes && (st.review_event_pending || st.state_event_pending));
         }
         if any {
             self.settle();
@@ -1084,13 +1177,19 @@ impl Prs {
     }
 
     /// The settle timer: read the pull requests events said changed (those
-    /// being read already are read again when that ends).
+    /// being read already are read again when that ends). Off-screen tabs
+    /// only fetch on `review.submitted` or `state.changed` events.
     fn read_stale(&mut self) {
         let shown = shown_names(host::views().iter().map(|v| v.reference.as_str()));
         let due: Vec<String> = self
             .prs
             .iter()
-            .filter(|(name, st)| st.stale && st.reading.is_none() && shown.contains(*name))
+            .filter(|(name, st)| {
+                st.stale
+                    && st.reading.is_none()
+                    && (shown.contains(*name)
+                        || (st.in_panes && (st.review_event_pending || st.state_event_pending)))
+            })
             .map(|(name, _)| name.clone())
             .collect();
         if due.is_empty() {
@@ -1098,10 +1197,14 @@ impl Prs {
         }
         for name in due {
             let Some(key) = Key::parse(&name) else { continue };
-            if let Some(st) = self.prs.get_mut(&name) {
+            let check_reviews = if let Some(st) = self.prs.get_mut(&name) {
                 st.stale = false;
-            }
-            self.fetch(&key);
+                st.state_event_pending = false;
+                std::mem::take(&mut st.review_event_pending)
+            } else {
+                false
+            };
+            self.fetch_pr(&key, check_reviews);
         }
         self.tick_at(host::now() + GIVE_UP_SECS);
     }
@@ -1114,6 +1217,7 @@ impl Prs {
         let out = output.read_string();
         process::forget(id);
         let now = host::now();
+        let mut restart = false;
         for (name, st) in &mut self.prs {
             if st.listener.as_ref().is_none_or(|l| l.id != id) {
                 continue;
@@ -1128,8 +1232,13 @@ impl Prs {
                     gh::failure(&out)
                 ));
                 st.no_events = true;
+            } else {
+                restart = true;
             }
             host::request_render();
+        }
+        if restart {
+            self.sync_listeners();
         }
     }
 
@@ -1169,8 +1278,20 @@ impl Prs {
     }
 
     fn fetch(&mut self, key: &Key) {
+        self.fetch_pr(key, false);
+    }
+
+    fn fetch_pr(&mut self, key: &Key, mut check_reviews: bool) {
         let name = key.to_string();
-        let result = self.spawn(gh::pr_args(key), "", Job::Pr(name.clone()));
+        if let Some(st) = self.prs.get_mut(&name) {
+            // Absorb any pending review/stale flags into this fetch so a
+            // concurrent refresh during SETTLE_MS doesn't swallow a review
+            // notification or trigger a redundant follow-up read.
+            check_reviews |= std::mem::take(&mut st.review_event_pending);
+            st.stale = false;
+            st.state_event_pending = false;
+        }
+        let result = self.spawn(gh::pr_args(key), "", Job::Pr(name.clone(), check_reviews));
         let Some(st) = self.prs.get_mut(&name) else { return };
         match result {
             Ok(id) => st.reading = Some((id, host::now())),
@@ -1230,7 +1351,9 @@ impl Prs {
             if cut { "gh said more than the app can read.".to_owned() } else { gh::failure(out) }
         };
         match job {
-            Job::Pr(name) => {
+            Job::Pr(name, check_reviews) => {
+                let notify_enabled = self.notify_reviews;
+                let watch_override = self.watch_override(&name);
                 let Some(st) = self.prs.get_mut(&name) else { return };
                 if st.reading.as_ref().is_none_or(|(reading, _)| reading != id) {
                     return;
@@ -1240,16 +1363,22 @@ impl Prs {
                 // A refresh that changed nothing draws nothing (but the
                 // header's spinner, if the user asked for it).
                 let mut changed = std::mem::take(&mut st.asked);
-                let reread = st.stale;
+                let mut review_notice: Option<(Pr, gh::Event)> = None;
                 match gh::parse_pr(&out) {
                     Ok(pr) => {
-                        // Merged or closed: nothing more to follow (a
-                        // reopen shows when it's next drawn and read).
-                        if !pr.state.is_open()
-                            && let Some(listener) = st.listener.take()
+                        // Also check `st.review_event_pending` in case a review
+                        // event arrived while a non-review fetch was already in
+                        // flight and this response already includes the review.
+                        // Check `old.state.is_open()` too so auto-merge right
+                        // after approval doesn't drop the approval notification.
+                        if (check_reviews || st.review_event_pending)
+                            && let Some(old) = st.pr.as_ref()
+                            && (should_notify(notify_enabled, watch_override, &pr)
+                                || should_notify(notify_enabled, watch_override, old))
+                            && let Some(newest) = gh::new_reviews(old, &pr).into_iter().next()
                         {
-                            process::kill(&listener.id);
-                            process::forget(&listener.id);
+                            review_notice = Some((pr.clone(), newest.clone()));
+                            st.review_event_pending = false;
                         }
                         if st.pr.as_ref().is_some_and(|old| old.head_oid != pr.head_oid) {
                             // New commits: the files and patches read are out of date.
@@ -1278,6 +1407,16 @@ impl Prs {
                         st.error = Some(if cut { fail(&out) } else { err });
                         changed = true;
                     }
+                }
+                self.sync_listeners();
+                let reread = self.prs.get(&name).is_some_and(|st| {
+                    (st.on_screen && st.stale)
+                        || (st.in_panes && (st.review_event_pending || st.state_event_pending))
+                });
+                if let Some((pr, review)) = review_notice
+                    && let Some(key) = Key::parse(&name)
+                {
+                    notify_review(&key, &pr, &review);
                 }
                 self.publish();
                 if changed {
@@ -1453,6 +1592,112 @@ impl Prs {
         host::request_render();
     }
 
+    fn load_notify_settings(&mut self) {
+        self.notify_reviews = host::kv_get(NOTIFY_REVIEWS_KEY).as_deref() != Some("off");
+        self.watch_overrides.clear();
+        let Some(raw) = host::kv_get(WATCH_OVERRIDES_KEY) else { return };
+        for line in raw.lines() {
+            if let Some((pr, val)) = line.split_once('\t')
+                && !pr.is_empty()
+                && matches!(val, "on" | "off")
+            {
+                let key = pr.to_ascii_lowercase();
+                if !self.watch_overrides.iter().any(|(k, _)| k == &key) {
+                    self.watch_overrides.push((key, val == "on"));
+                }
+            }
+        }
+        self.watch_overrides.truncate(MAX_WATCH_OVERRIDES);
+    }
+
+    fn save_watch_overrides(&self) {
+        if self.watch_overrides.is_empty() {
+            host::kv_set(WATCH_OVERRIDES_KEY, None);
+        } else {
+            let body: Vec<String> = self
+                .watch_overrides
+                .iter()
+                .map(|(pr, on)| format!("{pr}\t{}", if *on { "on" } else { "off" }))
+                .collect();
+            host::kv_set(WATCH_OVERRIDES_KEY, Some(&body.join("\n")));
+        }
+    }
+
+    fn set_notify_reviews(&mut self, on: bool) {
+        self.notify_reviews = on;
+        host::kv_set(NOTIFY_REVIEWS_KEY, if on { None } else { Some("off") });
+        self.sync_listeners();
+        host::request_render();
+    }
+
+    fn watch_override(&self, name: &str) -> Option<bool> {
+        watch_override_in(&self.watch_overrides, name)
+    }
+
+    fn should_notify_pr(&self, name: &str, pr: &Pr) -> bool {
+        should_notify(self.notify_reviews, self.watch_override(name), pr)
+    }
+
+    fn toggle_pr_notify(&mut self, name: &str) {
+        let Some(pr) = self.prs.get(name).and_then(|st| st.pr.as_ref()) else { return };
+        if !pr.state.is_open() {
+            return;
+        }
+        let default = self.notify_reviews && pr.is_authored_by_viewer();
+        let next = !self.should_notify_pr(name, pr);
+        let key = name.to_ascii_lowercase();
+        self.watch_overrides.retain(|(n, _)| n != &key);
+        if next != default {
+            self.watch_overrides.insert(0, (key, next));
+            self.watch_overrides.truncate(MAX_WATCH_OVERRIDES);
+        }
+        self.save_watch_overrides();
+        self.sync_listeners();
+        host::request_render();
+    }
+
+    /// Keep `gh event listen` running for open PRs that are on screen OR open
+    /// in a hidden tab/workspace with review notifications enabled; stop all
+    /// others immediately.
+    fn sync_listeners(&mut self) {
+        let mut to_start: Vec<String> = Vec::new();
+        for (name, st) in &mut self.prs {
+            let keep = st.pr.as_ref().is_some_and(|pr| {
+                pr.state.is_open()
+                    && (st.on_screen
+                        || (st.in_panes
+                            && should_notify(
+                                self.notify_reviews,
+                                watch_override_in(&self.watch_overrides, name),
+                                pr,
+                            )))
+            });
+            if keep {
+                if st.listener.is_none() && !st.no_events && !self.waiting {
+                    to_start.push(name.clone());
+                }
+            } else {
+                if !st.on_screen {
+                    st.stale = false;
+                }
+                st.review_event_pending = false;
+                st.state_event_pending = false;
+                if let Some(listener) = st.listener.take() {
+                    process::kill(&listener.id);
+                    process::forget(&listener.id);
+                }
+            }
+        }
+        for name in to_start {
+            if self.waiting {
+                break;
+            }
+            if let Some(key) = Key::parse(&name) {
+                self.listen(&key);
+            }
+        }
+    }
+
     /// Show a pull request in the pane that shows `shown` now.
     fn show_instead(&mut self, shown: &str, key: &Key, focus: bool) {
         if focus {
@@ -1583,9 +1828,9 @@ impl Prs {
         ui
     }
 
-    /// Stop following pull requests no pane shows any more, and stop
-    /// listening for the events of those not on screen (behind a tab, say):
-    /// drawing one again starts it again.
+    /// Reconcile open panes, hidden tabs, and listeners: stop following pull
+    /// requests no pane/tab shows any more, keep `gh event listen` alive for
+    /// watched open PRs behind tabs/workspaces, and evict excess closed PRs.
     fn forget_closed(&mut self) {
         let views = host::views();
         self.panes.sync_views(&views, ID);
@@ -1622,13 +1867,6 @@ impl Prs {
         for (name, st) in &mut self.prs {
             if !shown.contains(name) {
                 st.on_screen = false;
-                // An event for it then waits for it to be shown again (and
-                // read then anyway).
-                st.stale = false;
-                if let Some(listener) = st.listener.take() {
-                    process::kill(&listener.id);
-                    process::forget(&listener.id);
-                }
             }
             let in_panes = shown.contains(name) || behind.contains(name);
             if !in_panes && st.in_panes {
@@ -1637,6 +1875,7 @@ impl Prs {
             }
             panes_changed |= in_panes != std::mem::replace(&mut st.in_panes, in_panes);
         }
+        self.sync_listeners();
         // Closed ones stay, for showing at once when opened again: the
         // MEMORY_PRS shown most lately. Never evict PRs shown in drawers or
         // with an in-flight read/mutation.
@@ -1647,6 +1886,7 @@ impl Prs {
                 .iter()
                 .filter(|(name, st)| {
                     !st.in_panes
+                        && st.listener.is_none()
                         && st.reading.is_none()
                         && st.mutating.is_none()
                         && !drawer_prs.contains(*name)
@@ -1813,6 +2053,10 @@ impl Prs {
             }
             return;
         }
+        if verb == "settings-notify" {
+            self.set_notify_reviews(arg != "off");
+            return;
+        }
         if verb == "unlink-thread" {
             if let Some((thread_id, pr_name)) = arg.split_once('|')
                 && !thread_id.is_empty()
@@ -1926,6 +2170,10 @@ impl Prs {
                 self.fetch(&key);
             }
             host::request_render();
+            return;
+        }
+        if verb == "toggle-notify" {
+            self.toggle_pr_notify(&name);
             return;
         }
         if verb == "dismiss-error" {
@@ -2619,6 +2867,57 @@ impl Prs {
             return matched.into_iter().map(|p| (p.path.clone(), p.name.clone())).collect();
         }
         projects.into_iter().map(|p| (p.path, p.name)).collect()
+    }
+}
+
+/// Whether review-submitted notifications are active for `pr` given the global
+/// toggle and optional per-PR override.
+fn watch_override_in(overrides: &[(String, bool)], name: &str) -> Option<bool> {
+    overrides.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, on)| *on)
+}
+
+fn should_notify(global_on: bool, override_on: Option<bool>, pr: &Pr) -> bool {
+    if !pr.state.is_open() {
+        return false;
+    }
+    override_on.unwrap_or_else(|| global_on && pr.is_authored_by_viewer())
+}
+
+fn clip_chars(s: &str, max: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() { format!("{head}…") } else { head }
+}
+
+fn notify_review(key: &Key, pr: &Pr, review: &gh::Event) {
+    let gh::Event::Review { author, verdict, body, comments, .. } = review else { return };
+    let who = if author.is_empty() { "Someone" } else { author.as_str() };
+    let (verb, level) = match verdict {
+        gh::Verdict::Approved => ("approved", NotificationLevel::Success),
+        gh::Verdict::ChangesRequested => ("requested changes on", NotificationLevel::Warning),
+        gh::Verdict::Dismissed => ("dismissed a review on", NotificationLevel::Info),
+        gh::Verdict::Commented | gh::Verdict::Requested => ("reviewed", NotificationLevel::Info),
+    };
+    let title = format!("{who} {verb} #{}", key.number);
+    let snippet = body.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| clip_chars(l, 120));
+    let detail = match (snippet, comments.len()) {
+        (Some(s), 0) => format!("{} — {s}", pr.title),
+        (Some(s), n) => format!("{} — {s} ({n} inline)", pr.title),
+        (None, 0) => pr.title.clone(),
+        (None, 1) => format!("{} (1 inline comment)", pr.title),
+        (None, n) => format!("{} ({n} inline comments)", pr.title),
+    };
+    let spec = NotificationSpec {
+        key: format!("{ID}:review:{key}"),
+        kind: "pr.review".into(),
+        level,
+        title: title.clone(),
+        body: Some(detail),
+        open: Some(Ref::new(ID, key.to_string()).as_string()),
+        ..Default::default()
+    };
+    if let Err(err) = host::notify(&spec) {
+        host::log(&format!("couldn't notify “{title}”: {err}"));
     }
 }
 
