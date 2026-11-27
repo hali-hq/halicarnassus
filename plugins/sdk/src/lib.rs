@@ -13,7 +13,9 @@
 //!   provides, **commands** (with optional keybindings), and **theme** colors;
 //! - **renders** each mounted panel/layout into an [`El`] tree built from
 //!   native primitives (boxes, text, markdown, icons, inputs, virtual lists,
-//!   slots that mount other panels, floating overlays);
+//!   slots that mount other panels, floating overlays) and shared [`ui`]
+//!   components (filterable menus, plain menus, dropdown triggers, toggles,
+//!   chips, badges, empty states);
 //! - **handles** events: clicks (as action strings you chose), input edits,
 //!   commands, timers;
 //! - reads app state and acts through the [`host`] module;
@@ -121,6 +123,7 @@ mod reference;
 pub mod session;
 pub mod setup;
 pub mod subagent;
+pub mod ui;
 pub mod usage;
 pub mod util;
 pub mod utility;
@@ -727,7 +730,7 @@ pub fn settings_subsection(
 /// A Settings heading: small and faint, or in the accent color when
 /// Settings' search opened the section at it.
 pub fn settings_heading(label: &str, highlighted: bool) -> El {
-    text(label).text_xs().semibold().text_color(if highlighted { "accent" } else { "text-faint" })
+    ui::section_heading_highlighted(label, highlighted)
 }
 
 /// A timer token no other plugin instance has used: `"<name>:<random hex>"`.

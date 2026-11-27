@@ -389,37 +389,25 @@ impl Changes {
     /// What a pane can show: the workspace you're in, the thread you're
     /// in, or one of the repository's worktrees.
     fn source_menu(&self, source: &Source, scan: Option<&crate::Scan>) -> El {
-        let mut menu = overlay(OverlayAnchor::BelowLeft)
-            .on_click_outside(action("close-menu", ""))
-            .mt(4.)
+        let mut menu = ui::menu_frame(OverlayAnchor::BelowLeft, action("close-menu", ""))
             .w(280.)
             .max_h(400.)
             .scroll_y()
-            .p(4.)
-            .rounded(8.)
-            .bg("surface-raised")
-            .border_1()
-            .border_color("border-strong")
-            .shadow()
-            .flex_col()
-            .text_sm()
-            .child(menu_item(
-                "Follow the workspace you're in",
-                &key_label(self.keys_of("follow")),
-                *source == Source::Follow,
-                action("source", FOLLOW),
-            ));
+            .child(
+                ui::menu_item("Follow the workspace you're in")
+                    .hint(key_label(self.keys_of("follow")))
+                    .selected(*source == Source::Follow)
+                    .on_click(action("source", FOLLOW)),
+            );
         if let Some(thread) = workspace::here().or_active_thread().thread() {
             let to = Source::Thread(thread.to_owned());
             let tip = host::thread(thread).and_then(|t| t.title).unwrap_or_default();
             menu = menu.child(
-                menu_item(
-                    "The thread you're in",
-                    &key_label(self.keys_of("this-thread")),
-                    *source == to,
-                    action("source", to.id()),
-                )
-                .when(!tip.is_empty(), |d| d.tooltip(tip)),
+                ui::menu_item("The thread you're in")
+                    .hint(key_label(self.keys_of("this-thread")))
+                    .selected(*source == to)
+                    .tooltip(tip)
+                    .on_click(action("source", to.id())),
             );
         }
         let worktrees = scan.map_or(&[][..], |s| &s.worktrees[..]);
@@ -429,28 +417,17 @@ impl Changes {
                 key_label(self.keys_of("prev-worktree")),
                 key_label(self.keys_of("next-worktree"))
             );
-            menu = menu.child(
-                div()
-                    .flex_row()
-                    .px(8.)
-                    .pt(8.)
-                    .pb(3.)
-                    .text_xs()
-                    .text_color("text-faint")
-                    .child(div().flex_1().medium().child("Worktrees"))
-                    .child(keys),
-            );
+            menu = menu.child(ui::menu_heading_with_hint("Worktrees", keys));
         }
         for worktree in worktrees {
             let to = Source::Folder(worktree.path.clone());
             menu = menu.child(
-                menu_item(
-                    worktree.name(),
-                    worktree.branch.as_deref().unwrap_or("detached"),
-                    *source == to,
-                    action("source", &worktree.path),
-                )
-                .tooltip(worktree.path.clone()),
+                ui::menu_item(worktree.name())
+                    .icon("git-branch")
+                    .hint(worktree.branch.as_deref().unwrap_or("detached"))
+                    .selected(*source == to)
+                    .tooltip(worktree.path.clone())
+                    .on_click(action("source", &worktree.path)),
             );
         }
         menu
@@ -602,37 +579,6 @@ impl Changes {
         };
         (title, detail)
     }
-}
-
-/// A menu row: its label, a faint hint on the right (a key, a branch), and
-/// a tick when it's what's shown.
-fn menu_item(label: &str, hint: &str, checked: bool, act: String) -> El {
-    div()
-        .flex_row()
-        .items_center()
-        .gap(8.)
-        .px(8.)
-        .py(5.)
-        .rounded(5.)
-        .text_color("text")
-        .hover(|s| s.bg("surface-hover"))
-        .on_click(act)
-        .child(
-            div()
-                .w(12.)
-                .flex_none()
-                .when(checked, |d| d.child(icon("check").size(12.).text_color("accent"))),
-        )
-        .child(div().flex_1().min_w_0().truncate().child(label.to_owned()))
-        .child(
-            div()
-                .flex_none()
-                .max_w(120.)
-                .truncate()
-                .text_xs()
-                .text_color("text-faint")
-                .child(hint.to_owned()),
-        )
 }
 
 #[cfg(test)]

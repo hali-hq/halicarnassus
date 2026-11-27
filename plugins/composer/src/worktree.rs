@@ -4,7 +4,10 @@
 //! ⌥W or a click on the greeting's worktree chip (`worktree-menu`) opens it;
 //! typing filters, ↑/↓ and Enter pick, Escape closes.
 
-use hal_sdk::process::{self, Output, Spawn};
+use hal_sdk::{
+    process::{self, Output, Spawn},
+    ui::{self, FilterAction, FilterMenu},
+};
 
 use super::*;
 
@@ -15,9 +18,6 @@ const WORKTREE_DEFAULT_KEY: &str = "worktree-default";
 /// Process id prefix for background `git worktree list --porcelain` calls.
 pub(crate) const JOB_PREFIX: &str = "wt-list-";
 
-/// The scrolling box holding the worktree rows (for `scroll_to_child`).
-const LIST_ID: &str = "worktree-menu-list";
-
 /// Worktree selector state owned by [`Composer`].
 #[derive(Default)]
 pub(crate) struct State {
@@ -27,13 +27,8 @@ pub(crate) struct State {
     pub default_new: bool,
     /// Whether `default_new` has been sent to `hal.conversation` once.
     pub synced: bool,
-    /// What's typed in the open worktree menu's filter.
-    pub query: String,
-    /// The highlighted row of the worktree menu.
-    pub picked: usize,
-    /// Whether the user moved or typed in the open worktree menu (keeps async
-    /// `git worktree list` updates from jumping the highlight).
-    pub moved: bool,
+    /// Filterable worktree dropdown state.
+    pub menu: FilterMenu,
     /// Cached `git worktree list` output: `(repo key, worktrees)`.
     pub cached: Option<(String, Vec<Worktree>)>,
     /// In-flight `git worktree list` job: `(process id, thread id, repo key)`.
@@ -296,13 +291,10 @@ impl Composer {
         let Some(loc) = host::thread_location(thread) else { return };
         let list = self.worktrees_for(thread, &loc);
         let initial_rows = rows(&list, "");
-        self.worktree.query.clear();
-        self.worktree.moved = false;
-        self.worktree.picked = self.current_worktree_row(&initial_rows, &loc).unwrap_or(0);
+        let initial = self.current_worktree_row(&initial_rows, &loc).unwrap_or(0);
+        self.close_menus();
+        self.worktree.menu.open(filter_id(thread), initial);
         self.menu = Some((thread.to_owned(), Menu::Worktree));
-        host::set_input_text(&filter_id(thread), "");
-        host::scroll_to_child(LIST_ID, u32::try_from(self.worktree.picked).unwrap_or(0));
-        host::set_timer(50, &format!("worktree-focus:{thread}"));
         self.refresh_worktrees(thread, &info.cwd, &loc);
     }
 
@@ -344,66 +336,38 @@ impl Composer {
             && let Some(loc) = host::thread_location(&thread)
         {
             let list = self.worktrees_for(&thread, &loc);
-            let current_rows = rows(&list, &self.worktree.query);
-            if self.worktree.query.is_empty() && !self.worktree.moved {
-                if let Some(ix) = self.current_worktree_row(&current_rows, &loc) {
-                    self.worktree.picked = ix;
-                }
-            } else {
-                self.worktree.picked =
-                    self.worktree.picked.min(current_rows.len().saturating_sub(1));
-            }
-            host::scroll_to_child(LIST_ID, u32::try_from(self.worktree.picked).unwrap_or(0));
+            let current_rows = rows(&list, self.worktree.menu.query());
+            let preferred = self.current_worktree_row(&current_rows, &loc);
+            self.worktree.menu.sync_items(current_rows.len(), preferred);
         }
         host::request_render();
     }
 
     /// Close the menu; the keyboard goes back to the message.
     fn close_worktree_menu(&mut self, thread: &str) {
-        self.menu = None;
-        self.worktree.query.clear();
-        self.worktree.moved = false;
+        self.close_menus();
         host::focus_input(&input_id(thread));
     }
 
     /// A key in the menu's filter: ↑/↓ move, Enter picks, Escape closes.
-    pub(crate) fn worktree_key(&mut self, thread: &str, key: &str) {
+    pub(crate) fn worktree_key(&mut self, state: &InputState, thread: &str, key: &str) {
         let Some(loc) = host::thread_location(thread) else {
             self.close_worktree_menu(thread);
             return;
         };
         let list = self.worktrees_for(thread, &loc);
-        let current_rows = rows(&list, &self.worktree.query);
-        match key {
-            "up" => {
-                self.worktree.moved = true;
-                self.worktree.picked = self.worktree.picked.saturating_sub(1);
-            }
-            "down" => {
-                self.worktree.moved = true;
-                self.worktree.picked =
-                    (self.worktree.picked + 1).min(current_rows.len().saturating_sub(1));
-            }
-            "enter" => {
-                if let Some(row) = current_rows.get(self.worktree.picked).cloned() {
+        let current_rows = rows(&list, self.worktree.menu.query());
+        match self.worktree.menu.on_key(state, key, current_rows.len()) {
+            FilterAction::Submit(ix) => {
+                if let Some(row) = current_rows.get(ix).cloned() {
                     self.pick_worktree(thread, row, &list, &loc);
                 }
             }
-            "escape" => self.close_worktree_menu(thread),
-            _ => {}
-        }
-        if matches!(key, "up" | "down") {
-            host::scroll_to_child(LIST_ID, u32::try_from(self.worktree.picked).unwrap_or(0));
-        }
-    }
-
-    /// The filter's text changed: the best match is highlighted.
-    pub(crate) fn worktree_filter(&mut self, text: String) {
-        if text != self.worktree.query {
-            self.worktree.query = text;
-            self.worktree.picked = 0;
-            self.worktree.moved = true;
-            host::scroll_to_child(LIST_ID, 0);
+            FilterAction::Close => self.close_worktree_menu(thread),
+            FilterAction::Moved(_)
+            | FilterAction::SubmitEmpty
+            | FilterAction::Extra
+            | FilterAction::Ignored => {}
         }
     }
 
@@ -413,7 +377,7 @@ impl Composer {
         let Ok(ix) = ix.parse::<usize>() else { return };
         let Some(loc) = host::thread_location(thread) else { return };
         let list = self.worktrees_for(thread, &loc);
-        if let Some(row) = rows(&list, &self.worktree.query).get(ix).cloned() {
+        if let Some(row) = rows(&list, self.worktree.menu.query()).get(ix).cloned() {
             self.pick_worktree(thread, row, &list, &loc);
         }
     }
@@ -458,13 +422,12 @@ impl Composer {
         let Some(loc) = host::thread_location(thread) else { return div() };
         let worktrees = self.worktrees_for(thread, &loc);
         let main_path = worktrees.iter().find(|w| w.main).map(|w| w.path.as_str());
-        let current_rows = rows(&worktrees, &self.worktree.query);
+        let current_rows = rows(&worktrees, self.worktree.menu.query());
         let loading = self.worktree.job.as_ref().is_some_and(|(_, t, _)| t == thread)
             && !worktrees.iter().any(|w| !w.main);
+        let picked = self.worktree.menu.picked();
 
-        let mut list = div().id(LIST_ID).flex_col().max_h(360.).scroll_y();
-        for (ix, row) in current_rows.iter().enumerate() {
-            let picked = ix == self.worktree.picked;
+        let items = current_rows.iter().enumerate().map(|(ix, row)| {
             let selected = self.is_worktree_row_selected(row, &loc);
             let (glyph, label, detail, tip) = match row {
                 Row::NewWorktree => (
@@ -487,67 +450,35 @@ impl Composer {
                     )
                 }
             };
-            list = list.child(
+            ui::menu_item(label)
+                .icon(glyph)
+                .detail(detail)
+                .tooltip(tip)
+                .selected(selected)
+                .highlighted(ix == picked)
+                .on_click(format!("worktree-pick:{ix}:{thread}"))
+        });
+
+        let mut view = self
+            .worktree
+            .menu
+            .view_ref(OverlayAnchor::AboveLeft, "close-menu", "Find a worktree…")
+            .width(360.)
+            .max_height(360.)
+            .empty("No matching worktrees")
+            .rows(items);
+        if loading {
+            view = view.footer(
                 div()
-                    .flex_row()
-                    .items_center()
-                    .gap(8.)
+                    .flex_none()
                     .px(8.)
-                    .py(6.)
-                    .rounded(8.)
-                    .when(picked, |d| d.bg("surface-hover"))
-                    .hover(|s| s.bg("surface-hover"))
-                    .tooltip(tip)
-                    .on_click(format!("worktree-pick:{ix}:{thread}"))
-                    .child(icon(glyph).size(14.).flex_none().text_color(if selected {
-                        "accent"
-                    } else {
-                        "text-faint"
-                    }))
-                    .child(text(label).text_sm().text_color("text").nowrap().flex_none())
-                    .child(
-                        text(detail)
-                            .text_xs()
-                            .text_color("text-faint")
-                            .truncate()
-                            .min_w_0()
-                            .flex_1(),
-                    )
-                    .when(selected, |d| {
-                        d.child(icon("check").size(14.).text_color("accent").flex_none())
-                    }),
+                    .py(4.)
+                    .text_xs()
+                    .text_color("text-faint")
+                    .child("Checking existing worktrees…"),
             );
         }
-        menu_frame("worktree-menu")
-            .w(360.)
-            .child(
-                div().px(8.).py(6.).text_sm().child(
-                    text_input(filter_id(thread), "Find a worktree…")
-                        .max_lines(1)
-                        .intercept(&["up", "down", "enter", "escape"]),
-                ),
-            )
-            .when(current_rows.is_empty(), |d| {
-                d.child(
-                    div()
-                        .px(8.)
-                        .py(6.)
-                        .text_xs()
-                        .text_color("text-muted")
-                        .child("No matching worktrees"),
-                )
-            })
-            .child(list)
-            .when(loading, |d| {
-                d.child(
-                    div()
-                        .px(8.)
-                        .py(4.)
-                        .text_xs()
-                        .text_color("text-faint")
-                        .child("Checking existing worktrees…"),
-                )
-            })
+        view.into_el()
     }
 }
 

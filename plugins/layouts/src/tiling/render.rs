@@ -775,18 +775,10 @@ impl Tiling {
         let id = pane.id;
         // ⌘W closes a pane's shown tab while it has several.
         let tab = pane.tab_count() > 1;
-        overlay(OverlayAnchor::BelowRight)
-            .on_click_outside("tile-close-cancel")
+        ui::menu_frame(OverlayAnchor::BelowRight, "tile-close-cancel")
             .id(format!("tile-confirm-{id}"))
-            .mt(4.)
             .w(280.)
             .p(12.)
-            .rounded(10.)
-            .bg("surface-raised")
-            .border_1()
-            .border_color("border-strong")
-            .shadow()
-            .flex_col()
             .gap(10.)
             .child(
                 text(if tab { "Close this tab?" } else { "Close this pane?" })
@@ -814,70 +806,34 @@ impl Tiling {
 
     pub(super) fn menu(&self, pane: &Pane, cx: &Ctx) -> El {
         let id = pane.id;
-        let item = |label: String, selected: bool, act: String| {
-            div()
-                .flex_row()
-                .items_center()
-                .gap(8.)
-                .px(10.)
-                .py(5.)
-                .rounded(6.)
-                .text_sm()
-                .hover(|s| s.bg("surface-hover"))
-                .on_click(act)
-                .child(
-                    div()
-                        .w(14.)
-                        .flex_none()
-                        .when(selected, |d| d.child(icon("check").size(12.).text_color("accent"))),
-                )
-                .child(div().flex_1().min_w_0().truncate().child(label))
-        };
+        let item = |label: &str, act: String| ui::menu_item(label).on_click(act);
         // Under the title that opens it.
-        let mut menu = overlay(OverlayAnchor::BelowLeft)
-            .on_click_outside("tile-close-menu")
+        let mut menu = ui::menu_frame(OverlayAnchor::BelowLeft, "tile-close-menu")
             .id(format!("tile-menu-{id}"))
-            .mt(4.)
-            .w(360.)
-            .p(4.)
-            .rounded(10.)
-            .bg("surface-raised")
-            .border_1()
-            .border_color("border-strong")
-            .shadow()
-            .flex_col();
+            .w(360.);
         // An empty pane already shows the picker (one field per pane).
         if !pane.show.is_empty() {
-            menu = menu.child(self.picker(pane, cx, false)).child(div().h(1.).my(4.).bg("border"));
+            menu = menu.child(self.picker(pane, cx, false)).child(ui::menu_separator());
         }
         menu = menu
-            .child(item("Split right".into(), false, action("tile-split-right", id)))
-            .child(item("Split down".into(), false, action("tile-split-down", id)));
+            .child(item("Split right", action("tile-split-right", id)))
+            .child(item("Split down", action("tile-split-down", id)));
         if pane.show != SIDEBAR {
             // The workspaces' (`crate::workspaces`): it lists where to.
-            menu = menu.child(item(
-                "Move to another workspace…".into(),
-                false,
-                action("ws-move-pane", id),
-            ));
+            menu = menu.child(item("Move to another workspace…", action("ws-move-pane", id)));
         }
         if cx.panes > 1 {
-            menu = menu.child(div().h(1.).my(4.).bg("border")).child(item(
-                "Close pane".into(),
-                false,
-                action("tile-close", id),
-            ));
+            menu = menu
+                .child(ui::menu_separator())
+                .child(item("Close pane", action("tile-close", id)));
         }
         // The presets and Equalize, as in ⌘K.
-        menu = menu
-            .child(div().h(1.).my(4.).bg("border"))
-            .child(div().px(10.).pt(4.).pb(2.).text_xs().text_color("text-muted").child("Layout"));
+        menu = menu.child(ui::menu_separator()).child(ui::menu_heading("Layout"));
         for (_, name, title) in Preset::ALL {
-            menu = menu.child(item(title.into(), false, format!("tile-preset:{id}:{name}")));
+            menu = menu.child(item(title, format!("tile-preset:{id}:{name}")));
         }
         if cx.panes > 1 {
-            menu =
-                menu.child(item("Equalize pane sizes".into(), false, action("tile-equalize", id)));
+            menu = menu.child(item("Equalize pane sizes", action("tile-equalize", id)));
         }
         menu
     }
@@ -888,21 +844,13 @@ impl Tiling {
     /// called `shown`, what it shows), then Close tab.
     pub(super) fn tab_menu(&self, pane: u32, shown: &str) -> El {
         let picked = self.tab_menu.as_ref().and_then(|m| m.picked);
-        let mut menu = overlay(OverlayAnchor::BelowLeft)
-            .on_click_outside("tab-close-menu")
+        let mut menu = ui::menu_frame(OverlayAnchor::BelowLeft, "tab-close-menu")
             .id(format!("tab-menu-{pane}"))
-            .mt(4.)
             .w(280.)
-            .p(4.)
-            .rounded(10.)
-            .bg("surface-raised")
-            .border_1()
-            .border_color("border-strong")
-            .shadow()
-            .flex_col()
-            .child(div().px(10.).pt(4.).pb(4.).text_xs().text_color("text-muted").child("Tab name"))
+            .child(ui::menu_heading("Tab name"))
             .child(
                 div()
+                    .flex_none()
                     .px(8.)
                     .py(6.)
                     .rounded(6.)
@@ -917,22 +865,14 @@ impl Tiling {
         for (row, item) in self.tab_menu_rows(pane).into_iter().enumerate() {
             let label = match item {
                 TabMenuRow::Close => {
-                    menu = menu.child(div().h(1.).my(4.).bg("border"));
+                    menu = menu.child(ui::menu_separator());
                     "Close tab"
                 }
             };
             menu = menu.child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .px(10.)
-                    .py(5.)
-                    .rounded(6.)
-                    .text_sm()
-                    .when(picked == Some(row), |d| d.bg("surface-hover"))
-                    .hover(|s| s.bg("surface-hover"))
-                    .on_click(format!("tab-menu-pick:{pane}:{row}"))
-                    .child(div().flex_1().min_w_0().truncate().child(label)),
+                ui::menu_item(label)
+                    .highlighted(picked == Some(row))
+                    .on_click(format!("tab-menu-pick:{pane}:{row}")),
             );
         }
         menu

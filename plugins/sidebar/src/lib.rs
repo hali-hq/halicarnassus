@@ -1588,20 +1588,12 @@ fn nest<'a>(rows: &[&'a ThreadSummary]) -> Vec<(&'a ThreadSummary, usize)> {
 
 /// Right-click on a thread: where to open it, and what else to do with it.
 fn row_menu(thread: &ThreadSummary) -> El {
-    let item = menu_item;
+    let item = |label: &str, hint: &str, act: String| ui::menu_item(label).hint(hint).on_click(act);
     let id = &thread.id;
-    overlay(OverlayAnchor::BelowLeft)
-        .on_click_outside("close-menu")
+    ui::menu_frame(OverlayAnchor::BelowLeft, "close-menu")
         .id(format!("thread-menu-{id}"))
         .mt(2.)
         .w(220.)
-        .p(4.)
-        .rounded(10.)
-        .bg("surface-raised")
-        .border_1()
-        .border_color("border-strong")
-        .shadow()
-        .flex_col()
         .child(item("Open", "", action("select", id)))
         // Shown in a tab that isn't on screen: a click goes there, this opens it here.
         .when(host::offscreen().contains(&Ref::thread(id).as_string()), |d| {
@@ -1609,7 +1601,7 @@ fn row_menu(thread: &ThreadSummary) -> El {
         })
         .child(item("Open in a new pane", "⌘-click", action("open-choosing", id)))
         .child(item("Open in a new tab", "⌘⇧-click", action("open-in-tab", id)))
-        .child(div().h(1.).my(4.).bg("border"))
+        .child(ui::menu_separator())
         .when(thread.title.is_some(), |d| d.child(item("Rename", "", action("rename", id))))
         .when(thread.title.is_some(), |d| d.child(item("Fork", "", action("fork", id))))
         .child(item("Move to project…", "", action("move-menu", id)))
@@ -1621,29 +1613,21 @@ fn row_menu(thread: &ThreadSummary) -> El {
 /// chosen, so it says what that does (running threads stop) and asks.
 fn project_menu(project: &Project, confirm: bool, threads: &[ThreadSummary]) -> El {
     let path = &project.path;
-    let menu = overlay(OverlayAnchor::BelowLeft)
-        .on_click_outside("close-project-menu")
+    let menu = ui::menu_frame(OverlayAnchor::BelowLeft, "close-project-menu")
         .id(format!("project-menu-{path}"))
         .mt(2.)
-        .w(240.)
-        .p(4.)
-        .rounded(10.)
-        .bg("surface-raised")
-        .border_1()
-        .border_color("border-strong")
-        .shadow()
-        .flex_col();
+        .w(240.);
     if !confirm {
         return menu
-            .child(menu_item("New thread", "", action("new-in", path)))
-            .child(div().h(1.).my(4.).bg("border"))
-            .child(menu_item("Project settings…", "", action("project-settings", path)))
-            .child(menu_item("Set icon…", "", action("set-project-icon", path)))
+            .child(ui::menu_item("New thread").on_click(action("new-in", path)))
+            .child(ui::menu_separator())
+            .child(ui::menu_item("Project settings…").on_click(action("project-settings", path)))
+            .child(ui::menu_item("Set icon…").on_click(action("set-project-icon", path)))
             .when(project.icon_picked, |d| {
-                d.child(menu_item("Reset icon", "", action("reset-project-icon", path)))
+                d.child(ui::menu_item("Reset icon").on_click(action("reset-project-icon", path)))
             })
-            .child(div().h(1.).my(4.).bg("border"))
-            .child(menu_item("Archive project", "", action("remove-project", path)));
+            .child(ui::menu_separator())
+            .child(ui::menu_item("Archive project").on_click(action("remove-project", path)));
     }
     let count = project.threads.len();
     let running = threads
@@ -1676,23 +1660,6 @@ fn project_menu(project: &Project, confirm: bool, threads: &[ThreadSummary]) -> 
                     )),
             ),
     )
-}
-
-/// An entry of a right-click menu: its label, and a faint hint (its keys).
-fn menu_item(label: &str, hint: &str, act: String) -> El {
-    div()
-        .flex_row()
-        .items_center()
-        .gap(8.)
-        .px(10.)
-        .py(5.)
-        .rounded(6.)
-        .text_sm()
-        .text_color("text")
-        .hover(|s| s.bg("surface-hover"))
-        .on_click(act)
-        .child(div().flex_1().child(label.to_owned()))
-        .child(text(hint.to_owned()).text_xs().text_color("text-faint"))
 }
 
 /// Custom initials for `path` from `all_project_settings()`, if set.
@@ -1748,19 +1715,11 @@ fn move_thread(id: &str, folder: &str) {
 /// picker. ↑/↓ and Enter work while the list has the keyboard.
 fn move_menu(moving: &Moving) -> El {
     let choices = move_choices(&moving.thread);
-    let mut menu = overlay(OverlayAnchor::BelowLeft)
-        .on_click_outside("close-move")
+    let mut menu = ui::menu_frame(OverlayAnchor::BelowLeft, "close-move")
         .id(format!("move-menu-{}", moving.thread))
         .mt(2.)
         .w(240.)
-        .p(4.)
-        .rounded(10.)
-        .bg("surface-raised")
-        .border_1()
-        .border_color("border-strong")
-        .shadow()
-        .flex_col()
-        .child(div().px(10.).py(4.).text_xs().text_color("text-faint").child("Move to project"));
+        .child(ui::menu_heading("Move to project"));
     for (ix, choice) in choices.iter().enumerate() {
         let (label, detail, badge) = match choice {
             MoveChoice::Project { path, name, icon, initials } => (
@@ -1773,37 +1732,18 @@ fn move_menu(moving: &Moving) -> El {
                 None,
                 div()
                     .size(20.)
+                    .flex_none()
                     .flex_row()
                     .items_center()
                     .justify_center()
                     .child(icon("folder-open").size(14.).text_color("text-faint")),
             ),
         };
-        menu = menu.child(
-            div()
-                .flex_row()
-                .items_center()
-                .gap(8.)
-                .px(10.)
-                .py(5.)
-                .rounded(6.)
-                .text_sm()
-                .text_color("text")
-                .hover(|s| s.bg("surface-hover"))
-                .when(ix == moving.cursor, |d| d.bg("selection"))
-                .on_click(action("move-to", ix))
-                .child(badge)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex_col()
-                        .child(div().truncate().child(label))
-                        .when_some(detail, |d, path| {
-                            d.child(div().truncate().text_xs().text_color("text-faint").child(path))
-                        }),
-                ),
-        );
+        let mut row = ui::menu_item(label).leading(badge).on_click(action("move-to", ix));
+        if let Some(path) = detail {
+            row = row.description(path);
+        }
+        menu = menu.child(row.into_el().when(ix == moving.cursor, |d| d.bg("selection")));
     }
     menu
 }

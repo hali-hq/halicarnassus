@@ -911,19 +911,7 @@ fn permissions_row(p: &PluginPermissions) -> Option<El> {
 
 /// One switch of [`permissions_row`] or [`projects_card`].
 fn chip(glyph: &str, label: &str, color: &str) -> El {
-    div()
-        .flex_row()
-        .items_center()
-        .gap(4.)
-        .px(6.)
-        .py(2.)
-        .rounded(4.)
-        .bg("surface-raised")
-        .hover(|s| s.bg("surface-hover"))
-        .text_xs()
-        .text_color(color)
-        .child(icon(glyph).size(11.))
-        .child(text(label.to_owned()))
+    ui::badge(label).icon(glyph).color(color).into_el().hover(|s| s.bg("surface-hover"))
 }
 
 /// What the user is asked to let a plugin do, finishing "May …".

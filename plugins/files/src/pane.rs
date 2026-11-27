@@ -1215,8 +1215,11 @@ impl Pane {
         for project in projects {
             let current = self.saved.pinned.as_deref() == Some(project.path.as_str());
             menu = menu.child(
-                menu_item(&project.name, current, action("pin", &project.path))
-                    .tooltip(project.path.clone()),
+                ui::menu_item(&project.name)
+                    .icon("folder")
+                    .selected(current)
+                    .tooltip(project.path.clone())
+                    .on_click(action("pin", &project.path)),
             );
         }
         if !self.worktrees.is_empty() {
@@ -1229,10 +1232,15 @@ impl Pane {
                 None => format!("detached\n{}", worktree.path),
             };
             menu = menu.child(
-                menu_item(worktree.name(), current, action("pin", &worktree.path)).tooltip(tip),
+                ui::menu_item(worktree.name())
+                    .icon("git-branch")
+                    .selected(current)
+                    .tooltip(tip)
+                    .on_click(action("pin", &worktree.path)),
             );
         }
-        menu.child(menu_separator()).child(menu_item("Open folder…", false, "open-project".into()))
+        menu.child(menu_separator())
+            .child(ui::menu_item("Open folder…").icon("folder-open").on_click("open-project"))
     }
 
     fn context_menu(&self, path: &str, dir: bool, mark: Mark) -> El {

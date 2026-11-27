@@ -766,25 +766,11 @@ fn is_empty_settings(s: &ProjectSettings) -> bool {
 }
 
 fn chip(label: &str, glyph: Option<&str>, on: bool, dimmed: bool, act: String) -> El {
-    div()
-        .flex_row()
-        .items_center()
-        .gap(6.)
-        .px(10.)
-        .py(5.)
-        .rounded(8.)
-        .border_1()
-        .text_sm()
-        .border_color(if on { "accent" } else { "border" })
-        .when(on, |d| d.bg("accent-soft").text_color("text"))
-        .when(!on, |d| d.text_color("text-muted"))
-        .when(dimmed && !on, |d| d.opacity(0.65))
-        .hover(|d| d.bg("surface-hover").text_color("text"))
-        .on_click(act)
-        .when_some(glyph, |d, g| {
-            d.child(icon(g).size(13.).text_color(if on { "accent" } else { "text-faint" }))
-        })
-        .child(text(label.to_owned()).nowrap())
+    let mut c = ui::chip(label).selected(on).dimmed(dimmed).on_click(act);
+    if let Some(g) = glyph {
+        c = c.icon(g);
+    }
+    c.into_el()
 }
 
 fn subtle_button(label: &str, act: impl Into<String>) -> El {

@@ -3,15 +3,14 @@
 //! the models, ↑/↓ and Enter pick one, ←/→ change the effort (it stays open),
 //! Escape closes.
 
+use hal_sdk::ui::{self, FilterAction};
+
 use super::*;
 
 /// The menu's filter field for `thread`.
 pub(crate) fn filter_id(thread: &str) -> String {
     format!("composer-model:{thread}")
 }
-
-/// The scrolling box holding the model rows (for `scroll_to_child`).
-const LIST_ID: &str = "model-menu-list";
 
 /// The models the menu offers `info`'s thread: the newest of each family it
 /// can switch to, less the hidden ones, plus its own (see `shown_models`).
@@ -57,42 +56,37 @@ impl Composer {
         let Some(info) = host::thread(thread) else { return };
         let models = all_models();
         let (current, _) = model_name(&info, &models);
-        self.model_query.clear();
-        self.model_picked = current
+        let initial = current
             .and_then(|id| listed(&info, &models).iter().position(|m| model_id(m) == id))
             .unwrap_or(0);
+        self.close_menus();
+        self.model_menu.open(filter_id(thread), initial);
         self.menu = Some((thread.to_owned(), Menu::Model));
-        // The field outlives the menu: clear what was typed last time.
-        host::set_input_text(&filter_id(thread), "");
-        host::scroll_to_child(LIST_ID, u32::try_from(self.model_picked).unwrap_or(0));
-        host::set_timer(50, &format!("model-focus:{thread}"));
     }
 
     /// Close the menu; the keyboard goes back to the message.
     pub(crate) fn close_model_menu(&mut self, thread: &str) {
-        self.menu = None;
-        self.model_query.clear();
+        self.close_menus();
         host::focus_input(&input_id(thread));
     }
 
     /// A key in the menu's filter: ↑/↓ move, Enter picks, ←/→ change the
     /// effort, Escape closes.
-    pub(crate) fn model_key(&mut self, thread: &str, key: &str) {
+    pub(crate) fn model_key(&mut self, state: &InputState, thread: &str, key: &str) {
         let Some(info) = host::thread(thread) else { return };
         let models = all_models();
         let listed = listed(&info, &models);
-        let rows = matching(&listed, &self.model_query);
-        match key {
-            "up" => self.model_picked = self.model_picked.saturating_sub(1),
-            "down" => self.model_picked = (self.model_picked + 1).min(rows.len().saturating_sub(1)),
-            "enter" => {
-                if let Some(m) = rows.get(self.model_picked).and_then(|&i| listed.get(i)) {
+        let rows = matching(&listed, self.model_menu.query());
+        match self.model_menu.on_key(state, key, rows.len()) {
+            FilterAction::Submit(ix) => {
+                if let Some(m) = rows.get(ix).and_then(|&i| listed.get(i)) {
                     self.pick_model(thread, &info, &model_id(m));
                 } else {
                     self.close_model_menu(thread);
                 }
             }
-            "left" | "right" => {
+            FilterAction::SubmitEmpty | FilterAction::Close => self.close_model_menu(thread),
+            FilterAction::Extra if matches!(key, "left" | "right") => {
                 let levels = effort_levels(&info, &models);
                 if levels.is_empty() {
                     return;
@@ -106,20 +100,7 @@ impl Composer {
                 };
                 host::set_effort(thread, Some(&levels[next]));
             }
-            "escape" => self.close_model_menu(thread),
-            _ => {}
-        }
-        if matches!(key, "up" | "down") {
-            host::scroll_to_child(LIST_ID, u32::try_from(self.model_picked).unwrap_or(0));
-        }
-    }
-
-    /// The filter's text changed: the best match is highlighted.
-    pub(crate) fn model_filter(&mut self, text: String) {
-        if text != self.model_query {
-            self.model_query = text;
-            self.model_picked = 0;
-            host::scroll_to_child(LIST_ID, 0);
+            FilterAction::Moved(_) | FilterAction::Extra | FilterAction::Ignored => {}
         }
     }
 
@@ -138,16 +119,23 @@ impl Composer {
 
     /// The menu, drawn above the model chip: the filter, the effort levels
     /// (always in view), then the matching models, one compact line each.
-    pub(crate) fn model_menu(&self, thread: &str, info: &ThreadInfo) -> El {
+    pub(crate) fn model_menu(&self, info: &ThreadInfo) -> El {
         let models = all_models();
         let (current, _) = model_name(info, &models);
         let listed = listed(info, &models);
-        let rows = matching(&listed, &self.model_query);
+        let rows = matching(&listed, self.model_menu.query());
         // With more than one provider, each model says whose it is.
         let provider = |m: &ModelInfo| plugin_provider(&m.value).map(|(_, name)| name);
         let mixed = listed.iter().any(|m| provider(m) != listed.first().and_then(&provider));
+        let picked = self.model_menu.picked();
 
-        let list = div().id(LIST_ID).flex_col().max_h(280.).scroll_y().children(
+        let empty = if listed.is_empty() {
+            "No models are available for this thread"
+        } else {
+            "No model matches"
+        };
+
+        let items =
             rows.iter().enumerate().filter_map(|(ix, &i)| listed.get(i).map(|m| (ix, m))).map(
                 |(ix, m)| {
                     let id = model_id(m);
@@ -157,58 +145,26 @@ impl Composer {
                     } else {
                         String::new()
                     };
-                    div()
-                        .flex_row()
-                        .items_center()
-                        .gap(6.)
-                        .px(6.)
-                        .py(4.)
-                        .rounded(6.)
-                        .when(ix == self.model_picked, |d| d.bg("surface-hover"))
-                        .hover(|s| s.bg("surface-hover"))
+                    let glyph = models::provider_icon(&provider_of(&m.value));
+                    ui::menu_item(m.display_name.clone())
+                        .icon(glyph)
+                        .hint(whose)
+                        .selected(selected)
+                        .highlighted(ix == picked)
                         .on_click(action("model", &id))
-                        .child(div().w(14.).flex_none().when(selected, |d| {
-                            d.child(icon("check").size(12.).text_color("accent"))
-                        }))
-                        .child(
-                            text(m.display_name.clone())
-                                .text_sm()
-                                .text_color("text")
-                                .nowrap()
-                                .truncate()
-                                .min_w_0()
-                                .flex_1(),
-                        )
-                        .when(!whose.is_empty(), |d| {
-                            d.child(text(whose).text_xs().text_color("text-faint").flex_none())
-                        })
                 },
-            ),
-        );
-        let empty = if listed.is_empty() {
-            Some("No models are available for this thread")
-        } else if rows.is_empty() {
-            Some("No model matches")
-        } else {
-            None
-        };
+            );
 
-        menu_frame("model-menu")
-            .w(320.)
-            .gap(4.)
-            .child(
-                div().px(6.).py(4.).text_sm().child(
-                    text_input(filter_id(thread), "Find a model · ←→ effort")
-                        .max_lines(1)
-                        .intercept(&["up", "down", "left", "right", "enter", "escape"]),
-                ),
-            )
-            .child(effort_row(info, &models))
-            .child(div().h(1.).bg("border"))
-            .when_some(empty, |d, msg| {
-                d.child(div().px(6.).py(4.).text_xs().text_color("text-muted").child(msg))
-            })
-            .child(list)
+        self.model_menu
+            .view_ref(OverlayAnchor::AboveLeft, "close-menu", "Find a model · ←→ effort")
+            .width(320.)
+            .max_height(280.)
+            .extra_keys(&["left", "right"])
+            .header(effort_row(info, &models))
+            .header(ui::menu_separator())
+            .empty(empty)
+            .rows(items)
+            .into_el()
     }
 }
 

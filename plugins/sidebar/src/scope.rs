@@ -85,26 +85,19 @@ impl Scope {
             .child(icon("search").size(13.))
             .child(icon("chevron-down").size(10.))
             .when_some(menu, |button, selection| {
-                let mut menu = overlay(OverlayAnchor::BelowLeft)
+                let mut menu = ui::menu_frame(OverlayAnchor::BelowLeft, "close-scope")
                     .id("sidebar-scope-menu")
-                    .on_click_outside("close-scope")
                     .mt(2.)
-                    .w(214.)
-                    .p(4.)
-                    .rounded(8.)
-                    .bg("surface-raised")
-                    .border_1()
-                    .border_color("border-strong")
-                    .shadow()
-                    .flex_col();
+                    .w(214.);
                 for (label, follow, action) in [
                     ("All projects", false, "scope-all"),
                     ("Follow workspace project", true, "scope-follow"),
                 ] {
-                    let mark = if self.follow == follow { "✓" } else { "" };
                     menu = menu.child(
-                        super::menu_item(label, mark, action.into())
-                            .when(selection.follow == follow, |d| d.bg("surface-hover")),
+                        ui::menu_item(label)
+                            .selected(self.follow == follow)
+                            .highlighted(selection.follow == follow)
+                            .on_click(action),
                     );
                 }
                 button.child(menu)

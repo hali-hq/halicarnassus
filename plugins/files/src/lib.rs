@@ -867,72 +867,35 @@ fn mark_color(el: El, mark: Mark) -> El {
 }
 
 fn empty_state(message: &str, offer_folder: bool) -> El {
-    div()
-        .flex_1()
-        .flex_col()
-        .items_center()
-        .gap(10.)
-        .pt(32.)
-        .px(16.)
-        .text_color("text-faint")
-        .child(text(message.to_owned()).text_center())
-        .when(offer_folder, |d| d.child(button("Open folder…").on_click("open-project")))
+    let mut state = ui::empty_state(message);
+    if offer_folder {
+        state = state.action(button("Open folder…").on_click("open-project"));
+    }
+    state.into_el()
 }
 
 /// The folder shown was removed (a worktree cleaned up after merging, say).
 fn gone_state() -> El {
-    div()
-        .flex_1()
-        .flex_col()
-        .items_center()
-        .gap(10.)
-        .pt(32.)
-        .px(16.)
-        .text_color("text-faint")
-        .child(text("This folder was removed.").text_center())
-        .child(button("Show the thread you're in").on_click("this-thread"))
-        .child(button("Follow the thread you're in").on_click("follow"))
+    ui::empty_state("This folder was removed.")
+        .action(button("Show the thread you're in").on_click("this-thread"))
+        .action(button("Follow the thread you're in").on_click("follow"))
+        .into_el()
 }
 
 fn menu_box(anchor: OverlayAnchor, close: &str, id: &str) -> El {
-    overlay(anchor)
-        .on_click_outside(close.to_owned())
-        .id(id.to_owned())
-        .mt(4.)
-        .w(240.)
-        .max_h(400.)
-        .scroll_y()
-        .p(4.)
-        .rounded(8.)
-        .bg("surface-raised")
-        .border_1()
-        .border_color("border-strong")
-        .shadow()
-        .flex_col()
-        .text_sm()
+    ui::menu_frame(anchor, close).id(id.to_owned()).w(240.).max_h(400.).scroll_y()
 }
 
 fn menu_item(label: &str, checked: bool, act: String) -> El {
-    div()
-        .flex_row()
-        .items_center()
-        .gap(8.)
-        .px(8.)
-        .py(5.)
-        .rounded(5.)
-        .text_color("text")
-        .hover(|s| s.bg("surface-hover"))
-        .on_click(act)
-        .child(div().flex_1().min_w_0().truncate().child(label.to_owned()))
-        .when(checked, |d| d.child(icon("check").size(12.).text_color("accent")))
+    ui::menu_item(label).selected(checked).on_click(act).into_el()
 }
 
 fn menu_heading(label: &str) -> El {
-    div().px(8.).pt(8.).pb(3.).text_xs().medium().text_color("text-faint").child(label.to_owned())
+    ui::menu_heading(label)
 }
 
 fn menu_separator() -> El {
-    div().h(1.).my(4.).bg("border")
+    ui::menu_separator()
 }
 
 export_plugin!(Files, worker: listing::Lister);

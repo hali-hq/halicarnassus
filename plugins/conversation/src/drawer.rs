@@ -182,17 +182,12 @@ pub fn docked(thread: &str, picked: &str, island: bool) -> El {
 
 /// Hanging from the header's button, in a narrow pane.
 pub fn floating(thread: &str, picked: &str) -> El {
-    overlay(OverlayAnchor::BelowRight)
+    ui::menu_frame(OverlayAnchor::BelowRight, action("drawer-close", thread))
         .id("drawer")
-        .on_click_outside(action("drawer-close", thread))
-        .mt(4.)
+        .p(0.)
         .w(FLOATING_W)
         .h(FLOATING_H)
-        .rounded(12.)
-        .bg("surface-raised")
-        .border_1()
-        .border_color("border-strong")
-        .shadow()
+        .overflow_hidden()
         .child(body(thread, picked))
 }
 

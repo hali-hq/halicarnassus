@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use hal_sdk::interests::{self, Interest, Topic};
 use hal_sdk::{
     mention::{self, MentionKind, SentMention, slug},
+    ui::{self, FilterMenu},
     *,
 };
 
@@ -116,14 +117,10 @@ struct Composer {
     known_files: HashSet<String>,
     /// Worktree menu and remembered New-worktree vs Main-checkout default.
     worktree: worktree::State,
-    /// What's typed in the open project menu's filter (see `project`).
-    project_query: String,
-    /// The highlighted row of that menu.
-    project_picked: usize,
-    /// What's typed in the open model menu's filter (see `model_menu`).
-    model_query: String,
-    /// The highlighted model in that menu.
-    model_picked: usize,
+    /// Open project menu filter state (see `project`).
+    project_menu: FilterMenu,
+    /// Open model menu filter state (see `model_menu`).
+    model_menu: FilterMenu,
     /// The id of the next `import-attachments` call (see [`Imports`]).
     next_import: u64,
     /// Setup threads start in the background and may first be opened on a later launch.
@@ -648,6 +645,18 @@ impl Plugin for Composer {
             self.tick_pending = true;
             host::set_timer(1000, "tick");
         }
+        if let Some((t, which)) = &self.menu
+            && t == &thread
+        {
+            match which {
+                Menu::Model => self.model_menu.take_focus(),
+                Menu::Project if is_fresh(&info) => self.project_menu.take_focus(),
+                Menu::Worktree if is_fresh(&info) && can_pick_worktree(&info) => {
+                    self.worktree.menu.take_focus();
+                }
+                _ => {}
+            }
+        }
         div()
             .w_full()
             .flex_row()
@@ -711,7 +720,7 @@ impl Plugin for Composer {
                     self.save_setup_drafts();
                 }
                 if self.menu.as_ref().is_some_and(|(t, _)| *t == id) {
-                    self.menu = None;
+                    self.close_menus();
                 }
                 session::save(SESSION_KEY, self);
             }
@@ -804,14 +813,20 @@ fn entry_thread(v: ViewEntry) -> Option<String> {
 // ---- Events ------------------------------------------------------------------------
 
 impl Composer {
+    /// Close any open toolbar or greeting menu and reset filter states.
+    pub(crate) fn close_menus(&mut self) {
+        self.menu = None;
+        self.model_menu.close();
+        self.project_menu.close();
+        self.worktree.menu.close();
+    }
+
     fn on_event(&mut self, event: UiEvent) {
         match event {
-            UiEvent::InputChanged(state) if state.id.starts_with("composer-project:") => {
-                self.project_filter(state.text);
-            }
-            UiEvent::InputChanged(state) if state.id.starts_with("composer-worktree:") => {
-                self.worktree_filter(state.text);
-            }
+            UiEvent::InputChanged(state)
+                if self.project_menu.on_input_changed(&state)
+                    || self.worktree.menu.on_input_changed(&state)
+                    || self.model_menu.on_input_changed(&state) => {}
             // A "new model" notification was clicked: show its provider's models.
             UiEvent::NotificationActivated(n) if n.key.starts_with(NEW_MODEL) => {
                 let id = n.key.strip_prefix(NEW_MODEL).unwrap_or_default();
@@ -821,22 +836,21 @@ impl Composer {
                 ]);
                 host::open_modal(SETTINGS, &props);
             }
-            UiEvent::InputChanged(state) if state.id.starts_with("composer-model:") => {
-                self.model_filter(state.text);
-            }
             UiEvent::InputKey((state, key)) if state.id.starts_with("composer-model:") => {
-                if let Some(thread) = state.id.strip_prefix("composer-model:") {
-                    self.model_key(thread, &key);
+                if let Some(thread) = state.id.strip_prefix("composer-model:").map(str::to_owned) {
+                    self.model_key(&state, &thread, &key);
                 }
             }
             UiEvent::InputKey((state, key)) if state.id.starts_with("composer-project:") => {
-                if let Some(thread) = state.id.strip_prefix("composer-project:") {
-                    self.project_key(thread, &key);
+                if let Some(thread) = state.id.strip_prefix("composer-project:").map(str::to_owned)
+                {
+                    self.project_key(&state, &thread, &key);
                 }
             }
             UiEvent::InputKey((state, key)) if state.id.starts_with("composer-worktree:") => {
-                if let Some(thread) = state.id.strip_prefix("composer-worktree:") {
-                    self.worktree_key(thread, &key);
+                if let Some(thread) = state.id.strip_prefix("composer-worktree:").map(str::to_owned)
+                {
+                    self.worktree_key(&state, &thread, &key);
                 }
             }
             UiEvent::InputChanged(state) => {
@@ -985,12 +999,6 @@ impl Composer {
                         self.insert_at_cursor(thread, &text);
                     }
                     host::focus_input(&input_id(thread));
-                } else if let Some(thread) = token.strip_prefix("model-focus:") {
-                    host::focus_input(&model_menu::filter_id(thread));
-                } else if let Some(thread) = token.strip_prefix("project-focus:") {
-                    host::focus_input(&project::filter_id(thread));
-                } else if let Some(thread) = token.strip_prefix("worktree-focus:") {
-                    host::focus_input(&worktree::filter_id(thread));
                 } else if let Some(thread) = token.strip_prefix("spans:") {
                     if let Some(st) = self.threads.get_mut(thread) {
                         st.span_retry_pending = false;
@@ -1087,9 +1095,12 @@ impl Composer {
                     _ => {}
                 }
                 let same = self.menu.as_ref().is_some_and(|(t, m)| t == thread && *m == menu);
-                self.menu = if same { None } else { Some((thread.to_owned(), menu)) };
+                self.close_menus();
+                if !same {
+                    self.menu = Some((thread.to_owned(), menu));
+                }
             }
-            "close-menu" => self.menu = None,
+            "close-menu" => self.close_menus(),
             "project" => self.project_clicked(arg),
             "worktree-pick" => self.worktree_clicked(arg),
             "model" => {
@@ -1104,7 +1115,7 @@ impl Composer {
             "effort" => {
                 if let Some((thread, _)) = &self.menu {
                     host::set_effort(thread, (!arg.is_empty()).then_some(arg));
-                    host::focus_input(&model_menu::filter_id(thread));
+                    self.model_menu.focus();
                 }
             }
             "mode" => {
@@ -1197,7 +1208,7 @@ impl Composer {
         let Some(c) = st.completion.as_mut() else {
             // Escape with a menu open (and no popup): close the menu.
             if key == "escape" {
-                self.menu = None;
+                self.close_menus();
             }
             return;
         };
@@ -2064,37 +2075,33 @@ impl Composer {
             })
             // Shrinks down to about "Opus…".
             .child(
-                menu_trigger(
-                    thread,
-                    Menu::Model,
-                    open,
-                    model_icon(info),
-                    if icons_only { String::new() } else { model_label },
-                    effort.map(|e| if icons_only { e } else { format!("· {e}") }),
-                    "text-muted",
-                    if open == Some(Menu::Model) { self.model_menu(thread, info) } else { div() },
-                )
-                .tooltip(match self.keys.label(Switch::Model) {
-                    Some(key) => format!("{model} ({key})"),
-                    None => model,
-                })
-                .when(icons_only, |d| d.flex_none())
-                .when(!icons_only, |d| d.min_w(84.)),
+                ui::menu_trigger(if icons_only { String::new() } else { model_label })
+                    .icon(model_icon(info))
+                    .suffix(
+                        effort
+                            .map(|e| if icons_only { e } else { format!("· {e}") })
+                            .unwrap_or_default(),
+                    )
+                    .on_click(format!("menu:model:{thread}"))
+                    .tooltip(match self.keys.label(Switch::Model) {
+                        Some(key) => format!("{model} ({key})"),
+                        None => model,
+                    })
+                    .menu_opt((open == Some(Menu::Model)).then(|| self.model_menu(info)))
+                    .into_el()
+                    .when(icons_only, |d| d.flex_none())
+                    .when(!icons_only, |d| d.min_w(84.)),
             )
             .child(
-                menu_trigger(
-                    thread,
-                    Menu::Mode,
-                    open,
-                    "shield",
-                    if tight { String::new() } else { (*mode_label).to_owned() },
-                    None,
-                    mode_color,
-                    mode_menu(info),
-                )
-                .when(tight, |d| d.tooltip(format!("Permissions: {mode_label}")))
-                // Short and worth reading whole (Full access is a warning).
-                .flex_none(),
+                ui::menu_trigger(if tight { String::new() } else { (*mode_label).to_owned() })
+                    .icon("shield")
+                    .color(mode_color)
+                    .on_click(format!("menu:mode:{thread}"))
+                    .menu_opt((open == Some(Menu::Mode)).then(|| mode_menu(info)))
+                    .into_el()
+                    .when(tight, |d| d.tooltip(format!("Permissions: {mode_label}")))
+                    // Short and worth reading whole (Full access is a warning).
+                    .flex_none(),
             )
             .child(div().flex_1().min_w(4.))
             .when_some(cache.as_ref().filter(|_| !compact || info.context.is_none()), |d, c| {
@@ -2221,97 +2228,18 @@ impl Composer {
 }
 
 fn mode_menu(info: &ThreadInfo) -> El {
-    menu_panel("mode-menu").children(MODES.iter().enumerate().map(|(i, (mode, label, desc))| {
-        menu_item((*label).to_owned(), (*desc).to_owned(), info.mode == *mode, action("mode", i))
-    }))
-}
-
-fn menu_panel(id: &str) -> El {
-    menu_frame(id).w(360.).max_h(420.).scroll_y()
-}
-
-/// A toolbar menu's card, above its button: no width or scrolling yet.
-fn menu_frame(id: &str) -> El {
-    overlay(OverlayAnchor::AboveLeft)
-        .on_click_outside("close-menu")
-        .id(id)
-        .mb(6.)
-        .flex_col()
-        .p(4.)
-        .rounded(12.)
-        .bg("surface-raised")
-        .border_1()
-        .border_color("border-strong")
-        .shadow()
-}
-
-fn menu_item(label: String, desc: String, selected: bool, act: String) -> El {
-    div()
-        .flex_row()
-        .items_start()
-        .gap(8.)
-        .px(8.)
-        .py(6.)
-        .rounded(8.)
-        .hover(|s| s.bg("surface-hover"))
-        .on_click(act)
-        .child(
-            div()
-                .w(16.)
-                .flex_none()
-                .pt(2.)
-                .when(selected, |d| d.child(icon("check").size(14.).text_color("accent"))),
-        )
-        .child(
-            div()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .child(text(label).text_sm().text_color("text"))
-                .child(text(desc).text_xs().text_color("text-faint")),
-        )
-}
-
-/// A toolbar button that opens `panel` (an overlay) above itself.
-#[allow(clippy::too_many_arguments)]
-fn menu_trigger(
-    thread: &str,
-    menu: Menu,
-    open: Option<Menu>,
-    icon_name: &str,
-    label: String,
-    // After the label, never truncated (the model chip's effort).
-    suffix: Option<String>,
-    color: &str,
-    panel: El,
-) -> El {
-    let is_open = open == Some(menu);
-    let which = match menu {
-        Menu::Model => "model",
-        Menu::Mode => "mode",
-        Menu::Context => "context",
-        Menu::Project => "project",
-        Menu::Worktree => "worktree",
-    };
-    div()
-        .flex_row()
-        .items_center()
-        .gap(6.)
-        .px(8.)
-        .py(4.)
-        .rounded(6.)
-        .text_xs()
-        .text_color(color)
-        .when(is_open, |d| d.bg("surface-hover"))
-        .hover(|s| s.bg("surface-hover"))
-        .min_w_0()
-        .on_click(format!("menu:{which}:{thread}"))
-        .child(icon(icon_name).size(14.).text_color(color).flex_none())
-        .when(!label.is_empty(), |d| d.child(text(label).nowrap().truncate().min_w_0()))
-        // Closer to the label than the gap: one name ("Opus 5.5 · High").
-        .when_some(suffix, |d, s| d.child(text(s).nowrap().flex_none().ml(-2.)))
-        .child(icon("chevron-down").size(12.).text_color("text-faint").flex_none())
-        .when(is_open, |d| d.child(panel))
+    ui::menu_frame(OverlayAnchor::AboveLeft, "close-menu")
+        .id("mode-menu")
+        .w(360.)
+        .max_h(420.)
+        .scroll_y()
+        .children(MODES.iter().enumerate().map(|(i, (mode, label, desc))| {
+            ui::menu_item(*label)
+                .icon("shield")
+                .description(*desc)
+                .selected(info.mode == *mode)
+                .on_click(action("mode", i))
+        }))
 }
 
 fn status_line(thread: &str, info: &ThreadInfo) -> El {
@@ -2794,19 +2722,11 @@ fn context_popover(usage: &ContextUsage, cache: Option<&CacheStatus>) -> El {
         None => format!("{} used · auto-compact off", percent(usage.total_tokens)),
     };
 
-    overlay(OverlayAnchor::AboveRight)
-        .on_click_outside("close-menu")
+    ui::menu_frame(OverlayAnchor::AboveRight, "close-menu")
         .id("context-popover")
-        .mb(6.)
         .w(300.)
-        .flex_col()
         .gap(8.)
         .p(12.)
-        .rounded(12.)
-        .bg("surface-raised")
-        .border_1()
-        .border_color("border-strong")
-        .shadow()
         .when_some(cache, |d, c| {
             d.child(
                 div()
@@ -2975,25 +2895,15 @@ fn settings_section(hl: Option<&str>) -> El {
         .unwrap_or_default();
     let group = |title: &str, act: &str, options: Vec<(String, String)>, current: &str| {
         let id = act.trim_start_matches("default-");
-        div().flex_col().gap(6.).child(settings_heading(title, hl == Some(id))).child(
-            div().flex_row().flex_wrap().gap(6.).children(options.into_iter().map(
+        div()
+            .flex_col()
+            .gap(6.)
+            .child(ui::section_heading_highlighted(title, hl == Some(id)))
+            .child(div().flex_row().flex_wrap().gap(6.).children(options.into_iter().map(
                 |(value, label)| {
-                    let on = value == current;
-                    div()
-                        .px(10.)
-                        .py(5.)
-                        .rounded(8.)
-                        .border_1()
-                        .text_sm()
-                        .border_color(if on { "accent" } else { "border" })
-                        .when(on, |d| d.bg("accent-soft").text_color("text"))
-                        .when(!on, |d| d.text_color("text-muted"))
-                        .hover(|d| d.bg("surface-hover").text_color("text"))
-                        .on_click(action(act, &value))
-                        .child(label)
+                    ui::chip(label).selected(value == current).on_click(action(act, &value))
                 },
-            )),
-        )
+            )))
     };
     div()
         .size_full()

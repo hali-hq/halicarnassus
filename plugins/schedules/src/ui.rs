@@ -781,18 +781,7 @@ fn chip(title: &str, act: String, on: bool) -> El {
 }
 
 fn toggle(title: &str, on: bool, act: &str) -> El {
-    div()
-        .flex_row()
-        .items_center()
-        .gap(6.)
-        .cursor_pointer()
-        .on_click(act.to_owned())
-        .child(icon(if on { "circle-check" } else { "circle" }).size(14.).text_color(if on {
-            "accent"
-        } else {
-            "text-faint"
-        }))
-        .child(text(title.to_owned()).text_sm())
+    hal_sdk::ui::toggle(title, on, act)
 }
 
 fn form(p: &Schedules, d: &Draft) -> El {

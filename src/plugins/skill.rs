@@ -395,6 +395,24 @@ Read these before writing code:
   `host::sliders` in `init`), `list()` (virtualized rows), `mount()` (another panel;
   `.h_auto()` makes it as tall as its content), `overlay()` (menus, popovers), buttons, and
   Tailwind-like styles. Theme tokens and icon names are listed at the top.
+- `{sdk}/src/ui.rs` (`hal_sdk::ui`): shared UI components for menus and common controls — prefer
+  these over hand-rolling overlays so styling, scrolling and keyboard handling stay consistent:
+  - **Filterable dropdowns (`ui::FilterMenu`):** owns `query`, `picked`, `moved`, focus-on-open,
+    `↑`/`↓`/`Enter`/`Escape`, and automatic `host::scroll_to_child` on open, navigation, filter
+    reset, and async `sync_items`. Call `open(id, initial)`, forward `InputChanged` to
+    `on_input_changed` and `InputKey` to `on_key` (`FilterAction`), and draw with
+    `view(anchor, close, placeholder)` (borderless filter input pinned above the scrolling list,
+    with optional `.width()`, `.max_height()`, `.extra_keys()`, `.header()`, `.footer()`,
+    `.empty()` and `.rows()`).
+  - **Plain menus:** `ui::menu_frame(anchor, close)` (10px rounded `surface-raised` card with
+    `on_click_outside`), `ui::menu_item(label)` (builder with `.icon()`, `.leading()`, `.detail()`,
+    `.hint()`, `.description()`, `.selected()` trailing accent check, `.highlighted()`, `.tooltip()`,
+    `.on_click()`, always `flex_none`), `ui::menu_heading(label)` / `ui::menu_heading_with_hint`,
+    and `ui::menu_separator()`.
+  - **Triggers & common controls:** `ui::menu_trigger(label)` (toolbar dropdown chip, or
+    `.bordered()` for a select field), `ui::toggle(label, on, action)` / `ui::switch(on, action)`,
+    `ui::section_heading(label)` / `ui::section_heading_highlighted`, `ui::chip(label)`,
+    `ui::badge(label)`, and `ui::empty_state(title)`.
 - Charts, timelines and edges between boxes: `vector(name, &scene)` (in `{sdk}/src/vector.rs`)
   draws a `VectorScene` of paths (lines, Béziers, arrowheads, dashes), rects and circles in
   theme colors, stretched to fill the node (give it a size). Scene units stretch, stroke

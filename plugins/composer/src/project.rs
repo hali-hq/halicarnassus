@@ -4,6 +4,8 @@
 //! on the greeting's project name (`project-menu`) opens it; typing filters,
 //! ↑/↓ and Enter pick, Escape closes.
 
+use hal_sdk::ui::{self, FilterAction};
+
 use super::*;
 
 /// What a folder picked for thread `t` comes back as: `project:<t>`.
@@ -13,9 +15,6 @@ const PICKED: &str = "project:";
 pub(crate) fn filter_id(thread: &str) -> String {
     format!("composer-project:{thread}")
 }
-
-/// The scrolling box holding the project rows (for `scroll_to_child`).
-const LIST_ID: &str = "project-menu-list";
 
 /// One row of the menu.
 #[derive(Clone, Copy, Debug)]
@@ -67,57 +66,39 @@ impl Composer {
             return;
         }
         let projects = host::projects();
-        self.project_query.clear();
-        self.project_picked = current(&projects, thread)
+        let initial = current(&projects, thread)
             .and_then(|c| {
                 rows(&projects, "")
                     .iter()
                     .position(|r| matches!(r, Row::Project(p) if p.path == c.path))
             })
             .unwrap_or(0);
+        self.close_menus();
+        self.project_menu.open(filter_id(thread), initial);
         self.menu = Some((thread.to_owned(), Menu::Project));
-        // The field outlives the menu: clear what was typed last time.
-        host::set_input_text(&filter_id(thread), "");
-        host::scroll_to_child(LIST_ID, u32::try_from(self.project_picked).unwrap_or(0));
-        host::set_timer(50, &format!("project-focus:{thread}"));
     }
 
     /// Close the menu; the keyboard goes back to the message.
     fn close_project_menu(&mut self, thread: &str) {
-        self.menu = None;
-        self.project_query.clear();
+        self.close_menus();
         host::focus_input(&input_id(thread));
     }
 
     /// A key in the menu's filter: ↑/↓ move, Enter picks, Escape closes.
-    pub(crate) fn project_key(&mut self, thread: &str, key: &str) {
+    pub(crate) fn project_key(&mut self, state: &InputState, thread: &str, key: &str) {
         let projects = host::projects();
-        let rows = rows(&projects, &self.project_query);
-        match key {
-            "up" => self.project_picked = self.project_picked.saturating_sub(1),
-            "down" => {
-                self.project_picked = (self.project_picked + 1).min(rows.len().saturating_sub(1))
-            }
-            "enter" => {
-                if let Some(row) = rows.get(self.project_picked).copied() {
+        let rows = rows(&projects, self.project_menu.query());
+        match self.project_menu.on_key(state, key, rows.len()) {
+            FilterAction::Submit(ix) => {
+                if let Some(row) = rows.get(ix).copied() {
                     self.pick_project(thread, row);
                 }
             }
-            "escape" => self.close_project_menu(thread),
-            _ => {}
-        }
-        if matches!(key, "up" | "down") {
-            host::scroll_to_child(LIST_ID, u32::try_from(self.project_picked).unwrap_or(0));
-        }
-    }
-
-    /// The filter's text changed: the best match is highlighted. (Not
-    /// when it's only cleared on opening: the current project stays lit.)
-    pub(crate) fn project_filter(&mut self, text: String) {
-        if text != self.project_query {
-            self.project_query = text;
-            self.project_picked = 0;
-            host::scroll_to_child(LIST_ID, 0);
+            FilterAction::Close => self.close_project_menu(thread),
+            FilterAction::Moved(_)
+            | FilterAction::SubmitEmpty
+            | FilterAction::Extra
+            | FilterAction::Ignored => {}
         }
     }
 
@@ -127,7 +108,7 @@ impl Composer {
         let Some((ix, thread)) = arg.split_once(':') else { return };
         let Ok(ix) = ix.parse::<usize>() else { return };
         let projects = host::projects();
-        if let Some(row) = rows(&projects, &self.project_query).get(ix).copied() {
+        if let Some(row) = rows(&projects, self.project_menu.query()).get(ix).copied() {
             self.pick_project(thread, row);
         }
     }
@@ -149,55 +130,31 @@ impl Composer {
     pub(crate) fn project_menu(&self, thread: &str) -> El {
         let projects = host::projects();
         let here = current(&projects, thread).map(|p| p.path.as_str());
-        let mut list = div().id(LIST_ID).flex_col().max_h(360.).scroll_y();
-        for (ix, row) in rows(&projects, &self.project_query).into_iter().enumerate() {
-            let picked = ix == self.project_picked;
-            let (glyph, label, detail, selected) = match row {
-                Row::Project(p) => {
-                    ("folder", p.name.clone(), tilde(&p.path), here == Some(p.path.as_str()))
-                }
-                Row::OpenFolder => ("folder-open", "Open folder…".to_owned(), String::new(), false),
-            };
-            list = list.child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(8.)
-                    .px(8.)
-                    .py(6.)
-                    .rounded(8.)
-                    .when(picked, |d| d.bg("surface-hover"))
-                    .hover(|s| s.bg("surface-hover"))
+        let picked = self.project_menu.picked();
+        let items =
+            rows(&projects, self.project_menu.query()).into_iter().enumerate().map(|(ix, row)| {
+                let (glyph, label, detail, selected) = match row {
+                    Row::Project(p) => {
+                        ("folder", p.name.clone(), tilde(&p.path), here == Some(p.path.as_str()))
+                    }
+                    Row::OpenFolder => {
+                        ("folder-open", "Open folder…".to_owned(), String::new(), false)
+                    }
+                };
+                ui::menu_item(label)
+                    .icon(glyph)
+                    .detail(detail)
+                    .selected(selected)
+                    .highlighted(ix == picked)
                     .on_click(format!("project:{ix}:{thread}"))
-                    .child(icon(glyph).size(14.).flex_none().text_color(if selected {
-                        "accent"
-                    } else {
-                        "text-faint"
-                    }))
-                    .child(text(label).text_sm().text_color("text").nowrap().flex_none())
-                    .child(
-                        text(detail)
-                            .text_xs()
-                            .text_color("text-faint")
-                            .truncate()
-                            .min_w_0()
-                            .flex_1(),
-                    )
-                    .when(selected, |d| {
-                        d.child(icon("check").size(14.).text_color("accent").flex_none())
-                    }),
-            );
-        }
-        menu_frame("project-menu")
-            .w(360.)
-            .child(
-                div().px(8.).py(6.).text_sm().child(
-                    text_input(filter_id(thread), "Find a project…")
-                        .max_lines(1)
-                        .intercept(&["up", "down", "enter", "escape"]),
-                ),
-            )
-            .child(list)
+            });
+
+        self.project_menu
+            .view_ref(OverlayAnchor::AboveLeft, "close-menu", "Find a project…")
+            .width(360.)
+            .max_height(360.)
+            .rows(items)
+            .into_el()
     }
 }
 

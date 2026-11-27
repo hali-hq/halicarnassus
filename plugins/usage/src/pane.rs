@@ -798,58 +798,27 @@ fn menu_entries(source: &Source, thread: Option<&str>, labels: &Labels) -> Vec<M
 
 /// The menu, its row `at` highlighted.
 fn thread_menu(entries: &[MenuEntry], at: usize) -> El {
-    let rows = entries.iter().enumerate().map(|(i, e)| {
-        menu_item(&e.label, &e.hint, e.checked, action("source", e.to.id()))
-            .when(i == at, |d| d.bg("surface-hover"))
-            .when_some(e.tip.clone(), El::tooltip)
+    let mut rows = entries.iter().enumerate().map(|(i, e)| {
+        let mut item = ui::menu_item(&e.label)
+            .hint(&e.hint)
+            .selected(e.checked)
+            .highlighted(i == at)
+            .on_click(action("source", e.to.id()));
+        if let Some(tip) = &e.tip {
+            item = item.tooltip(tip.clone());
+        }
+        item.into_el()
     });
-    let mut menu = overlay(OverlayAnchor::BelowLeft)
-        .on_click_outside(action("close-menu", ""))
-        .mt(4.)
+    let mut menu = ui::menu_frame(OverlayAnchor::BelowLeft, action("close-menu", ""))
         .w(320.)
         .max_h(420.)
-        .scroll_y()
-        .p(4.)
-        .rounded(8.)
-        .bg("surface-raised")
-        .border_1()
-        .border_color("border-strong")
-        .shadow()
-        .flex_col()
-        .text_sm();
-    let mut rows = rows.collect::<Vec<_>>().into_iter();
+        .scroll_y();
     // Follow (and stay), then a heading, then the threads.
     let fixed = entries.iter().take_while(|e| e.tip.is_none()).count();
     for row in rows.by_ref().take(fixed) {
         menu = menu.child(row);
     }
-    menu.child(
-        div().px(8.).pt(8.).pb(3.).text_xs().medium().text_color("text-faint").child("Threads"),
-    )
-    .children(rows)
-}
-
-/// A menu row: its label, a faint hint on the right, and a tick when it's
-/// what's shown.
-fn menu_item(label: &str, hint: &str, checked: bool, act: String) -> El {
-    div()
-        .flex_row()
-        .items_center()
-        .gap(8.)
-        .px(8.)
-        .py(5.)
-        .rounded(5.)
-        .text_color("text")
-        .hover(|s| s.bg("surface-hover"))
-        .on_click(act)
-        .child(
-            div()
-                .w(12.)
-                .flex_none()
-                .when(checked, |d| d.child(icon("check").size(12.).text_color("accent"))),
-        )
-        .child(div().flex_1().min_w_0().truncate().child(label.to_owned()))
-        .child(div().flex_none().text_xs().text_color("text-faint").child(hint.to_owned()))
+    menu.child(ui::menu_heading("Threads")).children(rows)
 }
 
 fn message(title: &str, detail: Option<&str>) -> El {

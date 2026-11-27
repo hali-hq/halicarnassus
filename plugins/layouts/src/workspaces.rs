@@ -1016,18 +1016,9 @@ impl Workspaces {
     /// a new one. ↑ ↓ and Enter, or a click; Escape closes it.
     fn mover_menu(&self, catalog: &[CatalogItem], projects: &[Project]) -> El {
         let picked = self.mover.map_or(0, |(_, p)| p);
-        let mut menu = overlay(OverlayAnchor::BelowLeft)
-            .on_click_outside("ws-close-mover")
+        let mut menu = ui::menu_frame(OverlayAnchor::BelowLeft, "ws-close-mover")
             .id("ws-mover-menu")
-            .mt(4.)
             .w(280.)
-            .p(4.)
-            .rounded(10.)
-            .bg("surface-raised")
-            .border_1()
-            .border_color("border-strong")
-            .shadow()
-            .flex_col()
             .child(
                 div().size(0.).overflow_hidden().opacity(0.).child(
                     text_input(MOVER_INPUT, "")
@@ -1035,40 +1026,22 @@ impl Workspaces {
                         .intercept(&["up", "down", "enter", "escape"]),
                 ),
             )
-            .child(
-                div()
-                    .px(10.)
-                    .pt(6.)
-                    .pb(4.)
-                    .text_xs()
-                    .text_color("text-muted")
-                    .child("Move pane to workspace"),
-            );
+            .child(ui::menu_heading("Move pane to workspace"));
         for (row, to) in self.mover_rows().into_iter().enumerate() {
             let label = match to {
                 Some(ix) => self.title(ix, catalog, projects),
                 None => "New workspace".to_owned(),
             };
             if to.is_none() {
-                menu = menu.child(div().h(1.).my(4.).bg("border"));
+                menu = menu.child(ui::menu_separator());
             }
-            menu = menu.child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(8.)
-                    .px(10.)
-                    .py(5.)
-                    .rounded(6.)
-                    .text_sm()
-                    .when(picked == row, |d| d.bg("surface-hover"))
-                    .hover(|s| s.bg("surface-hover"))
-                    .on_click(format!("ws-move-to:{row}"))
-                    .child(div().w(14.).flex_none().when(to.is_none(), |d| {
-                        d.child(icon("plus").size(12.).text_color("text-faint"))
-                    }))
-                    .child(div().flex_1().min_w_0().truncate().child(label)),
-            );
+            let mut item = ui::menu_item(label)
+                .highlighted(picked == row)
+                .on_click(format!("ws-move-to:{row}"));
+            if to.is_none() {
+                item = item.icon("plus");
+            }
+            menu = menu.child(item);
         }
         menu
     }
@@ -1076,20 +1049,12 @@ impl Workspaces {
     /// A tab's menu: its name, its project, closing it.
     fn menu(&self, ws: &Workspace, title: &str) -> El {
         let picked = self.menu.and_then(|(_, p)| p);
-        let mut menu = overlay(OverlayAnchor::BelowLeft)
-            .on_click_outside("ws-close-menu")
+        let mut menu = ui::menu_frame(OverlayAnchor::BelowLeft, "ws-close-menu")
             .id("ws-menu")
-            .mt(4.)
             .w(280.)
-            .p(4.)
-            .rounded(10.)
-            .bg("surface-raised")
-            .border_1()
-            .border_color("border-strong")
-            .shadow()
-            .flex_col()
             .child(
                 div()
+                    .flex_none()
                     .px(8.)
                     .py(6.)
                     .rounded(6.)
@@ -1101,7 +1066,7 @@ impl Workspaces {
                             .intercept(&["up", "down", "enter", "escape"]),
                     ),
             )
-            .child(div().px(10.).pt(8.).pb(2.).text_xs().text_color("text-muted").child("Project"));
+            .child(ui::menu_heading("Project"));
         for (row, item) in self.menu_rows().into_iter().enumerate() {
             let (label, selected, badge) = match &item {
                 MenuRow::Project(path, name, image, initials) => (
@@ -1112,29 +1077,18 @@ impl Workspaces {
                     }),
                 ),
                 MenuRow::Close => {
-                    menu = menu.child(div().h(1.).my(4.).bg("border"));
+                    menu = menu.child(ui::menu_separator());
                     ("Close workspace".to_owned(), false, None)
                 }
             };
-            menu =
-                menu.child(
-                    div()
-                        .flex_row()
-                        .items_center()
-                        .gap(8.)
-                        .px(10.)
-                        .py(5.)
-                        .rounded(6.)
-                        .text_sm()
-                        .when(picked == Some(row), |d| d.bg("surface-hover"))
-                        .hover(|s| s.bg("surface-hover"))
-                        .on_click(format!("ws-pick:{}:{row}", ws.id))
-                        .child(div().w(14.).flex_none().when(selected, |d| {
-                            d.child(icon("check").size(12.).text_color("accent"))
-                        }))
-                        .when_some(badge, |d, badge| d.child(badge))
-                        .child(div().flex_1().min_w_0().truncate().child(label)),
-                );
+            let mut entry = ui::menu_item(label)
+                .selected(selected)
+                .highlighted(picked == Some(row))
+                .on_click(format!("ws-pick:{}:{row}", ws.id));
+            if let Some(badge) = badge {
+                entry = entry.leading(badge);
+            }
+            menu = menu.child(entry);
         }
         menu
     }

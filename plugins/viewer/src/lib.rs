@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use hal_sdk::{
     interests::{self, Interest, Topic},
     panes::Panes,
+    ui::{self, FilterAction, FilterMenu},
     *,
 };
 
@@ -110,9 +111,8 @@ struct PaneUi {
     find_jump: bool,
     find_query: String,
     case_sensitive: bool,
-    /// Open language menu: (filter text, highlighted entry).
-    lang_menu: Option<(String, usize)>,
-    lang_focus: bool,
+    /// Filterable language menu state.
+    lang_menu: FilterMenu,
 }
 
 #[derive(Default)]
@@ -235,9 +235,6 @@ impl Plugin for Viewer {
             if find && std::mem::take(&mut pane.find_focus) {
                 host::focus_input(&input_id(FIND, &key));
             }
-            if pane.lang_menu.is_some() && std::mem::take(&mut pane.lang_focus) {
-                host::focus_input(&input_id(LANG, &key));
-            }
             (goto, find, pane.case_sensitive)
         };
         let found = handle.filter(|_| find).and_then(host::file_find_state);
@@ -254,6 +251,12 @@ impl Plugin for Viewer {
                 self.body(&path, handle, info.as_ref(), self.errors.get(&path).map(String::as_str))
             }
         };
+        let current_lang = handle.and_then(host::file_view_language);
+        let lang_menu = if text_file && !preview {
+            self.language_menu(view.id, current_lang.as_deref())
+        } else {
+            None
+        };
         div()
             .size_full()
             .flex_col()
@@ -262,8 +265,8 @@ impl Plugin for Viewer {
                 view.id,
                 &path,
                 info.as_ref(),
-                handle.and_then(host::file_view_language),
-                self.language_menu(view.id, &key),
+                current_lang,
+                lang_menu,
                 self.wrap,
                 available.then_some(preview),
             ))
@@ -326,7 +329,7 @@ impl Viewer {
                     if let Some(id) =
                         view.map(|v| v.id).or_else(|| self.panes.view_for_key(pane_key))
                     {
-                        self.language_key(id, &key);
+                        self.language_key(id, &state, &key);
                     }
                 } else if let Some(pane_key) = parse_key(&state.id, FIND)
                     && let Some(id) =
@@ -350,10 +353,8 @@ impl Viewer {
                     }
                 } else if let Some(pane_key) = parse_key(&state.id, LANG)
                     && let Some(pane) = self.panes.by_key_mut(pane_key)
-                    && let Some((filter, at)) = &mut pane.lang_menu
                 {
-                    filter.clone_from(&state.text);
-                    *at = 0;
+                    pane.lang_menu.on_input_changed(&state);
                 }
                 return;
             }
@@ -393,7 +394,7 @@ impl Viewer {
                 let pane = self.panes.get_or_default(id);
                 pane.source = !pane.source;
                 pane.goto_open = false;
-                pane.lang_menu = None;
+                pane.lang_menu.close();
                 if pane.find_open {
                     self.close_find(id);
                 }
@@ -422,25 +423,35 @@ impl Viewer {
                 }
             }
             ("language", Some(id), Some(_)) => {
+                if self.handle_of(id).and_then(host::file).is_some_and(|i| i.binary) {
+                    return;
+                }
                 let key = self.panes.key(id);
-                let pane = self.panes.get_or_default(id);
-                pane.source = true;
-                if pane.lang_menu.is_some() {
-                    pane.lang_menu = None;
+                let is_open = self.panes.get(id).is_some_and(|p| p.lang_menu.is_open());
+                if is_open {
+                    if let Some(pane) = self.panes.get_mut(id) {
+                        pane.lang_menu.close();
+                    }
                 } else {
-                    pane.lang_menu = Some((String::new(), 0));
-                    pane.lang_focus = true;
-                    host::set_input_text(&input_id(LANG, &key), "");
+                    let current = self.handle_of(id).and_then(host::file_view_language);
+                    let entries = self.language_entries("");
+                    let initial = current
+                        .as_deref()
+                        .and_then(|name| entries.iter().position(|e| e == name))
+                        .unwrap_or(0);
+                    let pane = self.panes.get_or_default(id);
+                    pane.source = true;
+                    pane.lang_menu.open(input_id(LANG, &key), initial);
                 }
             }
             ("close-language", Some(id), _) => {
                 if let Some(pane) = self.panes.get_mut(id) {
-                    pane.lang_menu = None;
+                    pane.lang_menu.close();
                 }
             }
             ("close-language", None, _) => {
                 for pane in self.panes.values_mut() {
-                    pane.lang_menu = None;
+                    pane.lang_menu.close();
                 }
             }
             ("toggle-wrap", _, _) => {
@@ -535,116 +546,94 @@ impl Viewer {
     }
 
     /// The language menu's entries for its filter: "Detect automatically"
-    /// and "Plain Text" first, then the languages.
+    /// and "Plain Text" first, then the languages (fuzzy-ranked when typing).
     fn language_entries(&mut self, filter: &str) -> Vec<String> {
         if self.languages.is_empty() {
             self.languages = host::languages();
         }
-        let filter = filter.trim().to_lowercase();
-        let wanted = |name: &str| filter.is_empty() || name.to_lowercase().contains(&filter);
-        [AUTO, PLAIN]
+        let all: Vec<String> = [AUTO, PLAIN]
             .into_iter()
             .map(str::to_owned)
             .chain(self.languages.iter().cloned())
-            .filter(|name| wanted(name))
-            .collect()
+            .collect();
+        let query = filter.trim();
+        if query.is_empty() {
+            return all;
+        }
+        let mut scored: Vec<(i32, String)> = all
+            .into_iter()
+            .filter_map(|name| util::fuzzy_score(query, &name).map(|s| (s, name)))
+            .collect();
+        scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        scored.into_iter().map(|(_, name)| name).collect()
     }
 
     /// View `id`'s language menu, if it's open there.
-    fn language_menu(&mut self, id: u64, key: &str) -> Option<El> {
-        let (filter, at) = self.panes.get(id)?.lang_menu.clone()?;
-        let entries = self.language_entries(&filter);
-        let mut list = div().id(format!("lang-list:{key}")).max_h(320.).scroll_y().flex_col();
-        for (ix, name) in entries.iter().enumerate() {
-            list = list.child(
-                div()
-                    .px(8.)
-                    .py(4.)
-                    .rounded(5.)
-                    .truncate()
-                    .text_color("text")
-                    .when(ix == at, |d| d.bg("surface-hover"))
-                    .hover(|s| s.bg("surface-hover"))
-                    .on_click(format!("set-language:{id}:{name}"))
-                    .child(name.clone()),
-            );
-        }
-        if entries.is_empty() {
-            list =
-                list.child(div().px(8.).py(4.).text_color("text-faint").child("No such language"));
-        }
+    fn language_menu(&mut self, id: u64, current: Option<&str>) -> Option<El> {
+        let query =
+            self.panes.get(id).filter(|p| p.lang_menu.is_open())?.lang_menu.query().to_owned();
+        let entries = self.language_entries(&query);
+        let pane = self.panes.get_mut(id)?;
+        let picked = pane.lang_menu.picked();
+        let items = entries.iter().enumerate().map(|(ix, name)| {
+            let selected = match current {
+                Some(active) => active == name,
+                None => name == PLAIN,
+            };
+            let glyph = if name == AUTO { "sparkle" } else { "code" };
+            ui::menu_item(name.clone())
+                .icon(glyph)
+                .selected(selected)
+                .highlighted(ix == picked)
+                .on_click(format!("set-language:{id}:{name}"))
+        });
         Some(
-            overlay(OverlayAnchor::BelowRight)
-                .on_click_outside(format!("close-language:{id}"))
-                .id(format!("lang-menu:{key}"))
-                .mt(4.)
-                .w(240.)
-                .p(4.)
-                .rounded(8.)
-                .bg("surface-raised")
-                .border_1()
-                .border_color("border-strong")
-                .shadow()
-                .flex_col()
-                .gap(4.)
-                .text_sm()
-                .child(
-                    div()
-                        .px(6.)
-                        .py(3.)
-                        .rounded(5.)
-                        .bg("app-bg")
-                        .border_1()
-                        .border_color("border")
-                        .child(
-                            text_input(input_id(LANG, key), "Filter languages")
-                                .max_lines(1)
-                                .intercept(&["up", "down", "enter", "escape"]),
-                        ),
-                )
-                .child(list),
+            pane.lang_menu
+                .view(OverlayAnchor::BelowRight, format!("close-language:{id}"), "Filter languages")
+                .width(240.)
+                .max_height(320.)
+                .empty("No such language")
+                .rows(items)
+                .into_el(),
         )
     }
 
     /// Up / down / Enter / Escape in the language menu's filter.
-    fn language_key(&mut self, id: u64, key: &str) {
-        let Some((filter, at)) = self.panes.get(id).and_then(|p| p.lang_menu.clone()) else {
+    fn language_key(&mut self, id: u64, state: &InputState, key: &str) {
+        let Some(query) = self
+            .panes
+            .get(id)
+            .filter(|p| p.lang_menu.is_open())
+            .map(|p| p.lang_menu.query().to_owned())
+        else {
             return;
         };
-        let entries = self.language_entries(&filter);
-        let last = entries.len().saturating_sub(1);
-        let at = match key {
-            "up" => at.saturating_sub(1),
-            "down" => (at + 1).min(last),
-            "enter" => {
-                if let Some(name) = entries.get(at) {
+        let entries = self.language_entries(&query);
+        let Some(pane) = self.panes.get_mut(id) else { return };
+        match pane.lang_menu.on_key(state, key, entries.len()) {
+            FilterAction::Submit(ix) => {
+                if let Some(name) = entries.get(ix) {
                     self.set_language(id, &name.clone());
                 }
-                return;
             }
-            "escape" => {
+            FilterAction::Close => {
                 if let Some(pane) = self.panes.get_mut(id) {
-                    pane.lang_menu = None;
+                    pane.lang_menu.close();
                 }
                 host::set_timer(REFOCUS_MS, &format!("{REFOCUS}{id}"));
-                return;
             }
-            _ => return,
-        };
-        let pane_key = self.panes.key(id);
-        if let Some(pane) = self.panes.get_mut(id)
-            && let Some((_, highlighted)) = &mut pane.lang_menu
-        {
-            *highlighted = at;
+            FilterAction::Moved(_)
+            | FilterAction::SubmitEmpty
+            | FilterAction::Extra
+            | FilterAction::Ignored => {}
         }
-        host::scroll_to_child(&format!("lang-list:{pane_key}"), u32::try_from(at).unwrap_or(0));
     }
 
     /// Highlight view `id`'s file as `name` (or guess, or plain), close the
     /// menu and give the keyboard back to the file.
     fn set_language(&mut self, id: u64, name: &str) {
         if let Some(pane) = self.panes.get_mut(id) {
-            pane.lang_menu = None;
+            pane.lang_menu.close();
         }
         if let Some(handle) = self.handle_of(id) {
             host::set_file_view_language(handle, (name != AUTO).then_some(name));
@@ -830,8 +819,7 @@ impl Viewer {
                 pane.find_jump = false;
                 pane.goto_focus = false;
                 pane.find_focus = false;
-                pane.lang_focus = false;
-                pane.lang_menu = None;
+                pane.lang_menu.close();
             }
         }
         let ours: BTreeSet<u64> = views.iter().filter(|v| v.plugin == ID).map(|v| v.id).collect();
@@ -955,20 +943,14 @@ fn header(
         })
         .when(text_file && preview != Some(true), |d| {
             d.child(
-                div()
-                    .flex_none()
-                    .flex_row()
-                    .items_center()
-                    .gap(2.)
-                    .px(5.)
-                    .py(1.)
-                    .rounded(4.)
-                    .hover(|s| s.bg("surface-hover").text_color("text"))
+                ui::menu_trigger(language.unwrap_or_else(|| "Plain text".into()))
+                    .compact()
+                    .color("text-faint")
                     .tooltip("Language")
                     .on_click(format!("language:{view}"))
-                    .child(language.unwrap_or_else(|| "Plain text".into()))
-                    .child(icon("chevron-down").size(10.))
-                    .when_some(menu, |d, menu| d.child(menu)),
+                    .menu_opt(menu)
+                    .into_el()
+                    .flex_none(),
             )
             .child(
                 div()
@@ -1041,16 +1023,11 @@ fn goto_bar(key: &str) -> El {
 }
 
 fn notice(message: &str, button_action: Option<(&str, &str)>) -> El {
-    div()
-        .flex_1()
-        .flex_col()
-        .items_center()
-        .gap(10.)
-        .pt(32.)
-        .px(16.)
-        .text_color("text-faint")
-        .child(sel_text(message.to_owned()).text_center())
-        .when_some(button_action, |d, (label, act)| d.child(button(label).on_click(act)))
+    let mut state = ui::empty_state(message).selectable();
+    if let Some((label, act)) = button_action {
+        state = state.action(button(label).on_click(act));
+    }
+    state.into_el()
 }
 
 /// The Find bar, under the header: the query, how many lines match and

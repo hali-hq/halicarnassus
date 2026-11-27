@@ -512,58 +512,28 @@ impl Themes {
             choices.iter().find(|c| c.0 == current).copied().unwrap_or(choices[0]);
         let open = self.open == Some(slot);
         let menu = || {
-            overlay(OverlayAnchor::BelowLeft)
-                .on_click_outside("font-close")
-                .mt(4.)
-                .w(200.)
-                .p(4.)
-                .rounded(8.)
-                .bg("surface-raised")
-                .border_1()
-                .border_color("border-strong")
-                .shadow()
-                .flex_col()
-                .children(choices.iter().map(|&(value, name, family)| {
-                    div()
-                        .flex_row()
-                        .items_center()
-                        .gap(8.)
-                        .px(8.)
-                        .py(5.)
-                        .rounded(5.)
-                        .text_sm()
-                        .text_color("text")
-                        .cursor_pointer()
-                        .hover(|s| s.bg("surface-hover"))
+            ui::menu_frame(OverlayAnchor::BelowLeft, "font-close").w(200.).children(
+                choices.iter().map(|&(value, name, family)| {
+                    ui::menu_item(name)
+                        .font_family(family)
+                        .selected(value == current)
                         .on_click(format!("font:{}:{value}", slot.name()))
-                        .child(div().grow(1.).font_family(family).child(name))
-                        .when(value == current, |d| {
-                            d.child(icon("check").size(12.).text_color("accent"))
-                        })
-                }))
+                }),
+            )
         };
-        let field = div()
-            .flex_row()
-            .items_center()
-            .gap(8.)
-            .w(200.)
-            .px(10.)
-            .py(4.)
-            .rounded(8.)
-            .bg("surface")
-            .border(1.)
-            .border_color(if open { "accent" } else { "border" })
-            .cursor_pointer()
-            .hover(|s| s.bg("surface-hover"))
+        let field = ui::menu_trigger(name)
+            .bordered()
+            .font_family(family)
             .on_click(format!("font-open:{}", slot.name()))
-            .child(div().grow(1.).text_sm().text_color("text").font_family(family).child(name))
-            .child(icon("chevron-down").size(12.).text_color("text-muted"));
+            .menu_opt(open.then(menu))
+            .into_el()
+            .w(200.);
         div()
             .flex_row()
             .items_center()
             .gap(10.)
             .child(div().w(150.).child(text(label.to_owned()).text_xs().text_color("text-muted")))
-            .child(div().child(field).when(open, |d| d.child(menu())))
+            .child(field)
             .child(Self::size_field(slot))
     }
 
