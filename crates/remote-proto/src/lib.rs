@@ -7,14 +7,45 @@
 //!
 //! # Transport
 //!
-//! - **One WebSocket per app**, at `ws://<mac>.<tailnet>.ts.net:<port>/v1/ws`.
-//!   The host listens on a local socket only and manages a `tailscale serve
-//!   --http` entry that forwards to it, so only the tailnet reaches it. Plain
-//!   `ws://` on purpose: the security is end to end, in the frames themselves
-//!   (below), and needs no certificates.
+//! - **One WebSocket per app**, at `ws://<address>/v1/ws`, by either of two
+//!   paths (see "Paths"). Plain `ws://` on purpose: the security is end to
+//!   end, in the frames themselves (below), and needs no certificates.
 //! - **Binary frames**, each a piece of a sealed message (see [`secure`]). A
 //!   message is one JSON [`ClientMessage`] up or [`ServerMessage`] down.
 //!   Requests carry an `id` the reply repeats; events have none.
+//!
+//! # Paths
+//!
+//! A Mac offers one or both; the [`PairingLink`] and every [`Welcome`] say
+//! which, and the app keeps them up to date.
+//!
+//! - **Tailscale:** `<mac>.<tailnet>.ts.net:<port>`. The host listens on a
+//!   private local socket and manages a `tailscale serve --http` entry that
+//!   forwards to it, so only the tailnet reaches it, and the host also checks
+//!   the Tailscale login is the Mac owner's. Works wherever the phone has
+//!   Tailscale on.
+//! - **Local network** (off until the user turns it on): the host listens on
+//!   the LAN and advertises itself with Bonjour (mDNS) as [`MDNS_SERVICE`],
+//!   with its [`Welcome::mac_id`] in the TXT record under [`MDNS_ID_KEY`]. The
+//!   app browses for that service, takes the instance whose id is its Mac's,
+//!   and connects to the resolved address if [`lan_addr_ok`] accepts it,
+//!   falling back to the last address it knew (from the link or a Welcome).
+//!   No Tailscale needed; works only on the same network.
+//!
+//! When both work, the app prefers the local network (no relay), and moves
+//! between them as the phone's network changes; when neither does, it shows
+//! the Mac as unreachable and keeps trying.
+//!
+//! The host accepts local-network connections only from private, unique-local
+//! or link-local addresses (never Tailscale's own `100.64/10` or
+//! `fd7a:115c:a1e0::/48`, which the Tailscale path covers with its login
+//! check), and never advertises one of Tailscale's addresses as its LAN one.
+//!
+//! On the local network anyone on it can reach the handshake, and mDNS
+//! answers can be forged. Neither gets anyone in: an impostor fails the
+//! handshake below (the app shows it as not its Mac and keeps looking), and
+//! the host's pre-handshake limits (size, time, connection count) apply to
+//! every listener. What the LAN path doesn't have is Tailscale's login check.
 //!
 //! # Security
 //!
@@ -105,6 +136,13 @@ pub const PROTOCOL: u32 = 2;
 
 /// The WebSocket's path on the host.
 pub const WS_PATH: &str = "/v1/ws";
+
+/// The Bonjour (mDNS / DNS-SD) service type a Mac advertises its
+/// local-network listener as. See "Paths".
+pub const MDNS_SERVICE: &str = "_halicarnassus._tcp";
+
+/// The TXT record key holding the advertising Mac's [`Welcome::mac_id`].
+pub const MDNS_ID_KEY: &str = "id";
 
 // ---------------------------------------------------------------------------
 // Envelopes
@@ -332,6 +370,17 @@ pub struct Welcome {
     pub host_version: String,
     /// What [`secure::Auth::Device`] takes from now on.
     pub device_id: String,
+    /// This Mac's id: 16 lowercase hex digits, random, made once and kept.
+    /// Not secret: it's how the app picks its Mac among Bonjour answers.
+    pub mac_id: String,
+    /// The Tailscale path's `<mac>.<tailnet>.ts.net:<port>`, when the Mac
+    /// offers it now. The app keeps the latest, so a Mac that gains or loses
+    /// Tailscale after pairing is still found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailnet: Option<String>,
+    /// The local-network listener's port, when the Mac offers that path now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_port: Option<u16>,
     /// Only when this connection paired: the token to keep and key later
     /// connections with. Never sent again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -346,6 +395,9 @@ impl std::fmt::Debug for Welcome {
             .field("host_name", &self.host_name)
             .field("host_version", &self.host_version)
             .field("device_id", &self.device_id)
+            .field("mac_id", &self.mac_id)
+            .field("tailnet", &self.tailnet)
+            .field("lan_port", &self.lan_port)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .finish()
     }
@@ -602,83 +654,152 @@ pub struct QuestionOption {
 // ---------------------------------------------------------------------------
 // Pairing
 
-/// What the pairing QR code holds: `HAL-PAIR-2 <host>:<port> <code>`. On
-/// purpose not a URL, so a phone's camera doesn't hand it to whichever app
-/// claims the scheme: only the Hali app's own scanner reads it (or a paste).
+/// What the pairing QR code holds, as one line of space-separated fields:
+///
+/// `HAL-PAIR-3 id=<mac id> code=<code> ts=<mac>.<tailnet>.ts.net:<port> lan=<ip>:<port>`
+///
+/// `ts` and `lan` are each there when the Mac offers that path (at least
+/// one is). On purpose not a URL, so a phone's camera doesn't hand it to
+/// whichever app claims the scheme: only the Hali app's own scanner reads it
+/// (or a paste).
 #[derive(Clone, PartialEq, Eq)]
 pub struct PairingLink {
-    /// `<mac>.<tailnet>.ts.net:<port>`: no scheme, no path.
-    pub host: String,
+    /// The Mac's [`Welcome::mac_id`].
+    pub mac_id: String,
     /// The one-time code: 128 random bits, as 32 lowercase hex digits.
     pub code: String,
+    /// The Tailscale path: `<mac>.<tailnet>.ts.net:<port>`.
+    pub tailnet: Option<String>,
+    /// The local-network path as the Mac saw it: `<ip>:<port>`, a private
+    /// address ([`lan_addr_ok`]). Bonjour finds it again if it changes.
+    pub lan: Option<String>,
 }
 
 impl std::fmt::Debug for PairingLink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PairingLink").field("host", &self.host).finish_non_exhaustive()
+        f.debug_struct("PairingLink")
+            .field("mac_id", &self.mac_id)
+            .field("tailnet", &self.tailnet)
+            .field("lan", &self.lan)
+            .finish_non_exhaustive()
     }
 }
 
-const PAIR_PREFIX: &str = "HAL-PAIR-2 ";
+const PAIR_PREFIX: &str = "HAL-PAIR-3 ";
 
-/// Which hosts [`PairingLink::parse`] accepts.
+/// Which addresses [`PairingLink::parse`] accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hosts {
-    /// `<name>.ts.net:<port>` only: what release builds take.
-    Tailnet,
-    /// Any `<name>:<port>` (`127.0.0.1`, the emulator's `10.0.2.2`): debug
-    /// builds only.
+    /// What release builds take: `ts` a `<name>.ts.net:<port>`, `lan` a
+    /// private address ([`lan_addr_ok`]).
+    Strict,
+    /// Also loopback and any `<name>:<port>` for `ts` (`127.0.0.1`, the
+    /// emulator's `10.0.2.2`): debug builds only.
     Any,
 }
 
 impl PairingLink {
-    /// The WebSocket address to connect to.
-    pub fn ws_url(&self) -> String {
-        ws_url(&self.host)
-    }
-
-    /// Read one, as scanned or pasted. `None`: not a pairing link, or not one
-    /// `hosts` allows. Strict on purpose: exactly three space-separated parts,
-    /// a lowercase host of letters, digits, `-` and `.` with a port, and a
-    /// code of 32 to 64 lowercase hex digits (exactly as the Mac keys the
-    /// handshake with it).
+    /// Read one, as scanned or pasted. `None`: not a pairing link, or one
+    /// `hosts` doesn't allow. Strict on purpose: the prefix, then `key=value`
+    /// fields separated by single spaces, each known key at most once, no
+    /// others; `id` 16 lowercase hex digits; `code` 32 to 64 (exactly as the
+    /// Mac keys the handshake with it); at least one of `ts` and `lan`.
     pub fn parse(text: &str, hosts: Hosts) -> Option<Self> {
         let rest = text.trim().strip_prefix(PAIR_PREFIX)?;
-        let (host, code) = rest.split_once(' ')?;
-        let (name, port) = host.rsplit_once(':')?;
-        let port_ok = !port.is_empty()
-            && port.len() <= 5
-            && port.bytes().all(|b| b.is_ascii_digit())
-            && port.parse::<u16>().is_ok_and(|p| p != 0);
-        let name_ok = !name.is_empty()
-            && name.len() <= 253
-            && !name.starts_with(['.', '-'])
-            && !name.ends_with(['.', '-'])
-            && !name.contains("..")
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
-        let tailnet_ok = match hosts {
-            Hosts::Tailnet => name.ends_with(".ts.net") && name.matches('.').count() >= 3,
-            Hosts::Any => true,
-        };
-        let code_ok = (32..=64).contains(&code.len())
-            && code.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        (port_ok && name_ok && tailnet_ok && code_ok)
-            .then(|| PairingLink { host: host.to_owned(), code: code.to_owned() })
+        let (mut mac_id, mut code, mut tailnet, mut lan) = (None, None, None, None);
+        for field in rest.split(' ') {
+            let (key, value) = field.split_once('=')?;
+            let slot = match key {
+                "id" => &mut mac_id,
+                "code" => &mut code,
+                "ts" => &mut tailnet,
+                "lan" => &mut lan,
+                _ => return None,
+            };
+            if slot.replace(value.to_owned()).is_some() {
+                return None;
+            }
+        }
+        let mac_id = mac_id.filter(|id| id.len() == 16 && lower_hex(id))?;
+        let code = code.filter(|c| (32..=64).contains(&c.len()) && lower_hex(c))?;
+        if tailnet.as_deref().is_some_and(|t| !tailnet_addr_ok(t, hosts)) {
+            return None;
+        }
+        let lan_ok = |l: &str| lan_addr_ok(l) || (hosts == Hosts::Any && loopback(l));
+        if lan.as_deref().is_some_and(|l| !lan_ok(l)) {
+            return None;
+        }
+        (tailnet.is_some() || lan.is_some()).then_some(PairingLink { mac_id, code, tailnet, lan })
     }
 }
 
 impl std::fmt::Display for PairingLink {
     /// The QR code's text. It holds the code: show it, never log it.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{PAIR_PREFIX}{} {}", self.host, self.code)
+        write!(f, "{PAIR_PREFIX}id={} code={}", self.mac_id, self.code)?;
+        if let Some(tailnet) = &self.tailnet {
+            write!(f, " ts={tailnet}")?;
+        }
+        if let Some(lan) = &self.lan {
+            write!(f, " lan={lan}")?;
+        }
+        Ok(())
     }
 }
 
-/// The WebSocket address for a host's `<name>:<port>`.
-pub fn ws_url(host: &str) -> String {
-    format!("ws://{host}{WS_PATH}")
+fn lower_hex(text: &str) -> bool {
+    text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `<name>:<port>`: a lowercase DNS name (letters, digits, `-`, `.`), and
+/// for [`Hosts::Strict`] one under `.ts.net`.
+fn tailnet_addr_ok(addr: &str, hosts: Hosts) -> bool {
+    let Some((name, port)) = addr.rsplit_once(':') else { return false };
+    let name_ok = !name.is_empty()
+        && name.len() <= 253
+        && !name.starts_with(['.', '-'])
+        && !name.ends_with(['.', '-'])
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+    let tailnet_ok = match hosts {
+        Hosts::Strict => name.ends_with(".ts.net") && name.matches('.').count() >= 3,
+        Hosts::Any => true,
+    };
+    port_ok(port) && name_ok && tailnet_ok
+}
+
+fn port_ok(port: &str) -> bool {
+    !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p != 0)
+}
+
+/// Whether an `<ip>:<port>` is somewhere the app may connect to for the
+/// local-network path: a private IPv4 address (`10/8`, `172.16/12`,
+/// `192.168/16`) or a unique-local IPv6 one (`fc00::/7`, written `[…]:port`),
+/// in canonical form. For a link's `lan` and for Bonjour answers alike: a
+/// forged answer can't point the app at the internet.
+pub fn lan_addr_ok(addr: &str) -> bool {
+    let Ok(socket) = addr.parse::<std::net::SocketAddr>() else { return false };
+    if socket.port() == 0 || socket.to_string() != addr {
+        return false;
+    }
+    match socket.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_private(),
+        std::net::IpAddr::V6(ip) => (ip.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+fn loopback(addr: &str) -> bool {
+    addr.parse::<std::net::SocketAddr>().is_ok_and(|s| s.ip().is_loopback() && s.port() != 0)
+}
+
+/// The WebSocket address for a `<host>:<port>` of either path.
+pub fn ws_url(addr: &str) -> String {
+    format!("ws://{addr}{WS_PATH}")
 }
 
 /// Cut `text` to at most [`TEXT_LIMIT`] bytes on a character boundary.

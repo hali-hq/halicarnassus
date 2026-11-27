@@ -5,6 +5,8 @@
 
 use std::{os::unix::net::UnixStream, path::PathBuf, time::Duration};
 
+use std::net::{SocketAddr, TcpStream};
+
 use futures::channel::mpsc::{TryRecvError, UnboundedReceiver, unbounded};
 use hal_remote_proto::{
     ClientMessage, Mode, PROTOCOL, ReplyResult, Request, Response, ServerMessage,
@@ -20,6 +22,7 @@ struct Fixture {
     shared: Arc<Shared>,
     server: Option<Server>,
     inbound: UnboundedReceiver<Inbound>,
+    tx: futures::channel::mpsc::UnboundedSender<Inbound>,
 }
 
 impl Fixture {
@@ -32,25 +35,38 @@ impl Fixture {
             devices: devices::Store::new(dir.join("devices.json")),
             login: Mutex::new(Some("me@example.com".into())),
             offer: Mutex::new(None),
+            paths: Mutex::new(Paths { mac_id: "0123456789abcdef".into(), ..Paths::default() }),
+            open: Arc::default(),
+            unauthenticated_tailnet: Arc::default(),
+            unauthenticated_lan: Arc::default(),
         });
         let (tx, inbound) = unbounded();
         let server =
-            Server::start(Listen::Unix(socket.clone()), check_login, shared.clone(), tx).unwrap();
-        Fixture { dir, socket, shared, server: Some(server), inbound }
+            Server::start(Listen::Unix(socket.clone()), check_login, shared.clone(), tx.clone())
+                .unwrap();
+        Fixture { dir, socket, shared, server: Some(server), inbound, tx }
     }
 
     fn ws(&self, path: &str, headers: &[(&str, &str)]) -> tungstenite::Result<Socket> {
         let stream = UnixStream::connect(&self.socket).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut request = format!("ws://localhost{path}").into_client_request().unwrap();
-        for (name, value) in headers {
-            let name = tungstenite::http::HeaderName::from_bytes(name.as_bytes()).unwrap();
-            request.headers_mut().insert(name, HeaderValue::from_str(value).unwrap());
-        }
-        tungstenite::client(request, stream).map(|(ws, _)| ws).map_err(|err| match err {
-            tungstenite::HandshakeError::Failure(err) => err,
-            tungstenite::HandshakeError::Interrupted(_) => tungstenite::Error::ConnectionClosed,
-        })
+        upgrade(Stream::Unix(stream), path, headers)
+    }
+
+    /// A local-network listener beside the Tailscale one, on loopback:
+    /// (it, its address). Asked for the login check, which it never does.
+    fn lan(&self) -> (Server, SocketAddr) {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        (
+            Server::start(Listen::Lan(addr), true, self.shared.clone(), self.tx.clone()).unwrap(),
+            addr,
+        )
+    }
+
+    fn ws_lan(&self, addr: SocketAddr, headers: &[(&str, &str)]) -> tungstenite::Result<Socket> {
+        let stream = TcpStream::connect(addr).map_err(tungstenite::Error::Io)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        upgrade(Stream::Tcp(stream), WS_PATH, headers)
     }
 
     fn code(&self) -> String {
@@ -81,7 +97,9 @@ impl Fixture {
     fn connected(&mut self) -> (u64, String, Mode, Outbox) {
         loop {
             match self.inbound() {
-                Inbound::Connected { conn, device, mode, out } => return (conn, device, mode, out),
+                Inbound::Connected { conn, device, mode, out, .. } => {
+                    return (conn, device, mode, out);
+                }
                 Inbound::Request { .. } | Inbound::PairRequest { .. } => {
                     panic!("expected a connection")
                 }
@@ -109,7 +127,51 @@ impl Drop for Fixture {
     }
 }
 
-type Socket = WebSocket<UnixStream>;
+type Socket = WebSocket<Stream>;
+
+/// What a test client connects by: the Tailscale path's socket, or TCP.
+#[derive(Debug)]
+enum Stream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Stream::Unix(s) => s.read(buf),
+            Stream::Tcp(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Stream::Unix(s) => s.write(buf),
+            Stream::Tcp(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Stream::Unix(s) => s.flush(),
+            Stream::Tcp(s) => s.flush(),
+        }
+    }
+}
+
+/// The WebSocket upgrade, with `headers`.
+fn upgrade(stream: Stream, path: &str, headers: &[(&str, &str)]) -> tungstenite::Result<Socket> {
+    let mut request = format!("ws://localhost{path}").into_client_request().unwrap();
+    for (name, value) in headers {
+        let name = tungstenite::http::HeaderName::from_bytes(name.as_bytes()).unwrap();
+        request.headers_mut().insert(name, HeaderValue::from_str(value).unwrap());
+    }
+    tungstenite::client(request, stream).map(|(ws, _)| ws).map_err(|err| match err {
+        tungstenite::HandshakeError::Failure(err) => err,
+        tungstenite::HandshakeError::Interrupted(_) => tungstenite::Error::ConnectionClosed,
+    })
+}
 
 /// A client past the Noise handshake.
 struct Client {
@@ -532,4 +594,115 @@ fn stopping_leaves_a_newer_servers_socket_alone() {
     old.stop();
     assert!(fixture.socket.exists());
     drop(newer);
+}
+
+#[test]
+fn the_local_network_listener_pairs_without_tailscales_headers() {
+    let mut fixture = Fixture::new("lan", true);
+    // The Tailscale path refuses a connection without its login header...
+    assert!(fixture.ws(WS_PATH, &[]).is_err());
+    // ...the local-network one has none to check, but still no web pages.
+    let (lan, addr) = fixture.lan();
+    let status = |err: tungstenite::Error| match err {
+        tungstenite::Error::Http(response) => response.status().as_u16(),
+        other => panic!("expected an HTTP refusal, got {other}"),
+    };
+    assert_eq!(status(fixture.ws_lan(addr, &[("Origin", "null")]).unwrap_err()), 403);
+    *fixture.shared.paths.lock().unwrap() = Paths {
+        mac_id: "0123456789abcdef".into(),
+        tailnet: Some("mac.tail1.ts.net:47443".into()),
+        lan_port: Some(addr.port()),
+    };
+    let code = fixture.code();
+    let mut client = opened(open(fixture.ws_lan(addr, &[]).unwrap(), Auth::Pair, &code));
+    client.hello(Some("Pixel"));
+    let (_, _, answer) = fixture.pair_request();
+    answer.send(true).unwrap();
+    let Response::Welcome(welcome) = client.reply(1).unwrap() else { panic!("not welcomed") };
+    assert!(welcome.token.is_some());
+    // The Welcome says how to reach this Mac from now on.
+    assert_eq!(welcome.mac_id, "0123456789abcdef");
+    assert_eq!(welcome.tailnet.as_deref(), Some("mac.tail1.ts.net:47443"));
+    assert_eq!(welcome.lan_port, Some(addr.port()));
+    lan.stop();
+}
+
+#[test]
+fn strangers_on_the_local_network_cant_lock_out_tailscale() {
+    let fixture = Fixture::new("lan-limits", false);
+    let (lan, addr) = fixture.lan();
+    // Quiet connections on the local network use up its places...
+    let quiet: Vec<_> =
+        (0..MAX_UNAUTHENTICATED).map(|_| fixture.ws_lan(addr, &[]).unwrap()).collect();
+    assert!(fixture.ws_lan(addr, &[]).is_err());
+    // ...but not the Tailscale path's.
+    let tailnet: Vec<_> =
+        (0..MAX_UNAUTHENTICATED).map(|_| fixture.ws(WS_PATH, &[]).unwrap()).collect();
+    assert!(fixture.ws(WS_PATH, &[]).is_err(), "each path has its own places");
+    // The total is the Mac's, whichever path they come by.
+    assert_eq!(fixture.shared.open.load(Ordering::SeqCst), 2 * MAX_UNAUTHENTICATED);
+    drop((quiet, tailnet));
+    lan.stop();
+}
+
+#[test]
+fn only_private_network_peers_use_the_local_network() {
+    let ok = |ip: &str, loopback: bool| lan_peer_ok(ip.parse().unwrap(), loopback);
+    for ip in ["192.168.1.5", "10.1.2.3", "172.20.0.9", "fd12::5", "fe80::1", "::ffff:192.168.1.5"]
+    {
+        assert!(ok(ip, false), "{ip}");
+    }
+    let outside = [
+        // Tailscale (its CGNAT range and its unique-local one), the
+        // internet, the IPv4-mapped form of a public address.
+        "100.101.102.103",
+        "fd7a:115c:a1e0::1",
+        "203.0.113.9",
+        "2001:db8::1",
+        "::ffff:203.0.113.9",
+    ];
+    for ip in outside {
+        assert!(!ok(ip, false), "{ip}");
+    }
+    // Loopback only when the listener is on loopback.
+    assert!(!ok("127.0.0.1", false) && !ok("::1", false));
+    assert!(ok("127.0.0.1", true) && ok("::ffff:127.0.0.1", true));
+}
+
+#[test]
+fn a_stopped_local_network_listener_lets_go_of_its_port() {
+    let fixture = Fixture::new("lan-stop", false);
+    let (lan, addr) = fixture.lan();
+    assert!(fixture.ws_lan(addr, &[]).is_ok());
+    // Joined: the port is free once `stop` returns, so it starts again on
+    // the same port at once (off and on), no waiting. (Not "nothing answers
+    // there": a test running alongside may take the port meanwhile.)
+    lan.stop();
+    let (tx, _rx) = unbounded();
+    let again = Server::start(Listen::Lan(addr), false, fixture.shared.clone(), tx)
+        .expect("the port is free right after stop");
+    assert!(fixture.ws_lan(addr, &[]).is_ok());
+    again.stop();
+}
+
+#[test]
+fn stopping_returns_even_with_the_wake_pipe_held_open_elsewhere() {
+    use std::os::fd::AsRawFd as _;
+    let fixture = Fixture::new("held", false);
+    let (lan, _) = fixture.lan();
+    // As a process spawned at the wrong moment would: another copy of the
+    // write end, so closing ours alone wouldn't hang the pipe up.
+    let fd = lan.wake.as_ref().unwrap().as_raw_fd();
+    // SAFETY: duplicates a descriptor we own; the copy is closed below.
+    let copy = unsafe { libc::dup(fd) };
+    assert!(copy >= 0);
+    let (done_tx, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        lan.stop();
+        let _ = done_tx.send(());
+    });
+    let stopped = done.recv_timeout(Duration::from_secs(5)).is_ok();
+    // SAFETY: the copy made above, closed once.
+    unsafe { libc::close(copy) };
+    assert!(stopped, "stop hung on a wake pipe held open elsewhere");
 }

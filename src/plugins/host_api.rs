@@ -1922,13 +1922,19 @@ impl Host for HostState {
             if self.is_builtin() { info.pairing } else { crate::remote::redact(info.pairing) };
         h::RemoteInfo {
             enabled: info.enabled,
-            listening: info.listening,
             error: info.error,
-            dns_name: info.dns_name,
-            address: info.address,
-            served: info.served,
-            busy: info.busy,
-            tailscale_note: info.tailscale_note,
+            tailscale: h::RemoteTailscale {
+                ready: info.tailscale.ready,
+                address: info.tailscale.address,
+                busy: info.tailscale.busy,
+                note: info.tailscale.note,
+            },
+            lan: h::RemoteLan {
+                on: info.lan.on,
+                ready: info.lan.ready,
+                address: info.lan.address,
+                error: info.lan.error,
+            },
             pairing: match pairing {
                 PairingInfo::None => h::RemotePairingState::None,
                 PairingInfo::Offered(offer) => h::RemotePairingState::Offered(h::RemotePairing {
@@ -1962,6 +1968,7 @@ impl Host for HostState {
         // call, in Settings, never `hal` input's.
         self.builtin_only(match &action {
             A::Enable(_) => "turn remote access on or off",
+            A::EnableLan(_) => "let phones on the local network connect",
             A::Pair => "pair phones",
             A::CancelPairing => "take back pairing codes",
             A::AnswerPairing(_) => "allow phones to pair",
@@ -1971,6 +1978,7 @@ impl Host for HostState {
         })?;
         let effect = match action {
             A::Enable(on) => Action::Enable(on),
+            A::EnableLan(on) => Action::EnableLan(on),
             A::Pair => {
                 remote::pair(self.app())?;
                 Action::CodeChanged { offered: true }

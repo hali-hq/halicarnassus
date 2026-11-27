@@ -14,6 +14,8 @@
 use hal_sdk::host::{
     RemoteAction, RemoteDevice, RemoteInfo, RemotePairingAnswer, RemotePairingState,
 };
+#[cfg(test)]
+use hal_sdk::host::{RemoteLan, RemoteTailscale};
 use hal_sdk::interests::{Interest, Topic};
 use hal_sdk::*;
 
@@ -22,7 +24,7 @@ const SETTINGS: &str = "settings";
 /// The QR code's scene.
 const QR: &str = "pairing-qr";
 /// The keys the section takes while it has the keyboard.
-const KEYS: [&str; 7] = ["space", "p", "up", "down", "backspace", "a", "d"];
+const KEYS: [&str; 8] = ["space", "l", "p", "up", "down", "backspace", "a", "d"];
 
 /// Where pairing stands comes from the host (`remote-info.pairing`): this
 /// keeps only what's the view's own.
@@ -48,7 +50,7 @@ fn asking(info: &RemoteInfo) -> Option<String> {
 /// Whether a new code can go on offer, as the Pair button can.
 fn can_pair(info: &RemoteInfo) -> bool {
     info.enabled
-        && info.listening
+        && (info.tailscale.ready || info.lan.address.is_some())
         && matches!(info.pairing, RemotePairingState::None | RemotePairingState::Used)
 }
 
@@ -82,37 +84,43 @@ fn qr_scene(rows: &[String]) -> VectorScene {
 }
 
 /// What to say about how phones reach the Mac: (line, color token).
-fn status_lines(info: &RemoteInfo) -> Vec<(String, &'static str)> {
+/// The Tailscale path's lines: (line, color token).
+fn tailscale_lines(info: &RemoteInfo) -> Vec<(String, &'static str)> {
+    let ts = &info.tailscale;
     let mut lines = Vec::new();
-    if !info.enabled {
+    match &ts.address {
+        Some(address) if ts.ready => {
+            lines.push((format!("Phones on your tailnet reach it at {address}"), "text"));
+        }
+        _ if ts.busy => lines.push(("Setting up tailscale serve…".into(), "text-muted")),
+        _ => match &ts.note {
+            Some(why) => lines.push((format!("Unavailable: {why}"), "text-muted")),
+            None => lines.push(("Starting…".into(), "text-muted")),
+        },
+    }
+    lines
+}
+
+/// The local-network path's lines: (line, color token).
+fn lan_lines(info: &RemoteInfo) -> Vec<(String, &'static str)> {
+    let lan = &info.lan;
+    let mut lines = Vec::new();
+    if !lan.on {
         return lines;
     }
-    if let Some(err) = &info.error {
-        lines.push((err.clone(), "danger"));
-    }
-    if let Some(note) = &info.tailscale_note {
-        lines.push((note.clone(), "warning"));
-    }
-    if info.busy {
-        lines.push(("Setting up tailscale serve…".into(), "text-muted"));
-    } else if !info.listening && info.error.is_none() {
-        lines.push(("Starting…".into(), "text-muted"));
-    }
-    match (&info.address, info.served) {
-        (Some(address), true) => {
-            lines.push((format!("Phones on your tailnet reach it at {address}"), "text"));
-            lines.push((
-                "Inside your tailnet only, and every message is encrypted end to end \
-                 between the phone and this Mac."
-                    .into(),
-                "text-faint",
-            ));
+    match (&lan.address, &lan.error) {
+        (_, Some(err)) => lines.push((err.clone(), "warning")),
+        (Some(address), None) if lan.ready => {
+            lines.push((format!("Phones on this network reach it at {address}"), "text"));
         }
-        (Some(_), false) if !info.busy => {
-            lines.push(("tailscale serve isn't passing connections on yet.".into(), "warning"))
-        }
-        _ => {}
+        _ => lines.push(("Starting…".into(), "text-muted")),
     }
+    lines.push((
+        "Anyone on this network can reach the pairing handshake, but can't get in without \
+         pairing. The first time, macOS may ask whether to accept incoming connections."
+            .into(),
+        "text-faint",
+    ));
     lines
 }
 
@@ -140,6 +148,17 @@ impl Mobile {
         }
     }
 
+    /// The local-network toggle, only shown (and only changed) while remote
+    /// access is on.
+    fn toggle_lan(&mut self) {
+        let info = host::remote_status();
+        if !info.enabled {
+            self.error = Some("Turn “Let phones connect” on first.".into());
+            return;
+        }
+        self.act(&RemoteAction::EnableLan(!info.lan.on));
+    }
+
     fn toggle(&mut self) {
         let on = !host::remote_status().enabled;
         self.act(&RemoteAction::Enable(on));
@@ -164,18 +183,43 @@ impl Mobile {
         let intro = text(
             "Reach this Mac's projects and threads from the Halicarnassus app on your phone: \
              read and start threads, answer prompts, get notified when they finish. Over \
-             Tailscale only: install it on the phone and sign in as you do on this Mac.",
+             Tailscale (signed in on the phone as on this Mac) from anywhere, or on this \
+             local network without it.",
         )
         .text_sm()
         .text_color("text-muted");
         let switch = ui::toggle("Let phones connect", info.enabled, "toggle");
-        let status = div().flex_col().gap(4.).children(
-            status_lines(&info)
-                .into_iter()
-                .map(|(line, color)| text(line).text_sm().text_color(color)),
-        );
-        let retry = (info.enabled && !info.busy && (info.error.is_some() || !info.served))
-            .then(|| button("Set up tailscale serve again").on_click("setup"));
+        let lines = |lines: Vec<(String, &'static str)>| {
+            div().flex_col().gap(4.).children(
+                lines.into_iter().map(|(line, color)| text(line).text_sm().text_color(color)),
+            )
+        };
+        let paths = info.enabled.then(|| {
+            let ts = &info.tailscale;
+            // Only where Tailscale runs (its address is known) but `serve`
+            // isn't passing connections on: retrying does nothing otherwise.
+            let retry = (!ts.busy && !ts.ready && ts.address.is_some())
+                .then(|| button("Set up tailscale serve again").on_click("setup"));
+            div()
+                .flex_col()
+                .gap(10.)
+                .child(
+                    div()
+                        .flex_col()
+                        .gap(4.)
+                        .child(text("Over Tailscale").text_sm().semibold())
+                        .child(lines(tailscale_lines(&info)))
+                        .when_some(retry, |d, b| d.child(div().flex_row().child(b))),
+                )
+                .child(
+                    div()
+                        .flex_col()
+                        .gap(4.)
+                        .child(ui::toggle("Also on this local network", info.lan.on, "toggle-lan"))
+                        .child(lines(lan_lines(&info))),
+                )
+        });
+        let error = info.error.clone().filter(|_| info.enabled);
         // A phone that scanned it, asking: the digits must match the phone's.
         let request = match &info.pairing {
             RemotePairingState::Asking(request) => request.as_ref(),
@@ -276,8 +320,8 @@ impl Mobile {
             .child(settings_heading("Remote access", highlighted.as_deref() == Some("remote")))
             .child(intro)
             .child(switch)
-            .child(status)
-            .when_some(retry, |d, b| d.child(div().flex_row().child(b)))
+            .when_some(paths, |d, p| d.child(p))
+            .when_some(error, |d, e| d.child(text(e).text_sm().text_color("danger")))
             .when(matches!(info.pairing, RemotePairingState::Used), |d| {
                 d.child(
                     text("That QR code was used. Pair a phone again for a new one.")
@@ -292,8 +336,8 @@ impl Mobile {
             .child(devices)
             .child(
                 text(
-                    "Keys: Space turns it on or off · P pairs a phone · A or D allows or denies \
-                     one asking · ↑ ↓ pick a phone · ⌫ forgets it",
+                    "Keys: Space turns it on or off · L the local network · P pairs a phone · A \
+                     or D allows or denies one asking · ↑ ↓ pick a phone · ⌫ forgets it",
                 )
                 .text_xs()
                 .text_color("text-faint"),
@@ -309,6 +353,7 @@ impl Plugin for Mobile {
             .setting("devices", "Paired phones", "mobile phone pair qr devices revoke forget")
             .command("toggle", "Turn Mobile Access On or Off", None)
             .command("pair", "Pair a Phone…", None)
+            .command("toggle-lan", "Turn Mobile Access on the Local Network On or Off", None)
             .build()
     }
 
@@ -335,6 +380,11 @@ impl Plugin for Mobile {
                 open_settings(Some(&format!("hal.remote/{SETTINGS}")));
             }
             UiEvent::Action(a) if a == "toggle" => self.toggle(),
+            UiEvent::Action(a) if a == "toggle-lan" => self.toggle_lan(),
+            UiEvent::Command(c) if c == "toggle-lan" => {
+                self.toggle_lan();
+                open_settings(Some(&format!("hal.remote/{SETTINGS}")));
+            }
             UiEvent::Action(a) if a == "pair" => self.act(&RemoteAction::Pair),
             // The code stops working with the card, not 10 minutes later.
             UiEvent::Action(a) if a == "cancel-pair" => self.act(&RemoteAction::CancelPairing),
@@ -354,6 +404,7 @@ impl Plugin for Mobile {
                 match key.as_str() {
                     "a" | "d" => self.answer(key == "a"),
                     "space" => self.toggle(),
+                    "l" => self.toggle_lan(),
                     // As the button: not behind a card already up.
                     "p" if can_pair(&host::remote_status()) => self.act(&RemoteAction::Pair),
                     "down" if count > 0 => {
@@ -385,33 +436,68 @@ mod tests {
     fn info() -> RemoteInfo {
         RemoteInfo {
             enabled: true,
-            listening: true,
             error: None,
-            dns_name: Some("mac.tail1.ts.net".into()),
-            address: Some("http://mac.tail1.ts.net:47443".into()),
-            served: true,
-            busy: false,
-            tailscale_note: None,
+            tailscale: RemoteTailscale {
+                ready: true,
+                address: Some("mac.tail1.ts.net:47443".into()),
+                busy: false,
+                note: None,
+            },
+            lan: RemoteLan {
+                on: true,
+                ready: true,
+                address: Some("192.168.1.20:47442".into()),
+                error: None,
+            },
             pairing: RemotePairingState::None,
             devices: Vec::new(),
         }
     }
 
     #[test]
-    fn says_where_phones_reach_it() {
-        let lines = status_lines(&info());
-        assert!(lines[0].0.ends_with("http://mac.tail1.ts.net:47443"));
-        assert!(lines[1].0.contains("end to end"));
-        assert!(status_lines(&RemoteInfo { enabled: false, ..info() }).is_empty());
-        let unserved = RemoteInfo { served: false, ..info() };
-        assert!(status_lines(&unserved)[0].0.contains("isn't passing"));
-        let broken = RemoteInfo {
-            error: Some("no".into()),
-            tailscale_note: Some("stopped".into()),
-            ..info()
+    fn says_how_each_path_reaches_the_mac() {
+        let info = info();
+        assert!(tailscale_lines(&info)[0].0.ends_with("mac.tail1.ts.net:47443"));
+        let lan = lan_lines(&info);
+        assert!(lan[0].0.ends_with("192.168.1.20:47442"));
+        assert!(lan[1].0.contains("can't get in without pairing"));
+        // Tailscale missing: unavailable, saying why, and pairing still works
+        // over the local network.
+        let missing = RemoteInfo {
+            tailscale: RemoteTailscale {
+                ready: false,
+                address: None,
+                busy: false,
+                note: Some("Tailscale isn't installed".into()),
+            },
+            ..info.clone()
         };
-        let lines = status_lines(&broken);
-        assert_eq!((lines[0].1, lines[1].1), ("danger", "warning"));
+        assert_eq!(tailscale_lines(&missing)[0].0, "Unavailable: Tailscale isn't installed");
+        assert!(can_pair(&missing));
+        // Starting, with nothing to say yet: not "unavailable".
+        let starting = RemoteInfo {
+            tailscale: RemoteTailscale { note: None, ..missing.tailscale.clone() },
+            ..missing.clone()
+        };
+        assert_eq!(tailscale_lines(&starting)[0].0, "Starting…");
+        // Pairing over the local network needs its address, listening or not.
+        let no_lan_address = RemoteInfo {
+            lan: RemoteLan { address: None, ..missing.lan.clone() },
+            ..missing.clone()
+        };
+        assert!(!can_pair(&no_lan_address));
+        // Neither path: no pairing.
+        let neither = RemoteInfo {
+            lan: RemoteLan { on: false, ready: false, address: None, error: None },
+            ..missing
+        };
+        assert!(lan_lines(&neither).is_empty());
+        assert!(!can_pair(&neither));
+        let no_address = RemoteInfo {
+            lan: RemoteLan { error: Some("no private address".into()), ..info.lan.clone() },
+            ..info
+        };
+        assert_eq!(lan_lines(&no_address)[0], ("no private address".into(), "warning"));
     }
 
     #[test]

@@ -19,7 +19,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -51,7 +51,9 @@ const PAIR_POLL: Duration = Duration::from_millis(250);
 /// The largest frame taken once the channel is up (a sealed piece of a
 /// message: Noise's limit, with room for the WebSocket's own framing).
 const MAX_FRAME: usize = 70 * 1024;
-/// Connections at once, and of those still in their handshake.
+/// Connections at once (all paths), and of those still in their
+/// handshake, per path: strangers on the local network can't use up the
+/// places a phone coming over Tailscale needs.
 const MAX_CONNECTIONS: usize = 16;
 const MAX_UNAUTHENTICATED: usize = 4;
 /// Messages queued for a connection before it counts as fallen behind and
@@ -78,6 +80,31 @@ pub struct Shared {
     /// The pairing code on offer, as Settings shows it (it holds the code:
     /// never logged).
     pub offer: Mutex<Option<super::Offer>>,
+    /// What a Welcome says about this Mac and how to reach it.
+    pub paths: Mutex<Paths>,
+    /// Connections open on every listener (a limit for the Mac), and of
+    /// those still in their handshake, per path.
+    pub open: Arc<AtomicUsize>,
+    pub unauthenticated_tailnet: Arc<AtomicUsize>,
+    pub unauthenticated_lan: Arc<AtomicUsize>,
+}
+
+/// This Mac's id and the paths it offers now (`Welcome::mac_id`,
+/// `tailnet`, `lan_port`), kept up to date by the main thread.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Paths {
+    pub mac_id: String,
+    pub tailnet: Option<String>,
+    pub lan_port: Option<u16>,
+}
+
+/// Which path a connection came by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Via {
+    /// `tailscale serve` (or the test listener standing in for it).
+    Tailnet,
+    /// The local network.
+    Lan,
 }
 
 /// From a connection to the main thread.
@@ -85,6 +112,7 @@ pub enum Inbound {
     /// Said a good hello as `device`; now sends requests.
     Connected {
         conn: u64,
+        via: Via,
         device: String,
         mode: Mode,
         out: Outbox,
@@ -104,6 +132,7 @@ pub enum Inbound {
     /// user (showing `code`, which the phone shows too) and answer.
     PairRequest {
         conn: u64,
+        via: Via,
         name: String,
         code: String,
         answer: mpsc::Sender<bool>,
@@ -114,6 +143,12 @@ pub enum Inbound {
     },
     /// The pairing code on offer was used up (a phone's opening answered).
     CodeUsed,
+    /// Bonjour's trouble (`Some`) while re-registering, or that it's back,
+    /// for the local-network path's `generation`-th start.
+    Bonjour {
+        generation: u64,
+        trouble: Option<String>,
+    },
     /// That pairing was answered, gave up or timed out: stop asking.
     /// `allowed`: the user said yes (it may still fail to finish).
     PairDone {
@@ -130,15 +165,22 @@ pub enum Listen {
     Unix(PathBuf),
     /// `127.0.0.1:<port>`.
     Tcp(u16),
+    /// The local network: every interface (`[::]:<port>`, IPv4 too), or
+    /// loopback in tests.
+    Lan(std::net::SocketAddr),
 }
 
 /// The listener, accepting on its own thread until [`Server::stop`].
 pub struct Server {
     listen: Listen,
-    stop: Arc<AtomicBool>,
+    /// Closed to stop the accept loop.
+    wake: Option<std::io::PipeWriter>,
     /// The socket file this server made (device, inode): only that one is
     /// removed when it stops, never one a newer server made in its place.
     socket: Option<(u64, u64)>,
+    /// The accept loop's thread, joined when it stops: the port is free
+    /// again once `stop` returns.
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
@@ -146,57 +188,64 @@ static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
 impl Server {
     /// Listen, and serve each connection on threads of its own. `check_login`:
     /// connections come through `tailscale serve`, so refuse those whose
-    /// Tailscale user isn't [`Shared::login`].
+    /// Tailscale user isn't [`Shared::login`] (never on the LAN listener,
+    /// which has no such headers).
     pub fn start(
         listen: Listen,
         check_login: bool,
         shared: Arc<Shared>,
         tx: UnboundedSender<Inbound>,
     ) -> Result<Server, String> {
-        let stop = Arc::new(AtomicBool::new(false));
         let mut socket = None;
-        let gate =
-            Gate { check_login, shared, open: Arc::default(), unauthenticated: Arc::default() };
-        match &listen {
+        let via = if matches!(listen, Listen::Lan(_)) { Via::Lan } else { Via::Tailnet };
+        let check_login = check_login && via == Via::Tailnet;
+        let loopback = matches!(&listen, Listen::Lan(addr) if addr.ip().is_loopback());
+        let gate = Gate { check_login, via, loopback, shared };
+        let (wake_rx, wake_tx) =
+            std::io::pipe().map_err(|err| format!("Couldn't start listening: {err}"))?;
+        let thread = match &listen {
             Listen::Unix(path) => {
                 let listener = bind_unix(path)?;
                 socket = inode(path);
-                let stop = stop.clone();
-                spawn("remote-listen", move || {
-                    accept_loop(listener.incoming(), &stop, &gate, &tx)
-                })?;
+                spawn("remote-listen", move || accept_loop(&listener, &wake_rx, &gate, &tx))?
             }
             Listen::Tcp(port) => {
                 let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, *port))
                     .map_err(|err| format!("Couldn't listen on 127.0.0.1:{port}: {err}"))?;
-                let stop = stop.clone();
-                spawn("remote-listen", move || {
-                    accept_loop(listener.incoming(), &stop, &gate, &tx)
-                })?;
+                spawn("remote-listen", move || accept_loop(&listener, &wake_rx, &gate, &tx))?
             }
-        }
-        Ok(Server { listen, stop, socket })
+            Listen::Lan(addr) => {
+                // `[::]` takes IPv4 too on macOS (IPV6_V6ONLY is off).
+                let listener = TcpListener::bind(addr)
+                    .map_err(|err| format!("Couldn't listen on port {}: {err}", addr.port()))?;
+                spawn("remote-lan", move || accept_loop(&listener, &wake_rx, &gate, &tx))?
+            }
+        };
+        Ok(Server { listen, wake: Some(wake_tx), socket, thread: Some(thread) })
     }
 
     pub fn listen(&self) -> &Listen {
         &self.listen
     }
 
-    /// Stop accepting. Connections already made go when the main thread
-    /// closes their outboxes.
-    pub fn stop(self) {
-        self.stop.store(true, Ordering::SeqCst);
-        // Wake the accept loop so it sees the flag.
-        match &self.listen {
-            Listen::Unix(path) => {
-                let _ = UnixStream::connect(path);
-                if self.socket.is_some() && inode(path) == self.socket {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-            Listen::Tcp(port) => {
-                let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, *port));
-            }
+    /// Stop accepting, and return once the listener is closed (its port free,
+    /// its socket file gone). Connections already made go when the main
+    /// thread closes their outboxes.
+    pub fn stop(mut self) {
+        // A byte down the wake pipe ends the accept loop, which drops the
+        // listener. Written, not only closed: a process spawned meanwhile may
+        // hold the write end open (std sets close-on-exec in a second step).
+        if let Some(mut wake) = self.wake.take() {
+            let _ = io::Write::write_all(&mut wake, &[1]);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Listen::Unix(path) = &self.listen
+            && self.socket.is_some()
+            && inode(path) == self.socket
+        {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -207,11 +256,13 @@ fn inode(path: &std::path::Path) -> Option<(u64, u64)> {
     std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
-fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), String> {
+fn spawn(
+    name: &str,
+    f: impl FnOnce() + Send + 'static,
+) -> Result<std::thread::JoinHandle<()>, String> {
     std::thread::Builder::new()
         .name(name.into())
         .spawn(f)
-        .map(drop)
         .map_err(|err| format!("Couldn't start a thread: {err}"))
 }
 
@@ -257,20 +308,97 @@ fn bind_unix(path: &std::path::Path) -> Result<UnixListener, String> {
     Ok(listener)
 }
 
-fn accept_loop<S: Socket>(
-    incoming: impl Iterator<Item = io::Result<S>>,
-    stop: &AtomicBool,
+/// A listener the accept loop can wait on.
+trait Listener: std::os::fd::AsRawFd {
+    type Stream: Socket;
+    fn accept_one(&self) -> io::Result<Self::Stream>;
+    fn set_nonblocking(&self) -> io::Result<()>;
+}
+
+impl Listener for TcpListener {
+    type Stream = TcpStream;
+    fn accept_one(&self) -> io::Result<TcpStream> {
+        let (stream, _) = self.accept()?;
+        // macOS hands it the listener's non-blocking mode: reads time out
+        // instead.
+        stream.set_nonblocking(false)?;
+        Ok(stream)
+    }
+    fn set_nonblocking(&self) -> io::Result<()> {
+        TcpListener::set_nonblocking(self, true)
+    }
+}
+
+impl Listener for UnixListener {
+    type Stream = UnixStream;
+    fn accept_one(&self) -> io::Result<UnixStream> {
+        let (stream, _) = self.accept()?;
+        stream.set_nonblocking(false)?;
+        Ok(stream)
+    }
+    fn set_nonblocking(&self) -> io::Result<()> {
+        UnixListener::set_nonblocking(self, true)
+    }
+}
+
+/// Whether the listener has a connection (`true`) or the wake pipe closed
+/// (`false`): waits, without a timeout, on both.
+fn wait_for(listener: &impl Listener, wake: &std::io::PipeReader) -> bool {
+    use std::os::fd::AsRawFd as _;
+    loop {
+        let mut fds = [
+            libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        ];
+        // SAFETY: two valid `pollfd`s on descriptors that outlive the call;
+        // no timeout: this waits, it doesn't poll.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if matches!(err.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
+                continue;
+            }
+            log!("[remote] stopped accepting connections: {err}");
+            return false;
+        }
+        if fds[0].revents != 0 {
+            return false;
+        }
+        if fds[1].revents != 0 {
+            return true;
+        }
+    }
+}
+
+fn accept_loop(
+    listener: &impl Listener,
+    wake: &std::io::PipeReader,
     gate: &Gate,
     tx: &UnboundedSender<Inbound>,
 ) {
-    for stream in incoming {
-        if stop.load(Ordering::SeqCst) {
-            break;
+    // Non-blocking, so a connection that went before `accept` doesn't stall
+    // the loop.
+    if let Err(err) = listener.set_nonblocking() {
+        log!("[remote] couldn't listen: {err}");
+        return;
+    }
+    while wait_for(listener, wake) {
+        let Ok(stream) = listener.accept_one() else { continue };
+        // The local network's listener answers on every interface: only
+        // phones on a private network get past this, before a byte is read
+        // or a place is taken.
+        if gate.via == Via::Lan
+            && !stream.peer_ip().is_some_and(|ip| lan_peer_ok(ip, gate.loopback))
+        {
+            continue;
         }
-        let Ok(stream) = stream else { continue };
         // Too many at once: hang up before reading a byte.
-        let Some(open) = Slot::take(&gate.open, MAX_CONNECTIONS) else { continue };
-        let Some(unauthenticated) = Slot::take(&gate.unauthenticated, MAX_UNAUTHENTICATED) else {
+        let Some(open) = Slot::take(&gate.shared.open, MAX_CONNECTIONS) else { continue };
+        let waiting = match gate.via {
+            Via::Tailnet => &gate.shared.unauthenticated_tailnet,
+            Via::Lan => &gate.shared.unauthenticated_lan,
+        };
+        let Some(unauthenticated) = Slot::take(waiting, MAX_UNAUTHENTICATED) else {
             continue;
         };
         let conn = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
@@ -289,10 +417,35 @@ fn accept_loop<S: Socket>(
 #[derive(Clone)]
 struct Gate {
     check_login: bool,
+    via: Via,
+    /// The LAN listener is on loopback (tests, `HAL_REMOTE_LAN_LOOPBACK`):
+    /// loopback peers are let in.
+    loopback: bool,
     shared: Arc<Shared>,
-    /// Connections open, and of those still in their handshake.
-    open: Arc<AtomicUsize>,
-    unauthenticated: Arc<AtomicUsize>,
+}
+
+/// Whether a peer may use the local-network path: a private IPv4 address,
+/// a unique-local or link-local IPv6 one (or the IPv4-mapped form of a
+/// private one), never Tailscale's ranges, and loopback only when the
+/// listener is on loopback.
+pub fn lan_peer_ok(ip: std::net::IpAddr, loopback: bool) -> bool {
+    use std::net::IpAddr;
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    };
+    if ip.is_loopback() {
+        return loopback;
+    }
+    match ip {
+        IpAddr::V4(v4) => v4.is_private(),
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            let unique_local = first & 0xfe00 == 0xfc00 && !super::lan::tailscale_v6(&v6);
+            let link_local = first & 0xffc0 == 0xfe80;
+            unique_local || link_local
+        }
+    }
 }
 
 /// One of a limited number of places, given back when dropped.
@@ -315,12 +468,17 @@ impl Drop for Slot {
 
 /// A socket the server can split between a reader and a writer.
 pub trait Socket: Read + Write + Send + Sync + Sized + 'static {
+    /// The peer's IP address (`None` on a Unix socket).
+    fn peer_ip(&self) -> Option<std::net::IpAddr>;
     fn try_clone_socket(&self) -> io::Result<Self>;
     fn set_timeout(&self, timeout: Duration) -> io::Result<()>;
     fn hang_up(&self);
 }
 
 impl Socket for TcpStream {
+    fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        self.peer_addr().ok().map(|addr| addr.ip())
+    }
     fn try_clone_socket(&self) -> io::Result<Self> {
         self.try_clone()
     }
@@ -333,6 +491,9 @@ impl Socket for TcpStream {
 }
 
 impl Socket for UnixStream {
+    fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        None
+    }
     fn try_clone_socket(&self) -> io::Result<Self> {
         self.try_clone()
     }
@@ -528,13 +689,19 @@ fn serve<S: Socket>(
         outbox.hang_up();
         return;
     };
-    let Some((device, mode)) = handshake(&mut ws, conn, &outbox, &channel, &gate.shared, tx) else {
+    let Some((device, mode)) =
+        handshake(&mut ws, conn, gate.via, &outbox, &channel, &gate.shared, tx)
+    else {
         outbox.close();
         return;
     };
     ws.get_mut().authenticated();
     drop(unauthenticated);
-    if tx.unbounded_send(Inbound::Connected { conn, device, mode, out: outbox.clone() }).is_err() {
+    let via = gate.via;
+    if tx
+        .unbounded_send(Inbound::Connected { conn, via, device, mode, out: outbox.clone() })
+        .is_err()
+    {
         outbox.close();
         return;
     }
@@ -640,6 +807,7 @@ fn decode_header_word(value: &str) -> String {
 fn handshake<S: Socket>(
     ws: &mut WebSocket<ReadHalf<S>>,
     conn: u64,
+    via: Via,
     outbox: &Outbox,
     slot: &OnceLock<Mutex<Channel>>,
     shared: &Shared,
@@ -756,7 +924,7 @@ fn handshake<S: Socket>(
             save = shared.devices.lock().as_mut().is_some_and(|d| d.seen(device_id.as_str(), now));
             Ok((device_id.clone(), None))
         }
-        Auth::Pair => pair(conn, &digits, device_name, shared, tx, ws),
+        Auth::Pair => pair(conn, via, &digits, device_name, shared, tx, ws),
     };
     let (device, token) = match welcomed {
         Ok(welcomed) => welcomed,
@@ -777,6 +945,7 @@ fn handshake<S: Socket>(
         }
     }
     let paired = token.is_some();
+    let paths = shared.paths.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let welcome = ServerMessage::Reply {
         id,
         result: ReplyResult::Ok(Response::Welcome(Welcome {
@@ -784,6 +953,9 @@ fn handshake<S: Socket>(
             host_name: host_name(),
             host_version: crate::instance::VERSION.to_owned(),
             device_id: device.clone(),
+            mac_id: paths.mac_id,
+            tailnet: paths.tailnet,
+            lan_port: paths.lan_port,
             token,
         })),
     };
@@ -812,6 +984,7 @@ fn handshake<S: Socket>(
 /// Allow make the device. Its id and token.
 fn pair<S: Socket>(
     conn: u64,
+    via: Via,
     code: &str,
     name: Option<String>,
     shared: &Shared,
@@ -824,7 +997,8 @@ fn pair<S: Socket>(
     let name: String = name.unwrap_or_default().trim().chars().take(64).collect();
     let name = if name.is_empty() { "Phone".to_owned() } else { name };
     let (answer, allowed) = mpsc::channel();
-    let asked = Inbound::PairRequest { conn, name: name.clone(), code: code.to_owned(), answer };
+    let asked =
+        Inbound::PairRequest { conn, via, name: name.clone(), code: code.to_owned(), answer };
     if tx.unbounded_send(asked).is_err() {
         return Err("The Mac is closing.".into());
     }
@@ -996,7 +1170,7 @@ fn write_loop<S: Socket>(stream: S, rx: mpsc::Receiver<Out>, channel: &OnceLock<
 
 /// The Mac's name as the user knows it ("Ada's MacBook Pro"), else its
 /// host name.
-fn host_name() -> String {
+pub(super) fn host_name() -> String {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     NAME.get_or_init(|| {
         std::process::Command::new("/usr/sbin/scutil")

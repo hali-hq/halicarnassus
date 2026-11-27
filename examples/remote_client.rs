@@ -6,7 +6,7 @@
 //! ```sh
 //! HAL_DATA_DIR=/tmp/hal-remote HAL_REMOTE_TCP=47490 HAL_BACKGROUND=1 ./target/debug/halicarnassus &
 //! # Settings → Mobile → Pair a phone → Copy link; then Allow on the Mac when it asks.
-//! cargo run --example remote_client -- pair 'HAL-PAIR-2 127.0.0.1:47490 <code>'
+//! cargo run --example remote_client -- pair 'HAL-PAIR-3 id=<mac id> code=<code> lan=<ip>:<port>'
 //! cargo run --example remote_client -- watch 10
 //! cargo run --example remote_client -- open <thread> 20 --watch 30
 //! cargo run --example remote_client -- new /path/to/project "Say hi" --worktree try-it --mode ask
@@ -96,12 +96,19 @@ fn run() -> Result<(), String> {
     let words: Vec<&str> = args.words.iter().map(String::as_str).collect();
     let mut ws = if let ["pair", link] = words.as_slice() {
         let link = PairingLink::parse(link, Hosts::Any).ok_or("not a pairing link")?;
-        let url = link.ws_url();
-        let mut ws = connect(&url)?;
+        // The local network first, as the app does; then Tailscale.
+        let urls: Vec<String> =
+            link.lan.iter().chain(link.tailnet.iter()).map(|a| proto::ws_url(a)).collect();
+        let (url, mut ws) = connect_first(&urls)?;
         let name = Some("remote_client".to_owned());
         let welcome = handshake(&mut ws, Auth::Pair, &link.code, args.mode, name)?;
         let token = welcome.token.clone().ok_or("no token")?;
-        let state = json!({ "url": url, "device": welcome.device_id, "token": token });
+        println!(
+            "welcome: mac {} · tailnet {:?} · lan port {:?}",
+            welcome.mac_id, welcome.tailnet, welcome.lan_port
+        );
+        let state =
+            json!({ "urls": urls, "url": url, "device": welcome.device_id, "token": token });
         // It holds the token: the user's alone.
         {
             use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
@@ -124,10 +131,14 @@ fn run() -> Result<(), String> {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .ok_or("pair first (`pair <link>`)")?;
-        let url = state["url"].as_str().unwrap_or_default().to_owned();
+        let urls: Vec<String> = state["urls"]
+            .as_array()
+            .map(|urls| urls.iter().filter_map(|u| u.as_str().map(str::to_owned)).collect())
+            .unwrap_or_else(|| vec![state["url"].as_str().unwrap_or_default().to_owned()]);
         let device = state["device"].as_str().unwrap_or_default().to_owned();
         let token = state["token"].as_str().unwrap_or_default().to_owned();
-        let mut ws = connect(&url)?;
+        let (url, mut ws) = connect_first(&urls)?;
+        println!("connected by {url}");
         let welcome =
             handshake(&mut ws, Auth::Device { device_id: device }, &token, args.mode, None)?;
         println!("welcome: {} {} ({})", welcome.host_name, welcome.host_version, welcome.device_id);
@@ -213,6 +224,18 @@ fn run() -> Result<(), String> {
         println!("reply: {}", short(&serde_json::to_string(&reply).unwrap_or_default()));
     }
     watch(&mut ws, args.watch)
+}
+
+/// The first of `urls` that answers, and its socket.
+fn connect_first(urls: &[String]) -> Result<(String, Socket), String> {
+    let mut last = "the link names no address".to_owned();
+    for url in urls {
+        match connect(url) {
+            Ok(ws) => return Ok((url.clone(), ws)),
+            Err(err) => last = err,
+        }
+    }
+    Err(last)
 }
 
 fn connect(url: &str) -> Result<Socket, String> {

@@ -144,6 +144,13 @@ pub struct Settings {
     /// With `remote_listen: "tcp"`, the port. `None`: 47444.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_tcp_port: Option<u16>,
+    /// Remote access on the local network too (Settings → Mobile): a
+    /// listener on every interface, advertised with Bonjour. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_lan: bool,
+    /// Its port. `None`: 47442.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_lan_port: Option<u16>,
 }
 
 /// The app's icons: the same rendered temple in several settings and styles.
@@ -217,6 +224,8 @@ impl Default for Settings {
             remote_port: None,
             remote_listen: None,
             remote_tcp_port: None,
+            remote_lan: false,
+            remote_lan_port: None,
         }
     }
 }

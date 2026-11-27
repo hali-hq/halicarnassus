@@ -10,6 +10,8 @@
 
 use std::sync::mpsc;
 
+use super::server::Via;
+
 /// What Settings shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -30,6 +32,8 @@ pub const LEFT: &str = "The phone left before pairing finished. Pair it again.";
 
 struct Prompt {
     conn: u64,
+    /// The path the phone came by.
+    via: Via,
     name: String,
     code: String,
     answer: mpsc::Sender<bool>,
@@ -90,9 +94,25 @@ impl Pairing {
     }
 
     /// A phone asks to pair. One that was asking before is turned away.
-    pub fn request(&mut self, conn: u64, name: String, code: String, answer: mpsc::Sender<bool>) {
-        if let Some(old) = self.prompt.replace(Prompt { conn, name, code, answer }) {
+    pub fn request(
+        &mut self,
+        conn: u64,
+        via: Via,
+        name: String,
+        code: String,
+        answer: mpsc::Sender<bool>,
+    ) {
+        if let Some(old) = self.prompt.replace(Prompt { conn, via, name, code, answer }) {
             let _ = old.answer.send(false);
+        }
+    }
+
+    /// The path `via` stopped: a phone asking by it is turned away, and the
+    /// code it used is gone.
+    pub fn path_stopped(&mut self, via: Via) {
+        if let Some(prompt) = self.prompt.take_if(|p| p.via == via) {
+            let _ = prompt.answer.send(false);
+            self.used = true;
         }
     }
 
@@ -150,7 +170,7 @@ mod tests {
     fn ask(p: &mut Pairing, conn: u64, code: &str) -> mpsc::Receiver<bool> {
         let (tx, rx) = mpsc::channel();
         p.code_used();
-        p.request(conn, format!("Phone {conn}"), code.into(), tx);
+        p.request(conn, Via::Tailnet, format!("Phone {conn}"), code.into(), tx);
         rx
     }
 
@@ -224,6 +244,21 @@ mod tests {
         // The first's connection ending changes nothing for the second.
         assert_eq!(p.done(1, false), None);
         assert!(matches!(p.phase(false), Phase::Asking { .. }));
+    }
+
+    #[test]
+    fn a_stopped_path_turns_its_phone_away() {
+        let mut p = Pairing::default();
+        p.new_code().unwrap();
+        let (tx, rx) = mpsc::channel();
+        p.code_used();
+        p.request(1, Via::Lan, "Pixel".into(), "111 111".into(), tx);
+        // The other path stopping leaves it be.
+        p.path_stopped(Via::Tailnet);
+        assert!(matches!(p.phase(false), Phase::Asking { .. }));
+        p.path_stopped(Via::Lan);
+        assert!(!rx.recv().unwrap());
+        assert_eq!(p.phase(false), Phase::Used);
     }
 
     #[test]

@@ -86,6 +86,11 @@
 //!   turned on (Settings → Mobile, or `"remote_enabled": true` in settings.json).
 //!   `HAL_REMOTE_LINK_HOST=10.0.2.2` puts that host in the pairing link instead of
 //!   127.0.0.1 (the Android emulator reaches the Mac's loopback as 10.0.2.2)
+//! - `HAL_REMOTE_NO_TAILSCALE=1`       remote access has no Tailscale path at all (it never
+//!   runs `tailscale`): for trying the local-network path alone
+//! - `HAL_REMOTE_LAN_LOOPBACK=1`       the local-network listener (`remote_lan`) binds 127.0.0.1
+//!   instead of every interface, and the link's `lan=` says so: a test instance tries the
+//!   path, Bonjour included, without the firewall asking about incoming connections
 
 use std::time::Duration;
 
@@ -107,6 +112,16 @@ pub fn remote_link_host() -> Option<String> {
         .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
         .then(|| host.to_ascii_lowercase())
         .filter(|h| !h.is_empty())
+}
+
+/// `HAL_REMOTE_NO_TAILSCALE`: remote access offers the local network only.
+pub fn remote_no_tailscale() -> bool {
+    std::env::var_os("HAL_REMOTE_NO_TAILSCALE").is_some_and(|v| v == "1")
+}
+
+/// `HAL_REMOTE_LAN_LOOPBACK`: the local-network listener binds loopback.
+pub fn remote_lan_loopback() -> bool {
+    std::env::var_os("HAL_REMOTE_LAN_LOOPBACK").is_some_and(|v| v == "1")
 }
 
 /// `HAL_REMOTE_TCP`: remote access listens on this local port, for tests.

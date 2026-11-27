@@ -137,24 +137,45 @@ fn unknown_events_and_item_kinds_are_skipped_not_refused() {
     assert_eq!(thread.status, ThreadStatus::Running);
 }
 
+const MAC: &str = "0123456789abcdef";
+const CODE: &str = "0123456789abcdef0123456789abcdef";
+
 #[test]
 fn pairing_links_survive_the_qr_code() {
-    let code = "0123456789abcdef0123456789abcdef";
-    let link = PairingLink { host: "mac.tail-1a2b.ts.net:47443".into(), code: code.into() };
+    let link = PairingLink {
+        mac_id: MAC.into(),
+        code: CODE.into(),
+        tailnet: Some("mac.tail-1a2b.ts.net:47443".into()),
+        lan: Some("192.168.1.20:47442".into()),
+    };
     let text = link.to_string();
-    assert_eq!(text, format!("HAL-PAIR-2 mac.tail-1a2b.ts.net:47443 {code}"));
-    assert_eq!(PairingLink::parse(&text, Hosts::Tailnet), Some(link.clone()));
-    assert_eq!(PairingLink::parse(&format!(" {text}\n"), Hosts::Tailnet), Some(link.clone()));
-    assert_eq!(link.ws_url(), "ws://mac.tail-1a2b.ts.net:47443/v1/ws");
+    assert_eq!(
+        text,
+        format!(
+            "HAL-PAIR-3 id={MAC} code={CODE} ts=mac.tail-1a2b.ts.net:47443 lan=192.168.1.20:47442"
+        )
+    );
+    assert_eq!(PairingLink::parse(&text, Hosts::Strict), Some(link.clone()));
+    assert_eq!(PairingLink::parse(&format!(" {text}\n"), Hosts::Strict), Some(link.clone()));
+    // Either path alone will do.
+    for (tailnet, lan) in [(true, false), (false, true)] {
+        let one = PairingLink {
+            tailnet: link.tailnet.clone().filter(|_| tailnet),
+            lan: link.lan.clone().filter(|_| lan),
+            ..link.clone()
+        };
+        assert_eq!(PairingLink::parse(&one.to_string(), Hosts::Strict), Some(one));
+    }
+    assert_eq!(ws_url("192.168.1.20:47442"), "ws://192.168.1.20:47442/v1/ws");
     // The code stays out of Debug output (and so out of logs).
-    assert!(!format!("{link:?}").contains(code));
+    assert!(!format!("{link:?}").contains(CODE));
 }
 
 #[test]
 fn pairing_links_are_read_strictly() {
-    let code = "0123456789abcdef0123456789abcdef";
-    let parse = |host: &str, hosts| PairingLink::parse(&format!("HAL-PAIR-2 {host} {code}"), hosts);
-    for bad in [
+    let parse = |fields: &str, hosts| PairingLink::parse(&format!("HAL-PAIR-3 {fields}"), hosts);
+    let base = format!("id={MAC} code={CODE}");
+    for bad_ts in [
         "mac.tail-1a2b.ts.net",            // no port
         "mac.tail-1a2b.ts.net:0",          // port 0
         "mac.tail-1a2b.ts.net:99999",      // not a port
@@ -168,19 +189,60 @@ fn pairing_links_are_read_strictly() {
         "mac.tail-1a2b.ts.net.:443",       // trailing dot
         "http://mac.tail-1a2b.ts.net:443", // scheme
     ] {
-        assert_eq!(parse(bad, Hosts::Tailnet), None, "{bad}");
+        assert_eq!(parse(&format!("{base} ts={bad_ts}"), Hosts::Strict), None, "{bad_ts}");
     }
-    assert!(parse("10.0.2.2:7841", Hosts::Any).is_some());
-    assert_eq!(parse("10.0.2.2:7841", Hosts::Tailnet), None);
-    let host = "mac.tail-1a2b.ts.net:1";
-    for bad_code in
-        ["short", &"g".repeat(32), &"A".repeat(32), &"a".repeat(65), &format!("{code} extra")]
-    {
-        let text = format!("HAL-PAIR-2 {host} {bad_code}");
-        assert_eq!(PairingLink::parse(&text, Hosts::Tailnet), None, "{bad_code}");
+    for bad_lan in [
+        "8.8.8.8:47442",       // public
+        "127.0.0.1:47442",     // loopback (release)
+        "192.168.1.20",        // no port
+        "192.168.1.20:0",      // port 0
+        "192.168.01.20:47442", // not canonical
+        "[2001:db8::1]:47442", // public IPv6
+        "[fe80::1]:47442",     // link-local
+        "printer.local:47442", // a name
+    ] {
+        assert_eq!(parse(&format!("{base} lan={bad_lan}"), Hosts::Strict), None, "{bad_lan}");
     }
-    for bad_prefix in ["halicarnassus://pair?host=x&code=y", "HAL-PAIR-1 mac.t.ts.net:1 x", ""] {
+    assert!(parse(&format!("{base} lan=[fd12:3456::1]:47442"), Hosts::Strict).is_some());
+    assert!(parse(&format!("{base} lan=172.20.0.5:1"), Hosts::Strict).is_some());
+    assert!(parse(&format!("{base} lan=172.32.0.5:1"), Hosts::Strict).is_none());
+    // Debug builds: the emulator's host and loopback.
+    assert!(parse(&format!("{base} ts=10.0.2.2:7841"), Hosts::Any).is_some());
+    assert!(parse(&format!("{base} ts=10.0.2.2:7841"), Hosts::Strict).is_none());
+    assert!(parse(&format!("{base} lan=127.0.0.1:7841"), Hosts::Any).is_some());
+    // The fields themselves.
+    let ts = "ts=mac.t.ts.net:1";
+    for bad in [
+        format!("code={CODE} {ts}"),                           // no id
+        format!("id={MAC} {ts}"),                              // no code
+        base.clone(),                                          // no path
+        format!("id={} code={CODE} {ts}", &MAC[1..]),          // short id
+        format!("id={} code={CODE} {ts}", MAC.to_uppercase()), // uppercase
+        format!("id={MAC} code={} {ts}", "A".repeat(32)),      // uppercase code
+        format!("id={MAC} code=short {ts}"),
+        format!("id={MAC} code={} {ts}", "a".repeat(65)),
+        format!("{base} {ts} {ts}"),    // repeated
+        format!("{base} {ts} extra=1"), // unknown field
+        format!("{base}  {ts}"),        // double space
+        format!("{base} {ts} code"),    // no value
+    ] {
+        assert_eq!(parse(&bad, Hosts::Any), None, "{bad}");
+    }
+    for bad_prefix in ["HAL-PAIR-2 mac.t.ts.net:1 x", "halicarnassus://pair?host=x&code=y", ""] {
         assert_eq!(PairingLink::parse(bad_prefix, Hosts::Any), None);
+    }
+}
+
+#[test]
+fn lan_addresses_are_private_and_canonical() {
+    for ok in ["10.1.2.3:80", "172.16.0.1:80", "192.168.0.1:65535", "[fd00::1]:80", "[fc00::1]:80"]
+    {
+        assert!(lan_addr_ok(ok), "{ok}");
+    }
+    for bad in
+        ["1.1.1.1:80", "100.64.0.1:80", "169.254.1.1:80", "[::1]:80", "10.1.2.3:0", "10.1.2.3"]
+    {
+        assert!(!lan_addr_ok(bad), "{bad}");
     }
 }
 
@@ -225,6 +287,9 @@ fn welcome_debug_hides_the_token() {
         host_name: "Mac".into(),
         host_version: "1".into(),
         device_id: "d".into(),
+        mac_id: MAC.into(),
+        tailnet: None,
+        lan_port: Some(47442),
         token: Some("SECRETTOKEN".into()),
     };
     let message =

@@ -16,6 +16,7 @@
 
 mod convert;
 mod devices;
+mod lan;
 mod pairing;
 mod server;
 mod tailscale;
@@ -51,8 +52,11 @@ const DEFAULT_TCP_PORT: u16 = 47444;
 /// Changes to threads go out at most this often: a streaming reply is one
 /// message per this, not one per token.
 const FLUSH_EVERY: Duration = Duration::from_millis(50);
-/// How long what Tailscale said stays fresh for Settings.
+/// How long what Tailscale said (and the Mac's local address) stays fresh
+/// for Settings.
 const TAILSCALE_FRESH: Duration = Duration::from_secs(30);
+/// The local-network listener's port, unless `remote_lan_port` says.
+const DEFAULT_LAN_PORT: u16 = 47442;
 /// The most items a transcript request returns.
 const MAX_ITEMS: u32 = 500;
 /// Uploads waiting to be sent, at most (the oldest go first).
@@ -66,8 +70,31 @@ static SHARED: LazyLock<Arc<Shared>> = LazyLock::new(|| {
         devices: devices::Store::new(private_dir().join("devices.json")),
         login: Mutex::new(None),
         offer: Mutex::new(None),
+        paths: Mutex::new(server::Paths::default()),
+        open: Arc::default(),
+        unauthenticated_tailnet: Arc::default(),
+        unauthenticated_lan: Arc::default(),
     })
 });
+
+/// This Mac's id (`Welcome::mac_id`, the link's `id=`, the Bonjour TXT):
+/// 16 random lowercase hex digits, made once and kept in the private folder.
+/// Not secret. Reads the disk: not on the main thread.
+fn load_mac_id() -> String {
+    let path = private_dir().join("mac-id");
+    let ok =
+        |id: &str| id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if let Ok(id) = std::fs::read_to_string(&path)
+        && ok(id.trim())
+    {
+        return id.trim().to_owned();
+    }
+    let id = devices::random_hex(8);
+    if let Err(err) = crate::store::write_atomic(&path, id.as_bytes()) {
+        log!("[remote] couldn't keep this Mac's id: {err:#}");
+    }
+    id
+}
 
 /// Where to listen and how, from the settings (`remote_listen`,
 /// `remote_port`, `remote_tcp_port`) or `HAL_REMOTE_TCP` (tests).
@@ -79,12 +106,20 @@ struct Config {
     /// Set `tailscale serve` up and down, and check the Tailscale user.
     /// Off for `HAL_REMOTE_TCP`: a test instance mustn't touch the tailnet.
     tailscale: bool,
+    /// No Tailscale path at all (`HAL_REMOTE_NO_TAILSCALE`, for test
+    /// instances trying the local network alone).
+    tailnet_off: bool,
 }
 
 impl Config {
     fn current() -> Self {
         if let Some(port) = crate::dev::remote_tcp_port() {
-            return Config { listen: Listen::Tcp(port), port, tailscale: false };
+            return Config {
+                listen: Listen::Tcp(port),
+                port,
+                tailscale: false,
+                tailnet_off: false,
+            };
         }
         let (listen, port, tcp_port) =
             crate::settings::get(|s| (s.remote_listen.clone(), s.remote_port, s.remote_tcp_port));
@@ -92,7 +127,27 @@ impl Config {
             Some("tcp") => Listen::Tcp(tcp_port.unwrap_or(DEFAULT_TCP_PORT)),
             _ => Listen::Unix(socket_path()),
         };
-        Config { listen, port: port.unwrap_or(DEFAULT_PORT), tailscale: true }
+        Config {
+            listen,
+            port: port.unwrap_or(DEFAULT_PORT),
+            tailscale: !crate::dev::remote_no_tailscale(),
+            tailnet_off: crate::dev::remote_no_tailscale(),
+        }
+    }
+
+    /// Where the local-network listener binds, when it's turned on
+    /// (`remote_lan`): every interface on `remote_lan_port`, or loopback for
+    /// a test instance (`HAL_REMOTE_LAN_LOOPBACK`, which no firewall asks
+    /// about).
+    fn lan() -> Option<std::net::SocketAddr> {
+        let (on, port) = crate::settings::get(|s| (s.remote_lan, s.remote_lan_port));
+        let port = port.unwrap_or(DEFAULT_LAN_PORT);
+        let ip: std::net::IpAddr = if crate::dev::remote_lan_loopback() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::UNSPECIFIED.into()
+        };
+        on.then_some(std::net::SocketAddr::new(ip, port))
     }
 
     /// What `tailscale serve` passes connections on to.
@@ -100,6 +155,7 @@ impl Config {
         match &self.listen {
             Listen::Unix(path) => format!("unix:{}", path.display()),
             Listen::Tcp(port) => format!("http://127.0.0.1:{port}"),
+            Listen::Lan(addr) => format!("http://{addr}"),
         }
     }
 }
@@ -243,6 +299,8 @@ fn resolve(path: &std::path::Path) -> Option<PathBuf> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Enable(bool),
+    /// Turn the local-network path on or off (`remote_lan`).
+    EnableLan(bool),
     /// A phone was forgotten ([`revoke_device`]): drop its connections.
     Revoke(String),
     /// Set `tailscale serve` up again.
@@ -264,10 +322,35 @@ pub enum Action {
     },
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent flags for separate work under way, not one state"
+)]
 struct Remote {
     tx: mpsc::UnboundedSender<Inbound>,
+    /// The Tailscale path's listener.
     server: Option<Server>,
     starting: bool,
+    /// The local-network path, while it runs.
+    lan: Option<LanPath>,
+    lan_starting: bool,
+    /// Why the local-network path isn't running, while it's on.
+    lan_error: Option<String>,
+    /// Why the last pairing didn't finish (not either path's doing).
+    pair_error: Option<String>,
+    /// The Mac's address on the local network, and when it was looked at.
+    lan_addr: Option<std::net::IpAddr>,
+    lan_checked: Option<Instant>,
+    /// Looking at that address is under way (in the background).
+    lan_looking: bool,
+    /// Bonjour's trouble, while it's re-registering or gave up.
+    bonjour_error: Option<String>,
+    /// Which start of the local-network path this is, so an earlier
+    /// advertisement's news is told apart.
+    lan_generation: u64,
+    /// A local-network listener being stopped (and its port let go of): a
+    /// new one starts after it.
+    lan_stopping: Option<gpui::Task<()>>,
     /// Why it isn't listening (or `tailscale serve` failed), while on.
     error: Option<String>,
     conns: BTreeMap<u64, Conn>,
@@ -303,6 +386,13 @@ struct Op {
 
 impl Global for Remote {}
 
+/// The local-network listener and its Bonjour advertisement.
+struct LanPath {
+    server: Server,
+    port: u16,
+    advertisement: Option<lan::Advertisement>,
+}
+
 /// What Tailscale said last, and what the app is doing with it.
 #[derive(Default)]
 struct Ts {
@@ -316,6 +406,7 @@ struct Ts {
 }
 
 struct Conn {
+    via: server::Via,
     device: String,
     mode: Mode,
     out: Outbox,
@@ -338,6 +429,16 @@ pub fn init(cx: &mut App) {
         tx,
         server: None,
         starting: false,
+        lan: None,
+        lan_starting: false,
+        lan_error: None,
+        pair_error: None,
+        lan_addr: None,
+        lan_checked: None,
+        lan_looking: false,
+        bonjour_error: None,
+        lan_generation: 0,
+        lan_stopping: None,
         error: None,
         conns: BTreeMap::new(),
         dirty: Dirty::default(),
@@ -377,6 +478,7 @@ pub fn init(cx: &mut App) {
         // always resolve them (`is_secret`).
         secret_dirs();
         drop(SHARED.devices.lock());
+        SHARED.paths.lock().unwrap_or_else(|e| e.into_inner()).mac_id = load_mac_id();
     });
     cx.spawn(async move |cx| {
         load.await;
@@ -391,7 +493,16 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
+/// Something Settings shows changed. Also keeps what a Welcome says about
+/// the paths ([`server::Paths`]) up to date.
 fn settings_changed(cx: &mut App) {
+    if let Some(remote) = cx.try_global::<Remote>() {
+        let tailnet = tailnet_address(remote);
+        let lan_port = remote.lan.as_ref().map(|lan| lan.port);
+        let mut paths = SHARED.paths.lock().unwrap_or_else(|e| e.into_inner());
+        paths.tailnet = tailnet;
+        paths.lan_port = lan_port;
+    }
     crate::plugins::settings_changed(cx);
 }
 
@@ -410,6 +521,16 @@ pub fn act(action: Action, cx: &mut App) {
             }
             retry_save(cx);
         }
+        Action::EnableLan(on) => {
+            if let Err(err) = crate::settings::update(|s| s.remote_lan = on) {
+                log!("[remote] couldn't save the setting: {err}");
+            }
+            if !on {
+                stop_lan(cx);
+            } else if crate::settings::get(|s| s.remote_enabled) {
+                start_lan(cx);
+            }
+        }
         Action::Revoke(id) => forget(&id, cx),
         Action::SetupServe => {
             cx.global_mut::<Remote>().error = None;
@@ -420,12 +541,17 @@ pub fn act(action: Action, cx: &mut App) {
             if retry_due(cx.global::<Remote>()) {
                 retry_save(cx);
             }
+            if cx.global::<Remote>().lan.is_some() {
+                look_at_lan_address(cx);
+            }
             return check_tailscale(false, cx);
         }
         Action::CopyLink => copy_link(cx),
         Action::CodeChanged { offered } => {
             forget_copied_link(cx);
-            let pairing = &mut cx.global_mut::<Remote>().pairing;
+            let remote = cx.global_mut::<Remote>();
+            remote.pair_error = None;
+            let pairing = &mut remote.pairing;
             if offered {
                 // Checked in the host call (`pair`): nothing ran in between.
                 let _ = pairing.new_code();
@@ -444,16 +570,192 @@ pub fn act(action: Action, cx: &mut App) {
     settings_changed(cx);
 }
 
-/// Turn it on. Behind Tailscale it listens only once `tailscale serve`
-/// says our port is free or already ours ([`check_tailscale`]); the test
-/// listener starts at once.
+/// Turn it on: the Tailscale path (it listens only once `tailscale serve`
+/// says our port is free or already ours, [`check_tailscale`]; the test
+/// listener starts at once), and the local-network path if that's on.
 fn start(cx: &mut App) {
     let config = Config::current();
     cx.global_mut::<Remote>().error = None;
-    if config.tailscale {
+    if config.tailnet_off {
+        // A test instance trying the local network alone.
+    } else if config.tailscale {
         check_tailscale(true, cx);
     } else {
         listen(config, cx);
+    }
+    start_lan(cx);
+}
+
+/// Start the local-network path if it's on and not running: the listener,
+/// then its Bonjour advertisement, off the main thread.
+fn start_lan(cx: &mut App) {
+    let Some(addr) = Config::lan() else { return };
+    let remote = cx.global_mut::<Remote>();
+    if remote.lan.is_some() || remote.lan_starting {
+        return;
+    }
+    remote.lan_starting = true;
+    remote.lan_error = None;
+    remote.bonjour_error = None;
+    remote.lan_generation += 1;
+    let generation = remote.lan_generation;
+    let tx = remote.tx.clone();
+    // After the last one is gone, or the port is still taken.
+    let stopping = remote.lan_stopping.take();
+    let executor = cx.background_executor().clone();
+    let start = async move {
+        if let Some(stopping) = stopping {
+            stopping.await;
+        }
+        executor.spawn(bind_lan(addr, generation, tx)).await
+    };
+    cx.spawn(async move |cx| {
+        let result = start.await;
+        cx.update(|cx| {
+            let remote = cx.global_mut::<Remote>();
+            remote.lan_starting = false;
+            let wanted = crate::settings::get(|s| s.remote_enabled && s.remote_lan);
+            match result {
+                // Turned off while it was starting.
+                Ok(lan) if !wanted => drop_lan(lan, cx),
+                Ok(lan) => {
+                    log!("[remote] listening on the local network, port {}", lan.port);
+                    cx.global_mut::<Remote>().lan = Some(lan);
+                    look_at_lan_address(cx);
+                }
+                Err(err) => {
+                    log!("[remote] {err}");
+                    remote.lan_error = Some(err);
+                }
+            }
+            settings_changed(cx);
+        });
+    })
+    .detach();
+}
+
+/// Start a local-network listener on `addr`, and advertise it. Off the
+/// main thread.
+async fn bind_lan(
+    addr: std::net::SocketAddr,
+    generation: u64,
+    tx: mpsc::UnboundedSender<Inbound>,
+) -> Result<LanPath, String> {
+    let server = Server::start(Listen::Lan(addr), false, SHARED.clone(), tx.clone())?;
+    let mac_id = SHARED.paths.lock().unwrap_or_else(|e| e.into_inner()).mac_id.clone();
+    let txt = lan::txt_record(&[(proto::MDNS_ID_KEY, &mac_id)]);
+    let name = lan::service_name(&server::host_name());
+    // Without Bonjour the link's address still works, until it changes.
+    let notify = move |trouble| {
+        let _ = tx.unbounded_send(Inbound::Bonjour { generation, trouble });
+    };
+    let advertisement = txt
+        .ok_or_else(|| "a TXT record too long".to_owned())
+        .and_then(|txt| {
+            lan::Advertisement::register(&name, proto::MDNS_SERVICE, addr.port(), &txt, notify)
+        })
+        .map_err(|err| log!("[remote] {err}"))
+        .ok();
+    Ok(LanPath { server, port: addr.port(), advertisement })
+}
+
+/// Stop the local-network path, and drop the phones connected by it.
+fn stop_lan(cx: &mut App) {
+    let remote = cx.global_mut::<Remote>();
+    remote.lan_error = None;
+    remote.bonjour_error = None;
+    close_connections(server::Via::Lan, cx);
+    if let Some(lan) = cx.global_mut::<Remote>().lan.take() {
+        drop_lan(lan, cx);
+    }
+    pairing_off_if_unreachable(cx);
+}
+
+/// Stop a local-network listener and deregister it, off the main thread.
+/// The next start waits for this (and any stop before it), so the port is
+/// free when it binds.
+fn drop_lan(lan: LanPath, cx: &mut App) {
+    let earlier = cx.global_mut::<Remote>().lan_stopping.take();
+    let task = cx.background_executor().spawn(async move {
+        if let Some(earlier) = earlier {
+            earlier.await;
+        }
+        let LanPath { server, advertisement, .. } = lan;
+        drop(advertisement);
+        // Joins its accept thread: the port is let go of when this returns.
+        server.stop();
+    });
+    cx.global_mut::<Remote>().lan_stopping = Some(task);
+}
+
+/// Look at which address the Mac has on the local network now, in the
+/// background, one look at a time.
+fn look_at_lan_address(cx: &mut App) {
+    let remote = cx.global_mut::<Remote>();
+    if remote.lan_looking {
+        return;
+    }
+    remote.lan_looking = true;
+    let look = cx.background_executor().spawn(async {
+        if crate::dev::remote_lan_loopback() {
+            Some(std::net::Ipv4Addr::LOCALHOST.into())
+        } else {
+            lan::local_address()
+        }
+    });
+    cx.spawn(async move |cx| {
+        let addr = look.await;
+        cx.update(|cx| {
+            let remote = cx.global_mut::<Remote>();
+            remote.lan_looking = false;
+            remote.lan_checked = Some(Instant::now());
+            if remote.lan_addr != addr {
+                remote.lan_addr = addr;
+                settings_changed(cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// Close the connections that came by `via`, turn away a phone asking to
+/// pair by it, and delete the uploads of phones no longer connected.
+fn close_connections(via: server::Via, cx: &mut App) {
+    let remote = cx.global_mut::<Remote>();
+    remote.conns.retain(|_, conn| {
+        let keep = conn.via != via;
+        if !keep {
+            conn.out.close();
+        }
+        keep
+    });
+    remote.pairing.path_stopped(via);
+    let connected: BTreeSet<String> = remote.conns.values().map(|c| c.device.clone()).collect();
+    let (kept, gone): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut remote.uploads)
+        .into_iter()
+        .partition(|(_, d, _)| connected.contains(d));
+    remote.uploads = kept;
+    if !gone.is_empty() {
+        cx.background_executor()
+            .spawn(async move {
+                for (_, _, upload) in gone {
+                    drop_upload(upload);
+                }
+            })
+            .detach();
+    }
+    let remote = cx.global_mut::<Remote>();
+    if !has_full(remote) {
+        remote.sent_projects.clear();
+        remote.sent_threads.clear();
+    }
+}
+
+/// With neither path running, a phone asking to pair can't finish.
+fn pairing_off_if_unreachable(cx: &mut App) {
+    let remote = cx.global_mut::<Remote>();
+    if remote.server.is_none() && remote.lan.is_none() {
+        remote.pairing.off();
     }
 }
 
@@ -489,7 +791,10 @@ fn listen(config: Config, cx: &mut App) {
             let on = crate::settings::get(|s| s.remote_enabled);
             match result {
                 // Turned off while it was starting.
-                Ok(server) if !on => server.stop(),
+                // (`stop` joins its thread: not on the main thread.)
+                Ok(server) if !on => {
+                    cx.background_executor().spawn(async move { server.stop() }).detach();
+                }
                 Ok(server) => {
                     log!("[remote] listening on {:?}", server.listen());
                     remote.server = Some(server);
@@ -507,18 +812,11 @@ fn listen(config: Config, cx: &mut App) {
     .detach();
 }
 
-/// Stop listening and drop every connection; `why`, when it wasn't asked.
+/// Stop the Tailscale path's listener and drop the phones connected by it;
+/// `why`, when it wasn't asked. The local-network path goes on.
 fn stop_listening(why: Option<String>, cx: &mut App) {
+    close_connections(server::Via::Tailnet, cx);
     let remote = cx.global_mut::<Remote>();
-    for conn in std::mem::take(&mut remote.conns).into_values() {
-        conn.out.close();
-    }
-    remote.sent_projects.clear();
-    remote.sent_threads.clear();
-    for (_, _, upload) in remote.uploads.drain(..) {
-        drop_upload(upload);
-    }
-    remote.pairing.off();
     if let Some(why) = why {
         log!("[remote] stopped listening: {why}");
         remote.error = Some(why);
@@ -526,11 +824,19 @@ fn stop_listening(why: Option<String>, cx: &mut App) {
     if let Some(server) = remote.server.take() {
         cx.background_executor().spawn(async move { server.stop() }).detach();
     }
+    pairing_off_if_unreachable(cx);
 }
 
 fn stop(cx: &mut App) {
     stop_listening(None, cx);
-    cx.global_mut::<Remote>().error = None;
+    stop_lan(cx);
+    let remote = cx.global_mut::<Remote>();
+    remote.error = None;
+    remote.pair_error = None;
+    remote.pairing.off();
+    for (_, _, upload) in remote.uploads.drain(..) {
+        drop_upload(upload);
+    }
     cancel_pairing();
     forget_copied_link(cx);
     let config = Config::current();
@@ -810,6 +1116,9 @@ fn take_serve_down(config: Config, cx: &mut App) {
 /// `http://<mac>.<tailnet>.ts.net:<port>`, or the test listener's address.
 fn address(remote: &Remote) -> Option<String> {
     let config = Config::current();
+    if config.tailnet_off {
+        return None;
+    }
     if !config.tailscale {
         let Listen::Tcp(port) = config.listen else { return None };
         let host = crate::dev::remote_link_host().unwrap_or_else(|| "127.0.0.1".into());
@@ -819,22 +1128,64 @@ fn address(remote: &Remote) -> Option<String> {
     status.dns_name.as_ref().map(|name| format!("http://{name}:{}", config.port))
 }
 
+/// The Tailscale path's `<mac>.<tailnet>.ts.net:<port>` (no scheme,
+/// lowercase), while phones can reach it: listening and served.
+fn tailnet_address(remote: &Remote) -> Option<String> {
+    let config = Config::current();
+    let served = !config.tailscale || matches!(remote.tailscale.serve, Some(ServeAt::Ours { .. }));
+    if remote.server.is_none() || !served {
+        return None;
+    }
+    address(remote).and_then(|address| address.strip_prefix("http://").map(str::to_ascii_lowercase))
+}
+
+/// The local-network path's `<ip>:<port>`, while it runs and the Mac has a
+/// private address to give.
+fn lan_address(remote: &Remote) -> Option<String> {
+    let port = remote.lan.as_ref()?.port;
+    Some(std::net::SocketAddr::new(remote.lan_addr?, port).to_string())
+}
+
 // ---- What Settings shows ------------------------------------------------------------------
 
 /// Remote access, for Settings.
 pub struct Info {
     pub enabled: bool,
-    pub listening: bool,
+    /// Something that isn't one path's alone (forgetting a phone couldn't
+    /// be saved, a pairing that didn't finish).
     pub error: Option<String>,
-    pub dns_name: Option<String>,
-    pub address: Option<String>,
-    pub served: bool,
-    pub busy: bool,
-    pub tailscale_note: Option<String>,
+    pub tailscale: TailscaleInfo,
+    pub lan: LanInfo,
     pub devices: Vec<DeviceInfo>,
-    /// What Tailscale said is stale: look again (`Action::Refresh`).
+    /// What Tailscale (or the Mac's local address) said is stale: look
+    /// again (`Action::Refresh`).
     pub stale: bool,
     pub pairing: PairingInfo,
+}
+
+/// The Tailscale path.
+pub struct TailscaleInfo {
+    /// Phones on the tailnet can reach the Mac now: `address`.
+    pub ready: bool,
+    /// `<mac>.<tailnet>.ts.net:<port>`, once known.
+    pub address: Option<String>,
+    /// Setting `tailscale serve` up (or taking it down) is under way.
+    pub busy: bool,
+    /// Why it isn't ready: Tailscale isn't installed or signed in, the Mac is
+    /// tagged, the port serves something else, `serve` failed.
+    pub note: Option<String>,
+}
+
+/// The local-network path.
+pub struct LanInfo {
+    /// Turned on (`remote_lan`).
+    pub on: bool,
+    /// Listening (and advertised with Bonjour) now.
+    pub ready: bool,
+    /// `<ip>:<port>` phones on this network reach it at.
+    pub address: Option<String>,
+    /// Why it isn't listening, or that the Mac has no private address.
+    pub error: Option<String>,
 }
 
 /// Where pairing a phone stands.
@@ -874,17 +1225,13 @@ pub struct DeviceInfo {
 }
 
 pub fn info(cx: &App) -> Info {
-    let enabled = crate::settings::get(|s| s.remote_enabled);
+    let (enabled, lan_on) = crate::settings::get(|s| (s.remote_enabled, s.remote_lan));
     let Some(remote) = cx.try_global::<Remote>() else {
         return Info {
             enabled,
-            listening: false,
             error: None,
-            dns_name: None,
-            address: None,
-            served: false,
-            busy: false,
-            tailscale_note: None,
+            tailscale: TailscaleInfo { ready: false, address: None, busy: false, note: None },
+            lan: LanInfo { on: lan_on, ready: false, address: None, error: None },
             devices: Vec::new(),
             stale: false,
             pairing: PairingInfo::None,
@@ -892,8 +1239,10 @@ pub fn info(cx: &App) -> Info {
     };
     let config = Config::current();
     let ts = &remote.tailscale;
-    let status = ts.status.as_ref().and_then(|s| s.as_ref().ok());
     let note = match &ts.status {
+        _ if config.tailnet_off => {
+            Some("Off for this test instance (HAL_REMOTE_NO_TAILSCALE).".into())
+        }
         _ if !config.tailscale => {
             Some("A test listener (HAL_REMOTE_TCP): Tailscale isn't used.".into())
         }
@@ -913,7 +1262,7 @@ pub fn info(cx: &App) -> Info {
                  `remote_port` in settings.json to another port.",
                 config.port
             )),
-            _ => None,
+            _ => remote.error.clone(),
         },
     };
     let connected: BTreeSet<&str> = remote.conns.values().map(|c| c.device.as_str()).collect();
@@ -934,20 +1283,38 @@ pub fn info(cx: &App) -> Info {
                 .collect()
         })
         .unwrap_or_default();
+    let lan_error =
+        remote.lan_error.clone().or_else(|| remote.bonjour_error.clone()).or_else(|| {
+            // Once it was looked for, not while the first look runs.
+            (remote.lan.is_some() && remote.lan_checked.is_some() && remote.lan_addr.is_none())
+                .then(|| {
+                "This Mac has no address on a private network (Wi-Fi or Ethernet) to give a phone."
+                    .to_owned()
+            })
+        });
     Info {
         enabled,
-        listening: remote.server.is_some(),
-        error: remote.save_failed.then(|| UNSAVED.to_owned()).or_else(|| remote.error.clone()),
-        dns_name: status.and_then(|s| s.dns_name.clone()),
-        address: address(remote),
-        served: !config.tailscale || matches!(ts.serve, Some(ServeAt::Ours { .. })),
-        busy: ts.busy || remote.starting,
-        tailscale_note: note,
+        error: remote.save_failed.then(|| UNSAVED.to_owned()).or_else(|| remote.pair_error.clone()),
+        tailscale: TailscaleInfo {
+            ready: tailnet_address(remote).is_some(),
+            address: address(remote).map(|a| a.trim_start_matches("http://").to_owned()),
+            busy: !config.tailnet_off && (ts.busy || remote.starting),
+            note,
+        },
+        lan: LanInfo {
+            on: lan_on,
+            ready: remote.lan.is_some(),
+            address: lan_address(remote),
+            error: lan_error,
+        },
         devices,
+        pairing: pairing_info(remote),
         // Not while a check or a setup runs: asking then would do nothing,
         // and Settings would ask again on every render.
-        pairing: pairing_info(remote),
         stale: retry_due(remote)
+            || remote.lan.is_some()
+                && !remote.lan_looking
+                && remote.lan_checked.is_none_or(|at| at.elapsed() > TAILSCALE_FRESH)
             || config.tailscale
                 && !ts.checking
                 && !ts.busy
@@ -991,16 +1358,21 @@ pub fn redact(pairing: PairingInfo) -> PairingInfo {
 /// then [`Action::CodeChanged`].
 pub fn pair(cx: &App) -> Result<(), String> {
     let remote = cx.try_global::<Remote>().ok_or("Remote access isn't ready yet.")?;
-    if remote.server.is_none() {
+    if !crate::settings::get(|s| s.remote_enabled) {
         return Err("Turn remote access on first.".into());
     }
     // A second code would let a second phone replace the one asking.
     remote.pairing.can_offer()?;
-    // `<mac>.<tailnet>.ts.net:<port>`, as the link takes it: no scheme,
-    // lowercase (the trailing dot went when Tailscale's answer was read).
-    let host = address(remote)
-        .and_then(|address| address.strip_prefix("http://").map(str::to_ascii_lowercase))
-        .ok_or("The Mac's Tailscale name isn't known yet: is Tailscale running and signed in?")?;
+    // Every path a phone can take now: at least one.
+    let tailnet = tailnet_address(remote);
+    let lan = lan_address(remote);
+    if tailnet.is_none() && lan.is_none() {
+        return Err("Neither Tailscale nor the local network is ready yet: see above.".into());
+    }
+    let mac_id = SHARED.paths.lock().unwrap_or_else(|e| e.into_inner()).mac_id.clone();
+    if mac_id.is_empty() {
+        return Err("Still starting: try again in a moment.".into());
+    }
     let code = SHARED
         .devices
         .peek()
@@ -1008,7 +1380,7 @@ pub fn pair(cx: &App) -> Result<(), String> {
         .map(|devices| devices.new_code(Instant::now()))
         .ok_or("Still reading the paired devices: try again in a moment.")?;
     // It holds the code: shown, never logged.
-    let link = proto::PairingLink { host, code }.to_string();
+    let link = proto::PairingLink { mac_id, code, tailnet, lan }.to_string();
     let offer = Offer {
         qr: Some(qr_rows(&link)?),
         link: Some(link),
@@ -1116,7 +1488,7 @@ fn qr_rows(text: &str) -> Result<Vec<String>, String> {
 
 fn inbound(inbound: Inbound, cx: &mut App) {
     match inbound {
-        Inbound::Connected { conn, device, mode, out } => {
+        Inbound::Connected { conn, via, device, mode, out } => {
             // Forgotten between its proof and now.
             if !still_paired(&device) {
                 out.close();
@@ -1126,12 +1498,12 @@ fn inbound(inbound: Inbound, cx: &mut App) {
                 welcome(&out, cx);
             }
             let remote = cx.global_mut::<Remote>();
-            if remote.server.is_none() {
-                // Turned off meanwhile.
+            if !path_up(remote, via) {
+                // Its path was turned off meanwhile.
                 out.close();
                 return;
             }
-            remote.conns.insert(conn, Conn { device, mode, out, open: HashMap::new() });
+            remote.conns.insert(conn, Conn { via, device, mode, out, open: HashMap::new() });
             settings_changed(cx);
         }
         Inbound::Request { conn, id, request } => {
@@ -1154,9 +1526,17 @@ fn inbound(inbound: Inbound, cx: &mut App) {
             settings_changed(cx);
         }
         Inbound::DevicesChanged => settings_changed(cx),
+        Inbound::Bonjour { generation, trouble } => {
+            let remote = cx.global_mut::<Remote>();
+            // Not an advertisement already stopped.
+            if generation == remote.lan_generation {
+                remote.bonjour_error = trouble;
+                settings_changed(cx);
+            }
+        }
         Inbound::PairFailed { why } => {
             let remote = cx.global_mut::<Remote>();
-            remote.error = Some(why);
+            remote.pair_error = Some(why);
             remote.pairing.failed();
             settings_changed(cx);
         }
@@ -1165,17 +1545,31 @@ fn inbound(inbound: Inbound, cx: &mut App) {
             forget_copied_link(cx);
             settings_changed(cx);
         }
-        Inbound::PairRequest { conn, name, code, answer } => {
-            cx.global_mut::<Remote>().pairing.request(conn, name, code, answer);
+        Inbound::PairRequest { conn, via, name, code, answer } => {
+            let remote = cx.global_mut::<Remote>();
+            // Its path stopped while this was on its way: no prompt.
+            if !path_up(remote, via) {
+                let _ = answer.send(false);
+                return;
+            }
+            remote.pairing.request(conn, via, name, code, answer);
             settings_changed(cx);
         }
         Inbound::PairDone { conn, allowed } => {
             let remote = cx.global_mut::<Remote>();
             if let Some(why) = remote.pairing.done(conn, allowed) {
-                remote.error = Some(why.to_owned());
+                remote.pair_error = Some(why.to_owned());
             }
             settings_changed(cx);
         }
+    }
+}
+
+/// Whether the path `via` is running.
+fn path_up(remote: &Remote, via: server::Via) -> bool {
+    match via {
+        server::Via::Tailnet => remote.server.is_some(),
+        server::Via::Lan => remote.lan.is_some(),
     }
 }
 
@@ -1823,9 +2217,12 @@ mod tests {
 
     #[test]
     fn qr_codes_hold_a_pairing_link() {
+        // The longest there is: both paths, an IPv6 local address.
         let link = proto::PairingLink {
-            host: "example-mac.tail1234.ts.net:47443".into(),
+            mac_id: devices::random_hex(8),
             code: devices::random_hex(16),
+            tailnet: Some("example-mac.tail1234.ts.net:47443".into()),
+            lan: Some("[fd12:3456:789a::1]:47442".into()),
         }
         .to_string();
         let rows = qr_rows(&link).unwrap();
@@ -1920,11 +2317,43 @@ mod tests {
     }
 
     #[test]
+    fn links_name_each_path_a_phone_can_take() {
+        let mac_id = devices::random_hex(8);
+        let code = devices::random_hex(16);
+        let lan = |ip: &str| {
+            let ip = lan::choose(&[("en0".into(), ip.parse().unwrap())]).unwrap();
+            std::net::SocketAddr::new(ip, DEFAULT_LAN_PORT).to_string()
+        };
+        let cases = [
+            (Some("mac.tail1.ts.net:47443".to_owned()), None),
+            (None, Some(lan("192.168.1.20"))),
+            (None, Some(lan("fd12::5"))),
+            (Some("mac.tail1.ts.net:47443".to_owned()), Some(lan("10.0.0.7"))),
+        ];
+        for (tailnet, lan) in cases {
+            let link = proto::PairingLink {
+                mac_id: mac_id.clone(),
+                code: code.clone(),
+                tailnet: tailnet.clone(),
+                lan: lan.clone(),
+            };
+            // A release build of the app reads it back as it was written.
+            let read = proto::PairingLink::parse(&link.to_string(), proto::Hosts::Strict);
+            assert_eq!(read, Some(link), "{tailnet:?} {lan:?}");
+        }
+    }
+
+    #[test]
     fn targets_for_serve() {
-        let unix =
-            Config { listen: Listen::Unix("/d/remote.sock".into()), port: 1, tailscale: true };
+        let unix = Config {
+            listen: Listen::Unix("/d/remote.sock".into()),
+            port: 1,
+            tailscale: true,
+            tailnet_off: false,
+        };
         assert_eq!(unix.target(), "unix:/d/remote.sock");
-        let tcp = Config { listen: Listen::Tcp(47444), port: 1, tailscale: true };
+        let tcp =
+            Config { listen: Listen::Tcp(47444), port: 1, tailscale: true, tailnet_off: false };
         assert_eq!(tcp.target(), "http://127.0.0.1:47444");
     }
 }

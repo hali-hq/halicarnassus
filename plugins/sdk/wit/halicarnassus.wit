@@ -3761,26 +3761,13 @@ interface host {
     record remote-info {
         /// Turned on (`remote-action::enable`). Off by default.
         enabled: bool,
-        /// Listening for `tailscale serve` now.
-        listening: bool,
-        /// Why it isn't listening, why setting up `tailscale serve` failed,
-        /// or that forgetting a phone couldn't be saved, while it's on.
+        /// Something that isn't one path's alone: forgetting a phone couldn't
+        /// be saved, or a pairing the user allowed didn't finish.
         error: option<string>,
-        /// The Mac's tailnet name (`<mac>.<tailnet>.ts.net`), once Tailscale
-        /// runs.
-        dns-name: option<string>,
-        /// The address phones reach it at: `http://<dns-name>:<port>`
-        /// (plain HTTP inside the tailnet; the remote protocol encrypts
-        /// every message end to end).
-        address: option<string>,
-        /// `tailscale serve` passes that address on to remote access.
-        served: bool,
-        /// Setting `tailscale serve` up (or taking it down) is under way.
-        busy: bool,
-        /// What stands in the way, in words: Tailscale isn't installed or
-        /// running, the Mac is a tagged device, the port already serves
-        /// something else.
-        tailscale-note: option<string>,
+        /// The Tailscale path: phones on the user's tailnet, anywhere.
+        tailscale: remote-tailscale,
+        /// The local-network path: phones on the same network, no Tailscale.
+        lan: remote-lan,
         /// Paired phones, the most recently paired first.
         devices: list<remote-device>,
         /// Where pairing a phone stands. Only the app's own plugins see the
@@ -3788,6 +3775,36 @@ interface host {
         /// any other plugin those are left out, as they'd let it pair a phone
         /// of its own.
         pairing: remote-pairing-state,
+    }
+
+    /// The Tailscale path (`remote-info`). Optional: remote access works
+    /// with the local network alone.
+    record remote-tailscale {
+        /// Phones on the tailnet reach the Mac now, at `address`.
+        ready: bool,
+        /// `<mac>.<tailnet>.ts.net:<port>` (plain HTTP inside the tailnet;
+        /// the remote protocol encrypts every message end to end), once
+        /// known.
+        address: option<string>,
+        /// Setting `tailscale serve` up (or taking it down) is under way.
+        busy: bool,
+        /// Why it isn't ready, in words: Tailscale isn't installed or signed
+        /// in, the Mac is a tagged device, the port already serves something
+        /// else, setting `serve` up failed.
+        note: option<string>,
+    }
+
+    /// The local-network path (`remote-info`).
+    record remote-lan {
+        /// Turned on (`remote-action::enable-lan`). Off by default.
+        on: bool,
+        /// Listening, and advertised with Bonjour, now.
+        ready: bool,
+        /// `<ip>:<port>` phones on this network reach the Mac at.
+        address: option<string>,
+        /// Why it isn't ready: the port is taken, or the Mac has no address
+        /// on a private network.
+        error: option<string>,
     }
 
     /// Where pairing a phone stands (`remote-info`).
@@ -3840,8 +3857,13 @@ interface host {
     variant remote-action {
         /// Turn remote access on or off. On sets `tailscale serve` up for it
         /// (on a port of its own, leaving the tailnet's other entries
-        /// alone); off takes that entry down.
+        /// alone) if Tailscale is there, and the local-network path if
+        /// that's on; off takes both down.
         enable(bool),
+        /// Turn the local-network path on or off: a listener on every
+        /// interface, advertised with Bonjour. The first time, macOS may ask
+        /// whether the app may accept incoming connections.
+        enable-lan(bool),
         /// Offer a new one-time pairing code, replacing the last one.
         pair,
         /// Take back the code on offer (its card was closed).
