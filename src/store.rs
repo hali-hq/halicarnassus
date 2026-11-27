@@ -360,7 +360,8 @@ pub struct SaveBatch {
 pub struct ThreadWrite {
     pub id: String,
     pub bytes: Vec<u8>,
-    pub from: usize,
+    /// None updates only an existing metadata row, leaving all items intact.
+    pub from: Option<usize>,
     /// Its place in the order of writes (see [`SaveBatch::seq`]): `None`,
     /// the batch it's in. One a failed save handed back keeps the place of
     /// the batch it failed in, so a later try never lands over a newer copy
@@ -371,7 +372,7 @@ pub struct ThreadWrite {
 impl ThreadWrite {
     /// A copy collected now.
     pub fn new(id: String, bytes: Vec<u8>) -> Self {
-        ThreadWrite { id, bytes, from: 0, seq: None }
+        ThreadWrite { id, bytes, from: Some(0), seq: None }
     }
 
     /// Whether a write later than this one's place has written or deleted

@@ -387,6 +387,10 @@ fn take<T>(f: impl FnOnce(&mut Handoff) -> T) -> Option<T> {
     RECEIVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut().map(f)
 }
 
+pub fn has_thread(id: &str) -> bool {
+    take(|h| h.threads.iter().any(|t| t.id == id)).unwrap_or(false)
+}
+
 /// The handed-over process of thread `id`, if any.
 pub fn take_thread(id: &str) -> Option<ThreadHandoff> {
     take(|h| {

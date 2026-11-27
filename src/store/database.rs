@@ -233,6 +233,11 @@ async fn read_document(c: &Connection, id: &str) -> Result<Option<Value>> {
     let mut rows = c.query("SELECT metadata FROM threads WHERE id=?", [id]).await?;
     let Some(row) = rows.next().await? else { return Ok(None) };
     let mut document: Value = serde_json::from_str(&row.get::<String>(0)?)?;
+    document["items"] = Value::Array(read_items(c, id).await?);
+    Ok(Some(document))
+}
+
+async fn read_items<T: serde::de::DeserializeOwned>(c: &Connection, id: &str) -> Result<Vec<T>> {
     let mut items = Vec::new();
     let mut rows = c
         .query("SELECT position,payload FROM items WHERE thread_id=? ORDER BY position", [id])
@@ -241,8 +246,65 @@ async fn read_document(c: &Connection, id: &str) -> Result<Option<Value>> {
         ensure!(usize::try_from(row.get::<i64>(0)?)? == items.len(), "missing item in thread {id}");
         items.push(serde_json::from_str(&row.get::<String>(1)?)?);
     }
-    document["items"] = Value::Array(items);
-    Ok(Some(document))
+    Ok(items)
+}
+
+/// Reads of one saved transcript. Clones share the database, while each
+/// read opens its own connection (including on a background executor).
+#[derive(Clone)]
+pub struct ThreadReader {
+    id: String,
+    db: Database,
+}
+
+impl ThreadReader {
+    pub fn new(id: &str) -> Result<Self> {
+        Ok(Self { id: id.to_owned(), db: database()?.clone() })
+    }
+
+    /// Count using the thread/position index without reading payloads.
+    pub fn header(&self) -> Result<Option<(ThreadSnapshot, usize)>> {
+        block_on(async {
+            let c = self.db.connect()?;
+            let mut rows = c
+                .query(
+                    "SELECT metadata, (SELECT COUNT(*) FROM items WHERE thread_id=threads.id)
+                 FROM threads WHERE id=?",
+                    [self.id.as_str()],
+                )
+                .await?;
+            let Some(row) = rows.next().await? else { return Ok(None) };
+            let snapshot: ThreadSnapshot = serde_json::from_str(&row.get::<String>(0)?)?;
+            ensure!(
+                snapshot.id == self.id && snapshot.items.is_empty(),
+                "invalid thread metadata for {}",
+                self.id
+            );
+            let count = usize::try_from(row.get::<i64>(1)?)?;
+            Ok(Some((snapshot, count)))
+        })
+    }
+
+    pub fn item_ids(&self) -> Result<Vec<u64>> {
+        block_on(async {
+            let c = self.db.connect()?;
+            let mut rows = c
+                .query(
+                    "SELECT item_id FROM items WHERE thread_id=? ORDER BY position",
+                    [self.id.as_str()],
+                )
+                .await?;
+            let mut ids = Vec::new();
+            while let Some(row) = rows.next().await? {
+                ids.push(u64::try_from(row.get::<i64>(0)?)?);
+            }
+            Ok(ids)
+        })
+    }
+
+    pub fn items(&self) -> Result<Vec<crate::thread::Item>> {
+        block_on(read_items(&self.db.connect()?, &self.id))
+    }
 }
 
 pub(super) fn load(id: &str) -> Result<Option<ThreadSnapshot>> {
@@ -262,18 +324,44 @@ async fn put(c: &Connection, w: &ThreadWrite) -> Result<()> {
     let mut doc: Value = serde_json::from_slice(&w.bytes)?;
     ensure!(doc["id"].as_str() == Some(&w.id), "thread ID mismatch");
     let Value::Array(items) = doc["items"].take() else { bail!("missing transcript") };
-    if w.from > 0 {
+    doc["items"] = Value::Array(Vec::new());
+    let Some(from) = w.from else {
+        ensure!(items.is_empty(), "metadata write contains items");
+        // A quit/restart collects even unchanged threads. Avoid rewriting
+        // their metadata pages, and never recreate a missing transcript.
+        let row = c
+            .query("SELECT metadata FROM threads WHERE id=?", [w.id.as_str()])
+            .await?
+            .next()
+            .await?
+            .with_context(|| format!("missing thread {}", w.id))?;
+        let previous: Value = serde_json::from_str(&row.get::<String>(0)?)?;
+        if previous != doc {
+            c.execute("UPDATE threads SET metadata=? WHERE id=?", (doc.to_string(), w.id.as_str()))
+                .await?;
+            // Only these metadata fields feed reconcile_input. A rename does
+            // not require opening every payload, even if one is unreadable.
+            if ["provider", "forked_from_item", "tokens", "turns"]
+                .iter()
+                .any(|&key| previous[key] != doc[key])
+            {
+                let stored = read_items(c, &w.id).await?;
+                sync_turns(c, &w.id, &doc, &stored).await?;
+            }
+        }
+        return Ok(());
+    };
+    if from > 0 {
         let prefix = c
             .query(
                 "SELECT 1 FROM items WHERE thread_id=? AND position=?",
-                (w.id.as_str(), i64::try_from(w.from - 1)?),
+                (w.id.as_str(), i64::try_from(from - 1)?),
             )
             .await?
             .next()
             .await?;
         ensure!(prefix.is_some(), "missing transcript prefix for thread {}", w.id);
     }
-    doc["items"] = Value::Array(Vec::new());
     let meta_changed = c
         .execute(
             "INSERT INTO threads(id,metadata) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET metadata=excluded.metadata WHERE metadata<>excluded.metadata",
@@ -284,7 +372,7 @@ async fn put(c: &Connection, w: &ThreadWrite) -> Result<()> {
     {
         c.execute(
             "DELETE FROM items WHERE thread_id=? AND position>=?",
-            (w.id.as_str(), i64::try_from(w.from)?),
+            (w.id.as_str(), i64::try_from(from)?),
         )
         .await?;
         let mut insert = c.prepare("INSERT INTO items VALUES (?,?,?,?)").await?;
@@ -292,14 +380,14 @@ async fn put(c: &Connection, w: &ThreadWrite) -> Result<()> {
             insert
                 .execute((
                     w.id.as_str(),
-                    i64::try_from(w.from + n)?,
+                    i64::try_from(from + n)?,
                     item["id"].as_i64().context("invalid item ID")?,
                     item.to_string(),
                 ))
                 .await?;
         }
     }
-    if w.from == 0 {
+    if from == 0 {
         sync_turns(c, &w.id, &doc, &items).await?;
     } else if meta_changed > 0 || suffix_affects_turns {
         let mut all_items = Vec::new();
@@ -745,6 +833,138 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn cold_metadata_saves_survive_a_failed_read_and_preserve_the_stored_suffix() {
+        use crate::thread::{ItemKind, Thread};
+
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let (db, _, _) = block_on(open(&dir)).unwrap();
+        let doc = json!({"id":"a","cwd":"/test","mode":"Ask","total_cost":0.0,"created_at":1,"updated_at":2,
+            "items":[{"id":2,"kind":{"Notice":{"text":"first","error":false}},"unknown":42},
+                     {"id":7,"kind":{"Assistant":{"text":"unfinished","streaming":true}}}]});
+        let write = ThreadWrite::new("a".into(), serde_json::to_vec(&doc).unwrap());
+        block_on(commit(&db, &[&write], &[], None)).unwrap();
+
+        // A bad payload must not prevent listing the thread, reading its
+        // keys or saving a rename. Exercise both ordinary and retry/quit writes.
+        let c = db.connect().unwrap();
+        let replace_tail = |payload: &str| {
+            block_on(c.execute(
+                "UPDATE items SET payload=? WHERE thread_id='a' AND position=1",
+                [payload],
+            ))
+            .unwrap();
+        };
+        replace_tail("bad payload");
+        let reader = ThreadReader { id: "a".into(), db: db.clone() };
+        let mut t = Thread::restore(reader, false).unwrap().unwrap();
+        assert_eq!(t.item_count(), 2);
+        assert!(!t.is_untouched());
+        assert_eq!(t.item_ids().unwrap().collect::<Vec<_>>(), [2, 7]);
+        t.title = Some("renamed".into());
+        for full in [false, true] {
+            assert!(t.prepare_history().is_err());
+            t.mark_persist_dirty();
+            let write = t.encode_changes(full).unwrap();
+            assert_eq!(write.from, None);
+            block_on(commit(&db, &[&write], &[], None)).unwrap();
+        }
+        let mut rows =
+            block_on(c.query("SELECT payload FROM items WHERE thread_id='a' AND position=1", ()))
+                .unwrap();
+        assert_eq!(
+            block_on(rows.next()).unwrap().unwrap().get::<String>(0).unwrap(),
+            "bad payload"
+        );
+        drop(rows);
+
+        // The next read retries. A cold start settles the interrupted stream.
+        // The repaired suffix is saved from its position, preserving the
+        // untouched prefix byte-for-byte (including unknown fields).
+        replace_tail(&doc["items"][1].to_string());
+        assert!(matches!(t.item(7).unwrap().kind, ItemKind::Assistant { streaming: false, .. }));
+        t.prepare_history().unwrap();
+        assert_eq!(t.item_ids().unwrap().collect::<Vec<_>>(), [2, 7]);
+        let write = t.encode_changes(false).unwrap();
+        // The previous full retry only updated metadata. No item replacement
+        // was outstanding when the body was loaded.
+        assert_eq!(write.from, Some(1));
+        block_on(commit(&db, &[&write], &[], None)).unwrap();
+        let restored = block_on(read_document(&c, "a")).unwrap().unwrap();
+        assert_eq!(restored["title"], "renamed");
+        assert_eq!(restored["items"][0], doc["items"][0]);
+        assert_eq!(restored["items"][1]["kind"]["Assistant"]["streaming"], false);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cold_restore_persists_interrupted_turn_usage_without_replacing_items() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let (db, _, _) = block_on(open(&dir)).unwrap();
+        let doc = json!({"id":"a","cwd":"/test","mode":"Ask","total_cost":0.0,"created_at":1,"updated_at":2,
+            "turns":[{"id":"t","user_item":1,"status":"running"}],
+            "items":[{"id":1,"turn_id":"t","kind":{"User":{"text":"hello"}},"unknown":42}]});
+        let write = ThreadWrite::new("a".into(), serde_json::to_vec(&doc).unwrap());
+        block_on(commit(&db, &[&write], &[], None)).unwrap();
+        let reader = ThreadReader { id: "a".into(), db: db.clone() };
+        let mut thread = crate::thread::Thread::restore(reader, false).unwrap().unwrap();
+        assert!(thread.take_persist_dirty());
+        let write = thread.encode_changes(false).unwrap();
+        assert_eq!(write.from, None);
+        block_on(commit(&db, &[&write], &[], None)).unwrap();
+        let c = db.connect().unwrap();
+        let mut rows =
+            block_on(c.query("SELECT status FROM turns WHERE thread_id='a' AND turn_id='t'", ()))
+                .unwrap();
+        assert_eq!(
+            block_on(rows.next()).unwrap().unwrap().get::<String>(0).unwrap(),
+            "interrupted"
+        );
+        drop(rows);
+        let saved = block_on(read_document(&c, "a")).unwrap().unwrap();
+        assert_eq!(saved["items"], doc["items"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn background_hydration_cannot_replace_an_intervening_item_edit() {
+        use crate::thread::{ItemKind, Thread};
+        use gpui::AppContext as _;
+
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let (db, _, _) = block_on(open(&dir)).unwrap();
+        let doc = json!({"id":"a","cwd":"/test","mode":"Ask","total_cost":0.0,"created_at":1,"updated_at":2,
+            "items":[{"id":17,"kind":{"Thinking":{"text":"work","expanded":false,"streaming":true}}}]});
+        let write = ThreadWrite::new("a".into(), serde_json::to_vec(&doc).unwrap());
+        block_on(commit(&db, &[&write], &[], None)).unwrap();
+        let reader = ThreadReader { id: "a".into(), db };
+        // The same record in a restart handoff keeps its live stream slots.
+        let handed_over = Thread::restore(reader.clone(), true).unwrap().unwrap();
+        assert!(matches!(
+            handed_over.item(17).unwrap().kind,
+            ItemKind::Thinking { streaming: true, .. }
+        ));
+        let app = gpui::TestAppContext::single();
+        let (thread, load) = app.update(|cx| {
+            let thread = cx.new(|_| Thread::restore(reader, false).unwrap().unwrap());
+            let load = thread.update(cx, |t, cx| {
+                let load = t.load_history(cx).unwrap();
+                t.toggle_expanded(0, cx);
+                load
+            });
+            (thread, load)
+        });
+        app.run_until_parked();
+        block_on(load).unwrap();
+        app.read(|cx| {
+            assert!(matches!(
+                thread.read(cx).item(17).unwrap().kind,
+                ItemKind::Thinking { expanded: true, streaming: false, .. }
+            ));
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn importing_retries_atomically_and_preserves_unlisted_documents() {
         block_on(async {
             let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
@@ -768,7 +988,7 @@ mod tests {
             patch["title"] = json!("changed");
             patch["items"] = json!([{"id":2,"kind":{"Notice":{"text":"next","error":false}}}]);
             let mut write = ThreadWrite::new("b".into(), serde_json::to_vec(&patch).unwrap());
-            write.from = 1;
+            write.from = Some(1);
             commit(&db, &[&write], &[], None).await.unwrap();
             let after = read_document(&c, "b").await.unwrap().unwrap();
             assert_eq!(after["items"][0], doc["items"][0]);
@@ -891,7 +1111,7 @@ mod tests {
             let mut patch = meta.clone();
             patch["items"] = json!([{"id": 3, "at": 1020, "kind": {"Assistant": {"text": "stream", "streaming": true}}}]);
             let mut w1 = ThreadWrite::new("t1".into(), serde_json::to_vec(&patch).unwrap());
-            w1.from = 1;
+            w1.from = Some(1);
             commit(&db, &[&w1], &[], None).await.unwrap();
             let count: i64 = c
                 .query("SELECT count(*) FROM turns WHERE thread_id='t1'", ())
@@ -908,7 +1128,7 @@ mod tests {
             let mut patch2 = meta.clone();
             patch2["items"] = json!([{"id": 4, "at": 1030, "kind": {"TurnEnd": {"result": {"is_error": false, "subtype": "success"}, "turn_cost": null}}}]);
             let mut w2 = ThreadWrite::new("t1".into(), serde_json::to_vec(&patch2).unwrap());
-            w2.from = 2;
+            w2.from = Some(2);
             commit(&db, &[&w2], &[], None).await.unwrap();
             let count2: i64 = c
                 .query("SELECT count(*) FROM turns WHERE thread_id='t1'", ())

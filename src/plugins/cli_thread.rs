@@ -257,10 +257,14 @@ pub async fn run(
             let Some(id) = opts.take_id() else {
                 return fail("Which thread? `hal thread show <id>`");
             };
-            cx.update(|cx| match find(&id, cx) {
-                Ok(thread) => ok(show(&thread, opts.last.unwrap_or(10), cx)),
-                Err(err) => fail(err),
-            })
+            let thread = match cx.update(|cx| find(&id, cx)) {
+                Ok(thread) => thread,
+                Err(err) => return fail(err),
+            };
+            if let Err(err) = load_history(&thread, cx).await {
+                return fail(err);
+            }
+            cx.update(|cx| ok(show(&thread, opts.last.unwrap_or(10), cx)))
         }
         Some("wait") => {
             let Some(id) = opts.take_id() else {
@@ -745,20 +749,24 @@ async fn send(
         Ok(thread) => thread,
         Err(err) => return fail(err),
     };
+    if let Err(err) = load_history(&thread, cx).await {
+        return fail(err);
+    }
     let result = cx.update(|cx| {
         let sender = caller_sender(caller, cx);
         thread.update(cx, |t, cx| {
             if t.has_pending_permission() {
                 return Err(format!("{} is waiting for the user to answer a prompt.", t.id));
             }
-            let before = t.items.len();
+            t.prepare_history()?;
+            let before = t.item_count();
             if opts.queue {
                 t.queue_from(text.clone(), Vec::new(), sender, cx);
             } else {
                 t.send_from(text.clone(), Vec::new(), sender, cx);
             }
             match last_notice_error(t) {
-                Some(err) if t.items.len() > before => Err(err),
+                Some(err) if t.item_count() > before => Err(err),
                 _ => Ok(t.id.clone()),
             }
         })
@@ -775,9 +783,19 @@ async fn send(
     }
 }
 
+async fn load_history(thread: &Entity<Thread>, cx: &mut AsyncApp) -> Result<(), String> {
+    if let Some(load) = cx.update(|cx| thread.update(cx, |thread, cx| thread.load_history(cx))) {
+        load.await?;
+    }
+    Ok(())
+}
+
 /// Wait until the thread is idle or needs the user, then report. `None`:
 /// no time limit.
 async fn wait(thread: &Entity<Thread>, timeout: Option<Duration>, cx: &mut AsyncApp) -> Reply {
+    if let Err(err) = load_history(thread, cx).await {
+        return fail(err);
+    }
     let deadline = timeout.map(|t| Instant::now() + t);
     // The turn may not have registered as running yet: give it a moment.
     let settle = Instant::now() + Duration::from_millis(1500);
@@ -814,9 +832,13 @@ async fn wait(thread: &Entity<Thread>, timeout: Option<Duration>, cx: &mut Async
 fn finished(thread: &Entity<Thread>, cx: &App) -> String {
     let t = thread.read(cx);
     let mut out = format!("{} is idle.", t.id);
+    let items = match t.history() {
+        Ok(items) => items,
+        Err(err) => return err,
+    };
     let last_user =
-        t.items.iter().rposition(|i| matches!(i.kind, ItemKind::User { .. })).unwrap_or(0);
-    for item in &t.items[last_user..] {
+        items.iter().rposition(|i| matches!(i.kind, ItemKind::User { .. })).unwrap_or(0);
+    for item in &items[last_user..] {
         match &item.kind {
             ItemKind::Assistant { text, .. } if !text.trim().is_empty() => {
                 out.push_str("\n\n");
@@ -881,7 +903,11 @@ fn show(thread: &Entity<Thread>, last: usize, cx: &App) -> String {
             ));
         }
     }
-    let entries: Vec<String> = t.items.iter().filter_map(entry).collect();
+    let items = match t.history() {
+        Ok(items) => items,
+        Err(err) => return err,
+    };
+    let entries: Vec<String> = items.iter().filter_map(entry).collect();
     let skip = entries.len().saturating_sub(last);
     if skip > 0 {
         out.push_str(&format!("\n\n… {skip} earlier entries"));
@@ -961,7 +987,7 @@ fn tool_summary(name: &str, input: &serde_json::Value) -> String {
 
 /// An error notice the last action added (e.g. the CLI couldn't start).
 fn last_notice_error(thread: &Thread) -> Option<String> {
-    match thread.items.last().map(|i| &i.kind) {
+    match thread.history().ok()?.last().map(|i| &i.kind) {
         Some(ItemKind::Notice { text, error: true }) => Some(text.clone()),
         _ => None,
     }

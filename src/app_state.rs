@@ -351,25 +351,16 @@ impl AppState {
             // The ids kept (no file: dropped), and whether each is unreadable.
             let mut kept: Vec<(&str, bool)> = Vec::new();
             for id in &entry.threads {
-                let snapshot = match store::load_thread(id) {
-                    Ok(Some(snapshot)) => snapshot,
+                let thread = match Self::restore_thread(id, cx) {
+                    Ok(Some(thread)) => thread,
                     Ok(None) => continue,
-                    // Keep it listed, or the next save would drop it for good.
-                    Err(_) => {
+                    Err(err) => {
+                        log!("[store] couldn't restore thread {id}: {err:#}");
                         kept.push((id, true));
                         continue;
                     }
                 };
                 kept.push((id, false));
-                // A restart in place hands over the thread's live process.
-                let thread = match crate::handoff::take_thread(id) {
-                    Some(handoff) => cx.new(|cx| {
-                        let mut thread = Thread::from_store(snapshot, true);
-                        thread.adopt(handoff, cx);
-                        thread
-                    }),
-                    None => cx.new(|_| Thread::from_store(snapshot, false)),
-                };
                 self.register_thread(&thread, cx);
                 threads.push(thread);
             }
@@ -396,6 +387,21 @@ impl AppState {
                 project.threads.sort_by_key(|t| std::cmp::Reverse(t.read(cx).updated_at));
             }
         }
+    }
+
+    fn restore_thread(id: &str, cx: &mut Context<Self>) -> anyhow::Result<Option<Entity<Thread>>> {
+        let reader = store::database::ThreadReader::new(id)?;
+        let Some(mut thread) = Thread::restore(reader, crate::handoff::has_thread(id))? else {
+            return Ok(None);
+        };
+        // Claim a process only after its transcript has loaded. Otherwise
+        // discard_unclaimed still needs to clean it up.
+        Ok(Some(cx.new(|cx| {
+            if let Some(handoff) = crate::handoff::take_thread(id) {
+                thread.adopt(handoff, cx);
+            }
+            thread
+        })))
     }
 
     // ---- Queries -------------------------------------------------------------
@@ -454,7 +460,7 @@ impl AppState {
             // restart in place mid-prompt).
             let pending = (dirty.is_some() || !tracked(&t.id)).then(|| pending_prompts(t));
             let unseen = t.finished_unseen();
-            (t.id.clone(), dirty, t.items.len(), t.status.clone(), pending, unseen, tokens)
+            (t.id.clone(), dirty, t.item_count(), t.status.clone(), pending, unseen, tokens)
         });
         let entry = self.revs.entry(id.clone()).or_default();
         let first_sync = entry.status.is_none();
@@ -660,6 +666,7 @@ impl AppState {
             return;
         }
         let id = thread.read(cx).id.clone();
+        thread.update(cx, |t, cx| t.load_history(cx));
         self.active = Some(thread);
         cx.emit(AppEvent::ActiveThreadChanged(Some(id)));
         self.schedule_save(cx);
@@ -788,7 +795,7 @@ impl AppState {
             .find(|t| {
                 let t = t.read(cx);
                 // Not one a plugin set up for its own use.
-                t.items.is_empty()
+                t.item_count() == 0
                     && t.plugin_source.is_none()
                     && t.parent.is_none()
                     && t.cwd == path
@@ -996,7 +1003,7 @@ impl AppState {
             if p.session_id.is_none() {
                 return Err("This thread needs a conversation before it can be forked.".into());
             }
-            let bytes = store::encode_thread(&p.snapshot()).map_err(|err| format!("{err:#}"))?;
+            let bytes = store::encode_thread(&p.snapshot()?).map_err(|err| format!("{err:#}"))?;
             (bytes, p.title.as_ref().map_or_else(|| "New thread".to_owned(), ToString::to_string))
         };
         let mut snapshot: store::ThreadSnapshot =
@@ -1023,10 +1030,11 @@ impl AppState {
         let (bytes, title) = {
             let p = parent.read(cx);
             // Only what it needs: the encoding copies every item.
+            let items = p.history()?;
             p.item_index(item)
-                .and_then(|ix| p.items[ix].fork_from.as_ref())
+                .and_then(|ix| items[ix].fork_from.as_ref())
                 .ok_or_else(|| "There's no forking from there.".to_owned())?;
-            let bytes = store::encode_thread(&p.snapshot()).map_err(|err| format!("{err:#}"))?;
+            let bytes = store::encode_thread(&p.snapshot()?).map_err(|err| format!("{err:#}"))?;
             (bytes, p.title.as_ref().map_or_else(|| "New thread".to_owned(), ToString::to_string))
         };
         let mut snapshot: store::ThreadSnapshot =
@@ -1160,12 +1168,12 @@ impl AppState {
         let thread = self.thread(id, cx).ok_or_else(|| format!("No thread {id}."))?;
         let entry = {
             let t = thread.read(cx);
-            if t.items.is_empty() && t.plugin_source.is_none() {
+            if t.item_count() == 0 && t.plugin_source.is_none() {
                 None
             } else {
-                let bytes =
-                    store::encode_thread(&t.snapshot()).map_err(|err| format!("{err:#}"))?;
-                Some((bytes, archived_entry(t, self.project_of(&thread))))
+                let snapshot = t.snapshot()?;
+                let bytes = store::encode_thread(&snapshot).map_err(|err| format!("{err:#}"))?;
+                Some((bytes, archived_entry(t, snapshot.items, self.project_of(&thread))))
             }
         };
         self.detach_thread(id, cx);
@@ -1309,6 +1317,9 @@ impl AppState {
     ) -> Result<(), String> {
         // Every check first, so either all of them move or none does.
         let (movers, folder) = self.check_move(id, folder, cx)?;
+        for thread in &movers {
+            thread.update(cx, |t, _| t.prepare_history())?;
+        }
         for thread in &movers {
             thread.update(cx, |t, cx| t.move_to_folder(folder.clone(), cx));
         }
@@ -1799,7 +1810,7 @@ impl AppState {
                     // Untouched threads aren't worth keeping, except plugin
                     // threads (they're how you get back to a plugin's source)
                     // and threads a plugin started and set up.
-                    if thread.items.is_empty()
+                    if thread.item_count() == 0
                         && thread.plugin_source.is_none()
                         && thread.parent.is_none()
                         && !keep.contains(&thread.id)
@@ -1878,9 +1889,12 @@ fn move_to<T>(items: &mut Vec<T>, from: usize, to: usize) -> bool {
     true
 }
 
-fn archived_entry(t: &Thread, project: Option<PathBuf>) -> ArchivedEntry {
-    let preview = t
-        .items
+fn archived_entry(
+    t: &Thread,
+    items: &[crate::thread::Item],
+    project: Option<PathBuf>,
+) -> ArchivedEntry {
+    let preview = items
         .iter()
         .find_map(|item| match &item.kind {
             crate::thread::ItemKind::User { text, .. } => Some(text.as_str()),
@@ -2080,19 +2094,9 @@ pub fn inherit(child: &mut Vec<String>, parent: &[String]) {
 /// The permission prompts and questions waiting on `thread`, oldest first
 /// (only recent items can be waiting, as in `has_pending_permission`).
 fn pending_prompts(thread: &Thread) -> Vec<Pending> {
-    let mut pending: Vec<Pending> = thread
-        .items
-        .iter()
-        .rev()
-        .take(50)
-        .filter_map(|item| match &item.kind {
-            crate::thread::ItemKind::Tool(tool)
-                if matches!(tool.permission, Some(crate::thread::PermissionState::Pending(_))) =>
-            {
-                Some((tool.id.clone(), item.id, tool.name == "AskUserQuestion"))
-            }
-            _ => None,
-        })
+    let mut pending: Vec<_> = thread
+        .pending_prompts()
+        .map(|(item, tool)| (tool.id.clone(), item, tool.name == "AskUserQuestion"))
         .collect();
     pending.reverse();
     pending
@@ -2229,7 +2233,9 @@ mod tests {
             provider: Some("hal.claude".into()),
             ..Default::default()
         });
-        original.items.push(Item {
+        let bytes = store::encode_thread(&original.snapshot().unwrap()).unwrap();
+        let mut fork: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
+        fork.items.push(Item {
             id: 3,
             kind: ItemKind::TurnEnd { result: Default::default(), turn_cost: Some(1.5) },
             at: None,
@@ -2238,8 +2244,6 @@ mod tests {
             git: None,
             turn_id: Some("turn-1".into()),
         });
-        let bytes = store::encode_thread(&original.snapshot()).unwrap();
-        let mut fork: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
         as_fork(&mut fork, "T", 20);
         assert_ne!(fork.id, original.id);
         assert_eq!((fork.title.as_deref(), fork.total_cost), (Some("T (fork)"), 0.));
@@ -2272,6 +2276,8 @@ mod tests {
             (ItemKind::Assistant { text: "r".into(), streaming: false }, at("r2")),
             (end(), at("a2")),
         ];
+        let bytes = store::encode_thread(&original.snapshot().unwrap()).unwrap();
+        let mut original: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
         for (id, (kind, fork_from)) in (0..).zip(items) {
             original.items.push(Item {
                 id,
@@ -2284,7 +2290,7 @@ mod tests {
             });
         }
         let fork = |item: u64| {
-            let bytes = store::encode_thread(&original.snapshot()).unwrap();
+            let bytes = serde_json::to_vec(&original).unwrap();
             let mut fork: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
             as_fork(&mut fork, "T", 20);
             cut_at(&mut fork, item).map(|()| fork)
@@ -2336,7 +2342,7 @@ mod tests {
         let write = |id: &str, bytes: &str, seq: Option<u64>| ThreadWrite {
             id: id.into(),
             bytes: bytes.into(),
-            from: 0,
+            from: Some(0),
             seq,
         };
         // A failed v1 (batch 5) back in the queue; v2 being written (batch 6).
@@ -2355,7 +2361,7 @@ mod tests {
         let write = |bytes: &str, seq: Option<u64>| ThreadWrite {
             id: "a".into(),
             bytes: bytes.into(),
-            from: 0,
+            from: Some(0),
             seq,
         };
         let mut writes = Vec::new();

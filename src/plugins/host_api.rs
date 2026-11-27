@@ -146,12 +146,15 @@ impl Host for HostState {
             return Vec::new();
         };
         let revs = state.item_revs(&thread);
-        entity
-            .read(cx)
-            .items
-            .iter()
-            .enumerate()
-            .map(|(ix, item)| t::ItemKey { id: item.id, rev: revs.get(ix).copied().unwrap_or(0) })
+        let ids = match entity.read(cx).item_ids() {
+            Ok(ids) => ids,
+            Err(err) => {
+                log!("[store] couldn't read item keys for {thread}: {err:#}");
+                return Vec::new();
+            }
+        };
+        ids.enumerate()
+            .map(|(ix, id)| t::ItemKey { id, rev: revs.get(ix).copied().unwrap_or(0) })
             .collect()
     }
 
@@ -160,8 +163,7 @@ impl Host for HostState {
         let cx = self.app();
         let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
         let thread = entity.read(cx);
-        let ix = thread.item_index(item)?;
-        Some(convert_item(&thread.items[ix].kind, &thread.cwd))
+        Some(convert_item(&thread.item(item)?.kind, &thread.cwd))
     }
 
     fn item_sender(&mut self, thread: String, item: u64) -> Option<t::MessageSender> {
@@ -169,8 +171,7 @@ impl Host for HostState {
         let cx = self.app();
         let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
         let thread = entity.read(cx);
-        let ix = thread.item_index(item)?;
-        match &thread.items[ix].kind {
+        match &thread.item(item)?.kind {
             ItemKind::User { sender: Some(sender), .. } => Some(to_wit_sender(sender, cx)),
             _ => None,
         }
@@ -183,7 +184,7 @@ impl Host for HostState {
             return Vec::new();
         };
         let thread = entity.read(cx);
-        match thread.item_index(item).map(|ix| &thread.items[ix].kind) {
+        match thread.item(item).map(|item| &item.kind) {
             Some(ItemKind::User { meta, .. }) => {
                 meta.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
             }
@@ -342,7 +343,7 @@ impl Host for HostState {
         let cx = self.app();
         let Some(entity) = app_state::get(cx).read(cx).thread(&thread, cx) else { return false };
         let thread = entity.read(cx);
-        thread.item_index(item).is_some_and(|ix| thread.items[ix].fork_from.is_some())
+        thread.item(item).is_some_and(|item| item.fork_from.is_some())
     }
 
     fn item_time(&mut self, thread: String, item: u64) -> Option<u64> {
@@ -350,7 +351,7 @@ impl Host for HostState {
         let cx = self.app();
         let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
         let thread = entity.read(cx);
-        thread.items[thread.item_index(item)?].at
+        thread.item(item)?.at
     }
 
     fn models(&mut self) -> Vec<t::ModelInfo> {
@@ -629,7 +630,7 @@ impl Host for HostState {
             .thread(&thread, cx)
             .ok_or_else(|| format!("There's no thread {thread}."))?;
         let t = entity.read(cx);
-        if !t.items.is_empty() || t.session_id.is_some() {
+        if t.item_count() != 0 || t.session_id.is_some() {
             return Err("Only a thread that hasn't started can move to a new worktree.".to_owned());
         }
         let main = git::checkout(&t.cwd).and_then(|c| c.main).ok_or_else(|| {

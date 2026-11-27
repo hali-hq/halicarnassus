@@ -417,6 +417,8 @@ pub struct PluginView {
     /// fading out as it closes, whose plugin may have moved on (a palette
     /// that cleared its query).
     pub frozen: bool,
+    /// A mounted conversation waits for its shared background transcript read.
+    history_ready: bool,
     /// Where its gliding nodes were (`glide-nodes`), the id prefixes that
     /// glide, and whether they may glide now: as of this render.
     glides: glide::Tracks,
@@ -594,6 +596,23 @@ impl PluginView {
             parent: mount.parent,
             slot: mount.slot.into(),
         };
+        let history = mount
+            .reference
+            .strip_prefix("thread:")
+            .and_then(|id| crate::app_state::get(cx).read(cx).thread(id, cx))
+            .and_then(|thread| thread.update(cx, |t, cx| t.load_history(cx)));
+        let history_ready = history.is_none();
+        if let Some(history) = history {
+            cx.spawn(async move |view, cx| {
+                let result = history.await;
+                let _ = view.update(cx, |view, cx| {
+                    view.history_ready = result.is_ok();
+                    view.error = result.err();
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         PluginView {
             record,
             plugin,
@@ -602,6 +621,7 @@ impl PluginView {
             fit_height: false,
             passive: false,
             frozen: false,
+            history_ready,
             glides: glide::Tracks::default(),
             glide_prefixes: Vec::new(),
             gliding: false,
@@ -692,7 +712,7 @@ impl PluginView {
     /// Whether what the view draws changed: its nodes, its error, or the
     /// plugin's build.
     fn refresh(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.frozen {
+        if self.frozen || !self.history_ready {
             return false;
         }
         let epoch = cx.try_global::<RenderEpoch>().map_or(0, |e| e.0);

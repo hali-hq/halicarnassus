@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures::StreamExt;
+use futures::{FutureExt as _, StreamExt, future::Shared};
 use gpui::{App, AppContext as _, Context, EventEmitter, SharedString, Task};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -28,7 +28,7 @@ use crate::{
     git,
     import::ImportOrigin,
     project,
-    store::{self, ThreadSnapshot, ThreadSnapshotRef},
+    store::{self, ThreadSnapshot, ThreadSnapshotRef, database::ThreadReader},
     tokens::{TokenLog, TurnRecord, TurnStatus},
 };
 
@@ -429,7 +429,10 @@ pub struct Thread {
     pub mode: PermissionMode,
     /// Mode to return to once a plan is approved.
     mode_before_plan: Option<PermissionMode>,
-    pub items: Vec<Item>,
+    // Mutable only after prepare_history. Read-only host calls can fill the
+    // deferred cache through a shared borrow.
+    items: Vec<Item>,
+    deferred: Option<DeferredItems>,
     pub status: ThreadStatus,
     pub session_id: Option<String>,
     /// The concrete model the CLI reported for the current session.
@@ -662,6 +665,17 @@ pub enum StreamedKind {
     Thinking,
 }
 
+pub type HistoryLoad = Shared<Task<Result<(), String>>>;
+
+struct DeferredItems {
+    reader: ThreadReader,
+    loading: Option<HistoryLoad>,
+    count: usize,
+    ids: std::cell::OnceCell<Vec<u64>>,
+    // The first interrupted item repaired on read goes into the next save.
+    body: std::cell::OnceCell<(Vec<Item>, usize)>,
+}
+
 impl Thread {
     /// The process id of its live Claude session, if it has one.
     pub fn session_pid(&self) -> Option<i32> {
@@ -716,6 +730,7 @@ impl Thread {
             mode,
             mode_before_plan: None,
             items: Vec::new(),
+            deferred: None,
             status: ThreadStatus::Idle,
             session_id: None,
             resolved_model: None,
@@ -794,7 +809,7 @@ impl Thread {
     /// and when it was not spawned as a child of another thread or plugin.
     pub fn is_untouched(&self) -> bool {
         !self.has_started()
-            && self.items.is_empty()
+            && self.item_count() == 0
             && self.outbox.is_empty()
             && self.parent.is_none()
     }
@@ -876,14 +891,156 @@ impl Thread {
         thread
     }
 
-    /// Restore a saved thread exactly as saved, mid-turn state included (for
-    /// a thread whose process is being handed over; see [`Thread::adopt`]).
-    pub fn from_store(snapshot: ThreadSnapshot, handed_over: bool) -> Self {
+    /// Handoffs refer to positions in the running transcript. Recovery
+    /// notices also append to the saved items. Idle threads need only a
+    /// header until a pane, provider or other history consumer asks.
+    pub fn restore(reader: ThreadReader, handed_over: bool) -> anyhow::Result<Option<Self>> {
+        let Some((mut snapshot, count)) = reader.header()? else { return Ok(None) };
+        let deferred = count != 0
+            && !handed_over
+            && snapshot.worktree_pending.is_none()
+            && snapshot.resume_pending.is_none();
+        if !deferred && count != 0 {
+            snapshot.items = reader.items()?;
+            anyhow::ensure!(
+                snapshot.items.len() == count,
+                "stored item count changed for {}",
+                snapshot.id
+            );
+        }
         let mut thread = Self::restore_snapshot(snapshot, true);
         if !handed_over {
             thread.settle_interrupted();
         }
-        thread
+        if deferred {
+            thread.persisted_empty = false;
+            thread.deferred = Some(DeferredItems {
+                reader,
+                count,
+                ids: Default::default(),
+                body: Default::default(),
+                loading: None,
+            });
+        }
+        Ok(Some(thread))
+    }
+
+    pub fn item_count(&self) -> usize {
+        self.deferred.as_ref().map_or(self.items.len(), |stored| stored.count)
+    }
+
+    /// Plugins can ask for keys alone, even across all sidebar threads.
+    pub fn item_ids(&self) -> anyhow::Result<impl Iterator<Item = u64> + '_> {
+        let mut keys = &[][..];
+        let mut items = self.items.as_slice();
+        if let Some(stored) = &self.deferred {
+            if let Some((body, _)) = stored.body.get() {
+                items = body;
+            } else {
+                keys = match stored.ids.get() {
+                    Some(ids) => ids,
+                    None => {
+                        let ids = stored.reader.item_ids()?;
+                        anyhow::ensure!(
+                            ids.len() == stored.count,
+                            "missing items in thread {}",
+                            self.id
+                        );
+                        stored.ids.get_or_init(|| ids)
+                    }
+                };
+            }
+        }
+        Ok(keys.iter().copied().chain(items.iter().map(|item| item.id)))
+    }
+
+    /// Shared host reads (including secondary panes) and CLI inspection.
+    /// Failed reads leave the keys intact and can be retried.
+    pub fn history(&self) -> Result<&[Item], String> {
+        let Some(stored) = &self.deferred else { return Ok(&self.items) };
+        if let Some((items, _)) = stored.body.get() {
+            return Ok(items);
+        }
+        let items = Self::read_history(&stored.reader, &self.id)?;
+        Self::cache_history(stored, items, &self.id)
+    }
+
+    fn read_history(reader: &ThreadReader, id: &str) -> Result<(Vec<Item>, usize), String> {
+        let mut items =
+            reader.items().map_err(|err| format!("Couldn't load thread {id}: {err:#}"))?;
+        let from = Self::settle_items(&mut items);
+        Ok((items, from))
+    }
+
+    fn cache_history<'a>(
+        stored: &'a DeferredItems,
+        body: (Vec<Item>, usize),
+        id: &str,
+    ) -> Result<&'a [Item], String> {
+        if body.0.len() != stored.count {
+            return Err(format!("Stored item count changed for thread {id}"));
+        }
+        Ok(&stored.body.get_or_init(|| body).0)
+    }
+
+    /// Mounted panes and CLI requests can await one shared background read.
+    /// A synchronous provider/plugin operation may already have loaded or
+    /// changed the transcript by the time that read completes.
+    pub fn load_history(&mut self, cx: &mut Context<Self>) -> Option<HistoryLoad> {
+        let stored = self.deferred.as_mut()?;
+        if stored.body.get().is_some() {
+            return None;
+        }
+        if let Some(load) = &stored.loading {
+            return Some(load.clone());
+        }
+        let id = self.id.clone();
+        let reader = stored.reader.clone();
+        let load = cx
+            .spawn(async move |thread, cx| {
+                let body =
+                    cx.background_spawn(async move { Self::read_history(&reader, &id) }).await;
+                thread
+                    .update(cx, |thread, _| {
+                        if let Some(stored) = &mut thread.deferred {
+                            stored.loading = None;
+                            if stored.body.get().is_none() {
+                                Self::cache_history(stored, body?, &thread.id)?;
+                            }
+                            thread.take_cached_history();
+                        }
+                        Ok(())
+                    })
+                    .map_err(|err| err.to_string())?
+            })
+            .shared();
+        stored.loading = Some(load.clone());
+        Some(load)
+    }
+
+    /// Promote the read cache before a turn or another transcript mutation.
+    pub fn prepare_history(&mut self) -> Result<(), String> {
+        if self.deferred.is_some() {
+            self.history()?;
+            self.take_cached_history();
+        }
+        Ok(())
+    }
+
+    fn take_cached_history(&mut self) {
+        if let Some(stored) = &mut self.deferred
+            && let Some((items, from)) = stored.body.take()
+        {
+            self.set_items(items);
+            self.persist_from = self.persist_from.min(from);
+            self.deferred = None;
+        }
+    }
+
+    fn set_items(&mut self, items: Vec<Item>) {
+        self.next_item_id = items.iter().map(|i| i.id + 1).max().unwrap_or(0);
+        self.unnamed_from = self.next_item_id;
+        self.items = items;
     }
 
     fn from_snapshot_as_is(snapshot: ThreadSnapshot) -> Self {
@@ -937,13 +1094,12 @@ impl Thread {
         {
             thread.checkout = Some(claude_worktree_checkout(main, name));
         }
-        thread.items = snapshot.items;
+        thread.set_items(snapshot.items);
         if persisted {
             thread.persist_from = usize::MAX;
             thread.persisted_empty = thread.items.is_empty();
         }
-        thread.next_item_id = thread.items.iter().map(|i| i.id + 1).max().unwrap_or(0);
-        thread.unnamed_from = thread.next_item_id;
+
         thread.outbox = snapshot.outbox;
         thread.next_outgoing_id = thread.outbox.iter().map(|o| o.id + 1).max().unwrap_or(0);
         thread.cache = snapshot.cache;
@@ -1000,24 +1156,29 @@ impl Thread {
         for outgoing in &mut self.outbox {
             outgoing.state = OutgoingState::Queued;
         }
-        for (ix, item) in self.items.iter_mut().enumerate() {
+        self.persist_from = self.persist_from.min(Self::settle_items(&mut self.items));
+    }
+
+    fn settle_items(items: &mut [Item]) -> usize {
+        let mut from = usize::MAX;
+        for (ix, item) in items.iter_mut().enumerate() {
             match &mut item.kind {
                 ItemKind::Assistant { streaming, .. } | ItemKind::Thinking { streaming, .. }
                     if *streaming =>
                 {
-                    self.persist_from = self.persist_from.min(ix);
+                    from = from.min(ix);
                     *streaming = false
                 }
                 ItemKind::Tool(tool) => {
                     if matches!(tool.permission, Some(PermissionState::Pending(_))) {
-                        self.persist_from = self.persist_from.min(ix);
+                        from = from.min(ix);
                         tool.permission = Some(PermissionState::Denied);
                     }
                     for step in &mut tool.subagent {
                         if let SubStep::Tool { status, .. } = step
                             && *status == SubStatus::Running
                         {
-                            self.persist_from = self.persist_from.min(ix);
+                            from = from.min(ix);
                             *status = SubStatus::Failed;
                         }
                     }
@@ -1025,9 +1186,14 @@ impl Thread {
                 _ => {}
             }
         }
+        from
     }
 
-    pub fn snapshot(&self) -> ThreadSnapshotRef<'_> {
+    pub fn snapshot(&self) -> Result<ThreadSnapshotRef<'_>, String> {
+        Ok(self.snapshot_with(self.history()?))
+    }
+
+    fn snapshot_with<'a>(&'a self, items: &'a [Item]) -> ThreadSnapshotRef<'a> {
         ThreadSnapshotRef {
             id: &self.id,
             title: self.title.as_deref(),
@@ -1062,7 +1228,7 @@ impl Thread {
             tokens: &self.tokens,
             turns: &self.turns,
             forked_from_item: self.forked_from_item,
-            items: &self.items,
+            items,
         }
     }
 
@@ -1206,13 +1372,18 @@ impl Thread {
 
     /// Encode metadata and the changed suffix. A final save may have to supersede an in-flight write.
     pub fn encode_changes(&mut self, full: bool) -> anyhow::Result<store::ThreadWrite> {
-        let mut snapshot = self.snapshot();
+        self.take_cached_history();
+        if self.deferred.is_some() {
+            let bytes = store::encode_thread(&self.snapshot_with(&[]))?;
+            return Ok(store::ThreadWrite { id: self.id.clone(), bytes, from: None, seq: None });
+        }
+        let mut snapshot = self.snapshot_with(&self.items);
         let from = if full { 0 } else { self.persist_from.min(snapshot.items.len()) };
         snapshot.items = &snapshot.items[from..];
         let bytes = store::encode_thread(&snapshot)?;
         self.persist_from = usize::MAX;
         self.persisted_empty = self.items.is_empty();
-        Ok(store::ThreadWrite { id: self.id.clone(), bytes, from, seq: None })
+        Ok(store::ThreadWrite { id: self.id.clone(), bytes, from: Some(from), seq: None })
     }
 
     pub fn take_persist_dirty(&mut self) -> bool {
@@ -1221,7 +1392,9 @@ impl Thread {
 
     /// Have the next save write this thread out in full.
     pub fn mark_persist_dirty(&mut self) {
-        self.persist_from = 0;
+        if self.deferred.is_none() {
+            self.persist_from = 0;
+        }
         self.persist_dirty = true;
     }
 
@@ -1254,9 +1427,19 @@ impl Thread {
     }
 
     pub fn has_pending_permission(&self) -> bool {
-        self.items.iter().rev().take(50).any(|item| {
-            matches!(&item.kind, ItemKind::Tool(tool)
-                if matches!(tool.permission, Some(PermissionState::Pending(_))))
+        self.pending_prompts().next().is_some()
+    }
+
+    /// Cold restores settle stale permissions. Only loaded, live items
+    /// can be waiting for an answer. Newest first.
+    pub fn pending_prompts(&self) -> impl Iterator<Item = (u64, &ToolCall)> {
+        self.items.iter().rev().take(50).filter_map(|item| match &item.kind {
+            ItemKind::Tool(tool)
+                if matches!(tool.permission, Some(PermissionState::Pending(_))) =>
+            {
+                Some((item.id, tool.as_ref()))
+            }
+            _ => None,
         })
     }
 
@@ -1272,6 +1455,7 @@ impl Thread {
     }
 
     fn push(&mut self, kind: ItemKind) -> usize {
+        debug_assert!(self.deferred.is_none());
         let ix = self.items.len();
         let fork_from = match &kind {
             // Before it: where the conversation stands now. Before the first
@@ -1458,6 +1642,10 @@ impl Thread {
     }
 
     fn notice(&mut self, text: impl Into<String>, error: bool) {
+        if let Err(err) = self.prepare_history() {
+            log!("[thread] {err}");
+            return;
+        }
         self.push(ItemKind::Notice { text: text.into(), error });
     }
 
@@ -1576,6 +1764,10 @@ impl Thread {
     ) {
         let text = text.trim().to_owned();
         if text.is_empty() && attachments.is_empty() {
+            return;
+        }
+        if let Err(err) = self.prepare_history() {
+            log!("[thread] {err}");
             return;
         }
         if self.worktree_pending.is_some() || self.resume_pending.is_some() {
@@ -1888,7 +2080,7 @@ impl Thread {
                 ),
             }
         }
-        if self.has_started() || !self.items.is_empty() {
+        if self.has_started() || self.item_count() != 0 {
             self.notice(format!("Moved here from {}.", from.display()), false);
         }
         self.persist_dirty = true;
@@ -1963,7 +2155,7 @@ impl Thread {
     /// The main checkout of the repository an untouched thread is in, for
     /// [`Thread::move_to_new_worktree`].
     fn worktree_main(&self) -> Result<PathBuf, String> {
-        if !self.items.is_empty()
+        if self.item_count() != 0
             || self.session_id.is_some()
             || self.worktree_pending.is_some()
             || self.worktree.is_some()
@@ -2062,6 +2254,10 @@ impl Thread {
     /// Send a queued message now (it steers while a turn runs), still from
     /// whoever sent it.
     pub fn send_queued(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Err(err) = self.prepare_history() {
+            log!("[thread] {err}");
+            return;
+        }
         let Some(ix) =
             self.outbox.iter().position(|o| o.id == id && o.state == OutgoingState::Queued)
         else {
@@ -2428,6 +2624,10 @@ impl Thread {
 
     /// Dev hook: expand every tool call.
     pub fn dev_expand_tools(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.prepare_history() {
+            log!("[thread] {err}");
+            return;
+        }
         for ix in 0..self.items.len() {
             if let ItemKind::Tool(tool) = &mut self.items[ix].kind {
                 tool.expanded = true;
@@ -2438,6 +2638,10 @@ impl Thread {
     }
 
     pub fn toggle_expanded(&mut self, item_ix: usize, cx: &mut Context<Self>) {
+        if let Err(err) = self.prepare_history() {
+            log!("[thread] {err}");
+            return;
+        }
         match self.items.get_mut(item_ix).map(|i| &mut i.kind) {
             Some(ItemKind::Tool(tool)) => tool.expanded = !tool.expanded,
             Some(ItemKind::Thinking { expanded, .. }) => *expanded = !*expanded,
@@ -3483,7 +3687,17 @@ impl Thread {
 
     /// Index of the item with this id (ids ascend with position).
     pub fn item_index(&self, id: u64) -> Option<usize> {
-        self.items.binary_search_by_key(&id, |item| item.id).ok()
+        self.history().ok()?.binary_search_by_key(&id, |item| item.id).ok()
+    }
+
+    pub fn item(&self, id: u64) -> Option<&Item> {
+        match self.history() {
+            Ok(items) => Some(&items[items.binary_search_by_key(&id, |item| item.id).ok()?]),
+            Err(err) => {
+                log!("[store] {err}");
+                None
+            }
+        }
     }
 
     pub fn find_tool(&self, id: &str) -> Option<usize> {
@@ -3958,7 +4172,7 @@ mod tests {
             submitted_at_ms: None,
             envelope: Envelope::default(),
         });
-        let bytes = store::encode_thread(&thread.snapshot()).unwrap();
+        let bytes = store::encode_thread(&thread.snapshot().unwrap()).unwrap();
         let back = Thread::from_snapshot(serde_json::from_slice(&bytes).unwrap());
         assert_eq!(back.resume_pending, None);
         assert_eq!(back.outbox.len(), 1);
@@ -3968,14 +4182,15 @@ mod tests {
         ));
         // Not saved when nothing waits.
         let idle = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
-        let json = String::from_utf8(store::encode_thread(&idle.snapshot()).unwrap()).unwrap();
+        let json =
+            String::from_utf8(store::encode_thread(&idle.snapshot().unwrap()).unwrap()).unwrap();
         assert!(!json.contains("resume_pending"));
     }
 
     #[test]
     fn restored_provider_identity_survives_loading_before_plugins() {
         let thread = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
-        let bytes = store::encode_thread(&thread.snapshot()).unwrap();
+        let bytes = store::encode_thread(&thread.snapshot().unwrap()).unwrap();
         let snapshot = || serde_json::from_slice::<ThreadSnapshot>(&bytes).unwrap();
         assert!(Thread::from_snapshot(snapshot()).provider.is_none());
         let mut saved = snapshot();
@@ -4004,7 +4219,7 @@ mod tests {
             submitted_at_ms: None,
             envelope: Envelope::default(),
         });
-        let bytes = store::encode_thread(&thread.snapshot()).unwrap();
+        let bytes = store::encode_thread(&thread.snapshot().unwrap()).unwrap();
         let back = Thread::from_snapshot(serde_json::from_slice(&bytes).unwrap());
         assert_eq!(back.cwd, Path::new("/repo"));
         assert_eq!(back.worktree_pending, None);
@@ -4016,7 +4231,7 @@ mod tests {
         // Saved while the worktree waited for its name: it never left.
         let mut naming = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
         naming.worktree_pending = Some("/repo".into());
-        let bytes = store::encode_thread(&naming.snapshot()).unwrap();
+        let bytes = store::encode_thread(&naming.snapshot().unwrap()).unwrap();
         let back = Thread::from_snapshot(serde_json::from_slice(&bytes).unwrap());
         assert_eq!(back.cwd, Path::new("/repo"));
         assert!(
@@ -4024,7 +4239,8 @@ mod tests {
         );
         // Not pending: nothing extra on disk.
         let plain = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
-        let json = String::from_utf8(store::encode_thread(&plain.snapshot()).unwrap()).unwrap();
+        let json =
+            String::from_utf8(store::encode_thread(&plain.snapshot().unwrap()).unwrap()).unwrap();
         assert!(!json.contains("worktree_pending"));
     }
 
@@ -4130,13 +4346,15 @@ mod tests {
         assert_eq!((tokens.turns[0].item, tokens.turns[0].models[0].tokens.output), (ends[0], 276));
 
         // Saved and loaded with the thread.
-        let json = app.read(|cx| store::encode_thread(&thread.read(cx).snapshot()).unwrap());
+        let json =
+            app.read(|cx| store::encode_thread(&thread.read(cx).snapshot().unwrap()).unwrap());
         let back = Thread::from_snapshot(serde_json::from_slice(&json).unwrap());
         assert_eq!(back.tokens, tokens);
         // A thread without any writes nothing, and loads without any (as
         // files from before do).
         let plain = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
-        let json = String::from_utf8(store::encode_thread(&plain.snapshot()).unwrap()).unwrap();
+        let json =
+            String::from_utf8(store::encode_thread(&plain.snapshot().unwrap()).unwrap()).unwrap();
         assert!(!json.contains("tokens"), "{json}");
         let back = Thread::from_snapshot(serde_json::from_str(&json).unwrap());
         assert!(back.tokens.is_empty());
@@ -4203,7 +4421,8 @@ mod tests {
         assert_eq!(messages, [named("u1"), named("a1"), None, named("u2"), None]);
 
         // Kept with the thread, and where it's got to.
-        let json = app.read(|cx| store::encode_thread(&thread.read(cx).snapshot()).unwrap());
+        let json =
+            app.read(|cx| store::encode_thread(&thread.read(cx).snapshot().unwrap()).unwrap());
         let mut back = Thread::from_snapshot(serde_json::from_slice(&json).unwrap());
         assert_eq!(back.checkpoint, at("u2"));
         back.push(user("three"));
@@ -4226,7 +4445,8 @@ mod tests {
         });
         // A thread without any writes nothing.
         let plain = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
-        let json = String::from_utf8(store::encode_thread(&plain.snapshot()).unwrap()).unwrap();
+        let json =
+            String::from_utf8(store::encode_thread(&plain.snapshot().unwrap()).unwrap()).unwrap();
         assert!(!json.contains("fork_from") && !json.contains("checkpoint"), "{json}");
     }
 
