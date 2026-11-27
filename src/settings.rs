@@ -146,6 +146,12 @@ pub enum AppIcon {
     GoldenHour,
     /// Bright Mediterranean midday sun with billowing 3D cumulus clouds.
     Midday,
+    /// Starlit moonlit night with warm amber firelight glowing inside the colonnade.
+    Night,
+    /// Brooding storm clouds, forked lightning, and rain-slicked wet stone.
+    Storm,
+    /// Follows the local clock across Midday, Golden hour, and Night.
+    Auto,
 }
 
 /// Which releases a release build follows.

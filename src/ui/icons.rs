@@ -1,23 +1,33 @@
 //! A tiny embedded icon set (24×24 stroke SVGs, tinted at render time), plus
 //! the app icon itself.
 
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, sync::Arc, time::Duration};
 
 use anyhow::Result;
-use gpui::{AssetSource, Image, ImageFormat, SharedString, Svg, prelude::*, svg};
+use gpui::{
+    App, AssetSource, Global, Image, ImageFormat, SharedString, Svg, Task, prelude::*, svg,
+};
 
 /// The icon name plugins use for the app icon the user picked. It's drawn in
 /// its own colors, not tinted like the rest. `halicarnassus-<name>` (see
 /// [`AppIcon::name`]) is one icon in particular, for a picker's previews.
 pub const APP_ICON: &str = "halicarnassus";
 
+/// Local-clock boundaries (hours, 0..24) where [`AppIcon::Auto`] transitions:
+/// 06:00 → Golden hour (dawn), 08:00 → Midday, 17:00 → Golden hour (sunset),
+/// 20:00 → Night.
+const AUTO_BOUNDARY_HOURS: [u32; 4] = [6, 8, 17, 20];
+
 impl AppIcon {
-    pub const ALL: [AppIcon; 5] = [
+    pub const ALL: [AppIcon; 8] = [
         AppIcon::Original,
         AppIcon::PaleBlue,
         AppIcon::Blueprint,
-        AppIcon::GoldenHour,
         AppIcon::Midday,
+        AppIcon::GoldenHour,
+        AppIcon::Night,
+        AppIcon::Storm,
+        AppIcon::Auto,
     ];
 
     /// Its name in the contract (`app-icon`) and in icon names.
@@ -28,6 +38,9 @@ impl AppIcon {
             AppIcon::Blueprint => "blueprint",
             AppIcon::GoldenHour => "golden-hour",
             AppIcon::Midday => "midday",
+            AppIcon::Night => "night",
+            AppIcon::Storm => "storm",
+            AppIcon::Auto => "auto",
         }
     }
 
@@ -35,14 +48,56 @@ impl AppIcon {
         Self::ALL.into_iter().find(|icon| icon.name() == name)
     }
 
+    /// Which concrete icon [`AppIcon::Auto`] shows at a given local hour (0..24).
+    pub const fn for_local_hour(hour: u32) -> Self {
+        match hour {
+            6..=7 | 17..=19 => AppIcon::GoldenHour,
+            8..=16 => AppIcon::Midday,
+            _ => AppIcon::Night,
+        }
+    }
+
+    /// Seconds from local `(hour, min, sec)` until the next [`AppIcon::Auto`]
+    /// transition boundary (at least 1 second).
+    pub const fn seconds_until_next_boundary(hour: u32, min: u32, sec: u32) -> u64 {
+        let now_secs = (hour as u64) * 3600 + (min as u64) * 60 + (sec as u64);
+        let mut i = 0;
+        while i < AUTO_BOUNDARY_HOURS.len() {
+            let boundary_secs = (AUTO_BOUNDARY_HOURS[i] as u64) * 3600;
+            if boundary_secs > now_secs {
+                return boundary_secs - now_secs;
+            }
+            i += 1;
+        }
+        // Wrap to tomorrow's first boundary (06:00).
+        let tomorrow = (24 + AUTO_BOUNDARY_HOURS[0] as u64) * 3600;
+        let rem = tomorrow.saturating_sub(now_secs);
+        if rem > 0 { rem } else { 1 }
+    }
+
+    /// Resolve [`AppIcon::Auto`] to the concrete icon for the current local
+    /// time; every other variant returns itself.
+    pub fn resolved(self) -> Self {
+        match self {
+            AppIcon::Auto => {
+                let (hour, _, _) = local_hms();
+                Self::for_local_hour(hour)
+            }
+            other => other,
+        }
+    }
+
     /// The 512 px PNG (`assets/`, made by `scripts/make-icons.sh`).
     pub fn png(self) -> &'static [u8] {
-        match self {
+        match self.resolved() {
             AppIcon::Original => include_bytes!("../../assets/icon.png"),
             AppIcon::PaleBlue => include_bytes!("../../assets/icon-pale-blue.png"),
             AppIcon::Blueprint => include_bytes!("../../assets/icon-blueprint.png"),
             AppIcon::GoldenHour => include_bytes!("../../assets/icon-golden-hour.png"),
             AppIcon::Midday => include_bytes!("../../assets/icon-midday.png"),
+            AppIcon::Night => include_bytes!("../../assets/icon-night.png"),
+            AppIcon::Storm => include_bytes!("../../assets/icon-storm.png"),
+            AppIcon::Auto => unreachable!("resolved() never returns Auto"),
         }
     }
 
@@ -68,9 +123,108 @@ impl AppIcon {
 
 pub use crate::settings::AppIcon;
 
+/// Current local `(hour, minute, second)` via `localtime_r`.
+fn local_hms() -> (u32, u32, u32) {
+    let secs = crate::store::now_unix() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `localtime_r` only reads `secs` and writes into `tm`, both valid
+    // for the duration of the call.
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return (12, 0, 0);
+    }
+    (
+        u32::try_from(tm.tm_hour).unwrap_or(12).min(23),
+        u32::try_from(tm.tm_min).unwrap_or(0).min(59),
+        u32::try_from(tm.tm_sec).unwrap_or(0).min(59),
+    )
+}
+
+/// Holds the single sleep-until-next-boundary task while [`AppIcon::Auto`] is
+/// active, plus the concrete icon last applied so wakeups that don't cross a
+/// boundary avoid unnecessary Dock or view updates.
+struct AutoIconState {
+    timer: Option<Task<()>>,
+    last_applied: Option<AppIcon>,
+}
+
+impl Global for AutoIconState {}
+
+/// Set the Dock icon at startup, arm the [`AppIcon::Auto`] boundary timer if
+/// active, and re-sync when the Mac wakes from sleep.
+pub fn init_dock_icon(cx: &mut App) {
+    cx.set_global(AutoIconState { timer: None, last_applied: None });
+    sync_dock_icon(cx);
+    cx.on_system_wake(|cx| {
+        if AppIcon::current() == AppIcon::Auto {
+            apply_auto_tick(cx);
+        }
+    })
+    .detach();
+}
+
+/// Apply the current Dock icon and arm or cancel the [`AppIcon::Auto`]
+/// boundary timer. Called at startup and whenever `SetAppIcon` runs.
+pub fn sync_dock_icon(cx: &mut App) {
+    crate::set_dock_icon();
+    let current = AppIcon::current();
+    let resolved = current.resolved();
+    if cx.has_global::<AutoIconState>() {
+        cx.update_global::<AutoIconState, _>(|state, _| {
+            state.last_applied = Some(resolved);
+            state.timer = None;
+        });
+    }
+    if current == AppIcon::Auto {
+        arm_auto_timer(cx);
+    }
+}
+
+/// Check whether the local clock moved into a new phase; update the Dock icon
+/// and plugin views only if the concrete icon actually changed, then re-arm.
+fn apply_auto_tick(cx: &mut App) {
+    if AppIcon::current() != AppIcon::Auto {
+        if cx.has_global::<AutoIconState>() {
+            cx.update_global::<AutoIconState, _>(|state, _| state.timer = None);
+        }
+        return;
+    }
+    let resolved = AppIcon::Auto.resolved();
+    let changed =
+        cx.try_global::<AutoIconState>().is_none_or(|state| state.last_applied != Some(resolved));
+    if changed {
+        crate::set_dock_icon();
+        if cx.has_global::<AutoIconState>() {
+            cx.update_global::<AutoIconState, _>(|state, _| state.last_applied = Some(resolved));
+        }
+        crate::plugins::registry::bump_epoch(cx);
+    }
+    arm_auto_timer(cx);
+}
+
+/// Sleep until 1 second past the next local time-of-day boundary, then re-check.
+/// Wakes at most 4 times per day and costs zero CPU in between.
+fn arm_auto_timer(cx: &mut App) {
+    let (h, m, s) = local_hms();
+    // +1s cushion ensures wall-clock `localtime_r` is cleanly inside the new hour.
+    let wait = Duration::from_secs(AppIcon::seconds_until_next_boundary(h, m, s) + 1);
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor().timer(wait).await;
+        let _ = cx.update(apply_auto_tick);
+    });
+    if cx.has_global::<AutoIconState>() {
+        cx.update_global::<AutoIconState, _>(|state, _| state.timer = Some(task));
+    } else {
+        cx.set_global(AutoIconState {
+            timer: Some(task),
+            last_applied: Some(AppIcon::Auto.resolved()),
+        });
+    }
+}
+
 /// `icon` at 512 px, built once (GPUI caches the decoded pixels by the
 /// image's id).
 fn full_size(icon: AppIcon) -> Arc<Image> {
+    let icon = icon.resolved();
     thread_local! {
         static FULL: std::cell::RefCell<std::collections::HashMap<AppIcon, Arc<Image>>> =
             Default::default();
@@ -90,6 +244,7 @@ fn full_size(icon: AppIcon) -> Arc<Image> {
 /// or 88 points came out jagged: fine lines (the blueprint's grid and edges)
 /// fell between the samples. At 2× or less, bilinear is fine.
 pub fn app_icon_at(icon: AppIcon, points: f32) -> Arc<Image> {
+    let icon = icon.resolved();
     thread_local! {
         static SIZED: std::cell::RefCell<std::collections::HashMap<(AppIcon, u32), Arc<Image>>> =
             Default::default();
@@ -530,5 +685,23 @@ mod tests {
                 .expect("valid PNG");
             assert_eq!((img.width(), img.height()), (512, 512));
         }
+    }
+
+    #[test]
+    fn auto_icon_schedule_and_boundaries() {
+        for h in 0..24 {
+            let expected = match h {
+                6..=7 | 17..=19 => AppIcon::GoldenHour,
+                8..=16 => AppIcon::Midday,
+                _ => AppIcon::Night,
+            };
+            assert_eq!(AppIcon::for_local_hour(h), expected, "hour {h}");
+        }
+        assert_eq!(AppIcon::seconds_until_next_boundary(5, 59, 59), 1);
+        assert_eq!(AppIcon::seconds_until_next_boundary(6, 0, 0), 2 * 3600);
+        assert_eq!(AppIcon::seconds_until_next_boundary(8, 0, 0), 9 * 3600);
+        assert_eq!(AppIcon::seconds_until_next_boundary(17, 0, 0), 3 * 3600);
+        assert_eq!(AppIcon::seconds_until_next_boundary(20, 0, 0), 10 * 3600);
+        assert_eq!(AppIcon::seconds_until_next_boundary(23, 59, 59), 6 * 3600 + 1);
     }
 }

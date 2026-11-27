@@ -108,12 +108,15 @@ impl Slot {
 }
 
 /// The app icons (the host's `app-icon` names) and what the picker calls them.
-const APP_ICONS: [(&str, &str); 5] = [
+const APP_ICONS: [(&str, &str); 8] = [
     ("original", "Original"),
     ("pale-blue", "Pale blue"),
     ("blueprint", "Blueprint"),
-    ("golden-hour", "Golden hour"),
     ("midday", "Midday"),
+    ("golden-hour", "Golden hour"),
+    ("night", "Night"),
+    ("storm", "Storm"),
+    ("auto", "Auto"),
 ];
 
 // The former segmented controls stored indexes. These stops also keep the
@@ -702,7 +705,7 @@ impl Plugin for Themes {
             .setting(
                 "app-icon",
                 "App icon",
-                "icon dock logo blueprint blue original golden hour sunset midday daylight clouds cumulus sky mountain rock",
+                "icon dock logo blueprint blue original golden hour sunset midday daylight clouds cumulus night moon stars torch storm lightning rain auto time of day sky mountain rock",
             )
             .command("settings", "Appearance…", None);
         for theme in THEMES {
@@ -803,7 +806,7 @@ impl Plugin for Themes {
             .child(div().pt(8.).child(settings_heading("App icon", hl == Some("app-icon"))))
             .child(Self::app_icons())
             .child(
-                text("In the Dock and ⌘Tab while the app runs, and in the app. Finder keeps the one the app came with.")
+                text("In the Dock and ⌘Tab while the app runs, and in the app. Auto follows the local clock (Midday, Golden hour, Night). Finder keeps the one the app came with.")
                     .text_xs()
                     .text_color("text-faint"),
             )

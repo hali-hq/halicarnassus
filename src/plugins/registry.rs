@@ -2255,7 +2255,7 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::Relaunch => cx.defer(crate::data_folder::relaunch),
             Effect::SetAppIcon(icon) => {
                 match crate::settings::update(|s| s.app_icon = Some(icon)) {
-                    Ok(()) => crate::set_dock_icon(),
+                    Ok(()) => crate::ui::icons::sync_dock_icon(cx),
                     Err(err) => plugin_log!(
                         plugin_id,
                         "[plugin {plugin_id}] couldn't save the app icon: {err}"

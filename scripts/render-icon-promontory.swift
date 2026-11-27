@@ -1,7 +1,9 @@
 // GPU path-tracer (Apple Metal + hardware ray tracing) for Halicarnassus promontory
 // icon variants:
-//   PRESET=golden-hour (default): low amber sunset sun, deep sapphire-to-amber sky, backlit clouds
-//   PRESET=midday: bright Mediterranean midday sun, deep azure sky, 3D volumetric bubbly cumulus clouds
+//   PRESET=golden-hour (default): low westerly sunset sun, deep sapphire-to-amber sky, backlit clouds
+//   PRESET=midday:                high easterly sun, deep Aegean sky, 3D volumetric bubbly cumulus clouds
+//   PRESET=night:                 starlit midnight sky, silver moonlight, warm amber colonnade torchlight
+//   PRESET=storm:                 brooding 3D thunderheads, forked lightning bolt, wet rain-slicked stone
 //
 // Usage: render-icon-promontory <out.png> [size=1024] [spp=1024]
 // Build: swiftc -O scripts/render-icon-promontory.swift -o render-icon-promontory
@@ -103,7 +105,7 @@ struct GPUParams {
     var sppBatch: UInt32
     var lutW: UInt32
     var lutH: UInt32
-    var preset: UInt32   // 0 = golden-hour, 1 = midday (cumulus)
+    var preset: UInt32   // 0 = golden-hour, 1 = midday, 2 = night, 3 = storm
     var _pad1: UInt32 = 0
 }
 
@@ -453,29 +455,44 @@ func buildPromontoryBuffers() -> ([V4], [V4]) {
     return (vertsOut, normsOut)
 }
 
-func computeSunColor(sunDir: V, isMidday: Bool) -> V {
-    let rEarth: Float = 6_360_000, rAtm: Float = 6_420_000
-    let betaR = V(5.5e-6, 13.8e-6, 36.0e-6)
-    let betaM = V(16.0e-6, 16.0e-6, 16.0e-6)
-    let betaO3 = V(0.65e-6, 1.88e-6, 0.085e-6) * 1.35
-    let o = V(0, rEarth + 300, 0)
-    let b = simd_dot(o, sunDir)
-    let c = simd_dot(o, o) - rAtm * rAtm
-    let tMax = -b + max(b * b - c, 0).squareRoot()
-    let dt = tMax / 16
-    var od = V(repeating: 0)
-    for i in 0..<16 {
-        let q = o + sunDir * ((Float(i) + 0.5) * dt)
-        let h = max(simd_length(q) - rEarth, 0)
-        od += V(exp(-h / 8000), exp(-h / 1200), max(0, 1 - abs(h - 25000) / 15000)) * dt
+enum Preset: UInt32 {
+    case goldenHour = 0
+    case midday = 1
+    case night = 2
+    case storm = 3
+}
+
+func computeSunColor(sunDir: V, preset: Preset) -> V {
+    switch preset {
+    case .night:
+        // Cool silvery-blue full moonlight
+        return V(0.50, 0.66, 1.05) * 1.45
+    case .storm:
+        // Stark electric blue-white lightning flash from the left storm strike
+        return V(0.68, 0.84, 1.35) * 6.8
+    case .goldenHour, .midday:
+        let rEarth: Float = 6_360_000, rAtm: Float = 6_420_000
+        let betaR = V(5.5e-6, 13.8e-6, 36.0e-6)
+        let betaM = V(16.0e-6, 16.0e-6, 16.0e-6)
+        let betaO3 = V(0.65e-6, 1.88e-6, 0.085e-6) * 1.35
+        let o = V(0, rEarth + 300, 0)
+        let b = simd_dot(o, sunDir)
+        let c = simd_dot(o, o) - rAtm * rAtm
+        let tMax = -b + max(b * b - c, 0).squareRoot()
+        let dt = tMax / 16
+        var od = V(repeating: 0)
+        for i in 0..<16 {
+            let q = o + sunDir * ((Float(i) + 0.5) * dt)
+            let h = max(simd_length(q) - rEarth, 0)
+            od += V(exp(-h / 8000), exp(-h / 1200), max(0, 1 - abs(h - 25000) / 15000)) * dt
+        }
+        let tau = betaR * od.x + betaM * (1.11 * od.y) + betaO3 * od.z
+        let trans = V(exp(-tau.x), exp(-tau.y), exp(-tau.z))
+        if preset == .midday {
+            return trans * V(1.06, 1.01, 0.94) * 5.8
+        }
+        return trans * V(1.22, 0.94, 0.65) * 10.6
     }
-    let tau = betaR * od.x + betaM * (1.11 * od.y) + betaO3 * od.z
-    let trans = V(exp(-tau.x), exp(-tau.y), exp(-tau.z))
-    if isMidday {
-        // Crisp warm-white Mediterranean midday sun
-        return trans * V(1.06, 1.01, 0.94) * 5.8
-    }
-    return trans * V(1.22, 0.94, 0.65) * 10.6
 }
 
 // MARK: - Embedded Metal Shading Language (MSL) Hardware-RT Path Tracer
@@ -514,7 +531,7 @@ struct GPUParams {
     uint sppBatch;
     uint lutW;
     uint lutH;
-    uint preset;        // 0 = golden-hour, 1 = midday (volumetric bubbly cumulus)
+    uint preset;        // 0 = golden-hour, 1 = midday, 2 = night, 3 = storm
     uint _pad1;
 };
 
@@ -577,7 +594,6 @@ inline float ridgedFbm(float3 p, int octaves) {
     return sum;
 }
 
-/// Inverted 3D Worley noise (1 - F1): creates crisp, rounded convex cauliflower cloud puffs!
 inline float worleyBillow(float3 p) {
     float3 f = floor(p);
     int ix = int(f.x), iy = int(f.y), iz = int(f.z);
@@ -620,7 +636,13 @@ inline float ridged1D(float x, int octaves) {
     return s;
 }
 
-// MARK: - Physical Atmospheres (Golden Hour & Midday Cumulus)
+inline float segDist(float2 p, float2 a, float2 b) {
+    float2 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6f), 0.0f, 1.0f);
+    return length(pa - ba * h);
+}
+
+// MARK: - Physical Atmospheres (Golden Hour, Midday, Night, Storm)
 
 constant float R_EARTH = 6360000.0f;
 constant float R_ATM = 6420000.0f;
@@ -656,7 +678,74 @@ inline float3 sunTransmittance(float3 sunDir) {
     return exp(-tau);
 }
 
-inline float3 evalAtmosphere(float3 dir, float3 sunDir, uint preset, bool includeSunDisk) {
+/// Crisp multi-scale 3D starfield + faint diagonal Milky Way band for the Night sky.
+inline float3 evalStarfield(float3 dir, float3 camRight, float3 camFwd) {
+    if (dir.y < 0.01f) return float3(0.0f);
+    float horizVis = smoothstep(0.01f, 0.14f, dir.y);
+    float3 stars = float3(0.0f);
+
+    // Two layers of crisp pinpoint stars + faint star dust
+    for (int layer = 0; layer < 2; ++layer) {
+        float scale = (layer == 0) ? 105.0f : 235.0f;
+        float3 p = dir * scale;
+        float3 cell = floor(p);
+        int ix = int(cell.x), iy = int(cell.y), iz = int(cell.z);
+        float3 rnd = hash3v(ix + layer * 131, iy + layer * 257, iz + layer * 401);
+        float chance = (layer == 0) ? 0.89f : 0.84f;
+        if (rnd.x > chance) {
+            float3 starPos = cell + 0.22f + 0.56f * hash3v(ix + 19, iy + 73, iz + 149);
+            float d = length(p - starPos);
+            float radius = (layer == 0) ? 0.15f : 0.13f;
+            float b = pow(clamp(1.0f - d / radius, 0.0f, 1.0f), 3.6f);
+            float mag = pow((rnd.x - chance) / (1.0f - chance), 1.45f);
+            float3 tint = mix(float3(0.74f, 0.86f, 1.18f), float3(1.16f, 0.96f, 0.74f), rnd.y);
+            stars += tint * b * mag * ((layer == 0) ? 5.8f : 1.9f);
+        }
+    }
+
+    // Subtle diagonal Milky Way band sweeping across the upper sky behind the Mausoleum
+    float3 hFwd = normalize(float3(camFwd.x, 0.0f, camFwd.z));
+    float3 hRight = normalize(float3(camRight.x, 0.0f, camRight.z));
+    float sx = dot(dir, hRight);
+    float sy = dir.y;
+    float bandCoord = (sy - 0.16f) + sx * 0.42f;
+    float mwEnv = exp(-bandCoord * bandCoord * 46.0f) * smoothstep(0.04f, 0.18f, sy);
+    float mwCloud = fbm(dir * 10.5f + float3(2.1f, 4.7f, 1.3f), 5);
+    float mwDust = smoothstep(0.36f, 0.64f, fbm(dir * 17.0f - float3(3.4f, 1.2f, 6.8f), 4));
+    float3 mwCol = mix(float3(0.035f, 0.055f, 0.115f), float3(0.11f, 0.145f, 0.26f), mwCloud)
+                 * mwEnv * (1.0f - 0.62f * mwDust) * 0.65f;
+
+    return (stars + mwCol) * horizVis;
+}
+
+inline float3 evalAtmosphere(float3 dir, float3 sunDir, float3 camRight, float3 camFwd, uint preset, bool includeSunDisk, bool highDetail) {
+    if (preset == 2u) {
+        // Deep velvety starlit midnight Mediterranean sky (high contrast against moonlit marble & warm amber glow!)
+        float y = clamp(dir.y, 0.0f, 1.0f);
+        float3 zenith = float3(0.0025f, 0.0055f, 0.020f);
+        float3 midSky = float3(0.008f, 0.017f, 0.046f);
+        float3 horizon = float3(0.022f, 0.038f, 0.078f);
+        float3 col = mix(horizon, midSky, smoothstep(0.0f, 0.18f, y));
+        col = mix(col, zenith, smoothstep(0.12f, 0.48f, y));
+        float mu = max(dot(dir, sunDir), 0.0f);
+        col += float3(0.035f, 0.058f, 0.115f) * pow(mu, 4.5f) * 0.65f;
+        if (highDetail) {
+            col += evalStarfield(dir, camRight, camFwd);
+        }
+        return col;
+    }
+
+    if (preset == 3u) {
+        // Deep menacing charcoal-slate Aegean storm sky
+        float y = clamp(dir.y, 0.0f, 1.0f);
+        float3 zenith = float3(0.006f, 0.009f, 0.020f);
+        float3 midSky = float3(0.016f, 0.025f, 0.046f);
+        float3 horizon = float3(0.045f, 0.064f, 0.102f);
+        float3 col = mix(horizon, midSky, smoothstep(0.0f, 0.16f, y));
+        col = mix(col, zenith, smoothstep(0.14f, 0.48f, y));
+        return col;
+    }
+
     float3 dNorm = normalize(float3(dir.x, max(dir.y, 0.002f), dir.z));
     float3 o = float3(0.0f, R_EARTH + 300.0f, 0.0f);
     float tMax = raySphere(o, dNorm, R_ATM).y;
@@ -688,7 +777,6 @@ inline float3 evalAtmosphere(float3 dir, float3 sunDir, uint preset, bool includ
     }
 
     if (preset == 1u) {
-        // Rich, polarized Mediterranean summer midday sky: deep cerulean-cobalt zenith to crisp azure horizon
         float3 col = (sumR * BETA_R * phaseR + sumM * BETA_M * 0.42f * phaseM) * 15.0f;
         float y = clamp(dir.y, 0.0f, 1.0f);
         float3 deepCobalt = float3(0.028f, 0.175f, 0.74f);
@@ -730,22 +818,18 @@ inline float3 evalAtmosphere(float3 dir, float3 sunDir, uint preset, bool includ
     return col;
 }
 
-// MARK: - 3D Volumetric Sculpted Bubbly Cumulus Cloud Raymarcher (Midday Preset)
+// MARK: - 3D Volumetric Cumulus & Storm Thunderhead Clouds
 
 inline float sminPoly(float a, float b, float k) {
     float h = max(k - fabs(a - b), 0.0f) / k;
     return min(a, b) - h * h * k * 0.25f;
 }
 
-/// Sculpted 3D billowing cumulus congestus towers: crisp convex cauliflower puffs
-/// arranged to frame the Mausoleum while keeping deep azure sky open behind the sunlit roof.
 inline float cumulusField3D(float3 p, bool highDetail) {
     if (p.y < -0.15f || p.y > 3.10f) return -1.0f;
 
-    // Signed distance-like field (positive inside cloud): smooth union of sculpted billowing cumulus domes
     const int NUM_DOMES = 18;
     const float4 domes[NUM_DOMES] = {
-        // Towering heroic cumulus congestus on the LEFT (bright white cloud behind the cool-shaded left facade!)
         float4(-2.22f, 0.46f, 8.6f, 1.08f),
         float4(-1.54f, 0.56f, 8.9f, 0.88f),
         float4(-2.68f, 1.08f, 8.5f, 1.02f),
@@ -753,7 +837,6 @@ inline float cumulusField3D(float3 p, bool highDetail) {
         float4(-3.16f, 0.66f, 9.1f, 1.08f),
         float4(-2.46f, 1.94f, 8.9f, 0.72f),
         float4(-1.42f, 1.24f, 9.1f, 0.74f),
-        // Sculpted billowing cumulus bank flanking the RIGHT (nudged slightly right so deep blue frames the sunlit white right roof!)
         float4(2.42f, 0.44f, 8.6f, 1.06f),
         float4(1.78f, 0.54f, 8.9f, 0.86f),
         float4(2.74f, 1.04f, 8.4f, 1.00f),
@@ -761,7 +844,6 @@ inline float cumulusField3D(float3 p, bool highDetail) {
         float4(2.92f, 1.66f, 8.7f, 0.80f),
         float4(3.32f, 0.66f, 9.0f, 1.08f),
         float4(2.54f, 2.08f, 8.8f, 0.68f),
-        // Distant sunlit cumulus tufts flanking the upper sky (leaving clear deep azure crowning the pyramid peak)
         float4(-1.58f, 2.24f, 10.5f, 0.50f),
         float4(1.62f, 2.26f, 10.6f, 0.48f),
         float4(0.55f, 0.30f, 10.8f, 0.76f),
@@ -781,7 +863,6 @@ inline float cumulusField3D(float3 p, bool highDetail) {
     float baseField = -dMin;
     if (baseField < -0.45f) return -1.0f;
 
-    // Plump, velvety convex cauliflower billows using inverted 3D Worley cellular spheres
     float w1 = worleyBillow(p * 1.38f + float3(1.7f, 0.4f, 2.9f));
     float w2 = worleyBillow(p * 2.85f + float3(5.3f, 2.1f, 7.8f));
     float billow = w1 * 0.70f + w2 * 0.30f;
@@ -793,16 +874,13 @@ inline float cumulusField3D(float3 p, bool highDetail) {
         field += (w3 - 0.48f) * 0.14f + (w4 - 0.50f) * 0.05f;
     }
 
-    // Organic undulating cumulus condensation floor (flat-ish like real clouds, never a ruler-straight line!)
     float baseWave = (fbm(float3(p.x * 0.65f + 2.1f, 0.5f, p.z * 0.45f + 4.7f), 3) - 0.5f) * 0.34f;
     float floorClip = smoothstep(-0.04f + baseWave, 0.32f + baseWave, p.y);
     return field * floorClip - (1.0f - floorClip) * 0.30f;
 }
 
 inline float cumulusDensity3D(float3 p, bool highDetail) {
-    float f = cumulusField3D(p, highDetail);
-    // Sharp, crisp billowing cumulus edges (not foggy mist!)
-    return clamp(smoothstep(0.01f, 0.14f, f), 0.0f, 1.0f);
+    return clamp(smoothstep(0.01f, 0.14f, cumulusField3D(p, highDetail)), 0.0f, 1.0f);
 }
 
 inline float3 raymarchCumulus(float3 dir, float3 sunDir, float3 skyBg, float3 camRight, float3 camFwd, bool highDetail) {
@@ -837,18 +915,15 @@ inline float3 raymarchCumulus(float3 dir, float3 sunDir, float3 skyBg, float3 ca
         float f = cumulusField3D(pos, highDetail);
         if (f > 0.005f) {
             float dens = clamp(smoothstep(0.01f, 0.14f, f), 0.0f, 1.0f);
-            // 6-tap directional self-shadow march toward the midday sun for crisp 3D bubbly volume!
             float sunOpt = 0.0f;
             float sStep = 0.18f;
             for (int k = 1; k <= 6; ++k) {
                 float dist = float(k) * sStep * (1.0f + 0.18f * float(k));
                 sunOpt += cumulusDensity3D(pos + sDir * dist, false) * sStep;
             }
-            // Directional bubble-slope highlight: brightens the sun-facing crest of every cauliflower puff
             float fSun = cumulusField3D(pos + sDir * 0.10f, false);
             float bubbleLit = clamp((f - fSun) * 3.4f + 0.55f, 0.15f, 1.25f);
 
-            // Crisp sunlit white tops vs deep sculptural sky-blue-grey shadowed undersides!
             float beerDirect = exp(-sunOpt * 5.8f);
             float beerMulti = exp(-sunOpt * 1.45f) * 0.30f;
             float direct = max(beerDirect, beerMulti) * bubbleLit;
@@ -856,7 +931,6 @@ inline float3 raymarchCumulus(float3 dir, float3 sunDir, float3 skyBg, float3 ca
 
             float3 sunCol = float3(1.88f, 1.84f, 1.76f) * direct * (0.64f + 0.36f * phase);
             float3 shadowCol = mix(float3(0.17f, 0.29f, 0.52f), float3(0.46f, 0.65f, 0.90f), heightGrad) * 0.68f;
-            // Subtle warm bounce on cloud bellies from sunlit sea/land below
             float3 bounceCol = float3(0.18f, 0.24f, 0.34f) * (1.0f - heightGrad) * 0.32f;
             float3 sampleCol = sunCol + shadowCol + bounceCol;
 
@@ -868,6 +942,208 @@ inline float3 raymarchCumulus(float3 dir, float3 sunDir, float3 skyBg, float3 ca
             accumLight += trans * sampleCol * (1.0f - stepTrans);
             trans *= stepTrans;
             if (trans < 0.012f) break;
+        }
+    }
+
+    return accumLight + trans * skyBg;
+}
+
+/// Dramatic brooding 3D storm thunderheads illuminated internally by the lightning strike!
+inline float stormCloudField3D(float3 p, bool highDetail) {
+    if (p.y < 0.25f || p.y > 3.60f) return -1.0f;
+
+    // Towering brooding cumulonimbus anvil ceiling spanning across the upper sky
+    const int NUM_STORM = 16;
+    const float4 domes[NUM_STORM] = {
+        float4(-2.60f, 1.85f, 8.6f, 1.35f),
+        float4(-1.45f, 2.20f, 8.8f, 1.28f),
+        float4(-0.15f, 2.45f, 9.0f, 1.25f),
+        float4(1.25f, 2.25f, 8.8f, 1.32f),
+        float4(2.55f, 1.95f, 8.5f, 1.38f),
+        float4(-3.10f, 1.15f, 9.2f, 1.22f),
+        float4(3.05f, 1.15f, 9.0f, 1.25f),
+        float4(-1.90f, 2.78f, 8.4f, 1.15f),
+        float4(0.45f, 2.95f, 8.5f, 1.20f),
+        float4(1.95f, 2.75f, 8.4f, 1.18f),
+        float4(-0.85f, 1.55f, 9.8f, 0.92f),
+        float4(1.10f, 1.45f, 9.6f, 0.96f),
+        float4(-2.20f, 1.35f, 9.4f, 0.98f),
+        float4(2.15f, 1.30f, 9.4f, 1.02f),
+        float4(-3.35f, 2.45f, 9.0f, 1.25f),
+        float4(3.35f, 2.40f, 9.0f, 1.25f)
+    };
+
+    float dMin = 10.0f;
+    for (int i = 0; i < NUM_STORM; ++i) {
+        float3 q = p - domes[i].xyz;
+        if (q.y < 0.0f) q.y *= 1.55f;
+        dMin = sminPoly(dMin, length(q) - domes[i].w, 0.42f);
+    }
+
+    float baseField = -dMin;
+    if (baseField < -0.50f) return -1.0f;
+
+    float w1 = worleyBillow(p * 1.15f + float3(3.1f, 0.8f, 5.2f));
+    float w2 = worleyBillow(p * 2.45f + float3(8.4f, 2.9f, 1.7f));
+    float field = baseField + (w1 * 0.65f + w2 * 0.35f - 0.46f) * 0.66f;
+    if (highDetail && field > -0.18f) {
+        float w3 = worleyBillow(p * 5.2f + float3(1.9f, 6.2f, 4.3f));
+        field += (w3 - 0.48f) * 0.18f;
+    }
+
+    float baseWave = (fbm(float3(p.x * 0.55f + 4.1f, 0.4f, p.z * 0.40f + 2.3f), 3) - 0.5f) * 0.45f;
+    float floorClip = smoothstep(0.45f + baseWave, 1.05f + baseWave, p.y);
+    return field * floorClip - (1.0f - floorClip) * 0.35f;
+}
+
+/// Razor-sharp photographic forked lightning bolt with organic fractal kinks & delicate tapering branches.
+inline float3 evalLightningBolt(float3 dir, float3 camRight, float3 camFwd) {
+    float3 hFwd = normalize(float3(camFwd.x, 0.0f, camFwd.z));
+    float3 hRight = normalize(float3(camRight.x, 0.0f, camRight.z));
+    float z = dot(dir, hFwd);
+    if (z < 0.3f) return float3(0.0f);
+    float2 uv = float2(dot(dir, hRight) / z, dir.y / z);
+
+    // Main jagged lightning channel erupting from the upper-left storm cloud down to the horizon ridge
+    const int N_MAIN = 15;
+    const float2 mainPts[N_MAIN] = {
+        float2(-0.220f, 0.345f),
+        float2(-0.205f, 0.314f),
+        float2(-0.228f, 0.286f),
+        float2(-0.198f, 0.256f),
+        float2(-0.214f, 0.230f),
+        float2(-0.192f, 0.202f),
+        float2(-0.210f, 0.174f),
+        float2(-0.188f, 0.146f),
+        float2(-0.204f, 0.118f),
+        float2(-0.186f, 0.090f),
+        float2(-0.198f, 0.062f),
+        float2(-0.180f, 0.034f),
+        float2(-0.192f, 0.008f),
+        float2(-0.178f, -0.018f),
+        float2(-0.184f, -0.042f)
+    };
+
+    // Upper-left jagged branch
+    const int N_B1 = 7;
+    const float2 b1Pts[N_B1] = {
+        float2(-0.228f, 0.286f),
+        float2(-0.248f, 0.262f),
+        float2(-0.242f, 0.238f),
+        float2(-0.266f, 0.212f),
+        float2(-0.258f, 0.188f),
+        float2(-0.278f, 0.164f),
+        float2(-0.288f, 0.144f)
+    };
+
+    // Secondary twig off branch 1
+    const int N_B1B = 4;
+    const float2 b1bPts[N_B1B] = {
+        float2(-0.242f, 0.238f),
+        float2(-0.226f, 0.218f),
+        float2(-0.234f, 0.198f),
+        float2(-0.224f, 0.182f)
+    };
+
+    // Delicate right-reaching branch arcing toward the temple crown (stops well clear of the roof!)
+    const int N_B2 = 5;
+    const float2 b2Pts[N_B2] = {
+        float2(-0.198f, 0.256f),
+        float2(-0.176f, 0.236f),
+        float2(-0.182f, 0.218f),
+        float2(-0.164f, 0.200f),
+        float2(-0.158f, 0.184f)
+    };
+
+    // Lower-left fork
+    const int N_B3 = 5;
+    const float2 b3Pts[N_B3] = {
+        float2(-0.210f, 0.174f),
+        float2(-0.230f, 0.150f),
+        float2(-0.224f, 0.128f),
+        float2(-0.244f, 0.106f),
+        float2(-0.254f, 0.088f)
+    };
+
+    // Fine multi-scale fractal crackle so every segment looks organically jagged like real high-voltage plasma!
+    float2 crackle = float2(
+        (fbm1D(uv.y * 120.0f + 3.1f, 4) - 0.5f) * 0.0052f + (noise1D(uv.y * 420.0f + 1.7f) - 0.5f) * 0.0014f,
+        (fbm1D(uv.x * 120.0f + 7.4f, 4) - 0.5f) * 0.0022f
+    );
+    float2 q = uv + crackle;
+
+    float dMain = 10.0f;
+    for (int i = 0; i < N_MAIN - 1; ++i) {
+        dMain = min(dMain, segDist(q, mainPts[i], mainPts[i + 1]));
+    }
+    float dBranch = 10.0f;
+    for (int i = 0; i < N_B1 - 1; ++i) dBranch = min(dBranch, segDist(q, b1Pts[i], b1Pts[i + 1]));
+    for (int i = 0; i < N_B1B - 1; ++i) dBranch = min(dBranch, segDist(q, b1bPts[i], b1bPts[i + 1]));
+    for (int i = 0; i < N_B2 - 1; ++i) dBranch = min(dBranch, segDist(q, b2Pts[i], b2Pts[i + 1]));
+    for (int i = 0; i < N_B3 - 1; ++i) dBranch = min(dBranch, segDist(q, b3Pts[i], b3Pts[i + 1]));
+
+    // Erupt out of the storm cloud deck at the top
+    float topFade = smoothstep(0.352f, 0.250f, uv.y);
+
+    // Razor-sharp photographic core + tight electric violet-blue corona + subtle wide atmospheric glow
+    float coreMain = exp(-dMain * 1900.0f) * 24.0f + exp(-dMain * 420.0f) * 2.2f;
+    float haloMain = exp(-dMain * 52.0f) * 0.34f + exp(-dMain * 11.0f) * 0.11f;
+    float coreBr = exp(-dBranch * 2800.0f) * 10.5f + exp(-dBranch * 620.0f) * 0.95f;
+    float haloBr = exp(-dBranch * 85.0f) * 0.14f;
+
+    float3 whiteHot = float3(1.10f, 1.12f, 1.30f);
+    float3 plasma = float3(0.45f, 0.68f, 1.55f);
+    return (whiteHot * (coreMain + coreBr) + plasma * (haloMain + haloBr)) * topFade;
+}
+
+inline float3 raymarchStormClouds(float3 dir, float3 skyBg, float3 camRight, float3 camFwd, bool highDetail) {
+    if (dir.y < 0.01f) return skyBg;
+
+    float3 horizFwd = normalize(float3(camFwd.x, 0.0f, camFwd.z));
+    float3 horizRight = normalize(float3(camRight.x, 0.0f, camRight.z));
+    float3 rDir = float3(dot(dir, horizRight), dir.y, dot(dir, horizFwd));
+    if (rDir.z < 0.20f) return skyBg;
+
+    float tMin = max(5.6f / rDir.z, 0.0f);
+    float tMax = min(13.5f / rDir.z, 24.0f);
+    if (tMax <= tMin) return skyBg;
+
+    int steps = highDetail ? 56 : 22;
+    float dt = (tMax - tMin) / float(steps);
+    float jitter = fract(sin(dot(dir.xy, float2(12.9898f, 78.233f))) * 43758.5453f);
+
+    // Tighter localized lightning origin inside the left thunderhead so the rest of the sky stays menacingly dark!
+    const float3 boltOrigin = float3(-1.90f, 2.35f, 8.9f);
+    const float3 boltMid = float3(-1.72f, 1.25f, 8.9f);
+
+    float3 accumLight = float3(0.0f);
+    float trans = 1.0f;
+
+    for (int i = 0; i < steps; ++i) {
+        float t = tMin + (float(i) + jitter) * dt;
+        float3 pos = rDir * t;
+        float f = stormCloudField3D(pos, highDetail);
+        if (f > 0.005f) {
+            float dens = clamp(smoothstep(0.01f, 0.18f, f), 0.0f, 1.0f);
+
+            float dBolt1 = length(pos - boltOrigin);
+            float dBolt2 = length(pos - boltMid);
+            float flash1 = 1.0f / (0.28f + dBolt1 * dBolt1 * 1.45f);
+            float flash2 = 1.0f / (0.45f + dBolt2 * dBolt2 * 1.20f);
+            float3 toBolt = normalize(boltOrigin - pos);
+            float fBolt = stormCloudField3D(pos + toBolt * 0.20f, false);
+            float edgeGlow = clamp((f - fBolt) * 2.6f + 0.45f, 0.10f, 1.45f);
+
+            float3 boltLit = float3(0.48f, 0.68f, 1.45f) * (flash1 * 1.05f + flash2 * 0.55f) * edgeGlow;
+            float heightGrad = smoothstep(0.6f, 2.9f, pos.y);
+            float3 darkStorm = mix(float3(0.009f, 0.013f, 0.026f), float3(0.032f, 0.044f, 0.076f), heightGrad);
+            float3 sampleCol = darkStorm + boltLit;
+
+            float sigma = dens * 5.2f;
+            float stepTrans = exp(-sigma * dt);
+            accumLight += trans * sampleCol * (1.0f - stepTrans);
+            trans *= stepTrans;
+            if (trans < 0.015f) break;
         }
     }
 
@@ -893,35 +1169,89 @@ inline float midRidgeHeight(float a) {
 }
 
 inline float3 evalSkyAndClouds(float3 dir, float3 sunDir, float3 camRight, float3 camFwd, uint preset, bool highDetail, bool includeSunDisk) {
-    float3 sky = evalAtmosphere(dir, sunDir, preset, includeSunDisk);
+    float3 sky = evalAtmosphere(dir, sunDir, camRight, camFwd, preset, includeSunDisk, highDetail);
 
     if (preset == 1u) {
-        // Volumetric 3D bubbly cumulus clouds!
         sky = raymarchCumulus(dir, sunDir, sky, camRight, camFwd, highDetail);
-
-        // Crisp sun-drenched Aegean coastal ridges & deep Mediterranean blue sea below
         if (dir.y < 0.095f) {
             float az = atan2(dir.z, dir.x);
             float3 hazeCol = float3(0.42f, 0.68f, 0.96f);
             float farH = farRidgeHeight(az);
             if (dir.y < farH) {
                 float depthBelow = clamp((farH - dir.y) / 0.055f, 0.0f, 1.0f);
-                float3 baseCol = float3(0.16f, 0.32f, 0.56f);
-                float3 mCol = mix(baseCol, hazeCol, 0.44f + 0.36f * depthBelow);
+                float3 mCol = mix(float3(0.16f, 0.32f, 0.56f), hazeCol, 0.44f + 0.36f * depthBelow);
                 sky = mix(sky, mCol, smoothstep(farH, farH - 0.0020f, dir.y));
             }
             float midH = midRidgeHeight(az);
             if (dir.y < midH) {
                 float depthBelow = clamp((midH - dir.y) / 0.050f, 0.0f, 1.0f);
                 float mottle = fbm(float3(az * 7.5f + dir.y * 18.0f, dir.y * 36.0f, 2.3f), 3);
-                float3 baseCol = float3(0.11f, 0.24f, 0.42f) * (0.86f + 0.26f * mottle);
-                float3 mCol = mix(baseCol, hazeCol, 0.24f + 0.34f * depthBelow);
+                float3 mCol = mix(float3(0.11f, 0.24f, 0.42f) * (0.86f + 0.26f * mottle), hazeCol, 0.24f + 0.34f * depthBelow);
                 sky = mix(sky, mCol, smoothstep(midH, midH - 0.0018f, dir.y));
             }
             if (dir.y < -0.028f) {
-                float sea = smoothstep(-0.028f, -0.045f, dir.y);
-                float3 aegean = float3(0.06f, 0.26f, 0.54f);
-                sky = mix(sky, aegean, sea * 0.65f);
+                sky = mix(sky, float3(0.06f, 0.26f, 0.54f), smoothstep(-0.028f, -0.045f, dir.y) * 0.65f);
+            }
+        }
+        return sky;
+    }
+
+    if (preset == 2u) {
+        // Ultra-delicate translucent nocturnal silver cloud wisps (never hides the crisp stars!)
+        if (dir.y > 0.05f) {
+            float3 o = float3(0.0f, R_EARTH + 300.0f, 0.0f);
+            float tCloud = raySphere(o, dir, R_EARTH + 4600.0f).y;
+            if (tCloud > 0.0f && tCloud < 85000.0f) {
+                float3 hit = o + dir * tCloud;
+                float3 cp = float3(hit.x, 0.0f, hit.z) * 0.00024f;
+                float dens = smoothstep(0.58f, 0.82f, fbm(cp * 0.52f + float3(4.2f, 0.0f, 2.7f), highDetail ? 5 : 3));
+                if (dens > 0.002f) {
+                    float mu = max(dot(dir, sunDir), 0.0f);
+                    float3 cCol = mix(float3(0.012f, 0.022f, 0.048f), float3(0.085f, 0.135f, 0.25f), pow(mu, 1.8f));
+                    float alpha = clamp(dens * 0.30f * smoothstep(0.05f, 0.16f, dir.y) * smoothstep(0.50f, 0.22f, dir.y), 0.0f, 0.34f);
+                    sky = mix(sky, cCol, alpha);
+                }
+            }
+        }
+        // Midnight Aegean coastal ridges & dark moonlit sea
+        if (dir.y < 0.095f) {
+            float az = atan2(dir.z, dir.x);
+            float3 hazeCol = float3(0.020f, 0.035f, 0.072f);
+            float farH = farRidgeHeight(az);
+            if (dir.y < farH) {
+                float depthBelow = clamp((farH - dir.y) / 0.055f, 0.0f, 1.0f);
+                sky = mix(sky, mix(float3(0.007f, 0.014f, 0.036f), hazeCol, 0.35f + 0.45f * depthBelow), smoothstep(farH, farH - 0.0020f, dir.y));
+            }
+            float midH = midRidgeHeight(az);
+            if (dir.y < midH) {
+                float depthBelow = clamp((midH - dir.y) / 0.050f, 0.0f, 1.0f);
+                sky = mix(sky, mix(float3(0.004f, 0.008f, 0.022f), hazeCol, 0.18f + 0.35f * depthBelow), smoothstep(midH, midH - 0.0018f, dir.y));
+            }
+        }
+        return sky;
+    }
+
+    if (preset == 3u) {
+        // Brooding 3D thunderheads + jagged forked lightning bolt + electrified horizon ridges!
+        sky = raymarchStormClouds(dir, sky, camRight, camFwd, highDetail);
+        if (highDetail) {
+            sky += evalLightningBolt(dir, camRight, camFwd);
+        }
+        if (dir.y < 0.095f) {
+            float az = atan2(dir.z, dir.x);
+            float3 dH = normalize(float3(dir.x, 0.0f, dir.z));
+            float3 sH = normalize(float3(sunDir.x, 0.0f, sunDir.z));
+            float mu = clamp(0.5f + 0.5f * dot(dH, sH), 0.0f, 1.0f);
+            float3 hazeCol = mix(float3(0.045f, 0.065f, 0.11f), float3(0.24f, 0.36f, 0.62f), pow(mu, 2.2f));
+            float farH = farRidgeHeight(az);
+            if (dir.y < farH) {
+                float depthBelow = clamp((farH - dir.y) / 0.055f, 0.0f, 1.0f);
+                sky = mix(sky, mix(float3(0.018f, 0.028f, 0.052f), hazeCol, 0.38f + 0.42f * depthBelow), smoothstep(farH, farH - 0.0020f, dir.y));
+            }
+            float midH = midRidgeHeight(az);
+            if (dir.y < midH) {
+                float depthBelow = clamp((midH - dir.y) / 0.050f, 0.0f, 1.0f);
+                sky = mix(sky, mix(float3(0.010f, 0.016f, 0.034f), hazeCol, 0.20f + 0.32f * depthBelow), smoothstep(midH, midH - 0.0018f, dir.y));
             }
         }
         return sky;
@@ -1149,13 +1479,13 @@ inline Hit traceScene(
 }
 
 inline bool occludedScene(
-    float3 o, float3 d,
+    float3 o, float3 d, float maxDist,
     primitive_acceleration_structure rockAccel,
     device const GPUPrim* prims,
     device const GPUNode* nodes
 ) {
     Hit hit;
-    hit.t = 1e6f;
+    hit.t = maxDist;
     hit.prim = -1;
     float3 inv = 1.0f / d;
     int stack[32];
@@ -1174,7 +1504,7 @@ inline bool occludedScene(
             int end = node.start + node.countOrRight;
             for (int i = node.start; i < end; ++i) {
                 intersectPrim(prims[i], o, d, inv, hit, i);
-                if (hit.t < 1e6f) return true;
+                if (hit.t < maxDist) return true;
             }
         } else {
             stack[sp++] = -node.countOrRight;
@@ -1186,7 +1516,7 @@ inline bool occludedScene(
     r.origin = o;
     r.direction = d;
     r.min_distance = 1e-4f;
-    r.max_distance = 1e6f;
+    r.max_distance = maxDist;
     intersector<triangle_data> occ;
     occ.assume_geometry_type(geometry_type::triangle);
     occ.force_opacity(forced_opacity::opaque);
@@ -1233,6 +1563,7 @@ inline float limestoneBumpHeight(float3 p) {
 
 inline Surface shadeSurface(Hit hit, float3 p, device const GPUPrim* prims, uint preset) {
     Surface s;
+    bool isWet = (preset == 3u);
     if (hit.prim == -2) {
         float3 n = hit.sn;
         const float e = 0.0065f;
@@ -1281,12 +1612,19 @@ inline Surface shadeSurface(Hit hit, float3 p, device const GPUPrim* prims, uint
             ? mix(float3(0.15f, 0.26f, 0.10f), float3(0.28f, 0.32f, 0.14f), fineGrit)
             : mix(float3(0.14f, 0.19f, 0.08f), float3(0.28f, 0.25f, 0.12f), fineGrit);
         albedo = mix(albedo, dryScrub, scrubMask * (preset == 1u ? 0.80f : 0.72f));
-
         albedo *= mix(0.60f, 1.05f, smoothstep(-12.5f, 0.0f, p.y));
-        s.albedo = clamp(albedo, float3(0.04f), float3(0.86f));
+
+        if (isWet) {
+            // Rain-soaked stone is darker and glistens with sharp wet specular highlights!
+            albedo *= 0.64f;
+            s.f0 = 0.055f;
+            s.rough = clamp(mix(0.16f + 0.22f * medGrain, 0.55f, scrubMask), 0.13f, 0.65f);
+        } else {
+            s.f0 = 0.035f;
+            s.rough = clamp(mix(0.48f + 0.38f * medGrain, 0.92f, scrubMask), 0.42f, 0.94f);
+        }
+        s.albedo = clamp(albedo, float3(0.03f), float3(0.86f));
         s.n = n;
-        s.f0 = 0.035f;
-        s.rough = clamp(mix(0.48f + 0.38f * medGrain, 0.92f, scrubMask), 0.42f, 0.94f);
         return s;
     }
 
@@ -1381,10 +1719,16 @@ inline Surface shadeSurface(Hit hit, float3 p, device const GPUPrim* prims, uint
         n = normalize(n + t * g1 + b * g2);
     }
 
+    if (isWet) {
+        albedo *= 0.82f;
+        s.f0 = 0.06f;
+        s.rough = isFound ? 0.24f : 0.13f;
+    } else {
+        s.f0 = 0.04f;
+        s.rough = isFound ? 0.64f : 0.28f;
+    }
     s.albedo = min(albedo, float3(0.90f));
     s.n = n;
-    s.f0 = 0.04f;
-    s.rough = isFound ? 0.64f : 0.28f;
     return s;
 }
 
@@ -1396,6 +1740,17 @@ inline float3 sampleCone(float3 axis, float halfAngle, thread Rng& rng) {
     float3 t, b;
     basis(axis, t, b);
     return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + axis * z);
+}
+
+inline float3 evalBRDF(Surface surf, float3 ns, float3 wi, float3 wo, float cosI, float cs, float fresnel) {
+    float3 h = normalize(wi + wo);
+    float a2 = surf.rough * surf.rough;
+    float ch = max(dot(ns, h), 0.0f);
+    float denom = ch * ch * (a2 - 1.0f) + 1.0f;
+    float ggx = a2 / (M_PI_F * denom * denom);
+    float fh = surf.f0 + (1.0f - surf.f0) * pow(1.0f - max(dot(wi, h), 0.0f), 5.0f);
+    float spec = fh * ggx / (4.0f * max(cosI, 0.06f) * max(cs, 0.04f));
+    return surf.albedo * ((1.0f - fresnel) / M_PI_F) + float3(min(spec, 10.0f));
 }
 
 inline float tileDistance(float x, float y, float scale) {
@@ -1445,6 +1800,19 @@ kernel void traceBatch(
     float sunRad = params.sunDir.w;
     float3 sunColor = params.sunColor.xyz;
 
+    // Warm amber interior torch/brazier lights tucked inside the colonnade walkway for Night!
+    const int NUM_TORCHES = 7;
+    const float3 torches[NUM_TORCHES] = {
+        float3(-2.6f, 5.15f, 2.86f),
+        float3(-0.9f, 5.15f, 2.86f),
+        float3( 0.9f, 5.15f, 2.86f),
+        float3( 2.6f, 5.15f, 2.86f),
+        float3( 3.66f, 5.15f, 1.80f),
+        float3( 3.66f, 5.15f, 0.00f),
+        float3( 3.66f, 5.15f, -1.80f)
+    };
+    const float3 torchEmit = float3(1.0f, 0.38f, 0.07f) * 3.8f;
+
     float3 batchSum = float3(0.0f);
     for (uint b = 0; b < params.sppBatch; ++b) {
         uint sIdx = params.sppStart + b;
@@ -1479,18 +1847,33 @@ kernel void traceBatch(
             float fresnel = surf.f0 + (1.0f - surf.f0) * pow(1.0f - cosI, 5.0f);
             float3 offset = p + ng * 2.0e-3f;
 
+            // Primary directional light (Sun / Moon / Lightning Flash)
             float3 wi = sampleCone(sunDir, sunRad, rng);
             float cs = dot(ns, wi);
-            if (cs > 0.0f && dot(ng, wi) > 0.0f && !occludedScene(offset, wi, rockAccel, prims, nodes)) {
-                float3 h = normalize(wi - d);
-                float a2 = surf.rough * surf.rough;
-                float ch = max(dot(ns, h), 0.0f);
-                float denom = ch * ch * (a2 - 1.0f) + 1.0f;
-                float ggx = a2 / (M_PI_F * denom * denom);
-                float fh = surf.f0 + (1.0f - surf.f0) * pow(1.0f - max(dot(wi, h), 0.0f), 5.0f);
-                float spec = fh * ggx / (4.0f * max(cosI, 0.06f) * cs);
-                float3 brdf = surf.albedo * ((1.0f - fresnel) / M_PI_F) + float3(min(spec, 10.0f));
+            if (cs > 0.0f && dot(ng, wi) > 0.0f && !occludedScene(offset, wi, 1e6f, rockAccel, prims, nodes)) {
+                float3 brdf = evalBRDF(surf, ns, wi, -d, cosI, cs, fresnel);
                 sum += throughput * brdf * sunColor * cs;
+            }
+
+            // Night preset: evaluate ALL 7 interior amber torches directly for zero-firefly silky firelight!
+            if (params.preset == 2u && depth < 3) {
+                for (int ti = 0; ti < NUM_TORCHES; ++ti) {
+                    float3 jitterL = float3(rng.next() - 0.5f, rng.next() - 0.5f, rng.next() - 0.5f) * 0.24f;
+                    float3 lp = torches[ti] + jitterL;
+                    float3 toL = lp - p;
+                    float dist2 = dot(toL, toL);
+                    if (dist2 > 225.0f) continue;
+                    float dist = sqrt(dist2);
+                    float3 wl = toL / dist;
+                    float csl = dot(ns, wl);
+                    if (csl > 0.0f && dot(ng, wl) > 0.0f) {
+                        if (!occludedScene(offset, wl, dist - 0.05f, rockAccel, prims, nodes)) {
+                            float3 brdf = evalBRDF(surf, ns, wl, -d, cosI, csl, fresnel);
+                            float atten = 1.0f / (dist2 + 0.55f);
+                            sum += throughput * brdf * torchEmit * (csl * atten);
+                        }
+                    }
+                }
             }
 
             float3 tB, bB;
@@ -1518,18 +1901,41 @@ kernel void traceBatch(
         }
 
         if (!isinf(firstHitT)) {
-            float fog = 1.0f - exp(-max(firstHitT - 22.0f, 0.0f) * (params.preset == 1u ? 0.0022f : 0.0038f));
-            float3 fogCol;
             if (params.preset == 1u) {
-                fogCol = float3(0.45f, 0.68f, 0.94f) * 0.72f;
-            } else {
+                float fog = 1.0f - exp(-max(firstHitT - 22.0f, 0.0f) * 0.0022f);
+                sum = mix(sum, float3(0.45f, 0.68f, 0.94f) * 0.72f, clamp(fog, 0.0f, 0.35f));
+            } else if (params.preset == 2u) {
+                float fog = 1.0f - exp(-max(firstHitT - 20.0f, 0.0f) * 0.0040f);
+                sum = mix(sum, float3(0.025f, 0.042f, 0.088f), clamp(fog, 0.0f, 0.36f));
+            } else if (params.preset == 3u) {
+                float fog = 1.0f - exp(-max(firstHitT - 16.0f, 0.0f) * 0.0068f);
                 float mu = clamp(0.5f + 0.5f * dot(dir0, sunDir), 0.0f, 1.0f);
-                fogCol = mix(float3(0.18f, 0.26f, 0.48f), float3(1.30f, 0.62f, 0.20f), pow(mu, 2.0f)) * 0.52f;
+                float3 stormMist = mix(float3(0.04f, 0.06f, 0.11f), float3(0.20f, 0.30f, 0.52f), pow(mu, 2.0f));
+                sum = mix(sum, stormMist, clamp(fog, 0.0f, 0.45f));
+            } else {
+                float fog = 1.0f - exp(-max(firstHitT - 22.0f, 0.0f) * 0.0038f);
+                float mu = clamp(0.5f + 0.5f * dot(dir0, sunDir), 0.0f, 1.0f);
+                float3 fogCol = mix(float3(0.18f, 0.26f, 0.48f), float3(1.30f, 0.62f, 0.20f), pow(mu, 2.0f)) * 0.52f;
+                sum = mix(sum, fogCol, clamp(fog, 0.0f, 0.40f));
             }
-            sum = mix(sum, fogCol, clamp(fog, 0.0f, 0.38f));
         }
 
-        batchSum += min(sum, float3(16.0f));
+        // Ultra-fine misty sheets of gale-driven rain catching the lightning flash in Storm mode
+        if (params.preset == 3u) {
+            float rainCoordX = u * 220.0f + v * 52.0f;
+            float rainCoordY = v * 20.0f;
+            int rx = int(floor(rainCoordX)), ry = int(floor(rainCoordY));
+            float h = hash3(rx, ry, 517);
+            if (h > 0.94f) {
+                float fx = fract(rainCoordX) - 0.5f;
+                float fy = fract(rainCoordY) - 0.5f;
+                float streak = exp(-fx * fx * 140.0f) * exp(-fy * fy * 6.0f);
+                float litSide = smoothstep(0.55f, -0.75f, u);
+                sum += float3(0.45f, 0.64f, 1.10f) * streak * (0.025f + 0.085f * litSide);
+            }
+        }
+
+        batchSum += min(sum, float3(22.0f));
     }
 
     if (params.sppStart == 0u) {
@@ -1590,8 +1996,13 @@ let size = args.count > 2 ? Int(args[2]) ?? 1024 : 1024
 let spp = args.count > 3 ? Int(args[3]) ?? 1024 : 1024
 let env = ProcessInfo.processInfo.environment
 let presetName = env["PRESET"] ?? "golden-hour"
-let isMidday = (presetName == "midday" || presetName == "cumulus")
-let presetId: UInt32 = isMidday ? 1 : 0
+let preset: Preset
+switch presetName {
+case "midday", "cumulus": preset = .midday
+case "night", "moonlit": preset = .night
+case "storm", "lightning": preset = .storm
+default: preset = .goldenHour
+}
 
 guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
     FileHandle.standardError.write("error: no Metal GPU device available\n".data(using: .utf8)!)
@@ -1642,18 +2053,29 @@ let skyLUTBuf = device.makeBuffer(length: Int(lutW * lutH) * MemoryLayout<V4>.st
 let accumBuf = device.makeBuffer(length: size * size * MemoryLayout<V4>.stride, options: .storageModePrivate)!
 let outBuf = device.makeBuffer(length: size * size * 4, options: .storageModeShared)!
 
-let sunAzDeg = Float(env["SUN_AZ"] ?? "") ?? (isMidday ? 115.0 : -73.0)
-let sunElDeg = Float(env["SUN_EL"] ?? "") ?? (isMidday ? 54.0 : 8.0)
+let defaultSunAz: Float
+let defaultSunEl: Float
+let defaultExposure: Float
+let defaultSunRadDeg: Float
+switch preset {
+case .goldenHour: defaultSunAz = -73.0; defaultSunEl = 8.0; defaultExposure = 0.84; defaultSunRadDeg = 0.36
+case .midday:     defaultSunAz = 115.0; defaultSunEl = 54.0; defaultExposure = 0.66; defaultSunRadDeg = 0.36
+case .night:      defaultSunAz = 108.0; defaultSunEl = 36.0; defaultExposure = 1.25; defaultSunRadDeg = 0.65
+case .storm:      defaultSunAz = -74.0; defaultSunEl = 24.0; defaultExposure = 0.92; defaultSunRadDeg = 1.80
+}
+
+let sunAzDeg = Float(env["SUN_AZ"] ?? "") ?? defaultSunAz
+let sunElDeg = Float(env["SUN_EL"] ?? "") ?? defaultSunEl
 let sunAz = sunAzDeg * .pi / 180, sunEl = sunElDeg * .pi / 180
 let sunDir = simd_normalize(V(cos(sunEl) * sin(sunAz), sin(sunEl), cos(sunEl) * cos(sunAz)))
-let sunCol = computeSunColor(sunDir: sunDir, isMidday: isMidday)
+let sunCol = computeSunColor(sunDir: sunDir, preset: preset)
 
 let yawDeg = Float(env["CAM_YAW"] ?? "") ?? 41.0
 let elDeg = Float(env["CAM_EL"] ?? "") ?? -1.6
 let dist = Float(env["CAM_DIST"] ?? "") ?? 34.2
 let targetY = Float(env["TARGET_Y"] ?? "") ?? 3.30
 let fovDeg = Float(env["FOV"] ?? "") ?? 17.2
-let exposure = Float(env["EXPOSURE"] ?? "") ?? (isMidday ? 0.66 : 0.84)
+let exposure = Float(env["EXPOSURE"] ?? "") ?? defaultExposure
 let batchSize = max(1, Int(env["BATCH"] ?? "") ?? 32)
 
 let yaw = yawDeg * .pi / 180, elevation = elDeg * .pi / 180
@@ -1670,7 +2092,7 @@ var params = GPUParams(
     forward: V4(forward.x, forward.y, forward.z, 0),
     right: V4(right.x, right.y, right.z, 0),
     up: V4(up.x, up.y, up.z, 0),
-    sunDir: V4(sunDir.x, sunDir.y, sunDir.z, 0.36 * .pi / 180),
+    sunDir: V4(sunDir.x, sunDir.y, sunDir.z, defaultSunRadDeg * .pi / 180),
     sunColor: V4(sunCol.x, sunCol.y, sunCol.z, exposure),
     tile: V4(scale, 100 * scale, 824 * scale, tanHalf),
     size: UInt32(size),
@@ -1679,7 +2101,7 @@ var params = GPUParams(
     sppBatch: UInt32(batchSize),
     lutW: lutW,
     lutH: lutH,
-    preset: presetId
+    preset: preset.rawValue
 )
 
 do {

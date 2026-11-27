@@ -11,6 +11,10 @@
 #   assets/icon-golden-hour.png               (scripts/render-icon-promontory.swift, Metal GPU)
 #   assets/AppIcon-midday.icns,               bright midday promontory with 3D cumulus clouds
 #   assets/icon-midday.png                    (PRESET=midday scripts/render-icon-promontory.swift)
+#   assets/AppIcon-night.icns,                starlit moonlit night with amber colonnade torchlight
+#   assets/icon-night.png                     (PRESET=night scripts/render-icon-promontory.swift)
+#   assets/AppIcon-storm.icns,                storm clouds, forked lightning, wet rain-slicked stone
+#   assets/icon-storm.png                     (PRESET=storm scripts/render-icon-promontory.swift)
 # `--blueprint-only` skips the renders and makes the blueprint from AppIcon.icns.
 # `--promontory-only` renders only the Metal GPU promontory variants.
 set -eu
@@ -30,14 +34,17 @@ icns() {
   iconutil -c icns "$iconset" -o "assets/$2.icns"
 }
 
-if [ "${1:-}" = --promontory-only ]; then
+render_promontory() {
   swiftc -O scripts/render-icon-promontory.swift -o "$tmp/render-icon-promontory"
-  PRESET=golden-hour "$tmp/render-icon-promontory" "$tmp/golden-hour.png" 2048 1024
-  icns "$tmp/golden-hour.png" AppIcon-golden-hour
-  cp "$tmp/AppIcon-golden-hour.iconset/icon_512x512.png" assets/icon-golden-hour.png
-  PRESET=midday "$tmp/render-icon-promontory" "$tmp/midday.png" 2048 1024
-  icns "$tmp/midday.png" AppIcon-midday
-  cp "$tmp/AppIcon-midday.iconset/icon_512x512.png" assets/icon-midday.png
+  for variant in golden-hour midday night storm; do
+    PRESET="$variant" "$tmp/render-icon-promontory" "$tmp/$variant.png" 2048 1024
+    icns "$tmp/$variant.png" "AppIcon-$variant"
+    cp "$tmp/AppIcon-$variant.iconset/icon_512x512.png" "assets/icon-$variant.png"
+  done
+}
+
+if [ "${1:-}" = --promontory-only ]; then
+  render_promontory
   echo "wrote the promontory icons in assets/"
   exit 0
 fi
@@ -53,13 +60,7 @@ else
   LIGHT=pale-blue "$tmp/render-icon" "$tmp/pale-blue.png" 1024 2048
   icns "$tmp/pale-blue.png" AppIcon-pale-blue
   cp "$tmp/AppIcon-pale-blue.iconset/icon_512x512.png" assets/icon-pale-blue.png
-  swiftc -O scripts/render-icon-promontory.swift -o "$tmp/render-icon-promontory"
-  PRESET=golden-hour "$tmp/render-icon-promontory" "$tmp/golden-hour.png" 2048 1024
-  icns "$tmp/golden-hour.png" AppIcon-golden-hour
-  cp "$tmp/AppIcon-golden-hour.iconset/icon_512x512.png" assets/icon-golden-hour.png
-  PRESET=midday "$tmp/render-icon-promontory" "$tmp/midday.png" 2048 1024
-  icns "$tmp/midday.png" AppIcon-midday
-  cp "$tmp/AppIcon-midday.iconset/icon_512x512.png" assets/icon-midday.png
+  render_promontory
 fi
 
 swiftc -O scripts/blueprint-icon.swift -o "$tmp/blueprint-icon"

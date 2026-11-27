@@ -143,7 +143,7 @@ fn main() {
     application().with_assets(Assets).run(move |cx: &mut App| {
         handoff::mark("app running");
         stall::start(cx);
-        set_dock_icon();
+        ui::icons::init_dock_icon(cx);
         highlight::warm_up();
         ui::fonts::register(cx);
         watcher::init(cx);
