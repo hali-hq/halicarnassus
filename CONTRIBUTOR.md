@@ -160,7 +160,7 @@ rustc-wrapper = "/Users/<you>/.cargo/bin/kache"
 Things to know:
 
 - `du` and Finder count every cloned file at full size, so a `target/` still looks like several GB. Measure disk with `df`.
-- A build that misses the cache can be slower while other builds run, because kache holds some compiles back.
+- A build that misses the cache can be slower while other builds run, because kache shares the CPU between them. It also halves how many compiles may run whenever macOS reports memory pressure, which once made a cold build take twice as long. To keep the CPU sharing but drop that check, run `kache config set --global cache.scheduler_memory_pressure false` (`cache.scheduler = false` turns the sharing off too).
 - `kache stats` shows hit rates and cache size. `kache explain` says why a build missed.
 - To turn it off, delete the `rustc-wrapper` line.
 
