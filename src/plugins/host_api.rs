@@ -1096,6 +1096,46 @@ impl Host for HostState {
         self.effects.push(Effect::SetKeybinding(id, keys));
         Ok(())
     }
+    fn set_capability(
+        &mut self,
+        plugin: String,
+        capability: String,
+        allow: bool,
+    ) -> Result<(), String> {
+        self.builtin_only("change what plugins may do")?;
+        if !crate::processes::grants::ASKED.contains(&capability.as_str()) {
+            return Err(format!("“{capability}” isn't something the user is asked about."));
+        }
+        let grantee = self.app().global::<PluginRegistry>().listed_grantee(&plugin)?;
+        self.effects.push(Effect::SetCapability(grantee, capability, allow));
+        Ok(())
+    }
+    // The two reads below check `is_builtin`, not `is_trusted_builtin`:
+    // reading isn't privileged (`hal status` shows the same), and the
+    // Plugins panel would draw without them while `hal` drives the UI.
+    fn permissions(&mut self) -> Vec<t::PluginPermissions> {
+        if !self.is_builtin() {
+            return Vec::new();
+        }
+        self.reads("permissions", &[Topic::Plugins], Read::List);
+        let cx = self.app();
+        cx.global::<PluginRegistry>().permissions(cx)
+    }
+    fn project_trusts(&mut self) -> Vec<t::ProjectTrust> {
+        if !self.is_builtin() {
+            return Vec::new();
+        }
+        self.reads("project-trusts", &[Topic::Plugins], Read::List);
+        crate::processes::grants::project_trusts(self.app())
+    }
+    fn set_project_trust(&mut self, folder: String, trusted: bool) -> Result<(), String> {
+        self.builtin_only("change which projects' plugins load")?;
+        if !std::path::Path::new(&folder).is_absolute() {
+            return Err(format!("“{folder}” isn't a project folder: give its absolute path."));
+        }
+        self.effects.push(Effect::SetProjectTrust(folder, trusted));
+        Ok(())
+    }
     fn keys_for(&mut self, name: String) -> Vec<String> {
         self.reads("keys-for", &[Topic::Keybindings], Read::List);
         let plugin = self.plugin_id.clone();

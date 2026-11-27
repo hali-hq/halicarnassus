@@ -886,7 +886,7 @@ fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> A
                     Question::DiskLog { .. } => {
                         "`hal log --disk off` or Settings › Plugins stops it sooner."
                     }
-                    _ => "You can change this later with `hal grant` or `hal revoke`.",
+                    _ => "You can change this later in Settings › Plugins.",
                 }))
                 .child(
                     div()

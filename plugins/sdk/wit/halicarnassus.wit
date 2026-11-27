@@ -1645,6 +1645,37 @@ interface types {
         build: option<plugin-build>,
     }
 
+    /// What the user decides about one plugin (`host.permissions`).
+    /// Its own record: `plugin-status` is frozen (see the top of this file).
+    record plugin-permissions {
+        /// The plugin, as `plugins()` lists it.
+        id: string,
+        /// Each capability its manifest asks for that needs the user's
+        /// answer ("process", "read-files", "write-files", "threads", "web",
+        /// "local-network", in that order). A built-in leaves out what it
+        /// has without asking, so only what a user's copy adds shows. Empty
+        /// until a build has loaded (its manifest says what it asks for).
+        /// Change one with `set-capability`.
+        capabilities: list<plugin-capability>,
+        /// A project's plugin: the project's folder (see `project-trusts`).
+        project: option<string>,
+    }
+
+    /// One of a plugin's capabilities, as `plugin-permissions.capabilities`
+    /// lists them. `state` is never `unavailable` here.
+    record plugin-capability {
+        name: string,
+        state: capability-state,
+    }
+
+    /// Whether the user trusts a project's plugins: see `project-trusts`.
+    record project-trust {
+        /// The project's folder.
+        folder: string,
+        /// Its plugins load (and have what the trust card listed).
+        trusted: bool,
+    }
+
     /// Which build of a plugin is running, and where it came from. See
     /// `plugin-status.build`.
     record plugin-build {
@@ -2735,7 +2766,7 @@ interface host {
     state-keys: func() -> list<string>;
 
     // ---- Capabilities ------------------------------------------------------------
-    use types.{capability-state};
+    use types.{capability-state, plugin-permissions, project-trust};
 
     /// Where `name` ("process", "read-files", "write-files", "threads",
     /// "web", "local-network") stands for your plugin. Calls that need a capability fail with
@@ -2743,6 +2774,29 @@ interface host {
     /// for the user from declined without reading the text. Never asks the
     /// user itself.
     capability: func(name: string) -> capability-state;
+
+    /// Answer for the user whether the plugin `plugin` (an id from
+    /// `plugins()`) may use `capability`, as `hal grant` and `hal revoke`
+    /// do. It's kept for where the plugin came from, so a project plugin
+    /// with a built-in's id doesn't get the built-in's answer. Not allowing
+    /// stops what it was doing with it (its processes, open files).
+    /// Fails on a capability the user isn't asked about. Built-in plugins
+    /// only.
+    set-capability: func(plugin: string, capability: string, allow: bool) -> result<_, string>;
+    /// What the user decides about each plugin `plugins()` lists, in the
+    /// same order: its capabilities and, for a project's plugin, its
+    /// project. Built-in plugins only: empty for others.
+    permissions: func() -> list<plugin-permissions>;
+    /// The projects the user has answered whether to trust the plugins of,
+    /// trusted or not (`plugin-permissions.project` names a plugin's). Projects
+    /// with plugins nobody's asked about yet aren't listed. Built-in plugins
+    /// only: empty for others.
+    project-trusts: func() -> list<project-trust>;
+    /// Trust the plugins of the project in `folder`, or stop trusting them,
+    /// as `hal grant <folder> trust` does. Not trusting unloads them; trusting
+    /// builds and loads them. `folder` is absolute, as `project-trusts`
+    /// lists it. Built-in plugins only.
+    set-project-trust: func(folder: string, trusted: bool) -> result<_, string>;
 
     /// Refuse to `doing` (as in "change the shell new terminals start") if
     /// input from `hal` set it off rather than the user: a thread driving

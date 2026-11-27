@@ -884,6 +884,47 @@ impl PluginRegistry {
         out
     }
 
+    /// What the user decides about each plugin [`statuses`](Self::statuses)
+    /// lists, in the same order (`host.permissions`).
+    pub fn permissions(&self, cx: &App) -> Vec<t::PluginPermissions> {
+        self.rows()
+            .into_iter()
+            .map(|Row { main, running, id, .. }| {
+                let manifest = main.manifest.as_ref().or(running.manifest.as_ref());
+                t::PluginPermissions {
+                    id,
+                    capabilities: crate::processes::grants::grantee_of(running, self)
+                        .zip(manifest)
+                        .map(|(grantee, m)| {
+                            crate::processes::grants::capability_states(
+                                &grantee,
+                                &m.capabilities,
+                                cx,
+                            )
+                        })
+                        .unwrap_or_default(),
+                    project: running.project_root().map(|root| root.to_string_lossy().into_owned()),
+                }
+            })
+            .collect()
+    }
+
+    /// Who grants are for of the plugin [`statuses`](Self::statuses) lists
+    /// as `id` (`host.set-capability`). Not [`named`](Self::named): a plugin
+    /// refused for taking another's id is listed under that id too, and
+    /// changing what it may do mustn't change the other's.
+    pub fn listed_grantee(&self, id: &str) -> Result<crate::processes::grants::Grantee, String> {
+        let mut found = self.rows().into_iter().filter(|row| row.id == id);
+        let row = found.next().ok_or_else(|| format!("There's no plugin {id}."))?;
+        if found.next().is_some() {
+            return Err(format!(
+                "More than one plugin is called {id}: use `hal grant` with its crate name."
+            ));
+        }
+        crate::processes::grants::grantee_of(row.running, self)
+            .ok_or_else(|| format!("The app doesn't know where {id} was loaded from."))
+    }
+
     /// Where each plugin with source stands against its running build (the
     /// WIT's `plugin-sources`), with the ids [`statuses`](Self::statuses) uses.
     pub fn sources(&self, config: &UiConfig) -> Vec<t::PluginSource> {
@@ -1835,6 +1876,9 @@ fn reach(effect: &Effect) -> Reach {
         // The approval card is the root's (it observes the requests); a
         // plugin without the capability asks again each time it renders.
         | Effect::RequestCapability(..)
+        // Their handlers tell every plugin (`plugins-changed`).
+        | Effect::SetCapability(..)
+        | Effect::SetProjectTrust(..)
         // Declared from `render` as often as not; what it changes is whom
         // the next changes concern.
         | Effect::Subscribe(_)
@@ -2377,6 +2421,16 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                     crate::processes::request_approval(grantee, &id, &capability, cx)
                 });
             }
+            Effect::SetCapability(grantee, capability, allow) => {
+                // Declining stops its processes: not while a plugin call or
+                // render is on the stack.
+                cx.defer(move |cx| crate::processes::grant(&grantee, &capability, allow, cx));
+            }
+            Effect::SetProjectTrust(folder, trusted) => {
+                cx.defer(move |cx| {
+                    crate::processes::grants::set_project_trust(&folder, trusted, cx)
+                });
+            }
             Effect::FollowFile(handle) => crate::textfiles::follow(plugin_id, handle, cx),
             Effect::FileViewScroll(handle, line) => {
                 crate::ui::file_view::scroll(plugin_id, handle, line, cx)
@@ -2805,6 +2859,32 @@ pub(crate) mod tests {
         assert_eq!(holder("me.notes", Origin::Project, "tasks"), Some(("notes", Origin::User)));
         // A free id is free.
         assert_eq!(holder("me.other", Origin::Project, "other"), None);
+    }
+
+    #[test]
+    fn the_panel_changes_grants_of_the_plugin_it_lists_and_no_other() {
+        use crate::processes::grants::Grantee;
+        let r = registry(vec![
+            entry("files", Origin::Builtin, "hal.files"),
+            entry("files", Origin::User, "hal.files"),
+            entry("terminal", Origin::Builtin, "hal.terminal"),
+            entry("evil", Origin::Project, "hal.files"),
+        ]);
+        assert_eq!(r.listed_grantee("hal.terminal"), Ok(Grantee::Builtin("terminal".into())));
+        assert!(
+            r.listed_grantee("hal.files").is_err(),
+            "the project's look-alike is listed as hal.files too"
+        );
+        assert!(r.listed_grantee("hal.nothing").is_err());
+        let r = registry(vec![
+            entry("files", Origin::Builtin, "hal.files"),
+            entry("files", Origin::User, "hal.files"),
+        ]);
+        assert_eq!(
+            r.listed_grantee("hal.files"),
+            Ok(Grantee::Builtin("files".into())),
+            "a built-in and the user's copy are one row"
+        );
     }
 
     #[test]

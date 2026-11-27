@@ -1380,6 +1380,12 @@ async fn watch(
             removed = true;
         }
         missing = now_missing;
+        // A project the user stopped trusting: its plugins go now, not at
+        // the next launch. Trusting it again lists and loads them afresh.
+        for (key, origin) in cx.update(|cx| untrusted_project_plugins(cx)) {
+            cx.update(|cx| remove(&key, origin, cx));
+            removed = true;
+        }
         // New plugin folders (created by hand or by Claude) join in.
         let known: Vec<(String, Origin)> = cx.update(|cx| {
             cx.global::<PluginRegistry>()
@@ -1517,6 +1523,22 @@ async fn gone_from_disk(cx: &mut AsyncApp) -> Vec<(String, Origin)> {
             .collect()
     })
     .await
+}
+
+/// The plugins of projects the user said not to trust (only those: a
+/// project closed or not asked about yet keeps what it loaded).
+fn untrusted_project_plugins(cx: &App) -> Vec<(String, Origin)> {
+    cx.global::<PluginRegistry>()
+        .entries
+        .iter()
+        .filter(|e| !e.building)
+        .filter(|e| {
+            e.project_root().is_some_and(|root| {
+                crate::processes::grants::project_trust(&root.to_string_lossy(), cx) == Some(false)
+            })
+        })
+        .map(|e| (e.key.clone(), e.origin))
+        .collect()
 }
 
 /// Drop a plugin whose files were deleted, cleaning up as disabling does:
@@ -2176,6 +2198,30 @@ pub fn plugin_thread_prompt(plugin_id: &str, dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_project_said_no_to_loses_its_plugins() {
+        use crate::plugins::registry::tests::{entry, registry};
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(registry(vec![
+                entry("files", Origin::Builtin, "hal.files"),
+                entry("tasks", Origin::Project, "hal.tasks"),
+            ]));
+            cx.set_global(UiConfig::default());
+            assert!(untrusted_project_plugins(cx).is_empty(), "not asked: it keeps what loaded");
+            // Not `config::update`: that saves to the real data dir.
+            let answer = |trusted: bool, cx: &mut App| {
+                let mut config = UiConfig::default();
+                config.capabilities.insert("/repo".into(), [(TRUST.to_owned(), trusted)].into());
+                cx.set_global(config);
+            };
+            answer(true, cx);
+            assert!(untrusted_project_plugins(cx).is_empty());
+            answer(false, cx);
+            assert_eq!(untrusted_project_plugins(cx), [("tasks".to_owned(), Origin::Project)]);
+        });
+    }
 
     #[test]
     fn handed_over_state_goes_to_its_own_plugin() {

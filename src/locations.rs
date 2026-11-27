@@ -70,6 +70,11 @@ pub fn data_dir() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| match std::env::var_os("HAL_DATA_DIR") {
         Some(dir) => PathBuf::from(dir),
+        // Unit tests never touch the user's data: a test that saved the UI
+        // config once replaced the running app's grants and trust.
+        None if cfg!(test) => {
+            std::env::temp_dir().join(format!("halicarnassus-test-{}", std::process::id()))
+        }
         None => data_choice().folder(),
     })
     .clone()

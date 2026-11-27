@@ -213,6 +213,10 @@ pub enum Effect {
     /// Ask the user to allow a capability for the calling plugin (which is
     /// the grantee: where it was loaded from).
     RequestCapability(crate::processes::grants::Grantee, String),
+    /// `set-capability` (already checked): the user's answer for a grantee.
+    SetCapability(crate::processes::grants::Grantee, String, bool),
+    /// `set-project-trust` (already checked): (folder, trusted).
+    SetProjectTrust(String, bool),
     /// Follow a file the plugin just opened on the file watcher
     /// (`crate::textfiles::follow`).
     FollowFile(u32),

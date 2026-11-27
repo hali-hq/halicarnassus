@@ -232,6 +232,18 @@ impl Plugin for Manager {
                 }
             }
             "setup-thread" => host::call_plugin("hal.onboarding", "setup-draft", &[arg.to_owned()]),
+            "allow" | "disallow" => {
+                // "<capability> <plugin id>".
+                let Some((capability, plugin)) = arg.split_once(' ') else { return };
+                if let Err(err) = host::set_capability(plugin, capability, name == "allow") {
+                    host::log(&format!("[plugins] {err}"));
+                }
+            }
+            "trust" | "distrust" => {
+                if let Err(err) = host::set_project_trust(arg, name == "trust") {
+                    host::log(&format!("[plugins] {err}"));
+                }
+            }
             "enable" => host::set_plugin_enabled(arg, true),
             "disable" => host::set_plugin_enabled(arg, false),
             "toggle-error" => {
@@ -288,6 +300,7 @@ impl Manager {
         let mut statuses = host::plugins();
         self.redraw_ages(&statuses);
         let sources = host::plugin_sources();
+        let permissions = host::permissions();
         let has_unpublished = |id: &str| sources.iter().any(|s| s.id == id && s.unpublished);
         // Anything that needs attention first, changes waiting to load included.
         statuses.sort_by_key(|p| {
@@ -317,7 +330,8 @@ impl Manager {
                     .child(primary_button("New plugin").flex_none().on_click("new-plugin")),
             )
             .child(toolchain_card(true))
-            .child(self.logs_card(hl == Some("logs")));
+            .child(self.logs_card(hl == Some("logs")))
+            .when_some(projects_card(&host::project_trusts()), |d, card| d.child(card));
         // Built-ins share a source tree, so one banner covers them.
         let mut warnings: Vec<String> = Vec::new();
         for warning in statuses.iter().filter_map(|p| p.build.as_ref().and_then(off_main_warning)) {
@@ -436,6 +450,10 @@ impl Manager {
                     .when(!p.description.is_empty(), |d| {
                         d.child(text(p.description.clone()).text_xs().text_color("text-muted"))
                     })
+                    .when_some(
+                        permissions.iter().find(|x| x.id == p.id).and_then(permissions_row),
+                        |d, row| d.child(row),
+                    )
                     .when(p.build.is_some() || source.is_some(), |d| {
                         d.child(
                             div()
@@ -838,6 +856,157 @@ fn toolchain_card(full: bool) -> El {
                 )
         }
     }
+}
+
+/// A plugin's capabilities the user decides on, and its project's trust,
+/// as chips that switch them. None when there's nothing to decide.
+fn permissions_row(p: &PluginPermissions) -> Option<El> {
+    if p.capabilities.is_empty() && p.project.is_none() {
+        return None;
+    }
+    let mut row = div()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(6.)
+        .child(text("May").text_xs().text_color("text-faint"));
+    if let Some(folder) = &p.project {
+        // Only a trusted project's plugins load, so this is on.
+        row = row.child(
+            chip("check", &format!("load from {}", folder_name(folder)), "success")
+                .tooltip(format!(
+                    "You trust the plugins of {folder}. Click to stop: they unload, and you can \
+                 trust them again under Project plugins."
+                ))
+                .on_click(action("distrust", folder)),
+        );
+    }
+    for c in &p.capabilities {
+        let label = capability_label(&c.name);
+        let (glyph, color, tip, next) = match c.state {
+            CapabilityState::Allowed => {
+                ("check", "success", "Allowed. Click to stop allowing it.", "disallow")
+            }
+            CapabilityState::Declined | CapabilityState::Unavailable => {
+                ("x", "text-faint", "Not allowed. Click to allow it.", "allow")
+            }
+            CapabilityState::Unasked => (
+                "help",
+                "text-faint",
+                "Not asked yet: the plugin asks when it first needs it. Click to allow it now.",
+                "allow",
+            ),
+            CapabilityState::Waiting => {
+                ("help", "info", "Being asked now. Click to allow it.", "allow")
+            }
+        };
+        row = row.child(
+            chip(glyph, label, color)
+                .tooltip(tip)
+                .on_click(action(next, format!("{} {}", c.name, p.id))),
+        );
+    }
+    Some(row)
+}
+
+/// One switch of [`permissions_row`] or [`projects_card`].
+fn chip(glyph: &str, label: &str, color: &str) -> El {
+    div()
+        .flex_row()
+        .items_center()
+        .gap(4.)
+        .px(6.)
+        .py(2.)
+        .rounded(4.)
+        .bg("surface-raised")
+        .hover(|s| s.bg("surface-hover"))
+        .text_xs()
+        .text_color(color)
+        .child(icon(glyph).size(11.))
+        .child(text(label.to_owned()))
+}
+
+/// What the user is asked to let a plugin do, finishing "May …".
+fn capability_label(name: &str) -> &str {
+    match name {
+        "process" => "run processes",
+        "read-files" => "read files",
+        "write-files" => "write files",
+        "threads" => "drive threads",
+        "web" => "open web pages",
+        "local-network" => "reach local servers",
+        other => other,
+    }
+}
+
+fn folder_name(folder: &str) -> &str {
+    folder.trim_end_matches('/').rsplit('/').next().unwrap_or(folder)
+}
+
+/// The projects you've said whether to trust the plugins of, each with a
+/// switch: the only way back to one you said no to, since its plugins
+/// aren't listed. None when there are none.
+fn projects_card(trusts: &[ProjectTrust]) -> Option<El> {
+    if trusts.is_empty() {
+        return None;
+    }
+    let mut card = div()
+        .p(12.)
+        .rounded(10.)
+        .bg("surface")
+        .border_1()
+        .border_color("border")
+        .flex_col()
+        .gap(6.)
+        .child(text("Project plugins").text_sm().medium())
+        .child(
+            text(
+                "Projects can bring their own plugins. They load only from projects you trust, \
+                 and get what you allowed when you trusted it.",
+            )
+            .text_xs()
+            .text_color("text-muted"),
+        );
+    for t in trusts {
+        let (glyph, label, color, next, tip) = if t.trusted {
+            ("check", "trusted", "success", "distrust", "Click to stop: its plugins unload.")
+        } else {
+            (
+                "x",
+                "not trusted",
+                "text-faint",
+                "trust",
+                "Click to trust it: its plugins build and load.",
+            )
+        };
+        card = card.child(
+            div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_col()
+                        .child(text(folder_name(&t.folder).to_owned()).text_xs())
+                        .child(
+                            text(t.folder.clone())
+                                .text_xs()
+                                .mono()
+                                .text_color("text-faint")
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    chip(glyph, label, color)
+                        .flex_none()
+                        .tooltip(tip)
+                        .on_click(action(next, &t.folder)),
+                ),
+        );
+    }
+    Some(card)
 }
 
 fn section(label: &str) -> El {

@@ -420,6 +420,35 @@ pub fn is_allowed(grantee: &Grantee, capability: &str, cx: &App) -> Option<bool>
     cx.try_global::<UiConfig>()?.grants.get(&grantee.config_key())?.get(capability).copied()
 }
 
+/// What the Plugins panel shows for `grantee`, whose manifest declares
+/// `declared` (`plugin-status.capabilities`): each of [`ASKED`] it declares,
+/// in that order, except a built-in's own rights ([`builtins_have`]: what
+/// the shipped built-in declares, so only a copy's additions show).
+pub fn capability_states(
+    grantee: &Grantee,
+    declared: &[String],
+    cx: &App,
+) -> Vec<t::PluginCapability> {
+    let shipped = match grantee {
+        Grantee::Builtin(key) => Some(shipped_capabilities(key, cx)),
+        _ => None,
+    };
+    ASKED
+        .into_iter()
+        .filter(|c| declared.iter().any(|d| d == c))
+        .filter(|c| !shipped.is_some_and(|shipped| builtins_have(c, shipped)))
+        .map(|c| t::PluginCapability {
+            name: c.to_owned(),
+            state: match is_allowed(grantee, c, cx) {
+                Some(true) => t::CapabilityState::Allowed,
+                Some(false) => t::CapabilityState::Declined,
+                None if is_pending(grantee, c, cx) => t::CapabilityState::Waiting,
+                None => t::CapabilityState::Unasked,
+            },
+        })
+        .collect()
+}
+
 /// Whether the user is being asked about `grantee` right now.
 pub fn is_pending(grantee: &Grantee, capability: &str, cx: &App) -> bool {
     cx.try_global::<PendingApprovals>().is_some_and(|p| {
@@ -565,6 +594,22 @@ pub fn project_trust(folder: &str, cx: &App) -> Option<bool> {
         return Some(true);
     }
     cx.try_global::<UiConfig>()?.capabilities.get(folder)?.get(TRUST).copied()
+}
+
+/// Every project the user has answered [`project_trust`] for
+/// (`host.project-trusts`), by folder.
+pub fn project_trusts(cx: &App) -> Vec<t::ProjectTrust> {
+    let Some(config) = cx.try_global::<UiConfig>() else {
+        return Vec::new();
+    };
+    config
+        .capabilities
+        .iter()
+        .filter_map(|(folder, answers)| {
+            let trusted = *answers.get(TRUST)?;
+            Some(t::ProjectTrust { folder: folder.clone(), trusted })
+        })
+        .collect()
 }
 
 /// Whether the user is being asked to trust the project in `folder` right now.
@@ -880,6 +925,64 @@ mod tests {
             &[(1, "write-files")],
         );
         assert_eq!(questions, [("builtin:files".to_owned(), vec!["write-files".to_owned()])]);
+    }
+
+    #[test]
+    fn the_plugins_panel_lists_what_the_user_decides() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let mut config = UiConfig::default();
+            config.grants.insert("user:notes".into(), [(CAPABILITY.to_owned(), true)].into());
+            config.grants.insert(
+                "builtin:browser".into(),
+                [(crate::plugins::fs::WRITE.to_owned(), false)].into(),
+            );
+            cx.set_global(config);
+            // The browser ships declaring "web" and "read-files".
+            let mut shipped = entry("browser", Origin::Builtin, "hal.browser");
+            if let Some(m) = shipped.manifest.as_mut() {
+                m.capabilities = vec!["web".into(), "read-files".into()];
+            }
+            cx.set_global(registry(vec![shipped]));
+            let states =
+                |grantee: Grantee, declared: &[&str]| -> Vec<(String, t::CapabilityState)> {
+                    let declared: Vec<String> = declared.iter().map(|c| (*c).to_owned()).collect();
+                    capability_states(&grantee, &declared, cx)
+                        .into_iter()
+                        .map(|c| (c.name, c.state))
+                        .collect()
+                };
+            use t::CapabilityState::{Allowed, Declined, Unasked};
+            assert_eq!(
+                states(Grantee::User("notes".into()), &["threads", "importer", "web", "process"]),
+                [("process".into(), Allowed), ("threads".into(), Unasked), ("web".into(), Unasked)],
+                "in a fixed order, roles left out"
+            );
+            assert_eq!(
+                states(
+                    Grantee::Builtin("browser".into()),
+                    &["web", "threads", "read-files", "write-files"]
+                ),
+                [("write-files".into(), Declined)],
+                "only what the user's copy adds to the shipped built-in is the user's to decide"
+            );
+        });
+    }
+
+    #[test]
+    fn projects_listed_are_those_answered() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let mut config = UiConfig::default();
+            config.capabilities.insert("/yes".into(), [(TRUST.to_owned(), true)].into());
+            config.capabilities.insert("/no".into(), [(TRUST.to_owned(), false)].into());
+            // An old file's grants by plugin id, not a project.
+            config.capabilities.insert("hal.files".into(), [(CAPABILITY.to_owned(), true)].into());
+            cx.set_global(config);
+            let listed: Vec<(String, bool)> =
+                project_trusts(cx).into_iter().map(|p| (p.folder, p.trusted)).collect();
+            assert_eq!(listed, [("/no".to_owned(), false), ("/yes".to_owned(), true)]);
+        });
     }
 
     #[test]

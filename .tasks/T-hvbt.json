@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795761561,
+      "by": "Paulius Imbrasas",
+      "text": "Done. Settings › Plugins cards show a \"May\" row of capability chips that allow or stop allowing each one, plus a project-trust chip on project plugins. A new Project plugins card lists every answered project with a trust switch, and untrusting unloads its plugins at once. New host functions permissions, set-capability, project-trusts and set-project-trust (plugin-status is frozen, so permissions are their own record); built-ins only, refused while hal drives the UI. Also: unit tests no longer write the real data dir. src/processes/grants.rs, src/plugins/registry.rs, host_api.rs, manager.rs, plugins/plugin-manager; docs/history/2026-11-27.md.",
+      "thread": "Plugin-to-plugin calls relevance"
+    }
+  ],
   "created": 1795311135,
   "description": "`plugin-status` has no capabilities field, so the Plugins panel can't show or change approvals.\nToday it's only possible through `hal grant` / `hal revoke`. Needs a WIT field plus a\n`set-capability` host call.\n\n_Moved from docs/planned.md (Next)._",
   "id": "T-hvbt",
@@ -9,7 +16,7 @@
   ],
   "priority": 0,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Capabilities in the Plugins panel",
-  "updated": 1795318980
+  "updated": 1795761561
 }
