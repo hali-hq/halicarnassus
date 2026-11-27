@@ -29,6 +29,9 @@ use crate::{
     tiling::{GHOST_INPUT, How, Landed, Tiling},
 };
 
+/// How many workspaces ⇧⌘-digit reaches: ⇧⌘1…⇧⌘9, then ⇧⌘0 for the tenth.
+pub const WORKSPACE_NUMBERS: usize = 10;
+
 /// Ids each workspace's tree has to itself: workspace `n`'s are
 /// `n * SPAN + 1 .. (n + 1) * SPAN`. The first workspace keeps the ids its
 /// tree had before there were workspaces.
@@ -931,7 +934,7 @@ impl Workspaces {
         // What's going on in it, on the active tab too, so a tab doesn't
         // change width as it's picked.
         let badge = self.badge(ix, catalog);
-        let digit = (ix < 9).then(|| format!("⌘{}", ix + 1));
+        let digit = (ix < WORKSPACE_NUMBERS).then(|| format!("⇧⌘{}", (ix + 1) % WORKSPACE_NUMBERS));
         div()
             .relative()
             .flex_row()
@@ -1526,5 +1529,29 @@ mod tests {
         assert_eq!(w.begin_carry(b, Some(0)), None);
         assert_eq!(w.begin_carry(b, Some(7)), None);
         assert_eq!((w.list.len(), w.active), (3, 0));
+    }
+
+    #[test]
+    fn tab_tooltips_show_shift_cmd_digits_up_to_ten() {
+        let mut w = Workspaces::default();
+        for _ in 1..11 {
+            w.insert_new();
+        }
+        for (ix, ws) in w.list.iter_mut().enumerate() {
+            ws.name = Some(format!("W{}", ix + 1));
+        }
+        let tooltip = |ix: usize| {
+            let click = action("ws-go", w.list[ix].id);
+            w.tab(ix, &[], &[])
+                .into_nodes()
+                .into_iter()
+                .find(|n| n.on.iter().any(|h| h.event == EventKind::Click && h.action == click))
+                .and_then(|n| n.tooltip)
+                .unwrap()
+        };
+        assert_eq!(tooltip(0), "W1  ⇧⌘1");
+        assert_eq!(tooltip(8), "W9  ⇧⌘9");
+        assert_eq!(tooltip(9), "W10  ⇧⌘0");
+        assert_eq!(tooltip(10), "W11");
     }
 }

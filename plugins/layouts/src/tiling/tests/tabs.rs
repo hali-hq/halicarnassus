@@ -216,3 +216,71 @@ fn a_thread_dragged_over_a_pane_shows_the_tab_it_would_become() {
 fn over_strip(t: &mut Tiling, pane: u32, reference: &str) {
     t.ref_hover = Some(RefHover { reference: reference.into(), over: RefOver::Strip(pane) });
 }
+
+#[test]
+fn select_tab_switches_command_pane_and_ignores_missing_or_current() {
+    let mut t = Tiling::default();
+    let shows = ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11"];
+    *t.root.pane_mut(3).unwrap() = {
+        let mut p = tabbed(&shows, 0);
+        p.id = 3;
+        p
+    };
+    // Already showing tab 0: no-op, doesn't dismiss open state.
+    t.confirm_close = Some(3);
+    assert_eq!(t.select_tab(0), None);
+    assert_eq!(t.confirm_close, Some(3));
+    // Out of range: no-op.
+    assert_eq!(t.select_tab(11), None);
+    assert_eq!(t.confirm_close, Some(3));
+    // Valid index (including 9 for ⌘0): switches and clears open menus/confirm.
+    t.tab_menu = Some(TabMenu { pane: 3, ix: 0, show: "t1".into(), picked: None });
+    assert_eq!(t.select_tab(9), Some((3, "t10".into())));
+    assert_eq!(t.root.pane(3).unwrap().current_tab(), 9);
+    assert_eq!(t.confirm_close, None);
+    assert_eq!(t.tab_menu, None);
+    // Sidebar focused: still acts on the command pane.
+    t.focused = 2;
+    assert_eq!(t.select_tab(1), Some((3, "t2".into())));
+    assert_eq!(t.root.pane(3).unwrap().current_tab(), 1);
+    assert_eq!(t.focused, 3);
+}
+
+#[test]
+fn tab_strip_tooltips_show_cmd_digits_up_to_ten() {
+    let mut t = Tiling::default();
+    let shows = ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11"];
+    let mut pane = tabbed(&shows, 0);
+    pane.id = 3;
+    *t.root.pane_mut(3).unwrap() = pane.clone();
+    let cx = Ctx {
+        catalog: Vec::new(),
+        recent: OnceCell::new(),
+        active: OnceCell::new(),
+        live: OnceCell::new(),
+        threads: OnceCell::new(),
+        open: Vec::new(),
+        panes: 2,
+        focused: 3,
+        ghost: None,
+        widths: Vec::new(),
+        glow: None,
+        bare: false,
+        numbered: Vec::new(),
+        workspace: 0,
+        dragging: None,
+    };
+    let nodes = t.tab_strip(&pane, false, false, &cx).into_nodes();
+    let tooltips: Vec<&str> = nodes
+        .iter()
+        .filter(|n| {
+            n.on.iter().any(|h| h.event == EventKind::Click && h.action.starts_with("tab-go:3:"))
+        })
+        .filter_map(|n| n.tooltip.as_deref())
+        .collect();
+    assert_eq!(tooltips.len(), 11);
+    assert_eq!(tooltips[0], "t1  ⌘1");
+    assert_eq!(tooltips[8], "t9  ⌘9");
+    assert_eq!(tooltips[9], "t10  ⌘0");
+    assert_eq!(tooltips[10], "t11");
+}

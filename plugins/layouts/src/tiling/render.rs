@@ -358,9 +358,15 @@ impl Tiling {
             let current = ix == pane.current_tab();
             let shown = cx.title(show);
             // A name the user gave it; the tooltip still says what it shows.
-            let (title, tooltip) = match name {
-                Some(name) => (name.to_owned(), format!("{name} — {shown}")),
-                None => (shown.clone(), shown.clone()),
+            let base_tooltip = match name {
+                Some(name) => format!("{name} — {shown}"),
+                None => shown.clone(),
+            };
+            let title = name.map_or_else(|| shown.clone(), str::to_owned);
+            let tooltip = if ix < TAB_NUMBERS {
+                format!("{base_tooltip}  ⌘{}", (ix + 1) % TAB_NUMBERS)
+            } else {
+                base_tooltip
             };
             // The shown tab too, so a tab doesn't change width as it's picked.
             let status = cx

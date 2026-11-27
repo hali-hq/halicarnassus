@@ -82,6 +82,32 @@ impl Tiling {
         true
     }
 
+    /// ⌘1…⌘9, ⌘0: show tab `ix` (from 0) of the pane commands act on.
+    /// Does nothing if that pane has no such tab or already shows it.
+    pub fn switch_tab(&mut self, ix: usize) -> bool {
+        let Some((pane, show)) = self.select_tab(ix) else {
+            return false;
+        };
+        self.after_tab_change(pane, &show);
+        true
+    }
+
+    /// [`Tiling::switch_tab`]'s change to the tree, without the host calls.
+    pub(super) fn select_tab(&mut self, ix: usize) -> Option<(u32, String)> {
+        let pane = self.command_pane();
+        let p = self.root.pane_mut(pane)?;
+        if !p.switch_tab(ix) {
+            return None;
+        }
+        let show = p.show.clone();
+        self.menu = None;
+        self.tab_menu = None;
+        self.query = None;
+        self.confirm_close = None;
+        self.focus_pane(pane);
+        Some((pane, show))
+    }
+
     /// ⌃Tab / ⌃⇧Tab: the next (or previous) tab of the pane the commands
     /// act on, wrapping around.
     pub fn cycle_tab(&mut self, forward: bool) -> bool {

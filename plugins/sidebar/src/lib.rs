@@ -147,7 +147,7 @@ impl Plugin for Sidebar {
             .command("project-up", "Project: Move up in the list", Some("ctrl-alt-shift-up"))
             .command("project-down", "Project: Move down in the list", Some("ctrl-alt-shift-down"))
             .command("show-more", "Project: Show all its threads, or fewer again", None)
-            .command("focus", "Sidebar: Focus the thread list", Some("cmd-0"))
+            .command("focus", "Sidebar: Focus the thread list", None)
             .command("move-thread", "Thread: Move to another project…", None)
             // Moving a thread changes where its sessions run.
             .capability("threads");

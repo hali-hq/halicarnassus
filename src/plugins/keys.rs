@@ -64,6 +64,59 @@ pub fn normalize(keys: &str) -> Option<String> {
     strokes.filter(|s| !s.is_empty()).map(|s| s.join(" "))
 }
 
+/// The shifted form GPUI emits when Shift is held with a non-letter key
+/// ("cmd-shift-1" → "cmd-!", "cmd-shift-[" → "cmd-{").
+///
+/// GPUI's macOS event handler keeps `shift: true` only for ASCII letters and
+/// folds Shift into the shifted character for digits and punctuation, so a
+/// `KeyBinding` written as "cmd-shift-1" never matches a physical ⇧⌘1 keypress
+/// without a companion binding for "cmd-!". Returns `None` when no stroke in
+/// the chord translates.
+pub fn shifted_chord(keys: &str) -> Option<String> {
+    let mut changed = false;
+    let mut out = Vec::new();
+    for stroke in keys.split_whitespace() {
+        let mut ks = Keystroke::parse_with_os(stroke, gpui::OperatingSystem::Mac).ok()?;
+        if ks.modifiers.shift
+            && let Some(shifted) = shifted_non_letter(&ks.key)
+        {
+            ks.modifiers.shift = false;
+            ks.key = shifted.to_owned();
+            changed = true;
+        }
+        out.push(ks.unparse(gpui::OperatingSystem::Mac));
+    }
+    changed.then(|| out.join(" "))
+}
+
+/// The US-layout shifted character for a non-letter key.
+fn shifted_non_letter(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "1" => "!",
+        "2" => "@",
+        "3" => "#",
+        "4" => "$",
+        "5" => "%",
+        "6" => "^",
+        "7" => "&",
+        "8" => "*",
+        "9" => "(",
+        "0" => ")",
+        "-" => "_",
+        "=" => "+",
+        "[" => "{",
+        "]" => "}",
+        "\\" => "|",
+        ";" => ":",
+        "'" => "\"",
+        "," => "<",
+        "." => ">",
+        "/" => "?",
+        "`" => "~",
+        _ => return None,
+    })
+}
+
 /// What `id` is bound to: the user's choice, else `defaults`.
 pub fn effective(id: &str, defaults: &[String], config: &UiConfig) -> Vec<String> {
     match config.keybindings.get(id) {
@@ -224,7 +277,7 @@ pub fn captured(keys: &str, cx: &mut App) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize;
+    use super::{normalize, shifted_chord};
 
     #[test]
     fn normalizes_keys_and_chords() {
@@ -233,5 +286,18 @@ mod tests {
         assert_eq!(normalize("cmd-k  cmd-s").as_deref(), Some("cmd-k cmd-s"));
         assert_eq!(normalize(""), None);
         assert_eq!(normalize(&"a ".repeat(10)), None);
+    }
+
+    #[test]
+    fn shifted_chord_translates_shifted_digits_and_punctuation() {
+        assert_eq!(shifted_chord("cmd-shift-1").as_deref(), Some("cmd-!"));
+        assert_eq!(shifted_chord("cmd-shift-0").as_deref(), Some("cmd-)"));
+        assert_eq!(shifted_chord("cmd-shift-[").as_deref(), Some("cmd-{"));
+        assert_eq!(shifted_chord("cmd-shift-]").as_deref(), Some("cmd-}"));
+        assert_eq!(shifted_chord("cmd-k cmd-shift-2").as_deref(), Some("cmd-k cmd-@"));
+        // Letters and unshifted digits stay as-is.
+        assert_eq!(shifted_chord("cmd-shift-t"), None);
+        assert_eq!(shifted_chord("cmd-1"), None);
+        assert_eq!(shifted_chord("ctrl-shift-tab"), None);
     }
 }

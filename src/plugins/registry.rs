@@ -1530,6 +1530,8 @@ pub fn rebind_keys(cx: &mut App) {
     let commands = cx.global::<PluginRegistry>().commands_with(cx.global::<UiConfig>());
     let scoped = cx.global::<PluginRegistry>().scoped_commands();
     let mut bindings = Vec::new();
+    let mut explicit = std::collections::HashSet::new();
+    let mut companions = Vec::new();
     for binding in super::keys::all(cx) {
         // The app's own are bound by `bind_base_keys`, plugins' own keys by
         // the plugins (they intercept them).
@@ -1548,14 +1550,27 @@ pub fn rebind_keys(cx: &mut App) {
                 _ => super::keys::ROOT_CONTEXT,
             };
             if keys.split_whitespace().all(|k| Keystroke::parse(k).is_ok()) {
+                explicit.insert((context, keys));
                 bindings.push(KeyBinding::new(
                     keys,
                     RunPluginCommand { id: binding.id.clone() },
                     Some(context),
                 ));
+                if let Some(shifted) = super::keys::shifted_chord(keys) {
+                    companions.push((context, intern(&shifted), binding.id.clone()));
+                }
             } else {
                 log!("[plugins] ignoring invalid keybinding {keys:?} for {}", binding.id);
             }
+        }
+    }
+    // Companion bindings come after explicit ones so menus keep showing the
+    // human-readable binding first, and skip anything explicitly bound.
+    for (context, shifted, id) in companions {
+        if !explicit.contains(&(context, shifted))
+            && shifted.split_whitespace().all(|k| Keystroke::parse(k).is_ok())
+        {
+            bindings.push(KeyBinding::new(shifted, RunPluginCommand { id }, Some(context)));
         }
     }
     cx.bind_keys(bindings);

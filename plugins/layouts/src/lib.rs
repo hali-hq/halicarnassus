@@ -438,11 +438,22 @@ impl Plugin for Layouts {
             .command("next-workspace", "Workspace: Next", Some("cmd-shift-]"))
             .command("previous-workspace", "Workspace: Previous", Some("cmd-shift-["))
             .command("workspace-menu", "Workspace: Rename or set project…", None);
-        let manifest = (1..=9).fold(manifest, |m, n| {
+        // ⌘1…⌘9, then ⌘0 for the tenth: tabs of the focused pane.
+        let manifest = (1..=tiling::TAB_NUMBERS).fold(manifest, |m, n| {
+            let key = n % tiling::TAB_NUMBERS;
+            m.command(
+                &format!("tab-{n}"),
+                &format!("Pane: Go to tab {n}"),
+                Some(&format!("cmd-{key}")),
+            )
+        });
+        // ⇧⌘1…⇧⌘9, then ⇧⌘0 for the tenth: workspaces.
+        let manifest = (1..=workspaces::WORKSPACE_NUMBERS).fold(manifest, |m, n| {
+            let key = n % workspaces::WORKSPACE_NUMBERS;
             m.command(
                 &format!("workspace-{n}"),
                 &format!("Workspace: Go to {n}"),
-                Some(&format!("cmd-{n}")),
+                Some(&format!("cmd-shift-{key}")),
             )
         });
         // ⌃1…⌃9, then ⌃0 for the tenth: panes row by row, left to right.
@@ -731,6 +742,14 @@ impl Plugin for Layouts {
                     "previous-tab" => self.command(|t| {
                         t.cycle_tab(false);
                     }),
+                    c if let Some(n) = c
+                        .strip_prefix("tab-")
+                        .and_then(|n| n.parse::<usize>().ok()?.checked_sub(1)) =>
+                    {
+                        self.command(|t| {
+                            t.switch_tab(n);
+                        });
+                    }
                     "close-pane" => self.close_pane(),
                     "undo-close" => self.command(|t| {
                         t.undo_close();
@@ -895,6 +914,25 @@ mod tests {
             &["--near", "thread:a", "--pane", "7"],
         ] {
             assert!(OpenAt::parse(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn digit_shortcuts_map_cmd_to_tabs_and_cmd_shift_to_workspaces() {
+        let manifest = Layouts::default().manifest();
+        let keys_of = |name: &str| {
+            manifest
+                .commands
+                .iter()
+                .find(|c| c.name == name)
+                .map(|c| c.keys.clone())
+                .unwrap_or_else(|| panic!("missing command {name}"))
+        };
+        for n in 1..=10 {
+            let key = n % 10;
+            assert_eq!(keys_of(&format!("tab-{n}")), Some(format!("cmd-{key}")));
+            assert_eq!(keys_of(&format!("workspace-{n}")), Some(format!("cmd-shift-{key}")));
+            assert_eq!(keys_of(&format!("focus-pane-{n}")), Some(format!("ctrl-{key}")));
         }
     }
 }
