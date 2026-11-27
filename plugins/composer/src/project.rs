@@ -205,14 +205,14 @@ pub(crate) fn folder_picked(token: &str, paths: &[String]) -> bool {
 
 /// Move `thread` to `folder`, saying why not in the log (only an unstarted
 /// thread gets the menu, so a refusal is unexpected).
-fn move_to(thread: &str, folder: &str) {
+pub(crate) fn move_to(thread: &str, folder: &str) {
     if let Err(err) = host::move_thread_to_folder(thread, folder) {
         host::log(&format!("couldn't move thread {thread} to {folder}: {err}"));
     }
 }
 
 /// `path` with the home folder as `~`.
-fn tilde(path: &str) -> String {
+pub(crate) fn tilde(path: &str) -> String {
     let home = host::home_dir();
     match path.strip_prefix(home.trim_end_matches('/')) {
         Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {

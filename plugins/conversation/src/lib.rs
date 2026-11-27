@@ -86,8 +86,14 @@ struct Conversation {
     /// Groups of tool calls the user folded (true) or unfolded (false), by
     /// "<thread>|<first item>". Others fold as `groups` says.
     folded_groups: HashMap<String, bool>,
+    /// Whether new threads default to a new git worktree (`true`) or the main
+    /// checkout (`false`), pushed by `hal.composer`. `None` before syncing
+    /// (defaults to `true`).
+    worktree_default: Option<bool>,
+    /// Whether we have asked `hal.composer` for its worktree default once.
+    worktree_synced: bool,
 }
-persist!(Conversation { drafts, counter, drawers, mentions_rev });
+persist!(Conversation { drafts, counter, drawers, mentions_rev, worktree_default });
 
 /// Keys a question card takes while its conversation has the keyboard
 /// (`set_view_keys`): (name, title, default keys). Rebindable in Settings.
@@ -236,6 +242,7 @@ impl Plugin for Conversation {
                         && host::thread_items(&info.id).is_empty()
                 });
                 if let Some(info) = fresh {
+                    self.ensure_worktree_synced();
                     return div()
                         .size_full()
                         .flex_col()
@@ -244,7 +251,7 @@ impl Plugin for Conversation {
                         .gap(20.)
                         .pb(48.)
                         // The composer pads its own sides.
-                        .child(div().px(24.).child(greeting(Some(&info))))
+                        .child(div().px(24.).child(greeting(Some(&info), self.worktree_new())))
                         .child(div().w_full().max_w(760.).child(composer));
                 }
                 // No project at all: nothing to write in, so no composer.
@@ -253,7 +260,7 @@ impl Plugin for Conversation {
                 }
                 let body = match &thread {
                     Some(thread) => self.transcript(thread),
-                    None => empty_state(None),
+                    None => empty_state(None, self.worktree_new()),
                 };
                 let conversation = div()
                     .size_full()
@@ -287,7 +294,7 @@ impl Plugin for Conversation {
             }
             _ => match thread {
                 Some(thread) => self.transcript(&thread),
-                None => empty_state(None),
+                None => empty_state(None, self.worktree_new()),
             },
         }
     }
@@ -520,12 +527,44 @@ impl Plugin for Conversation {
                 host::scroll_to_child(&transcript_list(thread), u32::MAX);
                 Ok(String::new())
             }
+            // `worktree-default <new|main>`: whether a new thread starts in a
+            // new git worktree or the main checkout (`hal.composer` pushes this
+            // on first render and whenever the user changes it).
+            "worktree-default" => {
+                let [mode] = args.as_slice() else {
+                    return Err("Usage: worktree-default <new|main>".into());
+                };
+                let next = match mode.as_str() {
+                    "new" => true,
+                    "main" => false,
+                    _ => return Err(format!("Expected \"new\" or \"main\", got \"{mode}\".")),
+                };
+                let was = self.worktree_new();
+                self.worktree_default = Some(next);
+                if was != next {
+                    host::request_render();
+                }
+                Ok(String::new())
+            }
             _ => Err(format!("The conversation has no method \"{method}\".")),
         }
     }
 }
 
 impl Conversation {
+    fn worktree_new(&self) -> bool {
+        self.worktree_default.unwrap_or(true)
+    }
+
+    fn ensure_worktree_synced(&mut self) {
+        if !self.worktree_synced {
+            self.worktree_synced = true;
+            if self.worktree_default.is_none() {
+                host::call_plugin("hal.composer", "sync-worktree", &[]);
+            }
+        }
+    }
+
     /// Note the threads our views on screen show (`on_screen`). Called when
     /// that can change: views come and go, or the active thread changes (a
     /// view with no thread of its own shows it, `view_thread`).
@@ -713,7 +752,7 @@ impl Conversation {
                     .px(24.)
                     .child(div().w_full().max_w(CONTENT_MAX_W).min_w_0().py(4.).child(message));
             }
-            return empty_state(info);
+            return empty_state(info.as_ref(), self.worktree_new());
         }
         let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
         let rows = self.rows(thread, &items);
@@ -812,6 +851,11 @@ impl Conversation {
             // The greeting's project name: the composer's menu picks another.
             "project-menu" => {
                 host::call_plugin("hal.composer", "project-menu", &[arg.to_owned()]);
+                return;
+            }
+            // The greeting's worktree chip: the composer's menu picks another.
+            "worktree-menu" => {
+                host::call_plugin("hal.composer", "worktree-menu", &[arg.to_owned()]);
                 return;
             }
             // No project yet: the empty state's button.
@@ -2483,14 +2527,14 @@ fn notice(text: String, error: bool) -> El {
         .child(div().flex_1().min_w_0().text_color("text").child(sel_text(text)))
 }
 
-fn empty_state(thread: Option<ThreadInfo>) -> El {
+fn empty_state(thread: Option<&ThreadInfo>, worktree_new: bool) -> El {
     div()
         .size_full()
         .flex_col()
         .items_center()
         .justify_center()
         .px(24.)
-        .child(greeting(thread.as_ref()))
+        .child(greeting(thread, worktree_new))
 }
 
 /// The sidebar's "Open folder…", whose key the empty state shows.
@@ -2539,26 +2583,44 @@ fn no_project_state() -> El {
         })
 }
 
-/// The app icon, "Let's build", and where: a new thread's folder, which a
-/// click changes (the composer's project menu). (The icon has a transparent
-/// margin, so it's drawn a little larger than it looks.)
-fn greeting(thread: Option<&ThreadInfo>) -> El {
+/// The app icon, "Let's build", and where: a new thread's folder and git
+/// worktree, which clicks open in the composer's project / worktree menus.
+/// (The icon has a transparent margin, so it's drawn a little larger than it
+/// looks.)
+fn greeting(thread: Option<&ThreadInfo>, worktree_new: bool) -> El {
     let subtitle = match thread {
-        Some(t) => div().flex_row().items_center().gap(1.).child("Working in").child(
+        Some(t) => {
+            let loc = host::thread_location(&t.id);
+            let worktree = loc
+                .as_ref()
+                .filter(|l| l.checkout.is_some())
+                .map(|l| worktree_chip(&t.id, l, worktree_new));
             div()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
-                .gap(4.)
-                .px(4.)
-                .py(2.)
-                .rounded(6.)
-                .text_color("text")
-                .hover(|s| s.bg("surface-hover"))
-                .tooltip("Start this thread in another project")
-                .on_click(format!("project-menu:{}", t.id))
-                .child(thread_project_name(&t.id, &t.cwd))
-                .child(icon("chevron-down").size(12.).text_color("text-faint")),
-        ),
+                .justify_center()
+                .gap(2.)
+                .child("Working in")
+                .child(
+                    div()
+                        .flex_row()
+                        .items_center()
+                        .gap(4.)
+                        .px(4.)
+                        .py(2.)
+                        .rounded(6.)
+                        .text_color("text")
+                        .hover(|s| s.bg("surface-hover"))
+                        .tooltip("Start this thread in another project")
+                        .on_click(format!("project-menu:{}", t.id))
+                        .child(thread_project_name(&t.id, &t.cwd))
+                        .child(icon("chevron-down").size(12.).text_color("text-faint")),
+                )
+                .when_some(worktree, |d, chip| {
+                    d.child(div().px(2.).text_color("text-faint").child("·")).child(chip)
+                })
+        }
         None => div().child("Open a folder to start a thread"),
     };
     div()
@@ -2570,6 +2632,63 @@ fn greeting(thread: Option<&ThreadInfo>) -> El {
         .child(icon("halicarnassus").size(88.))
         .child(div().text_xl().semibold().text_color("text").child("Let's build"))
         .child(div().text_sm().text_color("text-muted").child(subtitle))
+}
+
+/// Label, accent flag, and tooltip for the greeting's worktree chip.
+fn worktree_chip_state(loc: &WorkLocation, worktree_new: bool) -> (String, bool, String) {
+    if loc.worktree {
+        let label = loc
+            .branch
+            .clone()
+            .or_else(|| loc.checkout.as_deref().map(path_basename).map(str::to_owned))
+            .or_else(|| loc.commit.clone())
+            .unwrap_or_else(|| "Worktree".to_owned());
+        let tip = format!(
+            "Start in existing worktree {label}\n{}\nClick to choose another worktree",
+            loc.dir
+        );
+        (label, true, tip)
+    } else if worktree_new {
+        (
+            "New worktree".to_owned(),
+            true,
+            "Start in a new git worktree, on a branch named after the thread's title".to_owned(),
+        )
+    } else {
+        let branch = loc.branch.as_deref().or(loc.commit.as_deref());
+        let tip = match branch {
+            Some(b) => format!("Work directly in the main checkout ({b})"),
+            None => "Work directly in the main checkout".to_owned(),
+        };
+        ("Main checkout".to_owned(), false, tip)
+    }
+}
+
+fn path_basename(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    trimmed.rsplit('/').next().unwrap_or(trimmed)
+}
+
+fn worktree_chip(thread_id: &str, loc: &WorkLocation, worktree_new: bool) -> El {
+    let (label, accented, tip) = worktree_chip_state(loc, worktree_new);
+    div()
+        .flex_row()
+        .items_center()
+        .gap(4.)
+        .px(6.)
+        .py(2.)
+        .rounded(6.)
+        .text_color(if accented { "accent" } else { "text" })
+        .hover(|s| s.bg("surface-hover"))
+        .tooltip(tip)
+        .on_click(format!("worktree-menu:{thread_id}"))
+        .child(icon("git-branch").size(12.).flex_none().text_color(if accented {
+            "accent"
+        } else {
+            "text-faint"
+        }))
+        .child(div().max_w(220.).truncate().child(label))
+        .child(icon("chevron-down").size(12.).flex_none().text_color("text-faint"))
 }
 
 /// How far the greeting's light reaches, and how bright it is in the middle.
@@ -3355,5 +3474,44 @@ mod tests {
         );
         assert_eq!(body, "Do @task:T-ab12");
         assert_eq!(threads.len(), 1);
+    }
+
+    #[test]
+    fn worktree_chip_reflects_new_main_and_existing_states() {
+        let main = WorkLocation {
+            dir: "/repo".into(),
+            checkout: Some("/repo".into()),
+            branch: Some("main".into()),
+            commit: None,
+            worktree: false,
+        };
+        let (label, accented, _) = worktree_chip_state(&main, true);
+        assert_eq!((label.as_str(), accented), ("New worktree", true));
+
+        let (label, accented, tip) = worktree_chip_state(&main, false);
+        assert_eq!((label.as_str(), accented), ("Main checkout", false));
+        assert!(tip.contains("main"));
+
+        let existing = WorkLocation {
+            dir: "/repo/.hal/worktrees/feat-x".into(),
+            checkout: Some("/repo/.hal/worktrees/feat-x".into()),
+            branch: Some("feat-x".into()),
+            commit: None,
+            worktree: true,
+        };
+        let (label, accented, tip) = worktree_chip_state(&existing, false);
+        assert_eq!((label.as_str(), accented), ("feat-x", true));
+        assert!(tip.contains("/repo/.hal/worktrees/feat-x"));
+
+        // Detached linked worktree falls back to its folder basename.
+        let detached = WorkLocation {
+            dir: "/repo/.hal/worktrees/detached-wt".into(),
+            checkout: Some("/repo/.hal/worktrees/detached-wt".into()),
+            branch: None,
+            commit: Some("abc1234".into()),
+            worktree: true,
+        };
+        let (label, accented, _) = worktree_chip_state(&detached, true);
+        assert_eq!((label.as_str(), accented), ("detached-wt", true));
     }
 }

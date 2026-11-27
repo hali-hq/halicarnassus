@@ -22,6 +22,7 @@ use hal_sdk::{
 
 mod model_menu;
 mod project;
+mod worktree;
 
 const ID: &str = "hal.composer";
 /// The composer itself (the other panels are its settings).
@@ -113,9 +114,8 @@ struct Composer {
     /// Absolute paths of files known to exist (picked, dropped or found in
     /// the project's index), for drawing their mentions as chips.
     known_files: HashSet<String>,
-    /// New threads start in a new git worktree (the tick under a new
-    /// thread's composer). Kept as last chosen.
-    worktree: bool,
+    /// Worktree menu and remembered New-worktree vs Main-checkout default.
+    worktree: worktree::State,
     /// What's typed in the open project menu's filter (see `project`).
     project_query: String,
     /// The highlighted row of that menu.
@@ -129,7 +129,7 @@ struct Composer {
     /// Setup threads start in the background and may first be opened on a later launch.
     setup_drafts: BTreeMap<String, String>,
 }
-persist!(Composer { threads, worktree, next_import });
+persist!(Composer { threads, next_import });
 
 /// The composer's own keys, as bound now (`host::keys_for`). Read on first
 /// use, not in `init`: the host only knows our manifest (so our keys) once
@@ -348,6 +348,8 @@ enum Menu {
     Context,
     /// A new thread's project (see `project`).
     Project,
+    /// A new thread's git worktree (see `worktree`).
+    Worktree,
 }
 
 impl Menu {
@@ -357,6 +359,7 @@ impl Menu {
             "mode" => Some(Menu::Mode),
             "context" => Some(Menu::Context),
             "project" => Some(Menu::Project),
+            "worktree" => Some(Menu::Worktree),
             _ => None,
         }
     }
@@ -440,10 +443,11 @@ impl Plugin for Composer {
             .key("next-mode", "Next permission mode", &["shift-tab"])
             .key("model-menu", "Choose model and effort…", &["alt-p"])
             .key("project", "New thread: start in another project…", &["alt-o"])
-            .key("worktree", "New thread: start in a new git worktree (on or off)", &["alt-w"])
-            // Sends, queues and switches modes. Built-ins have it without
-            // asking; declared so the manifest says what it does.
+            .key("worktree", "New thread: choose a git worktree…", &["alt-w"])
+            // Sends, queues and switches modes; lists git worktrees. Built-ins
+            // have these without asking; declared so the manifest says what it does.
             .capability("threads")
+            .capability("process")
             .build()
     }
 
@@ -455,7 +459,9 @@ impl Plugin for Composer {
         {
             *self = saved;
         }
+        self.worktree.default_new = worktree::load_default();
         self.setup_drafts = util::restore(host::kv_get("setup-drafts")).unwrap_or_default();
+        worktree::cleanup_old_jobs();
     }
 
     fn save_state(&self) -> Option<String> {
@@ -490,6 +496,20 @@ impl Plugin for Composer {
                 return Err("Usage: project-menu <thread>".into());
             };
             self.toggle_project_menu(thread);
+            return Ok(String::new());
+        }
+        // The greeting's worktree chip was clicked (`conversation`).
+        if method == "worktree-menu" {
+            let [thread] = args.as_slice() else {
+                return Err("Usage: worktree-menu <thread>".into());
+            };
+            self.toggle_worktree_menu(thread);
+            return Ok(String::new());
+        }
+        // `conversation` asks for the current New-worktree vs Main-checkout
+        // default once after loading.
+        if method == "sync-worktree" {
+            self.sync_worktree_to_conversation();
             return Ok(String::new());
         }
         // A message to edit and send again, in a thread that may not be
@@ -568,7 +588,7 @@ impl Plugin for Composer {
             }
             _ => {
                 return Err(format!(
-                    "The composer has no method \"{method}\"; it has insert, mention, draft, project-menu and focused-pane."
+                    "The composer has no method \"{method}\"; it has insert, mention, draft, project-menu, worktree-menu, sync-worktree and focused-pane."
                 ));
             }
         }
@@ -593,6 +613,10 @@ impl Plugin for Composer {
             );
         }
         self.keys.ensure();
+        if !self.worktree.synced {
+            self.worktree.synced = true;
+            self.sync_worktree_to_conversation();
+        }
         let thread = view_thread(view);
         let info = thread.as_deref().and_then(host::thread);
         if let (Some(thread), Some(info)) = (&thread, &info) {
@@ -691,6 +715,9 @@ impl Plugin for Composer {
                 }
                 session::save(SESSION_KEY, self);
             }
+            HostEvent::ProcessExited((id, _)) if id.starts_with(worktree::JOB_PREFIX) => {
+                self.worktree_job_exited(&id);
+            }
             _ => {}
         }
     }
@@ -782,6 +809,9 @@ impl Composer {
             UiEvent::InputChanged(state) if state.id.starts_with("composer-project:") => {
                 self.project_filter(state.text);
             }
+            UiEvent::InputChanged(state) if state.id.starts_with("composer-worktree:") => {
+                self.worktree_filter(state.text);
+            }
             // A "new model" notification was clicked: show its provider's models.
             UiEvent::NotificationActivated(n) if n.key.starts_with(NEW_MODEL) => {
                 let id = n.key.strip_prefix(NEW_MODEL).unwrap_or_default();
@@ -802,6 +832,11 @@ impl Composer {
             UiEvent::InputKey((state, key)) if state.id.starts_with("composer-project:") => {
                 if let Some(thread) = state.id.strip_prefix("composer-project:") {
                     self.project_key(thread, &key);
+                }
+            }
+            UiEvent::InputKey((state, key)) if state.id.starts_with("composer-worktree:") => {
+                if let Some(thread) = state.id.strip_prefix("composer-worktree:") {
+                    self.worktree_key(thread, &key);
                 }
             }
             UiEvent::InputChanged(state) => {
@@ -954,6 +989,8 @@ impl Composer {
                     host::focus_input(&model_menu::filter_id(thread));
                 } else if let Some(thread) = token.strip_prefix("project-focus:") {
                     host::focus_input(&project::filter_id(thread));
+                } else if let Some(thread) = token.strip_prefix("worktree-focus:") {
+                    host::focus_input(&worktree::filter_id(thread));
                 } else if let Some(thread) = token.strip_prefix("spans:") {
                     if let Some(st) = self.threads.get_mut(thread) {
                         st.span_retry_pending = false;
@@ -1045,6 +1082,7 @@ impl Composer {
                 let Some(menu) = Menu::parse(which) else { return };
                 match menu {
                     Menu::Project => return self.toggle_project_menu(thread),
+                    Menu::Worktree => return self.toggle_worktree_menu(thread),
                     Menu::Model => return self.toggle_model_menu(thread),
                     _ => {}
                 }
@@ -1053,10 +1091,7 @@ impl Composer {
             }
             "close-menu" => self.menu = None,
             "project" => self.project_clicked(arg),
-            "worktree" => {
-                self.worktree = !self.worktree;
-                host::focus_input(&input_id(arg));
-            }
+            "worktree-pick" => self.worktree_clicked(arg),
             "model" => {
                 if let Some((thread, _)) = self.menu.clone()
                     && let Some(info) = host::thread(&thread)
@@ -1153,11 +1188,7 @@ impl Composer {
                 notify_mode(&info, next);
             }
             Switch::Project => self.toggle_project_menu(thread),
-            Switch::Worktree => {
-                if is_fresh(&info) && can_use_worktree(&info) {
-                    self.worktree = !self.worktree;
-                }
-            }
+            Switch::Worktree => self.toggle_worktree_menu(thread),
         }
     }
 
@@ -1221,12 +1252,13 @@ impl Composer {
             text.push_str("\n\n");
             text.push_str(&context);
         }
-        // The tick: the thread moves into a worktree named after its title
-        // first, which is made from the message as Claude reads it, mentions
-        // included (the message waits until the title is in and git is done).
-        if self.worktree
+        // New worktree selected (in the main checkout): move into a new worktree
+        // named after the thread's title first (the message waits until the
+        // title is in and git is done). A thread moved to an existing worktree
+        // sends directly there without creating another one.
+        if self.worktree.default_new
             && let Some(info) = host::thread(thread)
-            && can_use_worktree(&info)
+            && can_start_new_worktree(&info)
             && let Err(err) = host::move_to_new_worktree(thread, &text)
         {
             host::log(&format!("couldn't start in a worktree: {err}"));
@@ -1927,7 +1959,7 @@ impl Composer {
         let has_content =
             !st.text.trim().is_empty() || !st.attachments.is_empty() || !st.imports.is_empty();
         let fresh = is_fresh(info);
-        let worktree_ok = fresh && can_use_worktree(info);
+        let worktree_ok = fresh && can_pick_worktree(info);
         // The first message of a thread waiting for its worktree shows in the
         // transcript already (the conversation draws it), not as queued.
         let starting = is_starting(thread, info);
@@ -2064,14 +2096,6 @@ impl Composer {
                 // Short and worth reading whole (Full access is a warning).
                 .flex_none(),
             )
-            .when(worktree_ok, |d| {
-                d.child(worktree_tick(
-                    thread,
-                    self.worktree,
-                    tight,
-                    self.keys.label(Switch::Worktree),
-                ))
-            })
             .child(div().flex_1().min_w(4.))
             .when_some(cache.as_ref().filter(|_| !compact || info.context.is_none()), |d, c| {
                 d.child(cache_indicator(c))
@@ -2138,6 +2162,18 @@ impl Composer {
                                     .h(0.)
                                     .relative()
                                     .child(self.project_menu(thread)),
+                            ),
+                        )
+                    })
+                    .when(worktree_ok && open == Some(Menu::Worktree), |d| {
+                        d.child(
+                            div().w_full().h(0.).flex_row().justify_center().child(
+                                div()
+                                    .w_full()
+                                    .max_w(360.)
+                                    .h(0.)
+                                    .relative()
+                                    .child(self.worktree_menu(thread)),
                             ),
                         )
                     }),
@@ -2255,6 +2291,7 @@ fn menu_trigger(
         Menu::Mode => "mode",
         Menu::Context => "context",
         Menu::Project => "project",
+        Menu::Worktree => "worktree",
     };
     div()
         .flex_row()
@@ -2875,46 +2912,17 @@ fn is_starting(thread: &str, info: &ThreadInfo) -> bool {
         && host::thread_items(thread).is_empty()
 }
 
-/// The thread could move into a new worktree: it hasn't started, and it's
-/// in a git repository's main checkout (not in a worktree already).
-fn can_use_worktree(info: &ThreadInfo) -> bool {
-    is_fresh(info)
-        && host::thread_location(&info.id).is_some_and(|l| l.checkout.is_some() && !l.worktree)
+/// The thread can open the worktree selector: it hasn't started and it's in
+/// a git repository (main checkout or an existing linked worktree).
+fn can_pick_worktree(info: &ThreadInfo) -> bool {
+    is_fresh(info) && host::thread_location(&info.id).is_some_and(|l| l.checkout.is_some())
 }
 
-/// The new-thread tick: start in a new git worktree, named after the
-/// thread's title.
-fn worktree_tick(thread: &str, on: bool, tight: bool, key: Option<String>) -> El {
-    let key = key.map(|k| format!(" ({k})")).unwrap_or_default();
-    div()
-        .flex_none()
-        .flex_row()
-        .items_center()
-        .gap(6.)
-        .px(6.)
-        .py(4.)
-        .rounded(6.)
-        .text_xs()
-        .text_color(if on { "text" } else { "text-muted" })
-        .hover(|s| s.bg("surface-hover").text_color("text"))
-        .tooltip(format!(
-            "Start this thread in a new git worktree, on a branch named after the thread's title{key}"
-        ))
-        .on_click(action("worktree", thread))
-        .child(
-            div()
-                .size(14.)
-                .flex_none()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .rounded(4.)
-                .border_1()
-                .when(on, |d| d.bg("accent").border_color("accent"))
-                .when(!on, |d| d.border_color("border-strong"))
-                .when(on, |d| d.child(icon("check").size(10.).text_color("app-bg"))),
-        )
-        .when(!tight, |d| d.child("Worktree"))
+/// The thread should create a new worktree on send: it hasn't started and it's
+/// in the repository's main checkout (not already in an existing worktree).
+fn can_start_new_worktree(info: &ThreadInfo) -> bool {
+    is_fresh(info)
+        && host::thread_location(&info.id).is_some_and(|l| l.checkout.is_some() && !l.worktree)
 }
 
 /// Store the pinned effort on the thread, so the CLI never picks its own.
