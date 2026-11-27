@@ -1899,11 +1899,17 @@ impl Host for HostState {
         Ok(())
     }
     fn remote_status(&mut self) -> h::RemoteInfo {
+        use crate::remote::PairingInfo;
         self.reads("remote-status", &[Topic::Settings], Read::List);
         let info = crate::remote::info(self.app());
         if info.stale {
             self.effects.push(Effect::Remote(crate::remote::Action::Refresh));
         }
+        // The code and the digits would let a plugin pair a phone of its own:
+        // the app's own only. (`is_builtin`, not `builtin_only`: Settings
+        // still draws them while `hal` drives the window.)
+        let pairing =
+            if self.is_builtin() { info.pairing } else { crate::remote::redact(info.pairing) };
         h::RemoteInfo {
             enabled: info.enabled,
             listening: info.listening,
@@ -1913,8 +1919,19 @@ impl Host for HostState {
             served: info.served,
             busy: info.busy,
             tailscale_note: info.tailscale_note,
-            pairing_open: info.pairing_open,
-            pair_request: info.pair_request.map(|(name, code)| h::RemotePairRequest { name, code }),
+            pairing: match pairing {
+                PairingInfo::None => h::RemotePairingState::None,
+                PairingInfo::Offered(offer) => h::RemotePairingState::Offered(h::RemotePairing {
+                    link: offer.link,
+                    qr: offer.qr,
+                    expires_at: offer.expires_at,
+                }),
+                PairingInfo::Asking { name, code } => {
+                    h::RemotePairingState::Asking(Some(h::RemotePairRequest { name, code }))
+                }
+                PairingInfo::AskingHidden => h::RemotePairingState::Asking(None),
+                PairingInfo::Used => h::RemotePairingState::Used,
+            },
             devices: info
                 .devices
                 .into_iter()
@@ -1928,47 +1945,43 @@ impl Host for HostState {
                 .collect(),
         }
     }
-    fn set_remote_enabled(&mut self, on: bool) -> Result<(), String> {
-        // Lets phones drive threads: the user's call, in Settings.
-        self.builtin_only("turn remote access on or off")?;
-        self.effects.push(Effect::Remote(crate::remote::Action::Enable(on)));
-        Ok(())
-    }
-    fn remote_pair(&mut self) -> Result<h::RemotePairing, String> {
-        self.builtin_only("pair phones")?;
-        // The last code stops working: its link comes off the clipboard.
-        self.effects.push(Effect::Remote(crate::remote::Action::CodeGone));
-        let pairing = crate::remote::pair(self.app())?;
-        Ok(h::RemotePairing { link: pairing.link, qr: pairing.qr, expires_at: pairing.expires_at })
-    }
-    fn remote_revoke(&mut self, device: String) -> Result<(), String> {
-        self.builtin_only("forget paired phones")?;
-        let saved = crate::remote::revoke_device(&device);
-        // Refused from now on either way: its connections go.
-        self.effects.push(Effect::Remote(crate::remote::Action::Revoke(device)));
-        saved
-    }
-    fn remote_cancel_pairing(&mut self) {
-        // The user's call too, like the others: not `hal` input's.
-        if self.builtin_only("take back pairing codes").is_ok() {
-            crate::remote::cancel_pairing();
-            self.effects.push(Effect::Remote(crate::remote::Action::CodeGone));
-        }
-    }
-    fn remote_copy_pairing_link(&mut self) -> Result<(), String> {
-        self.builtin_only("copy pairing links")?;
-        self.effects.push(Effect::Remote(crate::remote::Action::CopyLink));
-        Ok(())
-    }
-    fn remote_answer_pairing(&mut self, allow: bool) -> Result<(), String> {
-        // Lets a phone in: the user's call, not an agent's.
-        self.builtin_only("allow phones to pair")?;
-        self.effects.push(Effect::Remote(crate::remote::Action::AnswerPairing(allow)));
-        Ok(())
-    }
-    fn remote_setup_serve(&mut self) -> Result<(), String> {
-        self.builtin_only("set up tailscale serve")?;
-        self.effects.push(Effect::Remote(crate::remote::Action::SetupServe));
+    fn remote(&mut self, action: h::RemoteAction) -> Result<(), String> {
+        use crate::remote::{self as remote, Action};
+        use h::RemoteAction as A;
+        // Each of these lets phones in, or changes which can: the user's
+        // call, in Settings, never `hal` input's.
+        self.builtin_only(match &action {
+            A::Enable(_) => "turn remote access on or off",
+            A::Pair => "pair phones",
+            A::CancelPairing => "take back pairing codes",
+            A::AnswerPairing(_) => "allow phones to pair",
+            A::CopyPairingLink => "copy pairing links",
+            A::Revoke(_) => "forget paired phones",
+            A::SetupServe => "set up tailscale serve",
+        })?;
+        let effect = match action {
+            A::Enable(on) => Action::Enable(on),
+            A::Pair => {
+                remote::pair(self.app())?;
+                Action::CodeChanged { offered: true }
+            }
+            A::CancelPairing => {
+                remote::cancel_pairing();
+                Action::CodeChanged { offered: false }
+            }
+            A::AnswerPairing(h::RemotePairingAnswer { code, allow }) => {
+                remote::can_answer_pairing(self.app(), &code)?;
+                Action::AnswerPairing { code, allow }
+            }
+            A::CopyPairingLink => Action::CopyLink,
+            // Refused at once; its connections go with the effect.
+            A::Revoke(device) => {
+                remote::revoke_device(&device)?;
+                Action::Revoke(device)
+            }
+            A::SetupServe => Action::SetupServe,
+        };
+        self.effects.push(Effect::Remote(effect));
         Ok(())
     }
     fn set_log_to_disk(&mut self, minutes: u32) -> Result<(), String> {

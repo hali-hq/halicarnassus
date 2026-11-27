@@ -11,7 +11,9 @@
 //! or deny a phone asking to pair, ↑/↓ pick a paired phone and ⌫ forgets
 //! it.
 
-use hal_sdk::host::{RemoteDevice, RemoteInfo, RemotePairing};
+use hal_sdk::host::{
+    RemoteAction, RemoteDevice, RemoteInfo, RemotePairingAnswer, RemotePairingState,
+};
 use hal_sdk::interests::{Interest, Topic};
 use hal_sdk::*;
 
@@ -22,22 +24,32 @@ const QR: &str = "pairing-qr";
 /// The keys the section takes while it has the keyboard.
 const KEYS: [&str; 7] = ["space", "p", "up", "down", "backspace", "a", "d"];
 
+/// Where pairing stands comes from the host (`remote-info.pairing`): this
+/// keeps only what's the view's own.
 #[derive(Default)]
 struct Mobile {
-    /// The code on offer, while it's shown.
-    pairing: Option<RemotePairing>,
-    /// How many phones were paired when it was shown: one more means the
-    /// code was used, and it goes.
-    paired_before: usize,
-    /// The `set-timer` token that takes the code away when it expires.
-    expiry: Option<String>,
     /// Why the last thing asked didn't happen.
     error: Option<String>,
     /// The paired phone picked with the keyboard (an index into the list).
     picked: Option<usize>,
-    /// The code shown was used (a phone answered, or tried), so the card
-    /// went: a new pairing needs a new code.
-    code_used: bool,
+    /// The code whose expiry a timer is set for (its `expires-at`) and the
+    /// timer's token, so the card goes when it does.
+    expiry: Option<(u64, String)>,
+}
+
+/// The digits of the phone asking to pair, if one is.
+fn asking(info: &RemoteInfo) -> Option<String> {
+    match &info.pairing {
+        RemotePairingState::Asking(Some(request)) => Some(request.code.clone()),
+        _ => None,
+    }
+}
+
+/// Whether a new code can go on offer, as the Pair button can.
+fn can_pair(info: &RemoteInfo) -> bool {
+    info.enabled
+        && info.listening
+        && matches!(info.pairing, RemotePairingState::None | RemotePairingState::Used)
 }
 
 /// The QR code as a picture: dark modules on white, with the quiet zone
@@ -117,47 +129,32 @@ fn device_line(device: &RemoteDevice, now: u64) -> String {
 }
 
 impl Mobile {
+    fn act(&mut self, action: &RemoteAction) {
+        self.error = host::remote(action).err();
+    }
+
+    /// Allow or deny the phone showing the digits on screen.
+    fn answer(&mut self, allow: bool) {
+        if let Some(code) = asking(&host::remote_status()) {
+            self.act(&RemoteAction::AnswerPairing(RemotePairingAnswer { code, allow }));
+        }
+    }
+
     fn toggle(&mut self) {
         let on = !host::remote_status().enabled;
-        self.error = host::set_remote_enabled(on).err();
-        if !on {
-            self.pairing = None;
-        }
-    }
-
-    fn pair(&mut self) {
-        match host::remote_pair() {
-            Ok(pairing) => {
-                self.paired_before = host::remote_status().devices.len();
-                let left = pairing.expires_at.saturating_sub(host::now());
-                let token = timer_token("expired");
-                host::set_timer(u32::try_from(left * 1000).unwrap_or(u32::MAX), &token);
-                self.expiry = Some(token);
-                self.pairing = Some(pairing);
-                self.code_used = false;
-                self.error = None;
-            }
-            Err(err) => self.error = Some(err),
-        }
-    }
-
-    fn revoke(&mut self, id: &str) {
-        self.error = host::remote_revoke(id).err();
+        self.act(&RemoteAction::Enable(on));
     }
 
     fn body(&mut self, view: &ViewInfo) -> El {
         let info = host::remote_status();
-        // The code was used: the new phone is in the list.
-        if self.pairing.is_some() && info.devices.len() > self.paired_before {
-            self.pairing = None;
-        }
-        if !info.enabled {
-            self.pairing = None;
-        }
-        // Used by a phone (allowed, denied, or it hung up): it won't work again.
-        if self.pairing.is_some() && !info.pairing_open && info.pair_request.is_none() {
-            self.pairing = None;
-            self.code_used = true;
+        // Drawn again when the code expires (nothing else says so).
+        if let RemotePairingState::Offered(offer) = &info.pairing
+            && self.expiry.as_ref().map(|(at, _)| *at) != Some(offer.expires_at)
+        {
+            let left = offer.expires_at.saturating_sub(host::now()) + 1;
+            let token = timer_token("expiry");
+            host::set_timer(u32::try_from(left * 1000).unwrap_or(u32::MAX), &token);
+            self.expiry = Some((offer.expires_at, token));
         }
         self.picked = self.picked.filter(|&i| i < info.devices.len());
         host::set_view_keys(&KEYS.map(str::to_owned));
@@ -180,7 +177,11 @@ impl Mobile {
         let retry = (info.enabled && !info.busy && (info.error.is_some() || !info.served))
             .then(|| button("Set up tailscale serve again").on_click("setup"));
         // A phone that scanned it, asking: the digits must match the phone's.
-        let request = info.pair_request.as_ref().map(|request| {
+        let request = match &info.pairing {
+            RemotePairingState::Asking(request) => request.as_ref(),
+            _ => None,
+        };
+        let request = request.map(|request| {
             div()
                 .flex_col()
                 .gap(8.)
@@ -203,7 +204,11 @@ impl Mobile {
                         .child(button("Deny").on_click("pair-deny").tooltip("D")),
                 )
         });
-        let pairing = self.pairing.as_ref().filter(|_| request.is_none()).map(|pairing| {
+        let offered = match &info.pairing {
+            RemotePairingState::Offered(offer) => Some(offer),
+            _ => None,
+        };
+        let pairing = offered.map(|pairing| {
             div()
                 .flex_col()
                 .gap(8.)
@@ -212,7 +217,9 @@ impl Mobile {
                 .border(1.)
                 .border_color("border")
                 .child(text("Scan this with the Halicarnassus app").semibold())
-                .child(div().w(220.).h(220.).child(vector(QR, &qr_scene(&pairing.qr)).size_full()))
+                .when_some(pairing.qr.as_ref(), |d, qr| {
+                    d.child(div().w(220.).h(220.).child(vector(QR, &qr_scene(qr)).size_full()))
+                })
                 .child(
                     text(format!(
                         "It works once, for {}.",
@@ -221,7 +228,9 @@ impl Mobile {
                     .text_xs()
                     .text_color("text-faint"),
                 )
-                .child(text(pairing.link.clone()).text_xs().mono().text_color("text-faint"))
+                .when_some(pairing.link.clone(), |d, link| {
+                    d.child(text(link).text_xs().mono().text_color("text-faint"))
+                })
                 .child(
                     div()
                         .flex_row()
@@ -230,8 +239,7 @@ impl Mobile {
                         .child(ghost_button("Cancel").on_click("cancel-pair")),
                 )
         });
-        let pair_button = (info.enabled && info.listening && self.pairing.is_none())
-            .then(|| primary_button("Pair a phone").on_click("pair"));
+        let pair_button = can_pair(&info).then(|| primary_button("Pair a phone").on_click("pair"));
         let devices = div()
             .flex_col()
             .gap(6.)
@@ -270,7 +278,7 @@ impl Mobile {
             .child(switch)
             .child(status)
             .when_some(retry, |d, b| d.child(div().flex_row().child(b)))
-            .when(self.code_used && info.pair_request.is_none(), |d| {
+            .when(matches!(info.pairing, RemotePairingState::Used), |d| {
                 d.child(
                     text("That QR code was used. Pair a phone again for a new one.")
                         .text_sm()
@@ -323,44 +331,31 @@ impl Plugin for Mobile {
                 if !host::remote_status().enabled {
                     self.toggle();
                 }
-                self.pair();
+                self.act(&RemoteAction::Pair);
                 open_settings(Some(&format!("hal.remote/{SETTINGS}")));
             }
             UiEvent::Action(a) if a == "toggle" => self.toggle(),
-            UiEvent::Action(a) if a == "pair" => self.pair(),
-            UiEvent::Action(a) if a == "cancel-pair" => {
-                // The code stops working with the card, not 10 minutes later.
-                host::remote_cancel_pairing();
-                self.pairing = None;
-            }
-            UiEvent::Action(a) if a == "copy-link" => {
-                // The host copies it, and clears it with the code.
-                if self.pairing.is_some() {
-                    self.error = host::remote_copy_pairing_link().err();
-                }
-            }
-            UiEvent::Action(a) if a == "setup" => self.error = host::remote_setup_serve().err(),
+            UiEvent::Action(a) if a == "pair" => self.act(&RemoteAction::Pair),
+            // The code stops working with the card, not 10 minutes later.
+            UiEvent::Action(a) if a == "cancel-pair" => self.act(&RemoteAction::CancelPairing),
+            // The host copies it, and clears it with the code.
+            UiEvent::Action(a) if a == "copy-link" => self.act(&RemoteAction::CopyPairingLink),
+            UiEvent::Action(a) if a == "setup" => self.act(&RemoteAction::SetupServe),
             UiEvent::Action(a) if a == "pair-allow" || a == "pair-deny" => {
-                // Either way the code is used up: the card goes.
-                self.pairing = None;
-                self.error = host::remote_answer_pairing(a == "pair-allow").err();
+                self.answer(a == "pair-allow");
             }
             UiEvent::Action(a) if a.starts_with("revoke:") => {
-                self.revoke(a.trim_start_matches("revoke:"));
+                self.act(&RemoteAction::Revoke(a.trim_start_matches("revoke:").to_owned()));
             }
-            UiEvent::Timer(token) if self.expiry.as_ref() == Some(&token) => {
-                self.pairing = None;
-                self.expiry = None;
-            }
+            // The code expired: drawn again (after this), without it.
+            UiEvent::Timer(token) if self.expiry.as_ref().is_some_and(|(_, t)| *t == token) => {}
             UiEvent::InputKey((input, key)) if input.id.is_empty() => {
                 let count = host::remote_status().devices.len();
                 match key.as_str() {
-                    "a" | "d" if host::remote_status().pair_request.is_some() => {
-                        self.pairing = None;
-                        self.error = host::remote_answer_pairing(key == "a").err();
-                    }
+                    "a" | "d" => self.answer(key == "a"),
                     "space" => self.toggle(),
-                    "p" => self.pair(),
+                    // As the button: not behind a card already up.
+                    "p" if can_pair(&host::remote_status()) => self.act(&RemoteAction::Pair),
                     "down" if count > 0 => {
                         self.picked = Some(self.picked.map_or(0, |i| (i + 1).min(count - 1)));
                     }
@@ -370,7 +365,7 @@ impl Plugin for Mobile {
                     "backspace" => {
                         let devices = host::remote_status().devices;
                         if let Some(device) = self.picked.and_then(|i| devices.get(i)) {
-                            self.revoke(&device.id);
+                            self.act(&RemoteAction::Revoke(device.id.clone()));
                         }
                     }
                     _ => {}
@@ -397,8 +392,7 @@ mod tests {
             served: true,
             busy: false,
             tailscale_note: None,
-            pairing_open: true,
-            pair_request: None,
+            pairing: RemotePairingState::None,
             devices: Vec::new(),
         }
     }

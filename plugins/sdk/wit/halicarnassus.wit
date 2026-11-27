@@ -3633,12 +3633,12 @@ interface host {
 
     /// Whether the mobile apps can reach this Mac, and how (`remote-status`).
     record remote-info {
-        /// Turned on (`set-remote-enabled`). Off by default.
+        /// Turned on (`remote-action::enable`). Off by default.
         enabled: bool,
         /// Listening for `tailscale serve` now.
         listening: bool,
-        /// Why it isn't listening, or why setting up `tailscale serve`
-        /// failed, while it's on.
+        /// Why it isn't listening, why setting up `tailscale serve` failed,
+        /// or that forgetting a phone couldn't be saved, while it's on.
         error: option<string>,
         /// The Mac's tailnet name (`<mac>.<tailnet>.ts.net`), once Tailscale
         /// runs.
@@ -3657,15 +3657,29 @@ interface host {
         tailscale-note: option<string>,
         /// Paired phones, the most recently paired first.
         devices: list<remote-device>,
-        /// A pairing code is on offer (`remote-pair`), not yet used, taken
-        /// back or expired. Once a phone uses it, a new one is needed.
-        pairing-open: bool,
-        /// A phone that scanned the QR code, asking to pair. Answer with
-        /// `remote-answer-pairing`; it gives up after two minutes.
-        pair-request: option<remote-pair-request>,
+        /// Where pairing a phone stands. Only the app's own plugins see the
+        /// code (its link and QR code), the phone's name and its digits: for
+        /// any other plugin those are left out, as they'd let it pair a phone
+        /// of its own.
+        pairing: remote-pairing-state,
     }
 
-    /// A phone asking to pair (`remote-info`).
+    /// Where pairing a phone stands (`remote-info`).
+    variant remote-pairing-state {
+        /// Nothing on offer.
+        none,
+        /// A code is on offer (`remote-action::pair`) for a phone to scan.
+        offered(remote-pairing),
+        /// A phone that scanned it asks to pair: allow or deny it
+        /// (`remote-action::answer-pairing`). It gives up after two
+        /// minutes. `none` for plugins that aren't the app's own.
+        asking(option<remote-pair-request>),
+        /// The code shown was used up without pairing a phone (denied, or
+        /// the phone left): pairing again takes a new one.
+        used,
+    }
+
+    /// A phone asking to pair.
     record remote-pair-request {
         /// The name it gave ("Pixel 9").
         name: string,
@@ -3674,45 +3688,60 @@ interface host {
         code: string,
     }
 
-    /// A pairing code for a phone to scan (`remote-pair`).
+    /// A pairing code on offer.
     record remote-pairing {
         /// `HAL-PAIR-2 <host>:<port> <code>`, what the QR code holds. It
-        /// holds the code: show it, never log it.
-        link: string,
+        /// holds the code: show it, never log it. `none` for plugins that
+        /// aren't the app's own.
+        link: option<string>,
         /// The QR code, a row per string, `#` for a dark module and a space
-        /// for a light one, quiet zone left out.
-        qr: list<string>,
-        /// When the code stops working (unix seconds).
+        /// for a light one, quiet zone left out. `none` as `link` is.
+        qr: option<list<string>>,
+        /// When the code stops working (unix seconds). Nothing redraws your
+        /// views then: set a timer for it.
         expires-at: u64,
+    }
+
+    /// An answer to the phone asking to pair.
+    record remote-pairing-answer {
+        /// The digits the user was shown (`remote-pair-request.code`): the
+        /// answer is refused unless that phone is the one still asking.
+        code: string,
+        allow: bool,
+    }
+
+    /// What Settings → Mobile does (`remote`).
+    variant remote-action {
+        /// Turn remote access on or off. On sets `tailscale serve` up for it
+        /// (on a port of its own, leaving the tailnet's other entries
+        /// alone); off takes that entry down.
+        enable(bool),
+        /// Offer a new one-time pairing code, replacing the last one.
+        pair,
+        /// Take back the code on offer (its card was closed).
+        cancel-pairing,
+        /// Allow or deny the phone asking to pair.
+        answer-pairing(remote-pairing-answer),
+        /// Put the code's link on the clipboard. It comes off again when the
+        /// code is used, replaced, taken back or expires, unless something
+        /// else was copied since.
+        copy-pairing-link,
+        /// Forget a paired phone (by id) and drop its connections. It's
+        /// refused at once; saving that happens in the background, and a
+        /// failure shows in `remote-info.error`.
+        revoke(string),
+        /// Set `tailscale serve` up again (after an error), in the
+        /// background.
+        setup-serve,
     }
 
     /// Remote access and the paired phones. Reading it may look at Tailscale
     /// again in the background; your views are drawn again when anything here
     /// changes (topic `settings`).
     remote-status: func() -> remote-info;
-    /// Turn remote access on or off. On sets `tailscale serve` up for it (on
-    /// a port of its own, leaving the tailnet's other entries alone); off
-    /// takes that entry down. Built-ins only.
-    set-remote-enabled: func(on: bool) -> result<_, string>;
-    /// A new one-time pairing code, replacing the last one. Built-ins only.
-    remote-pair: func() -> result<remote-pairing, string>;
-    /// Forget a paired phone and drop its connections. It's refused at once;
-    /// the error says when forgetting it couldn't be saved. Built-ins only.
-    remote-revoke: func(device: string) -> result<_, string>;
-    /// Take back the pairing code on offer (the QR code was closed).
-    /// Built-ins only.
-    remote-cancel-pairing: func();
-    /// Put the link of the pairing code on offer on the clipboard. It comes
-    /// off again when the code is used, taken back or expires, unless
-    /// something else was copied since. Built-ins only.
-    remote-copy-pairing-link: func() -> result<_, string>;
-    /// Allow or deny the phone asking to pair (`remote-info.pair-request`).
-    /// Built-ins only.
-    remote-answer-pairing: func(allow: bool) -> result<_, string>;
-    /// Set `tailscale serve` up again (after an error, or once HTTPS was
-    /// turned on), in the background; `remote-status` says how it went.
-    /// Built-ins only.
-    remote-setup-serve: func() -> result<_, string>;
+    /// Do something with remote access. Built-ins only, and never for `hal`
+    /// input: these let phones in, so they're the user's call.
+    remote: func(action: remote-action) -> result<_, string>;
 }
 
 world plugin {

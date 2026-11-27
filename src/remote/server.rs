@@ -75,9 +75,9 @@ pub struct Shared {
     /// The Tailscale login connections must come from (`tailscale serve`
     /// says whose device it is), once known. `None`: refuse them all.
     pub login: Mutex<Option<String>>,
-    /// The link of the pairing code on offer (it holds the code: never
-    /// logged), for the clipboard.
-    pub link: Mutex<Option<String>>,
+    /// The pairing code on offer, as Settings shows it (it holds the code:
+    /// never logged).
+    pub offer: Mutex<Option<super::Offer>>,
 }
 
 /// From a connection to the main thread.
@@ -115,8 +115,10 @@ pub enum Inbound {
     /// The pairing code on offer was used up (a phone's opening answered).
     CodeUsed,
     /// That pairing was answered, gave up or timed out: stop asking.
+    /// `allowed`: the user said yes (it may still fail to finish).
     PairDone {
         conn: u64,
+        allowed: bool,
     },
 }
 
@@ -707,7 +709,7 @@ fn handshake<S: Socket>(
         return None;
     }
     if auth == Auth::Pair {
-        *shared.link.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *shared.offer.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = tx.unbounded_send(Inbound::CodeUsed);
     }
     if slot.set(Mutex::new(channel)).is_err() {
@@ -832,7 +834,7 @@ fn pair<S: Socket>(
     // answered; anything else is refused, as nothing comes before the
     // Welcome.
     if ws.get_mut().waiting().is_err() {
-        let _ = tx.unbounded_send(Inbound::PairDone { conn });
+        let _ = tx.unbounded_send(Inbound::PairDone { conn, allowed: false });
         return Err("The Mac couldn't wait for the answer: try again.".into());
     }
     let deadline = Instant::now() + PAIR_TIMEOUT;
@@ -855,7 +857,7 @@ fn pair<S: Socket>(
             Err(_) => break Err("The phone went."),
         }
     };
-    let _ = tx.unbounded_send(Inbound::PairDone { conn });
+    let _ = tx.unbounded_send(Inbound::PairDone { conn, allowed: answer == Ok(true) });
     if !answer? {
         return Err("The Mac didn't allow pairing.".into());
     }

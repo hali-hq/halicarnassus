@@ -16,6 +16,7 @@
 
 mod convert;
 mod devices;
+mod pairing;
 mod server;
 mod tailscale;
 
@@ -64,7 +65,7 @@ static SHARED: LazyLock<Arc<Shared>> = LazyLock::new(|| {
     Arc::new(Shared {
         devices: devices::Store::new(private_dir().join("devices.json")),
         login: Mutex::new(None),
-        link: Mutex::new(None),
+        offer: Mutex::new(None),
     })
 });
 
@@ -155,13 +156,6 @@ pub fn is_secret(path: &std::path::Path) -> bool {
     is_secret_in(path, secret_dirs())
 }
 
-/// Whether anything under `dir` could be secret: it's in a secret folder,
-/// or one is inside it. A cheap check before [`is_secret`] on each of many
-/// files there.
-pub fn may_hold_secrets(dir: &std::path::Path) -> bool {
-    may_hold_secrets_in(dir, secret_dirs())
-}
-
 /// For many files in `dir` (search results, as paths relative to it):
 /// whether each is secret. Resolves `dir` once, then checks each by prefix
 /// (lowercased), not by resolving it. A file in `dir` that's a symlink into
@@ -187,6 +181,8 @@ fn secrets_under_in<'d>(
     }
 }
 
+/// Whether anything under `dir` could be secret: it's in a secret folder,
+/// or one is inside it.
 fn may_hold_secrets_in(dir: &std::path::Path, dirs: &[PathBuf]) -> bool {
     let Some(resolved) = resolve(dir) else { return true };
     [folded(dir), folded(&resolved)]
@@ -253,13 +249,19 @@ pub enum Action {
     SetupServe,
     /// Look at Tailscale again (Settings is showing stale news).
     Refresh,
-    /// The user's answer to a pairing ([`Info::pair_request`]).
-    AnswerPairing(bool),
+    /// The user's answer to the phone showing `code` ([`PairingInfo::Asking`]).
+    AnswerPairing {
+        code: String,
+        allow: bool,
+    },
     /// Put the pairing link on the clipboard, to take it off again once
     /// its code is gone.
     CopyLink,
-    /// The code was taken back: off the clipboard with it.
-    CodeGone,
+    /// A new code is on offer ([`pair`]), or the last one was taken back
+    /// ([`cancel_pairing`]): the old link comes off the clipboard.
+    CodeChanged {
+        offered: bool,
+    },
 }
 
 struct Remote {
@@ -278,8 +280,8 @@ struct Remote {
     uploads: VecDeque<(String, String, Attachment)>,
     tailscale: Ts,
     devices_loaded: bool,
-    /// A phone asking to pair, waiting for the user's Allow.
-    pair_prompt: Option<PairPrompt>,
+    /// Where pairing a phone stands.
+    pairing: pairing::Pairing,
     /// The last save of the paired phones failed: shown, and retried, until
     /// one works (turning remote access off and on doesn't clear it).
     save_failed: bool,
@@ -291,13 +293,6 @@ struct Remote {
     /// Ops done lately (by device and op id) and their replies, so a retry
     /// gets the first reply rather than doing it again.
     ops: HashMap<(String, String), Op>,
-}
-
-struct PairPrompt {
-    conn: u64,
-    name: String,
-    code: String,
-    answer: std::sync::mpsc::Sender<bool>,
 }
 
 /// An op: when it came, and its reply (once there is one).
@@ -352,7 +347,7 @@ pub fn init(cx: &mut App) {
         uploads: VecDeque::new(),
         tailscale: Ts::default(),
         devices_loaded: false,
-        pair_prompt: None,
+        pairing: pairing::Pairing::default(),
         copied_link: None,
         save_failed: false,
         saves_in_flight: 0,
@@ -428,10 +423,21 @@ pub fn act(action: Action, cx: &mut App) {
             return check_tailscale(false, cx);
         }
         Action::CopyLink => copy_link(cx),
-        Action::CodeGone => forget_copied_link(cx),
-        Action::AnswerPairing(allow) => {
-            if let Some(prompt) = cx.global_mut::<Remote>().pair_prompt.take() {
-                let _ = prompt.answer.send(allow);
+        Action::CodeChanged { offered } => {
+            forget_copied_link(cx);
+            let pairing = &mut cx.global_mut::<Remote>().pairing;
+            if offered {
+                // Checked in the host call (`pair`): nothing ran in between.
+                let _ = pairing.new_code();
+            } else {
+                pairing.cancel();
+            }
+        }
+        Action::AnswerPairing { code, allow } => {
+            // Checked in the host call (`can_answer_pairing`); nothing runs
+            // in between, so this only fails if the app changed underneath.
+            if let Err(err) = cx.global_mut::<Remote>().pairing.answer(&code, allow) {
+                log!("[remote] a pairing answer came too late: {err}");
             }
         }
     }
@@ -512,9 +518,7 @@ fn stop_listening(why: Option<String>, cx: &mut App) {
     for (_, _, upload) in remote.uploads.drain(..) {
         drop_upload(upload);
     }
-    if let Some(prompt) = remote.pair_prompt.take() {
-        let _ = prompt.answer.send(false);
-    }
+    remote.pairing.off();
     if let Some(why) = why {
         log!("[remote] stopped listening: {why}");
         remote.error = Some(why);
@@ -614,12 +618,13 @@ pub fn flush_on_exit(cx: &mut App) {
     }
 }
 
-/// The pairing card closed: its code stops working now.
+/// The pairing card closed: its code stops working now. Then
+/// [`Action::CodeChanged`].
 pub fn cancel_pairing() {
     if let Some(devices) = SHARED.devices.peek().as_mut() {
         devices.cancel_code();
     }
-    *SHARED.link.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *SHARED.offer.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn drop_connections_of(id: &str, cx: &mut App) {
@@ -829,10 +834,35 @@ pub struct Info {
     pub devices: Vec<DeviceInfo>,
     /// What Tailscale said is stale: look again (`Action::Refresh`).
     pub stale: bool,
-    /// A pairing code is on offer.
-    pub pairing_open: bool,
-    /// A phone asking to pair: its name and the six digits it shows.
-    pub pair_request: Option<(String, String)>,
+    pub pairing: PairingInfo,
+}
+
+/// Where pairing a phone stands.
+pub enum PairingInfo {
+    None,
+    /// A code is on offer, for a phone to scan.
+    Offered(Offer),
+    /// A phone that used it asks to pair, showing these six digits.
+    Asking {
+        name: String,
+        code: String,
+    },
+    /// One does, but who and the digits aren't for this caller ([`redact`]).
+    AskingHidden,
+    /// The code shown was used up (denied, or the phone left): pairing again
+    /// takes a new one.
+    Used,
+}
+
+/// A pairing code on offer: its link (`HAL-PAIR-2 …`, holding the code:
+/// shown, never logged), the QR code of it (a row per string, `#` dark),
+/// and when it stops working (unix seconds).
+/// `link` and `qr` are `None` only when [`redact`]ed.
+#[derive(Clone)]
+pub struct Offer {
+    pub link: Option<String>,
+    pub qr: Option<Vec<String>>,
+    pub expires_at: u64,
 }
 
 pub struct DeviceInfo {
@@ -857,8 +887,7 @@ pub fn info(cx: &App) -> Info {
             tailscale_note: None,
             devices: Vec::new(),
             stale: false,
-            pairing_open: false,
-            pair_request: None,
+            pairing: PairingInfo::None,
         };
     };
     let config = Config::current();
@@ -917,12 +946,7 @@ pub fn info(cx: &App) -> Info {
         devices,
         // Not while a check or a setup runs: asking then would do nothing,
         // and Settings would ask again on every render.
-        pairing_open: SHARED
-            .devices
-            .peek()
-            .as_ref()
-            .is_some_and(|devices| devices.code_open(Instant::now())),
-        pair_request: remote.pair_prompt.as_ref().map(|p| (p.name.clone(), p.code.clone())),
+        pairing: pairing_info(remote),
         stale: retry_due(remote)
             || config.tailscale
                 && !ts.checking
@@ -931,18 +955,47 @@ pub fn info(cx: &App) -> Info {
     }
 }
 
-/// A pairing code for a phone to scan.
-pub struct Pairing {
-    pub link: String,
-    pub qr: Vec<String>,
-    pub expires_at: u64,
+fn pairing_info(remote: &Remote) -> PairingInfo {
+    let open = SHARED.devices.peek().as_ref().is_some_and(|d| d.code_open(Instant::now()));
+    let offer = SHARED.offer.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|_| open);
+    match remote.pairing.phase(offer.is_some()) {
+        pairing::Phase::None => PairingInfo::None,
+        pairing::Phase::Offered => offer.map_or(PairingInfo::None, PairingInfo::Offered),
+        pairing::Phase::Asking { name, code } => PairingInfo::Asking { name, code },
+        pairing::Phase::Used => PairingInfo::Used,
+    }
 }
 
-pub fn pair(cx: &App) -> Result<Pairing, String> {
+/// Whether the user can answer the phone showing `code` now.
+pub fn can_answer_pairing(cx: &App, code: &str) -> Result<(), String> {
+    cx.try_global::<Remote>()
+        .ok_or_else(|| "Remote access isn't ready yet.".to_owned())?
+        .pairing
+        .can_answer(code)
+}
+
+/// What a plugin that isn't the app's own sees of the pairing: that there
+/// is one and when it ends, never the code, its link, the phone's name or
+/// the digits.
+pub fn redact(pairing: PairingInfo) -> PairingInfo {
+    match pairing {
+        PairingInfo::Offered(offer) => {
+            PairingInfo::Offered(Offer { link: None, qr: None, expires_at: offer.expires_at })
+        }
+        PairingInfo::Asking { .. } => PairingInfo::AskingHidden,
+        other => other,
+    }
+}
+
+/// Offer a new pairing code, replacing the last one (Settings shows it);
+/// then [`Action::CodeChanged`].
+pub fn pair(cx: &App) -> Result<(), String> {
     let remote = cx.try_global::<Remote>().ok_or("Remote access isn't ready yet.")?;
     if remote.server.is_none() {
         return Err("Turn remote access on first.".into());
     }
+    // A second code would let a second phone replace the one asking.
+    remote.pairing.can_offer()?;
     // `<mac>.<tailnet>.ts.net:<port>`, as the link takes it: no scheme,
     // lowercase (the trailing dot went when Tailscale's answer was read).
     let host = address(remote)
@@ -956,20 +1009,21 @@ pub fn pair(cx: &App) -> Result<Pairing, String> {
         .ok_or("Still reading the paired devices: try again in a moment.")?;
     // It holds the code: shown, never logged.
     let link = proto::PairingLink { host, code }.to_string();
-    *SHARED.link.lock().unwrap_or_else(|e| e.into_inner()) = Some(link.clone());
-    Ok(Pairing {
-        qr: qr_rows(&link)?,
-        link,
+    let offer = Offer {
+        qr: Some(qr_rows(&link)?),
+        link: Some(link),
         expires_at: crate::store::now_unix() + devices::CODE_LIFETIME.as_secs(),
-    })
+    };
+    *SHARED.offer.lock().unwrap_or_else(|e| e.into_inner()) = Some(offer);
+    Ok(())
 }
 
 /// Copy the link of the code on offer, and take it off the clipboard when
 /// the code expires (if it's still there then).
 fn copy_link(cx: &mut App) {
     let expires = SHARED.devices.peek().as_ref().and_then(|d| d.code_expires(Instant::now()));
-    let link = SHARED.link.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let (Some(expires), Some(link)) = (expires, link) else { return };
+    let offer = SHARED.offer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (Some(expires), Some(Offer { link: Some(link), .. })) = (expires, offer) else { return };
     let copied = clipboard::put(cx, &link);
     cx.global_mut::<Remote>().copied_link = Some(copied.clone());
     cx.spawn(async move |cx| {
@@ -1101,26 +1155,26 @@ fn inbound(inbound: Inbound, cx: &mut App) {
         }
         Inbound::DevicesChanged => settings_changed(cx),
         Inbound::PairFailed { why } => {
-            cx.global_mut::<Remote>().error = Some(why);
+            let remote = cx.global_mut::<Remote>();
+            remote.error = Some(why);
+            remote.pairing.failed();
             settings_changed(cx);
         }
         Inbound::CodeUsed => {
+            cx.global_mut::<Remote>().pairing.code_used();
             forget_copied_link(cx);
             settings_changed(cx);
         }
         Inbound::PairRequest { conn, name, code, answer } => {
-            let remote = cx.global_mut::<Remote>();
-            if let Some(old) = remote.pair_prompt.replace(PairPrompt { conn, name, code, answer }) {
-                let _ = old.answer.send(false);
-            }
+            cx.global_mut::<Remote>().pairing.request(conn, name, code, answer);
             settings_changed(cx);
         }
-        Inbound::PairDone { conn } => {
-            let prompt = &mut cx.global_mut::<Remote>().pair_prompt;
-            if prompt.as_ref().is_some_and(|p| p.conn == conn) {
-                *prompt = None;
-                settings_changed(cx);
+        Inbound::PairDone { conn, allowed } => {
+            let remote = cx.global_mut::<Remote>();
+            if let Some(why) = remote.pairing.done(conn, allowed) {
+                remote.error = Some(why.to_owned());
             }
+            settings_changed(cx);
         }
     }
 }
@@ -1847,6 +1901,22 @@ mod tests {
         assert!(!check(&base.join("new-folder").join("notes.md")));
         assert!(!check(std::path::Path::new("/etc/hosts")));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn other_plugins_never_see_the_code_or_the_digits() {
+        let offer = Offer {
+            link: Some("HAL-PAIR-2 mac.tail1.ts.net:47443 0123".into()),
+            qr: Some(vec!["#".into()]),
+            expires_at: 9,
+        };
+        let PairingInfo::Offered(seen) = redact(PairingInfo::Offered(offer)) else {
+            panic!("still offered");
+        };
+        assert_eq!((seen.link, seen.qr, seen.expires_at), (None, None, 9));
+        let asking = PairingInfo::Asking { name: "Pixel".into(), code: "123 456".into() };
+        assert!(matches!(redact(asking), PairingInfo::AskingHidden));
+        assert!(matches!(redact(PairingInfo::Used), PairingInfo::Used));
     }
 
     #[test]

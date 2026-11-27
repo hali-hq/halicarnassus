@@ -31,7 +31,7 @@ impl Fixture {
         let shared = Arc::new(Shared {
             devices: devices::Store::new(dir.join("devices.json")),
             login: Mutex::new(Some("me@example.com".into())),
-            link: Mutex::new(None),
+            offer: Mutex::new(None),
         });
         let (tx, inbound) = unbounded();
         let server =
