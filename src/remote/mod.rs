@@ -1918,9 +1918,9 @@ async fn answer(conn: u64, request: Request, cx: &mut AsyncApp) -> Result<Respon
                 let attachments = take_uploads(&device, &images, cx)?;
                 entity.update(cx, |t, cx| {
                     if queue {
-                        t.queue_with(text, attachments, Envelope::default(), cx);
+                        t.queue_with(text, attachments, from_phone(&device), cx);
                     } else {
-                        t.send_with(text, attachments, Envelope::default(), cx);
+                        t.send_with(text, attachments, from_phone(&device), cx);
                     }
                     Ok(Response::Done)
                 })
@@ -2029,6 +2029,24 @@ fn allowed(conn: u64, device: &str, cx: &App) -> Result<(), String> {
         Ok(())
     } else {
         Err("This phone isn't paired with the Mac any more.".into())
+    }
+}
+
+/// How a message the user typed on paired phone `device` is sent: marked as
+/// theirs, from the mobile app on that phone (the label in the transcript,
+/// the line the agent reads), and trusted, so a lone slash command runs as it
+/// would typed here.
+fn from_phone(device: &str) -> Envelope {
+    let name = SHARED.devices.peek().as_ref().and_then(|d| d.name(device));
+    phone_envelope(device, name)
+}
+
+fn phone_envelope(device: &str, name: Option<String>) -> Envelope {
+    let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "a phone".to_owned());
+    Envelope {
+        sender: Some(crate::thread::Sender::Mobile { device: device.to_owned(), name }),
+        trusted: true,
+        ..Envelope::default()
     }
 }
 
@@ -2162,7 +2180,8 @@ async fn new_thread(
             None => state.update(cx, |s, cx| s.start_thread_with(dir, None, setup, cx)),
         };
         if !prompt.trim().is_empty() || !attachments.is_empty() {
-            thread.update(cx, |t, cx| t.send_with(prompt, attachments, Envelope::default(), cx));
+            let envelope = from_phone(device);
+            thread.update(cx, |t, cx| t.send_with(prompt, attachments, envelope, cx));
         }
         Ok(Response::ThreadStarted { thread: thread.read(cx).id.clone() })
     })
@@ -2341,6 +2360,22 @@ mod tests {
             let read = proto::PairingLink::parse(&link.to_string(), proto::Hosts::Strict);
             assert_eq!(read, Some(link), "{tailnet:?} {lan:?}");
         }
+    }
+
+    #[test]
+    fn messages_from_the_phone_say_so() {
+        let envelope = phone_envelope("d1", Some("Pixel 9".into()));
+        let Some(crate::thread::Sender::Mobile { device, name }) = &envelope.sender else {
+            panic!("from the phone");
+        };
+        assert_eq!((device.as_str(), name.as_str()), ("d1", "Pixel 9"));
+        assert!(envelope.trusted && !envelope.quiet);
+        // A phone forgotten meanwhile still reads as one.
+        let unnamed = phone_envelope("d2", None);
+        assert!(matches!(
+            unnamed.sender,
+            Some(crate::thread::Sender::Mobile { ref name, .. }) if name == "a phone"
+        ));
     }
 
     #[test]

@@ -1557,9 +1557,11 @@ fn user_message(
     sender: Option<&MessageSender>,
     unfolded: bool,
 ) -> El {
+    // Typed by the user on their phone: theirs, only labelled.
+    let phone = sender.is_some_and(MessageSender::is_user);
     let message = match sender {
-        Some(_) => handback_report(&message).unwrap_or(message),
-        None => message,
+        Some(_) if !phone => handback_report(&message).unwrap_or(message),
+        _ => message,
     };
     let sent = mention::sent_mentions(&message);
     let (body, threads) = split_thread_contexts(&message);
@@ -1578,7 +1580,8 @@ fn user_message(
         Some(source) => markdown(source).on_link(format!("link:{thread}|{item}|")),
         None => sel_text(body.clone()),
     };
-    let from = sender.is_some();
+    // Someone else's: on the other side, folded when long.
+    let from = sender.is_some() && !phone;
     let at = host::item_time(thread, item);
     let forkable = host::item_forkable(thread, item);
     let folds = from && foldable(&body);
@@ -1779,7 +1782,8 @@ fn fold_button(thread: &str, item: u64, folded: bool) -> El {
 }
 
 /// "From “<thread title>”" (which opens that thread), "From Tasks" (a
-/// plugin) or "From Claude session “<name>”", above a message the user didn't type.
+/// plugin) or "From Claude session “<name>”", above a message the user didn't
+/// type; "From the mobile app · <phone>" above one they typed on their phone.
 fn sender_label(thread: &str, item: u64, sender: &MessageSender) -> El {
     let (kind, id) = sender.reference.split_once(':').unwrap_or(("", &sender.reference));
     let (glyph, name, tip) = match kind {
@@ -1788,6 +1792,11 @@ fn sender_label(thread: &str, item: u64, sender: &MessageSender) -> El {
         }
         "thread" => ("bot", format!("“{}”", sender.name), "Sent by another thread"),
         "plugin" => ("puzzle", sender.name.clone(), "Sent by a plugin"),
+        "mobile" => (
+            "globe",
+            format!("the mobile app · {}", sender.name),
+            "You sent it from the Halicarnassus mobile app, over remote access",
+        ),
         _ => ("bot", format!("Session “{}”", sender.name), "Sent by a session outside the app"),
     };
     let name_el = div().text_color("text-muted").child(text(name).nowrap());

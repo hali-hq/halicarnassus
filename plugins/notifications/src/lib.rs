@@ -302,8 +302,10 @@ fn finished(thread: &str) {
                 reply = Some(text)
             }
             Some(Item::User(_)) => {
-                // Sent by a plugin or another thread, not typed by the user.
-                if host::item_sender(thread, key.id).is_some() {
+                // Sent by a plugin or another thread, not typed by the user
+                // (one typed on their phone is theirs).
+                let other = host::item_sender(thread, key.id).is_some_and(|s| !s.is_user());
+                if other {
                     return;
                 }
                 break;

@@ -2262,7 +2262,9 @@ fn to_wit_sender(sender: &thread::Sender, cx: &App) -> t::MessageSender {
                 app_state::get(cx).read(cx).thread(id, cx).and_then(|t| t.read(cx).title.clone());
             now.map_or_else(|| title.clone().unwrap_or_default(), |t| t.to_string())
         }
-        thread::Sender::Plugin { name, .. } | thread::Sender::Session { name } => name.clone(),
+        thread::Sender::Plugin { name, .. }
+        | thread::Sender::Session { name }
+        | thread::Sender::Mobile { name, .. } => name.clone(),
     };
     t::MessageSender { reference: sender.reference(), name }
 }

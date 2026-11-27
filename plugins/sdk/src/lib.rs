@@ -118,6 +118,7 @@ pub mod models;
 pub mod panes;
 pub mod process;
 mod reference;
+mod sender;
 pub mod session;
 pub mod setup;
 pub mod subagent;

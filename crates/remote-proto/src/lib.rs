@@ -550,8 +550,9 @@ pub enum ItemKind {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageRef>,
-        /// Who sent it when the user didn't: another thread's title, a
-        /// plugin, a schedule.
+        /// Who sent it when the user didn't, or sent it from the mobile app:
+        /// another thread's title, a plugin, a schedule, "the mobile app ·
+        /// <phone>".
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sender: Option<String>,
     },

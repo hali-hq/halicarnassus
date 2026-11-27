@@ -150,12 +150,14 @@ pub fn archived_matches(entry: &ArchivedEntry, query: &str) -> bool {
 pub fn item(item: &Item, ix: usize, cwd: &Path, images: &mut Images) -> proto::Item {
     let kind = match &item.kind {
         ItemKind::User { text, attachments, sender, .. } => proto::ItemKind::User {
+            // A phone's message is stored as typed: anything that looks like a
+            // header in it was typed too.
             text: match sender {
+                Some(Sender::Mobile { .. }) | None => text.clone(),
                 Some(_) => Sender::strip_header(text).to_owned(),
-                None => text.clone(),
             },
             images: attachments.iter().map(|a| images.attachment(a)).collect(),
-            sender: sender.as_ref().map(Sender::name),
+            sender: sender.as_ref().map(phone_label),
         },
         ItemKind::Assistant { text, streaming } => {
             proto::ItemKind::Assistant { text: text.clone(), streaming: *streaming }
@@ -327,6 +329,15 @@ pub fn picker_models(listed: Vec<Listed>, default: Option<&str>) -> Vec<proto::M
         out.push(l.model);
     }
     out
+}
+
+/// What the phone shows a message's sender as: the desktop's label for a
+/// message from the phone ("the mobile app · Pixel 9"), else whom it names.
+fn phone_label(sender: &Sender) -> String {
+    match sender {
+        Sender::Mobile { name, .. } => format!("the mobile app · {name}"),
+        other => other.name(),
+    }
 }
 
 /// The tool that asks the user questions (answered with
@@ -521,6 +532,39 @@ mod tests {
         let models = picker_models(all(), Some("hal.claude:default"));
         assert_eq!(values(&models)[0], ("hal.claude:default".to_owned(), true));
         assert_eq!(models.iter().filter(|m| m.default).count(), 1);
+    }
+
+    #[test]
+    fn the_phone_sees_who_sent_a_message() {
+        let convert = |sender: Option<Sender>, text: &str, images: &mut Images| {
+            let stored = Item {
+                id: 1,
+                kind: ItemKind::User {
+                    text: text.into(),
+                    attachments: Vec::new(),
+                    sender,
+                    meta: Default::default(),
+                },
+                at: None,
+                fork_from: None,
+                message: None,
+                git: None,
+                turn_id: None,
+            };
+            item(&stored, 0, Path::new("/repo"), images)
+        };
+        let user = |item: proto::Item| match item.kind {
+            proto::ItemKind::User { text, sender, .. } => (text, sender),
+            other => panic!("a user item, not {other:?}"),
+        };
+        let mut images = Images::default();
+        let phone = Sender::Mobile { device: "d1".into(), name: "Pixel 9".into() };
+        let (text, sender) = user(convert(Some(phone), "Run the tests", &mut images));
+        assert_eq!(text, "Run the tests");
+        assert_eq!(sender.as_deref(), Some("the mobile app · Pixel 9"));
+        // Typed at the Mac: unchanged.
+        let (text, sender) = user(convert(None, "hello", &mut images));
+        assert_eq!((text.as_str(), sender), ("hello", None));
     }
 
     #[test]

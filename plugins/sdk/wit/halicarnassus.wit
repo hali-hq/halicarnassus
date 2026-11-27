@@ -1281,15 +1281,19 @@ interface types {
         meta: list<tuple<string, string>>,
     }
 
-    /// Who sent a message the user didn't type (`host.item-sender`).
+    /// Who sent a message the user didn't type at this Mac
+    /// (`host.item-sender`).
     record message-sender {
         /// `thread:<id>`: another thread's Claude (`hal thread send`, `hal
         /// thread new`, `SendMessage`). `plugin:<id>`: a plugin, on its own
         /// behalf. `session:<name>`: a Claude session outside the app.
+        /// `mobile:<device id>`: the user, typing on a paired phone in the
+        /// Halicarnassus mobile app (remote access): theirs, just not typed
+        /// here.
         reference: string,
         /// What to call it: the thread's title (as it is now, if the thread is
-        /// still around; empty if it has none), the plugin's name, or the
-        /// session's name.
+        /// still around; empty if it has none), the plugin's name, the
+        /// session's name, or the phone's name.
         name: string,
     }
 
@@ -2245,9 +2249,11 @@ interface host {
     /// Cheap: ids + revisions only. Fetch content with `thread-item`.
     thread-items: func(thread: string) -> list<item-key>;
     thread-item: func(thread: string, item: u64) -> option<item>;
-    /// Who sent a `user` item, if the user didn't type it: another thread, a
-    /// plugin or another Claude session. Claude read it under a line naming
-    /// the sender, which the item's text leaves out.
+    /// Who sent a `user` item that wasn't typed at this Mac: another thread, a
+    /// plugin or another Claude session; or `mobile:<device id>`, the user on
+    /// their phone, so the message is the user's own (`message-sender`'s
+    /// `is-user` in the SDK). Claude read it under a line naming the sender,
+    /// which the item's text leaves out.
     item-sender: func(thread: string, item: u64) -> option<message-sender>;
     /// What was kept with a `user` item (`send-options.meta`), plus what the
     /// app notes itself: `hal.compact.pre-tokens` and `hal.compact.post-tokens`
@@ -2405,7 +2411,9 @@ interface host {
     /// Send a queued message now (it steers while a turn runs), still from
     /// whoever sent it.
     send-queued: func(thread: string, id: u64);
-    /// Who sent a message in `thread-info.outbox` (by its id), like `item-sender`.
+    /// Who sent a message in `thread-info.outbox` (by its id) that wasn't
+    /// typed at this Mac, like `item-sender`: `mobile:<device id>` is the user
+    /// on their phone, so it's the user's own.
     outgoing-sender: func(thread: string, id: u64) -> option<message-sender>;
     /// Start a new thread from this one's conversation so far (it must be idle)
     /// and switch to it.

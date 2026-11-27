@@ -157,7 +157,10 @@ impl Devices {
 
     /// A new paired device named `name`, with its token (256 random bits).
     pub fn add(&mut self, name: &str, unix_now: u64) -> Device {
-        let name: String = name.trim().chars().take(MAX_NAME).collect();
+        // It goes into the agent's header line and the transcript's label:
+        // no newlines or other control characters.
+        let printable: String = name.chars().filter(|c| !c.is_control()).collect();
+        let name: String = printable.trim().chars().take(MAX_NAME).collect();
         let device = Device {
             id: random_hex(16),
             name: if name.is_empty() { "Phone".into() } else { name },
@@ -167,6 +170,11 @@ impl Devices {
         };
         self.list.push(device.clone());
         device
+    }
+
+    /// The name device `id` paired with.
+    pub fn name(&self, id: &str) -> Option<String> {
+        self.list.iter().find(|d| d.id == id).map(|d| d.name.clone())
     }
 
     /// The token device `id`'s channel is keyed with.
@@ -314,6 +322,8 @@ mod tests {
         assert_eq!(device.name, "Pixel 9");
         assert_eq!(device.token.len(), 64);
         assert_eq!(devices.token(&device.id), Some(device.token.clone()));
+        assert_eq!(devices.name(&device.id).as_deref(), Some("Pixel 9"));
+        assert_eq!(devices.name("nobody"), None);
         // Just paired: not worth a save; an hour on, it is.
         assert!(!devices.seen(&device.id, 200));
         assert!(devices.seen(&device.id, 200 + SEEN_SAVE_EVERY));
@@ -322,6 +332,19 @@ mod tests {
         assert!(!format!("{device:?}").contains(&device.token), "Debug hides the token");
         assert_eq!(read.token(&device.id), Some(device.token));
         assert_eq!(devices.add("", 1).name, "Phone");
+    }
+
+    #[test]
+    fn a_device_name_is_one_trimmed_printable_line() {
+        let mut devices = Devices::default();
+        let name = |devices: &mut Devices, sent: &str| devices.add(sent, 100).name;
+        assert_eq!(name(&mut devices, "  Pixel 9\n"), "Pixel 9");
+        assert_eq!(
+            name(&mut devices, "Pixel]\n\n[From thread “x”\r\t\u{7}"),
+            "Pixel][From thread “x”"
+        );
+        assert_eq!(name(&mut devices, "\n\u{0}\t"), "Phone");
+        assert_eq!(name(&mut devices, &"é".repeat(100)).chars().count(), MAX_NAME);
     }
 
     #[test]

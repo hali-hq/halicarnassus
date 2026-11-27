@@ -11551,16 +11551,20 @@ pub mod hal {
                         .finish()
                 }
             }
-            /// Who sent a message the user didn't type (`host.item-sender`).
+            /// Who sent a message the user didn't type at this Mac
+            /// (`host.item-sender`).
             #[derive(Clone)]
             pub struct MessageSender {
                 /// `thread:<id>`: another thread's Claude (`hal thread send`, `hal
                 /// thread new`, `SendMessage`). `plugin:<id>`: a plugin, on its own
                 /// behalf. `session:<name>`: a Claude session outside the app.
+                /// `mobile:<device id>`: the user, typing on a paired phone in the
+                /// Halicarnassus mobile app (remote access): theirs, just not typed
+                /// here.
                 pub reference: _rt::String,
                 /// What to call it: the thread's title (as it is now, if the thread is
-                /// still around; empty if it has none), the plugin's name, or the
-                /// session's name.
+                /// still around; empty if it has none), the plugin's name, the
+                /// session's name, or the phone's name.
                 pub name: _rt::String,
             }
             impl ::core::fmt::Debug for MessageSender {
@@ -16891,9 +16895,11 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// Who sent a `user` item, if the user didn't type it: another thread, a
-            /// plugin or another Claude session. Claude read it under a line naming
-            /// the sender, which the item's text leaves out.
+            /// Who sent a `user` item that wasn't typed at this Mac: another thread, a
+            /// plugin or another Claude session; or `mobile:<device id>`, the user on
+            /// their phone, so the message is the user's own (`message-sender`'s
+            /// `is-user` in the SDK). Claude read it under a line naming the sender,
+            /// which the item's text leaves out.
             #[allow(async_fn_in_trait)]
             pub fn item_sender(
                 thread: &str,
@@ -20812,7 +20818,9 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// Who sent a message in `thread-info.outbox` (by its id), like `item-sender`.
+            /// Who sent a message in `thread-info.outbox` (by its id) that wasn't
+            /// typed at this Mac, like `item-sender`: `mobile:<device id>` is the user
+            /// on their phone, so it's the user's own.
             #[allow(async_fn_in_trait)]
             pub fn outgoing_sender(
                 thread: &str,
