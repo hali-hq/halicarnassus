@@ -24,8 +24,8 @@
 //! [`INDEXING_TICK_MS`], until the files come or the host says it's done.
 //!
 //! Clicking a file opens it in the viewer (`hal.viewer`, which shows every
-//! `file:` reference): in one pane beside the tree that follows the clicks,
-//! like a preview. ⌘-click places a new pane, ⌘⇧-click opens a new tab.
+//! `file:` reference): in a preview tab in the Files pane that follows the
+//! clicks. ⌘-click places a new pane, ⌘⇧-click opens a separate tab.
 //!
 //! Each pane's state is written to session state as it changes, so it
 //! survives reloads, crashes and restarts.

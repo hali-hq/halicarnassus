@@ -433,7 +433,7 @@ impl Tiling {
         }
     }
 
-    /// `show-instead` (the Files panel's click): show `new` in the pane
+    /// `show-instead` (launchers, preview panes…): show `new` in the pane
     /// that shows `old`, so one pane follows what's picked, like a preview;
     /// ⌘[ goes back to `old`. If `new` is shown already it's revealed, and
     /// if nothing shows `old` it opens beside. Returns whether the tree
@@ -447,6 +447,62 @@ impl Tiling {
         pane.navigate(new);
         self.focus(id);
         true
+    }
+
+    /// `preview-in-tab` (the Files panel's click): show `new` in the tab
+    /// showing `old` (in front or behind another tab) so one tab follows the
+    /// clicks like a preview (⌘[ goes back to `old`). If `new` is shown
+    /// already it's revealed; if nothing shows `old`, `new` opens as a new
+    /// tab in `pane`. Returns whether the tree changed.
+    pub fn preview_in_tab(&mut self, pane: u32, new: &str, old: Option<&str>) -> bool {
+        let Some((id, changed)) = self.preview_in_tab_tree(pane, new, old) else {
+            return self.open_in_tab(new);
+        };
+        self.after_tab_change(id, new);
+        changed
+    }
+
+    /// [`Tiling::preview_in_tab`]'s change to the tree, without the host
+    /// calls. Returns `(focused pane, changed)`, or `None` if `pane` isn't
+    /// usable (missing or holds the sidebar) and nothing showed `old`/`new`.
+    pub(super) fn preview_in_tab_tree(
+        &mut self,
+        pane: u32,
+        new: &str,
+        old: Option<&str>,
+    ) -> Option<(u32, bool)> {
+        if let Some(id) = self.showing(new) {
+            let changed = self.focused != id;
+            self.focus(id);
+            return Some((id, changed));
+        }
+        if let Some(id) = self.reveal_hidden_tab(new) {
+            return Some((id, true));
+        }
+        if let Some(old) = old {
+            if let Some(id) = self.showing(old)
+                && let Some(p) = self.root.pane_mut(id)
+            {
+                p.navigate(new);
+                self.focus(id);
+                return Some((id, true));
+            }
+            if let Some((id, ix)) = self.hidden_tab_showing(old)
+                && let Some(p) = self.root.pane_mut(id)
+            {
+                p.switch_tab(ix);
+                p.navigate(new);
+                self.focus(id);
+                return Some((id, true));
+            }
+        }
+        if self.root.pane(pane).is_some_and(|p| !p.holds_sidebar())
+            && self.put_in_tab(pane, new).is_ok()
+        {
+            self.focus(pane);
+            return Some((pane, true));
+        }
+        None
     }
 
     /// A new, empty pane beside `target`: it shows the picker until you choose

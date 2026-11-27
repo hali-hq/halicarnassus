@@ -313,6 +313,12 @@ fn close_workspace_keys() -> Option<String> {
     binding.keys.first().map(|k| util::pretty_keys(k))
 }
 
+/// Parse a pane argument (`pane-<id>` as `hal views` names them, or `<id>`).
+fn parse_pane_id(pane: &str) -> Result<u32, String> {
+    let id = pane.strip_prefix("pane-").unwrap_or(pane);
+    id.parse().map_err(|_| format!("“{pane}” isn't a pane: `hal views` names them pane-<id>."))
+}
+
 /// The options of `open-at <reference> [options]`, as `hal open` takes
 /// them: `--beside`, `--replace` or `--tab` (else reveal or show it in the
 /// pane), `--workspace <n|name|new>`, `--pane <pane>` (`pane-<id>`, as
@@ -353,11 +359,7 @@ impl<'a> OpenAt<'a> {
                 "--beside" | "--replace" | "--tab" => how = Some(option.as_str()),
                 "--workspace" => target.workspace = Some(value()?),
                 "--pane" => {
-                    let pane = value()?;
-                    let id = pane.strip_prefix("pane-").unwrap_or(pane);
-                    target.pane = Some(id.parse().map_err(|_| {
-                        format!("“{pane}” isn't a pane: `hal views` names them pane-<id>.")
-                    })?);
+                    target.pane = Some(parse_pane_id(value()?)?);
                 }
                 "--near" => target.near = Some(value()?),
                 "--focus" => target.focus = true,
@@ -565,10 +567,26 @@ impl Plugin for Layouts {
                 self.save();
                 Ok(String::new())
             }
-            // The Files panel: `new` in the pane showing `old` (a preview).
+            // Show `new` in the pane showing `old` (launchers, preview panes).
             ("show-instead", [old, new]) if Self::showing() => {
                 self.load();
                 self.tiling().show_instead(old, new);
+                self.save();
+                Ok(String::new())
+            }
+            // The Files panel: `new` in the tab showing `old` (in front or
+            // hidden), else a new tab in `pane`.
+            ("preview-in-tab", [pane, new]) if Self::showing() => {
+                self.load();
+                let pane = parse_pane_id(pane)?;
+                self.tiling().preview_in_tab(pane, new, None);
+                self.save();
+                Ok(String::new())
+            }
+            ("preview-in-tab", [pane, new, old]) if Self::showing() => {
+                self.load();
+                let pane = parse_pane_id(pane)?;
+                self.tiling().preview_in_tab(pane, new, Some(old.as_str()));
                 self.save();
                 Ok(String::new())
             }
@@ -597,7 +615,11 @@ impl Plugin for Layouts {
                 Ok(self.ws.describe())
             }
             // Another layout is shown: the host opens it beside instead.
-            ("open-choosing" | "open-in-tab", [_]) | ("show-instead", [_, _]) | ("open-at", [_, ..]) | ("workspaces", []) => {
+            ("open-choosing" | "open-in-tab", [_])
+            | ("show-instead", [_, _])
+            | ("preview-in-tab", [_, _] | [_, _, _])
+            | ("open-at", [_, ..])
+            | ("workspaces", []) => {
                 Err("The tiling layout isn't shown.".into())
             }
             ("open-at", []) => Err(
@@ -607,6 +629,7 @@ impl Plugin for Layouts {
             ("workspaces", _) => Err("workspaces takes nothing.".into()),
             ("open-choosing" | "open-in-tab", _) => Err(format!("{method} takes one reference.")),
             ("show-instead", _) => Err("show-instead takes two references: the one shown, and the one to show instead.".into()),
+            ("preview-in-tab", _) => Err("preview-in-tab takes a pane, the new reference, and optionally the previous one.".into()),
             _ => Err(format!("No method \"{method}\".")),
         }
     }

@@ -117,6 +117,48 @@ fn put_lands_where_told_and_leaves_the_focus() {
 }
 
 #[test]
+fn preview_in_tab_reuses_preview_tab_in_pane() {
+    let mut t = Tiling::default();
+    // Add a Files pane (pane 10) beside pane 3.
+    let mut next = t.next_id;
+    t.root.insert(3, Pane::new(10, FILES), Axis::Horizontal, false, &mut next);
+    t.next_id = next;
+    t.focus(10);
+
+    // First click: opens as a new tab in the Files pane.
+    assert_eq!(t.preview_in_tab_tree(10, "file:/a.rs", None), Some((10, true)));
+    assert_eq!(t.root.pane(10).unwrap().tab_shows(), [FILES, "file:/a.rs"]);
+    assert_eq!(t.root.pane(10).unwrap().show, "file:/a.rs");
+    assert_eq!(t.focused, 10);
+
+    // Switch back to the Files tab; `a.rs` is now a hidden tab.
+    t.root.pane_mut(10).unwrap().switch_tab(0);
+    assert_eq!(t.root.pane(10).unwrap().show, FILES);
+
+    // Second click: reuses the hidden preview tab rather than adding another.
+    assert_eq!(t.preview_in_tab_tree(10, "file:/b.rs", Some("file:/a.rs")), Some((10, true)));
+    assert_eq!(t.root.pane(10).unwrap().tab_shows(), [FILES, "file:/b.rs"]);
+    assert_eq!(t.root.pane(10).unwrap().show, "file:/b.rs");
+    assert_eq!(t.root.pane(10).unwrap().back, vec!["file:/a.rs".to_owned()]);
+
+    // Clicking an already-open file reveals it without duplicating it.
+    t.root.pane_mut(10).unwrap().switch_tab(0);
+    assert_eq!(t.preview_in_tab_tree(10, "file:/b.rs", Some("file:/other.rs")), Some((10, true)));
+    assert_eq!(t.root.pane(10).unwrap().tab_shows(), [FILES, "file:/b.rs"]);
+    assert_eq!(t.root.pane(10).unwrap().show, "file:/b.rs");
+
+    // Closing the preview tab: next click creates a fresh tab in the Files pane.
+    t.root.pane_mut(10).unwrap().close_tab(1);
+    assert_eq!(t.root.pane(10).unwrap().tab_shows(), [FILES]);
+    assert_eq!(t.preview_in_tab_tree(10, "file:/c.rs", Some("file:/b.rs")), Some((10, true)));
+    assert_eq!(t.root.pane(10).unwrap().tab_shows(), [FILES, "file:/c.rs"]);
+    assert_eq!(t.root.pane(10).unwrap().show, "file:/c.rs");
+
+    // Missing pane returns None so the caller can fall back to `open_in_tab`.
+    assert_eq!(t.preview_in_tab_tree(999, "file:/d.rs", None), None);
+}
+
+#[test]
 fn show_instead_follows_one_pane() {
     let mut t = Tiling::default();
     t.focus(3);

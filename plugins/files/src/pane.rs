@@ -773,17 +773,46 @@ impl Pane {
 
     // ---- Opening files ---------------------------------------------------------
 
-    /// Show `rel` in the viewer. A plain click (or Enter) shows it in the pane
-    /// showing the file this pane opened last, so one pane follows the
-    /// clicks like a preview, else in a new pane beside. ⌘-click places a
-    /// new pane; ⌘⇧-click opens a new tab.
+    /// The tiling pane slot (`pane-<id>`) this Files pane lives in, if it's
+    /// hosted by `hal.layouts`.
+    fn tiling_pane(&self) -> Option<&str> {
+        let slot = self.key.strip_prefix(&format!("{LAYOUTS}/"))?;
+        let pane = slot.split('/').next().unwrap_or(slot);
+        pane.starts_with("pane-").then_some(pane)
+    }
+
+    /// Open `reference` in a separate tab of this Files pane (in the tiling
+    /// layout), else via `host::open_in_tab`.
+    fn open_in_pane_tab(&self, reference: &str) {
+        let tiling = host::views().iter().any(|v| v.slot == "layout" && v.plugin == LAYOUTS);
+        if tiling && let Some(pane) = self.tiling_pane() {
+            host::call_plugin(
+                LAYOUTS,
+                "open-at",
+                &[
+                    reference.to_owned(),
+                    "--tab".into(),
+                    "--pane".into(),
+                    pane.to_owned(),
+                    "--focus".into(),
+                ],
+            );
+        } else {
+            host::open_in_tab(reference);
+        }
+    }
+
+    /// Show `rel` in the viewer. A plain click (or Enter) shows it in a
+    /// preview tab of this Files pane, reusing the tab showing the file this
+    /// pane opened last so one tab follows the clicks. ⌘-click places a new
+    /// pane; ⌘⇧-click opens a separate tab in this pane.
     pub fn open_file(&mut self, rel: &str) {
         let Some(path) = self.absolute(rel) else { return };
         let reference = Ref::file(path.clone()).as_string();
         let modifiers = host::click_modifiers();
         let held = |key: &str| modifiers.iter().any(|m| m == key);
         if held("cmd") && held("shift") {
-            host::open_in_tab(&reference);
+            self.open_in_pane_tab(&reference);
             return;
         }
         if held("cmd") {
@@ -793,14 +822,17 @@ impl Pane {
         let previous = self.saved.opened.replace(path).map(|p| Ref::file(p).as_string());
         self.save_view();
         let views = host::views();
-        let shows = |r: &str| views.iter().any(|v| v.reference == r);
         let tiling = views.iter().any(|v| v.slot == "layout" && v.plugin == LAYOUTS);
-        match previous {
-            Some(previous) if tiling && !shows(&reference) && shows(&previous) => {
-                host::call_plugin(LAYOUTS, "show-instead", &[previous, reference]);
+        if tiling && let Some(pane) = self.tiling_pane() {
+            let mut args = vec![pane.to_owned(), reference];
+            if let Some(previous) = previous {
+                args.push(previous);
             }
-            _ if shows(&reference) => host::open(&reference, Placement::Auto),
-            _ => host::open(&reference, Placement::Beside),
+            host::call_plugin(LAYOUTS, "preview-in-tab", &args);
+        } else if views.iter().any(|v| v.reference == reference) {
+            host::open(&reference, Placement::Auto);
+        } else {
+            host::open_in_tab(&reference);
         }
     }
 
@@ -1303,7 +1335,7 @@ impl Pane {
             "open-in-tab" => {
                 self.close_menu();
                 if let Some(path) = self.absolute(arg) {
-                    host::open_in_tab(&Ref::file(path).as_string());
+                    self.open_in_pane_tab(&Ref::file(path).as_string());
                 }
             }
             "show-diff" => {
