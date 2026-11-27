@@ -941,6 +941,18 @@ impl PluginRegistry {
     }
 
     /// One [`Row`] per plugin, in load order.
+    /// Each plugin's id and name, as [`Self::statuses`] gives them, in the
+    /// same order (`hal call` takes the first match), without the rest.
+    pub fn names(&self) -> Vec<(String, String)> {
+        self.rows()
+            .into_iter()
+            .map(|Row { first, running, main, id, .. }| {
+                let manifest = main.manifest.as_ref().or(running.manifest.as_ref());
+                (id, manifest.map_or_else(|| first.key.clone(), |m| m.name.clone()))
+            })
+            .collect()
+    }
+
     fn rows(&self) -> Vec<Row<'_>> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
@@ -1778,6 +1790,7 @@ pub fn loaded_manifests(cx: &App) -> Vec<(t::Manifest, Option<PathBuf>)> {
 /// Something about the set of loaded plugins changed.
 pub fn plugins_changed(cx: &mut App) {
     super::skill::write(cx);
+    crate::remote::plugins_changed(cx);
     rebind_keys(cx);
     apply_theme(cx);
     broadcast(t::HostEvent::PluginsChanged, cx);
@@ -3026,6 +3039,10 @@ pub(crate) mod tests {
             cx.set_global(UiConfig::default());
             r.statuses(cx)
         });
+        // The phone's plugin names (`names`) are the same rows, in the same order.
+        let named: Vec<(String, String)> =
+            rows.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+        assert_eq!(r.names(), named);
         let rows: Vec<(&str, bool, bool)> =
             rows.iter().map(|p| (p.id.as_str(), p.builtin, p.customized)).collect();
         assert_eq!(

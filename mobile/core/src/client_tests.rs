@@ -134,6 +134,7 @@ fn pairs_then_answers_requests() {
         mac_id: MAC_ID.into(),
         tailnet: Some("mac.tail.ts.net:7841".into()),
         lan_port: None,
+        plugins: Vec::new(),
     };
     mac.reply(&client, hello.id, Response::Welcome(welcome));
     client.confirm_pairing(true);

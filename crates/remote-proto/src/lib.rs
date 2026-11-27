@@ -383,10 +383,23 @@ pub struct Welcome {
     /// The local-network listener's port, when the Mac offers that path now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_port: Option<u16>,
+    /// The Mac's plugins, as transcripts name them: a `hal call <plugin>`
+    /// row says the plugin's name. Empty from an older Mac; the app then
+    /// makes a name from the id. As of the hello; [`Event::Plugins`] brings
+    /// later changes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<PluginName>,
     /// Only when this connection paired: the token to keep and key later
     /// connections with. Never sent again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+}
+
+/// A plugin's id ("halicarnassus.tasks") and its name ("Tasks").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginName {
+    pub id: String,
+    pub name: String,
 }
 
 impl std::fmt::Debug for Welcome {
@@ -400,6 +413,7 @@ impl std::fmt::Debug for Welcome {
             .field("mac_id", &self.mac_id)
             .field("tailnet", &self.tailnet)
             .field("lan_port", &self.lan_port)
+            .field("plugins", &self.plugins.len())
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .finish()
     }
@@ -447,6 +461,10 @@ pub enum Event {
     Items { thread: String, items: Vec<Item>, len: u64 },
     /// Worth telling the user, even with the app closed.
     Notify(Notification),
+    /// The Mac's plugins, as [`Welcome::plugins`] names them, now: sent when
+    /// they change (they finish loading after a restart, one is installed)
+    /// and when a full connection starts. Draw `hal call` rows with these.
+    Plugins { plugins: Vec<PluginName> },
     /// One this app doesn't know yet (from a newer host): ignore it.
     #[serde(other)]
     Unknown,

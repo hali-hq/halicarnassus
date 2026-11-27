@@ -27,7 +27,8 @@ use std::{
 
 use futures::channel::mpsc::UnboundedSender;
 use hal_remote_proto::{
-    ClientMessage, Mode, PROTOCOL, ReplyResult, Request, Response, ServerMessage, WS_PATH, Welcome,
+    ClientMessage, Mode, PROTOCOL, PluginName, ReplyResult, Request, Response, ServerMessage,
+    WS_PATH, Welcome,
     secure::{self, Auth, Channel, HostOpening, Refusal, RefusalReason},
 };
 use tungstenite::{
@@ -82,6 +83,8 @@ pub struct Shared {
     pub offer: Mutex<Option<super::Offer>>,
     /// What a Welcome says about this Mac and how to reach it.
     pub paths: Mutex<Paths>,
+    /// The plugins a Welcome names, kept up to date by the main thread.
+    pub plugins: Mutex<Vec<PluginName>>,
     /// Connections open on every listener (a limit for the Mac), and of
     /// those still in their handshake, per path.
     pub open: Arc<AtomicUsize>,
@@ -956,6 +959,7 @@ fn handshake<S: Socket>(
             mac_id: paths.mac_id,
             tailnet: paths.tailnet,
             lan_port: paths.lan_port,
+            plugins: shared.plugins.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             token,
         })),
     };

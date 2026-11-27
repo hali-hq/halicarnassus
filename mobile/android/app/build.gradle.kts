@@ -69,6 +69,8 @@ kotlin {
 
 val coreSources = rootProject.layout.projectDirectory.dir("../core")
 val protoSources = rootProject.layout.projectDirectory.dir("../../crates/remote-proto")
+// How `hal` tool calls read: shared with the Mac's conversation plugin.
+val halCallSources = rootProject.layout.projectDirectory.dir("../../plugins/sdk/hal-call")
 
 /** Cargo from rustup, which Gradle's daemon may not have on its PATH. */
 fun cargoPath(): String {
@@ -149,6 +151,8 @@ val cargoNdk = tasks.register<CargoNdkTask>("cargoNdk") {
         coreSources.dir("src"),
         protoSources.dir("src"),
         protoSources.file("Cargo.toml"),
+        halCallSources.dir("src"),
+        halCallSources.file("Cargo.toml"),
     )
     coreDir.set(coreSources)
     cargo.set(cargoPath())

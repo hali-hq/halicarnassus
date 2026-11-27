@@ -129,8 +129,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hal-call"
+version = "0.1.0"
+
+[[package]]
 name = "hal-sdk"
 version = "0.1.0"
+dependencies = [
+ "hal-call",
+]
 
 [[package]]
 name = "icu_collections"

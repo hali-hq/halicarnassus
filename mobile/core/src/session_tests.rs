@@ -41,6 +41,7 @@ fn welcome(token: Option<&str>) -> Response {
         mac_id: MAC_ID.into(),
         tailnet: Some(HOST.into()),
         lan_port: None,
+        plugins: Vec::new(),
     })
 }
 
@@ -1273,4 +1274,77 @@ fn a_failed_lan_that_is_the_only_path_is_still_tried() {
     let (t, _) = timer(&effects);
     s.on_timer(t);
     assert_eq!(dialled(&s.take_effects()), LAN_URL);
+}
+
+/// A `hal call` row names the plugin as the Mac's Welcome did.
+#[test]
+fn hal_calls_name_plugins_as_the_welcome_does() {
+    let mut s = session();
+    s.set_server(paths(), device());
+    let conn = opened(&s.take_effects());
+    let Response::Welcome(mut hello) = welcome(None) else { unreachable!() };
+    hello.plugins =
+        vec![proto::PluginName { id: "halicarnassus.github-pr".into(), name: "GitHub PR".into() }];
+    let (mut mac, _) = handshake(&mut s, conn, TOKEN, Response::Welcome(hello));
+    s.open_thread("t".into());
+    let open = mac.read(&s.take_effects());
+    let call = proto::Tool {
+        name: "mcp__hal__hal".into(),
+        summary: "hal call github-pr show 42".into(),
+        input: r#"{"args":["call","github-pr","show","42"]}"#.into(),
+        output: None,
+        permission: None,
+        questions: Vec::new(),
+        answers: Vec::new(),
+        images: Vec::new(),
+    };
+    let items = vec![Item { id: 1, ix: 0, at: None, kind: ItemKind::Tool(call) }];
+    let transcript = proto::Transcript { thread: "t".into(), items, earlier: 0 };
+    mac.reply(&mut s, open[0].0, Response::Transcript(transcript));
+    let patch = s.take_changes().transcripts.remove(0);
+    let ItemBody::Tool { tool } = &patch.items[0].body else { panic!("{patch:?}") };
+    assert_eq!(tool.hal_call.as_ref().unwrap().title, "Halicarnassus · GitHub PR · show");
+}
+
+/// Names that change while connected (the Mac's plugins finished loading
+/// after a restart) redraw the open threads' `hal call` rows, and only those.
+#[test]
+fn hal_call_rows_follow_the_macs_plugin_names() {
+    let mut s = session();
+    let mut mac = connected(&mut s);
+    s.open_thread("t".into());
+    let open = mac.read(&s.take_effects());
+    let call = proto::Tool {
+        name: "mcp__hal__hal".into(),
+        summary: "hal call github-pr show 42".into(),
+        input: r#"{"args":["call","github-pr","show","42"]}"#.into(),
+        output: None,
+        permission: None,
+        questions: Vec::new(),
+        answers: Vec::new(),
+        images: Vec::new(),
+    };
+    let items = vec![
+        Item { id: 1, ix: 0, at: None, kind: ItemKind::Tool(call) },
+        assistant(2, 1, "Done", false),
+    ];
+    let transcript = proto::Transcript { thread: "t".into(), items, earlier: 0 };
+    mac.reply(&mut s, open[0].0, Response::Transcript(transcript));
+    let title = |patch: &TranscriptPatch| match &patch.items[0].body {
+        ItemBody::Tool { tool } => tool.hal_call.as_ref().unwrap().title.clone(),
+        other => panic!("{other:?}"),
+    };
+    let patch = s.take_changes().transcripts.remove(0);
+    assert_eq!(title(&patch), "Halicarnassus · Github-pr · show", "none named yet");
+
+    let plugins =
+        vec![proto::PluginName { id: "halicarnassus.github-pr".into(), name: "GitHub PR".into() }];
+    mac.event(&mut s, Event::Plugins { plugins: plugins.clone() });
+    let patch = s.take_changes().transcripts.remove(0);
+    assert!(!patch.reset);
+    assert_eq!(patch.items.len(), 1, "only the hal call: {patch:?}");
+    assert_eq!(title(&patch), "Halicarnassus · GitHub PR · show");
+    // The same names again change nothing.
+    mac.event(&mut s, Event::Plugins { plugins });
+    assert!(s.take_changes().transcripts.is_empty());
 }

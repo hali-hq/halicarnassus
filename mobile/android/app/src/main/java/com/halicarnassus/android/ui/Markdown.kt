@@ -57,6 +57,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
@@ -169,9 +170,19 @@ private fun annotate(
         }
     }
 
-/** Code and tool output: monospace, bordered, with language header and Copy button. */
+/**
+ * Code and tool output: monospace, bordered, with language header and Copy button.
+ * Lines scroll sideways, or with [wrap] wrap and stop at [maxLines] (Copy still takes it all).
+ */
 @Composable
-fun CodeBlock(code: String, modifier: Modifier = Modifier, label: String? = null, error: Boolean = false) {
+fun CodeBlock(
+    code: String,
+    modifier: Modifier = Modifier,
+    label: String? = null,
+    error: Boolean = false,
+    wrap: Boolean = false,
+    maxLines: Int = Int.MAX_VALUE,
+) {
     val colors = HalTheme.colors
     val context = LocalContext.current
     var copied by remember { mutableStateOf(false) }
@@ -239,10 +250,12 @@ fun CodeBlock(code: String, modifier: Modifier = Modifier, label: String? = null
                     lineHeight = 19.sp,
                 ),
                 color = if (error) colors.danger else colors.text,
-                softWrap = false,
+                softWrap = wrap,
+                maxLines = maxLines,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
+                    .then(if (wrap) Modifier else Modifier.horizontalScroll(rememberScrollState()))
                     .padding(horizontal = 12.dp, vertical = 10.dp),
             )
         }

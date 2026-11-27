@@ -120,6 +120,31 @@ fn items_flatten_their_kind() {
 }
 
 #[test]
+fn plugin_names_arrive_as_an_event_older_apps_skip() {
+    let plugins = vec![PluginName { id: "halicarnassus.tasks".into(), name: "Tasks".into() }];
+    let event = ServerMessage::Event(Event::Plugins { plugins });
+    let wire = serde_json::to_value(&event).unwrap();
+    assert_eq!(
+        wire,
+        json!({"message": "event", "event": "plugins",
+            "plugins": [{"id": "halicarnassus.tasks", "name": "Tasks"}]})
+    );
+    assert_eq!(serde_json::from_value::<ServerMessage>(wire.clone()).unwrap(), event);
+    // An app from before the event: the same fallback, so it's skipped.
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(tag = "event", rename_all = "snake_case")]
+    enum Older {
+        ThreadRemoved {
+            #[expect(dead_code, reason = "only the variant is checked")]
+            thread: String,
+        },
+        #[serde(other)]
+        Unknown,
+    }
+    assert_eq!(serde_json::from_value::<Older>(wire).unwrap(), Older::Unknown);
+}
+
+#[test]
 fn unknown_events_and_item_kinds_are_skipped_not_refused() {
     let event: ServerMessage =
         serde_json::from_value(json!({"message": "event", "event": "from_the_future", "x": 1}))
@@ -290,6 +315,7 @@ fn welcome_debug_hides_the_token() {
         mac_id: MAC.into(),
         tailnet: None,
         lan_port: Some(47442),
+        plugins: Vec::new(),
         token: Some("SECRETTOKEN".into()),
     };
     let message =
@@ -297,6 +323,22 @@ fn welcome_debug_hides_the_token() {
     let debug = format!("{message:?}");
     assert!(!debug.contains("SECRETTOKEN"), "{debug}");
     assert!(debug.contains("redacted"));
+}
+
+#[test]
+fn welcome_plugins_are_optional() {
+    let older = json!({"protocol": PROTOCOL, "host_name": "Mac", "host_version": "1",
+        "device_id": "d", "mac_id": MAC});
+    let welcome: Welcome = serde_json::from_value(older.clone()).unwrap();
+    assert!(welcome.plugins.is_empty());
+    assert_eq!(serde_json::to_value(&welcome).unwrap(), older, "and left out when empty");
+    let mut newer = older;
+    newer["plugins"] = json!([{"id": "halicarnassus.github-pr", "name": "GitHub PR"}]);
+    let welcome: Welcome = serde_json::from_value(newer).unwrap();
+    assert_eq!(
+        welcome.plugins,
+        [PluginName { id: "halicarnassus.github-pr".into(), name: "GitHub PR".into() }]
+    );
 }
 
 #[test]

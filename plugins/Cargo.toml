@@ -1,5 +1,6 @@
-# First-party Halicarnassus plugins. Each member (except `sdk`) builds to a
-# WebAssembly component the app loads at runtime:
+# First-party Halicarnassus plugins. Each member (except `sdk` and its
+# `sdk/hal-call`, a member as a path dependency inside the workspace) builds
+# to a WebAssembly component the app loads at runtime:
 #
 #   cargo build --release --target wasm32-wasip2
 #

@@ -36,6 +36,7 @@ impl Fixture {
             login: Mutex::new(Some("me@example.com".into())),
             offer: Mutex::new(None),
             paths: Mutex::new(Paths { mac_id: "0123456789abcdef".into(), ..Paths::default() }),
+            plugins: Mutex::default(),
             open: Arc::default(),
             unauthenticated_tailnet: Arc::default(),
             unauthenticated_lan: Arc::default(),
@@ -613,6 +614,8 @@ fn the_local_network_listener_pairs_without_tailscales_headers() {
         tailnet: Some("mac.tail1.ts.net:47443".into()),
         lan_port: Some(addr.port()),
     };
+    let tasks = PluginName { id: "halicarnassus.tasks".into(), name: "Tasks".into() };
+    *fixture.shared.plugins.lock().unwrap() = vec![tasks.clone()];
     let code = fixture.code();
     let mut client = opened(open(fixture.ws_lan(addr, &[]).unwrap(), Auth::Pair, &code));
     client.hello(Some("Pixel"));
@@ -624,6 +627,8 @@ fn the_local_network_listener_pairs_without_tailscales_headers() {
     assert_eq!(welcome.mac_id, "0123456789abcdef");
     assert_eq!(welcome.tailnet.as_deref(), Some("mac.tail1.ts.net:47443"));
     assert_eq!(welcome.lan_port, Some(addr.port()));
+    // And names the plugins, for the phone's `hal call` rows.
+    assert_eq!(welcome.plugins, [tasks]);
     lan.stop();
 }
 

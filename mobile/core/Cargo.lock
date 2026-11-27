@@ -457,6 +457,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hal-call"
+version = "0.1.0"
+
+[[package]]
 name = "hal-mobile-core"
 version = "0.1.0"
 dependencies = [
@@ -464,6 +468,7 @@ dependencies = [
  "futures-channel",
  "futures-executor",
  "getrandom 0.4.3",
+ "hal-call",
  "hal-remote-proto",
  "pulldown-cmark",
  "serde_json",

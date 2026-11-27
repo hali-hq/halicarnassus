@@ -1,0 +1,13 @@
+# How a call of the `hal` tool reads in a transcript row. Pure and without
+# dependencies: the conversation plugin uses it through `hal_sdk::hal_call`,
+# the mobile core (mobile/core) by path. It lives in the SDK's folder so the
+# app's SDK copy, which customized and project plugins build against,
+# carries it.
+[package]
+name = "hal-call"
+version = "0.1.0"
+description = "How a call of Halicarnassus's `hal` tool reads in a transcript row"
+edition = "2024"
+publish = false
+
+[dependencies]

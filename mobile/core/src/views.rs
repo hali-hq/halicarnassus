@@ -283,6 +283,10 @@ pub struct ItemView {
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Enum)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "made once per patch and handed to the app; UniFFI can't box a record"
+)]
 pub enum ItemBody {
     User {
         text: String,
@@ -325,6 +329,22 @@ pub struct ToolView {
     pub questions: Vec<QuestionView>,
     pub answers: Vec<AnswerInfo>,
     pub images: Vec<String>,
+    /// For a call of the Mac's own `hal` tool: how it reads, as the Mac's
+    /// row does. Draw it instead of the name and summary.
+    pub hal_call: Option<HalCallView>,
+}
+
+/// A `hal` call read as what it does (see the `hal-call` crate).
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct HalCallView {
+    /// "Halicarnassus · Thread · send d7faea42", beside the app's icon.
+    pub title: String,
+    /// The words the title leaves out (options, a message's text), on one
+    /// line and cut short; often empty. Dimmer, after the title.
+    pub detail: String,
+    /// The whole command ("hal thread send d7faea42 -- 'Hi'"), for the
+    /// expanded row instead of the input.
+    pub command_line: String,
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -361,8 +381,9 @@ pub struct QuestionOptionView {
 }
 
 /// The view of `item`, placed at `ix` (its place in the app's list, which is
-/// the item's own `ix` unless the list was reshaped since).
-pub(crate) fn item_view(item: &proto::Item, ix: u64) -> ItemView {
+/// the item's own `ix` unless the list was reshaped since). `plugins` names
+/// the plugins a `hal call` row mentions.
+pub(crate) fn item_view(item: &proto::Item, ix: u64, plugins: &[proto::PluginName]) -> ItemView {
     let body = match &item.kind {
         proto::ItemKind::User { text, images, sender } => ItemBody::User {
             text: text.clone(),
@@ -375,7 +396,7 @@ pub(crate) fn item_view(item: &proto::Item, ix: u64) -> ItemView {
         proto::ItemKind::Thinking { text, streaming } => {
             ItemBody::Thinking { text: text.clone(), streaming: *streaming }
         }
-        proto::ItemKind::Tool(tool) => ItemBody::Tool { tool: tool_view(tool) },
+        proto::ItemKind::Tool(tool) => ItemBody::Tool { tool: tool_view(tool, plugins) },
         proto::ItemKind::TurnEnd { error, subtype, duration_ms, cost_usd } => ItemBody::TurnEnd {
             error: *error,
             subtype: subtype.clone(),
@@ -390,11 +411,19 @@ pub(crate) fn item_view(item: &proto::Item, ix: u64) -> ItemView {
     ItemView { id: to_i64(item.id), ix: to_i64(ix), at: item.at.map(to_i64), body }
 }
 
-fn tool_view(tool: &proto::Tool) -> ToolView {
+fn tool_view(tool: &proto::Tool, plugins: &[proto::PluginName]) -> ToolView {
+    // `None` when it isn't whole JSON (cut short, or still streaming in).
+    let input = serde_json::from_str::<serde_json::Value>(&tool.input).ok();
     ToolView {
+        hal_call: (tool.name == hal_call::TOOL)
+            .then(|| hal_call_view(tool, input.as_ref(), plugins)),
         name: tool.name.clone(),
         summary: tool.summary.clone(),
-        input: pretty_json(&tool.input),
+        // Indented for reading; anything else as it came.
+        input: input
+            .as_ref()
+            .and_then(|value| serde_json::to_string_pretty(value).ok())
+            .unwrap_or_else(|| tool.input.clone()),
         output: tool.output.as_ref().map(|o| ToolOutputView {
             text: o.text.clone(),
             error: o.error,
@@ -431,15 +460,41 @@ fn tool_view(tool: &proto::Tool) -> ToolView {
     }
 }
 
-/// JSON text indented for reading; anything else (input cut short) as it came.
-fn pretty_json(text: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(text)
-        .ok()
-        .and_then(|value| serde_json::to_string_pretty(&value).ok())
-        .unwrap_or_else(|| text.to_owned())
+/// How a `hal` call reads: from its input's words, or, when the input was
+/// cut short or isn't there, from the summary (the Mac's own command line,
+/// itself cut short past a line's worth).
+fn hal_call_view(
+    tool: &proto::Tool,
+    input: Option<&serde_json::Value>,
+    plugins: &[proto::PluginName],
+) -> HalCallView {
+    let (words, command_line) = match input.and_then(hal_words) {
+        Some(words) => {
+            let line = hal_call::command_line(&words);
+            (words, line)
+        }
+        None => (hal_call::words_from_summary(&tool.summary), tool.summary.clone()),
+    };
+    // The first match, as `hal call` picks one.
+    let name = |given: &str| {
+        plugins.iter().find(|p| hal_call::plugin_matches(&p.id, given)).map(|p| p.name.clone())
+    };
+    let call = hal_call::describe(&words, &name);
+    HalCallView { title: call.title, detail: call.detail, command_line }
+}
+
+/// The command's words, from the tool's input (`{"args": [...]}`). `None`
+/// when it isn't that shape.
+fn hal_words(input: &serde_json::Value) -> Option<Vec<String>> {
+    let args = input.get("args")?.as_array()?;
+    Some(args.iter().map(|a| a.as_str().map_or_else(|| a.to_string(), str::to_owned)).collect())
 }
 
 /// The platforms' integers are signed; ids and times never reach `i64::MAX`.
 pub(crate) fn to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
+
+#[cfg(test)]
+#[path = "views_tests.rs"]
+mod tests;

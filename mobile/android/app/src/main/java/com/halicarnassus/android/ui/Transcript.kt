@@ -67,6 +67,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.painterResource
@@ -74,7 +75,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.halicarnassus.android.R
@@ -278,26 +281,58 @@ private fun ToolRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(
-                    toolIcon(tool.name),
-                    contentDescription = null,
-                    modifier = Modifier.size(15.dp),
-                    tint = if (pending) colors.textMuted else colors.textFaint,
-                )
-                Text(
-                    tool.name,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = if (pending) colors.text else colors.textMuted,
-                    maxLines = 1,
-                )
-                Text(
-                    tool.summary,
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = CodeFont, fontSize = 12.sp),
-                    color = if (pending) colors.textMuted else colors.textFaint,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
+                val nameColor = if (pending) colors.text else colors.textMuted
+                val summaryStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = CodeFont, fontSize = 12.sp)
+                val summaryColor = if (pending) colors.textMuted else colors.textFaint
+                val halCall = tool.halCall
+                if (halCall != null) {
+                    // The Mac's own command, as its row reads: the app's icon (in its own
+                    // colours), then what it does, then the words left over, dimmer.
+                    Icon(
+                        painterResource(R.drawable.ic_hal_tool),
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                        tint = Color.Unspecified,
+                    )
+                    // One line, so a long title still leaves the title first.
+                    val labelStyle = MaterialTheme.typography.labelLarge
+                    Text(
+                        buildAnnotatedString {
+                            withStyle(labelStyle.toSpanStyle().copy(color = nameColor)) { append(halCall.title) }
+                            if (halCall.detail.isNotEmpty()) {
+                                append("  ")
+                                withStyle(summaryStyle.toSpanStyle().copy(color = summaryColor)) {
+                                    append(halCall.detail)
+                                }
+                            }
+                        },
+                        style = labelStyle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Icon(
+                        toolIcon(tool.name),
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                        tint = if (pending) colors.textMuted else colors.textFaint,
+                    )
+                    Text(
+                        tool.name,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = nameColor,
+                        maxLines = 1,
+                    )
+                    Text(
+                        tool.summary,
+                        style = summaryStyle,
+                        color = summaryColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 when {
                     denied -> HalPill(
                         text = stringResource(R.string.permission_denied),
@@ -381,11 +416,26 @@ private fun ToolRow(
     }
 }
 
+/** Lines of a `hal` call's command line before it's cut, as on the Mac. */
+private const val COMMAND_MAX_LINES = 40
+
 @Composable
 private fun ToolDetails(tool: ToolView, modifier: Modifier = Modifier) {
     val colors = HalTheme.colors
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (tool.input.isNotBlank()) {
+        val halCall = tool.halCall
+        if (halCall != null) {
+            // Blank only when an older Mac sent neither input nor summary.
+            if (halCall.commandLine.isNotBlank()) {
+                // Wrapped, as the Mac shows it: a message is often the most of it.
+                CodeBlock(
+                    halCall.commandLine,
+                    label = stringResource(R.string.tool_command),
+                    wrap = true,
+                    maxLines = COMMAND_MAX_LINES,
+                )
+            }
+        } else if (tool.input.isNotBlank()) {
             CodeBlock(tool.input, label = stringResource(R.string.tool_input))
         }
         tool.output?.let { output ->

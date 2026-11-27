@@ -52,7 +52,8 @@
 
 //! ## Building anywhere
 //!
-//! The SDK has no dependencies, no build scripts and no proc macros, so a
+//! The SDK depends only on crates in its own folder (`hal-call`), which have
+//! none themselves, and has no build scripts and no proc macros, so a
 //! plugin builds with nothing but Rust and its `wasm32-wasip2` target — no
 //! Xcode, no Docker. Keep it that way in your plugin: avoid crates with build
 //! scripts or derive macros (serde included). Use [`json`] and
@@ -109,6 +110,9 @@ pub mod rt;
 
 pub mod agent;
 mod el;
+/// How a call of the `hal` tool reads in a transcript row (shared with the
+/// phone apps).
+pub use hal_call;
 pub mod http;
 pub mod import;
 pub mod interests;

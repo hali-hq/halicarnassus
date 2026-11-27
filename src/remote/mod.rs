@@ -71,6 +71,7 @@ static SHARED: LazyLock<Arc<Shared>> = LazyLock::new(|| {
         login: Mutex::new(None),
         offer: Mutex::new(None),
         paths: Mutex::new(server::Paths::default()),
+        plugins: Mutex::default(),
         open: Arc::default(),
         unauthenticated_tailnet: Arc::default(),
         unauthenticated_lan: Arc::default(),
@@ -491,6 +492,31 @@ pub fn init(cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// The set of plugins changed: keep the names a Welcome gives them (for
+/// the phone's `hal call` rows) up to date, and tell full connections when
+/// they differ. After a restart a phone often connects before the plugins
+/// finish loading, and would otherwise keep the empty list.
+pub fn plugins_changed(cx: &App) {
+    let plugins: Vec<proto::PluginName> = cx
+        .global::<crate::plugins::registry::PluginRegistry>()
+        .names()
+        .into_iter()
+        .map(|(id, name)| proto::PluginName { id, name })
+        .collect();
+    {
+        let mut shared = SHARED.plugins.lock().unwrap_or_else(|e| e.into_inner());
+        if *shared == plugins {
+            return;
+        }
+        shared.clone_from(&plugins);
+    }
+    let Some(remote) = cx.try_global::<Remote>() else { return };
+    let event = ServerMessage::Event(proto::Event::Plugins { plugins });
+    for conn in remote.conns.values().filter(|c| c.mode == Mode::Full) {
+        conn.out.send(&event);
+    }
 }
 
 /// Something Settings shows changed. Also keeps what a Welcome says about
@@ -1583,6 +1609,10 @@ fn welcome(out: &Outbox, cx: &mut App) {
     let projects = convert::projects(cx, &mut images);
     let threads = convert::summaries(cx);
     out.send(&ServerMessage::Event(proto::Event::Projects { projects: projects.clone() }));
+    // The Welcome had them too, but read on the connection's thread: a
+    // change since then reached the connections there were, not this one.
+    let plugins = SHARED.plugins.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    out.send(&ServerMessage::Event(proto::Event::Plugins { plugins }));
     for summary in threads.values() {
         out.send(&ServerMessage::Event(proto::Event::Thread(summary.clone())));
     }

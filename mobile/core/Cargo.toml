@@ -11,6 +11,8 @@ publish = false
 
 [workspace.dependencies]
 hal-remote-proto = { path = "../../crates/remote-proto" }
+# How `hal` tool calls read, shared with the Mac's conversation plugin.
+hal-call = { path = "../../plugins/sdk/hal-call" }
 base64 = "0.22"
 serde_json = "1"
 
@@ -29,6 +31,7 @@ crate-type = ["cdylib", "lib"]
 
 [dependencies]
 hal-remote-proto.workspace = true
+hal-call.workspace = true
 base64.workspace = true
 serde_json.workspace = true
 futures-channel = "0.3"

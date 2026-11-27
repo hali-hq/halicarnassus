@@ -69,14 +69,14 @@ impl RawPatch {
         &self.thread
     }
 
-    /// Make the views (parsing markdown).
-    pub(crate) fn finish(self) -> TranscriptPatch {
+    /// Make the views (parsing markdown), naming `plugins` as the Mac does.
+    pub(crate) fn finish(self, plugins: &[proto::PluginName]) -> TranscriptPatch {
         TranscriptPatch {
             thread: self.thread,
             reset: self.reset,
             earlier: to_i64(self.earlier),
             len: to_i64(self.len),
-            items: self.items.iter().map(|(item, ix)| item_view(item, *ix)).collect(),
+            items: self.items.iter().map(|(item, ix)| item_view(item, *ix, plugins)).collect(),
             loaded: self.loaded,
             loading_earlier: self.loading_earlier,
             error: self.error,
@@ -234,6 +234,15 @@ impl Transcript {
         self.changed.clear();
     }
 
+    /// Mark its `hal` tool calls as changed: the plugin names they show did.
+    pub(crate) fn touch_hal_calls(&mut self) {
+        for (i, item) in self.items.iter().enumerate() {
+            if matches!(&item.kind, proto::ItemKind::Tool(tool) if tool.name == hal_call::TOOL) {
+                self.changed.insert(i);
+            }
+        }
+    }
+
     /// What changed since the last patch, if anything did.
     pub(crate) fn take_patch(&mut self, thread: &str) -> Option<RawPatch> {
         if !self.reset && !self.touched && self.changed.is_empty() {
@@ -310,7 +319,7 @@ pub(crate) mod tests {
 
     impl Transcript {
         fn patch(&mut self) -> Option<TranscriptPatch> {
-            self.take_patch("t").map(RawPatch::finish)
+            self.take_patch("t").map(|patch| patch.finish(&[]))
         }
     }
 

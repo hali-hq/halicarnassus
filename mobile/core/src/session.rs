@@ -313,6 +313,8 @@ pub(crate) struct Session {
     /// Threads the app shows, and their transcripts.
     open: HashMap<String, Transcript>,
     notifications: Vec<NotificationInfo>,
+    /// The Mac's plugins' names, from its last Welcome, for `hal call` rows.
+    plugins: Arc<[proto::PluginName]>,
     dirty: Dirty,
     /// A [`Effect::Wake`] is out that the app hasn't answered.
     woken: bool,
@@ -359,6 +361,7 @@ impl Session {
             threads: HashMap::new(),
             open: HashMap::new(),
             notifications: Vec::new(),
+            plugins: Arc::default(),
             dirty: Dirty { connection: true, ..Dirty::default() },
             woken: false,
             effects: Vec::new(),
@@ -1151,6 +1154,8 @@ impl Session {
         }
         self.attempt = 0;
         self.timer += 1;
+        // Before the threads open again below, so their rows name plugins.
+        self.plugins = welcome.plugins.into();
         self.set_phase(Phase::Ready {
             host_name: welcome.host_name,
             host_version: welcome.host_version,
@@ -1202,6 +1207,16 @@ impl Session {
                 }
             }
             Event::Notify(notification) => self.notifications.push(notification.into()),
+            Event::Plugins { plugins } => {
+                if *self.plugins == *plugins {
+                    return;
+                }
+                self.plugins = plugins.into();
+                // Their `hal call` rows name plugins: draw those again.
+                for transcript in self.open.values_mut() {
+                    transcript.touch_hal_calls();
+                }
+            }
             Event::Unknown => return,
         }
         self.wake();
@@ -1265,7 +1280,7 @@ impl Session {
             transcripts: Vec::new(),
             notifications: std::mem::take(&mut self.notifications),
         };
-        RawChanges { changes, transcripts }
+        RawChanges { changes, transcripts, plugins: self.plugins.clone() }
     }
 
     #[cfg(test)]
@@ -1278,12 +1293,14 @@ impl Session {
 pub(crate) struct RawChanges {
     changes: Changes,
     transcripts: Vec<RawPatch>,
+    plugins: Arc<[proto::PluginName]>,
 }
 
 impl RawChanges {
     /// Make the item views (parsing markdown): the slow part, done unlocked.
     pub(crate) fn finish(self) -> Changes {
-        let transcripts = self.transcripts.into_iter().map(RawPatch::finish).collect();
+        let transcripts =
+            self.transcripts.into_iter().map(|patch| patch.finish(&self.plugins)).collect();
         Changes { transcripts, ..self.changes }
     }
 }

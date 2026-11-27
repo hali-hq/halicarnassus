@@ -124,6 +124,7 @@
     <string name="thinking">Thought</string>
     <string name="thinking_now">Thinking…</string>
     <string name="tool_input">Input</string>
+    <string name="tool_command">Command</string>
     <string name="tool_output">Output</string>
     <string name="tool_error">Error</string>
     <string name="tool_truncated">Cut short: the rest is on the Mac</string>

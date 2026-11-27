@@ -5,5 +5,7 @@ edition.workspace = true
 version.workspace = true
 publish.workspace = true
 
-# Deliberately none: see "Building anywhere" in src/lib.rs.
+# Deliberately none but crates in this folder, which the SDK copy carries:
+# see "Building anywhere" in src/lib.rs.
 [dependencies]
+hal-call = { path = "hal-call" }

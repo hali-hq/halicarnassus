@@ -190,6 +190,8 @@ impl World {
         // Oldest first, so each lands on top.
         self.add_thread("t-site", site, "Write the landing page copy", None, None);
         self.seed_long("t-site", 6);
+        self.add_thread("t-hal", hal, "Coordinate the Android workers", None, None);
+        self.seed_hal_calls("t-hal");
         self.add_thread("t-backoff", hal, "Fix the reconnect backoff", None, None);
         self.seed_long("t-backoff", 70);
         self.add_thread("t-auth", hal, "Pick an auth method", Some("auth-method"), None);
@@ -296,6 +298,78 @@ impl World {
         shot.images = vec![ImageRef("screenshot".into())];
         self.push(thread, ItemKind::Tool(shot));
         self.push(thread, ItemKind::Notice { text: "Switched to Opus".into(), error: false });
+    }
+
+    /// Calls of the Mac's own `hal` tool, which the app draws as what they
+    /// do. The summaries are the Mac's (its command line, cut at 160).
+    fn seed_hal_calls(&mut self, thread: &str) {
+        self.push(
+            thread,
+            ItemKind::User {
+                text: "Hand the open Android tasks to workers and report back".into(),
+                images: vec![],
+                sender: None,
+            },
+        );
+        let calls = [
+            (
+                "hal call tasks list --status todo",
+                r#"["call","tasks","list","--status","todo"]"#,
+                "T-k3f9  todo  Draw hal calls on the phone\nT-ab12  todo  Pairing QR on tablets",
+                false,
+            ),
+            (
+                "hal thread send fb05110c-5d7e-4a3b-9c1f-2e8a6b4d0c97 --queue -- 'New smoke test is green on the emulator: merging the branch now'",
+                r#"["thread","send","fb05110c-5d7e-4a3b-9c1f-2e8a6b4d0c97","--queue","--","New smoke test is green on the emulator: merging the branch now"]"#,
+                "Queued for fb05110c.",
+                false,
+            ),
+            (
+                "hal build hal.layouts",
+                r#"["build","hal.layouts"]"#,
+                "Built hal.layouts in 4.2 s and swapped it in.",
+                false,
+            ),
+            (
+                "hal call github-pr show 42",
+                r#"["call","github-pr","show","42"]"#,
+                "#42 Android: hal call rows (open, 3 checks passing)",
+                false,
+            ),
+            (
+                "hal thread send 9f979601 --queue -- 'hal-call-rows done. Tip 4ac56cae on its branch, not merged. The phone now draws hal tool calls as the Mac does: the app ico…",
+                r#"["thread","send","9f979601","--queue","--","hal-call-rows done. Tip 4ac56cae on its branch, not merged. The phone now draws hal tool calls as the Mac does: the app icon, then Halicarnassus · Thread · send, then the rest dimmer. Expanded, the whole command wraps here, then the output. Plugin names come with the Welcome and again whenever they change. Tests, lint and the smoke test pass."]"#,
+                "Queued for 9f979601.",
+                false,
+            ),
+            (
+                "hal call tasks claim T-zz99",
+                r#"["call","tasks","claim","T-zz99"]"#,
+                "There's no task T-zz99.",
+                true,
+            ),
+        ];
+        for (summary, args, output, error) in calls {
+            let input = format!(r#"{{"args":{args}}}"#);
+            let mut call = tool(HAL_TOOL, summary, &input, output);
+            call.output = Some(ToolOutput { text: output.into(), error, truncated: false });
+            self.push(thread, ItemKind::Tool(call));
+        }
+        // Input cut short (the Mac cuts it past 16 KiB): the app falls back
+        // to the summary.
+        let long = "the full report, ".repeat(20);
+        let summary: String =
+            format!("hal thread send 9f979601 -- '{long}'").chars().take(160).collect();
+        let cut = format!(r#"{{"args":["thread","send","9f979601","--","{long}"#);
+        self.push(thread, ItemKind::Tool(tool(HAL_TOOL, &format!("{summary}…"), &cut, "Sent.")));
+        self.push(
+            thread,
+            ItemKind::Assistant {
+                text: "Two workers are on it; the claim failed because T-zz99 doesn't exist."
+                    .into(),
+                streaming: false,
+            },
+        );
     }
 
     fn seed_permission(&mut self, thread: &str) {
@@ -429,6 +503,20 @@ impl World {
             other => self.uploads.get(other).cloned(),
         }
     }
+}
+
+/// The Mac's own tool, as Claude Code names it.
+const HAL_TOOL: &str = "mcp__hal__hal";
+
+/// The plugins the Welcome names, as the Mac's would.
+fn plugin_names() -> Vec<proto::PluginName> {
+    [
+        ("halicarnassus.tasks", "Tasks"),
+        ("halicarnassus.github-pr", "GitHub PR"),
+        ("hal.layouts", "Layouts"),
+    ]
+    .map(|(id, name)| proto::PluginName { id: id.into(), name: name.into() })
+    .to_vec()
 }
 
 fn tool(name: &str, summary: &str, input: &str, output: &str) -> Tool {
@@ -621,6 +709,9 @@ fn hello(
     if mode == Mode::Full {
         let projects = Event::Projects { projects: w.projects.clone() };
         let _ = tx.send(frame_text(&ServerMessage::Event(projects)));
+        // As the Mac does: the names again, in case they changed since.
+        let plugins = Event::Plugins { plugins: plugin_names() };
+        let _ = tx.send(frame_text(&ServerMessage::Event(plugins)));
         let mut threads: Vec<_> = w.threads.values().cloned().collect();
         threads.sort_by(|a, b| a.id.cmp(&b.id));
         for t in threads {
@@ -636,6 +727,7 @@ fn hello(
         mac_id: w.paths.mac_id.clone(),
         tailnet: w.paths.tailnet.clone(),
         lan_port: w.paths.lan_port,
+        plugins: plugin_names(),
     };
     (ReplyResult::Ok(Response::Welcome(welcome)), false)
 }
