@@ -28,10 +28,14 @@
 
 mod children;
 mod drawer;
+mod import;
+mod queries;
 mod quota;
 mod recorded;
 mod rpc;
+mod skills;
 mod terminals;
+use queries::{Queries, Query};
 
 use std::collections::BTreeMap;
 
@@ -94,6 +98,13 @@ struct Sess {
     mode: Option<PermissionMode>,
     model: Option<String>,
     effort: Option<String>,
+    resolved_model: Option<String>,
+    hal_thread: String,
+    local_settings_pending: bool,
+    turn_model: Option<String>,
+    plan_updates: u64,
+    skill_paths: BTreeMap<String, String>,
+    questions: BTreeMap<String, (Value, Value)>,
     /// Requests waiting for an answer: id → what for (`thread`, `turn`, …).
     pending: BTreeMap<String, String>,
     /// Input for a turn that couldn't start yet (no thread, or one starting).
@@ -127,6 +138,13 @@ persist!(Sess {
     mode,
     model,
     effort,
+    resolved_model,
+    hal_thread,
+    local_settings_pending,
+    turn_model,
+    plan_updates,
+    skill_paths,
+    questions,
     pending,
     queued,
     interrupt,
@@ -155,6 +173,107 @@ enum StopPlan {
 }
 
 impl Sess {
+    fn answer_question(&mut self, id: &str, command: &Command) -> Result<bool, String> {
+        let (request, input) = match command {
+            Command::Allow { request, input, .. } => (request, input.as_ref()),
+            Command::Deny { request } => (request, None),
+            _ => return Ok(false),
+        };
+        let Some((server, params)) = self.questions.get(&request.request_id) else {
+            return Ok(false);
+        };
+        Codex::write(id, &rpc::response(server.clone(), rpc::question_answer(params, input)))?;
+        self.questions.remove(&request.request_id);
+        if let Some(tool_use_id) = request.tool_use_id.clone() {
+            emit(
+                id,
+                &[Event::ToolResults {
+                    parent_tool_use_id: None,
+                    results: vec![agent::ToolResult {
+                        tool_use_id,
+                        content: if input.is_some() { "Answered" } else { "Declined" }.into(),
+                        is_error: false,
+                    }],
+                }],
+            );
+        }
+        Ok(true)
+    }
+
+    fn collaboration_mode(&self, mode: PermissionMode) -> Option<Value> {
+        let model =
+            self.model.as_deref().filter(|m| *m != "default").or(self.resolved_model.as_deref())?;
+        let settings = object([
+            ("model", string(model)),
+            ("reasoning_effort", self.effort.as_deref().map_or(Value::Null, string)),
+            ("developer_instructions", Value::Null),
+        ]);
+        Some(object([
+            ("mode", string(if mode == PermissionMode::Plan { "plan" } else { "default" })),
+            ("settings", settings),
+        ]))
+    }
+
+    fn record_usage(&mut self, params: &Value) -> Option<Event> {
+        self.usage = rpc::context_usage(params);
+        let model = self
+            .turn_model
+            .clone()
+            .or_else(|| self.resolved_model.clone())
+            .or_else(|| self.model.clone());
+        rpc::request_usage(params, model, None).map(|(usage, _)| usage)
+    }
+
+    fn reset_turn_model(&mut self) -> Option<Event> {
+        self.turn_model.take()?;
+        Some(Event::SessionInfo {
+            session_id: self.thread.clone()?,
+            model: self.resolved_model.clone(),
+            cwd: None,
+            permission_mode: None,
+            skills: Vec::new(),
+        })
+    }
+
+    fn report_settings(&mut self, method: &str, params: &Value) -> Option<Event> {
+        let session_id = self.thread.clone()?;
+        let model = if method == "model/rerouted" {
+            self.turn_model = str_field(params, "toModel");
+            self.turn_model.clone()
+        } else {
+            if self.local_settings_pending {
+                return None;
+            }
+            let settings = params.get("threadSettings")?;
+            let model = str_field(settings, "model");
+            if self.resolved_model != model && self.model.as_deref().is_some_and(|m| m != "default")
+            {
+                self.model.clone_from(&model);
+            }
+            self.resolved_model.clone_from(&model);
+            if settings.get("effort").is_some() {
+                let effort = str_field(settings, "effort");
+                if effort != self.effort {
+                    self.effort.clone_from(&effort);
+                    if !self.hal_thread.is_empty() {
+                        host::set_effort(&self.hal_thread, effort.as_deref());
+                    }
+                }
+            }
+            if let Some(mode) = rpc::reported_mode(settings, self.mode) {
+                self.mode = Some(mode);
+            }
+            model
+        };
+        Some(Event::SessionInfo {
+            session_id,
+            cwd: None,
+            model,
+            permission_mode: self.mode,
+            skills: Vec::new(),
+        })
+    }
+
     /// A `thread/start`, `resume` or `fork` is waiting for its answer.
     fn starting_thread(&self) -> bool {
         self.pending.values().any(|p| p == "thread")
@@ -206,6 +325,7 @@ fn interrupted() -> Event {
 
 #[derive(Default)]
 struct Codex {
+    queries: Queries,
     drawer: drawer::DrawerReads,
     sessions: BTreeMap<String, Sess>,
     lines: BTreeMap<String, Lines>,
@@ -348,6 +468,8 @@ impl Codex {
             id.to_owned(),
             Sess {
                 cwd: config.cwd.clone(),
+                hal_thread: config.hal.thread.clone(),
+                local_settings_pending: true,
                 mode: Some(config.permission_mode),
                 model: config.model.clone(),
                 effort: config.effort.clone(),
@@ -369,6 +491,11 @@ impl Codex {
             ]),
         )?;
         Self::write(id, &rpc::notification("initialized"))?;
+        if let Some(dir) = config.hal.skills_dir.as_deref() {
+            self.request(id, "skill-roots", "skills/extraRoots/set", skills::roots(dir))?;
+        } else {
+            self.request(id, "skills", "skills/list", skills::list(&config.cwd))?;
+        }
         let (approval, sandbox) = rpc::policy(config.permission_mode);
         let mut params = BTreeMap::from([
             ("cwd".to_owned(), string(&config.cwd)),
@@ -379,7 +506,7 @@ impl Codex {
             ),
             ("sandbox".to_owned(), string(sandbox)),
         ]);
-        if let Some(model) = &config.model {
+        if let Some(model) = config.model.as_ref().filter(|m| m.as_str() != "default") {
             params.insert("model".into(), string(model));
         }
         let method = match &config.resume {
@@ -417,6 +544,12 @@ impl Codex {
             sess.queued.push(input);
             return Ok(());
         };
+        if sess.pending.values().any(|purpose| matches!(purpose.as_str(), "skills" | "skill-roots"))
+            && sess.turn.is_none()
+        {
+            sess.queued.push(input);
+            return Ok(());
+        }
         match sess.turn.clone() {
             // Starting: join it once it has an id.
             Some(turn) if turn.is_empty() => {
@@ -426,7 +559,7 @@ impl Codex {
             Some(turn) => {
                 let params = object([
                     ("threadId", string(&thread)),
-                    ("input", input.clone()),
+                    ("input", skills::with_mentions(input.clone(), &sess.skill_paths)),
                     ("expectedTurnId", string(&turn)),
                 ]);
                 let n = self.request(id, "steer", "turn/steer", params)?;
@@ -439,7 +572,7 @@ impl Codex {
                 let mode = sess.mode.unwrap_or(PermissionMode::Auto);
                 let mut params = BTreeMap::from([
                     ("threadId".to_owned(), string(&thread)),
-                    ("input".to_owned(), input),
+                    ("input".to_owned(), skills::with_mentions(input, &sess.skill_paths)),
                     ("approvalPolicy".to_owned(), string(rpc::policy(mode).0)),
                     ("approvalsReviewer".to_owned(), string(rpc::approvals_reviewer(mode))),
                     ("sandboxPolicy".to_owned(), rpc::sandbox_policy(mode)),
@@ -450,6 +583,10 @@ impl Codex {
                 if let Some(effort) = &sess.effort {
                     params.insert("effort".into(), string(effort));
                 }
+                if let Some(collaboration) = sess.collaboration_mode(mode) {
+                    params.insert("collaborationMode".into(), collaboration);
+                }
+                sess.local_settings_pending = false;
                 sess.turn = Some(String::new());
                 self.request(id, "turn", "turn/start", Value::Object(params))?;
                 Ok(())
@@ -476,6 +613,10 @@ impl Codex {
 
     fn command(&mut self, id: &str, command: Command) -> Result<(), String> {
         let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
+        if sess.answer_question(id, &command)? {
+            self.save();
+            return Ok(());
+        }
         match command {
             Command::Send { content } => return self.send(id, rpc::input(&content)),
             Command::Interrupt => match sess.stop_plan() {
@@ -496,9 +637,20 @@ impl Codex {
                 StopPlan::Nothing => {}
             },
             // Applied to the next turn.
-            Command::SetModel { model } => sess.model = Some(model),
-            Command::SetEffort { effort } => sess.effort = effort,
-            Command::SetMode { mode } => sess.mode = Some(mode),
+            Command::SetModel { model } => {
+                sess.local_settings_pending = true;
+                sess.model = Some(model);
+            }
+            Command::SetEffort { effort } => {
+                if sess.effort != effort {
+                    sess.local_settings_pending = true;
+                    sess.effort = effort;
+                }
+            }
+            Command::SetMode { mode } => {
+                sess.local_settings_pending = true;
+                sess.mode = Some(mode);
+            }
             Command::ContextUsage => {
                 // Known once a request has been made.
                 if let Some(usage) = sess.usage.clone() {
@@ -649,6 +801,54 @@ impl Codex {
         }
     }
 
+    fn request_failed(
+        &mut self,
+        id: &str,
+        purpose: &str,
+        error: String,
+        error_value: &Value,
+        steered: Option<Value>,
+    ) -> Vec<Event> {
+        let Some(sess) = self.sessions.get_mut(id) else { return Vec::new() };
+        match purpose {
+            "terminals" => {
+                sess.terminal_list_unavailable = error_value.get("code").and_then(Value::as_f64)
+                    == Some(-32601.)
+                    || error.contains("experimentalApi");
+                host::log(&format!("[codex] background terminals: {error}"));
+                if sess.terminal_list_unavailable && sess.turn.is_none() {
+                    sess.terminals.after_turn()
+                } else {
+                    Vec::new()
+                }
+            }
+            // The message didn't join the turn: it starts the next one,
+            // now if the turn has ended, or when it does
+            // (`turn/completed` flushes the queue).
+            "steer" => {
+                if let Some(input) = steered {
+                    sess.queued.push(input);
+                    if sess.turn.is_none() {
+                        self.flush(id);
+                    } else {
+                        host::log(&format!("[codex] steer: {error}; waiting for the turn"));
+                    }
+                }
+                Vec::new()
+            }
+            // Nothing will run: end the turn the thread is waiting on.
+            "thread" | "turn" => {
+                sess.turn = None;
+                sess.interrupt = false;
+                // Without a thread nothing would ever run them.
+                if purpose == "thread" {
+                    sess.queued.clear();
+                }
+                failed_turn(purpose, error)
+            }
+            _ => vec![Event::CommandFailed { command: purpose.to_owned(), error }],
+        }
+    }
     fn response(&mut self, id: &str, rpc_id: &Value, message: &Value) -> Vec<Event> {
         let key = rpc::id_key(rpc_id);
         let Some(sess) = self.sessions.get_mut(id) else {
@@ -662,48 +862,38 @@ impl Codex {
             hal_sdk::utility::finish(&purpose, text);
             return Vec::new();
         }
+        if purpose == "recover-model" {
+            sess.resolved_model = message
+                .get("result")
+                .and_then(|r| r.get("thread"))
+                .and_then(|t| str_field(t, "model"));
+            return Vec::new();
+        }
+        if purpose == "skill-roots" {
+            let cwd = sess.cwd.clone();
+            if let Err(err) = self.request(id, "skills", "skills/list", skills::list(&cwd)) {
+                host::log(&err);
+                self.flush(id);
+            }
+            return Vec::new();
+        }
+        if purpose == "skills" {
+            if let Some(result) = message.get("result") {
+                sess.skill_paths = skills::publish(&sess.cwd, result);
+            }
+            self.flush(id);
+            return Vec::new();
+        }
         let steered = sess.steering.remove(&key);
         if let Some(error) = message.get("error") {
             let error = str_field(error, "message").unwrap_or_else(|| error.to_string());
-            return match purpose.as_str() {
-                "terminals" => {
-                    sess.terminal_list_unavailable =
-                        message.get("error").and_then(|e| e.get("code")).and_then(Value::as_f64)
-                            == Some(-32601.)
-                            || error.contains("experimentalApi");
-                    host::log(&format!("[codex] background terminals: {error}"));
-                    if sess.terminal_list_unavailable && sess.turn.is_none() {
-                        sess.terminals.after_turn()
-                    } else {
-                        Vec::new()
-                    }
-                }
-                // The message didn't join the turn: it starts the next one,
-                // now if the turn has ended, or when it does
-                // (`turn/completed` flushes the queue).
-                "steer" => {
-                    if let Some(input) = steered {
-                        sess.queued.push(input);
-                        if sess.turn.is_none() {
-                            self.flush(id);
-                        } else {
-                            host::log(&format!("[codex] steer: {error}; waiting for the turn"));
-                        }
-                    }
-                    Vec::new()
-                }
-                // Nothing will run: end the turn the thread is waiting on.
-                "thread" | "turn" => {
-                    sess.turn = None;
-                    sess.interrupt = false;
-                    // Without a thread nothing would ever run them.
-                    if purpose == "thread" {
-                        sess.queued.clear();
-                    }
-                    failed_turn(&purpose, error)
-                }
-                _ => vec![Event::CommandFailed { command: purpose, error }],
-            };
+            return self.request_failed(
+                id,
+                &purpose,
+                error,
+                message.get("error").unwrap_or(&Value::Null),
+                steered,
+            );
         }
         let result = message.get("result").cloned().unwrap_or(Value::Null);
         if purpose == "terminals" {
@@ -738,12 +928,13 @@ impl Codex {
                 let thread = result.get("thread");
                 sess.thread = thread.and_then(|t| str_field(t, "id"));
                 let model = str_field(&result, "model");
+                sess.resolved_model.clone_from(&model);
                 let event = sess.thread.clone().map(|session_id| Event::SessionInfo {
                     session_id,
                     cwd: str_field(&result, "cwd").or_else(|| Some(sess.cwd.clone())),
                     model,
                     permission_mode: sess.mode,
-                    skills: Vec::new(),
+                    skills: sess.skill_paths.keys().cloned().collect(),
                 });
                 self.flush(id);
                 event.into_iter().collect()
@@ -774,6 +965,18 @@ impl Codex {
             return Vec::new();
         };
         let ours = format!("a{}", rpc::id_key(&rpc_id));
+        if method == "item/tool/requestUserInput" {
+            if let Some((request, row)) = rpc::question(&ours, params) {
+                sess.questions.insert(ours, (rpc_id, params.clone()));
+                return vec![row, Event::PermissionRequest(request)];
+            }
+            if let Err(err) =
+                Self::write(id, &rpc::error_response(rpc_id, "Unsupported question form"))
+            {
+                host::log(&err);
+            }
+            return Vec::new();
+        }
         let elicitation = method == "mcpServer/elicitation/request";
         let request = if elicitation {
             let last = sess.last_tool.as_ref().and_then(|t| sess.tools.get_key_value(t));
@@ -839,18 +1042,8 @@ impl Codex {
         }
     }
 
-    fn notification(&mut self, id: &str, method: &str, params: &Value) -> Vec<Event> {
-        let Some(sess) = self.sessions.get_mut(id) else {
-            return Vec::new();
-        };
-        if let Some(thread) = params.get("threadId").and_then(Value::as_str)
-            && sess.thread.as_deref().is_some_and(|root| root != thread)
-        {
-            if method == "turn/completed" {
-                self.drawer.finished(thread);
-            }
-            return sess.children.child_notification(thread, method, params);
-        }
+    fn terminal_events(&mut self, id: &str, method: &str, params: &Value) -> Vec<Event> {
+        let Some(sess) = self.sessions.get_mut(id) else { return Vec::new() };
         // Once the parent advances with a command still open, Codex can
         // distinguish a yielded terminal from an ordinary foreground command.
         let inspect = matches!(
@@ -870,6 +1063,51 @@ impl Codex {
         if let Some(thread) = inspect {
             self.list_terminals(id, &thread, None);
         }
+
+        extra
+    }
+
+    fn notification(&mut self, id: &str, method: &str, params: &Value) -> Vec<Event> {
+        let Some(sess) = self.sessions.get_mut(id) else { return Vec::new() };
+        if method == "serverRequest/resolved" {
+            let key = params.get("requestId").map(|r| format!("a{}", rpc::id_key(r)));
+            if let Some(key) = key
+                && (sess.approvals.remove(&key).is_some() || sess.questions.remove(&key).is_some())
+            {
+                return vec![Event::PermissionWithdrawn { request_id: key }];
+            }
+            return Vec::new();
+        }
+        if let Some(thread) = params.get("threadId").and_then(Value::as_str)
+            && sess.thread.as_deref().is_some_and(|root| root != thread)
+        {
+            if method == "turn/completed" {
+                self.drawer.finished(thread);
+            }
+            return sess.children.child_notification(thread, method, params);
+        }
+        if method == "turn/plan/updated" {
+            sess.plan_updates += 1;
+            let key = format!(
+                "{}:plan:{}",
+                str_field(params, "turnId").unwrap_or_default(),
+                sess.plan_updates
+            );
+            return rpc::plan(&key, params);
+        }
+        if matches!(method, "thread/settings/updated" | "model/rerouted") {
+            return sess.report_settings(method, params).into_iter().collect();
+        }
+        if method == "skills/changed" {
+            if !sess.pending.values().any(|p| matches!(p.as_str(), "skills" | "skill-roots")) {
+                let cwd = sess.cwd.clone();
+                if let Err(err) = self.request(id, "skills", "skills/list", skills::list(&cwd)) {
+                    host::log(&err);
+                }
+            }
+            return Vec::new();
+        }
+        let mut extra = self.terminal_events(id, method, params);
         let Some(sess) = self.sessions.get_mut(id) else { return extra };
         if matches!(method, "item/started" | "item/completed")
             && let Some(item) = params.get("item")
@@ -881,6 +1119,7 @@ impl Codex {
         }
         match method {
             "turn/started" => {
+                extra.extend(sess.reset_turn_model());
                 sess.turn = params.get("turn").and_then(|t| str_field(t, "id"));
                 self.interrupt_if_asked(id);
                 self.flush(id);
@@ -893,6 +1132,11 @@ impl Codex {
                 sess.turn = None;
                 sess.interrupt = false;
                 sess.tools.clear();
+                extra.extend(
+                    std::mem::take(&mut sess.questions)
+                        .into_keys()
+                        .map(|request_id| Event::PermissionWithdrawn { request_id }),
+                );
                 if sess.terminal_list_unavailable {
                     extra.extend(sess.terminals.after_turn());
                 }
@@ -909,21 +1153,7 @@ impl Codex {
                     sess.tools.insert(item_id, tool);
                 }
             }
-            "thread/tokenUsage/updated" => {
-                sess.usage = rpc::context_usage(params);
-                if let Some((usage, _)) = rpc::request_usage(params, sess.model.clone(), None) {
-                    extra.push(usage);
-                }
-            }
-            "serverRequest/resolved" => {
-                // Answered by someone else, or withdrawn (an interrupt).
-                let key = params.get("requestId").map(|r| format!("a{}", rpc::id_key(r)));
-                if let Some(key) = key
-                    && sess.approvals.remove(&key).is_some()
-                {
-                    return vec![Event::PermissionWithdrawn { request_id: key }];
-                }
-            }
+            "thread/tokenUsage/updated" => extra.extend(sess.record_usage(params)),
             _ => {}
         }
         extra.extend(rpc::events(method, params));
@@ -962,6 +1192,7 @@ impl Codex {
             self.enable_after_detect = true;
             self.detect();
         } else {
+            self.queries.cancel_all();
             self.enabled = false;
             host::kv_set(ENABLED_KEY, None);
             self.stop_probe();
@@ -993,6 +1224,9 @@ impl Codex {
         if std::mem::take(&mut self.enable_after_detect) {
             if code == Some(0) {
                 self.enabled = true;
+                if let Err(err) = self.queries.start(Query::Account) {
+                    host::log(&err);
+                }
                 host::kv_set(ENABLED_KEY, Some("on"));
                 return self.look();
             }
@@ -1199,6 +1433,7 @@ impl Plugin for Codex {
         manifest(ID, "Codex")
             .description("Runs threads on OpenAI's Codex")
             .capability("agent-provider")
+            .capability(hal_sdk::import::CAPABILITY)
             .capability("read-files")
             .capability("process")
             // Its section is a tab in Settings › Providers (see `init`).
@@ -1224,6 +1459,7 @@ impl Plugin for Codex {
         // hears about its own processes whatever it lists.
         interests::subscribe(&[interests::Interest::all(interests::Topic::Views)]);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
+        Queries::recover_imports();
         host::extend(&[settings_subsection(
             SETTINGS_PROVIDERS,
             SETTINGS,
@@ -1241,7 +1477,7 @@ impl Plugin for Codex {
         }
         // What happened while no instance was running (a crash, a reload).
         for info in process::list() {
-            if drawer::owns(&info.id) {
+            if drawer::owns(&info.id) || Queries::owns(&info.id) {
                 process::kill(&info.id);
                 process::forget(&info.id);
                 continue;
@@ -1254,6 +1490,34 @@ impl Plugin for Codex {
                     process::forget(&info.id);
                 }
                 continue;
+            }
+            if info.running
+                && self.sessions.get(&info.id).is_some_and(|s| {
+                    s.thread.is_some()
+                        && s.resolved_model.is_none()
+                        && !s.pending.values().any(|p| p == "recover-model")
+                })
+            {
+                let thread = self.sessions[&info.id].thread.clone().unwrap_or_default();
+                let dir = format!("{}/agent-skills", host::app_info().data_dir);
+                if let Err(err) = self
+                    .request(
+                        &info.id,
+                        "recover-model",
+                        "thread/read",
+                        object([("threadId", string(&thread))]),
+                    )
+                    .and_then(|_| {
+                        self.request(
+                            &info.id,
+                            "skill-roots",
+                            "skills/extraRoots/set",
+                            skills::roots(&dir),
+                        )
+                    })
+                {
+                    host::log(&err);
+                }
             }
             self.read(&info.id);
             if !info.running {
@@ -1268,6 +1532,11 @@ impl Plugin for Codex {
             SETTINGS => {
                 if self.settings_view != Some(view.id) {
                     self.settings_view = Some(view.id);
+                    if self.enabled
+                        && let Err(err) = self.queries.start(Query::Account)
+                    {
+                        host::log(&err);
+                    }
                     if self.enabled && matches!(self.status, Status::Ready(_)) && self.quota_stale()
                     {
                         self.fetch_quota();
@@ -1281,6 +1550,9 @@ impl Plugin for Codex {
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         match event {
+            UiEvent::Timer(id) if Queries::owns(&id) => {
+                self.queries.finish(&id, Err("The Codex query timed out.".into()))
+            }
             // A refusal (the last provider on) shows in Settings.
             UiEvent::Command(c) if c == TOGGLE => drop(self.set_enabled(!self.enabled)),
             UiEvent::Action(a) => match a.as_str() {
@@ -1292,8 +1564,30 @@ impl Plugin for Codex {
                 }
                 "enabled:on" => drop(self.set_enabled(true)),
                 "enabled:off" => drop(self.set_enabled(false)),
+                "login" | "device-login"
+                    if self.enabled
+                        && self.queries.login
+                        && !host::refuse_hal_input("open a Codex login terminal") =>
+                {
+                    let mut args = vec![
+                        "Codex login".into(),
+                        "/usr/bin/env".into(),
+                        "codex".into(),
+                        "login".into(),
+                    ];
+                    if a == "device-login" {
+                        args.push("--device-auth".into());
+                    }
+                    host::close_modal();
+                    host::call_plugin("hal.terminal", "run", &args);
+                }
                 "look-again" => self.look(),
-                "refresh-quota" if self.enabled => self.fetch_quota(),
+                "refresh-quota" if self.enabled => {
+                    if let Err(err) = self.queries.start(Query::Account) {
+                        host::log(&err);
+                    }
+                    self.fetch_quota();
+                }
                 _ => {}
             },
             _ => {}
@@ -1304,6 +1598,12 @@ impl Plugin for Codex {
         match event {
             HostEvent::WorkerMessage((name, msg)) if name == "recorded-usage" => {
                 self.drawer.recorded(&msg)
+            }
+            HostEvent::ProcessOutput((id, _)) if Queries::owns(&id) => self.queries.output(&id),
+            HostEvent::ProcessExited((id, _)) if Queries::owns(&id) => {
+                self.queries.output(&id);
+                self.queries.finish(&id, Err("Codex exited before answering.".into()));
+                process::forget(&id);
             }
             HostEvent::ViewsChanged => self.drawer.forget_closed(),
             HostEvent::ProcessOutput((id, _)) if drawer::owns(&id) => self.drawer.output(&id),
@@ -1330,6 +1630,27 @@ impl Plugin for Codex {
         args: Vec<String>,
         _caller: &Caller,
     ) -> Result<String, String> {
+        if let Some(request) = hal_sdk::import::Request::parse(method, &args) {
+            match request? {
+                hal_sdk::import::Request::List if !self.enabled => {
+                    hal_sdk::import::offer(&[], true)?
+                }
+                hal_sdk::import::Request::List => self.queries.start(Query::List(Vec::new()))?,
+                hal_sdk::import::Request::Load { id } if self.enabled => {
+                    self.queries.start(Query::Load(id, Default::default()))?
+                }
+                hal_sdk::import::Request::Load { .. } => return Err("Codex is off.".into()),
+            }
+            return Ok(String::new());
+        }
+        if method == "provider.probe-project" {
+            if self.enabled
+                && let Some(cwd) = args.first()
+            {
+                self.queries.start(Query::Skills(cwd.clone()))?;
+            }
+            return Ok(String::new());
+        }
         if method == hal_sdk::subagent::CANCEL {
             if let [token] = args.as_slice() {
                 self.drawer.cancel(token);
@@ -1429,8 +1750,22 @@ impl Codex {
                 d.child(text(why).text_xs().text_color("warning"))
             })
             .when(self.enabled, |d| d.child(div().h(6.)).child(self.status_row()))
-            .when(self.enabled && matches!(self.status, Status::Ready(_)), |d| {
-                d.child(div().h(6.)).child(self.quota_section(hl == Some("usage")))
+            .when(self.enabled, |d| {
+                d.when_some(self.queries.account.clone(), |d, account| {
+                    d.child(note(&format!("Signed in with {account}")))
+                })
+                .when(self.queries.login, |d| {
+                    d.child(
+                        div()
+                            .flex_row()
+                            .gap(6.)
+                            .child(button("Log in to Codex").on_click("login"))
+                            .child(button("Use a device code").on_click("device-login")),
+                    )
+                })
+                .when(matches!(self.status, Status::Ready(_)), |d| {
+                    d.child(div().h(6.)).child(self.quota_section(hl == Some("usage")))
+                })
             })
             // Which models the picker lists: the composer's panel, which
             // keeps that choice for every provider.
@@ -1597,6 +1932,64 @@ export_plugin!(Codex, worker: recorded::Recorded);
 mod tests {
     use super::*;
 
+    #[test]
+    fn plan_uses_resolved_model_and_native_mode_instructions() {
+        let sess = Sess {
+            model: Some("default".into()),
+            resolved_model: Some("codex".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        let mode = sess.collaboration_mode(PermissionMode::Plan).unwrap();
+        assert_eq!(mode,Value::parse(r#"{"mode":"plan","settings":{"model":"codex","reasoning_effort":"high","developer_instructions":null}}"#).unwrap());
+        assert_eq!(
+            str_field(&sess.collaboration_mode(PermissionMode::Auto).unwrap(), "mode").as_deref(),
+            Some("default")
+        );
+    }
+
+    #[test]
+    fn questions_wait_for_answers_even_with_full_access_and_survive_reload() {
+        use hal_sdk::json::Persist;
+        let mut plugin = Codex::default();
+        plugin.sessions.insert(
+            "s".into(),
+            Sess { mode: Some(PermissionMode::FullAccess), ..Default::default() },
+        );
+        let params =
+            Value::parse(r#"{"itemId":"item","questions":[{"id":"color","question":"Color?"}]}"#)
+                .unwrap();
+        let events =
+            plugin.server_request("s", Value::Number(3.), "item/tool/requestUserInput", &params);
+        assert!(matches!(
+            events.as_slice(),
+            [Event::Assistant { .. }, Event::PermissionRequest(_)]
+        ));
+        let saved = plugin.sessions["s"].to_json();
+        plugin.sessions.insert("s".into(), Sess::from_json(&saved).unwrap());
+        let resolved = plugin.notification(
+            "s",
+            "serverRequest/resolved",
+            &object([("requestId", Value::Number(3.))]),
+        );
+        assert!(
+            matches!(resolved.as_slice(),[Event::PermissionWithdrawn{request_id}] if request_id=="a3")
+        );
+        assert!(plugin.sessions["s"].questions.is_empty());
+    }
+    #[test]
+    fn rerouting_preserves_the_model_for_the_next_turn() {
+        let mut sess = Sess {
+            thread: Some("t".into()),
+            resolved_model: Some("chosen".into()),
+            ..Default::default()
+        };
+        let event = sess
+            .report_settings("model/rerouted", &object([("toModel", string("other"))]))
+            .unwrap();
+        assert!(matches!(event,Event::SessionInfo{model:Some(m),..} if m=="other"));
+        assert_eq!(sess.resolved_model.as_deref(), Some("chosen"));
+    }
     #[test]
     fn a_native_sample_returns_text_only() {
         let reply = |text| object([("result", object([("text", text)]))]);

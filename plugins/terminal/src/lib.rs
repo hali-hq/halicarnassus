@@ -100,6 +100,21 @@ struct Terminal {
 }
 persist!(Terminal { tabs, active, pane_active, next, closing, pending });
 
+fn codex_login_args(args: &[String]) -> bool {
+    let Some((title, command)) = args.split_first() else { return false };
+    title == "Codex login"
+        && match command {
+            [env, codex, login] => env == "/usr/bin/env" && codex == "codex" && login == "login",
+            [env, codex, login, device] => {
+                env == "/usr/bin/env"
+                    && codex == "codex"
+                    && login == "login"
+                    && device == "--device-auth"
+            }
+            _ => false,
+        }
+}
+
 impl Plugin for Terminal {
     fn manifest(&self) -> Manifest {
         let mut manifest = manifest(ID, "Terminal")
@@ -206,7 +221,8 @@ impl Plugin for Terminal {
         // Only built-in login flows may launch a specific command; threads and
         // `hal`-driven UI actions cannot bypass Bash permission rules via Terminal.
         if caller.thread.is_some()
-            || caller.plugin.as_deref() != Some("hal.antigravity")
+            || !(caller.plugin.as_deref() == Some("hal.antigravity")
+                || (caller.plugin.as_deref() == Some("hal.codex") && codex_login_args(&args)))
             || host::refuse_hal_input("run a command in a terminal")
         {
             return Err("Only interactive provider sign-in may run commands in Terminal.".into());
@@ -1058,3 +1074,18 @@ fn exit_status(code: Option<i32>) -> EntryStatus {
 }
 
 export_plugin!(Terminal);
+
+#[cfg(test)]
+mod login_tests {
+    use super::codex_login_args;
+    #[test]
+    fn codex_may_launch_only_the_login_commands() {
+        let mut args =
+            ["Codex login", "/usr/bin/env", "codex", "login"].map(str::to_string).to_vec();
+        assert!(codex_login_args(&args));
+        args.push("--device-auth".into());
+        assert!(codex_login_args(&args));
+        args[2] = "sh".into();
+        assert!(!codex_login_args(&args));
+    }
+}

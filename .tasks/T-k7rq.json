@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795795324,
+      "by": "Paulius Imbrasas",
+      "text": "Implemented the Codex CLI importer in plugins/codex using thread/list, thread/read, and paginated turns. Imported conversations fork on the first message. The other importer items remain open.",
+      "thread": "Expanding Codex Integration"
+    }
+  ],
   "created": 1795455594,
   "description": "Importing conversations (docs/design/importers.md) covers Claude Code, Claude Desktop's Code tab and T3 Code's Claude threads. Still to do:\n\n- **Codex:** an importer for `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` that names `hal.codex` as the provider, so the thread resumes on Codex. T3 threads run on Codex would use it too.\n- **Claude Desktop chats** (claude.ai, not the Code tab): not on disk; read the data export ZIP (`conversations.json`) as transcripts without a session.\n- **Subagents:** nest `<session>/subagents/*.jsonl` under their Agent tool call (`import::Step`).\n- **Images** in messages come in as `[image]`; carry them as attachments.",
   "id": "T-k7rq",
@@ -10,5 +17,5 @@
   "size": "m",
   "status": "backlog",
   "title": "More importers: Codex, Claude Desktop chats, subagents, images",
-  "updated": 1795455594
+  "updated": 1795795324
 }

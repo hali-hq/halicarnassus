@@ -21,7 +21,7 @@ pub fn str_field(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
-fn u64_field(value: &Value, key: &str) -> Option<u64> {
+pub(crate) fn u64_field(value: &Value, key: &str) -> Option<u64> {
     value.get(key).and_then(Value::as_f64).filter(|n| *n >= 0.).map(|n| n as u64)
 }
 
@@ -155,14 +155,34 @@ pub fn models(result: &Value) -> Vec<Model> {
 pub fn tool(item: &Value) -> Option<(String, Value)> {
     Some(match item.get("type")?.as_str()? {
         "commandExecution" => {
-            // `commandActions` has the command as written, not wrapped in a shell.
-            let command = item
-                .get("commandActions")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(|a| str_field(a, "command"))
-                .or_else(|| str_field(item, "command"))?;
-            ("Bash".to_owned(), object([("command", string(&command))]))
+            let actions = item.get("commandActions").and_then(Value::as_array);
+            if let Some([action]) = actions.map(Vec::as_slice) {
+                let native = match action.get("type").and_then(Value::as_str) {
+                    Some("read") => str_field(action, "path")
+                        .map(|p| ("Read", object([("file_path", string(&p))]))),
+                    Some("listFiles") => Some((
+                        "LS",
+                        object([(
+                            "path",
+                            string(&str_field(action, "path").unwrap_or_else(|| ".".into())),
+                        )]),
+                    )),
+                    Some("search") => str_field(action, "query").map(|q| {
+                        (
+                            "Grep",
+                            object([
+                                ("pattern", string(&q)),
+                                ("path", string(&str_field(action, "path").unwrap_or_default())),
+                            ]),
+                        )
+                    }),
+                    _ => None,
+                };
+                if let Some((name, input)) = native {
+                    return Some((name.into(), input));
+                }
+            }
+            ("Bash".into(), object([("command", string(&shell_command(item)?))]))
         }
         "fileChange" => {
             let changes =
@@ -204,7 +224,7 @@ pub fn tool(item: &Value) -> Option<(String, Value)> {
 }
 
 /// How a finished tool call came out.
-fn tool_result(item: &Value) -> Option<ToolResult> {
+pub(crate) fn tool_result(item: &Value) -> Option<ToolResult> {
     let id = str_field(item, "id")?;
     let status = str_field(item, "status").unwrap_or_default();
     let failed = matches!(status.as_str(), "failed" | "declined");
@@ -251,6 +271,147 @@ fn tool_result(item: &Value) -> Option<ToolResult> {
     Some(ToolResult { tool_use_id: id, content, is_error })
 }
 
+pub fn reported_mode(settings: &Value, current: Option<PermissionMode>) -> Option<PermissionMode> {
+    if settings.get("collaborationMode").and_then(|v| v.get("mode")).and_then(Value::as_str)
+        == Some("plan")
+    {
+        return Some(PermissionMode::Plan);
+    }
+    let sandbox = settings.get("sandboxPolicy")?.get("type")?.as_str()?;
+    let policy = settings.get("approvalPolicy")?.as_str()?;
+    match (sandbox, policy) {
+        ("readOnly", _) => Some(PermissionMode::Plan),
+        ("dangerFullAccess", "never") => Some(PermissionMode::FullAccess),
+        ("workspaceWrite", "untrusted") => Some(PermissionMode::Ask),
+        ("workspaceWrite", "on-request") => {
+            match settings.get("approvalsReviewer").and_then(Value::as_str) {
+                Some("auto_review") => Some(PermissionMode::Auto),
+                Some("user") => Some(PermissionMode::AcceptEdits),
+                _ => current,
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn plan(id: &str, params: &Value) -> Vec<Event> {
+    let Some(steps) = params.get("plan").and_then(Value::as_array) else { return Vec::new() };
+    let todos = steps
+        .iter()
+        .filter_map(|s| {
+            let step = str_field(s, "step")?;
+            let status = match s.get("status")?.as_str()? {
+                "inProgress" => "in_progress",
+                "completed" => "completed",
+                _ => "pending",
+            };
+            Some(object([
+                ("content", string(&step)),
+                ("activeForm", string(&step)),
+                ("status", string(status)),
+            ]))
+        })
+        .collect();
+    vec![
+        Event::Assistant {
+            message_id: id.into(),
+            parent_tool_use_id: None,
+            cache: None,
+            blocks: vec![ContentBlock::ToolUse {
+                id: id.into(),
+                name: "TodoWrite".into(),
+                input: object([("todos", Value::Array(todos))]),
+            }],
+        },
+        Event::ToolResults {
+            parent_tool_use_id: None,
+            results: vec![ToolResult {
+                tool_use_id: id.into(),
+                content: "Updated the plan.".into(),
+                is_error: false,
+            }],
+        },
+    ]
+}
+
+fn shell_command(item: &Value) -> Option<String> {
+    if let Some([action]) = item.get("commandActions").and_then(Value::as_array).map(Vec::as_slice)
+        && let Some(command) = str_field(action, "command")
+    {
+        return Some(command);
+    }
+    str_field(item, "command")
+}
+
+pub fn question(id: &str, params: &Value) -> Option<(PermissionRequest, Event)> {
+    let item = str_field(params, "itemId")?;
+    let questions = params.get("questions")?.as_array()?;
+    // Answers are stored in the transcript and keyed by question text.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut form = Vec::new();
+    for q in questions {
+        let text = q.get("question")?.as_str()?;
+        if q.get("isSecret") == Some(&Value::Bool(true)) || !seen.insert(text) {
+            return None;
+        }
+        q.get("id")?.as_str()?;
+        form.push(object([
+            ("question", string(text)),
+            ("header", string(&str_field(q, "header").unwrap_or_default())),
+            ("multiSelect", Value::Bool(false)),
+            (
+                "options",
+                Value::Array(
+                    q.get("options").and_then(Value::as_array).cloned().unwrap_or_default(),
+                ),
+            ),
+        ]));
+    }
+    if form.is_empty() {
+        return None;
+    }
+    let input = object([("questions", Value::Array(form))]);
+    let name = "AskUserQuestion".to_owned();
+    let row = Event::Assistant {
+        message_id: item.clone(),
+        parent_tool_use_id: None,
+        blocks: vec![ContentBlock::ToolUse {
+            id: item.clone(),
+            name: name.clone(),
+            input: input.clone(),
+        }],
+        cache: None,
+    };
+    Some((
+        PermissionRequest {
+            request_id: id.into(),
+            tool_name: name,
+            input,
+            description: None,
+            tool_use_id: Some(item),
+            suggestions: Vec::new(),
+        },
+        row,
+    ))
+}
+
+pub fn question_answer(params: &Value, input: Option<&Value>) -> Value {
+    let answers = input.and_then(|v| v.get("answers"));
+    let mut mapped = BTreeMap::new();
+    for question in params.get("questions").and_then(Value::as_array).into_iter().flatten() {
+        if let Some(id) = str_field(question, "id")
+            && let Some(answer) = question
+                .get("question")
+                .and_then(Value::as_str)
+                .and_then(|q| answers?.get(q))
+                .and_then(Value::as_str)
+        {
+            mapped.insert(id, object([("answers", Value::Array(vec![string(answer)]))]));
+        }
+    }
+    object([("answers", Value::Object(mapped))])
+}
+
 /// A notification about the session's thread, as events.
 pub fn events(method: &str, params: &Value) -> Vec<Event> {
     let item = params.get("item");
@@ -258,7 +419,7 @@ pub fn events(method: &str, params: &Value) -> Vec<Event> {
     let item_id = item.and_then(|i| str_field(i, "id")).unwrap_or_default();
     match method {
         "item/started" => match item_type {
-            "agentMessage" | "reasoning" => {
+            "agentMessage" | "plan" | "reasoning" => {
                 let kind =
                     if item_type == "reasoning" { BlockKind::Thinking } else { BlockKind::Text };
                 vec![
@@ -276,14 +437,14 @@ pub fn events(method: &str, params: &Value) -> Vec<Event> {
                 None => Vec::new(),
             },
         },
-        "item/agentMessage/delta" => delta(params, Delta::Text),
+        "item/agentMessage/delta" | "item/plan/delta" => delta(params, Delta::Text),
         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
             delta(params, Delta::Thinking)
         }
         "item/completed" => {
             let Some(item) = item else { return Vec::new() };
             let block = match item_type {
-                "agentMessage" => {
+                "agentMessage" | "plan" => {
                     Some(ContentBlock::Text { text: str_field(item, "text").unwrap_or_default() })
                 }
                 "reasoning" => {
@@ -432,12 +593,7 @@ pub fn permission_request(
     let item = str_field(params, "itemId")?;
     let (tool_name, input) = match method {
         "item/commandExecution/requestApproval" => {
-            let command = params
-                .get("commandActions")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(|a| str_field(a, "command"))
-                .or_else(|| str_field(params, "command"))?;
+            let command = shell_command(params)?;
             ("Bash".to_owned(), object([("command", string(&command))]))
         }
         "item/fileChange/requestApproval" => tools.get(&item).cloned().unwrap_or_else(|| {
@@ -516,6 +672,54 @@ mod tests {
 
     fn parse(text: &str) -> Value {
         Value::parse(text).unwrap()
+    }
+
+    #[test]
+    fn questions_map_free_text_and_options_back_to_ids() {
+        let params = parse(
+            r#"{"itemId":"i","questions":[{"id":"one","question":"Which?","header":"Pick","options":[{"label":"Blue","description":"Sky"}]},{"id":"two","question":"Why?","options":null}]}"#,
+        );
+        let (request, _) = question("a1", &params).unwrap();
+        assert_eq!(request.tool_name, "AskUserQuestion");
+        let input = parse(r#"{"answers":{"Why?":"I like it","Which?":"Blue"}}"#);
+        assert_eq!(
+            question_answer(&params, Some(&input)),
+            parse(r#"{"answers":{"one":{"answers":["Blue"]},"two":{"answers":["I like it"]}}}"#)
+        );
+        assert_eq!(question_answer(&params, None), parse(r#"{"answers":{}}"#));
+        assert!(question("a2",&parse(r#"{"itemId":"i","questions":[{"id":"one","question":"Token?","isSecret":true}]}"#)).is_none());
+    }
+
+    #[test]
+    fn compound_commands_keep_the_full_shell_operation() {
+        let entry = parse(
+            r#"{"type":"commandExecution","command":"cat f && ls","commandActions":[{"type":"read","path":"f","command":"cat f"},{"type":"listFiles","command":"ls"}]}"#,
+        );
+        assert_eq!(
+            tool(&entry),
+            Some(("Bash".into(), object([("command", string("cat f && ls"))])))
+        );
+        for (action, name, key, value) in [
+            (r#"{"type":"read","path":"f"}"#, "Read", "file_path", "f"),
+            (r#"{"type":"search","query":"term"}"#, "Grep", "pattern", "term"),
+            (r#"{"type":"listFiles","path":"src"}"#, "LS", "path", "src"),
+        ] {
+            let entry = object([
+                ("type", string("commandExecution")),
+                ("commandActions", Value::Array(vec![parse(action)])),
+            ]);
+            let (tool, input) = tool(&entry).unwrap();
+            assert_eq!(tool, name);
+            assert_eq!(str_field(&input, key).as_deref(), Some(value));
+        }
+    }
+
+    #[test]
+    fn plan_updates_end_the_native_checklist_row() {
+        let events = plan("p", &parse(r#"{"plan":[{"step":"Read","status":"inProgress"}]}"#));
+        assert!(
+            matches!(events.as_slice(),[Event::Assistant{blocks,..},Event::ToolResults{results,..}] if matches!(&blocks[0],ContentBlock::ToolUse{name,input,..} if name=="TodoWrite" && input.get("todos").unwrap().as_array().unwrap()[0].get("status")==Some(&string("in_progress"))) && results[0].tool_use_id=="p")
+        );
     }
 
     /// As Codex 0.171 wrote them for `echo hi > x.txt`.
