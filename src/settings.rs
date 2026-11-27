@@ -132,7 +132,7 @@ pub struct Settings {
     pub projects: BTreeMap<PathBuf, ProjectSettings>,
 }
 
-/// The app's icons: the same rendered temple three ways.
+/// The app's icons: the same rendered temple in several settings and styles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AppIcon {
@@ -142,6 +142,8 @@ pub enum AppIcon {
     PaleBlue,
     /// Its edges as white lines on blueprint blue.
     Blueprint,
+    /// Perched on a craggy limestone promontory under a golden-hour sky.
+    GoldenHour,
 }
 
 /// Which releases a release build follows.

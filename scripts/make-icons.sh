@@ -7,7 +7,10 @@
 #   assets/icon-pale-blue.png                 Halicarnassium's (built from source)
 #   assets/icon-blueprint.png                 the original's edges as a blueprint
 #                                             (scripts/blueprint-icon.swift)
+#   assets/AppIcon-golden-hour.icns,          golden-hour craggy promontory
+#   assets/icon-golden-hour.png               (scripts/render-icon-promontory.swift, Metal GPU)
 # `--blueprint-only` skips the renders and makes the blueprint from AppIcon.icns.
+# `--promontory-only` renders only the Metal GPU promontory variants.
 set -eu
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
@@ -25,6 +28,15 @@ icns() {
   iconutil -c icns "$iconset" -o "assets/$2.icns"
 }
 
+if [ "${1:-}" = --promontory-only ]; then
+  swiftc -O scripts/render-icon-promontory.swift -o "$tmp/render-icon-promontory"
+  "$tmp/render-icon-promontory" "$tmp/golden-hour.png" 2048 1024
+  icns "$tmp/golden-hour.png" AppIcon-golden-hour
+  cp "$tmp/AppIcon-golden-hour.iconset/icon_512x512.png" assets/icon-golden-hour.png
+  echo "wrote the promontory icons in assets/"
+  exit 0
+fi
+
 if [ "${1:-}" = --blueprint-only ]; then
   iconutil -c iconset assets/AppIcon.icns -o "$tmp/current.iconset"
   cp "$tmp/current.iconset/icon_512x512@2x.png" "$tmp/master.png"
@@ -36,6 +48,10 @@ else
   LIGHT=pale-blue "$tmp/render-icon" "$tmp/pale-blue.png" 1024 2048
   icns "$tmp/pale-blue.png" AppIcon-pale-blue
   cp "$tmp/AppIcon-pale-blue.iconset/icon_512x512.png" assets/icon-pale-blue.png
+  swiftc -O scripts/render-icon-promontory.swift -o "$tmp/render-icon-promontory"
+  "$tmp/render-icon-promontory" "$tmp/golden-hour.png" 2048 1024
+  icns "$tmp/golden-hour.png" AppIcon-golden-hour
+  cp "$tmp/AppIcon-golden-hour.iconset/icon_512x512.png" assets/icon-golden-hour.png
 fi
 
 swiftc -O scripts/blueprint-icon.swift -o "$tmp/blueprint-icon"

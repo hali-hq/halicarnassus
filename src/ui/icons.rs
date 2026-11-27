@@ -12,7 +12,8 @@ use gpui::{AssetSource, Image, ImageFormat, SharedString, Svg, prelude::*, svg};
 pub const APP_ICON: &str = "halicarnassus";
 
 impl AppIcon {
-    pub const ALL: [AppIcon; 3] = [AppIcon::Original, AppIcon::PaleBlue, AppIcon::Blueprint];
+    pub const ALL: [AppIcon; 4] =
+        [AppIcon::Original, AppIcon::PaleBlue, AppIcon::Blueprint, AppIcon::GoldenHour];
 
     /// Its name in the contract (`app-icon`) and in icon names.
     pub fn name(self) -> &'static str {
@@ -20,6 +21,7 @@ impl AppIcon {
             AppIcon::Original => "original",
             AppIcon::PaleBlue => "pale-blue",
             AppIcon::Blueprint => "blueprint",
+            AppIcon::GoldenHour => "golden-hour",
         }
     }
 
@@ -33,6 +35,7 @@ impl AppIcon {
             AppIcon::Original => include_bytes!("../../assets/icon.png"),
             AppIcon::PaleBlue => include_bytes!("../../assets/icon-pale-blue.png"),
             AppIcon::Blueprint => include_bytes!("../../assets/icon-blueprint.png"),
+            AppIcon::GoldenHour => include_bytes!("../../assets/icon-golden-hour.png"),
         }
     }
 
@@ -504,5 +507,21 @@ impl AssetSource for Assets {
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         Ok(Icon::ALL.iter().map(|i| i.path()).filter(|p| p.starts_with(path)).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_icons_parse_and_decode() {
+        for icon in AppIcon::ALL {
+            assert_eq!(AppIcon::parse(icon.name()), Some(icon));
+            assert_eq!(AppIcon::from_icon_name(&format!("{APP_ICON}-{}", icon.name())), Some(icon));
+            let img = image::load_from_memory_with_format(icon.png(), image::ImageFormat::Png)
+                .expect("valid PNG");
+            assert_eq!((img.width(), img.height()), (512, 512));
+        }
     }
 }

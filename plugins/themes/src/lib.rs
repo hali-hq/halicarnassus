@@ -108,8 +108,12 @@ impl Slot {
 }
 
 /// The app icons (the host's `app-icon` names) and what the picker calls them.
-const APP_ICONS: [(&str, &str); 3] =
-    [("original", "Original"), ("pale-blue", "Pale blue"), ("blueprint", "Blueprint")];
+const APP_ICONS: [(&str, &str); 4] = [
+    ("original", "Original"),
+    ("pale-blue", "Pale blue"),
+    ("blueprint", "Blueprint"),
+    ("golden-hour", "Golden hour"),
+];
 
 // The former segmented controls stored indexes. These stops also keep the
 // palette's "more"/"less" commands useful for larger adjustments.
@@ -540,7 +544,7 @@ impl Themes {
     /// The app icon picker: each icon as a tile, the one in use marked.
     fn app_icons() -> El {
         let current = host::app_icon();
-        div().flex_row().gap(8.).children(APP_ICONS.iter().map(|(name, label)| {
+        div().flex_row().flex_wrap().gap(8.).children(APP_ICONS.iter().map(|(name, label)| {
             let on = current == *name;
             div()
                 .flex_col()
@@ -694,7 +698,11 @@ impl Plugin for Themes {
                 "font typeface interface code terminal monospace inter geist jetbrains plex sf \
                  text size code size bigger smaller larger zoom accessibility",
             )
-            .setting("app-icon", "App icon", "icon dock logo blueprint blue original")
+            .setting(
+                "app-icon",
+                "App icon",
+                "icon dock logo blueprint blue original golden hour sunset sky mountain rock",
+            )
             .command("settings", "Appearance…", None);
         for theme in THEMES {
             m = m.command(theme.id, &format!("Theme: {}", theme.name), None);
