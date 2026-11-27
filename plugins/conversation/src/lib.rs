@@ -2556,7 +2556,7 @@ fn greeting(thread: Option<&ThreadInfo>) -> El {
                 .hover(|s| s.bg("surface-hover"))
                 .tooltip("Start this thread in another project")
                 .on_click(format!("project-menu:{}", t.id))
-                .child(project_name(&t.cwd))
+                .child(thread_project_name(&t.id, &t.cwd))
                 .child(icon("chevron-down").size(12.).text_color("text-faint")),
         ),
         None => div().child("Open a folder to start a thread"),
@@ -3061,10 +3061,7 @@ const SUMMARIES_BELOW: f32 = 220.;
 fn place_line(thread: &str, width: f32) -> El {
     let Some(info) = host::thread(thread) else { return div() };
     // The project it's in: a worktree's thread is in its main checkout's.
-    let project = host::projects()
-        .into_iter()
-        .find(|p| p.threads.contains(&info.id))
-        .map_or_else(|| project_name(&info.cwd), |p| p.name);
+    let project = thread_project_name(&info.id, &info.cwd);
     let loc = host::thread_location(&info.id);
     let branch = loc.as_ref().and_then(|l| l.branch.clone().or_else(|| l.commit.clone()));
     let worktree = loc.as_ref().is_some_and(|l| l.worktree);
@@ -3118,6 +3115,13 @@ fn place_line(thread: &str, width: f32) -> El {
 /// monitors, subagents).
 fn in_background(thread: &str) -> bool {
     host::thread_tasks(thread).iter().any(|t| t.background && t.status == "running")
+}
+
+fn thread_project_name(thread_id: &str, cwd: &str) -> String {
+    host::projects()
+        .into_iter()
+        .find(|p| p.threads.iter().any(|t| t == thread_id))
+        .map_or_else(|| project_name(cwd), |p| p.name)
 }
 
 fn project_name(cwd: &str) -> String {

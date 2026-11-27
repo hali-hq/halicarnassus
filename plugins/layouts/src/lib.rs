@@ -491,6 +491,8 @@ impl Plugin for Layouts {
             Interest::all(Topic::Keybindings),
             // The picker's files matching what's typed (`search_files`).
             Interest::all(Topic::Files),
+            // Project custom initials on project-tagged workspace tabs.
+            Interest::all(Topic::Settings),
         ]);
         // Tabs and workspaces reorder along their strips: a line shows where.
         host::list_drops(&[

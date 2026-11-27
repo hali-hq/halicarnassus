@@ -575,7 +575,7 @@ fn list_archived(query: &str, cx: &mut App) -> Reply {
             words.iter().all(|w| haystack.contains(w.as_str()))
         })
         .map(|a| {
-            let project = app_state::project_name(&a.project);
+            let project = app_state::display_project_name(&a.project);
             format!(
                 "{}  archived  {:>4}  {:<20}  {}",
                 short(&a.id),

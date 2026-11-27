@@ -94,9 +94,9 @@ enum Carried {
 
 /// A row of the tab menu, below its name field.
 enum MenuRow {
-    /// A project to tag it with (none: "No project"): its folder, name and
-    /// icon image.
-    Project(Option<String>, String, Option<String>),
+    /// A project to tag it with (none: "No project"): its folder, name,
+    /// effective icon image, and optional custom initials.
+    Project(Option<String>, String, Option<String>, Option<String>),
     Close,
 }
 
@@ -634,10 +634,16 @@ impl Workspaces {
     }
 
     fn menu_rows(&self) -> Vec<MenuRow> {
-        let mut rows = vec![MenuRow::Project(None, "No project".into(), None)];
-        rows.extend(
-            host::projects().into_iter().map(|p| MenuRow::Project(Some(p.path), p.name, p.icon)),
-        );
+        let prefs = host::all_project_settings();
+        let mut rows = vec![MenuRow::Project(None, "No project".into(), None, None)];
+        rows.extend(host::projects().into_iter().map(|p| {
+            let initials = prefs
+                .iter()
+                .find(|(path, _)| path == &p.path)
+                .and_then(|(_, s)| s.initials.clone());
+            let image = project_icon_image(&p, initials.as_deref()).map(str::to_owned);
+            MenuRow::Project(Some(p.path), p.name, image, initials)
+        }));
         if self.has_tabs() {
             rows.push(MenuRow::Close);
         }
@@ -891,9 +897,10 @@ impl Workspaces {
     pub fn render_bar(&self) -> El {
         let catalog = host::catalog();
         let projects = host::projects();
+        let prefs = host::all_project_settings();
         let mut tabs = div().flex_row().items_center().gap(2.).min_w_0().overflow_hidden();
         for ix in 0..self.list.len() {
-            tabs = tabs.child(self.tab(ix, &catalog, &projects));
+            tabs = tabs.child(self.tab(ix, &catalog, &projects, &prefs));
         }
         div()
             .h(TITLEBAR_H)
@@ -927,7 +934,13 @@ impl Workspaces {
 
     /// Workspace `ix`'s tab: click to go there, right-click for its menu,
     /// middle-click to close it, drag to reorder.
-    fn tab(&self, ix: usize, catalog: &[CatalogItem], projects: &[Project]) -> El {
+    fn tab(
+        &self,
+        ix: usize,
+        catalog: &[CatalogItem],
+        projects: &[Project],
+        prefs: &[(String, ProjectSettings)],
+    ) -> El {
         let ws = &self.list[ix];
         let active = ix == self.active;
         let title = self.title(ix, catalog, projects);
@@ -970,13 +983,15 @@ impl Workspaces {
             })
             .when_some(ws.project.as_ref(), |d, path| {
                 let project = projects.iter().find(|p| &p.path == path);
+                let initials =
+                    prefs.iter().find(|(p, _)| p == path).and_then(|(_, s)| s.initials.as_deref());
                 // A project no longer listed: its folder's name.
                 let name = project.map_or_else(
                     || path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path).to_owned(),
                     |p| p.name.clone(),
                 );
-                let image = project.and_then(|p| p.icon.as_deref());
-                d.child(project_icon(&name, image, 16.))
+                let image = project.and_then(|p| project_icon_image(p, initials));
+                d.child(project_icon_with_initials(&name, initials, image, 16.))
             })
             .child(div().flex_1().min_w_0().truncate().child(title.clone()))
             .child(
@@ -1089,10 +1104,12 @@ impl Workspaces {
             .child(div().px(10.).pt(8.).pb(2.).text_xs().text_color("text-muted").child("Project"));
         for (row, item) in self.menu_rows().into_iter().enumerate() {
             let (label, selected, badge) = match &item {
-                MenuRow::Project(path, name, image) => (
+                MenuRow::Project(path, name, image, initials) => (
                     name.clone(),
                     ws.project == *path,
-                    path.is_some().then(|| project_icon(name, image.as_deref(), 16.)),
+                    path.is_some().then(|| {
+                        project_icon_with_initials(name, initials.as_deref(), image.as_deref(), 16.)
+                    }),
                 ),
                 MenuRow::Close => {
                     menu = menu.child(div().h(1.).my(4.).bg("border"));
@@ -1542,7 +1559,7 @@ mod tests {
         }
         let tooltip = |ix: usize| {
             let click = action("ws-go", w.list[ix].id);
-            w.tab(ix, &[], &[])
+            w.tab(ix, &[], &[], &[])
                 .into_nodes()
                 .into_iter()
                 .find(|n| n.on.iter().any(|h| h.event == EventKind::Click && h.action == click))

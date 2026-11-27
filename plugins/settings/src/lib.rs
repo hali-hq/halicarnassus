@@ -18,6 +18,7 @@
 //! `{"setting": "<id>"}` in the section's props, so it can highlight it.
 
 mod keys;
+mod projects;
 
 use hal_sdk::{
     interests::{Interest, Topic},
@@ -68,6 +69,7 @@ const ORDER: &[&str] = &[
     "hal.settings/providers",
     "hal.settings/sessions",
     "hal.composer/settings",
+    "hal.settings/projects",
     "hal.terminal/settings",
     "hal.files/settings",
     "hal.settings/keybindings",
@@ -101,6 +103,8 @@ struct Settings {
     highlight: Option<String>,
     /// Settings → Keybindings.
     kb: keys::Keybindings,
+    /// Settings → Projects.
+    projects_ui: projects::ProjectsUi,
 }
 persist!(Settings { section });
 
@@ -115,6 +119,22 @@ impl Plugin for Settings {
                 "idle-sessions",
                 "End idle sessions",
                 "process memory timeout quit stop agent codex",
+            )
+            .settings("projects", "Projects", "folder")
+            .setting(
+                "project-name",
+                "Project display name",
+                "project rename title label display name",
+            )
+            .setting(
+                "project-icon",
+                "Project icon and initials",
+                "project icon logo image initials badge avatar",
+            )
+            .setting(
+                "project-defaults",
+                "Project default provider, model and effort",
+                "project default provider model effort reasoning claude codex antigravity local",
             )
             .settings("keybindings", "Keybindings", "command")
             .setting("shortcuts", "Keyboard shortcuts", "keys hotkeys keybindings bind chord")
@@ -161,6 +181,7 @@ impl Plugin for Settings {
                 self.sessions_section(highlighted_setting(view).as_deref())
             }
             "keybindings" => self.kb.render(view),
+            "projects" => self.projects_ui.render(view, highlighted_setting(view).as_deref()),
             // Shown only while no provider has joined it.
             "providers" => div().p(18.).child(note("No agent provider adds settings.")),
             _ => self.frame(view),
@@ -172,6 +193,25 @@ impl Plugin for Settings {
             UiEvent::Action(a) => a,
             UiEvent::Command(c) if c == "open" => {
                 open_settings(None);
+                return;
+            }
+            UiEvent::InputChanged(state)
+                if self.projects_ui.input_changed(&state.id, &state.text) =>
+            {
+                return;
+            }
+            UiEvent::InputSubmit(state) if self.projects_ui.input_commit(&state.id) => {
+                return;
+            }
+            UiEvent::InputFocus((id, false)) if self.projects_ui.input_commit(&id) => {
+                return;
+            }
+            UiEvent::Timer(t) if self.projects_ui.timer(&t) => {
+                return;
+            }
+            UiEvent::FilesPicked((token, paths))
+                if projects::ProjectsUi::files_picked(&token, &paths) =>
+            {
                 return;
             }
             UiEvent::InputChanged(state) if state.id == IDLE_INPUT => {
@@ -239,12 +279,13 @@ impl Plugin for Settings {
             _ => return,
         };
         let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
-        if self.kb.action(name, arg) {
+        if self.kb.action(name, arg) || self.projects_ui.action(name, arg) {
             return;
         }
         match name {
             "section" => {
                 self.kb.cancel();
+                self.projects_ui.flush_inputs();
                 self.section = arg.to_owned();
                 self.highlight = None;
                 if !self.query.is_empty() {
@@ -302,6 +343,9 @@ impl Settings {
                 self.section = section;
                 // Opened at one of its settings (say, from a notification).
                 self.highlight = highlighted_setting(view);
+            }
+            if let Some(project) = prop(view, "project").filter(|p| !p.is_empty()) {
+                self.projects_ui.select(project);
             }
             // Restore links and saved tabs from before providers contributed their own sections.
             if self.section == "hal.settings/claude" {

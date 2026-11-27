@@ -668,6 +668,7 @@ impl Thread {
         self.session.as_ref().and_then(AgentSession::pid)
     }
 
+    #[cfg(test)]
     pub fn new(
         cwd: PathBuf,
         model: Option<String>,
@@ -773,11 +774,12 @@ impl Thread {
         }
     }
 
-    /// A thread created before providers loaded follows the new-thread default
-    /// until a model is selected or its first turn pins the provider.
+    /// A thread created before providers loaded follows its project's default
+    /// (else the global new-thread default) until a model is selected or its
+    /// first turn pins the provider.
     pub fn effective_model(&self, cx: &App) -> Option<String> {
         match (&self.model, &self.provider) {
-            (None, None) => agent::plugins::default_model(cx),
+            (None, None) => agent::plugins::default_model_for(&self.cwd, cx),
             (model, _) => model.clone(),
         }
     }
@@ -786,6 +788,57 @@ impl Thread {
         self.provider
             .clone()
             .or_else(|| self.effective_model(cx).as_deref().and_then(agent::plugins::provider_of))
+    }
+
+    /// True before the thread has started, sent a message, or had anything queued,
+    /// and when it was not spawned as a child of another thread or plugin.
+    pub fn is_untouched(&self) -> bool {
+        !self.has_started()
+            && self.items.is_empty()
+            && self.outbox.is_empty()
+            && self.parent.is_none()
+    }
+
+    /// Apply a target project's resolved defaults when an untouched parentless
+    /// thread moves into that project (e.g. via the composer's ⌥O menu).
+    pub fn apply_project_defaults(
+        &mut self,
+        provider: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        update_model: bool,
+        update_effort: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_untouched() {
+            return;
+        }
+        let mut changed = false;
+        if update_model {
+            let next_model = model.map(|value| match provider.as_deref() {
+                Some(id) if !value.strip_prefix(id).is_some_and(|rest| rest.starts_with(':')) => {
+                    format!("{id}:{value}")
+                }
+                Some(_) => value,
+                None => agent::plugins::qualify_model(value),
+            });
+            let next_provider =
+                provider.or_else(|| next_model.as_deref().and_then(agent::plugins::provider_of));
+            if self.provider != next_provider || self.model != next_model {
+                self.provider = next_provider;
+                self.model = next_model;
+                changed = true;
+            }
+        }
+        if update_effort && self.effort != effort {
+            self.effort = effort;
+            changed = true;
+        }
+        if changed {
+            self.persist_dirty = true;
+            cx.emit(ThreadEvent::MetadataChanged);
+            cx.notify();
+        }
     }
 
     /// A thread made from a conversation imported from another app (see

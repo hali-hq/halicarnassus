@@ -1892,7 +1892,10 @@ fn reach(effect: &Effect) -> Reach {
         // Its handler redraws the plugin's file view when wrapping changes.
         // The viewer sets it from `render`: as `Own`, each render asked for
         // the next, ~30 times a second while a file was on screen.
-        | Effect::FileViewWrap(..) => Reach::Nothing,
+        | Effect::FileViewWrap(..)
+        // `set_project_settings` already emits `Topic::Settings`; the handler
+        // notifies `Threads` (`list_changed`) only when `project.name` changed.
+        | Effect::SyncProjectName(..) => Reach::Nothing,
         Effect::RequestRender
         | Effect::SetInputText(..)
         | Effect::ReplaceInputRange(..)
@@ -2078,6 +2081,9 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             }
             Effect::SetProjectIcon(path, image) => {
                 state.update(cx, |s, cx| s.set_project_icon(&path, image, cx))
+            }
+            Effect::SyncProjectName(path) => {
+                state.update(cx, |s, cx| s.sync_project_name(&path, cx))
             }
             Effect::MoveThread(id, to) => state.update(cx, |s, cx| s.move_thread(&id, to, cx)),
             Effect::MoveThreadToFolder(id, folder) => {

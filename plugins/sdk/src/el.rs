@@ -506,6 +506,18 @@ pub fn status_color(kind: crate::StatusKind) -> &'static str {
 /// the user picked or a logo in its repository), else its initials on a
 /// color its name picks ([`project_initials`], [`project_color`]).
 pub fn project_icon(name: &str, image_path: Option<&str>, size: f32) -> El {
+    project_icon_with_initials(name, None, image_path, size)
+}
+
+/// Like [`project_icon`], with optional custom initials (`ProjectSettings::initials`).
+/// Pass `image_path: None` when custom initials should take precedence over a
+/// repository-detected logo (while keeping a user-picked image).
+pub fn project_icon_with_initials(
+    name: &str,
+    initials: Option<&str>,
+    image_path: Option<&str>,
+    size: f32,
+) -> El {
     let tile = div()
         .flex_none()
         .size(size)
@@ -518,14 +530,34 @@ pub fn project_icon(name: &str, image_path: Option<&str>, size: f32) -> El {
         Some(path) => tile.child(image(path).size(size)),
         None => {
             let color = project_color(name);
+            let letters = initials
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_uppercase)
+                .unwrap_or_else(|| project_initials(name));
             tile.bg(faded(color, 0.2))
                 .text_color(color)
                 .text_size((size * 0.46).round())
                 .bold()
                 .line_height(1.)
                 .nowrap()
-                .child(project_initials(name))
+                .child(letters)
         }
+    }
+}
+
+/// Effective image path for a project's icon, letting a user-picked image win,
+/// then custom initials (no image), then a repository-detected logo.
+pub fn project_icon_image<'a>(
+    project: &'a crate::Project,
+    custom_initials: Option<&str>,
+) -> Option<&'a str> {
+    if project.icon_picked {
+        project.icon.as_deref()
+    } else if custom_initials.is_some_and(|s| !s.trim().is_empty()) {
+        None
+    } else {
+        project.icon.as_deref()
     }
 }
 
@@ -1083,6 +1115,21 @@ pub trait Styled: Sized {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_icon_image_precedence_prefers_picked_then_custom_initials_then_repo_logo() {
+        let mut p = crate::Project {
+            path: "/repo".into(),
+            name: "repo".into(),
+            threads: Vec::new(),
+            icon: Some("/repo/icon.png".into()),
+            icon_picked: false,
+        };
+        assert_eq!(project_icon_image(&p, None), Some("/repo/icon.png"));
+        assert_eq!(project_icon_image(&p, Some("RP")), None);
+        p.icon_picked = true;
+        assert_eq!(project_icon_image(&p, Some("RP")), Some("/repo/icon.png"));
+    }
 
     #[test]
     fn initials_take_two_words_or_two_letters() {

@@ -292,6 +292,17 @@ pub fn first_model_on(cx: &App) -> Option<String> {
     )
 }
 
+/// The provider's default (first) model, qualified, when it is enabled and ready.
+pub fn first_model_for(id: &str, cx: &App) -> Option<String> {
+    if !loaded(id, cx) {
+        return None;
+    }
+    lock(&PROVIDERS).get(id).filter(|info| !info.off && info.available).map(|info| {
+        let model = info.models.first().map_or("default", |m| m.value.as_str());
+        format!("{id}:{model}")
+    })
+}
+
 pub fn available(id: &str, cx: &App) -> bool {
     ready(id, cx) && lock(&PROVIDERS).get(id).is_some_and(|p| !p.off && p.available)
 }
@@ -302,6 +313,25 @@ pub fn default_model(cx: &App) -> Option<String> {
     configured
         .filter(|value| provider_of(value).is_some_and(|id| available(&id, cx)))
         .or_else(|| first_model_on(cx))
+}
+
+/// Resolve a thread created in `cwd` before provider plugins loaded, checking
+/// its project's defaults first and falling back to [`default_model`].
+/// Uses only in-memory project roots so `host::thread` never touches disk.
+pub fn default_model_for(cwd: &std::path::Path, cx: &App) -> Option<String> {
+    if !crate::settings::has_project_settings() {
+        return default_model(cx);
+    }
+    let root = crate::app_state::project_root_in_memory(cwd, cx);
+    let project = crate::settings::project_settings(&root);
+    let proj_model = project.model.map(qualify_model);
+    let proj_provider = proj_model.as_deref().and_then(provider_of).or(project.provider);
+    if let Some(provider) = proj_provider
+        && available(&provider, cx)
+    {
+        return proj_model.or_else(|| first_model_for(&provider, cx));
+    }
+    default_model(cx)
 }
 
 /// The ready provider's fast model, qualified for use in the picker.

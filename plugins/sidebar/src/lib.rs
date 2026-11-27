@@ -185,6 +185,7 @@ impl Plugin for Sidebar {
             Interest::all(Topic::Views),
             Interest::all(Topic::Plugins),
             Interest::all(Topic::Keybindings),
+            Interest::all(Topic::Settings),
         ]);
     }
 
@@ -232,6 +233,7 @@ impl Plugin for Sidebar {
         }
         let project_scope = self.scope.project();
         let mut projects = host::projects();
+        let project_prefs = host::all_project_settings();
         // A plugin section can span projects. In a scoped list, its threads
         // appear under their owning project along with the other rows.
         let sections = if let Some(path) = &project_scope {
@@ -334,7 +336,15 @@ impl Plugin for Sidebar {
                         // here goes to the top of its project.
                         .draggable(action("project", &project.path))
                         .reference_drop_target(action("thread-to-top", &project.path))
-                        .child(project_icon(&project.name, project.icon.as_deref(), 16.))
+                        .child({
+                            let custom_init = project_initials_of(&project_prefs, &project.path);
+                            project_icon_with_initials(
+                                &project.name,
+                                custom_init,
+                                project_icon_image(project, custom_init),
+                                16.,
+                            )
+                        })
                         .child(div().flex_1().min_w_0().truncate().child(project.name.clone()))
                         .child(
                             icon_button("plus")
@@ -679,6 +689,10 @@ impl Plugin for Sidebar {
                 }
             }
             "close-project-menu" => self.project_menu = None,
+            "project-settings" => {
+                self.project_menu = None;
+                open_project_settings(arg);
+            }
             "set-project-icon" => {
                 self.project_menu = None;
                 // Not images-only: that filter leaves out SVG. The host
@@ -1623,6 +1637,7 @@ fn project_menu(project: &Project, confirm: bool, threads: &[ThreadSummary]) -> 
         return menu
             .child(menu_item("New thread", "", action("new-in", path)))
             .child(div().h(1.).my(4.).bg("border"))
+            .child(menu_item("Project settings…", "", action("project-settings", path)))
             .child(menu_item("Set icon…", "", action("set-project-icon", path)))
             .when(project.icon_picked, |d| {
                 d.child(menu_item("Reset icon", "", action("reset-project-icon", path)))
@@ -1680,10 +1695,15 @@ fn menu_item(label: &str, hint: &str, act: String) -> El {
         .child(text(hint.to_owned()).text_xs().text_color("text-faint"))
 }
 
+/// Custom initials for `path` from `all_project_settings()`, if set.
+fn project_initials_of<'a>(prefs: &'a [(String, ProjectSettings)], path: &str) -> Option<&'a str> {
+    prefs.iter().find(|(p, _)| p == path).and_then(|(_, s)| s.initials.as_deref())
+}
+
 /// Where the "Move to project" chooser can move a thread to.
 enum MoveChoice {
     /// Another project, to its folder.
-    Project { path: String, name: String, icon: Option<String> },
+    Project { path: String, name: String, icon: Option<String>, initials: Option<String> },
     /// A folder picker.
     Other,
 }
@@ -1691,10 +1711,15 @@ enum MoveChoice {
 /// The projects thread `id` isn't in, in the list's order, then "Other
 /// folder…".
 fn move_choices(id: &str) -> Vec<MoveChoice> {
+    let prefs = host::all_project_settings();
     host::projects()
         .into_iter()
         .filter(|p| !p.threads.iter().any(|t| t == id))
-        .map(|p| MoveChoice::Project { path: p.path, name: p.name, icon: p.icon })
+        .map(|p| {
+            let initials = project_initials_of(&prefs, &p.path).map(str::to_owned);
+            let icon = project_icon_image(&p, initials.as_deref()).map(str::to_owned);
+            MoveChoice::Project { path: p.path, name: p.name, icon, initials }
+        })
         .chain(std::iter::once(MoveChoice::Other))
         .collect()
 }
@@ -1738,9 +1763,11 @@ fn move_menu(moving: &Moving) -> El {
         .child(div().px(10.).py(4.).text_xs().text_color("text-faint").child("Move to project"));
     for (ix, choice) in choices.iter().enumerate() {
         let (label, detail, badge) = match choice {
-            MoveChoice::Project { path, name, icon } => {
-                (name.clone(), Some(path.clone()), project_icon(name, icon.as_deref(), 20.))
-            }
+            MoveChoice::Project { path, name, icon, initials } => (
+                name.clone(),
+                Some(path.clone()),
+                project_icon_with_initials(name, initials.as_deref(), icon.as_deref(), 20.),
+            ),
             MoveChoice::Other => (
                 "Other folder…".to_owned(),
                 None,

@@ -3,13 +3,69 @@
 //! Loaded once on first use; every change is written straight back.
 
 use std::{
-    path::PathBuf,
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
 
 use serde::{Deserialize, Serialize};
 
 use crate::store::SetAside;
+
+/// Per-project overrides saved in `<data>/settings.json`.
+/// Any omitted field inherits the default (folder basename, auto-derived
+/// initials, or global new-thread defaults).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSettings {
+    /// Custom display name (`None`: the folder's basename).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Custom initials for the project icon badge (`None`: derived from name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initials: Option<String>,
+    /// Default provider plugin id for new parentless threads (e.g. `"hal.codex"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Default qualified model id for new parentless threads (e.g. `"hal.codex:gpt-5.4"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Default reasoning effort for new parentless threads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+impl ProjectSettings {
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none()
+            && self.initials.is_none()
+            && self.provider.is_none()
+            && self.model.is_none()
+            && self.effort.is_none()
+    }
+
+    pub fn has_thread_defaults(&self) -> bool {
+        self.provider.is_some() || self.model.is_some() || self.effort.is_some()
+    }
+
+    /// Clean blank fields, normalize initials (trimmed, uppercase, up to 3
+    /// characters), and keep `provider` consistent with `model` when both are
+    /// set.
+    pub fn normalized(mut self) -> Self {
+        let blank = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        self.name = blank(self.name);
+        self.initials =
+            blank(self.initials).map(|s| s.chars().take(3).collect::<String>().to_uppercase());
+        self.provider = blank(self.provider);
+        self.model = blank(self.model).map(crate::agent::plugins::qualify_model);
+        if let Some(ref model) = self.model
+            && let Some(provider) = crate::agent::plugins::provider_of(model)
+        {
+            self.provider = Some(provider);
+        }
+        self.effort = blank(self.effort);
+        self
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Settings {
@@ -63,6 +119,9 @@ pub struct Settings {
     /// another provider. Threads already on it keep working.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub claude_off: bool,
+    /// Per-project overrides keyed by project root path.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<PathBuf, ProjectSettings>,
 }
 
 /// The app's icons: the same rendered temple three ways.
@@ -109,7 +168,115 @@ impl Default for Settings {
             update_channel: None,
             app_icon: None,
             claude_off: false,
+            projects: BTreeMap::new(),
         }
+    }
+}
+
+fn canonical_cache() -> &'static Mutex<HashMap<PathBuf, PathBuf>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Canonicalize `path` once and cache the result in memory so hot paths
+/// (sidebar/workspace renders, archived thread listings, host queries) never
+/// repeat filesystem syscalls for seen paths.
+pub(crate) fn canonical_project_path(path: &Path) -> PathBuf {
+    let mut cache = match canonical_cache().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(cached) = cache.get(path) {
+        return cached.clone();
+    }
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.components().collect());
+    cache.insert(path.to_path_buf(), resolved.clone());
+    if resolved != path {
+        cache.insert(resolved.clone(), resolved.clone());
+    }
+    resolved
+}
+
+fn refresh_project_key(path: &Path) -> PathBuf {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.components().collect());
+    let mut cache = match canonical_cache().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    cache.insert(path.to_path_buf(), resolved.clone());
+    if resolved != path {
+        cache.insert(resolved.clone(), resolved.clone());
+    }
+    resolved
+}
+
+pub(crate) fn same_project_path(a: &Path, b: &Path) -> bool {
+    a == b || canonical_project_path(a) == canonical_project_path(b)
+}
+
+/// Whether any project currently has saved overrides.
+pub(crate) fn has_project_settings() -> bool {
+    get(|s| !s.projects.is_empty())
+}
+
+/// Saved settings for the project at `path` (default/empty when unset).
+pub fn project_settings(path: &Path) -> ProjectSettings {
+    get(|s| project_settings_in(&s.projects, path))
+}
+
+/// All saved per-project settings, sorted by key.
+pub fn all_project_settings() -> Vec<(PathBuf, ProjectSettings)> {
+    get(|s| s.projects.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+}
+
+/// Custom display name for the project at `path`, if set.
+pub fn project_display_name(path: &Path) -> Option<String> {
+    project_settings(path).name
+}
+
+/// Update saved settings for `path`. Clearing every field removes the entry.
+pub fn set_project_settings(path: &Path, next: ProjectSettings) -> Result<(), String> {
+    update(|s| set_project_settings_in(&mut s.projects, path, next))
+}
+
+fn project_settings_in(
+    projects: &BTreeMap<PathBuf, ProjectSettings>,
+    path: &Path,
+) -> ProjectSettings {
+    if projects.is_empty() {
+        return ProjectSettings::default();
+    }
+    if let Some(found) = projects.get(path) {
+        return found.clone();
+    }
+    let key = canonical_project_path(path);
+    if let Some(found) = projects.get(&key) {
+        return found.clone();
+    }
+    projects
+        .iter()
+        .find(|(k, _)| canonical_project_path(k) == key)
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default()
+}
+
+fn set_project_settings_in(
+    projects: &mut BTreeMap<PathBuf, ProjectSettings>,
+    path: &Path,
+    next: ProjectSettings,
+) {
+    let normalized = next.normalized();
+    let key = refresh_project_key(path);
+    let stale: Vec<PathBuf> = projects
+        .keys()
+        .filter(|k| k.as_path() == path || canonical_project_path(k) == key)
+        .cloned()
+        .collect();
+    for stale_key in stale {
+        projects.remove(&stale_key);
+    }
+    if !normalized.is_empty() {
+        projects.insert(key, normalized);
     }
 }
 
@@ -175,5 +342,74 @@ mod tests {
         assert_eq!(Settings::default().idle_session_minutes, 60);
         let s: Settings = serde_json::from_str(r#"{"idle_session_minutes":0}"#).unwrap();
         assert_eq!(s.idle_session_minutes, 0);
+    }
+
+    #[test]
+    fn project_settings_normalize_and_prune_empty() {
+        let mut map = BTreeMap::new();
+        let path = PathBuf::from("/nonexistent/hal-proj-a");
+        set_project_settings_in(
+            &mut map,
+            &path,
+            ProjectSettings {
+                name: Some("  Core App  ".into()),
+                initials: Some(" abcd ".into()),
+                provider: Some("hal.claude".into()),
+                model: Some("hal.codex:gpt-5.4".into()),
+                effort: Some(" high ".into()),
+            },
+        );
+        let got = project_settings_in(&map, &path);
+        assert_eq!(got.name.as_deref(), Some("Core App"));
+        assert_eq!(got.initials.as_deref(), Some("ABC"));
+        // Provider follows the qualified model's provider.
+        assert_eq!(got.provider.as_deref(), Some("hal.codex"));
+        assert_eq!(got.model.as_deref(), Some("hal.codex:gpt-5.4"));
+        assert_eq!(got.effort.as_deref(), Some("high"));
+
+        // Clearing every field removes the entry.
+        set_project_settings_in(&mut map, &path, ProjectSettings::default());
+        assert!(map.is_empty());
+        assert_eq!(project_settings_in(&map, &path), ProjectSettings::default());
+
+        // Legacy Settings JSON without `projects` still loads cleanly.
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(s.projects.is_empty());
+    }
+
+    #[test]
+    fn project_settings_match_canonical_and_symlink_paths() {
+        let tmp = std::env::temp_dir().join(format!("hal-ps-{}", uuid::Uuid::new_v4()));
+        let real = tmp.join("real");
+        let link = tmp.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let mut map = BTreeMap::new();
+        set_project_settings_in(
+            &mut map,
+            &link,
+            ProjectSettings {
+                provider: Some("hal.codex".into()),
+                effort: Some("high".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(map.len(), 1);
+        let from_real = project_settings_in(&map, &real);
+        let from_link = project_settings_in(&map, &link);
+        assert_eq!(from_real.provider.as_deref(), Some("hal.codex"));
+        assert_eq!(from_real, from_link);
+
+        // Updating via real path replaces rather than duplicating.
+        set_project_settings_in(
+            &mut map,
+            &real,
+            ProjectSettings { name: Some("Renamed".into()), ..Default::default() },
+        );
+        assert_eq!(map.len(), 1);
+        assert_eq!(project_settings_in(&map, &link).name.as_deref(), Some("Renamed"));
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 }

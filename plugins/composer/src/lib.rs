@@ -991,6 +991,7 @@ impl Composer {
                     host::log(&format!("couldn't save new thread defaults: {err}"));
                 }
             }
+            "open-project-settings" => open_settings(Some("hal.settings/projects")),
             // Settings › Providers: "show-model:<value>", "hide-model:<value>".
             "show-model" | "hide-model" => set_model_shown(arg, name == "show-model"),
             // A mention chip was clicked: "open:<reference>".
@@ -3003,6 +3004,32 @@ fn settings_section(hl: Option<&str>) -> El {
         })
         .child(group("Effort", "default-effort", effort_options, defaults.effort.as_deref().unwrap_or_default()))
         .child(group("Permission mode", "default-mode", mode_options, &mode_value))
+        .child(div().h(1.).bg("border"))
+        .child(
+            div()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(8.)
+                .child(
+                    text("Override provider, model, or effort for a specific repository in Projects.")
+                        .text_xs()
+                        .text_color("text-muted"),
+                )
+                .child(
+                    div()
+                        .px(10.)
+                        .py(5.)
+                        .rounded(6.)
+                        .border_1()
+                        .border_color("border")
+                        .text_xs()
+                        .text_color("text-muted")
+                        .hover(|s| s.bg("surface-hover").text_color("text"))
+                        .on_click("open-project-settings")
+                        .child("Project settings…"),
+                ),
+        )
 }
 
 fn effort_label(effort: &str) -> String {

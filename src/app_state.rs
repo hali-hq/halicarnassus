@@ -55,7 +55,7 @@ pub struct Project {
 impl Project {
     fn new(path: PathBuf, threads: Vec<Entity<Thread>>, unreadable: Vec<Unreadable>) -> Self {
         Project {
-            name: project_name(&path),
+            name: display_project_name(&path),
             path,
             threads,
             unreadable,
@@ -627,6 +627,24 @@ impl AppState {
         .detach();
     }
 
+    /// Refresh the cached display name for `path` after project settings changed.
+    /// Only notifies observers when the display name actually changed.
+    pub fn sync_project_name(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for project in &mut self.projects {
+            if crate::settings::same_project_path(&project.path, path) {
+                let next = display_project_name(&project.path);
+                if project.name != next {
+                    project.name = next;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.list_changed(cx);
+        }
+    }
+
     /// What changed since the last call, for observers that redraw only
     /// what changed. A notify that recorded nothing counts as the list.
     pub fn take_changes(&mut self) -> StateChanges {
@@ -786,8 +804,17 @@ impl AppState {
             self.activate(existing.clone(), cx);
             return existing;
         }
-        let (model, effort, mode) = self.new_thread_settings(cx);
-        let thread = cx.new(|_| Thread::new(path, model, effort, mode));
+        let resolved =
+            self.resolve_parentless(&self.projects[project_ix].path, None, None, None, cx);
+        let thread = cx.new(|_| {
+            Thread::with_provider(
+                path,
+                resolved.model,
+                resolved.effort,
+                resolved.mode,
+                resolved.provider,
+            )
+        });
         self.register_thread(&thread, cx);
         self.projects[project_ix].threads.insert(0, thread.clone());
         cx.emit(AppEvent::ThreadCreated(thread.read(cx).id.clone()));
@@ -795,11 +822,23 @@ impl AppState {
         thread
     }
 
-    /// What a new thread starts with: the defaults from Settings, and for
-    /// any left unset, the model and effort of the thread you're in (like T3
-    /// Code) and the mode you picked last.
-    fn new_thread_settings(&self, cx: &App) -> (Option<String>, Option<String>, PermissionMode) {
-        let (model, effort) = self
+    fn default_mode(&self) -> PermissionMode {
+        crate::settings::get(|s| s.new_thread_mode.unwrap_or(self.last_mode))
+    }
+
+    /// Resolve provider, model, effort and permission mode for a new parentless
+    /// thread in `project_path`, honoring explicit launch options, project
+    /// defaults, unavailable-provider fallback, and global Settings defaults.
+    fn resolve_parentless(
+        &self,
+        project_path: &Path,
+        explicit_model: Option<String>,
+        explicit_effort: Option<String>,
+        explicit_mode: Option<PermissionMode>,
+        cx: &App,
+    ) -> ResolvedDefaults {
+        let project = crate::settings::project_settings(project_path);
+        let (active_model, active_effort) = self
             .active
             .as_ref()
             .map(|t| {
@@ -807,23 +846,30 @@ impl AppState {
                 (t.model.clone(), t.effort.clone())
             })
             .unwrap_or_default();
-        let (model, configured_effort, mode) = crate::settings::get(|s| {
+        let (global_model, global_effort, global_mode) = crate::settings::get(|s| {
             (
-                s.new_thread_model.clone().or(model),
+                s.new_thread_model.clone(),
                 s.new_thread_effort.clone(),
                 s.new_thread_mode.unwrap_or(self.last_mode),
             )
         });
-        use crate::agent::plugins::{available, first_model_on, provider_of, qualify_model};
-        let model = model.map(qualify_model);
-        if model.as_deref().and_then(provider_of).is_some_and(|id| available(&id, cx)) {
-            (model, configured_effort.or(effort), mode)
-        } else {
-            match first_model_on(cx) {
-                Some(other) => (Some(other), configured_effort, mode),
-                None => (None, configured_effort.or(effort), mode),
-            }
-        }
+        resolve_parentless_thread(
+            ParentlessInputs {
+                project: &project,
+                global_model,
+                global_effort,
+                global_mode,
+                active_model,
+                active_effort,
+                explicit_model,
+                explicit_effort,
+                explicit_mode,
+            },
+            |id| crate::agent::plugins::available(id, cx),
+            |id| crate::agent::plugins::first_model_for(id, cx),
+            || crate::agent::plugins::first_model_on(cx),
+            |model| crate::thread::effort_levels(Some(model)),
+        )
     }
 
     /// A new thread in `cwd`'s project (added if needed), created in the
@@ -893,17 +939,22 @@ impl AppState {
             let provider = if setup.model.is_none() { parent.provider.clone() } else { None };
             let model = setup.model.or_else(|| parent.effective_model(cx));
             let effort = setup.effort.or_else(|| parent.effort.clone());
-            let mode = setup.mode.unwrap_or_else(|| {
-                crate::settings::get(|s| s.new_thread_mode.unwrap_or(self.last_mode))
-            });
+            let mode = setup.mode.unwrap_or_else(|| self.default_mode());
             Thread::with_provider(cwd, model, effort, mode, provider)
         } else {
-            let (model, effort, mode) = self.new_thread_settings(cx);
-            Thread::new(
+            let resolved = self.resolve_parentless(
+                &self.projects[ix].path,
+                setup.model,
+                setup.effort,
+                setup.mode,
+                cx,
+            );
+            Thread::with_provider(
                 cwd,
-                setup.model.or(model),
-                setup.effort.or(effort),
-                setup.mode.unwrap_or(mode),
+                resolved.model,
+                resolved.effort,
+                resolved.mode,
+                resolved.provider,
             )
         };
         if let Some(id) = id {
@@ -1047,7 +1098,7 @@ impl AppState {
             instead
         };
         let ix = self.ensure_project(cwd.clone());
-        let (_, _, mode) = self.new_thread_settings(cx);
+        let mode = self.default_mode();
         let now = store::now_unix();
         let created_at = conversation.created.filter(|t| *t > 0).unwrap_or(now);
         let updated_at = conversation.updated.filter(|t| *t > 0).unwrap_or(created_at);
@@ -1266,7 +1317,79 @@ impl AppState {
             .and_then(|first| self.projects.iter().find(|p| p.threads.contains(first)))
             .map(|p| p.path.clone());
         let to = self.ensure_project(folder);
-        if from_path.as_ref() != Some(&self.projects[to].path) {
+        let moved_project = from_path.as_ref() != Some(&self.projects[to].path);
+        if moved_project {
+            // Switching an untouched parentless thread to another project (e.g.
+            // via ⌥O in the composer) applies the target project's configured
+            // defaults without inheriting from the old project. When moving from
+            // a customized project to an unset project, restore any explicit
+            // global Settings → Composer defaults (leaving the current pick alone
+            // when global is set to "Same as the current thread").
+            let target_path = self.projects[to].path.clone();
+            let target_settings = crate::settings::project_settings(&target_path);
+            let from_had_defaults = from_path
+                .as_deref()
+                .is_some_and(|p| crate::settings::project_settings(p).has_thread_defaults());
+            if (target_settings.has_thread_defaults() || from_had_defaults)
+                && let Some(first) = movers.first()
+                && first.read(cx).is_untouched()
+            {
+                let (global_model, global_effort, global_mode) = crate::settings::get(|s| {
+                    (
+                        s.new_thread_model.clone(),
+                        s.new_thread_effort.clone(),
+                        s.new_thread_mode.unwrap_or(self.last_mode),
+                    )
+                });
+                let current_model = first.read(cx).model.clone();
+                let current_effort = first.read(cx).effort.clone();
+                let (update_model, update_effort, active_model, active_effort, explicit_model) =
+                    if target_settings.has_thread_defaults() {
+                        let update_model =
+                            target_settings.provider.is_some() || target_settings.model.is_some();
+                        let update_effort = update_model || target_settings.effort.is_some();
+                        (
+                            update_model,
+                            update_effort,
+                            None,
+                            None,
+                            if update_model { None } else { current_model },
+                        )
+                    } else {
+                        let update_model = global_model.is_some();
+                        let update_effort = update_model || global_effort.is_some();
+                        (update_model, update_effort, current_model, current_effort, None)
+                    };
+                if update_model || update_effort {
+                    let resolved = resolve_parentless_thread(
+                        ParentlessInputs {
+                            project: &target_settings,
+                            global_model,
+                            global_effort,
+                            global_mode,
+                            active_model,
+                            active_effort,
+                            explicit_model,
+                            explicit_effort: None,
+                            explicit_mode: None,
+                        },
+                        |id| crate::agent::plugins::available(id, cx),
+                        |id| crate::agent::plugins::first_model_for(id, cx),
+                        || crate::agent::plugins::first_model_on(cx),
+                        |model| crate::thread::effort_levels(Some(model)),
+                    );
+                    first.update(cx, |t, cx| {
+                        t.apply_project_defaults(
+                            resolved.provider,
+                            resolved.model,
+                            resolved.effort,
+                            update_model,
+                            update_effort,
+                            cx,
+                        );
+                    });
+                }
+            }
             for project in &mut self.projects {
                 project.threads.retain(|t| !movers.contains(t));
             }
@@ -1784,6 +1907,167 @@ pub fn project_name(path: &std::path::Path) -> SharedString {
         .into()
 }
 
+/// A project's display name: its custom name from Settings → Projects, else its
+/// folder basename ([`project_name`]).
+pub fn display_project_name(path: &std::path::Path) -> SharedString {
+    crate::settings::project_display_name(path)
+        .map(Into::into)
+        .unwrap_or_else(|| project_name(path))
+}
+
+/// Resolve `cwd` to its owning project root using only in-memory `AppState`
+/// projects (zero filesystem walks). Matches exact project paths and longest
+/// root prefixes (covering `.hal/worktrees/...`, `.claude/worktrees/...`, and
+/// subdirectories), falling back to cached canonical paths, then `cwd`.
+pub(crate) fn project_root_in_memory(cwd: &Path, cx: &App) -> PathBuf {
+    let Some(handle) = cx.try_global::<AppStateHandle>() else {
+        return cwd.to_path_buf();
+    };
+    let state = handle.0.read(cx);
+    project_root_from_paths(cwd, state.projects.iter().map(|p| p.path.as_path()))
+}
+
+fn project_root_from_paths<'a>(
+    cwd: &Path,
+    projects: impl Iterator<Item = &'a Path> + Clone,
+) -> PathBuf {
+    let mut best: Option<&'a Path> = None;
+    for p in projects.clone() {
+        if p == cwd {
+            return p.to_path_buf();
+        }
+        if cwd.starts_with(p) && best.is_none_or(|b| p.as_os_str().len() > b.as_os_str().len()) {
+            best = Some(p);
+        }
+    }
+    if let Some(found) = best {
+        return found.to_path_buf();
+    }
+    let canonical_cwd = crate::settings::canonical_project_path(cwd);
+    for p in projects {
+        let canonical_p = crate::settings::canonical_project_path(p);
+        if canonical_cwd == canonical_p {
+            return p.to_path_buf();
+        }
+        if canonical_cwd.starts_with(&canonical_p)
+            && best.is_none_or(|b| p.as_os_str().len() > b.as_os_str().len())
+        {
+            best = Some(p);
+        }
+    }
+    best.map(Path::to_path_buf).unwrap_or_else(|| cwd.to_path_buf())
+}
+
+/// Resolved starting settings for a new parentless thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedDefaults {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: PermissionMode,
+}
+
+pub(crate) struct ParentlessInputs<'a> {
+    pub project: &'a crate::settings::ProjectSettings,
+    pub global_model: Option<String>,
+    pub global_effort: Option<String>,
+    pub global_mode: PermissionMode,
+    pub active_model: Option<String>,
+    pub active_effort: Option<String>,
+    pub explicit_model: Option<String>,
+    pub explicit_effort: Option<String>,
+    pub explicit_mode: Option<PermissionMode>,
+}
+
+/// Pure resolver for parentless new-thread defaults:
+/// 1. Explicit launch options always win for their respective fields.
+/// 2. If the target project sets a provider and/or model:
+///    - When available: use the project's model (or provider's default model).
+///    - When unavailable: fall back to global default (if available), then the
+///      first available enabled provider. Never inherit from the focused thread.
+/// 3. If the target project sets neither provider nor model:
+///    - Follow global Settings → Composer (global default, else focused thread
+///      when available, else first available provider).
+/// 4. Effort picks explicit > project > global (> focused thread only when the
+///    project has no provider/model override and did not fall back across
+///    providers), skipping levels the resolved model's catalog rejects.
+pub(crate) fn resolve_parentless_thread(
+    inputs: ParentlessInputs<'_>,
+    is_available: impl Fn(&str) -> bool,
+    first_for: impl Fn(&str) -> Option<String>,
+    first_any: impl Fn() -> Option<String>,
+    effort_levels_of: impl Fn(&str) -> Option<Vec<String>>,
+) -> ResolvedDefaults {
+    use crate::agent::plugins::{provider_of, qualify_model};
+
+    let mode = inputs.explicit_mode.unwrap_or(inputs.global_mode);
+    let effort_ok = |model: Option<&str>, effort: &str| -> bool {
+        let Some(model) = model else { return true };
+        match effort_levels_of(model) {
+            Some(levels) => levels.iter().any(|l| l == effort),
+            None => true,
+        }
+    };
+
+    let proj_model = inputs.project.model.clone().map(qualify_model);
+    let proj_provider =
+        proj_model.as_deref().and_then(provider_of).or_else(|| inputs.project.provider.clone());
+    let proj_sets_provider_or_model = proj_provider.is_some();
+
+    let (provider, model, carry_active_effort) = if let Some(explicit) = inputs.explicit_model {
+        let qualified = qualify_model(explicit);
+        let provider = provider_of(&qualified);
+        (provider, Some(qualified), !proj_sets_provider_or_model)
+    } else if let Some(ref p) = proj_provider {
+        if is_available(p) {
+            let model = proj_model.or_else(|| first_for(p));
+            (Some(p.clone()), model, false)
+        } else {
+            let fallback_global = inputs
+                .global_model
+                .clone()
+                .map(qualify_model)
+                .filter(|m| provider_of(m).is_some_and(|id| is_available(&id)));
+            let model = fallback_global.or_else(&first_any);
+            let provider = model.as_deref().and_then(provider_of);
+            (provider, model, false)
+        }
+    } else {
+        let candidate =
+            inputs.global_model.clone().or_else(|| inputs.active_model.clone()).map(qualify_model);
+        if candidate.as_deref().and_then(provider_of).is_some_and(|id| is_available(&id)) {
+            let provider = candidate.as_deref().and_then(provider_of);
+            (provider, candidate, true)
+        } else {
+            match first_any() {
+                Some(other) => {
+                    let provider = provider_of(&other);
+                    (provider, Some(other), false)
+                }
+                None => (None, None, true),
+            }
+        }
+    };
+
+    let effort = if let Some(explicit) = inputs.explicit_effort {
+        Some(explicit)
+    } else {
+        let mut candidates: Vec<&str> = Vec::new();
+        if let Some(e) = inputs.project.effort.as_deref() {
+            candidates.push(e);
+        }
+        if let Some(e) = inputs.global_effort.as_deref() {
+            candidates.push(e);
+        }
+        if carry_active_effort && let Some(e) = inputs.active_effort.as_deref() {
+            candidates.push(e);
+        }
+        candidates.into_iter().find(|e| effort_ok(model.as_deref(), e)).map(str::to_owned)
+    };
+
+    ResolvedDefaults { provider, model, effort, mode }
+}
+
 /// Add the parent's rules a child doesn't already have, after its own.
 pub fn inherit(child: &mut Vec<String>, parent: &[String]) {
     for rule in parent {
@@ -2217,5 +2501,367 @@ mod tests {
         assert_eq!(gone_worktree_main(&main.join(".hal/worktrees/merged/sub")), Some(main.clone()));
         assert_eq!(gone_worktree_main(&main.join("gone")), None);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn test_resolve(
+        inputs: ParentlessInputs<'_>,
+        available_providers: &[&str],
+    ) -> ResolvedDefaults {
+        let is_available = |id: &str| available_providers.contains(&id);
+        let first_for = |id: &str| {
+            if !is_available(id) {
+                return None;
+            }
+            match id {
+                "hal.claude" => Some("hal.claude:claude-opus-5-5".to_owned()),
+                "hal.codex" => Some("hal.codex:gpt-5.4".to_owned()),
+                "hal.antigravity" => Some("hal.antigravity:gemini-pro".to_owned()),
+                "hal.local" => Some("hal.local:qwen3".to_owned()),
+                _ => None,
+            }
+        };
+        let first_any = || available_providers.first().and_then(|id| first_for(id));
+        let effort_levels_of = |model: &str| -> Option<Vec<String>> {
+            match model {
+                "hal.claude:claude-opus-5-5" => {
+                    Some(["low", "medium", "high", "max"].map(str::to_owned).to_vec())
+                }
+                "hal.claude:claude-sonnet-4-6" => {
+                    Some(["low", "medium", "high"].map(str::to_owned).to_vec())
+                }
+                "hal.claude:claude-haiku-5-5" => Some(Vec::new()),
+                "hal.codex:gpt-5.4" => {
+                    Some(["low", "medium", "high", "xhigh"].map(str::to_owned).to_vec())
+                }
+                "hal.antigravity:gemini-pro" => Some(["low", "high"].map(str::to_owned).to_vec()),
+                "hal.local:qwen3" => Some(["thinking", "quick"].map(str::to_owned).to_vec()),
+                _ => None,
+            }
+        };
+        resolve_parentless_thread(inputs, is_available, first_for, first_any, effort_levels_of)
+    }
+
+    fn inputs(project: &crate::settings::ProjectSettings) -> ParentlessInputs<'_> {
+        ParentlessInputs {
+            project,
+            global_model: None,
+            global_effort: None,
+            global_mode: PermissionMode::Auto,
+            active_model: None,
+            active_effort: None,
+            explicit_model: None,
+            explicit_effort: None,
+            explicit_mode: None,
+        }
+    }
+
+    #[test]
+    fn project_defaults_override_focused_thread_from_another_project() {
+        let proj_b = crate::settings::ProjectSettings {
+            provider: Some("hal.codex".into()),
+            model: Some("hal.codex:gpt-5.4".into()),
+            effort: Some("xhigh".into()),
+            ..Default::default()
+        };
+        // Project A's Claude/medium thread is focused; Project B gets Codex/gpt-5.4/xhigh.
+        let r = test_resolve(
+            ParentlessInputs {
+                global_model: Some("hal.claude:claude-sonnet-4-6".into()),
+                global_effort: Some("low".into()),
+                active_model: Some("hal.claude:claude-opus-5-5".into()),
+                active_effort: Some("medium".into()),
+                ..inputs(&proj_b)
+            },
+            &["hal.claude", "hal.codex"],
+        );
+        assert_eq!(r.provider.as_deref(), Some("hal.codex"));
+        assert_eq!(r.model.as_deref(), Some("hal.codex:gpt-5.4"));
+        assert_eq!(r.effort.as_deref(), Some("xhigh"));
+    }
+
+    #[test]
+    fn project_provider_only_uses_providers_default_model_without_leaking_focused_effort() {
+        let proj_b = crate::settings::ProjectSettings {
+            provider: Some("hal.codex".into()),
+            ..Default::default()
+        };
+        let r = test_resolve(
+            ParentlessInputs {
+                active_model: Some("hal.claude:claude-opus-5-5".into()),
+                active_effort: Some("max".into()),
+                ..inputs(&proj_b)
+            },
+            &["hal.claude", "hal.codex"],
+        );
+        assert_eq!(r.provider.as_deref(), Some("hal.codex"));
+        assert_eq!(r.model.as_deref(), Some("hal.codex:gpt-5.4"));
+        assert_eq!(r.effort, None, "must not inherit focused thread's effort");
+    }
+
+    #[test]
+    fn explicit_launch_options_win_per_field_over_project_defaults() {
+        let proj_b = crate::settings::ProjectSettings {
+            provider: Some("hal.codex".into()),
+            model: Some("hal.codex:gpt-5.4".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        // Explicit model overrides model/provider; omitted effort keeps project effort.
+        let r = test_resolve(
+            ParentlessInputs {
+                active_model: Some("hal.antigravity:gemini-pro".into()),
+                active_effort: Some("low".into()),
+                explicit_model: Some("hal.claude:claude-sonnet-4-6".into()),
+                ..inputs(&proj_b)
+            },
+            &["hal.claude", "hal.codex", "hal.antigravity"],
+        );
+        assert_eq!(r.provider.as_deref(), Some("hal.claude"));
+        assert_eq!(r.model.as_deref(), Some("hal.claude:claude-sonnet-4-6"));
+        assert_eq!(r.effort.as_deref(), Some("high"));
+
+        // Explicit effort overrides effort; omitted model keeps project model/provider.
+        let r = test_resolve(
+            ParentlessInputs {
+                active_model: Some("hal.claude:claude-opus-5-5".into()),
+                active_effort: Some("low".into()),
+                explicit_effort: Some("medium".into()),
+                ..inputs(&proj_b)
+            },
+            &["hal.claude", "hal.codex"],
+        );
+        assert_eq!(r.provider.as_deref(), Some("hal.codex"));
+        assert_eq!(r.model.as_deref(), Some("hal.codex:gpt-5.4"));
+        assert_eq!(r.effort.as_deref(), Some("medium"));
+
+        // Explicit model with no effort support drops incompatible project effort.
+        let r = test_resolve(
+            ParentlessInputs {
+                explicit_model: Some("hal.claude:claude-haiku-5-5".into()),
+                ..inputs(&proj_b)
+            },
+            &["hal.claude", "hal.codex"],
+        );
+        assert_eq!(r.model.as_deref(), Some("hal.claude:claude-haiku-5-5"));
+        assert_eq!(r.effort, None);
+    }
+
+    #[test]
+    fn unavailable_project_provider_falls_back_to_global_then_first_available_never_focused() {
+        let proj_b = crate::settings::ProjectSettings {
+            provider: Some("hal.codex".into()),
+            model: Some("hal.codex:gpt-5.4".into()),
+            effort: Some("xhigh".into()),
+            ..Default::default()
+        };
+        // Codex unavailable; global is Claude Sonnet / medium; focused is Antigravity / low.
+        // Must fall back to global Sonnet (NOT focused Antigravity), and xhigh (unsupported by
+        // Sonnet) falls back to global medium!
+        let r = test_resolve(
+            ParentlessInputs {
+                global_model: Some("hal.claude:claude-sonnet-4-6".into()),
+                global_effort: Some("medium".into()),
+                active_model: Some("hal.antigravity:gemini-pro".into()),
+                active_effort: Some("low".into()),
+                ..inputs(&proj_b)
+            },
+            &["hal.claude", "hal.antigravity"],
+        );
+        assert_eq!(r.provider.as_deref(), Some("hal.claude"));
+        assert_eq!(r.model.as_deref(), Some("hal.claude:claude-sonnet-4-6"));
+        assert_eq!(r.effort.as_deref(), Some("medium"));
+
+        // Global unset; Codex unavailable; Antigravity focused; Claude is first available.
+        // Must fall back to first available (Claude Opus), NOT focused Antigravity, and drop
+        // unsupported xhigh effort cleanly.
+        let r = test_resolve(
+            ParentlessInputs {
+                active_model: Some("hal.antigravity:gemini-pro".into()),
+                active_effort: Some("low".into()),
+                ..inputs(&proj_b)
+            },
+            &["hal.claude", "hal.antigravity"],
+        );
+        assert_eq!(r.provider.as_deref(), Some("hal.claude"));
+        assert_eq!(r.model.as_deref(), Some("hal.claude:claude-opus-5-5"));
+        assert_eq!(r.effort, None);
+
+        // If project effort IS supported by the fallback model, keep it.
+        let proj_high = crate::settings::ProjectSettings {
+            provider: Some("hal.codex".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        let r = test_resolve(
+            ParentlessInputs {
+                active_model: Some("hal.antigravity:gemini-pro".into()),
+                active_effort: Some("low".into()),
+                ..inputs(&proj_high)
+            },
+            &["hal.claude", "hal.antigravity"],
+        );
+        assert_eq!(r.provider.as_deref(), Some("hal.claude"));
+        assert_eq!(r.effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn unset_project_follows_global_and_current_thread_carry_over() {
+        let unset = crate::settings::ProjectSettings::default();
+        // Global unset -> carries over focused thread's model and effort.
+        let r = test_resolve(
+            ParentlessInputs {
+                active_model: Some("hal.codex:gpt-5.4".into()),
+                active_effort: Some("high".into()),
+                ..inputs(&unset)
+            },
+            &["hal.claude", "hal.codex"],
+        );
+        assert_eq!(r.provider.as_deref(), Some("hal.codex"));
+        assert_eq!(r.model.as_deref(), Some("hal.codex:gpt-5.4"));
+        assert_eq!(r.effort.as_deref(), Some("high"));
+
+        // Project sets ONLY effort -> inherits global/focused model + project effort.
+        let effort_only =
+            crate::settings::ProjectSettings { effort: Some("low".into()), ..Default::default() };
+        let r = test_resolve(
+            ParentlessInputs {
+                active_model: Some("hal.codex:gpt-5.4".into()),
+                active_effort: Some("high".into()),
+                ..inputs(&effort_only)
+            },
+            &["hal.claude", "hal.codex"],
+        );
+        assert_eq!(r.model.as_deref(), Some("hal.codex:gpt-5.4"));
+        assert_eq!(r.effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn child_inherits_parent_over_project_defaults_and_untouched_move_applies_defaults() {
+        let app = gpui::TestAppContext::single();
+        let tmp = std::env::temp_dir().join(format!("hal-multi-{}", uuid::Uuid::new_v4()));
+        let proj_a = tmp.join("alpha");
+        let proj_b = tmp.join("beta");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        app.update(|cx| {
+            let state = cx.new(|cx| AppState::new(None, Index::default(), cx));
+            // Create parent in proj_a with explicit Codex/high.
+            let parent = state.update(cx, |s, cx| {
+                s.start_thread_with(
+                    proj_a.clone(),
+                    None,
+                    NewThread {
+                        model: Some("hal.codex:gpt-5.4".into()),
+                        effort: Some("high".into()),
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            });
+            let parent_id = parent.read(cx).id.clone();
+
+            // Child with parent created in proj_b inherits parent's Codex/high.
+            let child = state.update(cx, |s, cx| {
+                s.start_thread_with(
+                    proj_b.clone(),
+                    None,
+                    NewThread {
+                        parent: Some(ThreadParent::Thread(parent_id.clone())),
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            });
+            assert_eq!(child.read(cx).provider.as_deref(), Some("hal.codex"));
+            assert_eq!(child.read(cx).model.as_deref(), Some("hal.codex:gpt-5.4"));
+            assert_eq!(child.read(cx).effort.as_deref(), Some("high"));
+
+            // Child with explicit effort override keeps parent's model/provider and overrides effort.
+            let child_override = state.update(cx, |s, cx| {
+                s.start_thread_with(
+                    proj_b.clone(),
+                    None,
+                    NewThread {
+                        effort: Some("low".into()),
+                        parent: Some(ThreadParent::Thread(parent_id)),
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            });
+            assert_eq!(child_override.read(cx).model.as_deref(), Some("hal.codex:gpt-5.4"));
+            assert_eq!(child_override.read(cx).effort.as_deref(), Some("low"));
+
+            // Untouched thread applies defaults; started thread ignores apply_project_defaults.
+            let fresh = cx.new(|_| {
+                Thread::new(
+                    proj_a.clone(),
+                    Some("hal.claude:claude-opus-5-5".into()),
+                    Some("medium".into()),
+                    PermissionMode::Auto,
+                )
+            });
+            assert!(fresh.read(cx).is_untouched());
+            fresh.update(cx, |t, cx| {
+                t.apply_project_defaults(
+                    Some("hal.codex".into()),
+                    Some("hal.codex:gpt-5.4".into()),
+                    Some("high".into()),
+                    true,
+                    true,
+                    cx,
+                );
+            });
+            assert_eq!(fresh.read(cx).provider.as_deref(), Some("hal.codex"));
+            assert_eq!(fresh.read(cx).model.as_deref(), Some("hal.codex:gpt-5.4"));
+            assert_eq!(fresh.read(cx).effort.as_deref(), Some("high"));
+
+            // Started thread is NOT untouched, so apply_project_defaults is a no-op.
+            fresh.update(cx, |t, _| {
+                t.session_id = Some("sess-1".into());
+            });
+            assert!(!fresh.read(cx).is_untouched());
+            fresh.update(cx, |t, cx| {
+                t.apply_project_defaults(
+                    Some("hal.claude".into()),
+                    Some("hal.claude:claude-sonnet-4-6".into()),
+                    Some("low".into()),
+                    true,
+                    true,
+                    cx,
+                );
+            });
+            assert_eq!(fresh.read(cx).model.as_deref(), Some("hal.codex:gpt-5.4"));
+            assert_eq!(fresh.read(cx).effort.as_deref(), Some("high"));
+        });
+
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn project_root_in_memory_resolves_exact_worktree_nested_and_symlink_without_git() {
+        let tmp = std::env::temp_dir().join(format!("hal-inmem-{}", uuid::Uuid::new_v4()));
+        let outer = tmp.join("workspace");
+        let inner = outer.join("service");
+        let worktree = inner.join(".hal/worktrees/feat-1");
+        let link = tmp.join("service-link");
+        std::fs::create_dir_all(&worktree).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&inner, &link).unwrap();
+
+        let projects = [outer.as_path(), inner.as_path()];
+        assert_eq!(project_root_from_paths(&inner, projects.iter().copied()), inner);
+        assert_eq!(project_root_from_paths(&worktree, projects.iter().copied()), inner);
+        assert_eq!(project_root_from_paths(&outer.join("other"), projects.iter().copied()), outer);
+        #[cfg(unix)]
+        assert_eq!(
+            project_root_from_paths(&link.join(".hal/worktrees/feat-1"), projects.iter().copied()),
+            inner
+        );
+        let outside = tmp.join("unrelated");
+        assert_eq!(project_root_from_paths(&outside, projects.iter().copied()), outside);
+
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 }

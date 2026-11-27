@@ -1,12 +1,19 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795752738,
+      "by": "Paulius Imbrasas",
+      "text": "Implemented unified Settings → Projects and per-project default provider, model, and reasoning effort on branch t-mlyt-project-model-defaults. Added ProjectSettings in src/settings.rs, parentless resolution and fallback across interactive/background/worktree/move flows in src/app_state.rs, src/agent/plugins.rs, and src/thread.rs, additive WIT/SDK APIs in plugins/sdk, and Settings → Projects plus sidebar/layouts/composer/conversation integrations. Verified with host and plugin unit tests (11 new), wasm32-wasip2 builds, rust-lint (0 warnings in scope), rustfmt, and live multi-project background instance tests.",
+      "thread": "T-mlyt: Default provider, model and effort per project"
+    }
+  ],
   "created": 1795712327,
   "description": "Let users set a project's default provider, model and reasoning effort. Use the target project's defaults for new threads with no parent thread, including background starts and new worktrees in that project. Explicit launch options win for their respective fields. A child with a parent thread inherits the parent's model/provider and effort for omitted options. Define fallback for unset project defaults or unavailable providers and cover multiple projects with a different thread focused.",
   "id": "T-mlyt",
   "labels": [],
   "priority": 0,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Set default provider, model and effort per project",
-  "updated": 1795712327
+  "updated": 1795752738
 }

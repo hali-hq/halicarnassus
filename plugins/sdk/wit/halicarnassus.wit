@@ -1772,6 +1772,21 @@ interface types {
         mode: option<permission-mode>,
     }
 
+    /// Per-project overrides (Settings → Projects). Unset fields inherit
+    /// defaults (folder name, derived initials, global new-thread defaults).
+    record project-settings {
+        /// Custom display name. None: the folder's name.
+        name: option<string>,
+        /// Custom initials for the project icon badge. None: derived from name.
+        initials: option<string>,
+        /// Default provider plugin id (e.g. "hal.codex") for new parentless threads.
+        provider: option<string>,
+        /// Default qualified model id (e.g. "hal.codex:gpt-5.4") for new parentless threads.
+        model: option<string>,
+        /// Default reasoning effort for new parentless threads.
+        effort: option<string>,
+    }
+
     record claude-config-info {
         /// The folder in use.
         current: string,
@@ -2054,7 +2069,7 @@ interface host {
         thread-options,
         slash-command, permission-mode, plugin-status, plugin-update, plugin-build, plugin-source, source-git, surface-ref, command-ref, command-state,
         settings-section, settings-item, keybinding,
-        toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
+        toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults, project-settings,
         file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, workspace-context, catalog-entry, catalog-item, backdrop-spec,
         input-span, input-chip, message-sender, work-location, mention-source, send-options,
         background-task, extension, extension-ref, axis, drag-state, drag-card, reference-hover,
@@ -2753,6 +2768,12 @@ interface host {
     /// Changing the mode to anything but `ask` or `plan` needs the "threads"
     /// capability.
     set-new-thread-defaults: func(defaults: thread-defaults) -> result<_, string>;
+    /// Saved overrides for the project at `path` (all fields none when unset).
+    get-project-settings: func(path: string) -> project-settings;
+    /// All projects with saved overrides, as (path, settings) pairs.
+    all-project-settings: func() -> list<tuple<string, project-settings>>;
+    /// Save overrides for the project at `path`. Clearing all fields removes the override.
+    set-project-settings: func(path: string, settings: project-settings) -> result<_, string>;
 
     // ---- Storage (per plugin, persisted) --------------------------------------
     kv-get: func(key: string) -> option<string>;

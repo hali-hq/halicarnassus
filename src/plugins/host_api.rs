@@ -558,7 +558,7 @@ impl Host for HostState {
                 id: a.id.clone(),
                 title: a.title.clone(),
                 project: a.project.display().to_string(),
-                project_name: app_state::project_name(&a.project).to_string(),
+                project_name: app_state::display_project_name(&a.project).to_string(),
                 preview: a.preview.clone(),
                 updated_at: a.updated_at,
                 archived_at: a.archived_at,
@@ -1374,6 +1374,61 @@ impl Host for HostState {
         })
     }
 
+    fn get_project_settings(&mut self, path: String) -> t::ProjectSettings {
+        self.reads("get-project-settings", &[Topic::Settings], Read::List);
+        to_wit_project_settings(crate::settings::project_settings(Path::new(&path)))
+    }
+
+    fn all_project_settings(&mut self) -> Vec<(String, t::ProjectSettings)> {
+        self.reads("all-project-settings", &[Topic::Settings], Read::List);
+        let saved = crate::settings::all_project_settings();
+        if saved.is_empty() {
+            return Vec::new();
+        }
+        let cx = self.app();
+        let state = app_state::get(cx);
+        let known_by_canonical: std::collections::HashMap<PathBuf, String> = state
+            .read(cx)
+            .projects
+            .iter()
+            .map(|p| {
+                (crate::settings::canonical_project_path(&p.path), p.path.display().to_string())
+            })
+            .collect();
+        saved
+            .into_iter()
+            .map(|(path, s)| {
+                // Use the exact path string `host::projects()` reports so symlink
+                // aliases (e.g. `/tmp` vs `/private/tmp`) match in plugins.
+                let canonical = crate::settings::canonical_project_path(&path);
+                let display_path = known_by_canonical
+                    .get(&canonical)
+                    .cloned()
+                    .unwrap_or_else(|| path.display().to_string());
+                (display_path, to_wit_project_settings(s))
+            })
+            .collect()
+    }
+
+    fn set_project_settings(
+        &mut self,
+        path: String,
+        settings: t::ProjectSettings,
+    ) -> Result<(), String> {
+        let path_buf = PathBuf::from(&path);
+        let next = crate::settings::ProjectSettings {
+            name: settings.name,
+            initials: settings.initials,
+            provider: settings.provider,
+            model: settings.model,
+            effort: settings.effort,
+        };
+        crate::settings::set_project_settings(&path_buf, next)?;
+        self.effects.push(Effect::Changed(Topics::of(Topic::Settings)));
+        self.effects.push(Effect::SyncProjectName(path_buf));
+        Ok(())
+    }
+
     // ---- Storage -----------------------------------------------------------------
 
     fn kv_get(&mut self, key: String) -> Option<String> {
@@ -2049,6 +2104,16 @@ fn from_wit_rules(rules: t::PermissionRules) -> thread::PermissionRules {
         allow: clean(rules.allow),
         deny: clean(rules.deny),
         ask: clean(rules.ask),
+    }
+}
+
+fn to_wit_project_settings(s: crate::settings::ProjectSettings) -> t::ProjectSettings {
+    t::ProjectSettings {
+        name: s.name,
+        initials: s.initials,
+        provider: s.provider,
+        model: s.model,
+        effort: s.effort,
     }
 }
 
