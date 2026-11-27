@@ -1030,14 +1030,22 @@ impl Pane {
             return div();
         };
         let name = row.path.rsplit('/').next().unwrap_or(row.path);
+        // Indent outside the highlight so nested rows don't carry a wide blank
+        // bar on the left; files also skip the 12px chevron + 5px gap slot so
+        // their icons stay aligned with sibling folders.
+        let indent = if row.flat {
+            0.
+        } else {
+            row.depth as f32 * crate::INDENT + if row.dir { 0. } else { 17. }
+        };
         let mut el = div()
             .id(format!("row:{}", row.path))
             .flex_row()
             .items_center()
+            .min_w_0()
             .gap(5.)
             .h(ROW_H)
-            .pl(6. + row.depth as f32 * crate::INDENT)
-            .pr(6.)
+            .px(6.)
             .rounded(5.)
             .when(row.selected, |d| d.bg("surface-raised").text_color("text"))
             .when(!row.selected, |d| d.text_color("text-muted"))
@@ -1080,12 +1088,12 @@ impl Pane {
                 );
         } else {
             el = el
-                .child(if row.dir {
-                    icon(if row.expanded { "chevron-down" } else { "chevron-right" })
-                        .size(12.)
-                        .text_color("text-faint")
-                } else {
-                    div().size(12.).flex_none()
+                .when(row.dir, |d| {
+                    d.child(
+                        icon(if row.expanded { "chevron-down" } else { "chevron-right" })
+                            .size(12.)
+                            .text_color("text-faint"),
+                    )
                 })
                 .child(
                     icon(match (row.dir, row.expanded) {
@@ -1106,8 +1114,10 @@ impl Pane {
                     d.child(div().flex_none().size(6.).rounded(3.).bg(color))
                 });
         }
-        el.when_some(diff, |d, diff| d.child(diff))
-            .when(row.menu, |d| d.child(self.context_menu(row.path, row.dir, row.mark)))
+        let pill = el
+            .when_some(diff, |d, diff| d.child(diff))
+            .when(row.menu, |d| d.child(self.context_menu(row.path, row.dir, row.mark)));
+        div().w_full().flex_row().items_center().pl(indent).child(pill)
     }
 
     /// The filter box, the tree (or filter matches) and the selection footer;
