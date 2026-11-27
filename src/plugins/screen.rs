@@ -134,6 +134,8 @@ pub struct Screen {
     popups: Vec<Popup>,
     /// When the user last clicked or pressed a key that moves about.
     user_input: Option<Instant>,
+    /// When the user last clicked or pressed any key, typing included.
+    any_input: Option<Instant>,
 }
 
 /// An overlay drawn with `click-outside` handlers: a menu, a popover.
@@ -367,8 +369,11 @@ const MOVING_KEYS: [&str; 11] =
 /// The user clicked (`keystroke` is none) or pressed `keystroke`: note it if
 /// it moves about rather than types (see `user-input-age`).
 pub fn note_user_input(keystroke: Option<&gpui::Keystroke>, cx: &mut App) {
+    let screen = cx.default_global::<Screen>();
+    let now = Instant::now();
+    screen.any_input = Some(now);
     if keystroke.is_none_or(moves_about) {
-        cx.default_global::<Screen>().user_input = Some(Instant::now());
+        screen.user_input = Some(now);
     }
 }
 
@@ -380,6 +385,12 @@ fn moves_about(keystroke: &gpui::Keystroke) -> bool {
 /// How long ago the user last clicked or pressed a key that moves about.
 pub fn user_input_age(cx: &App) -> Option<Duration> {
     cx.try_global::<Screen>()?.user_input.map(|at| at.elapsed())
+}
+
+/// How long ago the user last clicked or pressed any key (see `updater`'s
+/// idle restart).
+pub fn any_input_age(cx: &App) -> Option<Duration> {
+    cx.try_global::<Screen>()?.any_input.map(|at| at.elapsed())
 }
 
 /// Move focus to a view (or none). Plugins hear `focus-changed`, and the

@@ -252,6 +252,8 @@ hal: drive the running Halicarnassus app.
   hal update install                download the newer release, put it in place of this copy
                                     and restart in place
   hal update channel <production|off>  follow the latest release, or don't look
+  hal update install-mode <automatic|ask>  install a newer release by itself (restarting in
+                                    place when the app is idle), or offer it first
   hal thread …                      start threads, message them, read them (`hal thread`)
   hal call <plugin> <method> [args…]  run a plugin's own command (e.g. `hal call tasks help`)
   hal status [id]                   plugins: state, source, which build (when, git commit, worktree), errors
@@ -470,6 +472,19 @@ async fn run(
                     .and_then(|channel| crate::updater::set_channel(channel, cx))
                 {
                     Ok(()) => ok(format!("Update channel: {name}")),
+                    Err(err) => fail(err),
+                }
+            })
+        }
+        (Some("update"), Some("install-mode")) => {
+            let Some(name) = arg(2) else {
+                return fail("Usage: hal update install-mode <automatic|ask>");
+            };
+            cx.update(|cx| {
+                match crate::updater::parse_install_mode(name)
+                    .and_then(|mode| crate::updater::set_install_mode(mode, cx))
+                {
+                    Ok(()) => ok(format!("Install mode: {name}")),
                     Err(err) => fail(err),
                 }
             })

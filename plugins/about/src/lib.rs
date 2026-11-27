@@ -159,6 +159,8 @@ fn update_line(updates: &AppUpdates) -> Option<(String, bool)> {
     let newer = updates.newer.as_ref().map(|r| r.version.as_str());
     Some(match (updates.phase.as_str(), newer) {
         ("downloading", Some(v)) => (format!("Downloading {v}…"), false),
+        ("ready", Some(v)) => (format!("{v} is downloaded and ready to install"), true),
+        ("installing", Some(v)) => (format!("Installing {v}…"), false),
         ("installed", Some(v)) => (format!("{v} is installed: restarting…"), false),
         ("checking", _) => ("Checking for updates…".to_owned(), false),
         (_, Some(v)) => (format!("Version {v} is available"), true),
@@ -174,10 +176,12 @@ fn update_line(updates: &AppUpdates) -> Option<(String, bool)> {
 /// The updater's line and its buttons.
 fn update_row(updates: &AppUpdates) -> Option<El> {
     let (line, news) = update_line(updates)?;
-    let busy = matches!(updates.phase.as_str(), "checking" | "downloading");
+    let busy = matches!(updates.phase.as_str(), "checking" | "downloading" | "installing");
     let buttons = div().flex_row().gap(8.).flex_none().when(!busy, |d| match &updates.newer {
-        Some(release) if updates.phase == "installed" => {
-            d.child(primary_button("Restart").on_click("install").tooltip(release.version.clone()))
+        Some(release) if matches!(updates.phase.as_str(), "ready" | "installed") => {
+            d.child(ghost_button("Release notes").on_click("notes")).child(
+                primary_button("Restart now").on_click("install").tooltip(release.version.clone()),
+            )
         }
         Some(release) => d
             .child(ghost_button("Release notes").on_click("notes"))
@@ -213,28 +217,45 @@ fn channel_row(updates: &AppUpdates) -> Option<El> {
     if !updates.supported {
         return None;
     }
-    let choice = |label: &str, channel: &str| {
-        let action = format!("channel:{channel}");
-        if updates.channel == channel {
-            primary_button(label).on_click(action)
+    Some(choice_row(
+        "Updates",
+        "channel",
+        &updates.channel,
+        &[("Latest release", "production"), ("Off", "off")],
+    ))
+}
+
+/// Settings' install picker: whether a newer release goes in by itself.
+/// Nothing to pick while updates are off.
+fn install_row(updates: &AppUpdates, mode: &str) -> Option<El> {
+    if !updates.supported || updates.channel == "off" {
+        return None;
+    }
+    Some(choice_row(
+        "Install",
+        "install-mode",
+        mode,
+        &[("When idle", "automatic"), ("Ask first", "ask")],
+    ))
+}
+
+/// A label and a button per choice, `current`'s highlighted. A click is the
+/// action `<action>:<value>`.
+fn choice_row(label: &str, action: &str, current: &str, choices: &[(&str, &str)]) -> El {
+    let buttons = choices.iter().fold(div().flex_row().gap(6.), |row, (label, value)| {
+        let click = format!("{action}:{value}");
+        row.child(if current == *value {
+            primary_button(*label).on_click(click)
         } else {
-            button(label).on_click(action)
-        }
-    };
-    Some(
-        div()
-            .flex_row()
-            .items_center()
-            .gap(12.)
-            .child(text("Updates").text_sm().text_color("text-muted").w(96.).flex_none())
-            .child(
-                div()
-                    .flex_row()
-                    .gap(6.)
-                    .child(choice("Latest release", "production"))
-                    .child(choice("Off", "off")),
-            ),
-    )
+            button(*label).on_click(click)
+        })
+    });
+    div()
+        .flex_row()
+        .items_center()
+        .gap(12.)
+        .child(text(label).text_sm().text_color("text-muted").w(96.).flex_none())
+        .child(buttons)
 }
 
 /// `path` with the home folder written `~`.
@@ -292,7 +313,11 @@ impl About {
             .child(header)
             .when_some(update_row(&updates), |d, row| d.child(row))
             .child(table)
-            .when(in_settings, |d| d.when_some(channel_row(&updates), |d, row| d.child(row)))
+            .when(in_settings, |d| {
+                let mode = host::update_install_mode();
+                let rows = [channel_row(&updates), install_row(&updates, &mode)];
+                d.child(div().flex_col().gap(6.).children(rows.into_iter().flatten()))
+            })
             .when(in_settings, |d| {
                 d.child(data_folder_row(
                     &host::data_folders(),
@@ -407,6 +432,9 @@ impl Plugin for About {
                 let channel = a.trim_start_matches("channel:");
                 logged(host::set_update_channel(channel));
             }
+            UiEvent::Action(a) if a.starts_with("install-mode:") => {
+                logged(host::set_update_install_mode(a.trim_start_matches("install-mode:")));
+            }
             _ => {}
         }
     }
@@ -464,6 +492,20 @@ mod tests {
         assert_eq!(line(&off).unwrap().0, "Updates are off");
         assert!(update_row(&AppUpdates { supported: false, ..updates("idle", None) }).is_none());
         assert!(channel_row(&updates("idle", None)).is_some());
+        assert_eq!(
+            line(&updates("ready", Some("0.2.0"))),
+            Some(("0.2.0 is downloaded and ready to install".into(), true))
+        );
+        assert_eq!(line(&updates("installing", Some("0.2.0"))).unwrap().0, "Installing 0.2.0…");
+    }
+
+    #[test]
+    fn the_install_choice_shows_only_while_updates_are_on() {
+        assert!(install_row(&updates("idle", None), "automatic").is_some());
+        let off = AppUpdates { channel: "off".into(), ..updates("idle", None) };
+        assert!(install_row(&off, "automatic").is_none());
+        let source = AppUpdates { supported: false, ..updates("idle", None) };
+        assert!(install_row(&source, "ask").is_none());
     }
 
     #[test]

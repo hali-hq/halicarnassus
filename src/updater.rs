@@ -3,9 +3,27 @@
 //! A release build (made by `.github/workflows/release.yml` from a `v*` tag,
 //! see `build.rs`) looks for a newer release of `HAL_RELEASE_REPO` soon after
 //! it starts and every few hours, unless the user turned that off
-//! (`settings::UpdateChannel::Off`). A newer one gets a toast; Install
-//! downloads its zip, puts the app in it in place of this one and restarts in
-//! place (`handoff::restart`), so conversations and terminals keep running.
+//! (`settings::UpdateChannel::Off`). Installing downloads its zip and stages
+//! the app in it next to this one (`.<name>.app.new`), then puts it in place
+//! and restarts in place (`handoff::restart`), so conversations and terminals
+//! keep running. The swap waits for the restart, so the bundle on disk always
+//! matches the host that's running (its plugins, its `hal`).
+//!
+//! How a newer release goes in (`settings::UpdateInstall`):
+//!
+//! - **Automatic** (the default): it downloads at once, and goes in at the
+//!   first quiet moment ([`idle`]): no input for a while, nothing asking the
+//!   user anything. While the first-run welcome is up, at once.
+//! - **Ask**: a toast offers it, and nothing happens until Install.
+//!
+//! An update that doesn't start mustn't strand anyone, least of all one that
+//! went in by itself. So the replaced app is kept (`.<name>.app.old`) and a
+//! ledger in the data folder (`update.json`) notes the update as pending
+//! until the new build has run for a little while ([`CONFIRM_AFTER`]). If the
+//! app is launched again with it still pending, the last start failed:
+//! [`guard_boot`], early in `main`, puts the old app back, runs it, and that
+//! version is no longer installed by itself. That only helps when the new
+//! build gets as far as `main`; one that can't even load stays broken.
 //!
 //! A copy built from a source tree never updates itself: that's what
 //! `scripts/install.sh` is for.
@@ -24,16 +42,16 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{App, AppContext as _, Global, Task};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     instance::VERSION,
     plugins::{manager, notifications, registry, runtime::t},
-    settings::{self, UpdateChannel},
+    settings::{self, UpdateChannel, UpdateInstall},
 };
 
 /// The repo whose releases this build follows.
@@ -43,10 +61,24 @@ const REPO: &str = env!("HAL_RELEASE_REPO");
 const RELEASE_VERSION: &str = env!("HAL_RELEASE_VERSION");
 /// The key of the update toast.
 const KEY: &str = "hal.update";
+/// The key of the toast saying what the last update did.
+const RESULT_KEY: &str = "hal.update.result";
 /// How long after starting to look first: not while the app is still busy
 /// starting, or restarting after an update.
 const FIRST_CHECK: Duration = Duration::from_secs(60);
 const CHECK_EVERY: Duration = Duration::from_secs(4 * 60 * 60);
+/// How often a downloaded update looks for a quiet moment to go in.
+const IDLE_POLL: Duration = Duration::from_secs(30);
+/// Quiet enough to restart: no click or key for this long with the app in
+/// front, or this long with it behind other apps.
+const IDLE_IN_FRONT: Duration = Duration::from_secs(10 * 60);
+const IDLE_BEHIND: Duration = Duration::from_secs(2 * 60);
+/// How long a new build runs before its update counts as a good one.
+const CONFIRM_AFTER: Duration = Duration::from_secs(15);
+/// The first-run welcome's panels: restarting under it interrupts nothing.
+const ONBOARDING: &str = "hal.onboarding/";
+/// The ledger, in the data folder.
+const LEDGER: &str = "update.json";
 
 /// A release of the app.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +100,11 @@ pub enum Phase {
     Idle,
     Checking,
     Downloading,
+    /// The newer release is downloaded and staged next to this copy: it
+    /// goes in when the app is idle, or on Install.
+    Ready,
+    /// Putting it in place of this copy.
+    Applying,
     /// The newer release is in place of this copy; a restart runs it.
     Installed,
 }
@@ -77,6 +114,7 @@ pub enum Phase {
 pub struct Status {
     pub supported: bool,
     pub channel: UpdateChannel,
+    pub install: UpdateInstall,
     pub phase: Phase,
     /// The latest release, when it's newer than this copy.
     pub newer: Option<Release>,
@@ -93,6 +131,13 @@ struct Updates {
     error: Option<String>,
     /// The version the toast was last sent for: once a run is enough.
     told: Option<String>,
+    /// The user asked to install: restart as soon as the download is in,
+    /// not when the app is idle.
+    restart_now: bool,
+    /// [`wait_until_idle`] is looking.
+    waiting: bool,
+    /// When [`start`] ran: how long the app has been quiet, before any input.
+    started: Option<Instant>,
 }
 
 impl Global for Updates {}
@@ -116,6 +161,7 @@ pub fn status(cx: &App) -> Status {
     Status {
         supported: supported(),
         channel: channel(),
+        install: install_mode(),
         phase: state.map(|s| s.phase).unwrap_or_default(),
         newer: state.and_then(|s| s.newer.clone()),
         checked: state.and_then(|s| s.checked),
@@ -123,11 +169,29 @@ pub fn status(cx: &App) -> Status {
     }
 }
 
-/// At startup: look for updates now and then, while the channel says to.
+/// At startup: finish what the last update started (see [`guard_boot`]), then
+/// look for updates now and then, while the channel says to.
 pub fn start(cx: &mut App) {
     if !supported() {
         return;
     }
+    cx.default_global::<Updates>().started = Some(Instant::now());
+    cx.spawn(async move |cx| {
+        let ledger = cx.background_spawn(async move { Ledger::read() }).await;
+        cx.update(|cx| after_boot(&ledger, cx));
+        if ledger.pending.is_none() {
+            cx.background_spawn(async move { tidy() }).await;
+            return;
+        }
+        // Started cleanly: a later launch mustn't take this one for a failed
+        // start and go back. Nor when the user quits it before then.
+        cx.update(|cx| {
+            cx.on_app_quit(|_| async { confirm(false) }).detach();
+        });
+        cx.background_executor().timer(CONFIRM_AFTER).await;
+        cx.background_spawn(async move { confirm(true) }).await;
+    })
+    .detach();
     let first = if test_feed().is_some() { Duration::from_secs(3) } else { FIRST_CHECK };
     cx.spawn(async move |cx| {
         cx.background_executor().timer(first).await;
@@ -141,14 +205,16 @@ pub fn start(cx: &mut App) {
     .detach();
 }
 
-/// Ask for the latest release now. Done when the answer is in.
+/// Ask for the latest release now. Done when the answer is in. A newer one
+/// is downloaded at once when updates install automatically, else offered.
 pub fn check(cx: &mut App) -> Task<()> {
     if !supported() || cx.default_global::<Updates>().phase != Phase::Idle {
         return Task::ready(());
     }
     change(cx, |u| u.phase = Phase::Checking);
     cx.spawn(async move |cx| {
-        let latest = cx.background_spawn(async move { latest() }).await;
+        let (latest, skip) =
+            cx.background_spawn(async move { (latest(), Ledger::read().skip) }).await;
         cx.update(|cx| {
             if let Err(err) = &latest {
                 log!("[updater] couldn't check for updates: {err}");
@@ -168,19 +234,32 @@ pub fn check(cx: &mut App) -> Task<()> {
                     Err(err) => u.error = Some(err),
                 }
             });
-            let state = cx.default_global::<Updates>();
-            if let Some(newer) = state.newer.clone()
-                && state.told.as_ref() != Some(&newer.version)
-            {
-                state.told = Some(newer.version.clone());
-                tell(&newer, cx);
+            let Some(newer) = cx.default_global::<Updates>().newer.clone() else { return };
+            // One that failed to start here before waits for the user's say.
+            let automatic = install_mode() == UpdateInstall::Automatic
+                && newer.asset.is_some()
+                && skip.as_deref() != Some(newer.version.as_str());
+            if automatic {
+                download(newer, cx);
+                return;
             }
+            offer(&newer, cx);
         })
     })
 }
 
-/// Install the newer release: download it, put it in place of this copy and
-/// restart in place. Once it's in place, restart (again).
+/// The toast offering `release`, once a run.
+fn offer(release: &Release, cx: &mut App) {
+    let state = cx.default_global::<Updates>();
+    if state.told.as_ref() != Some(&release.version) {
+        state.told = Some(release.version.clone());
+        tell(release, cx);
+    }
+}
+
+/// Install the newer release now: download it unless that's done, put it in
+/// place of this copy and restart in place. Once it's in place, restart
+/// (again).
 pub fn install(cx: &mut App) -> Result<(), String> {
     if !supported() {
         return Err("This copy was built from source: it doesn't update itself \
@@ -190,17 +269,48 @@ pub fn install(cx: &mut App) -> Result<(), String> {
     let state = cx.default_global::<Updates>();
     match state.phase {
         Phase::Installed => return crate::handoff::restart(cx),
-        Phase::Downloading => return Err("The update is downloading already.".to_owned()),
+        Phase::Ready => {
+            apply(cx);
+            return Ok(());
+        }
+        Phase::Applying => return Err("The update is going in already.".to_owned()),
+        // Downloading by itself: restart as soon as it's in.
+        Phase::Downloading => {
+            state.restart_now = true;
+            return Ok(());
+        }
         Phase::Idle | Phase::Checking => {}
     }
     let release = state.newer.clone().ok_or("There's no newer release to install.")?;
-    let asset = release.asset.clone().ok_or_else(|| {
-        format!("Release {} has no build for this Mac ({}).", release.version, asset_name())
-    })?;
+    if release.asset.is_none() {
+        return Err(format!(
+            "Release {} has no build for this Mac ({}).",
+            release.version,
+            asset_name()
+        ));
+    }
+    bundle_path()?;
+    state.restart_now = true;
+    download(release, cx);
+    Ok(())
+}
+
+/// This copy's app bundle, which an update replaces.
+fn bundle_path() -> Result<PathBuf, String> {
     let app = crate::instance::app_path();
     if app.extension().is_none_or(|e| e != "app") {
         return Err(format!("{} isn't an app bundle: it can't be replaced.", app.display()));
     }
+    Ok(app)
+}
+
+/// Download `release` and stage it next to the app (`Phase::Ready`). Then
+/// apply it at once if the user asked to install, else once the app is idle.
+fn download(release: Release, cx: &mut App) {
+    let (Some(asset), Ok(app)) = (release.asset.clone(), bundle_path()) else {
+        cx.default_global::<Updates>().restart_now = false;
+        return;
+    };
     change(cx, |u| {
         u.phase = Phase::Downloading;
         u.error = None;
@@ -208,7 +318,45 @@ pub fn install(cx: &mut App) -> Result<(), String> {
     notifications::withdraw(notifications::HAL, KEY, cx);
     let version = release.version.clone();
     cx.spawn(async move |cx| {
-        let done = cx.background_spawn(async move { put_in_place(&asset, &version, &app) }).await;
+        let staged = cx.background_spawn(async move { stage(&asset, &version, &app) }).await;
+        cx.update(|cx| match staged {
+            Ok(()) => {
+                log!("[updater] {} is ready to go in", release.version);
+                change(cx, |u| u.phase = Phase::Ready);
+                if cx.default_global::<Updates>().restart_now {
+                    apply(cx);
+                } else {
+                    wait_until_idle(cx);
+                }
+            }
+            Err(err) => {
+                let asked = std::mem::take(&mut cx.default_global::<Updates>().restart_now);
+                change(cx, |u| u.phase = Phase::Idle);
+                if asked {
+                    failed(&err, cx);
+                } else {
+                    // By itself: the next check tries again, About says why.
+                    log!("[updater] couldn't download {}: {err}", release.version);
+                    change(cx, |u| u.error = Some(err));
+                }
+            }
+        })
+    })
+    .detach();
+}
+
+/// Put the staged release in place of this copy and restart in place.
+fn apply(cx: &mut App) {
+    let state = cx.default_global::<Updates>();
+    let Some(release) = state.newer.clone().filter(|_| state.phase == Phase::Ready) else {
+        return;
+    };
+    let Ok(app) = bundle_path() else { return };
+    state.restart_now = false;
+    change(cx, |u| u.phase = Phase::Applying);
+    let version = release.version.clone();
+    cx.spawn(async move |cx| {
+        let done = cx.background_spawn(async move { swap(&version, &app) }).await;
         cx.update(|cx| match done {
             Ok(()) => {
                 log!("[updater] installed {}; restarting in place", release.version);
@@ -224,7 +372,117 @@ pub fn install(cx: &mut App) -> Result<(), String> {
         })
     })
     .detach();
+}
+
+/// With a release staged (or in place, when restarting didn't happen), apply
+/// it at the first quiet moment. A bounded retry, while an update waits: it
+/// ends once the update is in, or when the user turns automatic installs or
+/// updates off.
+fn wait_until_idle(cx: &mut App) {
+    let state = cx.default_global::<Updates>();
+    if state.waiting {
+        return;
+    }
+    state.waiting = true;
+    cx.spawn(async move |cx| {
+        while cx.update(wait_step) {
+            cx.background_executor().timer(IDLE_POLL).await;
+        }
+        cx.update(|cx| cx.default_global::<Updates>().waiting = false);
+    })
+    .detach();
+}
+
+/// One look while an update waits for a quiet moment: whether to look again.
+fn wait_step(cx: &mut App) -> bool {
+    let phase = cx.default_global::<Updates>().phase;
+    if !matches!(phase, Phase::Ready | Phase::Installed) {
+        return false;
+    }
+    if channel() == UpdateChannel::Off {
+        return false;
+    }
+    if install_mode() == UpdateInstall::Ask {
+        // Downloaded, but the user says when now.
+        if let Some(newer) = cx.default_global::<Updates>().newer.clone() {
+            offer(&newer, cx);
+        }
+        return false;
+    }
+    if !idle(cx) {
+        return true;
+    }
+    if phase == Phase::Ready {
+        apply(cx);
+    } else if let Err(err) = crate::handoff::restart(cx) {
+        log!("[updater] couldn't restart into the update: {err}");
+    }
+    true
+}
+
+/// Whether restarting now interrupts nobody: the first-run welcome is up
+/// (nothing runs yet), or nothing is asking the user anything and they
+/// haven't clicked or typed for a while (a shorter while when the app isn't
+/// in front). An ordinary modal left open (Settings) doesn't hold it up: the
+/// restart closes it, which only a blocking one mustn't be.
+fn idle(cx: &App) -> bool {
+    use crate::{
+        plugins::{quit, root, screen},
+        processes::grants::PendingApprovals,
+    };
+    let blocking = root::blocking_modal(cx);
+    if blocking.as_deref().is_some_and(|panel| panel.starts_with(ONBOARDING)) {
+        return true;
+    }
+    let asking = blocking.is_some()
+        || cx.try_global::<PendingApprovals>().is_some_and(|p| !p.0.is_empty())
+        || quit::notice(cx).is_some();
+    if asking {
+        return false;
+    }
+    let started = cx.try_global::<Updates>().and_then(|u| u.started);
+    let Some(quiet) = screen::any_input_age(cx).or_else(|| started.map(|s| s.elapsed())) else {
+        return false;
+    };
+    quiet >= if cx.active_window().is_some() { IDLE_IN_FRONT } else { IDLE_BEHIND }
+}
+
+pub fn install_mode() -> UpdateInstall {
+    settings::get(|s| s.update_install.unwrap_or_default())
+}
+
+/// `set-update-install-mode`, `hal update install-mode`.
+pub fn set_install_mode(mode: UpdateInstall, cx: &mut App) -> Result<(), String> {
+    settings::update(|s| s.update_install = Some(mode))?;
+    redraw(cx);
+    let state = cx.default_global::<Updates>();
+    match state.phase {
+        // What was offered goes in by itself now (unless it failed here
+        // before: `check` asks the ledger).
+        Phase::Idle if mode == UpdateInstall::Automatic && state.newer.is_some() => {
+            check(cx).detach();
+        }
+        Phase::Ready | Phase::Installed if mode == UpdateInstall::Automatic => {
+            wait_until_idle(cx);
+        }
+        _ => {}
+    }
     Ok(())
+}
+
+pub fn install_mode_name(mode: UpdateInstall) -> &'static str {
+    match mode {
+        UpdateInstall::Automatic => "automatic",
+        UpdateInstall::Ask => "ask",
+    }
+}
+
+pub fn parse_install_mode(name: &str) -> Result<UpdateInstall, String> {
+    match name {
+        "automatic" => Ok(UpdateInstall::Automatic),
+        "ask" => Ok(UpdateInstall::Ask),
+        other => Err(format!("No install mode {other:?}: automatic or ask.")),
+    }
 }
 
 /// `set-update-channel`, `hal update channel`.
@@ -235,18 +493,24 @@ pub fn set_channel(channel: UpdateChannel, cx: &mut App) -> Result<(), String> {
     }
     redraw(cx);
     if channel == UpdateChannel::Production {
-        check(cx).detach();
+        match cx.default_global::<Updates>().phase {
+            // Downloaded before updates were turned off: on with it.
+            Phase::Ready | Phase::Installed => wait_until_idle(cx),
+            _ => check(cx).detach(),
+        }
     }
     Ok(())
 }
 
 /// What a plugin asked for (`check-for-updates`, `install-update`,
-/// `set-update-channel`), done once its call is over.
+/// `set-update-channel`, `set-update-install-mode`), done once its call is
+/// over.
 #[derive(Clone, Copy, Debug)]
 pub enum Request {
     Check,
     Install,
     Channel(UpdateChannel),
+    InstallMode(UpdateInstall),
 }
 
 pub fn handle(request: Request, cx: &mut App) {
@@ -257,6 +521,7 @@ pub fn handle(request: Request, cx: &mut App) {
         }
         Request::Install => install(cx),
         Request::Channel(channel) => set_channel(channel, cx),
+        Request::InstallMode(mode) => set_install_mode(mode, cx),
     };
     if let Err(err) = result {
         failed(&err, cx);
@@ -283,6 +548,8 @@ pub fn phase_name(phase: Phase) -> &'static str {
         Phase::Idle => "idle",
         Phase::Checking => "checking",
         Phase::Downloading => "downloading",
+        Phase::Ready => "ready",
+        Phase::Applying => "installing",
         Phase::Installed => "installed",
     }
 }
@@ -300,6 +567,7 @@ pub fn describe(cx: &App) -> String {
         format!("version: {VERSION}"),
         format!("releases: https://github.com/{REPO}/releases"),
         format!("channel: {}", channel_name(status.channel)),
+        format!("install: {}", install_mode_name(status.install)),
         format!("phase: {}", phase_name(status.phase)),
     ];
     lines.push(match &status.newer {
@@ -393,6 +661,264 @@ fn failed(err: &str, cx: &mut App) {
         spec,
         cx,
     );
+}
+
+/// A toast about what the last update did, which needs nothing doing. Its own
+/// key: an offer of the next release mustn't replace it.
+fn announce(level: t::NotificationLevel, title: String, body: String, cx: &mut App) {
+    let spec = t::NotificationSpec {
+        key: RESULT_KEY.into(),
+        kind: "app.update".into(),
+        level,
+        title,
+        body: Some(body),
+        open: None,
+        actions: Vec::new(),
+        sticky: false,
+    };
+    notifications::notify(
+        notifications::next_id(),
+        notifications::HAL,
+        notifications::HAL,
+        spec,
+        cx,
+    );
+}
+
+// ---- Starting after an update ------------------------------------------------
+
+/// What the updater keeps across launches (`update.json` in the data folder).
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Ledger {
+    /// An update in place that hasn't run for long enough to count yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending: Option<Pending>,
+    /// A version that failed to start here: it isn't installed by itself
+    /// again (Install still does).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skip: Option<String>,
+    /// The update the last launch took back, to tell the user about once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rolled_back: Option<Pending>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Pending {
+    /// The version it replaced, and the one it put in.
+    from: String,
+    to: String,
+    /// The app, and the replaced one kept beside it to go back to.
+    app: PathBuf,
+    previous: PathBuf,
+    /// Launches of `to` so far (restarts in place of a running one aside).
+    #[serde(default)]
+    starts: u32,
+    /// The "Updated" toast went up.
+    #[serde(default)]
+    announced: bool,
+}
+
+impl Ledger {
+    fn path() -> PathBuf {
+        crate::store::data_dir().join(LEDGER)
+    }
+
+    /// The ledger, or an empty one when there's none (or it doesn't read).
+    fn read() -> Self {
+        match std::fs::read(Self::path()) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+                log!("[updater] {LEDGER} doesn't read, starting over: {err}");
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        }
+    }
+
+    fn write(&self) -> Result<(), String> {
+        let path = Self::path();
+        if *self == Self::default() {
+            return match std::fs::remove_file(&path) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    Err(format!("couldn't remove {}: {err}", path.display()))
+                }
+                _ => Ok(()),
+            };
+        }
+        let json = serde_json::to_vec_pretty(self).map_err(|err| err.to_string())?;
+        crate::store::write_atomic(&path, &json)
+            .map_err(|err| format!("couldn't write {}: {err}", path.display()))
+    }
+}
+
+/// What to do at launch about a pending update (see [`guard_boot`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Boot {
+    /// Nothing pending for this version: carry on (and clear a stale entry).
+    Clear,
+    /// Carry on, counting this launch.
+    Count,
+    /// A restart in place of a build that was running: carry on.
+    Carry,
+    /// The last launch of this version didn't get far enough: go back.
+    RollBack,
+}
+
+fn boot_decision(pending: Option<&Pending>, version: &str, restarted: bool) -> Boot {
+    match pending {
+        None => Boot::Carry,
+        Some(p) if p.to != version => Boot::Clear,
+        Some(p) if p.starts == 0 => Boot::Count,
+        Some(_) if restarted => Boot::Carry,
+        Some(_) => Boot::RollBack,
+    }
+}
+
+/// At launch, once `main` holds the data folder (so this is the only copy
+/// running on it) and before anything starts: if the last
+/// update hasn't proved itself yet and this is its second fresh launch, the
+/// first one died before [`CONFIRM_AFTER`]. Put the previous app back and
+/// run that instead. Only returns when there's nothing to do (or going back
+/// failed, which only the log hears about: the app starts as it is).
+pub fn guard_boot() {
+    if !supported() {
+        return;
+    }
+    let mut ledger = Ledger::read();
+    match boot_decision(ledger.pending.as_ref(), VERSION, crate::handoff::restarted()) {
+        Boot::Carry => {}
+        Boot::Clear => {
+            ledger.pending = None;
+            if let Err(err) = ledger.write() {
+                log!("[updater] {err}");
+            }
+        }
+        Boot::Count => {
+            if let Some(p) = ledger.pending.as_mut() {
+                p.starts += 1;
+            }
+            if let Err(err) = ledger.write() {
+                log!("[updater] {err}");
+            }
+        }
+        Boot::RollBack => {
+            if let Some(pending) = ledger.pending.take()
+                && let Err(err) = roll_back(ledger, pending)
+            {
+                log!("[updater] couldn't go back to the previous version: {err}");
+            }
+        }
+    }
+}
+
+/// Put `pending.previous` back in place of the app and `exec` it. Returns
+/// only on failure.
+fn roll_back(mut ledger: Ledger, pending: Pending) -> Result<(), String> {
+    log!("[updater] {} didn't start last time: going back to {}", pending.to, pending.from);
+    let exe = Path::new("Contents/MacOS/halicarnassus");
+    if !pending.previous.join(exe).is_file() {
+        // Nothing to go back to: stop trying, and stay.
+        ledger.write()?;
+        return Err(format!("{} isn't there", pending.previous.display()));
+    }
+    let failed = sibling(&pending.app, "bad");
+    clear(&failed);
+    std::fs::rename(&pending.app, &failed)
+        .map_err(|err| format!("couldn't move {} aside: {err}", pending.app.display()))?;
+    if let Err(err) = std::fs::rename(&pending.previous, &pending.app) {
+        if let Err(back) = std::fs::rename(&failed, &pending.app) {
+            log!("[updater] couldn't put {} back: {back}", pending.app.display());
+        }
+        return Err(format!("couldn't put {} back: {err}", pending.previous.display()));
+    }
+    let app = pending.app.clone();
+    ledger.skip = Some(pending.to.clone());
+    ledger.rolled_back = Some(pending);
+    ledger.write()?;
+    use std::os::unix::process::CommandExt as _;
+    let err = Command::new(app.join(exe)).args(std::env::args_os().skip(1)).exec();
+    Err(format!("couldn't run {}: {err}", app.display()))
+}
+
+/// At startup, once the window is up: tidy what the last update left, and
+/// say what it did.
+fn after_boot(ledger: &Ledger, cx: &mut App) {
+    if let Some(back) = &ledger.rolled_back {
+        announce(
+            t::NotificationLevel::Error,
+            format!("Halicarnassus {} didn't start", back.to),
+            format!(
+                "The app went back to {}. {} won't install by itself; Settings → About can \
+                 still install it.",
+                back.from, back.to
+            ),
+            cx,
+        );
+        cx.background_spawn(async move {
+            let mut ledger = Ledger::read();
+            ledger.rolled_back = None;
+            if let Err(err) = ledger.write() {
+                log!("[updater] {err}");
+            }
+        })
+        .detach();
+    }
+    if let Some(p) = &ledger.pending
+        && p.to == VERSION
+        && !p.announced
+    {
+        announce(
+            t::NotificationLevel::Info,
+            format!("Updated to Halicarnassus {VERSION}"),
+            format!("From {}. Conversations and terminals kept running.", p.from),
+            cx,
+        );
+        cx.background_spawn(async move {
+            let mut ledger = Ledger::read();
+            if let Some(p) = ledger.pending.as_mut() {
+                p.announced = true;
+            }
+            if let Err(err) = ledger.write() {
+                log!("[updater] {err}");
+            }
+        })
+        .detach();
+    }
+}
+
+/// The update has run long enough, or was quit by the user: it's a good one.
+/// Forget the old app (`remove`: now; else the next launch removes it, see
+/// [`tidy`]).
+fn confirm(remove: bool) {
+    let mut ledger = Ledger::read();
+    let Some(pending) = ledger.pending.take().filter(|p| p.to == VERSION) else { return };
+    // Installed by hand after all, and it works.
+    if ledger.skip.as_deref() == Some(VERSION) {
+        ledger.skip = None;
+    }
+    if let Err(err) = ledger.write() {
+        log!("[updater] {err}");
+        return;
+    }
+    log!("[updater] {} works", pending.to);
+    if remove {
+        clear(&pending.previous);
+    }
+}
+
+/// With no update pending, what an earlier one left beside the app: the app
+/// it replaced, and one that failed to start. On a background thread.
+fn tidy() {
+    let Ok(app) = bundle_path() else { return };
+    for leftover in [sibling(&app, "old"), sibling(&app, "bad")] {
+        clear(&leftover);
+    }
+}
+
+/// `.<name>.app.<what>` next to `app`.
+fn sibling(app: &Path, what: &str) -> PathBuf {
+    let name = app.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    app.with_file_name(format!(".{name}.{what}"))
 }
 
 // ---- Releases ----------------------------------------------------------------
@@ -574,15 +1100,20 @@ fn run(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
 
 // ---- Installing ----------------------------------------------------------------
 
-/// Download the zip at `asset`, check it holds `version` of the app, and put
-/// that in place of the bundle at `app`. On a background thread.
-fn put_in_place(asset: &str, version: &str, app: &Path) -> Result<(), String> {
+/// Download the zip at `asset`, check it holds `version` of the app, and
+/// stage that next to the bundle at `app` (`.<name>.app.new`), for [`swap`].
+/// One staged by an earlier run is kept. On a background thread.
+fn stage(asset: &str, version: &str, app: &Path) -> Result<(), String> {
+    let incoming = sibling(app, "new");
+    if check_bundle(&incoming, version).is_ok() {
+        return Ok(());
+    }
     let dir = crate::store::data_dir().join("updates");
     // What an earlier, interrupted try left.
     clear(&dir);
     std::fs::create_dir_all(&dir)
         .map_err(|err| format!("couldn't make {}: {err}", dir.display()))?;
-    let result = download_and_swap(asset, version, app, &dir);
+    let result = download_and_stage(asset, version, app, &dir);
     clear(&dir);
     result
 }
@@ -600,7 +1131,7 @@ fn clear(path: &Path) {
 const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/\
                           LaunchServices.framework/Support/lsregister";
 
-fn download_and_swap(asset: &str, version: &str, app: &Path, dir: &Path) -> Result<(), String> {
+fn download_and_stage(asset: &str, version: &str, app: &Path, dir: &Path) -> Result<(), String> {
     let token = token();
     let zip = dir.join("update.zip");
     curl(asset, "application/octet-stream", token.as_deref(), Some(&zip))?;
@@ -609,13 +1140,9 @@ fn download_and_swap(asset: &str, version: &str, app: &Path, dir: &Path) -> Resu
     let new_app = find_app(&unpacked)?;
     check_bundle(&new_app, version)?;
 
-    // Next to the app, so the last steps are renames on one volume.
-    let parent = app.parent().ok_or("the app has no folder")?;
-    let name = app.file_name().ok_or("the app has no name")?.to_string_lossy();
-    let incoming = parent.join(format!(".{name}.new"));
-    let outgoing = parent.join(format!(".{name}.old"));
+    // Next to the app, so the swap is renames on one volume.
+    let incoming = sibling(app, "new");
     clear(&incoming);
-    clear(&outgoing);
     // `ditto` keeps modification times: the prebuilt plugins must stay newer
     // than their sources, or the app would take them for out of date.
     run("/usr/bin/ditto", &[new_app.as_os_str(), incoming.as_os_str()])
@@ -625,8 +1152,37 @@ fn download_and_swap(asset: &str, version: &str, app: &Path, dir: &Path) -> Resu
     if let Err(err) = run("/usr/bin/xattr", &quarantine) {
         log!("[updater] {err}");
     }
+    Ok(())
+}
+
+/// Put the staged `version` in place of the bundle at `app`, keeping the
+/// replaced one beside it (`.<name>.app.old`) until the new one has proved
+/// itself (see [`guard_boot`]). On a background thread.
+fn swap(version: &str, app: &Path) -> Result<(), String> {
+    let incoming = sibling(app, "new");
+    check_bundle(&incoming, version)
+        .map_err(|err| format!("the downloaded update isn't whole any more ({err})"))?;
+    let outgoing = sibling(app, "old");
+    clear(&outgoing);
+    // Noted first: once the swap is done, the next launch must know to check.
+    let mut ledger = Ledger::read();
+    ledger.pending = Some(Pending {
+        from: VERSION.to_owned(),
+        to: version.to_owned(),
+        app: app.to_path_buf(),
+        previous: outgoing.clone(),
+        starts: 0,
+        announced: false,
+    });
+    ledger.write()?;
+    let undo_note = |ledger: &mut Ledger| {
+        ledger.pending = None;
+        if let Err(err) = ledger.write() {
+            log!("[updater] {err}");
+        }
+    };
     if let Err(err) = std::fs::rename(app, &outgoing) {
-        clear(&incoming);
+        undo_note(&mut ledger);
         return Err(format!("couldn't replace {}: {err}", app.display()));
     }
     if let Err(err) = std::fs::rename(&incoming, app) {
@@ -634,10 +1190,9 @@ fn download_and_swap(asset: &str, version: &str, app: &Path, dir: &Path) -> Resu
         if let Err(back) = std::fs::rename(&outgoing, app) {
             log!("[updater] couldn't put the old app back at {}: {back}", app.display());
         }
-        clear(&incoming);
+        undo_note(&mut ledger);
         return Err(format!("couldn't put the new app at {}: {err}", app.display()));
     }
-    clear(&outgoing);
     // Tell Launch Services (and so Spotlight) about the new build.
     if let Err(err) = run(LSREGISTER, &["-f".as_ref(), app.as_os_str()]) {
         log!("[updater] {err}");
@@ -694,6 +1249,62 @@ mod tests {
         assert!(!is_newer("next", "0.1.0"), "not a version");
         assert!(!is_newer("0.2.0.1", "0.1.0"), "too many parts");
         assert!(is_newer("0.2.0-rc1", "0.1.0"), "the part before - counts");
+    }
+
+    fn pending(to: &str, starts: u32) -> Pending {
+        Pending {
+            from: "0.1.0".into(),
+            to: to.into(),
+            app: "/Applications/Halicarnassus.app".into(),
+            previous: "/Applications/.Halicarnassus.app.old".into(),
+            starts,
+            announced: false,
+        }
+    }
+
+    #[test]
+    fn a_second_fresh_launch_of_an_unproven_update_goes_back() {
+        let decide = |p: Option<Pending>, restarted| boot_decision(p.as_ref(), "0.2.0", restarted);
+        assert_eq!(decide(None, false), Boot::Carry, "nothing pending");
+        assert_eq!(decide(Some(pending("0.3.0", 0)), false), Boot::Clear, "another version's");
+        // The old build `exec`s the new one: its first start.
+        assert_eq!(decide(Some(pending("0.2.0", 0)), true), Boot::Count);
+        assert_eq!(decide(Some(pending("0.2.0", 0)), false), Boot::Count);
+        // `hal restart` of a new build that was running: it started fine.
+        assert_eq!(decide(Some(pending("0.2.0", 1)), true), Boot::Carry);
+        // Launched again before it proved itself: the first start died.
+        assert_eq!(decide(Some(pending("0.2.0", 1)), false), Boot::RollBack);
+    }
+
+    #[test]
+    fn the_ledger_round_trips_and_reads_old_entries() {
+        let ledger = Ledger {
+            pending: Some(pending("0.2.0", 1)),
+            skip: Some("0.1.5".into()),
+            rolled_back: None,
+        };
+        let json = serde_json::to_vec(&ledger).unwrap();
+        assert_eq!(serde_json::from_slice::<Ledger>(&json).unwrap(), ledger);
+        // Fields a newer build adds default when an older one wrote it.
+        let bare = br#"{"pending":{"from":"0.1.0","to":"0.2.0","app":"/a.app","previous":"/b"}}"#;
+        let read: Ledger = serde_json::from_slice(bare).unwrap();
+        assert_eq!(read.pending.map(|p| (p.starts, p.announced)), Some((0, false)));
+        assert_eq!(serde_json::from_slice::<Ledger>(b"{}").unwrap(), Ledger::default());
+    }
+
+    #[test]
+    fn staged_and_kept_apps_sit_hidden_beside_the_app() {
+        let app = Path::new("/Applications/Halicarnassus.app");
+        assert_eq!(sibling(app, "new"), Path::new("/Applications/.Halicarnassus.app.new"));
+        assert_eq!(sibling(app, "old"), Path::new("/Applications/.Halicarnassus.app.old"));
+    }
+
+    #[test]
+    fn install_modes_have_names() {
+        for mode in [UpdateInstall::Automatic, UpdateInstall::Ask] {
+            assert_eq!(parse_install_mode(install_mode_name(mode)), Ok(mode));
+        }
+        assert!(parse_install_mode("sometimes").is_err());
     }
 
     #[test]

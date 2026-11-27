@@ -128,6 +128,12 @@ fn force_close(cx: &mut App) {
     cx.set_global(Modal(None));
 }
 
+/// The panel of the blocking modal (`open-blocking`), while one is up: what
+/// the user must finish before anything else.
+pub fn blocking_modal(cx: &App) -> Option<String> {
+    blocking_panel(cx)
+}
+
 /// The panel open in the modal layer, if any.
 pub fn modal_panel(cx: &App) -> Option<String> {
     cx.try_global::<Modal>()?.0.as_ref().map(|opened| opened.panel.clone())

@@ -105,6 +105,14 @@ pub struct Settings {
         deserialize_with = "crate::store::lenient"
     )]
     pub update_channel: Option<UpdateChannel>,
+    /// How a newer release goes in (see `updater`). `None`, or one this
+    /// build doesn't know: `Automatic`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::store::lenient"
+    )]
+    pub update_install: Option<UpdateInstall>,
     /// The icon in the Dock, ⌘Tab and the app's own views (Settings →
     /// Appearance). `None`, or one this build doesn't know: this copy's own
     /// (`AppIcon::for_this_build`).
@@ -147,6 +155,17 @@ pub enum UpdateChannel {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpdateInstall {
+    /// Download it at once, then put it in place and restart in place once
+    /// the app is idle.
+    #[default]
+    Automatic,
+    /// A notification offers it; nothing installs until the user says so.
+    Ask,
+}
+
 fn yes() -> bool {
     true
 }
@@ -166,6 +185,7 @@ impl Default for Settings {
             new_thread_effort: None,
             new_thread_mode: None,
             update_channel: None,
+            update_install: None,
             app_icon: None,
             claude_off: false,
             projects: BTreeMap::new(),

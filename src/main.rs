@@ -107,6 +107,12 @@ fn main() {
             show_alert("Could not open the app profile", &message);
             std::process::exit(1);
         });
+    // Holding the data folder, so no other copy is running on it; before
+    // anything starts. An update that failed to start goes back to the
+    // previous app here, which this `exec`s (the lock is close-on-exec).
+    if !migrate_only {
+        updater::guard_boot();
+    }
     pricing::init(&dir);
     let index = match store::database::initialize(&store::data_dir()) {
         Ok(index) => index,

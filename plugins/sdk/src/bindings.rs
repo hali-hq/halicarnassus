@@ -13896,9 +13896,10 @@ pub mod hal {
                 /// Which releases it follows: "production" (the latest release) or
                 /// "off" (it doesn't look). More may come.
                 pub channel: _rt::String,
-                /// "idle", "checking", "downloading", or "installed" (the newer
-                /// release is in place; it runs once the app restarts, which it does
-                /// by itself). More may come.
+                /// "idle", "checking", "downloading", "ready" (downloaded; it goes
+                /// in once the app is idle, or on `install-update`), "installing"
+                /// or "installed" (the newer release is in place; it runs once the
+                /// app restarts, which it does by itself). More may come.
                 pub phase: _rt::String,
                 /// The latest release, when it's newer than this copy.
                 pub newer: ::core::option::Option<AppRelease>,
@@ -36164,9 +36165,9 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// Download the newer release, put it in place of this copy and restart
-            /// in place (conversations keep running); once it's in place, restart.
-            /// Built-ins only.
+            /// Download the newer release (unless it's "ready"), put it in place of
+            /// this copy and restart in place (conversations keep running); once
+            /// it's in place, restart. Built-ins only.
             #[allow(async_fn_in_trait)]
             pub fn install_update() -> ::core::result::Result<(), _rt::String> {
                 unsafe {
@@ -36248,6 +36249,108 @@ pub mod hal {
                     #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
                     unsafe extern "C" {
                         #[link_name = "set-update-channel"]
+                        fn wit_import2(_: *mut u8, _: usize, _: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import2(_: *mut u8, _: usize, _: *mut u8) {
+                        unreachable!()
+                    }
+                    wit_import2(ptr0.cast_mut(), len0, ptr1);
+                    let l3 = i32::from(*ptr1.add(0).cast::<u8>());
+                    let result7 = match l3 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l4 = *ptr1
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l5 = *ptr1
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len6 = l5;
+                                let bytes6 = _rt::Vec::from_raw_parts(
+                                    l4.cast(),
+                                    len6,
+                                    len6,
+                                );
+                                _rt::string_lift(bytes6)
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result7
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// How a newer release goes in: "automatic" (it downloads at once and
+            /// goes in, restarting in place, once the app is idle: phase "ready"
+            /// until then) or "ask" (a notification offers it). More may come.
+            #[allow(async_fn_in_trait)]
+            pub fn update_install_mode() -> _rt::String {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 2 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 2
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "update-install-mode"]
+                        fn wit_import1(_: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8) {
+                        unreachable!()
+                    }
+                    wit_import1(ptr0);
+                    let l2 = *ptr0.add(0).cast::<*mut u8>();
+                    let l3 = *ptr0
+                        .add(::core::mem::size_of::<*const u8>())
+                        .cast::<usize>();
+                    let len4 = l3;
+                    let bytes4 = _rt::Vec::from_raw_parts(l2.cast(), len4, len4);
+                    let result5 = _rt::string_lift(bytes4);
+                    result5
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Set how a newer release goes in ("automatic" or "ask"). Built-ins only.
+            #[allow(async_fn_in_trait)]
+            pub fn set_update_install_mode(
+                mode: &str,
+            ) -> ::core::result::Result<(), _rt::String> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 3 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 3
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = mode;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let ptr1 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "set-update-install-mode"]
                         fn wit_import2(_: *mut u8, _: usize, _: *mut u8);
                     }
                     #[cfg(not(target_arch = "wasm32"))]
@@ -36461,9 +36564,9 @@ macro_rules! __export_plugin_impl {
         "wasm32")] #[unsafe (link_section =
         "component-type:wit-bindgen:0.63.0:hal:plugin@0.1.0:plugin:imports and exports")]
         #[doc(hidden)] #[allow(clippy::octal_escapes)] pub static
-        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 24712] = *
+        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 24778] = *
         b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x8a\xc0\x01\x01A\x02\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xcc\xc0\x01\x01A\x02\
 \x01Aj\x01B\xfa\x02\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\
 \x01s\0\x04rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01r\x04\x03t\
 opv\x05rightv\x06bottomv\x04leftv\x04\0\x05sides\x03\0\x05\x01k\x06\x01r\x05\x06\
@@ -36724,7 +36827,7 @@ c\x02\x03\0\0\x0cnotification\x02\x03\0\0\x12thread-token-usage\x02\x03\0\0\x0ft
 hread-turn-log\x02\x03\0\0\x12thread-model-price\x02\x03\0\0\x05color\x02\x03\0\0\
 \x0cvector-scene\x02\x03\0\0\x0ctext-measure\x02\x03\0\0\x0evector-zoom-op\x02\x03\
 \0\0\x10capability-state\x02\x03\0\0\x12plugin-permissions\x02\x03\0\0\x0dprojec\
-t-trust\x02\x03\0\0\x0cusage-sample\x01B\xee\x05\x02\x03\x02\x01\x01\x04\0\x0aat\
+t-trust\x02\x03\0\0\x0cusage-sample\x01B\xf1\x05\x02\x03\x02\x01\x01\x04\0\x0aat\
 tachment\x03\0\0\x02\x03\x02\x01\x02\x04\0\x07project\x03\0\x02\x02\x03\x02\x01\x03\
 \x04\0\x0ethread-summary\x03\0\x04\x02\x03\x02\x01\x04\x04\0\x0farchived-thread\x03\
 \0\x06\x02\x03\x02\x01\x05\x04\0\x0bthread-info\x03\0\x08\x02\x03\x02\x01\x06\x04\
@@ -37008,20 +37111,22 @@ request-profile-reset\x01\xd0\x03\x01p\xaa\x01\x01@\x01\x09interests\xd1\x03\x01
 \0\x04\0\x09subscribe\x01\xd2\x03\x01@\x02\x04vieww\x09interests\xd1\x03\x01\0\x04\
 \0\x0esubscribe-view\x01\xd3\x03\x01@\0\0\xb0\x01\x04\0\x0dupdate-status\x01\xd4\
 \x03\x04\0\x11check-for-updates\x01\xd0\x03\x04\0\x0einstall-update\x01\xd0\x03\x01\
-@\x01\x07channels\0\xd2\x01\x04\0\x12set-update-channel\x01\xd5\x03\x03\0\x15hal\
-:plugin/host@0.1.0\x05D\x02\x03\0\0\x08manifest\x03\0\x08manifest\x03\0E\x02\x03\
-\0\0\x04node\x03\0\x04node\x03\0G\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\
-\0I\x02\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\0K\x02\x03\0\0\x0ahost-event\x03\
-\0\x0ahost-event\x03\0M\x02\x03\0\0\x06caller\x03\0\x06caller\x03\0O\x01@\0\0\xc6\
-\0\x04\0\x08manifest\x01Q\x01ks\x01@\x01\x08previous\xd2\0\x01\0\x04\0\x04init\x01\
-S\x01p\xc8\0\x01@\x01\x04view\xca\0\0\xd4\0\x04\0\x06render\x01U\x01@\x03\x04vie\
-w\xca\0\x04lists\x03keys\0\xd4\0\x04\0\x0brender-item\x01V\x01k\xca\0\x01@\x02\x04\
-view\xd7\0\x05event\xcc\0\x01\0\x04\0\x06handle\x01X\x01@\x01\x05event\xce\0\x01\
-\0\x04\0\x0don-host-event\x01Y\x01@\0\0\xd2\0\x04\0\x0asave-state\x01Z\x01ps\x01\
-j\x01s\x01s\x01@\x03\x06methods\x04args\xdb\0\x06caller\xd0\0\0\xdc\0\x04\0\x04c\
-all\x01]\x01@\x02\x04names\x07messages\x01\0\x04\0\x06worker\x01^\x04\0\x17hal:p\
-lugin/plugin@0.1.0\x04\0\x0b\x0c\x01\0\x06plugin\x03\0\0\0G\x09producers\x01\x0c\
-processed-by\x02\x0dwit-component\x070.262.0\x10wit-bindgen-rust\x060.63.0";
+@\x01\x07channels\0\xd2\x01\x04\0\x12set-update-channel\x01\xd5\x03\x04\0\x13upd\
+ate-install-mode\x01\xcc\x02\x01@\x01\x04modes\0\xd2\x01\x04\0\x17set-update-ins\
+tall-mode\x01\xd6\x03\x03\0\x15hal:plugin/host@0.1.0\x05D\x02\x03\0\0\x08manifes\
+t\x03\0\x08manifest\x03\0E\x02\x03\0\0\x04node\x03\0\x04node\x03\0G\x02\x03\0\0\x09\
+view-info\x03\0\x09view-info\x03\0I\x02\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\
+\0K\x02\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\0M\x02\x03\0\0\x06caller\x03\
+\0\x06caller\x03\0O\x01@\0\0\xc6\0\x04\0\x08manifest\x01Q\x01ks\x01@\x01\x08prev\
+ious\xd2\0\x01\0\x04\0\x04init\x01S\x01p\xc8\0\x01@\x01\x04view\xca\0\0\xd4\0\x04\
+\0\x06render\x01U\x01@\x03\x04view\xca\0\x04lists\x03keys\0\xd4\0\x04\0\x0brende\
+r-item\x01V\x01k\xca\0\x01@\x02\x04view\xd7\0\x05event\xcc\0\x01\0\x04\0\x06hand\
+le\x01X\x01@\x01\x05event\xce\0\x01\0\x04\0\x0don-host-event\x01Y\x01@\0\0\xd2\0\
+\x04\0\x0asave-state\x01Z\x01ps\x01j\x01s\x01s\x01@\x03\x06methods\x04args\xdb\0\
+\x06caller\xd0\0\0\xdc\0\x04\0\x04call\x01]\x01@\x02\x04names\x07messages\x01\0\x04\
+\0\x06worker\x01^\x04\0\x17hal:plugin/plugin@0.1.0\x04\0\x0b\x0c\x01\0\x06plugin\
+\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.262.0\x10\
+wit-bindgen-rust\x060.63.0";
         };
     };
 }
@@ -37034,8 +37139,8 @@ pub use __export_plugin_impl as __export_plugin_world;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 24495] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x91\xbe\x01\x01A\x02\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 24561] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xd3\xbe\x01\x01A\x02\
 \x01AS\x01B\xfa\x02\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\
 \x01s\0\x04rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01r\x04\x03t\
 opv\x05rightv\x06bottomv\x04leftv\x04\0\x05sides\x03\0\x05\x01k\x06\x01r\x05\x06\
@@ -37296,7 +37401,7 @@ c\x02\x03\0\0\x0cnotification\x02\x03\0\0\x12thread-token-usage\x02\x03\0\0\x0ft
 hread-turn-log\x02\x03\0\0\x12thread-model-price\x02\x03\0\0\x05color\x02\x03\0\0\
 \x0cvector-scene\x02\x03\0\0\x0ctext-measure\x02\x03\0\0\x0evector-zoom-op\x02\x03\
 \0\0\x10capability-state\x02\x03\0\0\x12plugin-permissions\x02\x03\0\0\x0dprojec\
-t-trust\x02\x03\0\0\x0cusage-sample\x01B\xee\x05\x02\x03\x02\x01\x01\x04\0\x0aat\
+t-trust\x02\x03\0\0\x0cusage-sample\x01B\xf1\x05\x02\x03\x02\x01\x01\x04\0\x0aat\
 tachment\x03\0\0\x02\x03\x02\x01\x02\x04\0\x07project\x03\0\x02\x02\x03\x02\x01\x03\
 \x04\0\x0ethread-summary\x03\0\x04\x02\x03\x02\x01\x04\x04\0\x0farchived-thread\x03\
 \0\x06\x02\x03\x02\x01\x05\x04\0\x0bthread-info\x03\0\x08\x02\x03\x02\x01\x06\x04\
@@ -37580,14 +37685,16 @@ request-profile-reset\x01\xd0\x03\x01p\xaa\x01\x01@\x01\x09interests\xd1\x03\x01
 \0\x04\0\x09subscribe\x01\xd2\x03\x01@\x02\x04vieww\x09interests\xd1\x03\x01\0\x04\
 \0\x0esubscribe-view\x01\xd3\x03\x01@\0\0\xb0\x01\x04\0\x0dupdate-status\x01\xd4\
 \x03\x04\0\x11check-for-updates\x01\xd0\x03\x04\0\x0einstall-update\x01\xd0\x03\x01\
-@\x01\x07channels\0\xd2\x01\x04\0\x12set-update-channel\x01\xd5\x03\x03\0\x15hal\
-:plugin/host@0.1.0\x05D\x02\x03\0\0\x08manifest\x03\0\x08manifest\x03\0E\x02\x03\
-\0\0\x04node\x03\0\x04node\x03\0G\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\
-\0I\x02\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\0K\x02\x03\0\0\x0ahost-event\x03\
-\0\x0ahost-event\x03\0M\x02\x03\0\0\x06caller\x03\0\x06caller\x03\0O\x04\07hal:p\
-lugin/plugin-with-all-of-its-exports-removed@0.1.0\x04\0\x0b,\x01\0&plugin-with-\
-all-of-its-exports-removed\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwi\
-t-component\x070.262.0\x10wit-bindgen-rust\x060.63.0";
+@\x01\x07channels\0\xd2\x01\x04\0\x12set-update-channel\x01\xd5\x03\x04\0\x13upd\
+ate-install-mode\x01\xcc\x02\x01@\x01\x04modes\0\xd2\x01\x04\0\x17set-update-ins\
+tall-mode\x01\xd6\x03\x03\0\x15hal:plugin/host@0.1.0\x05D\x02\x03\0\0\x08manifes\
+t\x03\0\x08manifest\x03\0E\x02\x03\0\0\x04node\x03\0\x04node\x03\0G\x02\x03\0\0\x09\
+view-info\x03\0\x09view-info\x03\0I\x02\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\
+\0K\x02\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\0M\x02\x03\0\0\x06caller\x03\
+\0\x06caller\x03\0O\x04\07hal:plugin/plugin-with-all-of-its-exports-removed@0.1.\
+0\x04\0\x0b,\x01\0&plugin-with-all-of-its-exports-removed\x03\0\0\0G\x09producer\
+s\x01\x0cprocessed-by\x02\x0dwit-component\x070.262.0\x10wit-bindgen-rust\x060.6\
+3.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

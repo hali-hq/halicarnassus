@@ -1873,6 +1873,16 @@ impl Host for HostState {
         self.effects.push(Effect::Update(crate::updater::Request::Channel(channel)));
         Ok(())
     }
+    fn update_install_mode(&mut self) -> String {
+        self.reads("update-install-mode", &[Topic::Settings], Read::List);
+        crate::updater::install_mode_name(crate::updater::install_mode()).to_owned()
+    }
+    fn set_update_install_mode(&mut self, mode: String) -> Result<(), String> {
+        self.builtin_only("change how updates install")?;
+        let mode = crate::updater::parse_install_mode(&mode)?;
+        self.effects.push(Effect::Update(crate::updater::Request::InstallMode(mode)));
+        Ok(())
+    }
     fn set_log_to_disk(&mut self, minutes: u32) -> Result<(), String> {
         // Writing to disk is the user's call: a built-in's switch they
         // flipped, or the card `hal log --disk` puts up.

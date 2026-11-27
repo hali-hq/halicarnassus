@@ -3586,9 +3586,10 @@ interface host {
         /// Which releases it follows: "production" (the latest release) or
         /// "off" (it doesn't look). More may come.
         channel: string,
-        /// "idle", "checking", "downloading", or "installed" (the newer
-        /// release is in place; it runs once the app restarts, which it does
-        /// by itself). More may come.
+        /// "idle", "checking", "downloading", "ready" (downloaded; it goes
+        /// in once the app is idle, or on `install-update`), "installing"
+        /// or "installed" (the newer release is in place; it runs once the
+        /// app restarts, which it does by itself). More may come.
         phase: string,
         /// The latest release, when it's newer than this copy.
         newer: option<app-release>,
@@ -3602,12 +3603,18 @@ interface host {
     update-status: func() -> app-updates;
     /// Look for a newer release now. Built-ins only.
     check-for-updates: func() -> result<_, string>;
-    /// Download the newer release, put it in place of this copy and restart
-    /// in place (conversations keep running); once it's in place, restart.
-    /// Built-ins only.
+    /// Download the newer release (unless it's "ready"), put it in place of
+    /// this copy and restart in place (conversations keep running); once
+    /// it's in place, restart. Built-ins only.
     install-update: func() -> result<_, string>;
     /// Follow `channel` ("production" or "off"). Built-ins only.
     set-update-channel: func(channel: string) -> result<_, string>;
+    /// How a newer release goes in: "automatic" (it downloads at once and
+    /// goes in, restarting in place, once the app is idle: phase "ready"
+    /// until then) or "ask" (a notification offers it). More may come.
+    update-install-mode: func() -> string;
+    /// Set how a newer release goes in ("automatic" or "ask"). Built-ins only.
+    set-update-install-mode: func(mode: string) -> result<_, string>;
 }
 
 world plugin {
