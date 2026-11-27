@@ -456,7 +456,7 @@ pub fn render(p: &mut Schedules, view: &ViewInfo) -> El {
         Some(draft) => form(p, draft),
         None => list(p),
     };
-    div().size_full().flex_col().bg("app-bg").on_click("focus").child(body)
+    div().size_full().flex_col().on_click("focus").child(body)
 }
 
 fn key_hint(p: &Schedules, name: &str) -> String {
