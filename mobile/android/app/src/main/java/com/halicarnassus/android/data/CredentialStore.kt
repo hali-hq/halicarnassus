@@ -14,6 +14,7 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import com.halicarnassus.core.MacPaths
 
 /** What [CredentialStore.load] found. */
 sealed interface Stored {
@@ -25,10 +26,10 @@ sealed interface Stored {
     data class Unreadable(val error: Exception) : Stored
 }
 
-/** The Mac this device is paired with. */
-data class Pairing(val host: String, val deviceId: String, val token: String, val hostName: String) {
+/** The Mac this device is paired with, and where it can be reached. */
+data class Pairing(val paths: MacPaths, val deviceId: String, val token: String, val hostName: String) {
     /** Never the token: this may end up in a log or a crash report. */
-    override fun toString() = "Pairing(host=$host, deviceId=$deviceId, hostName=$hostName)"
+    override fun toString() = "Pairing(paths=$paths, deviceId=$deviceId, hostName=$hostName)"
 }
 
 /**
@@ -41,7 +42,9 @@ class CredentialStore(context: Context) {
 
     /** Off the main thread: the Keystore can be slow. */
     fun load(): Stored {
-        val host = prefs.getString(HOST, null) ?: return Stored.Nothing
+        // Only this version's format: an older one (it kept a single host)
+        // has no Mac id, so it's dropped and the phone pairs again.
+        val macId = prefs.getString(MAC_ID, null) ?: return Stored.Nothing.also { clearOld() }
         val deviceId = prefs.getString(DEVICE_ID, null) ?: return Stored.Nothing
         val sealed = prefs.getString(TOKEN, null) ?: return Stored.Nothing
         val iv = prefs.getString(TOKEN_IV, null) ?: return Stored.Nothing
@@ -52,7 +55,7 @@ class CredentialStore(context: Context) {
                 clear()
                 return Stored.Nothing
             }
-            decrypt(key, decode(sealed), decode(iv), aad(host, deviceId))
+            decrypt(key, decode(sealed), decode(iv), aad(macId, deviceId))
         } catch (e: GeneralSecurityException) {
             if (e is AEADBadTagException || e is KeyPermanentlyInvalidatedException || e is UnrecoverableKeyException) {
                 // It will never open: tampered, or the key was invalidated.
@@ -69,20 +72,38 @@ class CredentialStore(context: Context) {
             // Keystore that's busy or broken): keep it, let the user retry.
             return Stored.Unreadable(e)
         }
-        return Stored.Found(Pairing(host, deviceId, token, prefs.getString(HOST_NAME, null) ?: host))
+        val paths = MacPaths(macId, prefs.getString(TAILNET, null), prefs.getString(LAN, null))
+        return Stored.Found(Pairing(paths, deviceId, token, prefs.getString(HOST_NAME, null) ?: macId))
     }
 
     fun save(pairing: Pairing) {
         val cipher = Cipher.getInstance(TRANSFORMATION).apply { init(Cipher.ENCRYPT_MODE, key()) }
-        cipher.updateAAD(aad(pairing.host, pairing.deviceId))
+        cipher.updateAAD(aad(pairing.paths.macId, pairing.deviceId))
         val sealed = cipher.doFinal(pairing.token.toByteArray(Charsets.UTF_8))
         prefs.edit(commit = true) {
-            putString(HOST, pairing.host)
+            putPaths(pairing.paths)
             putString(DEVICE_ID, pairing.deviceId)
             putString(HOST_NAME, pairing.hostName)
             putString(TOKEN, encode(sealed))
             putString(TOKEN_IV, encode(cipher.iv))
         }
+    }
+
+    /** Where the paired Mac can be reached now (not secret, not in the AAD: it changes). */
+    fun savePaths(paths: MacPaths) {
+        if (prefs.getString(MAC_ID, null) != paths.macId) return
+        prefs.edit(commit = true) { putPaths(paths) }
+    }
+
+    private fun android.content.SharedPreferences.Editor.putPaths(paths: MacPaths) {
+        putString(MAC_ID, paths.macId)
+        if (paths.tailnet != null) putString(TAILNET, paths.tailnet) else remove(TAILNET)
+        if (paths.lan != null) putString(LAN, paths.lan) else remove(LAN)
+    }
+
+    /** An older version's pairing (no Mac id) can't be used: drop it. */
+    private fun clearOld() {
+        if (prefs.contains(OLD_HOST)) clear()
     }
 
     fun clear() {
@@ -91,10 +112,11 @@ class CredentialStore(context: Context) {
     }
 
     /**
-     * The token is sealed to its Mac and device id: swapping the stored host
-     * (to send the token's proofs elsewhere) makes it fail to open.
+     * The token is sealed to its Mac's id and the device id: swapping the
+     * stored Mac (to use the token with another) makes it fail to open. The
+     * paths aren't in it: they change, and the handshake proves the Mac.
      */
-    private fun aad(host: String, deviceId: String) = "hal-token/1\n$host\n$deviceId".toByteArray(Charsets.UTF_8)
+    private fun aad(macId: String, deviceId: String) = "hal-token/2\n$macId\n$deviceId".toByteArray(Charsets.UTF_8)
 
     private fun decrypt(key: SecretKey, sealed: ByteArray, iv: ByteArray, aad: ByteArray): String {
         val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -133,7 +155,10 @@ class CredentialStore(context: Context) {
         const val KEYSTORE = "AndroidKeyStore"
         const val KEY_ALIAS = "hal-device-token"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
-        const val HOST = "host"
+        const val OLD_HOST = "host"
+        const val MAC_ID = "mac_id"
+        const val TAILNET = "tailnet"
+        const val LAN = "lan"
         const val DEVICE_ID = "device_id"
         const val HOST_NAME = "host_name"
         const val TOKEN = "token"

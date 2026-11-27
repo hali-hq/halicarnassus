@@ -1,8 +1,17 @@
 # Halicarnassus for Android
 
-The phone app for Halicarnassus: it pairs with a Mac running Hali (over
-Tailscale) and shows its projects and threads, streams transcripts, and sends
-messages, answers and new threads.
+The phone app for Halicarnassus: it pairs with a Mac running Hali and shows
+its projects and threads, streams transcripts, and sends messages, answers
+and new threads.
+
+It reaches the Mac by either of two paths (the proto's "Paths"): the **local
+network**, directly, when the phone is on the Mac's network (the Mac
+advertises itself with Bonjour), and **Tailscale**, from anywhere, when the
+phone has Tailscale on. It prefers the local network, moves over when it
+turns up, and falls back to Tailscale when it fails. With neither, it shows
+the Mac as unreachable until the network changes. The core makes these
+choices; the app tells it which networks the phone is on and what Bonjour
+finds.
 
 - `app/`: the Kotlin and Jetpack Compose app.
 - `../core/`: the Rust core it runs on (connection, encryption, state), shared
@@ -33,16 +42,16 @@ echo no | avdmanager create avd -n hal-test -d pixel_8 \
 
 ```sh
 cd mobile/android
-./gradlew assembleDebug                              # app/build/outputs/apk/debug/app-debug.apk
-./gradlew assembleDebug -Phal.noTailnetCheck=true    # for the emulator, see below
+./gradlew assembleDebug          # app/build/outputs/apk/debug/app-debug.apk
+./gradlew testDebugUnitTest      # the JVM unit tests
 ./gradlew lintDebug
 ```
 
 The first build compiles the Rust core for arm64 and x86_64, which takes a
-few minutes. `-Phal.noTailnetCheck=true` skips the check that the phone is on
-a Tailscale network (an emulator never is). Debug builds also accept a
-pairing host outside the tailnet (`10.0.2.2`, the Mac as seen from the
-emulator), so for the fake host a plain debug build is enough.
+few minutes. The emulator reaches the fake host by the local-network path: it
+is on (virtual) Wi-Fi, and `10.0.2.2`, the Mac as seen from the emulator, is a
+private address, so debug and release builds both accept it. Debug builds also
+accept loopback and Tailscale names outside `.ts.net`.
 
 The core has its own tests: `cargo test --manifest-path mobile/core/Cargo.toml`.
 
@@ -71,12 +80,16 @@ is one.
    cd mobile/core && cargo run -p fake-host -- --port 7841
    ```
 
-   It prints the pairing text (`HAL-PAIR-2 10.0.2.2:7841 <code>`) and an
+   It prints the pairing text (`HAL-PAIR-3 id=<mac id> code=<code>
+   lan=10.0.2.2:7841`) and an
    `adb shell input text '…'` command that types it. It has made-up projects
    and threads, streams replies, and has a pending permission prompt and a
    question to answer. It allows pairing by itself after 2 seconds and logs
    every request it gets. `--chunk-ms 400` streams slower, `--devices <file>`
-   keeps paired phones across restarts.
+   keeps paired phones across restarts, `--lan <ip>:<port>` changes the
+   local address it offers, and `--ts <name>:<port>` offers a Tailscale path
+   too (the emulator has no Tailscale, so it never takes it). It doesn't
+   advertise itself with Bonjour: the app uses the link's address.
 
 3. **Install and open the app:**
 

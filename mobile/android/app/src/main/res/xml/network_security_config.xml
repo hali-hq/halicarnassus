@@ -1,9 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The Mac is reached over Tailscale, which encrypts the way there, so plain
-     ws:// is allowed to tailnet names and nothing else. -->
-<network-security-config>
-    <base-config cleartextTrafficPermitted="false" />
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="true">ts.net</domain>
-    </domain-config>
+<!-- Cleartext (plain ws://) is allowed: the Mac's local-network address is a
+     private IP that changes, and a domain list can't express address ranges.
+     It's safe because (1) every frame is encrypted and authenticated end to
+     end by the Noise handshake, so the transport adds nothing, and (2) the app
+     only ever connects to addresses that passed the core's checks: one from a
+     pairing link (PairingLink::parse), a Bonjour answer (lan_addr_ok, private
+     addresses only), or the paired Mac's .ts.net name. Nothing else is
+     dialled, and the app loads no web content. -->
+<network-security-config xmlns:tools="http://schemas.android.com/tools">
+    <base-config
+        cleartextTrafficPermitted="true"
+        tools:ignore="InsecureBaseConfiguration" />
 </network-security-config>

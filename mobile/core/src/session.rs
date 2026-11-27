@@ -34,7 +34,10 @@ pub(crate) const PAIRING_TIMEOUT_MS: u64 = 5 * 60_000;
 const PAIRING_INTERRUPTED: &str =
     "Pairing was interrupted. Show a new code on your Mac and scan again.";
 /// What to tell the user when whatever answered isn't their Mac.
-const IMPOSTOR: &str = "Something other than your Mac answered: is Tailscale on?";
+const IMPOSTOR: &str = "Something other than your Mac answered. Still looking for it.";
+/// How long the local-network path may take to open a socket: it's a local
+/// network, and a stale address there shouldn't hold up Tailscale for long.
+const LAN_CONNECT_MS: u64 = 3_000;
 /// Wait before reconnect attempt `n` (from 1); the last repeats.
 const BACKOFF_MS: [u64; 7] = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
 
@@ -106,9 +109,11 @@ pub(crate) enum Effect {
     Close { conn: u64 },
     /// Call back with `timer` after `delay_ms`, replacing any earlier timer.
     SetTimer { timer: u64, delay_ms: u64 },
-    /// Pairing worked: keep `device_id` and `token` for `host` (and show
-    /// `host_name`).
-    Paired { host: String, device_id: String, token: Arc<Secret>, host_name: String },
+    /// Pairing worked: keep the Mac's `paths`, `device_id` and `token` (and
+    /// show `host_name`).
+    Paired { paths: MacPaths, device_id: String, token: Arc<Secret>, host_name: String },
+    /// A Welcome changed where the paired Mac can be reached: keep these.
+    PathsChanged(MacPaths),
     /// Something changed: take the changes.
     Wake,
 }
@@ -132,10 +137,34 @@ impl Credentials {
     }
 }
 
+/// Where a Mac can be reached (see the proto's "Paths"). Not secret: the app
+/// keeps it with the pairing and passes it back to [`crate::HalClient::set_server`].
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MacPaths {
+    /// The Mac's id (16 hex digits): how Bonjour answers are matched to it.
+    pub mac_id: String,
+    /// The Tailscale path, `<mac>.<tailnet>.ts.net:<port>`.
+    pub tailnet: Option<String>,
+    /// The last local-network address known, `<ip>:<port>`.
+    pub lan: Option<String>,
+}
+
+/// One of a Mac's two ways in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Path {
+    Lan,
+    Tailnet,
+}
+
+/// How often the hold's limit is checked while unreachable.
+const HOLD_CHECK_MS: u64 = 30_000;
+
+/// What to tell the user when no path can work from this network.
+const UNREACHABLE: &str = "Your Mac isn't reachable: join its network, or turn on Tailscale.";
+
 #[derive(Debug)]
 struct Server {
-    /// `<name>:<port>`.
-    host: String,
+    paths: MacPaths,
     credentials: Credentials,
 }
 
@@ -144,6 +173,8 @@ enum Phase {
     Unpaired,
     Paused,
     Refused(String),
+    /// No path can work from the phone's network now: waits for it to change.
+    Unreachable(String),
     /// The socket is being opened.
     Opening,
     /// Open; the opening frame is out, waiting for the Mac's reply.
@@ -239,6 +270,32 @@ pub(crate) struct Session {
     /// first.
     resend: Vec<Held>,
     clock: Clock,
+    /// What the platform says the phone's networks are: a local network
+    /// (Wi-Fi, Ethernet), and Tailscale. Until told, both.
+    on_lan: bool,
+    on_tailnet: bool,
+    /// The path of the connection (or attempt) under way.
+    path: Option<Path>,
+    /// Paths tried since the round of attempts began: each failure before a
+    /// welcome tries one not yet tried before backing off.
+    tried: Vec<Path>,
+    /// The local-network address the last failed attempt used: skipped on
+    /// this network (not dialled first, not moved to) until another address
+    /// turns up or the network changes.
+    lan_failed: Option<String>,
+    /// What Bonjour last found the Mac at on this network: preferred to the
+    /// kept address, but unverified (anyone on the network can answer), so
+    /// kept only after a welcome over it.
+    lan_candidate: Option<String>,
+    /// A move from Tailscale to the local network was made on this network:
+    /// no more until a LAN connection works or the network changes, so
+    /// flapping (or forged) Bonjour answers can't keep dropping a connection.
+    lan_moved: bool,
+    /// The local address the attempt under way dialled.
+    dialled_lan: Option<String>,
+    /// Which addresses this build accepts from the Mac: [`proto::Hosts::Strict`]
+    /// in release, `Any` in debug.
+    hosts: proto::Hosts,
     /// The Mac answered this pairing code's opening, which uses it up: a
     /// dropped connection can't be retried with it.
     code_spent: bool,
@@ -263,13 +320,27 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn new(device_name: String, mode: proto::Mode) -> Self {
-        Self::with_clock(device_name, mode, Clock::system())
+    pub(crate) fn new(device_name: String, mode: proto::Mode, hosts: proto::Hosts) -> Self {
+        Self::with_clock(device_name, mode, hosts, Clock::system())
     }
 
-    pub(crate) fn with_clock(device_name: String, mode: proto::Mode, clock: Clock) -> Self {
+    pub(crate) fn with_clock(
+        device_name: String,
+        mode: proto::Mode,
+        hosts: proto::Hosts,
+        clock: Clock,
+    ) -> Self {
         Session {
             clock,
+            hosts,
+            lan_candidate: None,
+            lan_moved: false,
+            dialled_lan: None,
+            on_lan: true,
+            on_tailnet: true,
+            path: None,
+            tried: Vec::new(),
+            lan_failed: None,
             device_name,
             mode,
             server: None,
@@ -302,9 +373,8 @@ impl Session {
     // -----------------------------------------------------------------------
     // The connection
 
-    /// Talk to `host` (`<name>:<port>`) from now on, and connect.
-    pub(crate) fn set_server(&mut self, host: String, credentials: Credentials) {
-        let host = host.trim_end_matches('/').to_owned();
+    /// Talk to the Mac at `paths` from now on, and connect.
+    pub(crate) fn set_server(&mut self, paths: MacPaths, credentials: Credentials) {
         if matches!(credentials, Credentials::PairingCode { .. }) {
             // Nothing waits through a pairing: it may end with another Mac,
             // or none.
@@ -312,7 +382,7 @@ impl Session {
             self.fail_pending();
             self.fail_resend();
         }
-        if self.server.as_ref().is_some_and(|s| s.host != host) {
+        if self.server.as_ref().is_some_and(|s| s.paths.mac_id != paths.mac_id) {
             // Another Mac: nothing the last one said applies, and nothing
             // waiting for this one may go to it. (`fail_pending` first: it
             // moves requests with ops into `resend`.)
@@ -321,8 +391,9 @@ impl Session {
             self.fail_resend();
             self.clear_data();
         }
-        self.server = Some(Server { host, credentials });
+        self.server = Some(Server { paths, credentials });
         self.code_spent = false;
+        self.lan_failed = None;
         self.connect();
     }
 
@@ -351,9 +422,97 @@ impl Session {
 
     /// Try now rather than when the backoff ends (the network came back).
     pub(crate) fn retry_now(&mut self) {
-        if matches!(self.phase, Phase::Waiting { .. }) {
+        if matches!(self.phase, Phase::Waiting { .. } | Phase::Unreachable(_)) {
             self.connect();
         }
+    }
+
+    /// The phone's networks changed: whether it's on a local network (Wi-Fi,
+    /// Ethernet) and whether Tailscale is up.
+    pub(crate) fn network_changed(&mut self, on_lan: bool, on_tailnet: bool) {
+        if on_lan != self.on_lan {
+            // Another network: what was learned about the last one is moot.
+            self.lan_failed = None;
+            self.lan_candidate = None;
+            self.lan_moved = false;
+        }
+        self.on_lan = on_lan;
+        self.on_tailnet = on_tailnet;
+        match self.phase {
+            Phase::Waiting { .. } | Phase::Unreachable(_) => self.connect(),
+            Phase::Ready { .. } => self.move_to_lan(),
+            _ => {}
+        }
+    }
+
+    /// Bonjour found the paired Mac at `addr` (`<ip>:<port>`, whose TXT id
+    /// matched). Ignored unless [`proto::lan_addr_ok`]: a forged answer can't
+    /// point the app elsewhere. Only a candidate until a welcome over it.
+    pub(crate) fn lan_found(&mut self, addr: &str) {
+        if !proto::lan_addr_ok(addr) || self.server.is_none() {
+            return;
+        }
+        self.lan_candidate = Some(addr.to_owned());
+        match self.phase {
+            Phase::Waiting { .. } | Phase::Unreachable(_) => self.connect(),
+            Phase::Ready { .. } => self.move_to_lan(),
+            _ => {}
+        }
+    }
+
+    /// Bonjour lost the Mac: its answer is no longer a candidate. (What
+    /// failed stays failed: losing and finding it again moves nothing.)
+    pub(crate) fn lan_lost(&mut self) {
+        self.lan_candidate = None;
+    }
+
+    /// The local-network address to dial: Bonjour's answer on this network,
+    /// else the one kept.
+    fn lan_addr(&self) -> Option<&str> {
+        let kept = self.server.as_ref().and_then(|s| s.paths.lan.as_deref());
+        self.lan_candidate.as_deref().or(kept)
+    }
+
+    /// Connected over Tailscale while the local network would do: move over
+    /// (no relay). Requests in flight are held and go again with their ops.
+    fn move_to_lan(&mut self) {
+        if self.path != Some(Path::Tailnet)
+            || !self.usable(Path::Lan)
+            || self.lan_moved
+            || self.lan_failed_here()
+        {
+            return;
+        }
+        self.lan_moved = true;
+        self.close_socket();
+        self.fail_pending();
+        self.tried.clear();
+        self.dial(Path::Lan);
+    }
+
+    fn usable(&self, path: Path) -> bool {
+        let Some(server) = &self.server else { return false };
+        match path {
+            Path::Lan => self.on_lan && self.lan_addr().is_some(),
+            Path::Tailnet => self.on_tailnet && server.paths.tailnet.is_some(),
+        }
+    }
+
+    /// The next path to try this round: the local network first, unless
+    /// its address already failed on this network (then it comes last: it
+    /// may be the only way, so it's still tried, just not first).
+    fn next_path(&self) -> Option<Path> {
+        let order = if self.lan_failed_here() {
+            [Path::Tailnet, Path::Lan]
+        } else {
+            [Path::Lan, Path::Tailnet]
+        };
+        order.into_iter().find(|path| self.usable(*path) && !self.tried.contains(path))
+    }
+
+    /// Whether the LAN address to dial now already failed on this network.
+    fn lan_failed_here(&self) -> bool {
+        self.lan_failed.is_some() && self.lan_failed.as_deref() == self.lan_addr()
     }
 
     /// The socket opened: start the handshake.
@@ -373,6 +532,9 @@ impl Session {
                 self.handshake = Some(handshake);
                 self.effects.push(Effect::Send { conn, frame });
                 self.phase = Phase::Handshaking;
+                if self.path == Some(Path::Lan) {
+                    self.set_timer(HANDSHAKE_TIMEOUT_MS);
+                }
             }
             Err(error) => {
                 self.close_socket();
@@ -390,7 +552,11 @@ impl Session {
         self.handshake = None;
         self.channel = None;
         let error = error.unwrap_or_else(|| "The Mac closed the connection".to_owned());
-        self.lost(error);
+        if self.ready() {
+            self.lost(error);
+        } else {
+            self.attempt_failed(error, false);
+        }
     }
 
     pub(crate) fn on_timer(&mut self, timer: u64) {
@@ -405,8 +571,10 @@ impl Session {
             Phase::Greeting { pairing: Some(_) } => self.refuse(PAIRING_TIMED_OUT.to_owned()),
             Phase::Opening | Phase::Handshaking | Phase::Greeting { .. } => {
                 self.close_socket();
-                self.lost("The Mac didn't answer".to_owned());
+                self.attempt_failed("The Mac didn't answer".to_owned(), false);
             }
+            // No reconnect timer runs here: keep checking the hold's limit.
+            Phase::Unreachable(_) => self.arm_hold_check(),
             Phase::Unpaired | Phase::Paused | Phase::Refused(_) | Phase::Ready { .. } => {}
         }
     }
@@ -419,10 +587,11 @@ impl Session {
         if let Some(handshake) = self.handshake.take() {
             return match handshake.finish(frame) {
                 Ok((channel, reveal)) => self.secured(channel, reveal),
-                // Whatever answered doesn't know the secret: tell it nothing.
+                // Whatever answered doesn't know the secret: tell it nothing,
+                // and look for the Mac on the other path.
                 Err(_) => {
                     self.close_socket();
-                    self.lost(IMPOSTOR.to_owned());
+                    self.attempt_failed(IMPOSTOR.to_owned(), false);
                 }
             };
         }
@@ -458,11 +627,15 @@ impl Session {
             {
                 self.refuse(PAIRING_INTERRUPTED.to_owned());
             }
+            // Unauthenticated: the other path may reach the real Mac.
             Some(refusal) => {
                 let unknown_device = refusal.reason == secure::RefusalReason::UnknownDevice;
-                self.lost_with(refusal.message, unknown_device);
+                self.attempt_failed(refusal.message, unknown_device);
             }
-            None => self.lost("The Mac sent something this app doesn't understand".to_owned()),
+            None => self.attempt_failed(
+                "The Mac sent something this app doesn't understand".to_owned(),
+                false,
+            ),
         }
     }
 
@@ -492,16 +665,45 @@ impl Session {
         self.set_phase(Phase::Greeting { pairing: comparison });
     }
 
+    /// Start a round of attempts: the best path first, the other if it fails.
     fn connect(&mut self) {
-        let Some(server) = &self.server else { return };
-        let url = proto::ws_url(&server.host);
+        if self.server.is_none() {
+            return;
+        }
         self.close_socket();
         // Replies to the old socket's requests won't come.
         self.fail_pending();
+        self.tried.clear();
+        match self.next_path() {
+            Some(path) => self.dial(path),
+            None => {
+                // Nothing to dial from here: wait for the network to change.
+                self.path = None;
+                self.set_phase(Phase::Unreachable(UNREACHABLE.to_owned()));
+                self.arm_hold_check();
+            }
+        }
+    }
+
+    /// Open a socket on `path`.
+    fn dial(&mut self, path: Path) {
+        let Some(server) = &self.server else { return };
+        let addr = match path {
+            Path::Lan => self.lan_addr(),
+            Path::Tailnet => server.paths.tailnet.as_deref(),
+        };
+        let Some(addr) = addr.map(str::to_owned) else { return };
+        let url = proto::ws_url(&addr);
+        self.close_socket();
+        self.tried.push(path);
+        self.path = Some(path);
+        self.dialled_lan = (path == Path::Lan).then_some(addr);
         self.next_conn += 1;
         self.conn = self.next_conn;
         self.effects.push(Effect::Open { conn: self.conn, url });
-        self.set_timer(HANDSHAKE_TIMEOUT_MS);
+        // A local socket opens fast or not at all; the handshake then gets
+        // the full time (`on_open` sets it).
+        self.set_timer(if path == Path::Lan { LAN_CONNECT_MS } else { HANDSHAKE_TIMEOUT_MS });
         self.set_phase(Phase::Opening);
     }
 
@@ -519,6 +721,35 @@ impl Session {
         self.timer += 1;
         self.fail_pending();
         self.set_phase(phase);
+    }
+
+    /// While unreachable, a timer only to fail held requests past their limit
+    /// (no reconnect timer is running to do it), as long as any are held.
+    fn arm_hold_check(&mut self) {
+        if self.resend.is_empty() {
+            self.timer += 1;
+        } else {
+            self.set_timer(HOLD_CHECK_MS);
+        }
+    }
+
+    /// An attempt failed before the Mac welcomed this device: try the other
+    /// path now if there's one left this round, else back off.
+    fn attempt_failed(&mut self, error: String, unknown_device: bool) {
+        if self.code_spent && self.pairing() {
+            // The Mac used the code up when it answered: no path can help.
+            return self.refuse(PAIRING_INTERRUPTED.to_owned());
+        }
+        if self.path == Some(Path::Lan) {
+            self.lan_failed = self.dialled_lan.clone();
+        }
+        match self.next_path() {
+            Some(path) => {
+                self.fail_pending();
+                self.dial(path);
+            }
+            None => self.lost_with(error, unknown_device),
+        }
     }
 
     /// The connection went away by itself: try again after a while.
@@ -671,6 +902,9 @@ impl Session {
             self.send(held.request.clone(), Pending::Retry(Box::new(held)));
         } else {
             self.resend.push(held);
+            if matches!(self.phase, Phase::Unreachable(_)) {
+                self.arm_hold_check();
+            }
         }
         Ok(())
     }
@@ -875,7 +1109,27 @@ impl Session {
             );
             return self.refuse(message);
         }
+        let hosts = self.hosts;
+        let dialled_lan = self.dialled_lan.clone().filter(|_| self.path == Some(Path::Lan));
         let Some(server) = &mut self.server else { return };
+        // Authenticated, but still checked: the Mac this device paired with
+        // has one id, and an address that fails the rules isn't kept to dial.
+        if !proto::mac_id_ok(&welcome.mac_id) || welcome.mac_id != server.paths.mac_id {
+            self.close_socket();
+            return self.attempt_failed(IMPOSTOR.to_owned(), false);
+        }
+        let tailnet = welcome.tailnet.clone().filter(|t| proto::tailnet_addr_ok(t, hosts));
+        // Where the Mac says it can be reached now. The local address's IP is
+        // the one this side reached it at (dialled now, else kept); Bonjour
+        // finds it again when it moves.
+        let lan = welcome.lan_port.and_then(|port| {
+            let known = dialled_lan.as_deref().or(server.paths.lan.as_deref())?;
+            let ip = known.parse::<std::net::SocketAddr>().ok()?.ip();
+            Some(std::net::SocketAddr::new(ip, port).to_string())
+        });
+        let paths = MacPaths { mac_id: welcome.mac_id.clone(), tailnet, lan };
+        let paths_changed = server.paths != paths;
+        server.paths = paths.clone();
         if let Credentials::PairingCode { .. } = server.credentials {
             let Some(token) = welcome.token else {
                 return self.refuse("The Mac didn't send a token for this device".to_owned());
@@ -884,9 +1138,16 @@ impl Session {
             let token = Secret::new(token);
             server.credentials =
                 Credentials::Device { device_id: device_id.clone(), token: token.clone() };
-            let host = server.host.clone();
             let host_name = welcome.host_name.clone();
-            self.effects.push(Effect::Paired { host, device_id, token, host_name });
+            self.effects.push(Effect::Paired { paths, device_id, token, host_name });
+        } else if paths_changed {
+            self.effects.push(Effect::PathsChanged(paths));
+        }
+        // The local network worked: a later move to it is fine again. (Not on
+        // a Tailscale welcome: that's often the fallback from a failed LAN.)
+        if self.path == Some(Path::Lan) {
+            self.lan_failed = None;
+            self.lan_moved = false;
         }
         self.attempt = 0;
         self.timer += 1;
@@ -961,6 +1222,7 @@ impl Session {
             Phase::Unpaired => ConnectionState::NotPaired,
             Phase::Paused => ConnectionState::Paused,
             Phase::Refused(message) => ConnectionState::Refused { message: message.clone() },
+            Phase::Unreachable(reason) => ConnectionState::Unreachable { reason: reason.clone() },
             Phase::Greeting { pairing: Some(c) } => {
                 ConnectionState::Pairing { code: c.code.clone(), confirmed: c.confirmed }
             }

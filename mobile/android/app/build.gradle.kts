@@ -10,12 +10,6 @@ plugins {
 /** The ABIs the Rust core is built for, and so the only ones the APK carries. */
 val coreAbis = listOf("arm64-v8a", "x86_64")
 
-/**
- * Testing only (`-Phal.noTailnetCheck=true`): an emulator has no tailnet
- * address, so a release build can't be tried there with the check on. A
- * release built with it says so in its version name.
- */
-val noTailnetCheck = providers.gradleProperty("hal.noTailnetCheck").map { it.toBoolean() }.getOrElse(false)
 
 android {
     namespace = "com.halicarnassus.android"
@@ -35,14 +29,12 @@ android {
         ndk {
             abiFilters += coreAbis
         }
-        buildConfigField("boolean", "TAILNET_CHECK", (!noTailnetCheck).toString())
     }
 
     buildTypes {
         release {
             // Debug-signed until there's a release key, so it installs for testing.
             signingConfig = signingConfigs.getByName("debug")
-            if (noTailnetCheck) versionNameSuffix = "-no-tailnet-check"
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

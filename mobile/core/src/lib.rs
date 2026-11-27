@@ -26,7 +26,7 @@ mod transcript;
 mod views;
 
 pub use markdown::{MdAlign, MdBlock, MdCell, MdListItem, MdRow, MdSpan};
-pub use session::{Changes, Credentials};
+pub use session::{Changes, Credentials, MacPaths};
 pub use views::*;
 
 use session::{Effect, Session};
@@ -108,10 +108,13 @@ pub trait Platform: Send + Sync {
     /// Call [`HalClient::on_timer`] with `timer` after `delay_ms`, dropping
     /// any timer set before.
     fn set_timer(&self, timer: u64, delay_ms: u64);
-    /// Pairing worked: keep `device_id` and `token` for `host` (the token
-    /// in secure storage), and pass them as [`Credentials::Device`] from now
-    /// on.
-    fn paired(&self, host: String, device_id: String, token: Arc<Secret>, host_name: String);
+    /// Pairing worked: keep the Mac's `paths`, `device_id` and `token` (the
+    /// token in secure storage), and pass them to [`HalClient::set_server`]
+    /// (as [`Credentials::Device`]) from now on.
+    fn paired(&self, paths: MacPaths, device_id: String, token: Arc<Secret>, host_name: String);
+    /// The paired Mac's paths changed (a Welcome or Bonjour said so): keep
+    /// these instead.
+    fn paths_changed(&self, paths: MacPaths);
     /// Something changed: call [`HalClient::take_changes`] soon (not from
     /// inside this call).
     fn wake(&self);
@@ -136,17 +139,21 @@ struct State {
 impl HalClient {
     /// `device_name`: what the Mac's Settings call this device when it pairs.
     /// `notifications_only`: a background connection that gets only
-    /// notifications.
+    /// notifications. `any_host`: debug builds only, as for
+    /// [`parse_pairing_link`]: also accept Tailscale names outside `.ts.net`
+    /// from the Mac.
     #[uniffi::constructor]
     pub fn new(
         platform: Arc<dyn Platform>,
         device_name: String,
         notifications_only: bool,
+        any_host: bool,
     ) -> Arc<Self> {
         let mode = if notifications_only { proto::Mode::Notifications } else { proto::Mode::Full };
+        let hosts = if any_host { proto::Hosts::Any } else { proto::Hosts::Strict };
         Arc::new(HalClient {
             state: Mutex::new(State {
-                session: Session::new(device_name, mode),
+                session: Session::new(device_name, mode, hosts),
                 outbox: VecDeque::new(),
                 draining: false,
             }),
@@ -154,9 +161,29 @@ impl HalClient {
         })
     }
 
-    /// Talk to the Mac at `host` (`<name>:<port>`, from a pairing link) and connect.
-    pub fn set_server(&self, host: String, credentials: Credentials) {
-        self.run(|s| s.set_server(host, credentials));
+    /// Talk to the Mac at `paths` (from a pairing link, then as kept from
+    /// [`Platform::paths_changed`]) and connect, by the local network when
+    /// it can, else Tailscale.
+    pub fn set_server(&self, paths: MacPaths, credentials: Credentials) {
+        self.run(|s| s.set_server(paths, credentials));
+    }
+
+    /// The phone's networks changed: `on_lan`, on a local network (Wi-Fi or
+    /// Ethernet); `on_tailnet`, Tailscale is up. Call once at start, then on
+    /// every change.
+    pub fn network_changed(&self, on_lan: bool, on_tailnet: bool) {
+        self.run(|s| s.network_changed(on_lan, on_tailnet));
+    }
+
+    /// Bonjour found the Mac ([`mdns_service`], TXT [`mdns_id_key`] equal to
+    /// its `mac_id`) at `addr`, `<ip>:<port>` (IPv6 as `[…]:port`).
+    pub fn lan_found(&self, addr: String) {
+        self.run(|s| s.lan_found(&addr));
+    }
+
+    /// Bonjour lost the Mac.
+    pub fn lan_lost(&self) {
+        self.run(Session::lan_lost);
     }
 
     /// Disconnect and drop everything: the app unpaired.
@@ -379,9 +406,10 @@ impl HalClient {
                 Effect::Send { conn, frame } => p.send_frame(conn, frame),
                 Effect::Close { conn } => p.close_socket(conn),
                 Effect::SetTimer { timer, delay_ms } => p.set_timer(timer, delay_ms),
-                Effect::Paired { host, device_id, token, host_name } => {
-                    p.paired(host, device_id, token, host_name);
+                Effect::Paired { paths, device_id, token, host_name } => {
+                    p.paired(paths, device_id, token, host_name);
                 }
+                Effect::PathsChanged(paths) => p.paths_changed(paths),
                 Effect::Wake => p.wake(),
             }
         }
@@ -418,14 +446,37 @@ impl Drop for Draining<'_> {
     }
 }
 
-/// Read the text of a pairing QR code (`HAL-PAIR-2 <host>:<port> <code>`),
-/// scanned or pasted. `None`: not one. `any_host`: also hosts outside the
-/// tailnet (`10.0.2.2:7841`), for debug builds only.
+/// Read the text of a pairing QR code (`HAL-PAIR-3 id=… code=… ts=… lan=…`),
+/// scanned or pasted. `None`: not one. `any_host`: also loopback and Tailscale
+/// names outside `.ts.net` (the emulator's `10.0.2.2` is private, so a
+/// release build takes it as `lan`), for debug builds only.
 #[uniffi::export]
 pub fn parse_pairing_link(text: String, any_host: bool) -> Option<PairingInfo> {
-    let hosts = if any_host { proto::Hosts::Any } else { proto::Hosts::Tailnet };
-    proto::PairingLink::parse(&text, hosts)
-        .map(|link| PairingInfo { host: link.host, code: Secret::new(link.code) })
+    let hosts = if any_host { proto::Hosts::Any } else { proto::Hosts::Strict };
+    proto::PairingLink::parse(&text, hosts).map(|link| PairingInfo {
+        paths: MacPaths { mac_id: link.mac_id, tailnet: link.tailnet, lan: link.lan },
+        code: Secret::new(link.code),
+    })
+}
+
+/// The Bonjour service type a Mac advertises its local-network path as.
+#[uniffi::export]
+pub fn mdns_service() -> String {
+    proto::MDNS_SERVICE.to_owned()
+}
+
+/// Whether `addr` (`<ip>:<port>`) is a local-network address the app may
+/// dial: private IPv4 or unique-local IPv6, in canonical form. For picking
+/// among a Bonjour answer's addresses; [`HalClient::lan_found`] checks again.
+#[uniffi::export]
+pub fn lan_addr_ok(addr: String) -> bool {
+    proto::lan_addr_ok(&addr)
+}
+
+/// The TXT record key holding the advertising Mac's id.
+#[uniffi::export]
+pub fn mdns_id_key() -> String {
+    proto::MDNS_ID_KEY.to_owned()
 }
 
 #[cfg(test)]

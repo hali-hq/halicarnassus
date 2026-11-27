@@ -20,7 +20,7 @@ const CODE: &str = "0123456789abcdef0123456789abcdef";
 const TOKEN: &str = "fedcba9876543210fedcba9876543210";
 
 fn session() -> Session {
-    Session::new("Pixel".into(), proto::Mode::Full)
+    Session::new("Pixel".into(), proto::Mode::Full, proto::Hosts::Strict)
 }
 
 fn pairing_code() -> Credentials {
@@ -38,8 +38,45 @@ fn welcome(token: Option<&str>) -> Response {
         host_version: "0.1.0".into(),
         device_id: "d1".into(),
         token: token.map(str::to_owned),
+        mac_id: MAC_ID.into(),
+        tailnet: Some(HOST.into()),
+        lan_port: None,
     })
 }
+
+const MAC_ID: &str = "0123456789abcdef";
+const LAN: &str = "192.168.1.5:7842";
+
+/// The test Mac, by Tailscale only.
+fn paths() -> MacPaths {
+    MacPaths { mac_id: MAC_ID.into(), tailnet: Some(HOST.into()), lan: None }
+}
+
+/// The test Mac, by both paths.
+fn both_paths() -> MacPaths {
+    MacPaths { lan: Some(LAN.into()), ..paths() }
+}
+
+fn other_mac() -> MacPaths {
+    MacPaths {
+        mac_id: "fedcba9876543210".into(),
+        tailnet: Some("other.tail.ts.net:7841".into()),
+        lan: None,
+    }
+}
+
+/// The URL an Open effect dials.
+fn dialled(effects: &[Effect]) -> String {
+    effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Open { url, .. } => Some(url.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no open in {effects:?}"))
+}
+
+const LAN_URL: &str = "ws://192.168.1.5:7842/v1/ws";
 
 fn summary(id: &str, status: ThreadStatus) -> ThreadSummary {
     ThreadSummary {
@@ -152,7 +189,7 @@ fn handshake(s: &mut Session, conn: u64, secret: &str, welcome: Response) -> (Ma
 
 /// Connect as a paired device.
 fn connected(s: &mut Session) -> Mac {
-    s.set_server(HOST.into(), device());
+    s.set_server(paths(), device());
     let effects = s.take_effects();
     let conn = opened(&effects);
     assert!(effects.contains(&Effect::Open { conn, url: URL.into() }));
@@ -173,7 +210,7 @@ fn reconnect(s: &mut Session, conn: u64) -> u64 {
 fn pairing_keys_the_channel_with_the_code_shows_the_digits_and_keeps_the_token() {
     let mut s = session();
     assert_eq!(s.take_changes().connection, Some(ConnectionState::NotPaired));
-    s.set_server(format!("{HOST}/"), pairing_code());
+    s.set_server(paths(), pairing_code());
     let effects = s.take_effects();
     assert_eq!(effects[0], Effect::Open { conn: 1, url: URL.into() });
     assert_eq!(timer(&effects).1, HANDSHAKE_TIMEOUT_MS);
@@ -213,7 +250,7 @@ fn pairing_keys_the_channel_with_the_code_shows_the_digits_and_keeps_the_token()
     assert!(changes.threads.is_empty(), "no events count before the welcome does");
     s.confirm_pairing(true);
     assert!(s.take_effects().contains(&Effect::Paired {
-        host: HOST.into(),
+        paths: paths(),
         device_id: "d1".into(),
         token: Secret::new("secret".into()),
         host_name: "Studio".into()
@@ -246,7 +283,7 @@ fn pairing_keys_the_channel_with_the_code_shows_the_digits_and_keeps_the_token()
 #[test]
 fn nothing_goes_to_something_that_doesnt_know_the_secret() {
     let mut s = session();
-    s.set_server(HOST.into(), device());
+    s.set_server(paths(), device());
     s.take_effects();
     s.on_open(1);
     s.take_effects();
@@ -276,7 +313,7 @@ fn nothing_goes_to_something_that_doesnt_know_the_secret() {
 #[test]
 fn refusals_are_shown_and_retried_and_keep_the_credentials() {
     let mut s = session();
-    s.set_server(HOST.into(), device());
+    s.set_server(paths(), device());
     s.take_effects();
     s.on_open(1);
     s.take_effects();
@@ -311,7 +348,7 @@ fn refusals_are_shown_and_retried_and_keep_the_credentials() {
 #[test]
 fn the_macs_own_no_is_final() {
     let mut s = session();
-    s.set_server(HOST.into(), pairing_code());
+    s.set_server(paths(), pairing_code());
     s.take_effects();
     let mut mac = Mac::accept(&mut s, 1, CODE);
     let hello = mac.read(&s.take_effects());
@@ -342,7 +379,7 @@ fn a_pairing_code_the_mac_answered_is_never_tried_again() {
     };
     let pairing = || {
         let mut s = session();
-        s.set_server(HOST.into(), pairing_code());
+        s.set_server(paths(), pairing_code());
         s.take_effects();
         s
     };
@@ -393,7 +430,7 @@ fn a_pairing_code_the_mac_answered_is_never_tried_again() {
     s.on_closed(1, Some("refused".into()));
     assert!(matches!(s.take_changes().connection, Some(ConnectionState::Waiting { .. })));
     // A new code starts afresh.
-    s.set_server(HOST.into(), pairing_code());
+    s.set_server(paths(), pairing_code());
     assert!(matches!(s.take_changes().connection, Some(ConnectionState::Connecting { .. })));
 }
 
@@ -419,11 +456,11 @@ fn reconnecting_or_switching_macs_drops_what_the_old_one_said() {
     s.call(Request::Models { cwd: None }, Some(tx)).unwrap();
     s.take_changes();
     // The same Mac again (say, after a re-pair): calls fail, data stays.
-    s.set_server(format!("{HOST}/"), device());
+    s.set_server(paths(), device());
     assert_eq!(models.try_recv().unwrap(), Some(Err(ClientError::Disconnected)));
-    assert!(s.take_changes().removed_threads.is_empty(), "same host, trailing slash or not");
+    assert!(s.take_changes().removed_threads.is_empty(), "the same Mac");
     // Another Mac: its threads and transcripts go.
-    s.set_server("other.tail.ts.net:7841".into(), device());
+    s.set_server(other_mac(), device());
     let changes = s.take_changes();
     assert_eq!(changes.removed_threads, ["a"]);
     assert!(changes.transcripts.is_empty(), "the old Mac's thread isn't followed");
@@ -443,7 +480,7 @@ fn forgetting_closes_what_was_open() {
     s.forget();
     s.take_changes();
     // Paired again (the same Mac or another): no old thread is reopened.
-    s.set_server(HOST.into(), device());
+    s.set_server(paths(), device());
     let conn = opened(&s.take_effects());
     let (mut mac, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
     assert!(mac.read(&effects).is_empty(), "{effects:?}");
@@ -535,7 +572,7 @@ fn op_send(op: &str) -> Request {
 fn session_at(now: &std::sync::Arc<std::sync::atomic::AtomicU64>) -> Session {
     let now = now.clone();
     let clock = Clock(Box::new(move || now.load(std::sync::atomic::Ordering::Relaxed)));
-    Session::with_clock("Pixel".into(), proto::Mode::Full, clock)
+    Session::with_clock("Pixel".into(), proto::Mode::Full, proto::Hosts::Strict, clock)
 }
 
 #[test]
@@ -636,7 +673,7 @@ fn nothing_is_held_through_a_pairing() {
     s.on_closed(mac.conn, None);
     let (tx, mut held) = oneshot::channel();
     s.call(op_send("a"), Some(tx)).unwrap();
-    s.set_server(HOST.into(), pairing_code());
+    s.set_server(paths(), pairing_code());
     assert_eq!(held.try_recv().unwrap(), Some(Err(ClientError::Disconnected)));
     let (tx, _rx) = oneshot::channel();
     assert_eq!(s.call(op_send("b"), Some(tx)), Err(ClientError::NotConnected));
@@ -655,7 +692,7 @@ fn a_held_message_fails_when_the_mac_changes() {
     s.on_closed(mac.conn, None);
     let (tx, mut held) = oneshot::channel();
     s.call(op_send("a"), Some(tx)).unwrap();
-    s.set_server("other.tail.ts.net:7841".into(), device());
+    s.set_server(other_mac(), device());
     assert_eq!(held.try_recv().unwrap(), Some(Err(ClientError::Disconnected)));
 }
 
@@ -674,7 +711,7 @@ fn a_waiting_op_request_never_goes_to_another_mac() {
     s.call(send, Some(tx)).unwrap();
     s.take_effects();
     // In flight when the user switches to another Mac: it fails here...
-    s.set_server("other.tail.ts.net:7841".into(), device());
+    s.set_server(other_mac(), device());
     assert!(s.take_effects().contains(&Effect::Close { conn: mac.conn }));
     assert_eq!(done.try_recv().unwrap(), Some(Err(ClientError::Disconnected)));
     // ...and the other Mac gets nothing after its welcome.
@@ -687,9 +724,9 @@ fn secrets_stay_out_of_debug_output() {
     let device =
         Credentials::Device { device_id: "d1".into(), token: Secret::new("hunter2".into()) };
     let code = Credentials::PairingCode { code: Secret::new("c0de".into()) };
-    let link = crate::PairingInfo { host: HOST.into(), code: Secret::new("c0de".into()) };
+    let link = crate::PairingInfo { paths: paths(), code: Secret::new("c0de".into()) };
     let paired = Effect::Paired {
-        host: HOST.into(),
+        paths: paths(),
         device_id: "d1".into(),
         token: Secret::new("hunter2".into()),
         host_name: "Mac".into(),
@@ -702,7 +739,7 @@ fn secrets_stay_out_of_debug_output() {
 #[test]
 fn another_protocol_is_refused() {
     let mut s = session();
-    s.set_server(HOST.into(), device());
+    s.set_server(paths(), device());
     s.take_effects();
     let Response::Welcome(mut w) = welcome(None) else { unreachable!() };
     w.protocol = proto::PROTOCOL + 1;
@@ -927,7 +964,7 @@ fn a_shown_thread_streams_and_survives_a_reconnect() {
 #[test]
 fn opening_a_thread_while_offline_waits_for_the_welcome() {
     let mut s = session();
-    s.set_server(HOST.into(), device());
+    s.set_server(paths(), device());
     s.open_thread("t".into());
     s.take_effects();
     // `handshake` checks that only the hello goes before the welcome.
@@ -953,4 +990,287 @@ fn notifications_pass_through_once() {
     mac.event(&mut s, Event::Notify(n));
     assert_eq!(s.take_changes().notifications[0].kind, crate::NotificationKind::NeedsInput);
     assert!(s.take_changes().notifications.is_empty());
+}
+
+#[test]
+fn the_local_network_comes_first_and_tailscale_backs_it_up() {
+    let mut s = session();
+    s.set_server(both_paths(), device());
+    let effects = s.take_effects();
+    assert_eq!(dialled(&effects), LAN_URL);
+    // The LAN attempt fails: Tailscale at once, no backoff.
+    s.on_closed(opened(&effects), Some("No route to host".into()));
+    let effects = s.take_effects();
+    assert_eq!(dialled(&effects), URL);
+    assert!(matches!(s.take_changes().connection, Some(ConnectionState::Connecting { .. })));
+    // Both fail: back off; the LAN address that failed isn't first again here.
+    s.on_closed(opened(&effects), None);
+    let effects = s.take_effects();
+    assert!(matches!(s.take_changes().connection, Some(ConnectionState::Waiting { .. })));
+    let (t, _) = timer(&effects);
+    s.on_timer(t);
+    assert_eq!(dialled(&s.take_effects()), URL);
+
+    // Off the local network, Tailscale only.
+    let mut s = session();
+    s.network_changed(false, true);
+    s.set_server(both_paths(), device());
+    assert_eq!(dialled(&s.take_effects()), URL);
+}
+
+#[test]
+fn a_silent_or_impostor_lan_falls_back_to_tailscale() {
+    // No answer in time.
+    let mut s = session();
+    s.set_server(both_paths(), device());
+    let conn = opened(&s.take_effects());
+    s.on_open(conn);
+    let (t, _) = timer(&s.take_effects());
+    s.on_timer(t);
+    assert_eq!(dialled(&s.take_effects()), URL);
+
+    // Something else answers on the LAN (a forged Bonjour answer, say).
+    let mut s = session();
+    s.set_server(both_paths(), device());
+    let conn = opened(&s.take_effects());
+    s.on_open(conn);
+    s.take_effects();
+    let (_, other) = ClientHandshake::start(secure::Auth::Pair, "guess").unwrap();
+    let (reply, _) = HostOpening::read(&other).unwrap().accept("guess").unwrap();
+    s.on_binary(conn, &reply);
+    let effects = s.take_effects();
+    assert!(effects.contains(&Effect::Close { conn }));
+    assert_eq!(dialled(&effects), URL);
+}
+
+#[test]
+fn no_usable_path_is_unreachable_until_the_network_changes() {
+    let mut s = session();
+    s.network_changed(false, false);
+    s.set_server(both_paths(), device());
+    let effects = s.take_effects();
+    assert!(!effects.iter().any(|e| matches!(e, Effect::Open { .. })), "nothing dialled");
+    assert_eq!(
+        s.take_changes().connection,
+        Some(ConnectionState::Unreachable { reason: UNREACHABLE.into() })
+    );
+    // A message waits meanwhile.
+    let (tx, mut held) = oneshot::channel();
+    s.call(op_send("a"), Some(tx)).unwrap();
+    // Tailscale comes on: it connects, and the message goes once welcomed.
+    s.network_changed(false, true);
+    let effects = s.take_effects();
+    assert_eq!(dialled(&effects), URL);
+    let (mut mac, effects) = handshake(&mut s, opened(&effects), TOKEN, welcome(None));
+    let sent = mac.read(&effects);
+    assert_eq!(sent[0].1["op"], "a");
+    mac.reply(&mut s, sent[0].0, Response::Done);
+    assert_eq!(held.try_recv().unwrap(), Some(Ok(Response::Done)));
+}
+
+#[test]
+fn the_lan_turning_up_moves_the_connection_off_tailscale() {
+    let mut s = session();
+    s.set_server(paths(), device());
+    let conn = opened(&s.take_effects());
+    let (_mac, _) = handshake(&mut s, conn, TOKEN, welcome(None));
+    // A message in flight moves with it.
+    let (tx, mut moved) = oneshot::channel();
+    s.call(op_send("m"), Some(tx)).unwrap();
+    s.take_effects();
+    // A forged answer pointing at the internet is ignored...
+    s.lan_found("8.8.8.8:7842");
+    assert!(s.take_effects().is_empty());
+    // ...a private one moves the connection (kept only once the Mac answers there).
+    s.lan_found(LAN);
+    let effects = s.take_effects();
+    assert!(effects.contains(&Effect::Close { conn }));
+    assert!(!effects.iter().any(|e| matches!(e, Effect::PathsChanged(_))));
+    let lan_conn = opened(&effects);
+    assert_eq!(dialled(&effects), LAN_URL);
+    let welcome_lan = {
+        let Response::Welcome(mut w) = welcome(None) else { unreachable!() };
+        w.lan_port = Some(7842);
+        Response::Welcome(w)
+    };
+    let (mut mac, effects) = handshake(&mut s, lan_conn, TOKEN, welcome_lan);
+    assert!(effects.contains(&Effect::PathsChanged(both_paths())), "kept after the welcome");
+    let sent = mac.read(&effects);
+    assert_eq!(sent[0].1["op"], "m");
+    mac.reply(&mut s, sent[0].0, Response::Done);
+    assert_eq!(moved.try_recv().unwrap(), Some(Ok(Response::Done)));
+
+    // A LAN that fails isn't moved to again until something changes: no ping-pong.
+    let lan_welcome = || {
+        let Response::Welcome(mut w) = welcome(None) else { unreachable!() };
+        w.lan_port = Some(7842);
+        Response::Welcome(w)
+    };
+    let mut s = session();
+    s.set_server(paths(), device());
+    let conn = opened(&s.take_effects());
+    handshake(&mut s, conn, TOKEN, lan_welcome());
+    s.lan_found(LAN);
+    let lan_conn = opened(&s.take_effects());
+    s.on_closed(lan_conn, None);
+    let back = s.take_effects();
+    assert_eq!(dialled(&back), URL);
+    handshake(&mut s, opened(&back), TOKEN, lan_welcome());
+    s.lan_found(LAN);
+    assert!(!s.take_effects().iter().any(|e| matches!(e, Effect::Open { .. })));
+    // Bonjour losing and finding it again (flapping, or forged) moves nothing.
+    s.lan_lost();
+    s.lan_found(LAN);
+    assert!(!s.take_effects().iter().any(|e| matches!(e, Effect::Open { .. })));
+    // Nor does another address: one move per network until the LAN works.
+    s.lan_found("192.168.1.6:7842");
+    assert!(!s.take_effects().iter().any(|e| matches!(e, Effect::Open { .. })));
+    // Another network starts afresh.
+    s.network_changed(false, true);
+    s.network_changed(true, true);
+    s.lan_found("192.168.1.6:7842");
+    assert_eq!(dialled(&s.take_effects()), "ws://192.168.1.6:7842/v1/ws");
+}
+
+#[test]
+fn welcomes_keep_the_paths_up_to_date() {
+    let mut s = session();
+    s.set_server(both_paths(), device());
+    let conn = opened(&s.take_effects());
+    // The Mac moved its LAN listener and dropped Tailscale.
+    let Response::Welcome(mut w) = welcome(None) else { unreachable!() };
+    w.tailnet = None;
+    w.lan_port = Some(9000);
+    let (_, effects) = handshake(&mut s, conn, TOKEN, Response::Welcome(w));
+    let paths =
+        MacPaths { mac_id: MAC_ID.into(), tailnet: None, lan: Some("192.168.1.5:9000".into()) };
+    assert!(effects.contains(&Effect::PathsChanged(paths)), "{effects:?}");
+}
+
+#[test]
+fn a_spent_pairing_code_isnt_tried_on_the_other_path() {
+    let mut s = session();
+    s.set_server(both_paths(), pairing_code());
+    let conn = opened(&s.take_effects());
+    Mac::accept(&mut s, conn, CODE);
+    s.take_effects();
+    s.on_closed(conn, None);
+    let effects = s.take_effects();
+    assert!(!effects.iter().any(|e| matches!(e, Effect::Open { .. })));
+    assert_eq!(
+        s.take_changes().connection,
+        Some(ConnectionState::Refused { message: PAIRING_INTERRUPTED.into() })
+    );
+}
+
+#[test]
+fn a_message_held_while_unreachable_still_expires() {
+    let now = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
+    let mut s = session_at(&now);
+    s.network_changed(false, false);
+    s.set_server(both_paths(), device());
+    s.take_effects();
+    // Held while unreachable: a check timer starts with it.
+    let (tx, mut held) = oneshot::channel();
+    s.call(op_send("a"), Some(tx)).unwrap();
+    let (t, delay) = timer(&s.take_effects());
+    assert_eq!(delay, HOLD_CHECK_MS);
+    now.fetch_add(HOLD_MS, std::sync::atomic::Ordering::Relaxed);
+    s.on_timer(t);
+    assert_eq!(held.try_recv().unwrap(), Some(Err(ClientError::Expired)));
+    // Nothing held: no timer.
+    assert!(!s.take_effects().iter().any(|e| matches!(e, Effect::SetTimer { .. })));
+}
+
+#[test]
+fn a_welcome_is_checked_even_though_its_authenticated() {
+    // A Tailscale name that fails the rules isn't kept (nor ever dialled).
+    let mut s = session();
+    s.set_server(paths(), device());
+    let conn = opened(&s.take_effects());
+    let Response::Welcome(mut w) = welcome(None) else { unreachable!() };
+    w.tailnet = Some("evil.com:80".into());
+    let (_, effects) = handshake(&mut s, conn, TOKEN, Response::Welcome(w));
+    let kept = MacPaths { tailnet: None, ..paths() };
+    assert!(effects.contains(&Effect::PathsChanged(kept)), "{effects:?}");
+
+    // Another Mac id than the paired one: not this Mac, look elsewhere.
+    for bad in ["fedcba9876543210", "NOT-AN-ID"] {
+        let mut s = session();
+        s.set_server(paths(), device());
+        let conn = opened(&s.take_effects());
+        let Response::Welcome(mut w) = welcome(None) else { unreachable!() };
+        w.mac_id = bad.into();
+        let (_, effects) = handshake(&mut s, conn, TOKEN, Response::Welcome(w));
+        assert!(effects.contains(&Effect::Close { conn }));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::PathsChanged(_))));
+        let Some(ConnectionState::Waiting { error, .. }) = s.take_changes().connection else {
+            panic!()
+        };
+        assert_eq!(error, IMPOSTOR);
+    }
+}
+
+#[test]
+fn a_lan_address_that_failed_isnt_dialled_first_again_on_this_network() {
+    let mut s = session();
+    s.set_server(both_paths(), device());
+    let effects = s.take_effects();
+    // The LAN socket gets a short time to open; then Tailscale.
+    let (t, delay) = timer(&effects);
+    assert_eq!(delay, LAN_CONNECT_MS);
+    s.on_timer(t);
+    let back = s.take_effects();
+    assert_eq!(dialled(&back), URL);
+    // Tailscale drops too: the next round skips the LAN address that failed.
+    s.on_closed(opened(&back), None);
+    let (t, _) = timer(&s.take_effects());
+    s.on_timer(t);
+    assert_eq!(dialled(&s.take_effects()), URL);
+    // Tailscale fails: the failed LAN address is still tried, last.
+    s.on_closed(s.conn, None);
+    let last = s.take_effects();
+    assert_eq!(dialled(&last), LAN_URL);
+    s.on_closed(opened(&last), None);
+    s.take_effects();
+    // Bonjour confirming the Mac at another address on this network: that's tried first.
+    s.lan_found("192.168.1.6:7842");
+    assert_eq!(dialled(&s.take_effects()), "ws://192.168.1.6:7842/v1/ws");
+    // A new network tries the kept address again.
+    let mut s = session();
+    s.set_server(both_paths(), device());
+    let (t, _) = timer(&s.take_effects());
+    s.on_timer(t);
+    s.take_effects();
+    s.network_changed(false, true);
+    s.network_changed(true, true);
+    s.on_closed(s.conn, None);
+    let (t, _) = timer(&s.take_effects());
+    s.on_timer(t);
+    assert_eq!(dialled(&s.take_effects()), LAN_URL);
+}
+
+#[test]
+fn a_lan_socket_that_opens_gets_the_full_handshake_time() {
+    let mut s = session();
+    s.set_server(both_paths(), device());
+    let conn = opened(&s.take_effects());
+    s.on_open(conn);
+    assert_eq!(timer(&s.take_effects()).1, HANDSHAKE_TIMEOUT_MS);
+}
+
+#[test]
+fn a_failed_lan_that_is_the_only_path_is_still_tried() {
+    // The Mac offers the local network only, and an attempt there failed.
+    let lan_only = MacPaths { tailnet: None, ..both_paths() };
+    let mut s = session();
+    s.set_server(lan_only, device());
+    let (t, _) = timer(&s.take_effects());
+    s.on_timer(t);
+    // Not unreachable: it backs off and tries the same address again.
+    let effects = s.take_effects();
+    assert!(matches!(s.take_changes().connection, Some(ConnectionState::Waiting { .. })));
+    let (t, _) = timer(&effects);
+    s.on_timer(t);
+    assert_eq!(dialled(&s.take_effects()), LAN_URL);
 }

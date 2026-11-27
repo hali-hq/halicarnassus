@@ -48,6 +48,12 @@ pub enum ConnectionState {
     Refused {
         message: String,
     },
+    /// No way to the Mac from the phone's network now (not on its local
+    /// network, no Tailscale): `reason` says what would help. Tries again when
+    /// the network changes.
+    Unreachable {
+        reason: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -236,8 +242,8 @@ pub struct ImageData {
 /// the generated Kotlin and Swift types ever print it.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct PairingInfo {
-    /// `<mac>.<tailnet>.ts.net:<port>`.
-    pub host: String,
+    /// Where the Mac can be reached: pass to [`crate::HalClient::set_server`].
+    pub paths: crate::MacPaths,
     pub code: Arc<Secret>,
 }
 

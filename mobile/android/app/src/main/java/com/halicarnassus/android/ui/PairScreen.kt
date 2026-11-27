@@ -70,6 +70,7 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import com.halicarnassus.android.BuildConfig
 import com.halicarnassus.android.R
 import com.halicarnassus.android.data.Hub
+import com.halicarnassus.android.data.label
 import com.halicarnassus.core.ConnectionState
 import com.halicarnassus.core.PairingInfo
 import com.halicarnassus.core.parsePairingLink
@@ -168,7 +169,7 @@ fun PairScreen(hub: Hub, onOpenAppearance: () -> Unit) {
                     if (trying != null) {
                         // Leaving while pairing gives it up (the code is spent either way).
                         BackHandler(onBack = hub::cancelPairing)
-                        Pairing(trying.host, connection, onConfirm = hub::confirmPairing, onCancel = hub::cancelPairing)
+                        Pairing(trying.label(), connection, onConfirm = hub::confirmPairing, onCancel = hub::cancelPairing)
                     } else {
                         val buttonShape = RoundedCornerShape(8.dp)
                         Button(

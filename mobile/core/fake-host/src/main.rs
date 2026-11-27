@@ -2,7 +2,7 @@
 //! without a real host: made-up projects and threads, replies that stream in
 //! word by word, permission prompts and questions to answer, images both ways.
 //!
-//! `cargo run -p fake-host -- [--port 7841] [--host 10.0.2.2:7841] [--code <32 hex>] [--devices <file>] [--chunk-ms 60]`
+//! `cargo run -p fake-host -- [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--chunk-ms 60]`
 //! prints the pairing text to paste into the app (and an `adb shell input text`
 //! command that types it), and pairs without asking ("Allow" after 2 s).
 //! State lives in memory (`--devices <file>` keeps paired devices): restart
@@ -31,14 +31,18 @@ const SCREENSHOT: &[u8] = include_bytes!("../../../../assets/screenshots/focus-m
 
 fn main() {
     let mut port = 7841u16;
-    let mut host = None;
+    let mut lan = None;
+    let mut tailnet = None;
+    let mut mac_id = None;
     let mut code = None;
     let mut devices = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--port" => port = args.next().and_then(|p| p.parse().ok()).expect("--port <n>"),
-            "--host" => host = args.next(),
+            "--lan" => lan = args.next(),
+            "--ts" => tailnet = args.next(),
+            "--mac-id" => mac_id = args.next(),
             "--code" => code = args.next(),
             "--devices" => devices = args.next(),
             "--chunk-ms" => {
@@ -53,11 +57,22 @@ fn main() {
             }
         }
     }
-    let host = host.unwrap_or_else(|| format!("10.0.2.2:{port}"));
+    // The paths the link and every Welcome offer: the local network (by
+    // default the emulator's view of this Mac, 10.0.2.2, a private address)
+    // and, with --ts, a Tailscale name (it all goes to the same listener).
+    let lan = lan.unwrap_or_else(|| format!("10.0.2.2:{port}"));
+    let lan_port = lan.rsplit_once(':').and_then(|(_, p)| p.parse().ok());
+    let mac_id = mac_id.unwrap_or_else(|| random_hex(8));
     // 128 bits: the code is the whole secret until a device has a token.
     let code = code.unwrap_or_else(|| random_hex(16));
-    let link = proto::PairingLink { host, code: code.clone() };
+    let link = proto::PairingLink {
+        mac_id: mac_id.clone(),
+        code: code.clone(),
+        tailnet: tailnet.clone(),
+        lan: Some(lan),
+    };
     let mut world = World::new(code);
+    world.paths = Paths { mac_id, tailnet, lan_port };
     // Paired devices survive a restart when kept in a file (to test reconnects).
     if let Some(path) = &devices {
         if let Ok(text) = std::fs::read_to_string(path) {
@@ -98,8 +113,19 @@ struct Conn {
     open: HashSet<String>,
 }
 
+/// What every Welcome says about where this "Mac" can be reached.
+#[derive(Default)]
+struct Paths {
+    mac_id: String,
+    tailnet: Option<String>,
+    lan_port: Option<u16>,
+}
+
 struct World {
-    pairing_code: String,
+    /// The code on offer; `None` once used, as the real host spends it on
+    /// answering the first pairing opening made with it.
+    pairing_code: Option<String>,
+    paths: Paths,
     /// device id → token.
     devices: HashMap<String, String>,
     devices_file: Option<String>,
@@ -132,7 +158,8 @@ fn frame_text(message: &ServerMessage) -> String {
 impl World {
     fn new(pairing_code: String) -> Self {
         let mut world = World {
-            pairing_code,
+            pairing_code: Some(pairing_code),
+            paths: Paths::default(),
             devices: HashMap::new(),
             devices_file: None,
             projects: Vec::new(),
@@ -533,7 +560,12 @@ fn open(world: &Shared, frame: &[u8]) -> Result<(Vec<u8>, Channel, bool), Option
     }
     let (secret, pairing) = match &opening.auth {
         None => return Err(refusal(RefusalReason::Protocol, "This Mac is older than the app")),
-        Some(secure::Auth::Pair) => (lock(world).pairing_code.clone(), true),
+        Some(secure::Auth::Pair) => match lock(world).pairing_code.clone() {
+            Some(code) => (code, true),
+            None => {
+                return Err(refusal(RefusalReason::NoPairing, "No pairing code is on offer"));
+            }
+        },
         Some(secure::Auth::Device { device_id }) => match lock(world).devices.get(device_id) {
             Some(token) => (token.clone(), false),
             None => {
@@ -546,6 +578,10 @@ fn open(world: &Shared, frame: &[u8]) -> Result<(Vec<u8>, Channel, bool), Option
     };
     // A wrong key fails here: hang up without a word.
     let (reply, channel) = opening.accept(&secret).map_err(|_| None)?;
+    if pairing {
+        // Answered: the code is used up, whatever happens next.
+        lock(world).pairing_code = None;
+    }
     Ok((reply, channel, pairing))
 }
 
@@ -597,6 +633,9 @@ fn hello(
         host_version: "fake-host 0.2".into(),
         device_id,
         token,
+        mac_id: w.paths.mac_id.clone(),
+        tailnet: w.paths.tailnet.clone(),
+        lan_port: w.paths.lan_port,
     };
     (ReplyResult::Ok(Response::Welcome(welcome)), false)
 }

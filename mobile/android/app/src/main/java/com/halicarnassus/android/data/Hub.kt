@@ -28,6 +28,11 @@ import com.halicarnassus.core.Credentials
 import com.halicarnassus.core.HalClient
 import com.halicarnassus.core.ImageData
 import com.halicarnassus.core.ModelInfo
+import android.net.nsd.NsdManager
+import com.halicarnassus.core.mdnsIdKey
+import com.halicarnassus.core.mdnsService
+import com.halicarnassus.core.lanAddrOk
+import com.halicarnassus.core.MacPaths
 import com.halicarnassus.core.NewThreadOptions
 import com.halicarnassus.core.PairingInfo
 import com.halicarnassus.core.Platform
@@ -95,7 +100,16 @@ fun newThreadDraftKey(project: String) = "new:$project"
 fun newOp(): String = java.util.UUID.randomUUID().toString().replace("-", "")
 
 /** The paired Mac, as the screens see it: no token. */
-data class PairedMac(val host: String, val deviceId: String, val hostName: String)
+data class PairedMac(
+    val macId: String,
+    val deviceId: String,
+    val hostName: String,
+    /** The Mac offers a Tailscale path (so turning Tailscale on can help). */
+    val hasTailnet: Boolean,
+)
+
+/** Where a pairing being tried goes, to show: its local address, else its Tailscale name. */
+fun PairingInfo.label(): String = paths.lan ?: paths.tailnet ?: paths.macId
 
 /** Reading the stored pairing when the app starts. */
 sealed interface Startup {
@@ -125,7 +139,8 @@ class Hub(private val app: Application) : Platform {
     /** Saves and clears of the pairing, one at a time and in order. */
     private val storeIo = Dispatchers.IO.limitedParallelism(1)
 
-    private val client = HalClient(this, deviceName(app), false)
+    // Debug builds also take test hosts outside the tailnet's rules (see `HalClient::new`).
+    private val client = HalClient(this, deviceName(app), false, BuildConfig.DEBUG)
 
     private val _connection = MutableStateFlow<ConnectionState>(ConnectionState.NotPaired)
     val connection: StateFlow<ConnectionState> = _connection.asStateFlow()
@@ -156,10 +171,28 @@ class Hub(private val app: Application) : Platform {
     val pairingWith: StateFlow<PairingInfo?> = _pairingWith.asStateFlow()
 
     /** Whether the phone's network has a Tailscale address. */
-    private val _tailscaleOn = MutableStateFlow(tailnetActive())
+    private val _tailscaleOn = MutableStateFlow(false)
     val tailscaleOn: StateFlow<Boolean> = _tailscaleOn.asStateFlow()
 
     private val pause = Runnable { client.pause() }
+
+    /** Bonjour, for the paired (or pairing) Mac on the local network. */
+    private val discovery = LanDiscovery(
+        app.getSystemService(NsdManager::class.java),
+        ::lanAddrOk,
+        main,
+        mdnsService(),
+        mdnsIdKey(),
+        found = { client.lanFound(it) },
+        lost = { client.lanLost() },
+    )
+    private var visible = false
+
+    /** Browse for the Mac being talked to, if the app is on screen. */
+    private fun discover() {
+        val macId = _pairingWith.value?.paths?.macId ?: saved?.paths?.macId
+        if (visible && macId != null) discovery.start(macId) else discovery.stop()
+    }
 
     init {
         scope.launch {
@@ -174,25 +207,24 @@ class Hub(private val app: Application) : Platform {
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
                 main.removeCallbacks(pause)
+                visible = true
+                discover()
                 client.resume()
             }
 
             override fun onStop(owner: LifecycleOwner) {
                 // Not at once: picking a photo or a quick switch shouldn't drop the connection.
                 main.postDelayed(pause, PAUSE_AFTER_MS)
+                // Browsing costs battery: only while the app is on screen.
+                visible = false
+                discovery.stop()
             }
         })
-        connectivity.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
-            override fun onLinkPropertiesChanged(network: Network, link: LinkProperties) {
-                val on = onTailnet(link)
-                if (_tailscaleOn.value != on) _tailscaleOn.value = on
-                if (on) client.retryNow()
-            }
-
-            override fun onLost(network: Network) {
-                _tailscaleOn.value = tailnetActive()
-            }
-        })
+        // The core picks the path (local network or Tailscale) from these.
+        NetworkWatch(connectivity, main) { onLan, onTailnet ->
+            _tailscaleOn.value = onTailnet
+            client.networkChanged(onLan, onTailnet)
+        }.start()
     }
 
     private fun apply(changes: Changes) {
@@ -238,19 +270,26 @@ class Hub(private val app: Application) : Platform {
 
     private fun use(pairing: Pairing) {
         saved = pairing
-        _pairing.value = PairedMac(pairing.host, pairing.deviceId, pairing.hostName)
+        _pairing.value = PairedMac(
+            pairing.paths.macId,
+            pairing.deviceId,
+            pairing.hostName,
+            pairing.paths.tailnet != null,
+        )
+        discover()
         connectSaved()
     }
 
     private fun connectSaved() {
         val pairing = saved ?: return
-        client.setServer(pairing.host, Credentials.Device(pairing.deviceId, Secret(pairing.token)))
+        client.setServer(pairing.paths, Credentials.Device(pairing.deviceId, Secret(pairing.token)))
     }
 
     /** Pair with the Mac a pairing link names. */
     fun pair(link: PairingInfo) {
         _pairingWith.value = link
-        client.setServer(link.host, Credentials.PairingCode(link.code))
+        client.setServer(link.paths, Credentials.PairingCode(link.code))
+        discover()
     }
 
     /** The user compared the pairing codes on both screens. */
@@ -260,6 +299,7 @@ class Hub(private val app: Application) : Platform {
     fun cancelPairing() {
         _pairingWith.value = null
         if (saved != null) connectSaved() else client.forget()
+        discover()
     }
 
     /** Forget the Mac: this device must pair again. Nothing it sent stays. */
@@ -271,6 +311,7 @@ class Hub(private val app: Application) : Platform {
         // After any save in flight, so a quick unpair can't be saved over.
         scope.launch(storeIo) { store.clear() }
         saved = null
+        discovery.stop()
         _pairing.value = null
         _pairingWith.value = null
         _problem.value = null
@@ -420,11 +461,14 @@ class Hub(private val app: Application) : Platform {
     // -----------------------------------------------------------------------
     // Platform: what the core asks for. None of these call back into it directly.
 
+    /**
+     * Only ever an address that passed the core's checks: one from a pairing
+     * link (`PairingLink::parse`), a Bonjour answer (`lan_addr_ok`: private
+     * addresses only), or the paired Mac's Tailscale name. That's why the
+     * network security config can allow cleartext: the frames are encrypted
+     * end to end anyway, and nothing else is dialled.
+     */
     override fun openSocket(conn: ULong, url: String) {
-        if (BuildConfig.TAILNET_CHECK && needsTailscale(url) && !tailnetActive()) {
-            main.post { client.onClosed(conn, app.getString(R.string.error_tailscale_off)) }
-            return
-        }
         val request = Request.Builder().url(url).build()
         val listener = SocketListener(conn)
         val socket = http.newWebSocket(request, listener)
@@ -447,8 +491,8 @@ class Hub(private val app: Application) : Platform {
         main.postAtTime({ client.onTimer(timer) }, timerToken, SystemClock.uptimeMillis() + delayMs.toLong())
     }
 
-    override fun paired(host: String, deviceId: String, token: Secret, hostName: String) {
-        val pairing = Pairing(host, deviceId, token.reveal(), hostName)
+    override fun paired(paths: MacPaths, deviceId: String, token: Secret, hostName: String) {
+        val pairing = Pairing(paths, deviceId, token.reveal(), hostName)
         // The code is spent: if saving fails, keep the pairing for this run
         // rather than lose it (and never let it throw into the core).
         scope.launch(storeIo) {
@@ -461,8 +505,19 @@ class Hub(private val app: Application) : Platform {
         }
         main.post {
             saved = pairing
-            _pairing.value = PairedMac(host, deviceId, hostName)
+            _pairing.value = PairedMac(paths.macId, deviceId, hostName, paths.tailnet != null)
             _pairingWith.value = null
+            discover()
+        }
+    }
+
+    override fun pathsChanged(paths: MacPaths) {
+        main.post {
+            val now = saved ?: return@post
+            if (now.paths.macId != paths.macId) return@post
+            saved = now.copy(paths = paths)
+            _pairing.value = _pairing.value?.copy(hasTailnet = paths.tailnet != null)
+            scope.launch(storeIo) { runCatching { store.savePaths(paths) } }
         }
     }
 
@@ -504,37 +559,10 @@ class Hub(private val app: Application) : Platform {
         else -> t.message ?: t.javaClass.simpleName
     }
 
-    private fun tailnetActive(): Boolean =
-        connectivity.getLinkProperties(connectivity.activeNetwork)?.let(::onTailnet) ?: false
-
     private companion object {
         const val FRAME_MS = 16L
         const val PAUSE_AFTER_MS = 60_000L
         const val MAX_PHOTO_SIDE = 2048
-
-        /**
-         * Whether a network has a Tailscale address (100.64.0.0/10 or
-         * fd7a:115c:a1e0::/48): any VPN won't do, the tailnet's names only
-         * resolve, and its Macs only answer, on Tailscale's.
-         */
-        fun onTailnet(link: LinkProperties): Boolean = link.linkAddresses.any { linkAddress ->
-            val bytes = linkAddress.address.address
-            when (bytes.size) {
-                4 -> bytes[0] == 100.toByte() && (bytes[1].toInt() and 0xC0) == 0x40
-                16 -> bytes[0] == 0xfd.toByte() && bytes[1] == 0x7a.toByte() && bytes[2] == 0x11.toByte() &&
-                    bytes[3] == 0x5c.toByte() && bytes[4] == 0xa1.toByte() && bytes[5] == 0xe0.toByte()
-                else -> false
-            }
-        }
-
-        /** Tailnet names and addresses are reachable only with Tailscale on. */
-        fun needsTailscale(url: String): Boolean {
-            val host = runCatching { URI(url).host }.getOrNull() ?: return false
-            if (host.endsWith(".ts.net")) return true
-            val parts = host.split('.').mapNotNull { it.toIntOrNull() }
-            // 100.64.0.0/10: Tailscale's addresses.
-            return parts.size == 4 && parts[0] == 100 && parts[1] in 64..127
-        }
 
         fun deviceName(context: Context): String =
             Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)

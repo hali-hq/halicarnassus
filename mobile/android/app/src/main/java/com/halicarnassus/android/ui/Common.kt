@@ -190,6 +190,7 @@ fun connectionLine(state: ConnectionState): String = when (state) {
     is ConnectionState.Waiting -> stringResource(R.string.status_waiting)
     ConnectionState.Paused -> stringResource(R.string.status_paused)
     is ConnectionState.Refused -> stringResource(R.string.status_refused)
+    is ConnectionState.Unreachable -> stringResource(R.string.status_unreachable)
     ConnectionState.NotPaired -> stringResource(R.string.status_not_paired)
 }
 
@@ -251,6 +252,7 @@ fun ConnectionBanner(hub: Hub, modifier: Modifier = Modifier) {
         is ConnectionState.Waiting -> s.error
         is ConnectionState.Connecting -> if (s.attempt > 0u) stringResource(R.string.status_connecting) else null
         is ConnectionState.Refused -> s.message
+        is ConnectionState.Unreachable -> s.reason
         else -> null
     }
     AnimatedVisibility(problem != null, enter = expandVertically(), exit = shrinkVertically()) {
@@ -290,7 +292,7 @@ fun ConnectionBanner(hub: Hub, modifier: Modifier = Modifier) {
                         severe -> TextButton(onClick = { confirmUnpair = true }) {
                             Text(stringResource(R.string.action_pair_again), color = tone)
                         }
-                        !tailscaleOn && tailscale != null -> TextButton(onClick = {
+                        !tailscaleOn && tailscale != null && pairing?.hasTailnet == true -> TextButton(onClick = {
                             context.startActivity(tailscale.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                         }) { Text(stringResource(R.string.action_open_tailscale), color = tone) }
                         else -> TextButton(onClick = { hub.retry() }) {

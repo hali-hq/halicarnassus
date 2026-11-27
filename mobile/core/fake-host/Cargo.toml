@@ -1,5 +1,5 @@
 # A stand-in for the Mac's remote API, for driving the mobile apps in an
-# emulator or simulator: `cargo run -p fake-host -- [--port 7841] [--host http://10.0.2.2:7841]`.
+# emulator or simulator: `cargo run -p fake-host -- [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>]`.
 # Speaks hal-remote-proto over ws:// with made-up projects and threads; not part of any app.
 [package]
 name = "fake-host"

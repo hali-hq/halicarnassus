@@ -150,7 +150,7 @@ adb logcat -c
 
 echo "== fake host"
 # Slow streaming (a turn lasts seconds), so Stop can be caught.
-"$CORE/target/debug/fake-host" --port "$PORT" --host "10.0.2.2:$PORT" --chunk-ms 400 > "$OUT/fake-host.log" 2>&1 &
+"$CORE/target/debug/fake-host" --port "$PORT" --lan "10.0.2.2:$PORT" --chunk-ms 400 > "$OUT/fake-host.log" 2>&1 &
 host_pid=$!
 pairing=""
 for _ in $(seq 1 20); do
@@ -255,6 +255,24 @@ type_text "smoke stop"
 tap "Send"
 tap_when "Stop" 15
 wait_for "Interrupted.*" 15
+
+echo "== a used pairing code is refused"
+# The host spent the code when it answered the first pairing: unpair, and the
+# same text must be turned away, asking for a new code.
+adb shell input keyevent KEYCODE_BACK   # the keyboard
+adb shell input keyevent KEYCODE_BACK   # the thread
+adb shell input keyevent KEYCODE_BACK   # the project
+wait_for "More options"
+tap "More options"
+wait_for "Unpair"
+tap "Unpair"
+wait_for "Unpair this phone\?"
+tap "Unpair"
+wait_for "Or paste the pairing code" 10
+tap "Or paste the pairing code"
+type_text "$pairing"
+adb shell input keyevent KEYCODE_ENTER
+wait_for "Pairing was interrupted.*" 20
 
 alive
 echo "PASS"

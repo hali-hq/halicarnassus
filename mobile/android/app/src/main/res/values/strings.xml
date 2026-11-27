@@ -3,8 +3,7 @@
     <string name="app_name">Halicarnassus</string>
 
     <!-- Connection -->
-    <string name="error_tailscale_off">Tailscale is off: turn it on to reach your Mac</string>
-    <string name="error_unknown_host">Can\'t find your Mac: is Tailscale on?</string>
+    <string name="error_unknown_host">Can\'t find your Mac from this network</string>
     <string name="error_not_answering">Your Mac isn\'t answering: is it awake, with remote access on?</string>
     <string name="error_timed_out">Your Mac took too long to answer</string>
     <string name="status_connected">Connected</string>
@@ -13,6 +12,7 @@
     <string name="status_waiting">Offline, retrying</string>
     <string name="status_paused">Paused</string>
     <string name="status_refused">Not allowed</string>
+    <string name="status_unreachable">Unreachable</string>
     <string name="status_not_paired">Not paired</string>
     <string name="banner_cant_reach">Can\'t reach %1$s</string>
     <string name="error_pairing_not_saved">Paired, but this phone couldn\'t save it (%1$s): you\'ll need to pair again after the app restarts.</string>

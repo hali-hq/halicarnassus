@@ -298,3 +298,14 @@ fn welcome_debug_hides_the_token() {
     assert!(!debug.contains("SECRETTOKEN"), "{debug}");
     assert!(debug.contains("redacted"));
 }
+
+#[test]
+fn welcome_paths_are_checked_like_the_link() {
+    assert!(tailnet_addr_ok("mac.tail-1a2b.ts.net:47443", Hosts::Strict));
+    for bad in ["evil.com:80", "1.2.3.4:80", "mac.tail-1a2b.ts.net", "mac.tail.ts.net:0"] {
+        assert!(!tailnet_addr_ok(bad, Hosts::Strict), "{bad}");
+    }
+    assert!(tailnet_addr_ok("10.0.2.2:7841", Hosts::Any));
+    assert!(mac_id_ok(MAC));
+    assert!(!mac_id_ok(&MAC.to_uppercase()) && !mac_id_ok(&MAC[1..]));
+}

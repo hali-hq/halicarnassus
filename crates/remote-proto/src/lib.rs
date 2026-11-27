@@ -375,7 +375,9 @@ pub struct Welcome {
     pub mac_id: String,
     /// The Tailscale path's `<mac>.<tailnet>.ts.net:<port>`, when the Mac
     /// offers it now. The app keeps the latest, so a Mac that gains or loses
-    /// Tailscale after pairing is still found.
+    /// Tailscale after pairing is still found, but only if it passes
+    /// [`tailnet_addr_ok`] (and ignores a Welcome whose `mac_id` isn't its
+    /// Mac's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailnet: Option<String>,
     /// The local-network listener's port, when the Mac offers that path now.
@@ -720,7 +722,7 @@ impl PairingLink {
                 return None;
             }
         }
-        let mac_id = mac_id.filter(|id| id.len() == 16 && lower_hex(id))?;
+        let mac_id = mac_id.filter(|id| mac_id_ok(id))?;
         let code = code.filter(|c| (32..=64).contains(&c.len()) && lower_hex(c))?;
         if tailnet.as_deref().is_some_and(|t| !tailnet_addr_ok(t, hosts)) {
             return None;
@@ -747,13 +749,21 @@ impl std::fmt::Display for PairingLink {
     }
 }
 
+/// Whether a [`Welcome::mac_id`] or link `id` has the right form: 16
+/// lowercase hex digits.
+pub fn mac_id_ok(id: &str) -> bool {
+    id.len() == 16 && lower_hex(id)
+}
+
 fn lower_hex(text: &str) -> bool {
     text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// `<name>:<port>`: a lowercase DNS name (letters, digits, `-`, `.`), and
-/// for [`Hosts::Strict`] one under `.ts.net`.
-fn tailnet_addr_ok(addr: &str, hosts: Hosts) -> bool {
+/// Whether a Tailscale-path address is one the app may connect to:
+/// `<name>:<port>`, a lowercase DNS name (letters, digits, `-`, `.`), and for
+/// [`Hosts::Strict`] one under `.ts.net`. For a link's `ts` and a
+/// [`Welcome::tailnet`] alike: the app dials nothing that fails it.
+pub fn tailnet_addr_ok(addr: &str, hosts: Hosts) -> bool {
     let Some((name, port)) = addr.rsplit_once(':') else { return false };
     let name_ok = !name.is_empty()
         && name.len() <= 253

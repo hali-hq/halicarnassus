@@ -15,7 +15,8 @@ enum Call {
     Send(u64, Vec<u8>),
     Close(u64),
     Timer(u64, u64),
-    Paired(String, String, Arc<Secret>, String),
+    Paired(MacPaths, String, Arc<Secret>, String),
+    Paths(MacPaths),
     Wake,
 }
 
@@ -47,8 +48,11 @@ impl Platform for Fake {
     fn set_timer(&self, timer: u64, delay_ms: u64) {
         self.push(Call::Timer(timer, delay_ms));
     }
-    fn paired(&self, host: String, device_id: String, token: Arc<Secret>, host_name: String) {
-        self.push(Call::Paired(host, device_id, token, host_name));
+    fn paired(&self, paths: MacPaths, device_id: String, token: Arc<Secret>, host_name: String) {
+        self.push(Call::Paired(paths, device_id, token, host_name));
+    }
+    fn paths_changed(&self, paths: MacPaths) {
+        self.push(Call::Paths(paths));
     }
     fn wake(&self) {
         self.push(Call::Wake);
@@ -95,14 +99,15 @@ fn start<F: Future>(future: F) -> std::pin::Pin<Box<F>> {
 }
 
 const CODE: &str = "0123456789abcdef0123456789abcdef";
+const MAC_ID: &str = "0123456789abcdef";
 
 #[test]
 fn pairs_then_answers_requests() {
     let fake = Arc::new(Fake::default());
-    let client = HalClient::new(fake.clone(), "Pixel".into(), false);
-    let link =
-        parse_pairing_link(format!("HAL-PAIR-2 mac.tail.ts.net:7841 {CODE}"), false).unwrap();
-    client.set_server(link.host, Credentials::PairingCode { code: link.code });
+    let client = HalClient::new(fake.clone(), "Pixel".into(), false, false);
+    let text = format!("HAL-PAIR-3 id={MAC_ID} code={CODE} ts=mac.tail.ts.net:7841");
+    let link = parse_pairing_link(text, false).unwrap();
+    client.set_server(link.paths.clone(), Credentials::PairingCode { code: link.code });
     assert_eq!(
         fake.take(),
         [
@@ -126,16 +131,14 @@ fn pairs_then_answers_requests() {
         host_version: "1".into(),
         device_id: "dev".into(),
         token: Some("tok".into()),
+        mac_id: MAC_ID.into(),
+        tailnet: Some("mac.tail.ts.net:7841".into()),
+        lan_port: None,
     };
     mac.reply(&client, hello.id, Response::Welcome(welcome));
     client.confirm_pairing(true);
     let calls = fake.take();
-    let paired = Call::Paired(
-        "mac.tail.ts.net:7841".into(),
-        "dev".into(),
-        Secret::new("tok".into()),
-        "Studio".into(),
-    );
+    let paired = Call::Paired(link.paths, "dev".into(), Secret::new("tok".into()), "Studio".into());
     assert!(calls.contains(&paired), "{calls:?}");
 
     // An async request: sent at once, resolved by the reply.
@@ -189,27 +192,37 @@ fn reentrant_calls_queue_behind_the_drain() {
         }
         fn close_socket(&self, _conn: u64) {}
         fn set_timer(&self, _timer: u64, _delay_ms: u64) {}
-        fn paired(&self, _: String, _: String, _: Arc<Secret>, _: String) {}
+        fn paired(&self, _: MacPaths, _: String, _: Arc<Secret>, _: String) {}
+        fn paths_changed(&self, _: MacPaths) {}
         fn wake(&self) {
             self.log.lock().unwrap().push("wake".into());
         }
     }
     let platform = Arc::new(Reenter { client: Mutex::new(None), log: Mutex::new(Vec::new()) });
-    let client = HalClient::new(platform.clone(), "Pixel".into(), false);
+    let client = HalClient::new(platform.clone(), "Pixel".into(), false, false);
     *platform.client.lock().unwrap() = Some(client.clone());
     let code = Secret::new(CODE.into());
-    client.set_server("m.tail.ts.net:1".into(), Credentials::PairingCode { code });
+    let paths =
+        MacPaths { mac_id: MAC_ID.into(), tailnet: Some("m.tail.ts.net:1".into()), lan: None };
+    client.set_server(paths, Credentials::PairingCode { code });
     assert_eq!(*platform.log.lock().unwrap(), ["open 1", "wake", "send opening=true"]);
     *platform.client.lock().unwrap() = None;
 }
 
 #[test]
 fn pairing_text_is_read_by_the_protocols_rules() {
-    let text = format!("HAL-PAIR-2 mac.tail.ts.net:7841 {CODE}");
-    assert_eq!(parse_pairing_link(text, false).unwrap().host, "mac.tail.ts.net:7841");
-    // Outside the tailnet only in debug builds (the emulator's 10.0.2.2).
-    let local = format!("HAL-PAIR-2 10.0.2.2:7841 {CODE}");
+    let text =
+        format!("HAL-PAIR-3 id={MAC_ID} code={CODE} ts=mac.tail.ts.net:7841 lan=192.168.1.5:7842");
+    let paths = parse_pairing_link(text, false).unwrap().paths;
+    assert_eq!(paths.tailnet.as_deref(), Some("mac.tail.ts.net:7841"));
+    assert_eq!(paths.lan.as_deref(), Some("192.168.1.5:7842"));
+    // A private LAN address (the emulator's 10.0.2.2) passes in release builds too.
+    let lan = format!("HAL-PAIR-3 id={MAC_ID} code={CODE} lan=10.0.2.2:7841");
+    assert!(parse_pairing_link(lan, false).is_some());
+    // A Tailscale name outside .ts.net, or loopback, only in debug builds.
+    let local = format!("HAL-PAIR-3 id={MAC_ID} code={CODE} ts=mac.local:7841");
     assert_eq!(parse_pairing_link(local.clone(), false), None);
     assert!(parse_pairing_link(local, true).is_some());
-    assert_eq!(parse_pairing_link("halicarnassus://pair?host=x&code=y".into(), true), None);
+    let v2 = format!("HAL-PAIR-2 mac.tail.ts.net:7841 {CODE}");
+    assert_eq!(parse_pairing_link(v2, true), None);
 }
