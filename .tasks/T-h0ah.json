@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795792679,
+  "description": "## Why\nPlugins currently hand-roll overlays, filterable dropdown menus, keyboard navigation, and common controls (`plugins/composer/src/{model_menu,project,worktree}.rs`, `plugins/viewer/src/lib.rs`, `plugins/sidebar/`, `plugins/files/`, `plugins/changes/`, `plugins/usage/`, `plugins/layouts/`, `plugins/themes/`). Because each copy wires its own scrolling box, `host::scroll_to_child`, focus timer, and styling, bugs recur across copies (e.g. both the project and worktree menus missed `scroll_to_child` and scrolled their filter input out of view).\n\n## Goal\nAdd reusable UI components to `hal-sdk` (pure Rust, zero dependencies, additive/ABI-safe) so built-in and user plugins get consistent behavior and styling by default, and document them in the `halicarnassus:ui-plugins` skill (`src/plugins/skill.rs`).\n\n## Candidate components\n- **Filterable dropdown / picker (`FilterMenu`):** stateful helper + renderer that owns `query`, `picked`, `filter_id`, `list_id`, pinned filter input, `↑`/`↓`/`Enter`/`Escape`, focus-on-open, and automatic `host::scroll_to_child` on open, navigation, filter reset, and clamp — making it impossible to forget scrolling or scroll the filter input away.\n- **Plain menus (`menu_frame`, `menu_item`, `menu_heading`, `menu_separator`):** unified overlay styling (`surface-raised`, `border-strong`, `shadow`, `on_click_outside`) and row layout (icon, label, detail, checkmark, hover/highlight, tooltip).\n- **Triggers & common controls:** dropdown trigger chips, toggles/switches, section headers, empty-state cards, badges/chips.\n\n## Migration targets\n- First pass: `plugins/composer/src/{model_menu,project,worktree}.rs` and `plugins/viewer/src/lib.rs` (language picker).\n- Follow-up: plain menus across `sidebar`, `files`, `changes`, `usage`, `layouts`, `themes`, `conversation`.",
+  "id": "T-h0ah",
+  "labels": [
+    "sdk",
+    "ui"
+  ],
+  "priority": 3,
+  "size": "l",
+  "status": "todo",
+  "title": "Shared UI components in hal-sdk (filterable menus, dropdowns, common controls)",
+  "updated": 1795792679
+}
