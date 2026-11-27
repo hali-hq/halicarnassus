@@ -120,6 +120,10 @@ opt-level = 0
 
 [profile.dev.package."*"]
 opt-level = 2
+# Full debug info for dependencies is most of a debug target/, and every
+# worktree builds its own. Line tables keep backtraces and profiler symbols;
+# only lldb's view of variables inside dependencies goes.
+debug = "line-tables-only"
 
 [build-dependencies]
 cc = "1"
