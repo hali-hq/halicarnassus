@@ -1,30 +1,30 @@
-//! Terminals in tabs. Each tab is a login shell on a PTY, owned by the host
-//! (so it keeps running across hot reloads and crashes) and drawn by the
-//! native `terminal` node.
+//! Terminals, each in a pane of its own (a `terminal:<id>` reference).
+//! Each is a login shell on a PTY, owned by the host (so it keeps running
+//! across hot reloads and crashes) and drawn by the native `terminal` node.
+//! Pane tabs, the catalog and ⌘K list and switch between them; this plugin
+//! has no tab bar of its own.
 //!
-//! Tab order and titles are written to session state as they change, and
-//! carried over hot reloads with `save_state`. After a reload or crash the
-//! plugin picks its processes back up with `host::processes()`.
+//! The terminal list and titles are written to session state as they change,
+//! and carried over hot reloads with `save_state`. After a reload or crash
+//! the plugin picks its processes back up with `host::processes()`.
 
 use std::collections::BTreeMap;
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
-    panes::Panes,
     *,
 };
 
 const ID: &str = "hal.terminal";
-/// The tabbed panel, as a reference.
-const PANEL: &str = "panel:hal.terminal/terminal";
 /// "New terminal" in a new pane's picker and ⌘K: a pane asked to show it
-/// starts a shell and shows that instead.
+/// starts a shell and shows that instead. While that can't happen yet
+/// (waiting for permission, or an error), it says why.
 const LAUNCHER: &str = "terminal:new";
 const SETTINGS_PANEL: &str = "panel:hal.terminal/settings";
 /// Timer token, then a view id: give that view the keyboard, now that the
 /// terminal it draws is mounted.
 const FOCUS: &str = "focus:";
-/// Session-state key for the tab list.
+/// Session-state key for the terminal list.
 const STATE_KEY: &str = "tabs";
 /// Settings, saved with `host::kv_*`: the shell command (empty: the login
 /// shell) and the font size in px.
@@ -36,7 +36,7 @@ const FONT_SIZES: [f32; 6] = [11., 12., 12.5, 13., 14., 16.];
 const DEFAULT_FONT_SIZE: f32 = 12.5;
 
 #[derive(Default, Clone)]
-struct Tab {
+struct Term {
     /// The process id.
     id: String,
     /// Set by the program (OSC 0/2).
@@ -46,30 +46,20 @@ struct Tab {
     /// Not persisted; re-read from the host.
     exited: Option<Option<i32>>,
 }
-persist!(Tab { id, title, cwd });
-
-/// Per-pane state for the tabbed Terminal panel, keyed by layout slot.
-#[derive(Default)]
-struct PaneUi {
-    /// The tab selected in this pane (falls back to `Terminal::active`).
-    active: Option<String>,
-    /// This pane has been mounted once already (so returning from another
-    /// workspace with all tabs closed doesn't auto-spawn a fresh shell).
-    seen: bool,
-}
+persist!(Term { id, title, cwd });
 
 #[derive(Default)]
 struct Terminal {
-    tabs: Vec<Tab>,
-    /// Fallback / most recently selected tab across panes.
+    /// The terminals, oldest first (saved as `tabs`, their name from when
+    /// this plugin drew them as tabs).
+    tabs: Vec<Term>,
+    /// The terminal started or shown last: what "Toggle terminal" brings back.
     active: Option<String>,
-    /// Persisted active tab per layout slot (carried across reloads/restarts).
-    pane_active: BTreeMap<String, String>,
     /// Next process number (ids are "term-<n>").
     next: u64,
     /// The last spawn error, shown until dismissed.
     error: Option<String>,
-    /// A new tab waiting for the user to allow running processes: its
+    /// A new terminal waiting for the user to allow running processes: its
     /// folder. Retried on `plugins-changed`.
     pending: Option<String>,
     /// The user declined to let this plugin run processes.
@@ -77,28 +67,23 @@ struct Terminal {
     /// Processes closed while still running, forgotten once they exit.
     closing: Vec<String>,
     attached: bool,
-    /// A tab just moved into its own pane: shown as such here until the
-    /// next `views-changed` confirms it, so it's never drawn twice meanwhile.
-    moving_out: Option<String>,
-    /// Per-pane state for the tabbed panel, keyed by layout slot.
-    panes: Panes<PaneUi>,
     /// What we last put in the catalog: (id, title, exit state as in
-    /// `Tab::exited`). `None` until the first publish, which must happen even
+    /// `Term::exited`). `None` until the first publish, which must happen even
     /// with no terminals: the catalog always has the launcher.
     published: Option<Vec<(String, String, Option<Option<i32>>)>>,
-    /// Views showing the launcher, and the terminal each started.
-    launched: std::collections::BTreeMap<u64, String>,
+    /// Views showing the launcher, and the terminal each started ("" while
+    /// it couldn't start one).
+    launched: BTreeMap<u64, String>,
     /// Settings (see [`SHELL_KEY`]).
     shell: String,
     font_size: f32,
     /// Whether Settings → Terminal was on screen at the last `views-changed`.
     settings_open: bool,
-    /// A terminal the user just started, to get the keyboard once a view
-    /// draws it: its id, and whether that's a pane of its own (`single`)
-    /// rather than the tabbed panel (which may draw it first, for a frame).
-    focus_next: Option<(String, bool)>,
+    /// A terminal the user just started, to get the keyboard once a pane
+    /// draws it.
+    focus_next: Option<String>,
 }
-persist!(Terminal { tabs, active, pane_active, next, closing, pending });
+persist!(Terminal { tabs, active, next, closing, pending });
 
 fn codex_login_args(args: &[String]) -> bool {
     let Some((title, command)) = args.split_first() else { return false };
@@ -118,9 +103,8 @@ fn codex_login_args(args: &[String]) -> bool {
 impl Plugin for Terminal {
     fn manifest(&self) -> Manifest {
         let mut manifest = manifest(ID, "Terminal")
-            .description("Terminals in tabs, in the folder of the thread you're in")
-            .panel("terminal", "Terminal")
-            .panel("single", "Terminal (one)")
+            .description("Terminals in panes, in the folder of the thread you're in")
+            .panel("single", "Terminal")
             .settings("settings", "Terminal", "terminal")
             .setting("shell", "Shell", "zsh bash fish login command program")
             .setting("font-size", "Terminal font size", "text size")
@@ -135,22 +119,14 @@ impl Plugin for Terminal {
     fn init(&mut self, previous: Option<String>) {
         if let Some(saved) = util::restore::<Terminal>(previous) {
             *self = saved;
-            self.restore_panes();
-            // A reload: the panels on screen were seen before it, with or
-            // without a shell; drawing them again doesn't start one.
-            let views = host::views();
-            self.panes.sync_views(&views, ID);
-            for v in views.iter().filter(|v| v.reference == PANEL) {
-                self.panes.get_or_default(v.id).seen = true;
-            }
         }
         self.shell = host::kv_get(SHELL_KEY).unwrap_or_default();
         self.font_size =
             host::kv_get(FONT_KEY).and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_FONT_SIZE);
         // Our processes' output, titles and exits come whatever we list.
         interests::subscribe(&[
-            // Panels and panes opened and closed (`ViewsChanged`), and
-            // whether a terminal has a pane of its own.
+            // Panes opened and closed (`ViewsChanged`): launchers gone,
+            // Settings → Terminal shown.
             Interest::all(Topic::Views),
             // The user letting us run programs (`PluginsChanged`).
             Interest::all(Topic::Plugins),
@@ -167,41 +143,19 @@ impl Plugin for Terminal {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         self.attach();
-        match view.surface.as_str() {
-            "single" => {
-                let id = Ref::of(view)
-                    .and_then(|r| r.id_of(Ref::TERMINAL).map(str::to_owned))
-                    .unwrap_or_default();
-                let id = if id == "new" { self.launch(view.id) } else { id };
-                self.take_focus(view.id, &id, true);
-                return self.single(&id);
-            }
-            "settings" => return self.settings(highlighted_setting(view).as_deref()),
-            _ => {}
+        if view.surface == "settings" {
+            return self.settings(highlighted_setting(view).as_deref());
         }
-        // Only run `panel_mounted` once the slot is known: on Frame 1 after
-        // switching workspaces back to a panel whose tabs were all closed,
-        // `learn` is `None` until `ViewsChanged` binds the restored slot
-        // (with `seen == true`), avoiding an unwanted shell spawn.
-        if self.panes.learn(view.id).is_some() {
-            self.panel_mounted(view.id);
+        let id = Ref::of(view)
+            .and_then(|r| r.id_of(Ref::TERMINAL).map(str::to_owned))
+            .unwrap_or_default();
+        let id = if id == "new" { self.launch(view.id) } else { id };
+        if self.tabs.iter().any(|t| t.id == id) {
+            // In memory only: saved with the next change.
+            self.active = Some(id.clone());
         }
-        let active = self.active_for(view.id);
-        if let Some(id) = active.clone()
-            && self.moving_out.as_deref() != Some(id.as_str())
-            && !Self::in_own_pane(&id)
-        {
-            self.take_focus(view.id, &id, false);
-        }
-        let key = self.panes.key(view.id);
-        div()
-            .size_full()
-            .flex_col()
-            .bg("code-bg")
-            .child(self.tab_bar(&key, active.as_deref()))
-            .when_some(self.error.clone(), |d, err| d.child(error_bar(&err)))
-            .when(self.pending.is_some() || self.declined, |d| d.child(self.permission_bar()))
-            .child(self.body(active.as_deref()))
+        self.take_focus(view.id, &id);
+        self.single(&id)
     }
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
@@ -237,14 +191,15 @@ impl Plugin for Terminal {
         let cwd = default_cwd();
         let Some(id) = self.spawn_command(&cwd, cmd.to_vec()) else {
             if self.pending.is_some() || self.declined {
-                host::open(PANEL, Placement::Beside);
+                // A pane that asks for permission, then starts a shell.
+                host::open(LAUNCHER, Placement::Beside);
             }
             return Err(self.error.clone().unwrap_or_else(|| "Couldn't open a terminal.".into()));
         };
         let title = (!title.trim().is_empty()).then(|| title.clone());
-        self.tabs.push(Tab { id: id.clone(), title, cwd, exited: None });
+        self.tabs.push(Term { id: id.clone(), title, cwd, exited: None });
         self.active = Some(id.clone());
-        self.focus_next = Some((id.clone(), true));
+        self.focus_next = Some(id.clone());
         self.save_session();
         self.publish();
         host::open(&Ref::terminal(id.clone()).as_string(), Placement::Beside);
@@ -253,12 +208,8 @@ impl Plugin for Terminal {
 }
 
 impl Terminal {
-    fn handle_event(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
+    fn handle_event(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         self.attach();
-        let pane_view = view.filter(|v| v.surface == "terminal").map(|v| v.id);
-        if let Some(id) = pane_view {
-            self.panes.learn(id);
-        }
         let action = match event {
             UiEvent::Action(a) | UiEvent::Command(a) => a,
             UiEvent::InputChanged(state) if state.id == SHELL_INPUT => {
@@ -298,63 +249,41 @@ impl Terminal {
                     host::kv_set(FONT_KEY, Some(&size.to_string()));
                 }
             }
-            "new" => self.new_tab_focused(pane_view),
             // A new shell in a pane of its own.
-            "new-terminal" => {
-                let before = self.tabs.len();
-                self.new_tab(None);
-                match self.active.clone() {
-                    Some(id) if self.tabs.len() > before => {
-                        self.focus_next = Some((id.clone(), true));
-                        host::open(&Ref::terminal(id).as_string(), Placement::Beside)
-                    }
-                    // Waiting for permission, or it failed: the tabbed panel says so.
-                    _ => host::open(PANEL, Placement::Beside),
-                }
-            }
-            // The tabbed panel.
+            "new-terminal" => self.new_terminal(),
+            // Hide the terminal panes on screen, or bring back the last
+            // terminal (a new one if there's none).
             "toggle" => {
-                if shown(PANEL) {
-                    host::close(PANEL);
-                } else {
-                    host::open(PANEL, Placement::Beside);
-                    if self.tabs.is_empty() {
-                        self.new_tab_focused(None);
+                let shown: Vec<String> = host::views()
+                    .into_iter()
+                    .filter(|v| v.plugin == ID && v.surface == "single")
+                    .map(|v| v.reference)
+                    .collect();
+                if !shown.is_empty() {
+                    for reference in shown {
+                        host::close(&reference);
                     }
+                } else if let Some(id) =
+                    self.active.clone().filter(|a| self.tabs.iter().any(|t| &t.id == a))
+                {
+                    self.focus_next = Some(id.clone());
+                    host::open(&Ref::terminal(id).as_string(), Placement::Beside);
+                } else {
+                    self.new_terminal();
                 }
             }
-            "select" => {
-                self.active = Some(arg.to_owned());
-                if let Some(view_id) = pane_view {
-                    self.panes.get_or_default(view_id).active = Some(arg.to_owned());
-                }
-                self.save_session();
-            }
-            // Show the tab in a pane of its own.
-            "pop-out" => {
-                let active =
-                    pane_view.and_then(|v| self.active_for(v)).or_else(|| self.active.clone());
-                if let Some(id) = active {
-                    host::open(&Ref::terminal(&id).as_string(), Placement::Beside);
-                    self.moving_out = Some(id);
-                }
-            }
-            // A pane whose terminal was closed: a new one, in that pane.
+            // A pane whose terminal was closed (or never started): a new
+            // one, in that pane.
             "new-here" => {
-                let before = self.tabs.len();
-                self.new_tab(None);
-                if let Some(id) = self.active.clone().filter(|_| self.tabs.len() > before) {
-                    self.focus_next = Some((id.clone(), true));
+                if let Some(id) = self.start() {
+                    self.focus_next = Some(id.clone());
                     host::open(&Ref::terminal(id).as_string(), Placement::Replace);
                 }
             }
             "close" => self.close(arg),
             "restart" => self.restart(arg),
             "dismiss-error" => self.error = None,
-            "retry" => {
-                let cwd = self.pending.clone().unwrap_or_else(default_cwd);
-                self.open_tab(cwd, pane_view);
-            }
+            "retry" => self.start_pending(),
             "cancel-pending" => {
                 self.pending = None;
                 self.declined = false;
@@ -367,22 +296,9 @@ impl Terminal {
     fn host_event(&mut self, event: HostEvent) {
         self.attach();
         match event {
-            // The view index now says where the moved tab is.
             HostEvent::ViewsChanged => {
-                self.moving_out = None;
-                let views = host::views();
-                self.panes.sync_views_matching(&views, |v| v.plugin == ID && v.reference == PANEL);
-                let next_active: BTreeMap<String, String> = self
-                    .panes
-                    .iter_slots()
-                    .filter_map(|(slot, p)| Some((slot.to_owned(), p.active.clone()?)))
-                    .collect();
-                if next_active != self.pane_active {
-                    self.pane_active = next_active;
-                    host::state_set(STATE_KEY, util::save(self).as_deref());
-                }
                 if !self.launched.is_empty() {
-                    let live: Vec<u64> = views.iter().map(|v| v.id).collect();
+                    let live: Vec<u64> = host::views().iter().map(|v| v.id).collect();
                     self.launched.retain(|view, _| live.contains(view));
                 }
                 // Settings → Terminal just appeared: its shell field starts
@@ -392,17 +308,12 @@ impl Terminal {
                     host::set_input_text(SHELL_INPUT, &self.shell);
                 }
                 self.settings_open = settings_open;
-                let panels: Vec<u64> =
-                    views.iter().filter(|v| v.reference == PANEL).map(|v| v.id).collect();
-                for view in panels {
-                    self.panel_mounted(view);
-                }
             }
             HostEvent::ProcessExited((id, code)) => {
-                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
-                    tab.exited = Some(code);
+                if let Some(term) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    term.exited = Some(code);
                 } else {
-                    // A closed tab's process finally exited.
+                    // A closed terminal's process finally exited.
                     host::process_forget(&id);
                     self.closing.retain(|c| c != &id);
                     self.save_session();
@@ -411,13 +322,13 @@ impl Terminal {
             // Sent (among other times) when the user answers the permission
             // question or runs `hal grant`.
             HostEvent::PluginsChanged => {
-                if let Some(cwd) = self.pending.clone() {
-                    self.open_tab(cwd, None);
+                if self.pending.is_some() {
+                    self.start_pending();
                 }
             }
             HostEvent::ProcessTitle((id, title)) => {
-                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
-                    tab.title = (!title.trim().is_empty()).then_some(title);
+                if let Some(term) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    term.title = (!title.trim().is_empty()).then_some(title);
                     self.save_session();
                 }
             }
@@ -432,9 +343,9 @@ impl Terminal {
             .tabs
             .iter()
             .map(|t| {
-                let title = match self.tab_number(t) {
-                    Some(n) => format!("{} {n}", tab_title(t)),
-                    None => tab_title(t),
+                let title = match self.number(t) {
+                    Some(n) => format!("{} {n}", term_title(t)),
+                    None => term_title(t),
                 };
                 (t.id.clone(), title, t.exited)
             })
@@ -450,11 +361,11 @@ impl Terminal {
             ..Default::default()
         };
         let entries: Vec<CatalogEntry> = std::iter::once(launcher)
-            .chain(now.iter().zip(&self.tabs).map(|((id, title, exited), tab)| CatalogEntry {
+            .chain(now.iter().zip(&self.tabs).map(|((id, title, exited), term)| CatalogEntry {
                 reference: Ref::terminal(id.clone()).as_string(),
                 title: title.clone(),
                 icon: Some("terminal".into()),
-                detail: Some(tab.cwd.clone()),
+                detail: Some(term.cwd.clone()),
                 busy: exited.is_none(),
                 status: exited.map(exit_status),
                 keywords: Vec::new(),
@@ -464,78 +375,70 @@ impl Terminal {
         self.published = Some(now);
     }
 
-    /// Whether a pane of its own shows this terminal (in another workspace
-    /// too, so it's never drawn twice).
-    fn in_own_pane(id: &str) -> bool {
-        let reference = Ref::terminal(id).as_string();
-        host::views()
-            .iter()
-            .any(|v| v.plugin == ID && v.surface == "single" && v.reference == reference)
-            || host::offscreen().contains(&reference)
-    }
-
-    /// View `view` shows the tabbed panel. The first time its slot is seen,
-    /// with nothing in it, start a shell rather than show an empty panel. Not
-    /// after closing the last tab (the panel stays as it is), nor while
-    /// waiting on permission or with an error showing.
-    fn panel_mounted(&mut self, view: u64) {
-        let seen = std::mem::replace(&mut self.panes.get_or_default(view).seen, true);
-        if !seen && self.tabs.is_empty() && self.pending.is_none() && self.error.is_none() {
-            self.new_tab(Some(view));
-        }
-    }
-
-    /// The tab active in tabbed panel `view`, falling back to the global active tab.
-    fn active_for(&self, view: u64) -> Option<String> {
-        self.panes
-            .get(view)
-            .and_then(|p| p.active.as_ref())
-            .filter(|id| self.tabs.iter().any(|t| &t.id == *id))
-            .cloned()
-            .or_else(|| self.active.clone())
-    }
-
-    fn restore_panes(&mut self) {
-        for (slot, id) in &self.pane_active {
-            self.panes.insert_slot(slot.clone(), PaneUi { active: Some(id.clone()), seen: true });
+    /// "New terminal" (ctrl-`): a shell in a new pane beside. If it can't
+    /// start yet, the launcher opens there instead and says why.
+    fn new_terminal(&mut self) {
+        match self.start() {
+            Some(id) => {
+                self.focus_next = Some(id.clone());
+                host::open(&Ref::terminal(id).as_string(), Placement::Beside);
+            }
+            None => host::open(LAUNCHER, Placement::Beside),
         }
     }
 
     /// The launcher (`terminal:new`, "New terminal") in view `view`: a new
     /// shell, which the pane then shows instead (once per view). Returns its
-    /// id ("" if it couldn't start: the tabbed panel says why).
+    /// id; "" if it couldn't start, and the pane says why. While a terminal
+    /// waits for permission or an error shows, it doesn't try again.
     fn launch(&mut self, view: u64) -> String {
         if let Some(id) = self.launched.get(&view) {
             return id.clone();
         }
-        let before = self.tabs.len();
-        self.new_tab(None);
-        let id = match self.active.clone() {
-            Some(id) if self.tabs.len() > before => id,
-            _ => {
-                host::call_plugin(
-                    "hal.layouts",
-                    "show-instead",
-                    &[LAUNCHER.to_owned(), PANEL.to_owned()],
-                );
-                self.launched.insert(view, String::new());
-                return String::new();
-            }
-        };
-        self.focus_next = Some((id.clone(), true));
-        host::call_plugin(
-            "hal.layouts",
-            "show-instead",
-            &[LAUNCHER.to_owned(), Ref::terminal(id.clone()).as_string()],
-        );
+        let id = if self.pending.is_some() || self.error.is_some() { None } else { self.start() };
+        let id = id.unwrap_or_default();
         self.launched.insert(view, id.clone());
+        if !id.is_empty() {
+            self.show_launched(&id);
+        }
         id
     }
 
-    /// One terminal (a `terminal:` reference), in a pane of its own.
+    /// Terminal `id` was started for a launcher: show it in that pane.
+    fn show_launched(&mut self, id: &str) {
+        self.focus_next = Some(id.to_owned());
+        host::call_plugin(
+            "hal.layouts",
+            "show-instead",
+            &[LAUNCHER.to_owned(), Ref::terminal(id).as_string()],
+        );
+    }
+
+    /// Start the terminal that waited for permission, in a launcher still
+    /// waiting for one if there is (else in a pane beside).
+    fn start_pending(&mut self) {
+        let cwd = self.pending.clone().unwrap_or_else(default_cwd);
+        let Some(id) = self.open_term(cwd) else { return };
+        match self.launched.iter_mut().find(|(_, launched)| launched.is_empty()) {
+            Some((_, launched)) => {
+                *launched = id.clone();
+                self.show_launched(&id);
+            }
+            None => {
+                self.focus_next = Some(id.clone());
+                host::open(&Ref::terminal(id).as_string(), Placement::Beside);
+            }
+        }
+    }
+
+    /// One terminal (a `terminal:` reference), in a pane of its own. `id` is
+    /// "" for a launcher that couldn't start one.
     fn single(&self, id: &str) -> El {
+        let waiting = self.pending.is_some() || self.declined;
         let body = match self.tabs.iter().find(|t| t.id == id) {
-            Some(tab) => self.terminal_body(tab),
+            Some(term) => self.terminal_body(term),
+            // The permission bar says what's happening.
+            None if id.is_empty() && waiting => div().flex_1(),
             None => div()
                 .flex_1()
                 .min_h_0()
@@ -545,14 +448,16 @@ impl Terminal {
                 .gap(10.)
                 .text_sm()
                 .text_color("text-faint")
-                .child("This terminal was closed")
-                .child(primary_button("New terminal").on_click("new-here")),
+                .child(if id.is_empty() { "No terminal" } else { "This terminal was closed" })
+                .child(primary_button("New terminal").on_click("new-here"))
+                .child(text("ctrl-`").text_xs()),
         };
         div()
             .size_full()
             .flex_col()
             .bg("code-bg")
             .when_some(self.error.clone(), |d, err| d.child(error_bar(&err)))
+            .when(waiting && id.is_empty(), |d| d.child(self.permission_bar()))
             .child(body)
     }
 
@@ -571,10 +476,8 @@ impl Terminal {
         {
             self.tabs = saved.tabs;
             self.active = saved.active;
-            self.pane_active = saved.pane_active;
             self.next = saved.next;
             self.closing = saved.closing;
-            self.restore_panes();
         }
         let processes: Vec<ProcessInfo> = host::processes().into_iter().filter(|p| p.pty).collect();
         self.tabs.retain(|t| processes.iter().any(|p| p.id == t.id));
@@ -584,14 +487,19 @@ impl Terminal {
             .collect();
         others.sort_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id)));
         for p in others {
-            self.tabs.push(Tab { id: p.id.clone(), title: None, cwd: p.cwd.clone(), exited: None });
+            self.tabs.push(Term {
+                id: p.id.clone(),
+                title: None,
+                cwd: p.cwd.clone(),
+                exited: None,
+            });
         }
-        for tab in &mut self.tabs {
-            if let Some(p) = processes.iter().find(|p| p.id == tab.id) {
-                tab.exited = (!p.running).then_some(p.exit_code);
+        for term in &mut self.tabs {
+            if let Some(p) = processes.iter().find(|p| p.id == term.id) {
+                term.exited = (!p.running).then_some(p.exit_code);
             }
         }
-        // Closed tabs whose processes already exited.
+        // Closed terminals whose processes already exited.
         for id in std::mem::take(&mut self.closing) {
             match processes.iter().find(|p| p.id == id) {
                 Some(p) if p.running => self.closing.push(id),
@@ -611,11 +519,6 @@ impl Terminal {
     }
 
     fn save_session(&mut self) {
-        self.pane_active = self
-            .panes
-            .iter_slots()
-            .filter_map(|(slot, p)| Some((slot.to_owned(), p.active.clone()?)))
-            .collect();
         host::state_set(STATE_KEY, util::save(self).as_deref());
     }
 
@@ -669,163 +572,73 @@ impl Terminal {
         }
     }
 
-    fn new_tab(&mut self, pane_view: Option<u64>) {
-        self.open_tab(default_cwd(), pane_view);
+    /// A new shell in the active thread's folder; its id, or `None` if it
+    /// couldn't start (see `error` and `pending`).
+    fn start(&mut self) -> Option<String> {
+        self.open_term(default_cwd())
     }
 
-    /// A new terminal in the tabbed panel, which gets the keyboard once drawn.
-    fn new_tab_focused(&mut self, pane_view: Option<u64>) {
-        let before = self.tabs.len();
-        self.new_tab(pane_view);
-        if self.tabs.len() > before {
-            self.focus_next = self.active.clone().map(|id| (id, false));
-        }
-    }
-
-    /// View `view` draws terminal `id` (`single`: in a pane of its own): if
-    /// that's the one waiting for the keyboard (`focus_next`), give it the
-    /// keyboard once it's mounted (`FOCUS`).
-    fn take_focus(&mut self, view: u64, id: &str, single: bool) {
-        if self.focus_next.as_ref().is_some_and(|(next, s)| next == id && *s == single) {
+    /// View `view` draws terminal `id`: if that's the one waiting for the
+    /// keyboard (`focus_next`), give it the keyboard once it's mounted
+    /// (`FOCUS`).
+    fn take_focus(&mut self, view: u64, id: &str) {
+        if self.focus_next.as_deref() == Some(id) {
             self.focus_next = None;
             host::set_timer(30, &format!("{FOCUS}{view}"));
         }
     }
 
-    fn open_tab(&mut self, cwd: String, pane_view: Option<u64>) {
-        if let Some(id) = self.spawn(&cwd) {
-            self.tabs.push(Tab { id: id.clone(), title: None, cwd, exited: None });
-            self.active = Some(id.clone());
-            if let Some(view) = pane_view {
-                self.panes.get_or_default(view).active = Some(id);
-            }
-            self.save_session();
-        }
+    fn open_term(&mut self, cwd: String) -> Option<String> {
+        let id = self.spawn(&cwd)?;
+        self.tabs.push(Term { id: id.clone(), title: None, cwd, exited: None });
+        self.active = Some(id.clone());
+        self.save_session();
+        Some(id)
     }
 
     fn close(&mut self, id: &str) {
         let Some(ix) = self.tabs.iter().position(|t| t.id == id) else { return };
-        let tab = self.tabs.remove(ix);
-        if tab.exited.is_some() {
+        let term = self.tabs.remove(ix);
+        if term.exited.is_some() {
             host::process_forget(id);
         } else {
             host::process_kill(id, None);
             // Forgotten when it exits (see `on_host_event`).
             self.closing.push(id.to_owned());
         }
-        let next_tab =
-            self.tabs.get(ix.min(self.tabs.len().saturating_sub(1))).map(|t| t.id.clone());
         if self.active.as_deref() == Some(id) {
-            self.active = next_tab.clone();
-        }
-        for pane in self.panes.values_mut() {
-            if pane.active.as_deref() == Some(id) {
-                pane.active = next_tab.clone();
-            }
+            self.active = self.tabs.last().map(|t| t.id.clone());
         }
         self.save_session();
     }
 
     /// A fresh shell in place of an exited one (under a new id, so the
-    /// terminal starts from a clean screen).
+    /// terminal starts from a clean screen), in the same pane.
     fn restart(&mut self, id: &str) {
         let Some(ix) = self.tabs.iter().position(|t| t.id == id) else { return };
         let cwd = self.tabs[ix].cwd.clone();
         let Some(new_id) = self.spawn(&cwd) else { return };
         host::process_forget(id);
-        self.tabs[ix] = Tab { id: new_id.clone(), title: None, cwd, exited: None };
+        self.tabs[ix] = Term { id: new_id.clone(), title: None, cwd, exited: None };
         if self.active.as_deref() == Some(id) {
             self.active = Some(new_id.clone());
         }
-        for pane in self.panes.values_mut() {
-            if pane.active.as_deref() == Some(id) {
-                pane.active = Some(new_id.clone());
-            }
-        }
         self.save_session();
+        self.focus_next = Some(new_id.clone());
+        host::call_plugin(
+            "hal.layouts",
+            "show-instead",
+            &[Ref::terminal(id).as_string(), Ref::terminal(new_id).as_string()],
+        );
     }
 
     // ---- Rendering ----------------------------------------------------------------
 
-    fn tab_bar(&self, pane_key: &str, active: Option<&str>) -> El {
-        let mut bar = div()
-            .id(format!("terminal-tabs:{pane_key}"))
-            .flex_none()
-            .h(34.)
-            .px(6.)
-            .flex_row()
-            .items_center()
-            .gap(2.)
-            .border_b(1.)
-            .border_color("border")
-            .bg("sidebar-bg")
-            .scroll_x();
-        for tab in &self.tabs {
-            bar = bar.child(self.tab(tab, active == Some(tab.id.as_str())));
-        }
-        bar.child(icon_button("plus").flex_none().tooltip("New terminal (ctrl-`)").on_click("new"))
-            .child(div().flex_1())
-            .when(active.is_some(), |d| {
-                d.child(
-                    icon_button("columns")
-                        .flex_none()
-                        .tooltip("Open this terminal in its own pane")
-                        .on_click("pop-out"),
-                )
-            })
-    }
-
-    fn tab(&self, tab: &Tab, active: bool) -> El {
-        div()
-            .id(format!("tab-{}", tab.id))
-            .flex_none()
-            .flex_row()
-            .items_center()
-            .gap(6.)
-            .pl(8.)
-            .pr(3.)
-            .py(3.)
-            .max_w(160.)
-            .rounded(6.)
-            .text_xs()
-            .when(active, |d| d.bg("surface-raised").text_color("text"))
-            .when(!active, |d| d.text_color("text-muted"))
-            .hover(|s| s.bg("surface-hover").text_color("text"))
-            .on_click(action("select", &tab.id))
-            .on_middle_click(action("close", &tab.id))
-            .tooltip(tab.cwd.clone())
-            // Drag a tab onto a pane to show it there.
-            .draggable_reference(Ref::terminal(tab.id.clone()))
-            .child(icon("terminal").size(12.).flex_none().text_color(if tab.exited.is_some() {
-                "text-faint"
-            } else {
-                "accent"
-            }))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .when(tab.exited.is_some(), |d| d.text_color("text-faint"))
-                    .child(tab_title(tab)),
-            )
-            // Kept out of the truncated title so it always shows.
-            .when_some(self.tab_number(tab), |d, n| {
-                d.child(text(n.to_string()).flex_none().text_color("text-faint"))
-            })
-            .child(
-                icon_button("x")
-                    .size(16.)
-                    .flex_none()
-                    .tooltip("Close")
-                    .on_click(action("close", &tab.id)),
-            )
-    }
-
-    /// A number to tell apart tabs with the same title ("src 1", "src 2").
-    fn tab_number(&self, tab: &Tab) -> Option<usize> {
-        let title = tab_title(tab);
-        let same: Vec<&Tab> = self.tabs.iter().filter(|t| tab_title(t) == title).collect();
-        (same.len() > 1).then(|| same.iter().position(|t| t.id == tab.id).unwrap_or(0) + 1)
+    /// A number to tell apart terminals with the same title ("src 1", "src 2").
+    fn number(&self, term: &Term) -> Option<usize> {
+        let title = term_title(term);
+        let same: Vec<&Term> = self.tabs.iter().filter(|t| term_title(t) == title).collect();
+        (same.len() > 1).then(|| same.iter().position(|t| t.id == term.id).unwrap_or(0) + 1)
     }
 
     fn permission_bar(&self) -> El {
@@ -869,36 +682,6 @@ impl Terminal {
             )
             .when(self.declined, |d| d.child(button("Retry").on_click("retry")))
             .child(ghost_button("Cancel").on_click("cancel-pending"))
-    }
-
-    fn body(&self, active: Option<&str>) -> El {
-        let Some(tab) = active.and_then(|a| self.tabs.iter().find(|t| t.id == a)) else {
-            return div()
-                .flex_1()
-                .min_h_0()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(10.)
-                .text_sm()
-                .text_color("text-faint")
-                .child("No terminals open")
-                .child(primary_button("New terminal").on_click("new"))
-                .child(text("ctrl-`").text_xs());
-        };
-        if self.moving_out.as_deref() == Some(tab.id.as_str()) || Self::in_own_pane(&tab.id) {
-            // Drawing it twice would fight over one screen.
-            return div()
-                .flex_1()
-                .min_h_0()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color("text-faint")
-                .child("Showing in its own pane");
-        }
-        self.terminal_body(tab)
     }
 
     /// Settings → Terminal.
@@ -964,31 +747,31 @@ impl Terminal {
             )
     }
 
-    fn terminal_body(&self, tab: &Tab) -> El {
+    fn terminal_body(&self, term: &Term) -> El {
         div()
             .flex_1()
             .min_h_0()
             .flex_col()
             .child(
-                // Keyed by process, so switching tabs swaps terminals.
-                terminal(&tab.id)
+                // Keyed by process, so a pane that switches terminals swaps them.
+                terminal(&term.id)
                     .terminal_font_size(self.font_size)
-                    .id(format!("terminal-{}", tab.id))
+                    .id(format!("terminal-{}", term.id))
                     .flex_1()
                     .min_h_0()
                     .pl(8.)
                     .pr(8.)
                     .pt(6.),
             )
-            .when_some(tab.exited, |d, code| d.child(exited_bar(&tab.id, code)))
+            .when_some(term.exited, |d, code| d.child(exited_bar(&term.id, code)))
     }
 }
 
-fn tab_title(tab: &Tab) -> String {
-    if let Some(title) = &tab.title {
+fn term_title(term: &Term) -> String {
+    if let Some(title) = &term.title {
         return title.clone();
     }
-    let name = tab.cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let name = term.cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     if name.is_empty() { "Terminal".into() } else { name.to_owned() }
 }
 

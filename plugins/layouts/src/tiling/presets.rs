@@ -118,13 +118,12 @@ impl Tiling {
                 pair(Axis::Horizontal, vec![0.5, 0.5], main, second, &mut self.next_id)
             }
             Preset::TerminalBelow => {
-                // A terminal (or the tabbed panel) some pane shows already,
-                // else the tabbed panel, which starts a shell when it's
-                // mounted with none.
+                // A terminal some pane shows already, else "New terminal",
+                // which starts a shell and shows that.
                 let shown = ids
                     .iter()
                     .filter_map(|id| old.pane(*id))
-                    .find(|p| p.show.starts_with("terminal:") || p.show == TERMINAL);
+                    .find(|p| p.show.starts_with("terminal:"));
                 let terminal =
                     pane_for(shown.map_or(TERMINAL, |p| p.show.as_str()), &mut self.next_id);
                 pair(Axis::Vertical, vec![0.7, 0.3], main, terminal, &mut self.next_id)

@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795805849,
+      "by": "Paulius Imbrasas",
+      "text": "Went with panes: the tabbed Terminal panel (`panel:hal.terminal/terminal`) is gone, with its tab bar, per-pane tab state and pop-out. Terminals are `terminal:<id>` panes only; pane tabs, the catalog and ⌘K switch between them. ctrl-` opens one beside; \"Toggle terminal\" closes the terminal panes on screen or brings back the last one. Waiting for permission or a spawn error now shows in the `terminal:new` launcher pane, which starts the shell once allowed. Exited terminals restart in the same pane (`show-instead`). Layouts: the \"terminal below\" preset uses `terminal:new`, and saved panes/tabs/history showing the old panel load as `terminal:new`. plugins/terminal/src/lib.rs, plugins/layouts/src/tiling{.rs,/persist.rs,/presets.rs}.",
+      "thread": "Remove terminal tabs"
+    }
+  ],
   "created": 1795311135,
   "description": "Terminals can show in two ways now: the tabbed Terminal panel (`hal.terminal/terminal`) and\nsingle-terminal panes (`terminal:<id>`, `hal.terminal/single`). They overlap. The tabbed\npanel shows a placeholder for a tab that's in its own pane, and ctrl-` opens a new terminal\nas its own pane. Decide whether the tabbed panel becomes a list of terminals (open, close,\nrestart), or goes away in favour of panes plus the catalog and ⌘K.\n\n_Moved from docs/planned.md (Next)._",
   "id": "T-6bo3",
@@ -8,7 +15,7 @@
   ],
   "priority": 0,
   "size": "m",
-  "status": "backlog",
+  "status": "done",
   "title": "One terminal surface instead of two",
-  "updated": 1795581249
+  "updated": 1795805849
 }

@@ -73,8 +73,12 @@ const SIDEBAR_HEADER: &str = "hal.sidebar/header";
 /// the sidebar's 28 px search field, so the field is inset evenly.
 const SIDEBAR_INSET: f32 = (TITLEBAR_H - 28.) / 2.;
 
-/// The terminal plugin's tabbed panel, and the file tree, for the presets.
-const TERMINAL: &str = "panel:hal.terminal/terminal";
+/// "New terminal" (the terminal plugin starts a shell in a pane showing it),
+/// and the file tree, for the presets.
+const TERMINAL: &str = "terminal:new";
+/// The terminal plugin's tabbed panel, gone since terminals became panes:
+/// a saved pane showing it starts a terminal instead ([`TERMINAL`]).
+const OLD_TERMINAL_PANEL: &str = "panel:hal.terminal/terminal";
 
 const FILES: &str = "panel:hal.files/files";
 

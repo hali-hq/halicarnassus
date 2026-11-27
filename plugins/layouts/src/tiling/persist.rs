@@ -63,8 +63,10 @@ impl Persist for Tile {
                 }
                 (None, None, None) => return None,
             };
+            let show = upgraded(show);
             let history = |v: &Value, key: &str| {
-                v.get(key).and_then(Vec::<String>::from_json).unwrap_or_default()
+                let saved = v.get(key).and_then(Vec::<String>::from_json).unwrap_or_default();
+                saved.into_iter().map(upgraded).collect()
             };
             // Named since tabs can be renamed.
             let name = TabName::load;
@@ -75,7 +77,7 @@ impl Persist for Tile {
                 .map(|tabs| {
                     tabs.iter()
                         .filter_map(|t| {
-                            let show = t.get("show").and_then(String::from_json)?;
+                            let show = upgraded(t.get("show").and_then(String::from_json)?);
                             Some(Tab {
                                 show,
                                 back: history(t, "back"),
@@ -131,6 +133,11 @@ impl Persist for Tile {
         tile.simplify();
         Some(tile)
     }
+}
+
+/// A saved reference to something this build shows another way.
+fn upgraded(show: String) -> String {
+    if show == OLD_TERMINAL_PANEL { TERMINAL.to_owned() } else { show }
 }
 
 impl TabName {

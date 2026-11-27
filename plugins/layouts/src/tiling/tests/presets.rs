@@ -58,7 +58,7 @@ fn presets_reuse_a_shown_terminal_and_work_without_the_sidebar() {
     // Nothing for a second conversation: an empty pane, picking.
     t.arrange(Preset::SideBySide, None, &[]);
     assert_eq!(shows(&t), vec!["thread:", ""]);
-    // The tabbed panel, shown already, is kept as it is: no new terminal.
+    // "New terminal", shown already, is kept as it is: no second one.
     let mut next = t.next_id;
     let last = ids(&t)[1];
     t.root.insert(last, Pane::new(next + 10, TERMINAL), Axis::Horizontal, false, &mut next);

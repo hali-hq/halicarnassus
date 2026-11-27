@@ -80,3 +80,15 @@ fn a_closed_panes_id_is_not_given_out_again_after_reloading() {
     assert!(back.root.pane(10).is_none());
     assert_eq!(back.next_id, 11);
 }
+
+#[test]
+fn the_old_tabbed_terminal_panel_becomes_a_new_terminal() {
+    let mut p = tabbed(&["panel:hal.terminal/terminal", "thread:a"], 1);
+    p.navigate("thread:b");
+    p.back.push("panel:hal.terminal/terminal".into());
+    let back =
+        Tile::from_json(&Value::parse(&Tile::Pane(p).to_json().to_string()).unwrap()).unwrap();
+    let Tile::Pane(q) = back else { panic!() };
+    assert_eq!(q.tab_shows()[0], TERMINAL);
+    assert!(q.back.iter().all(|b| b != "panel:hal.terminal/terminal"));
+}

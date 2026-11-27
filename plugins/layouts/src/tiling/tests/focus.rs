@@ -19,7 +19,7 @@ fn the_workspace_is_about_the_thread_focused_last() {
     t.focus(10);
     assert_eq!(t.workspace_thread().as_deref(), Some("t11"));
     // None shows a thread: nothing.
-    t.root.pane_mut(11).unwrap().show = "panel:hal.terminal/terminal".into();
+    t.root.pane_mut(11).unwrap().show = "terminal:term-1".into();
     assert_eq!(t.workspace_thread(), None);
 }
 
@@ -74,7 +74,7 @@ fn pane_commands_skip_the_sidebar() {
     t.focus(3);
     assert_eq!(t.command_pane(), 3);
     // Other panels (a terminal, Files) are targets like any pane.
-    t.root.pane_mut(10).unwrap().show = "panel:hal.terminal/terminal".into();
+    t.root.pane_mut(10).unwrap().show = "terminal:term-1".into();
     t.focus(10);
     assert_eq!(t.command_pane(), 10);
     t.focus(2);
