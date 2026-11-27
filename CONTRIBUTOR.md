@@ -138,6 +138,34 @@ Builds from source are named **Halicarnassium** (pale-blue icon `assets/AppIcon-
 
 **Settings → About → Data folder** lets either copy point at the other's data folder (`~/Library/Application Support/<app name>.data-folder`). Switching relaunches the app cleanly, and `refuse_if_data_folder_in_use` prevents two instances from opening the same folder simultaneously (`HAL_SUPPORT_DIR` redirects both folders for testing).
 
+### Faster builds with kache (optional)
+
+If you work across many worktrees, each one builds every dependency again and keeps about 5 GB of build output. [kache](https://github.com/kunobi-ninja/kache) is a compiler cache that serves those builds from one shared cache. It restores the files as APFS clones, so they share disk blocks with the cache instead of taking more space. Once the cache is filled, a full debug build in a new worktree takes seconds and a few hundred MB, instead of minutes and gigabytes.
+
+It's a per-machine setting, not part of the repo, because a build on a machine without kache would fail. Each machine fills its own cache, so its first build is a normal one. To set it up:
+
+```sh
+cargo install kache --locked
+```
+
+Then add the wrapper to `~/.cargo/config.toml`, using an absolute path so the app's own plugin builds find it even without `~/.cargo/bin` on their `PATH`:
+
+```toml
+[build]
+rustc-wrapper = "/Users/<you>/.cargo/bin/kache"
+```
+
+`kache init` isn't needed. It also edits your shell config, adds shims, runs `cargo test` through kache and installs a login service, none of which speeds up this repo's builds.
+
+Things to know:
+
+- `du` and Finder count every cloned file at full size, so a `target/` still looks like several GB. Measure disk with `df`.
+- A build that misses the cache can be slower while other builds run, because kache holds some compiles back.
+- `kache stats` shows hit rates and cache size. `kache explain` says why a build missed.
+- To turn it off, delete the `rustc-wrapper` line.
+
+`scripts/prune-targets.py` deletes build outputs no build has used for a few days, across every worktree (`-n` previews). With kache on, the space comes back once kache has also evicted its copy.
+
 ### Notes
 
 - GPUI is pinned to a Zed `main` commit in `Cargo.toml`; bump `rev` deliberately.
