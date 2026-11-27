@@ -1,0 +1,260 @@
+#!/usr/bin/env bash
+# An end-to-end smoke test of the Android app on an emulator, against the
+# fake host (mobile/core/fake-host): pair, open the new-thread form, send,
+# send while the Mac is unreachable, and stop. Each step checks what the
+# screen shows and that the app is still running, so a crash on any screen
+# fails it.
+#
+#   mobile/android/smoke-test.sh            # boots the AVD below on port 5580
+#   AVD=my-avd mobile/android/smoke-test.sh
+#   ANDROID_SERIAL=emulator-5554 mobile/android/smoke-test.sh   # a running emulator
+#
+# It only ever talks to an emulator (it clears the app's data and pairs it
+# with a test host): every adb call goes to ANDROID_SERIAL, and a running
+# device is used only if it's an emulator. The AVD it boots is read-only, so
+# nothing it does stays in the image.
+#
+# Needs: an AVD (default hal-test), ANDROID_HOME, JAVA_HOME. Builds the debug
+# APK and the fake host first. Leaves no emulator or fake host running that it
+# started, and removes what it wrote. Screenshots of failures go to $OUT
+# (default /tmp/hal-smoke).
+
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+CORE=$HERE/../core
+AVD=${AVD:-hal-test}
+OUT=${OUT:-/tmp/hal-smoke}
+PORT=${PORT:-7841}
+EMULATOR_PORT=${EMULATOR_PORT:-5580}
+APP=com.halicarnassus.android
+export ANDROID_HOME=${ANDROID_HOME:-/opt/homebrew/share/android-commandlinetools}
+export JAVA_HOME=${JAVA_HOME:-/opt/homebrew/opt/openjdk@21}
+export PATH=$ANDROID_HOME/platform-tools:$PATH
+mkdir -p "$OUT"
+rm -f "$OUT/failure.png" "$OUT/crash.txt"
+
+emulator_pid=""
+host_pid=""
+cleanup() {
+  if [ -n "$host_pid" ]; then
+    kill -CONT "$host_pid" 2>/dev/null || true
+    kill "$host_pid" 2>/dev/null || true
+  fi
+  adb shell rm -f /sdcard/ui.xml >/dev/null 2>&1 || true
+  rm -f "$OUT/fake-host.log" "$OUT/emulator.log"
+  if [ -n "$emulator_pid" ]; then
+    adb emu kill >/dev/null 2>&1 || true
+    for _ in $(seq 1 20); do kill -0 "$emulator_pid" 2>/dev/null || break; sleep 1; done
+    kill "$emulator_pid" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
+fail() {
+  adb exec-out screencap -p > "$OUT/failure.png" 2>/dev/null || true
+  adb logcat -d -s AndroidRuntime:E | tail -30 > "$OUT/crash.txt" 2>/dev/null || true
+  echo "FAIL: $*  (screenshot: $OUT/failure.png, log: $OUT/crash.txt)" >&2
+  exit 1
+}
+
+# The views on screen as `text|left top right bottom` lines.
+views() {
+  adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1
+  adb shell cat /sdcard/ui.xml | tr '>' '\n' \
+    | sed -nE 's/.*(text|content-desc)="([^"]+)".*bounds="\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]".*/\2|\3 \4 \5 \6/p'
+}
+
+# Wait up to $2 seconds (default 10) for a view whose text matches $1 (an ERE).
+wait_for() {
+  local pattern=$1 seconds=${2:-10}
+  local screen
+  for _ in $(seq 1 "$seconds"); do
+    alive
+    screen=$(views)
+    grep -qiE "^($pattern)\|" <<< "$screen" && return 0
+    dismiss_not_responding "$screen"
+    sleep 1
+  done
+  fail "no view matching '$pattern'"
+}
+
+tap() {
+  local line
+  line=$(views | grep -E "^($1)\|" | head -1) || true
+  [ -n "$line" ] || fail "nothing to tap matching '$1'"
+  read -r l t r b <<< "${line#*|}"
+  adb shell input tap $(((l + r) / 2)) $(((t + b) / 2))
+}
+
+# Answer "Wait" to a system "isn't responding" dialog in screen $1 (views).
+dismiss_not_responding() {
+  local line
+  grep -qiE "isn.t responding\|" <<< "$1" || return 0
+  line=$(grep -E '^Wait\|' <<< "$1" | head -1) || true
+  [ -n "$line" ] || return 0
+  read -r l t r b <<< "${line#*|}"
+  adb shell input tap $(((l + r) / 2)) $(((t + b) / 2))
+}
+
+# Tap a view matching $1 as soon as it shows, within $2 seconds (default
+# 10): one screen read, for buttons that may not stay (Stop).
+tap_when() {
+  local pattern=$1 seconds=${2:-10} line
+  for _ in $(seq 1 "$seconds"); do
+    line=$(views | grep -E "^($pattern)\|" | head -1) || true
+    if [ -n "$line" ]; then
+      read -r l t r b <<< "${line#*|}"
+      adb shell input tap $(((l + r) / 2)) $(((t + b) / 2))
+      return 0
+    fi
+    sleep 0.5
+  done
+  fail "nothing to tap matching '$pattern'"
+}
+
+# The app is running (allowing a few seconds for it to start).
+alive() {
+  for _ in 1 2 3 4 5; do
+    adb shell pidof "$APP" >/dev/null && return 0
+    sleep 1
+  done
+  fail "the app isn't running (crashed?)"
+}
+
+type_text() { adb shell input text "$(printf '%s' "$1" | sed 's/ /%s/g')"; }
+
+echo "== build"
+(cd "$HERE" && ./gradlew assembleDebug -q --console=plain)
+(cd "$CORE" && cargo build -q -p fake-host)
+
+echo "== device"
+if [ -z "${ANDROID_SERIAL:-}" ]; then
+  export ANDROID_SERIAL=emulator-$EMULATOR_PORT
+  if ! adb get-state >/dev/null 2>&1; then
+    "$ANDROID_HOME/emulator/emulator" -avd "$AVD" -port "$EMULATOR_PORT" -read-only \
+      -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot \
+      > "$OUT/emulator.log" 2>&1 &
+    emulator_pid=$!
+  fi
+fi
+timeout 300 adb wait-for-device shell 'while [ -z "$(getprop sys.boot_completed)" ]; do sleep 2; done'
+# Never a phone: this clears the app's data.
+[ "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1 ] || fail "$ANDROID_SERIAL isn't an emulator"
+# A cold-booted emulator's System UI can be slow to answer, and its "isn't
+# responding" dialog would cover the app. (Crashes are found by pid, not dialogs.)
+adb shell settings put global hide_error_dialogs 1
+adb install -r "$HERE/app/build/outputs/apk/debug/app-debug.apk" >/dev/null
+adb shell pm clear "$APP" >/dev/null
+adb logcat -c
+
+echo "== fake host"
+# Slow streaming (a turn lasts seconds), so Stop can be caught.
+"$CORE/target/debug/fake-host" --port "$PORT" --host "10.0.2.2:$PORT" --chunk-ms 400 > "$OUT/fake-host.log" 2>&1 &
+host_pid=$!
+pairing=""
+for _ in $(seq 1 20); do
+  pairing=$(sed -n 's/^pairing link: //p' "$OUT/fake-host.log")
+  [ -n "$pairing" ] && break
+  sleep 0.5
+done
+[ -n "$pairing" ] || fail "the fake host printed no pairing text"
+
+echo "== pair"
+adb shell am start -n "$APP/.MainActivity" >/dev/null
+wait_for "Or paste the pairing code"
+tap "Or paste the pairing code"
+type_text "$pairing"
+adb shell input keyevent KEYCODE_ENTER
+wait_for "Codes match"
+tap "Codes match"
+wait_for "halicarnassus" 15
+grep -q 'pairing code on the Mac' "$OUT/fake-host.log" || fail "the Mac never saw the pairing"
+
+echo "== new-thread form"
+tap "halicarnassus"
+wait_for "New thread"
+# The button (a thread may share the name, so the last one on screen).
+line=$(views | grep -E '^New thread\|' | tail -1)
+read -r l t r b <<< "${line#*|}"
+adb shell input tap $(((l + r) / 2)) $(((t + b) / 2))
+wait_for "What should it do\?"
+wait_for "Opus" 10                      # the default
+adb shell input keyevent KEYCODE_BACK   # the keyboard
+# Another folder reads its models again, with its own default (the fake host's
+# website project defaults to Sonnet).
+tap "halicarnassus"
+wait_for "website"
+tap "website"
+wait_for "Sonnet" 10
+tap "Close"                             # the form
+wait_for "Fix the reconnect backoff"
+
+echo "== send"
+tap "Fix the reconnect backoff"
+wait_for "Message"
+tap "Message"
+type_text "smoke one"
+tap "Send"
+wait_for "You said: smoke one" 15
+wait_for "Message" 60                  # the turn ended
+
+echo "== send while the Mac is unreachable"
+kill -STOP "$host_pid"
+wait_for "Can't reach.*" 60
+tap "Message"
+type_text "smoke offline"
+tap "Send"
+wait_for "smoke offline" 5
+wait_for "Waiting to send.*" 5
+# Cancelled while waiting: it comes back as the draft and never goes.
+tap "Cancel"
+wait_for "smoke offline" 5
+views | grep -qiE '^Waiting to send' && fail "a cancelled message still shows as waiting"
+adb shell input keyevent KEYCODE_MOVE_END
+for _ in $(seq 1 14); do adb shell input keyevent KEYCODE_DEL; done
+type_text "smoke held"
+tap "Send"
+wait_for "Waiting to send.*" 5
+# The screen closes; the message stays with the app, listed in the project.
+adb shell input keyevent KEYCODE_BACK   # the keyboard
+adb shell input keyevent KEYCODE_BACK   # the thread
+wait_for "Waiting to send" 5
+kill -CONT "$host_pid"
+for _ in $(seq 1 60); do grep -qi 'text: "smoke held"' "$OUT/fake-host.log" && break; sleep 1; done
+sleep 3
+sent=$(grep -ci 'text: "smoke held"' "$OUT/fake-host.log" || true)
+[ "$sent" = 1 ] || fail "the held message reached the Mac $sent times, not once"
+grep -qi 'text: "smoke offline"' "$OUT/fake-host.log" && fail "the cancelled message reached the Mac"
+views | grep -qiE '^Waiting to send' && fail "a sent message still shows as waiting"
+tap "Fix the reconnect backoff"
+wait_for "You said: smoke held" 15
+wait_for "Message" 60                  # the turn ended
+
+echo "== a message that went out can't be cancelled"
+# The host freezes first, so the message leaves while the phone still thinks
+# it's connected, and no reply comes. When the phone notices, it's held as
+# sent: Cancel must refuse, and it goes again (same op) for the Mac to dedupe.
+kill -STOP "$host_pid"
+tap "Message"
+type_text "smoke sent"
+tap "Send"
+wait_for "Can't reach.*" 60
+wait_for "Waiting to send.*" 5
+tap "Cancel"
+wait_for "Already sent" 5
+kill -CONT "$host_pid"
+wait_for "You said: smoke sent" 60
+wait_for "Message" 60                  # the turn ended
+shown=$(views | grep -ciE '^You said: smoke sent' || true)
+[ "$shown" = 1 ] || fail "the sent message ran $shown times"
+
+echo "== stop"
+tap "Message"
+type_text "smoke stop"
+tap "Send"
+tap_when "Stop" 15
+wait_for "Stopped.*" 15
+
+alive
+echo "PASS"

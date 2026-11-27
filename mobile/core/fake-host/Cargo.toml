@@ -1,0 +1,16 @@
+# A stand-in for the Mac's remote API, for driving the mobile apps in an
+# emulator or simulator: `cargo run -p fake-host -- [--port 7841] [--host http://10.0.2.2:7841]`.
+# Speaks hal-remote-proto over ws:// with made-up projects and threads; not part of any app.
+[package]
+name = "fake-host"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hal-remote-proto.workspace = true
+base64.workspace = true
+serde_json.workspace = true
+getrandom = "0.4"
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }

@@ -1,0 +1,432 @@
+//! Halicarnassus's mobile core: the client side of the remote API
+//! (`hal-remote-proto`), shared by the Android and iOS apps through UniFFI.
+//!
+//! It's sans-IO. The app does the networking with the platform's own
+//! WebSocket and timers and reports what happens ([`HalClient::on_open`],
+//! [`HalClient::on_message`], …); the core keeps the state (projects,
+//! threads, open transcripts), decides reconnects, and asks the app to act
+//! through [`Platform`]. When something changes it calls [`Platform::wake`],
+//! and the app takes everything changed since with [`HalClient::take_changes`]
+//! when it's ready, so a fast stream costs one take per frame at most.
+//!
+//! Requests that answer (models, a new thread, an image) are `async`: Kotlin
+//! suspend functions and Swift async ones, resolved when the reply arrives.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use futures_channel::oneshot;
+use hal_remote_proto::{self as proto, ImageRef, Request, Response, Upload};
+
+mod markdown;
+mod session;
+mod transcript;
+mod views;
+
+pub use markdown::{MdAlign, MdBlock, MdCell, MdListItem, MdRow, MdSpan};
+pub use session::{Changes, Credentials};
+pub use views::*;
+
+use session::{Effect, Session};
+
+/// A secret (a device token, a pairing code) passed between the app and the
+/// core. An object rather than a string, so the generated Kotlin and Swift
+/// types print a handle and never the secret; `Debug` here prints nothing of
+/// it either.
+#[derive(PartialEq, Eq, uniffi::Object)]
+pub struct Secret(String);
+
+#[uniffi::export]
+impl Secret {
+    #[uniffi::constructor]
+    pub fn new(text: String) -> Arc<Self> {
+        Arc::new(Secret(text))
+    }
+
+    /// The secret itself: only for putting it in secure storage.
+    pub fn reveal(&self) -> String {
+        self.0.clone()
+    }
+}
+
+impl Secret {
+    pub(crate) fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+uniffi::setup_scaffolding!();
+
+/// What went wrong with a request, in words fit to show the user.
+#[derive(Debug, PartialEq, Eq, thiserror::Error, uniffi::Error)]
+#[uniffi(flat_error)]
+pub enum ClientError {
+    #[error("Not connected to the Mac")]
+    NotConnected,
+    #[error("The connection to the Mac was lost")]
+    Disconnected,
+    #[error("{reason}")]
+    Host { reason: String },
+    #[error("The Mac sent something this app doesn't understand")]
+    Unexpected,
+    /// A held message or new thread the user cancelled.
+    #[error("Cancelled")]
+    Cancelled,
+    /// Too late to cancel: it went to the Mac.
+    #[error("Already sent")]
+    AlreadySent,
+    /// Held so long the Mac might no longer recognise it as sent before.
+    #[error("Not sent: the Mac was unreachable for too long")]
+    Expired,
+    #[error("Too many messages are waiting to send")]
+    TooManyWaiting,
+    /// Held so long the Mac might no longer recognise it, after it had gone
+    /// out once (its reply lost): it may or may not have run.
+    #[error("Couldn't confirm it was sent: check the thread before sending it again")]
+    Unconfirmed,
+}
+
+/// What the app does for the core. Calls come on whichever thread called
+/// into the core; none of them may call back into [`HalClient`] before
+/// returning (post to a queue or another thread instead).
+#[uniffi::export(with_foreign)]
+pub trait Platform: Send + Sync {
+    /// Open a WebSocket to `url` and report on it as connection `conn`.
+    fn open_socket(&self, conn: u64, url: String);
+    /// Send a binary frame on connection `conn` (if it's still open).
+    fn send_frame(&self, conn: u64, frame: Vec<u8>);
+    /// Close connection `conn`.
+    fn close_socket(&self, conn: u64);
+    /// Call [`HalClient::on_timer`] with `timer` after `delay_ms`, dropping
+    /// any timer set before.
+    fn set_timer(&self, timer: u64, delay_ms: u64);
+    /// Pairing worked: keep `device_id` and `token` for `host` (the token
+    /// in secure storage), and pass them as [`Credentials::Device`] from now
+    /// on.
+    fn paired(&self, host: String, device_id: String, token: Arc<Secret>, host_name: String);
+    /// Something changed: call [`HalClient::take_changes`] soon (not from
+    /// inside this call).
+    fn wake(&self);
+}
+
+/// The client: one per Mac the app talks to.
+#[derive(uniffi::Object)]
+pub struct HalClient {
+    state: Mutex<State>,
+    platform: Arc<dyn Platform>,
+}
+
+struct State {
+    session: Session,
+    /// Effects not yet carried out, oldest first.
+    outbox: VecDeque<Effect>,
+    /// A thread is carrying effects out; others leave theirs to it.
+    draining: bool,
+}
+
+#[uniffi::export]
+impl HalClient {
+    /// `device_name`: what the Mac's Settings call this device when it pairs.
+    /// `notifications_only`: a background connection that gets only
+    /// notifications.
+    #[uniffi::constructor]
+    pub fn new(
+        platform: Arc<dyn Platform>,
+        device_name: String,
+        notifications_only: bool,
+    ) -> Arc<Self> {
+        let mode = if notifications_only { proto::Mode::Notifications } else { proto::Mode::Full };
+        Arc::new(HalClient {
+            state: Mutex::new(State {
+                session: Session::new(device_name, mode),
+                outbox: VecDeque::new(),
+                draining: false,
+            }),
+            platform,
+        })
+    }
+
+    /// Talk to the Mac at `host` (`<name>:<port>`, from a pairing link) and connect.
+    pub fn set_server(&self, host: String, credentials: Credentials) {
+        self.run(|s| s.set_server(host, credentials));
+    }
+
+    /// Disconnect and drop everything: the app unpaired.
+    pub fn forget(&self) {
+        self.run(Session::forget);
+    }
+
+    /// Disconnect until [`HalClient::resume`] (the app left the screen).
+    pub fn pause(&self) {
+        self.run(Session::pause);
+    }
+
+    pub fn resume(&self) {
+        self.run(Session::resume);
+    }
+
+    /// The user compared the pairing codes ([`ConnectionState::Pairing`]):
+    /// `matches` completes pairing once the Mac allows it; otherwise it stops
+    /// ("Pairing cancelled"), and the code is spent.
+    pub fn confirm_pairing(&self, matches: bool) {
+        self.run(|s| s.confirm_pairing(matches));
+    }
+
+    /// Reconnect now if waiting to (the network came back).
+    pub fn retry_now(&self) {
+        self.run(Session::retry_now);
+    }
+
+    pub fn on_open(&self, conn: u64) {
+        self.run(|s| s.on_open(conn));
+    }
+
+    /// A binary frame arrived (the handshake's reply, or sealed messages).
+    pub fn on_binary(&self, conn: u64, frame: Vec<u8>) {
+        self.run(|s| s.on_binary(conn, &frame));
+    }
+
+    /// A text frame arrived (only ever a refusal, in place of the handshake).
+    pub fn on_text(&self, conn: u64, text: String) {
+        self.run(|s| s.on_text(conn, &text));
+    }
+
+    /// The socket closed or failed; `error` says why when it's known.
+    pub fn on_closed(&self, conn: u64, error: Option<String>) {
+        self.run(|s| s.on_closed(conn, error));
+    }
+
+    pub fn on_timer(&self, timer: u64) {
+        self.run(|s| s.on_timer(timer));
+    }
+
+    /// Where the connection stands now.
+    pub fn connection(&self) -> ConnectionState {
+        self.lock().session.connection()
+    }
+
+    /// Everything that changed since the last take. Call it off the main
+    /// thread: it parses changed messages' markdown.
+    pub fn take_changes(&self) -> Changes {
+        let raw = self.lock().session.take_raw_changes();
+        raw.finish()
+    }
+
+    /// Show a thread: its transcript comes in [`Changes::transcripts`] and
+    /// keeps coming until [`HalClient::close_thread`].
+    pub fn open_thread(&self, thread: String) {
+        self.run(|s| s.open_thread(thread));
+    }
+
+    pub fn close_thread(&self, thread: String) {
+        self.run(|s| s.close_thread(&thread));
+    }
+
+    /// Read further back in an open thread.
+    pub fn load_earlier(&self, thread: String) {
+        self.run(|s| s.load_earlier(&thread));
+    }
+
+    /// The models a new thread can use, in `cwd` when given (whose project
+    /// may have its own default, marked [`ModelInfo::default`]).
+    pub async fn models(&self, cwd: Option<String>) -> Result<Vec<ModelInfo>, ClientError> {
+        match self.call(Request::Models { cwd }).await? {
+            Response::Models { models } => Ok(models.into_iter().map(Into::into).collect()),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    /// Start a thread; returns its id. Made while disconnected, it waits for
+    /// the connection, as [`HalClient::send`] does.
+    pub async fn new_thread(&self, options: NewThreadOptions) -> Result<String, ClientError> {
+        match self.call(Request::NewThread(options.into())).await? {
+            Response::ThreadStarted { thread } => Ok(thread),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    /// Send a message. While a turn runs it steers, unless `queue`. Made
+    /// while disconnected, it waits for the connection (and goes once).
+    /// `op`: random, made by the app for this one action (see
+    /// [`HalClient::cancel_held`]).
+    pub async fn send(
+        &self,
+        thread: String,
+        text: String,
+        images: Vec<String>,
+        queue: bool,
+        op: String,
+    ) -> Result<(), ClientError> {
+        let images = images.into_iter().map(Upload).collect();
+        self.done(Request::Send { thread, text, images, queue, op: Some(op) }).await
+    }
+
+    /// Cancel a message or new thread still waiting for the connection, by
+    /// its op: its call fails with [`ClientError::Cancelled`].
+    /// [`ClientError::AlreadySent`] if it went to the Mac (or is done).
+    pub fn cancel_held(&self, op: String) -> Result<(), ClientError> {
+        self.run(|s| s.cancel_held(&op))
+    }
+
+    pub async fn stop(&self, thread: String) -> Result<(), ClientError> {
+        self.done(Request::Stop { thread }).await
+    }
+
+    pub async fn answer_permission(
+        &self,
+        thread: String,
+        item: i64,
+        allow: bool,
+        remember: bool,
+    ) -> Result<(), ClientError> {
+        let item = u64::try_from(item).map_err(|_| ClientError::Unexpected)?;
+        self.done(Request::AnswerPermission { thread, item, allow, remember }).await
+    }
+
+    pub async fn answer_question(
+        &self,
+        thread: String,
+        item: i64,
+        answers: Vec<AnswerInfo>,
+    ) -> Result<(), ClientError> {
+        let item = u64::try_from(item).map_err(|_| ClientError::Unexpected)?;
+        let answers = answers.into_iter().map(Into::into).collect();
+        self.done(Request::AnswerQuestion { thread, item, answers }).await
+    }
+
+    /// An image's bytes (an attachment or a project's icon).
+    pub async fn image(&self, image: String) -> Result<ImageData, ClientError> {
+        match self.call(Request::Image { image: ImageRef(image) }).await? {
+            Response::Image { media_type, data_base64 } => {
+                let bytes = BASE64.decode(data_base64).map_err(|_| ClientError::Unexpected)?;
+                Ok(ImageData { media_type, bytes })
+            }
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    /// Hand the Mac an image to attach to a message; returns the ref to
+    /// attach.
+    pub async fn upload(
+        &self,
+        name: String,
+        media_type: String,
+        bytes: Vec<u8>,
+    ) -> Result<String, ClientError> {
+        let data_base64 = BASE64.encode(bytes);
+        match self.call(Request::Upload { name, media_type, data_base64 }).await? {
+            Response::Uploaded { upload } => Ok(upload.0),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+}
+
+impl HalClient {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // A panic mid-update may leave the session half-changed. Carrying on
+        // with it beats panicking in every later call across the FFI; the
+        // next reconnect replaces whatever the Mac sent.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Change the session, then carry out what it asks, in order.
+    fn run<R>(&self, change: impl FnOnce(&mut Session) -> R) -> R {
+        let result = {
+            let mut state = self.lock();
+            let result = change(&mut state.session);
+            let effects = state.session.take_effects();
+            state.outbox.extend(effects);
+            result
+        };
+        self.drain();
+        result
+    }
+
+    /// Carry out queued effects outside the lock, one thread at a time so
+    /// they keep their order (frames especially).
+    fn drain(&self) {
+        {
+            let mut state = self.lock();
+            if state.draining {
+                return;
+            }
+            state.draining = true;
+        }
+        let panicked = Draining(self);
+        loop {
+            let effect = {
+                let mut state = self.lock();
+                let Some(effect) = state.outbox.pop_front() else {
+                    // Under the same lock as the check, so nothing queued
+                    // after it is left waiting for a drainer that has gone.
+                    state.draining = false;
+                    std::mem::forget(panicked);
+                    return;
+                };
+                effect
+            };
+            let p = &self.platform;
+            match effect {
+                Effect::Open { conn, url } => p.open_socket(conn, url),
+                Effect::Send { conn, frame } => p.send_frame(conn, frame),
+                Effect::Close { conn } => p.close_socket(conn),
+                Effect::SetTimer { timer, delay_ms } => p.set_timer(timer, delay_ms),
+                Effect::Paired { host, device_id, token, host_name } => {
+                    p.paired(host, device_id, token, host_name);
+                }
+                Effect::Wake => p.wake(),
+            }
+        }
+    }
+
+    /// Send `request`; resolves with its reply.
+    fn call(
+        &self,
+        request: Request,
+    ) -> impl Future<Output = Result<Response, ClientError>> + Send + 'static {
+        let (responder, reply) = oneshot::channel();
+        let sent = self.run(|s| s.call(request, Some(responder)));
+        async move {
+            sent?;
+            reply.await.unwrap_or(Err(ClientError::Disconnected))
+        }
+    }
+
+    /// Send `request`, which answers with nothing to say.
+    async fn done(&self, request: Request) -> Result<(), ClientError> {
+        match self.call(request).await? {
+            Response::Done => Ok(()),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+}
+
+/// Lets the next caller drain if a platform call panicked mid-drain.
+struct Draining<'a>(&'a HalClient);
+
+impl Drop for Draining<'_> {
+    fn drop(&mut self) {
+        self.0.lock().draining = false;
+    }
+}
+
+/// Read the text of a pairing QR code (`HAL-PAIR-2 <host>:<port> <code>`),
+/// scanned or pasted. `None`: not one. `any_host`: also hosts outside the
+/// tailnet (`10.0.2.2:7841`), for debug builds only.
+#[uniffi::export]
+pub fn parse_pairing_link(text: String, any_host: bool) -> Option<PairingInfo> {
+    let hosts = if any_host { proto::Hosts::Any } else { proto::Hosts::Tailnet };
+    proto::PairingLink::parse(&text, hosts)
+        .map(|link| PairingInfo { host: link.host, code: Secret::new(link.code) })
+}
+
+#[cfg(test)]
+mod client_tests;

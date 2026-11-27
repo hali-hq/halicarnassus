@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A mausoleum: pediment, four columns, two steps. Inside the 66dp safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFF4EBDD"
+        android:pathData="M30,44 L54,30 L78,44 Z M30,45.5 H78 V49.5 H30 Z
+            M34.5,51.5 H39.5 V70.5 H34.5 Z M46,51.5 H51 V70.5 H46 Z
+            M57,51.5 H62 V70.5 H57 Z M68.5,51.5 H73.5 V70.5 H68.5 Z
+            M30,72 H78 V75.5 H30 Z M26,77 H82 V80.5 H26 Z" />
+</vector>

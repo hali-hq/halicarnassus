@@ -1,0 +1,11 @@
+# Generates the Kotlin (and later Swift) bindings from the built library:
+# `cargo run -p uniffi-bindgen -- generate --library <lib> --language kotlin --out-dir <dir>`.
+[package]
+name = "uniffi-bindgen"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+uniffi = { version = "0.33", features = ["cli"] }

@@ -1,0 +1,890 @@
+//! A stand-in for the Mac's remote API, to drive the mobile apps against
+//! without a real host: made-up projects and threads, replies that stream in
+//! word by word, permission prompts and questions to answer, images both ways.
+//!
+//! `cargo run -p fake-host -- [--port 7841] [--host 10.0.2.2:7841] [--code <32 hex>] [--devices <file>] [--chunk-ms 60]`
+//! prints the pairing text to paste into the app (and an `adb shell input text`
+//! command that types it), and pairs without asking ("Allow" after 2 s).
+//! State lives in memory (`--devices <file>` keeps paired devices): restart
+//! it and the app must pair again.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use hal_remote_proto::secure::{self, Channel, HostOpening, Refusal, RefusalReason};
+use hal_remote_proto::{
+    self as proto, Answer, ClientMessage, Event, ImageRef, Item, ItemKind, Mode, Model, NewThread,
+    Notification, NotificationKind, Permission, Project, Question, QuestionOption, ReplyResult,
+    Request, Response, ServerMessage, ThreadStatus, ThreadSummary, Tool, ToolOutput, Transcript,
+    Upload, Welcome,
+};
+use tungstenite::{Message, WebSocket};
+
+const ICON: &[u8] = include_bytes!("../../../../assets/icon.png");
+const SCREENSHOT: &[u8] = include_bytes!("../../../../assets/screenshots/focus-mode.png");
+
+fn main() {
+    let mut port = 7841u16;
+    let mut host = None;
+    let mut code = None;
+    let mut devices = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--port" => port = args.next().and_then(|p| p.parse().ok()).expect("--port <n>"),
+            "--host" => host = args.next(),
+            "--code" => code = args.next(),
+            "--devices" => devices = args.next(),
+            "--chunk-ms" => {
+                let ms = args.next().and_then(|m| m.parse().ok()).expect("--chunk-ms <ms>");
+                CHUNK_MS.store(ms, Ordering::Relaxed);
+            }
+            _ => {
+                eprintln!(
+                    "usage: fake-host [--port 7841] [--host 10.0.2.2:7841] [--code <32 hex>] [--devices <file>] [--chunk-ms 60]"
+                );
+                std::process::exit(2);
+            }
+        }
+    }
+    let host = host.unwrap_or_else(|| format!("10.0.2.2:{port}"));
+    // 128 bits: the code is the whole secret until a device has a token.
+    let code = code.unwrap_or_else(|| random_hex(16));
+    let link = proto::PairingLink { host, code: code.clone() };
+    let mut world = World::new(code);
+    // Paired devices survive a restart when kept in a file (to test reconnects).
+    if let Some(path) = &devices {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            world.devices = serde_json::from_str(&text).unwrap_or_default();
+        }
+        world.devices_file = Some(path.clone());
+    }
+    let world = Arc::new(Mutex::new(world));
+    let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind");
+    println!("fake-host listening on 127.0.0.1:{port}");
+    println!("pairing link: {link}");
+    // The emulator's keyboard can type it into the paste field (spaces as %s).
+    println!("adb shell input text '{}'", link.to_string().replace(' ', "%s"));
+    let mut next_conn = 0;
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        next_conn += 1;
+        let (world, conn) = (world.clone(), next_conn);
+        std::thread::spawn(move || {
+            if let Err(error) = serve(stream, &world, conn) {
+                eprintln!("conn {conn}: {error}");
+            }
+            lock(&world).conns.remove(&conn);
+            eprintln!("conn {conn}: closed");
+        });
+    }
+}
+
+type Shared = Arc<Mutex<World>>;
+
+fn lock(world: &Shared) -> MutexGuard<'_, World> {
+    world.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Conn {
+    tx: Sender<String>,
+    mode: Mode,
+    open: HashSet<String>,
+}
+
+struct World {
+    pairing_code: String,
+    /// device id → token.
+    devices: HashMap<String, String>,
+    devices_file: Option<String>,
+    projects: Vec<Project>,
+    threads: HashMap<String, ThreadSummary>,
+    items: HashMap<String, Vec<Item>>,
+    next_id: u64,
+    uploads: HashMap<String, (String, Vec<u8>)>,
+    conns: HashMap<u64, Conn>,
+    /// Ops already done (`Send::op`): a retry isn't done twice.
+    ops: HashSet<String>,
+    /// Running replies' stop flags.
+    streams: HashMap<String, Arc<AtomicBool>>,
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    getrandom::fill(&mut buf).expect("random");
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn frame_text(message: &ServerMessage) -> String {
+    serde_json::to_string(message).unwrap_or_default()
+}
+
+impl World {
+    fn new(pairing_code: String) -> Self {
+        let mut world = World {
+            pairing_code,
+            devices: HashMap::new(),
+            devices_file: None,
+            projects: Vec::new(),
+            threads: HashMap::new(),
+            items: HashMap::new(),
+            next_id: 1,
+            uploads: HashMap::new(),
+            conns: HashMap::new(),
+            streams: HashMap::new(),
+            ops: HashSet::new(),
+        };
+        world.seed();
+        world
+    }
+
+    fn seed(&mut self) {
+        let hal = "/Users/demo/halicarnassus";
+        let site = "/Users/demo/website";
+        self.projects = vec![
+            Project {
+                path: hal.into(),
+                name: "halicarnassus".into(),
+                icon: Some(ImageRef("icon".into())),
+                threads: vec![],
+            },
+            Project { path: site.into(), name: "website".into(), icon: None, threads: vec![] },
+        ];
+        // Oldest first, so each lands on top.
+        self.add_thread("t-site", site, "Write the landing page copy", None, None);
+        self.seed_long("t-site", 6);
+        self.add_thread("t-backoff", hal, "Fix the reconnect backoff", None, None);
+        self.seed_long("t-backoff", 70);
+        self.add_thread("t-auth", hal, "Pick an auth method", Some("auth-method"), None);
+        self.seed_question("t-auth");
+        self.add_thread("t-dark", hal, "Add a dark theme", Some("dark-theme"), None);
+        self.seed_permission("t-dark");
+        self.add_thread("t-dark-tests", hal, "Test the dark theme", None, Some("t-dark"));
+        self.push(
+            "t-dark-tests",
+            ItemKind::User {
+                text: "Check contrast in every panel".into(),
+                images: vec![],
+                sender: Some("Add a dark theme".into()),
+            },
+        );
+        self.thread_mut("t-backoff").unseen = true;
+    }
+
+    fn add_thread(
+        &mut self,
+        id: &str,
+        project: &str,
+        title: &str,
+        branch: Option<&str>,
+        parent: Option<&str>,
+    ) {
+        let cwd = match branch {
+            Some(b) => format!("{project}/.hal/worktrees/{b}"),
+            None => project.to_owned(),
+        };
+        self.threads.insert(
+            id.into(),
+            ThreadSummary {
+                id: id.into(),
+                title: Some(title.into()),
+                project: project.into(),
+                cwd,
+                branch: branch.map(str::to_owned),
+                status: ThreadStatus::Idle,
+                needs_input: false,
+                unseen: false,
+                updated_at: now(),
+                parent: parent.map(str::to_owned),
+                model: Some("claude:opus".into()),
+            },
+        );
+        self.items.insert(id.into(), Vec::new());
+        if let Some(p) = self.projects.iter_mut().find(|p| p.path == project) {
+            p.threads.insert(0, id.into());
+        }
+    }
+
+    fn thread_mut(&mut self, id: &str) -> &mut ThreadSummary {
+        self.threads.get_mut(id).expect("thread")
+    }
+
+    /// Add an item; returns its id.
+    fn push(&mut self, thread: &str, kind: ItemKind) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let items = self.items.entry(thread.into()).or_default();
+        items.push(Item { id, ix: items.len() as u64, at: Some(now()), kind });
+        id
+    }
+
+    fn seed_long(&mut self, thread: &str, turns: usize) {
+        for turn in 0..turns {
+            let images =
+                if turn == turns - 1 { vec![ImageRef("screenshot".into())] } else { vec![] };
+            self.push(
+                thread,
+                ItemKind::User {
+                    text: format!("Step {}: keep going on the backoff", turn + 1),
+                    images,
+                    sender: None,
+                },
+            );
+            self.push(
+                thread,
+                ItemKind::Thinking {
+                    text: "The delay should double up to a cap.".into(),
+                    streaming: false,
+                },
+            );
+            self.push(thread, ItemKind::Tool(tool("Read", "src/session.rs", r#"{"file_path":"src/session.rs"}"#, "const BACKOFF_MS: [u64; 7] = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000];")));
+            self.push(
+                thread,
+                ItemKind::Assistant {
+                    text: SAMPLE_REPLY.replace("{n}", &(turn + 1).to_string()),
+                    streaming: false,
+                },
+            );
+            self.push(
+                thread,
+                ItemKind::TurnEnd {
+                    error: false,
+                    subtype: "success".into(),
+                    duration_ms: Some(42_000),
+                    cost_usd: Some(0.31),
+                },
+            );
+        }
+        let mut shot = tool("Screenshot", "the settings window", "{}", "Captured 2560×1680");
+        shot.images = vec![ImageRef("screenshot".into())];
+        self.push(thread, ItemKind::Tool(shot));
+        self.push(thread, ItemKind::Notice { text: "Switched to Opus".into(), error: false });
+    }
+
+    fn seed_permission(&mut self, thread: &str) {
+        self.push(
+            thread,
+            ItemKind::User {
+                text: "Add a dark theme and run the tests".into(),
+                images: vec![],
+                sender: None,
+            },
+        );
+        self.push(
+            thread,
+            ItemKind::Assistant {
+                text: "I'll add the palette, then run the suite.".into(),
+                streaming: false,
+            },
+        );
+        let mut bash = tool(
+            "Bash",
+            "cargo test --workspace",
+            r#"{"command":"cargo test --workspace","description":"Run the tests"}"#,
+            "",
+        );
+        bash.output = None;
+        bash.permission = Some(Permission::Pending {
+            description: Some("Run the tests".into()),
+            can_remember: true,
+        });
+        self.push(thread, ItemKind::Tool(bash));
+        let t = self.thread_mut(thread);
+        t.status = ThreadStatus::Running;
+        t.needs_input = true;
+    }
+
+    fn seed_question(&mut self, thread: &str) {
+        self.push(
+            thread,
+            ItemKind::User {
+                text: "Set up sign-in for the API".into(),
+                images: vec![],
+                sender: None,
+            },
+        );
+        let mut ask = tool("AskUserQuestion", "Auth method", "{}", "");
+        ask.output = None;
+        ask.questions = vec![
+            Question {
+                question: "Which auth method should the API use?".into(),
+                header: "Auth method".into(),
+                options: vec![
+                    QuestionOption {
+                        label: "OAuth".into(),
+                        description: "Sign in with GitHub or Google".into(),
+                    },
+                    QuestionOption {
+                        label: "API keys".into(),
+                        description: "One key per client, revocable".into(),
+                    },
+                    QuestionOption {
+                        label: "Passkeys".into(),
+                        description: "WebAuthn, no passwords".into(),
+                    },
+                ],
+                multi_select: false,
+            },
+            Question {
+                question: "Which clients need it first?".into(),
+                header: "Clients".into(),
+                options: vec![
+                    QuestionOption { label: "Web".into(), description: String::new() },
+                    QuestionOption { label: "Android".into(), description: String::new() },
+                    QuestionOption { label: "CLI".into(), description: String::new() },
+                ],
+                multi_select: true,
+            },
+        ];
+        self.push(thread, ItemKind::Tool(ask));
+        let t = self.thread_mut(thread);
+        t.status = ThreadStatus::Running;
+        t.needs_input = true;
+    }
+
+    // -----------------------------------------------------------------------
+    // Telling the apps
+
+    fn send_to(&self, filter: impl Fn(&Conn) -> bool, text: &str) {
+        for conn in self.conns.values().filter(|c| filter(c)) {
+            let _ = conn.tx.send(text.to_owned());
+        }
+    }
+
+    fn tell_thread(&mut self, id: &str) {
+        let Some(t) = self.threads.get_mut(id) else { return };
+        t.updated_at = now();
+        let text = frame_text(&ServerMessage::Event(Event::Thread(t.clone())));
+        self.send_to(|c| c.mode == Mode::Full, &text);
+    }
+
+    fn tell_projects(&self) {
+        let text =
+            frame_text(&ServerMessage::Event(Event::Projects { projects: self.projects.clone() }));
+        self.send_to(|c| c.mode == Mode::Full, &text);
+    }
+
+    /// Send the items at `ixs` to the apps that have the thread open.
+    fn tell_items(&self, thread: &str, ixs: &[usize]) {
+        let Some(all) = self.items.get(thread) else { return };
+        let items = ixs.iter().filter_map(|&i| all.get(i).cloned()).collect();
+        let event = Event::Items { thread: thread.into(), items, len: all.len() as u64 };
+        self.send_to(|c| c.open.contains(thread), &frame_text(&ServerMessage::Event(event)));
+    }
+
+    fn notify(&self, thread: &str, kind: NotificationKind, body: &str) {
+        let title = self.threads.get(thread).and_then(|t| t.title.clone()).unwrap_or_default();
+        let n = Notification { thread: thread.into(), kind, title, body: body.into() };
+        self.send_to(|_| true, &frame_text(&ServerMessage::Event(Event::Notify(n))));
+    }
+
+    fn push_and_tell(&mut self, thread: &str, kind: ItemKind) -> u64 {
+        let id = self.push(thread, kind);
+        let last = self.items[thread].len() - 1;
+        self.tell_items(thread, &[last]);
+        id
+    }
+
+    fn image(&self, image: &str) -> Option<(String, Vec<u8>)> {
+        match image {
+            "icon" => Some(("image/png".into(), ICON.to_vec())),
+            "screenshot" => Some(("image/png".into(), SCREENSHOT.to_vec())),
+            other => self.uploads.get(other).cloned(),
+        }
+    }
+}
+
+fn tool(name: &str, summary: &str, input: &str, output: &str) -> Tool {
+    Tool {
+        name: name.into(),
+        summary: summary.into(),
+        input: input.into(),
+        output: Some(ToolOutput { text: output.into(), error: false, truncated: false }),
+        permission: None,
+        questions: vec![],
+        answers: vec![],
+        images: vec![],
+    }
+}
+
+const SAMPLE_REPLY: &str =
+    "Step {n} is in. The backoff now **doubles** from 500 ms up to a *30 s* cap:
+
+```rust
+const BACKOFF_MS: [u64; 7] = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
+```
+
+- A welcome resets it
+- `retry_now()` skips the wait when the network comes back
+  - nested detail
+- [x] tests pass
+
+| attempt | wait |
+|--:|:--|
+| 1 | 0.5 s |
+| 7+ | 30 s |
+
+> Stale timers are ignored, so an old one can't reconnect twice.
+
+See [the proto docs](https://example.com/proto).";
+
+// ---------------------------------------------------------------------------
+// One connection
+
+fn serve(stream: TcpStream, world: &Shared, conn: u64) -> Result<(), String> {
+    stream.set_nodelay(true).ok();
+    let mut ws = tungstenite::accept(stream).map_err(|e| e.to_string())?;
+    ws.get_ref().set_read_timeout(Some(Duration::from_millis(15))).map_err(|e| e.to_string())?;
+    eprintln!("conn {conn}: open");
+    let (tx, rx) = mpsc::channel::<String>();
+    // The channel once the handshake is done, and whether it's pairing.
+    let mut channel: Option<(Channel, bool)> = None;
+    let mut ready = false;
+    loop {
+        match ws.read() {
+            Ok(Message::Binary(frame)) => match &mut channel {
+                None => match open(world, &frame) {
+                    Ok((reply, ch, pairing)) => {
+                        ws.send(Message::binary(reply)).map_err(|e| e.to_string())?;
+                        channel = Some((ch, pairing));
+                    }
+                    Err(Some(refusal)) => {
+                        eprintln!("conn {conn}: refused: {}", refusal.message);
+                        let text = serde_json::to_string(&refusal).unwrap_or_default();
+                        let _ = ws.send(Message::text(text));
+                        let _ = ws.close(None);
+                        let _ = ws.flush();
+                        return Ok(());
+                    }
+                    Err(None) => return Err("handshake failed".into()),
+                },
+                Some((ch, pairing)) => {
+                    let message = match ch.open_json::<ClientMessage>(&frame) {
+                        Ok(Some(message)) => message,
+                        Ok(None) => continue,
+                        Err(e) => return Err(format!("channel: {e}")),
+                    };
+                    let label = format!("{:?}", message.request);
+                    eprintln!("conn {conn}: <- {}", label.chars().take(120).collect::<String>());
+                    let (result, close) = if ready {
+                        request_ready(world, conn, message.request)
+                    } else {
+                        ready = true;
+                        if *pairing {
+                            let code = ch.pairing_code().unwrap_or("?");
+                            eprintln!("conn {conn}: pairing code on the Mac: {code}");
+                        }
+                        hello(world, conn, &tx, *pairing, message.request)
+                    };
+                    let reply = ServerMessage::Reply { id: message.id, result };
+                    send(&mut ws, ch, &frame_text(&reply))?;
+                    if close {
+                        let _ = ws.close(None);
+                        let _ = ws.flush();
+                        return Ok(());
+                    }
+                }
+            },
+            Ok(Message::Close(_)) => return Ok(()),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+                return Ok(());
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+        if let Some((ch, _)) = &mut channel {
+            while let Ok(text) = rx.try_recv() {
+                send(&mut ws, ch, &text)?;
+            }
+        }
+    }
+}
+
+/// Seal a message and send its frames.
+fn send(ws: &mut WebSocket<TcpStream>, channel: &mut Channel, text: &str) -> Result<(), String> {
+    for frame in channel.seal(text.as_bytes()).map_err(|e| e.to_string())? {
+        ws.send(Message::binary(frame)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The app's opening frame: the reply to send and the channel (and whether
+/// it's pairing), or the refusal to send instead (`None`: just hang up).
+fn open(world: &Shared, frame: &[u8]) -> Result<(Vec<u8>, Channel, bool), Option<Refusal>> {
+    let opening = HostOpening::read(frame).map_err(|_| None)?;
+    let refusal = |reason, message: &str| Some(Refusal { reason, message: message.into() });
+    if opening.protocol != proto::PROTOCOL {
+        return Err(refusal(RefusalReason::Protocol, "This Mac speaks another protocol version"));
+    }
+    let (secret, pairing) = match &opening.auth {
+        None => return Err(refusal(RefusalReason::Protocol, "This Mac is older than the app")),
+        Some(secure::Auth::Pair) => (lock(world).pairing_code.clone(), true),
+        Some(secure::Auth::Device { device_id }) => match lock(world).devices.get(device_id) {
+            Some(token) => (token.clone(), false),
+            None => {
+                return Err(refusal(
+                    RefusalReason::UnknownDevice,
+                    "This Mac doesn't know this device: pair it again",
+                ));
+            }
+        },
+    };
+    // A wrong key fails here: hang up without a word.
+    let (reply, channel) = opening.accept(&secret).map_err(|_| None)?;
+    Ok((reply, channel, pairing))
+}
+
+/// The first sealed message, which must be the hello. When pairing, the
+/// "user" (this program) allows it after a moment.
+fn hello(
+    world: &Shared,
+    conn: u64,
+    tx: &Sender<String>,
+    pairing: bool,
+    request: Request,
+) -> (ReplyResult, bool) {
+    let Request::Hello { protocol, mode, device_name } = request else {
+        return (ReplyResult::Error("Say hello first".into()), true);
+    };
+    if protocol != proto::PROTOCOL {
+        return (ReplyResult::Error("This Mac speaks another protocol version".into()), true);
+    }
+    let (device_id, token) = if pairing {
+        eprintln!(
+            "conn {conn}: pairing \"{}\": allowing in 2 s",
+            device_name.as_deref().unwrap_or("?")
+        );
+        std::thread::sleep(Duration::from_secs(2));
+        let mut w = lock(world);
+        let (id, token) = (format!("dev-{}", random_hex(4)), random_hex(16));
+        w.devices.insert(id.clone(), token.clone());
+        if let Some(path) = &w.devices_file {
+            let _ = std::fs::write(path, serde_json::to_string(&w.devices).unwrap_or_default());
+        }
+        (id, Some(token))
+    } else {
+        (String::new(), None)
+    };
+    let mut w = lock(world);
+    w.conns.insert(conn, Conn { tx: tx.clone(), mode, open: HashSet::new() });
+    if mode == Mode::Full {
+        let projects = Event::Projects { projects: w.projects.clone() };
+        let _ = tx.send(frame_text(&ServerMessage::Event(projects)));
+        let mut threads: Vec<_> = w.threads.values().cloned().collect();
+        threads.sort_by(|a, b| a.id.cmp(&b.id));
+        for t in threads {
+            let _ = tx.send(frame_text(&ServerMessage::Event(Event::Thread(t))));
+        }
+    }
+    let welcome = Welcome {
+        protocol: proto::PROTOCOL,
+        host_name: "Fake Mac".into(),
+        host_version: "fake-host 0.2".into(),
+        device_id,
+        token,
+    };
+    (ReplyResult::Ok(Response::Welcome(welcome)), false)
+}
+
+fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, bool) {
+    let ok = |r| (ReplyResult::Ok(r), false);
+    let err = |e: &str| (ReplyResult::Error(e.into()), false);
+    let mut w = lock(world);
+    match request {
+        Request::Models { cwd } => {
+            // The website project defaults to Sonnet, as a project setting would.
+            let mut list = models();
+            if cwd.as_deref().is_some_and(|c| c.ends_with("/website")) {
+                for m in &mut list {
+                    m.default = m.value == "claude:sonnet";
+                }
+            }
+            ok(Response::Models { models: list })
+        }
+        Request::Archived { .. } => ok(Response::Archived { threads: vec![] }),
+        Request::OpenThread { thread, last } => {
+            let Some(items) = w.items.get(&thread) else { return err("No such thread") };
+            let start = items.len().saturating_sub(last as usize);
+            let transcript = Transcript {
+                thread: thread.clone(),
+                items: items[start..].to_vec(),
+                earlier: start as u64,
+            };
+            if let Some(c) = w.conns.get_mut(&conn) {
+                c.open.insert(thread.clone());
+            }
+            // Looking at it marks it seen.
+            if w.threads.get(&thread).is_some_and(|t| t.unseen) {
+                w.thread_mut(&thread).unseen = false;
+                w.tell_thread(&thread);
+            }
+            ok(Response::Transcript(transcript))
+        }
+        Request::CloseThread { thread } => {
+            if let Some(c) = w.conns.get_mut(&conn) {
+                c.open.remove(&thread);
+            }
+            ok(Response::Done)
+        }
+        Request::EarlierItems { thread, before, count } => {
+            let Some(items) = w.items.get(&thread) else { return err("No such thread") };
+            let Some(end) = items.iter().position(|i| i.id == before) else {
+                return err("No such item");
+            };
+            let start = end.saturating_sub(count as usize);
+            std::thread::sleep(Duration::from_millis(400));
+            ok(Response::Transcript(Transcript {
+                thread,
+                items: items[start..end].to_vec(),
+                earlier: start as u64,
+            }))
+        }
+        Request::NewThread(new) => {
+            let id = format!("t-{}", random_hex(3));
+            let Some(project) =
+                w.projects.iter().find(|p| new.cwd.starts_with(&p.path)).map(|p| p.path.clone())
+            else {
+                return err("That folder isn't a project here");
+            };
+            let title: String = new.prompt.chars().take(40).collect();
+            let NewThread { worktree, prompt, images, model, effort, mode, .. } = new;
+            eprintln!(
+                "new thread {id}: worktree={worktree:?} model={model:?} effort={effort:?} mode={mode:?}"
+            );
+            w.add_thread(&id, &project, &title, worktree.as_deref(), None);
+            w.thread_mut(&id).model = model;
+            let images = images.into_iter().map(|u| ImageRef(u.0)).collect();
+            w.push(&id, ItemKind::User { text: prompt.clone(), images, sender: None });
+            w.tell_projects();
+            w.tell_thread(&id);
+            drop(w);
+            stream_reply(world.clone(), id.clone(), prompt);
+            ok(Response::ThreadStarted { thread: id })
+        }
+        Request::Send { thread, text, images, queue, op } => {
+            if !w.threads.contains_key(&thread) {
+                return err("No such thread");
+            }
+            // A retried op was done already: the same answer, done once.
+            if let Some(op) = op
+                && !w.ops.insert(op)
+            {
+                return ok(Response::Done);
+            }
+            let running = w.streams.contains_key(&thread);
+            let images = images.into_iter().map(|u: Upload| ImageRef(u.0)).collect();
+            let sender = queue.then(|| "Queued".to_owned());
+            w.push_and_tell(&thread, ItemKind::User { text: text.clone(), images, sender });
+            drop(w);
+            if !running {
+                stream_reply(world.clone(), thread, text);
+            }
+            ok(Response::Done)
+        }
+        Request::Stop { thread } => match w.streams.get(&thread) {
+            Some(stop) => {
+                stop.store(true, Ordering::Relaxed);
+                ok(Response::Done)
+            }
+            None if w.threads.get(&thread).is_some_and(|t| t.status == ThreadStatus::Running) => {
+                // A seeded thread waiting on the user.
+                let t = w.thread_mut(&thread);
+                t.status = ThreadStatus::Idle;
+                t.needs_input = false;
+                w.tell_thread(&thread);
+                w.push_and_tell(&thread, ItemKind::Notice { text: "Stopped".into(), error: false });
+                ok(Response::Done)
+            }
+            None => err("Nothing is running"),
+        },
+        Request::AnswerPermission { thread, item, allow, remember } => {
+            let Some(ix) =
+                w.items.get(&thread).and_then(|items| items.iter().position(|i| i.id == item))
+            else {
+                return err("No such item");
+            };
+            let items = w.items.get_mut(&thread).expect("thread");
+            let ItemKind::Tool(tool) = &mut items[ix].kind else { return err("Not a tool") };
+            if !matches!(tool.permission, Some(Permission::Pending { .. })) {
+                return err("That was already answered");
+            }
+            tool.permission = Some(if allow { Permission::Allowed } else { Permission::Denied });
+            tool.output = Some(ToolOutput {
+                text: if allow {
+                    format!(
+                        "test result: ok. 22 passed; 0 failed{}",
+                        if remember { " (always allowed)" } else { "" }
+                    )
+                } else {
+                    "The user denied this".into()
+                },
+                error: !allow,
+                truncated: false,
+            });
+            w.tell_items(&thread, &[ix]);
+            w.thread_mut(&thread).needs_input = false;
+            w.tell_thread(&thread);
+            drop(w);
+            stream_reply(
+                world.clone(),
+                thread,
+                if allow { "allowed".into() } else { "denied".into() },
+            );
+            ok(Response::Done)
+        }
+        Request::AnswerQuestion { thread, item, answers } => {
+            let Some(ix) =
+                w.items.get(&thread).and_then(|items| items.iter().position(|i| i.id == item))
+            else {
+                return err("No such item");
+            };
+            let items = w.items.get_mut(&thread).expect("thread");
+            let ItemKind::Tool(tool) = &mut items[ix].kind else { return err("Not a tool") };
+            if !tool.answers.is_empty() {
+                return err("That was already answered");
+            }
+            let summary =
+                answers.iter().map(|a: &Answer| a.answer.clone()).collect::<Vec<_>>().join("; ");
+            tool.answers = answers;
+            tool.output = Some(ToolOutput {
+                text: format!("User answered: {summary}"),
+                error: false,
+                truncated: false,
+            });
+            w.tell_items(&thread, &[ix]);
+            w.thread_mut(&thread).needs_input = false;
+            w.tell_thread(&thread);
+            drop(w);
+            stream_reply(world.clone(), thread, summary);
+            ok(Response::Done)
+        }
+        Request::Image { image } => match w.image(&image.0) {
+            Some((media_type, bytes)) => {
+                ok(Response::Image { media_type, data_base64: BASE64.encode(bytes) })
+            }
+            None => err("No such image"),
+        },
+        Request::Upload { name, media_type, data_base64 } => {
+            let Ok(bytes) = BASE64.decode(data_base64) else { return err("Bad base64") };
+            let id = format!("upload-{}", random_hex(4));
+            eprintln!("upload {id}: {name} {media_type} {} bytes", bytes.len());
+            w.uploads.insert(id.clone(), (media_type, bytes));
+            ok(Response::Uploaded { upload: Upload(id) })
+        }
+        Request::Hello { .. } => err("Already said hello"),
+        Request::Unknown => err("This Mac doesn't know that request"),
+    }
+}
+
+fn models() -> Vec<Model> {
+    let model = |value: &str, name: &str, provider: &str, efforts: &[&str], default: bool| Model {
+        value: value.into(),
+        display_name: name.into(),
+        description: format!("{name} from {provider}"),
+        provider: provider.into(),
+        effort_levels: efforts.iter().map(|e| (*e).to_owned()).collect(),
+        default,
+    };
+    vec![
+        model(
+            "claude:opus",
+            "Opus",
+            "Claude Code",
+            &["low", "medium", "high", "xhigh", "max"],
+            true,
+        ),
+        model("claude:sonnet", "Sonnet", "Claude Code", &["low", "medium", "high"], false),
+        model("claude:haiku", "Haiku", "Claude Code", &[], false),
+        model("codex:gpt", "GPT", "Codex", &["low", "medium", "high"], false),
+    ]
+}
+
+/// Stream a made-up reply into `thread`, a few words at a time, then end the
+/// turn and notify.
+/// The pause between streamed chunks (`--chunk-ms`): longer makes a turn
+/// easier to catch running.
+static CHUNK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(60);
+
+fn stream_reply(world: Shared, thread: String, prompt: String) {
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let mut w = lock(&world);
+        w.streams.insert(thread.clone(), stop.clone());
+        let t = w.thread_mut(&thread);
+        t.status = ThreadStatus::Running;
+        w.tell_thread(&thread);
+    }
+    std::thread::spawn(move || {
+        let reply = format!(
+            "You said: *{prompt}*\n\nHere's what I'd do:\n\n1. Read the code\n2. Make the change\n3. Run `cargo test`\n\n```kotlin\nfun main() = println(\"streamed\")\n```\n\nDone, and **all tests pass**."
+        );
+        let id = lock(&world)
+            .push_and_tell(&thread, ItemKind::Assistant { text: String::new(), streaming: true });
+        let words: Vec<&str> = reply.split_inclusive(' ').collect();
+        let mut text = String::new();
+        let mut stopped = false;
+        for chunk in words.chunks(2) {
+            std::thread::sleep(Duration::from_millis(CHUNK_MS.load(Ordering::Relaxed)));
+            if stop.load(Ordering::Relaxed) {
+                stopped = true;
+                break;
+            }
+            text.extend(chunk.iter().copied());
+            let mut w = lock(&world);
+            let items = w.items.get_mut(&thread).expect("thread");
+            let Some(ix) = items.iter().position(|i| i.id == id) else { return };
+            items[ix].kind = ItemKind::Assistant { text: text.clone(), streaming: true };
+            w.tell_items(&thread, &[ix]);
+        }
+        let mut w = lock(&world);
+        let items = w.items.get_mut(&thread).expect("thread");
+        if let Some(ix) = items.iter().position(|i| i.id == id) {
+            items[ix].kind = ItemKind::Assistant { text, streaming: false };
+            w.tell_items(&thread, &[ix]);
+        }
+        if !stopped {
+            w.push_and_tell(
+                &thread,
+                ItemKind::Tool(tool(
+                    "Bash",
+                    "cargo test",
+                    r#"{"command":"cargo test"}"#,
+                    "test result: ok. 22 passed; 0 failed",
+                )),
+            );
+        }
+        let subtype = if stopped { "interrupted" } else { "success" };
+        w.push_and_tell(
+            &thread,
+            // As the host reports a user's stop: not an error.
+            ItemKind::TurnEnd {
+                error: false,
+                subtype: subtype.into(),
+                duration_ms: Some(3_200),
+                cost_usd: Some(0.04),
+            },
+        );
+        w.streams.remove(&thread);
+        let t = w.thread_mut(&thread);
+        t.status = ThreadStatus::Idle;
+        t.unseen = true;
+        w.tell_thread(&thread);
+        let kind = if stopped { NotificationKind::Failed } else { NotificationKind::Finished };
+        w.notify(&thread, kind, "Done, and all tests pass.");
+    });
+}

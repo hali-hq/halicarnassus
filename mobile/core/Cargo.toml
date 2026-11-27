@@ -1,0 +1,46 @@
+# The mobile apps' shared Rust core (T-b9ts): the remote API's client state, sans-IO.
+# Its own workspace, so it doesn't attach to anything above it.
+[workspace]
+members = [".", "bindgen", "fake-host"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+hal-remote-proto = { path = "../../crates/remote-proto" }
+base64 = "0.22"
+serde_json = "1"
+
+[package]
+name = "hal-mobile-core"
+version = "0.1.0"
+description = "Halicarnassus's mobile client core: remote API state, reconnects and markdown, for Kotlin and Swift through UniFFI"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "hal_mobile_core"
+# cdylib: Android's libhal_mobile_core.so. lib: the tests and uniffi-bindgen.
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+hal-remote-proto.workspace = true
+base64.workspace = true
+serde_json.workspace = true
+futures-channel = "0.3"
+getrandom = "0.4"
+pulldown-cmark = { version = "0.13", default-features = false }
+thiserror = "2"
+uniffi = "0.33"
+
+[dev-dependencies]
+futures-executor = "0.3"
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = "debuginfo"

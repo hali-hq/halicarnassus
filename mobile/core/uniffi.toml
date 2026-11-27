@@ -1,0 +1,4 @@
+[bindings.kotlin]
+package_name = "com.halicarnassus.core"
+# `val` fields: the records are values, and Compose can treat them as stable.
+generate_immutable_records = true

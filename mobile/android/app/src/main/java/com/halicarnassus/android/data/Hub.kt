@@ -1,0 +1,544 @@
+package com.halicarnassus.android.data
+
+import android.app.Application
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.ImageDecoder
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.LinkProperties
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.OpenableColumns
+import android.provider.Settings
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
+import coil3.SingletonImageLoader
+import com.halicarnassus.android.BuildConfig
+import com.halicarnassus.android.R
+import com.halicarnassus.core.AnswerInfo
+import com.halicarnassus.core.Changes
+import com.halicarnassus.core.ClientException
+import com.halicarnassus.core.ConnectionState
+import com.halicarnassus.core.Credentials
+import com.halicarnassus.core.HalClient
+import com.halicarnassus.core.ImageData
+import com.halicarnassus.core.ModelInfo
+import com.halicarnassus.core.NewThreadOptions
+import com.halicarnassus.core.PairingInfo
+import com.halicarnassus.core.Platform
+import com.halicarnassus.core.ProjectInfo
+import com.halicarnassus.core.Secret
+import com.halicarnassus.core.ThreadInfo
+import java.io.ByteArrayOutputStream
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.URI
+import java.net.UnknownHostException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
+
+/**
+ * The app's one connection to the Mac: the Rust core plus what it needs from
+ * Android (OkHttp sockets, a timer, the network and the app's lifecycle).
+ * Screens read its flows and call its actions.
+ *
+ * The core calls [wake] when something changed; one coroutine takes the
+ * changes off the main thread (parsing markdown there) and applies them on
+ * it, at most once a frame, however fast a reply streams.
+ */
+/**
+ * A message or new thread on its way: `thread` for a message, `project` for
+ * a new thread. Kept in memory only: it's gone if the app is closed.
+ */
+data class PendingSend(val op: String, val thread: String?, val project: String?, val text: String)
+
+/**
+ * A send's text, back as a draft. `warning`: it may have been sent anyway
+ * (it went out, then its reply was lost), to show above the composer.
+ */
+data class ReturnedDraft(val text: String, val warning: String?)
+
+/** The key a thread's returned draft goes by. */
+fun draftKey(thread: String) = "thread:$thread"
+
+/** The key the new-thread form's returned prompt goes by, per folder. */
+fun newThreadDraftKey(project: String) = "new:$project"
+
+/** A random op for one user action: 128 bits from SecureRandom, in hex. */
+fun newOp(): String = java.util.UUID.randomUUID().toString().replace("-", "")
+
+/** The paired Mac, as the screens see it: no token. */
+data class PairedMac(val host: String, val deviceId: String, val hostName: String)
+
+/** Reading the stored pairing when the app starts. */
+sealed interface Startup {
+    data object Loading : Startup
+
+    data object Ready : Startup
+
+    /** The Keystore didn't answer; the pairing is kept. */
+    data class KeyProblem(val message: String) : Startup
+}
+
+class Hub(private val app: Application) : Platform {
+    private val store = CredentialStore(app)
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        // Notice a dead connection (the Mac slept, the network changed) within a minute.
+        .pingInterval(20, TimeUnit.SECONDS)
+        .build()
+    private val sockets = ConcurrentHashMap<ULong, WebSocket>()
+    private val main = Handler(Looper.getMainLooper())
+    private val timerToken = Any()
+    private val connectivity = app.getSystemService(ConnectivityManager::class.java)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val wakes = Channel<Unit>(Channel.CONFLATED)
+    private val worker = Dispatchers.Default.limitedParallelism(1)
+    private val transcripts = HashMap<String, TranscriptState>()
+    /** Saves and clears of the pairing, one at a time and in order. */
+    private val storeIo = Dispatchers.IO.limitedParallelism(1)
+
+    private val client = HalClient(this, deviceName(app), false)
+
+    private val _connection = MutableStateFlow<ConnectionState>(ConnectionState.NotPaired)
+    val connection: StateFlow<ConnectionState> = _connection.asStateFlow()
+
+    private val _projects = MutableStateFlow<List<ProjectInfo>>(emptyList())
+    val projects: StateFlow<List<ProjectInfo>> = _projects.asStateFlow()
+
+    private val _threads = MutableStateFlow<Map<String, ThreadInfo>>(emptyMap())
+    val threads: StateFlow<Map<String, ThreadInfo>> = _threads.asStateFlow()
+
+    /** The pairing, token and all: never leaves the Hub. */
+    private var saved: Pairing? = null
+
+    /** The Mac this device is paired with, if any (no token). */
+    private val _pairing = MutableStateFlow<PairedMac?>(null)
+    val pairing: StateFlow<PairedMac?> = _pairing.asStateFlow()
+
+    /** Reading the stored pairing at start. */
+    private val _startup = MutableStateFlow<Startup>(Startup.Loading)
+    val startup: StateFlow<Startup> = _startup.asStateFlow()
+
+    /** Something the user should know that isn't the connection (a pairing that couldn't be saved). */
+    private val _problem = MutableStateFlow<String?>(null)
+    val problem: StateFlow<String?> = _problem.asStateFlow()
+
+    /** A pairing link being tried. */
+    private val _pairingWith = MutableStateFlow<PairingInfo?>(null)
+    val pairingWith: StateFlow<PairingInfo?> = _pairingWith.asStateFlow()
+
+    /** Whether the phone's network has a Tailscale address. */
+    private val _tailscaleOn = MutableStateFlow(tailnetActive())
+    val tailscaleOn: StateFlow<Boolean> = _tailscaleOn.asStateFlow()
+
+    private val pause = Runnable { client.pause() }
+
+    init {
+        scope.launch {
+            while (true) {
+                wakes.receive()
+                val changes = withContext(worker) { client.takeChanges() }
+                apply(changes)
+                delay(FRAME_MS)
+            }
+        }
+        loadPairing()
+        ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
+            override fun onStart(owner: LifecycleOwner) {
+                main.removeCallbacks(pause)
+                client.resume()
+            }
+
+            override fun onStop(owner: LifecycleOwner) {
+                // Not at once: picking a photo or a quick switch shouldn't drop the connection.
+                main.postDelayed(pause, PAUSE_AFTER_MS)
+            }
+        })
+        connectivity.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+            override fun onLinkPropertiesChanged(network: Network, link: LinkProperties) {
+                val on = onTailnet(link)
+                if (_tailscaleOn.value != on) _tailscaleOn.value = on
+                if (on) client.retryNow()
+            }
+
+            override fun onLost(network: Network) {
+                _tailscaleOn.value = tailnetActive()
+            }
+        })
+    }
+
+    private fun apply(changes: Changes) {
+        changes.connection?.let { _connection.value = it }
+        changes.projects?.let { _projects.value = it }
+        if (changes.threads.isNotEmpty() || changes.removedThreads.isNotEmpty()) {
+            val next = _threads.value.toMutableMap()
+            changes.removedThreads.forEach { next.remove(it) }
+            changes.threads.forEach { next[it.id] = it }
+            _threads.value = next
+        }
+        for (patch in changes.transcripts) {
+            transcripts[patch.thread]?.apply(patch)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Pairing and the connection
+
+    /** Read the stored pairing (off the main thread) and connect with it. */
+    fun loadPairing() {
+        _startup.value = Startup.Loading
+        scope.launch {
+            when (val stored = withContext(storeIo) { store.load() }) {
+                Stored.Nothing -> _startup.value = Startup.Ready
+                is Stored.Found -> {
+                    use(stored.pairing)
+                    _startup.value = Startup.Ready
+                }
+                is Stored.Unreadable -> _startup.value =
+                    Startup.KeyProblem(stored.error.localizedMessage ?: stored.error.javaClass.simpleName)
+            }
+        }
+    }
+
+    /** Give up on a stored pairing that can't be read: pair again. */
+    fun forgetStored() {
+        scope.launch {
+            withContext(storeIo) { store.clear() }
+            _startup.value = Startup.Ready
+        }
+    }
+
+    private fun use(pairing: Pairing) {
+        saved = pairing
+        _pairing.value = PairedMac(pairing.host, pairing.deviceId, pairing.hostName)
+        connectSaved()
+    }
+
+    private fun connectSaved() {
+        val pairing = saved ?: return
+        client.setServer(pairing.host, Credentials.Device(pairing.deviceId, Secret(pairing.token)))
+    }
+
+    /** Pair with the Mac a pairing link names. */
+    fun pair(link: PairingInfo) {
+        _pairingWith.value = link
+        client.setServer(link.host, Credentials.PairingCode(link.code))
+    }
+
+    /** The user compared the pairing codes on both screens. */
+    fun confirmPairing(matches: Boolean) = client.confirmPairing(matches)
+
+    /** Give up on a pairing in progress, back to the Mac paired before (if any). */
+    fun cancelPairing() {
+        _pairingWith.value = null
+        if (saved != null) connectSaved() else client.forget()
+    }
+
+    /** Forget the Mac: this device must pair again. Nothing it sent stays. */
+    fun unpair() {
+        // Close what the screens follow first: their ViewModels are cleared
+        // after this, and would find nothing to close.
+        transcripts.keys.forEach(client::closeThread)
+        transcripts.clear()
+        // After any save in flight, so a quick unpair can't be saved over.
+        scope.launch(storeIo) { store.clear() }
+        saved = null
+        _pairing.value = null
+        _pairingWith.value = null
+        _problem.value = null
+        client.forget()
+        returnedDrafts.clear()
+        val images = SingletonImageLoader.get(app)
+        images.memoryCache?.clear()
+        scope.launch(Dispatchers.IO) { images.diskCache?.clear() }
+    }
+
+    /** Try to connect again now (after a refusal too). */
+    fun retry() {
+        if (_connection.value is ConnectionState.Refused && saved != null) {
+            connectSaved()
+        } else {
+            client.retryNow()
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Threads
+
+    /** Follow a thread's transcript until [closeThread]. Main thread only. */
+    fun openThread(thread: String): TranscriptState {
+        val state = transcripts.getOrPut(thread) { TranscriptState(thread) }
+        if (state.viewers++ == 0) client.openThread(thread)
+        return state
+    }
+
+    fun closeThread(thread: String) {
+        val state = transcripts[thread] ?: return
+        if (--state.viewers == 0) {
+            transcripts.remove(thread)
+            client.closeThread(thread)
+        }
+    }
+
+    fun loadEarlier(thread: String) = client.loadEarlier(thread)
+
+    /** The models a new thread in `cwd` can use; its project's default is marked. */
+    suspend fun models(cwd: String?): List<ModelInfo> = client.models(cwd)
+
+    // -----------------------------------------------------------------------
+    // Messages and new threads: they belong to the Hub, not the screen that
+    // made them, because the core holds them while disconnected (and sends
+    // them once the Mac is back) whether or not that screen is still open.
+
+    /** Sent but not yet answered: waiting for the connection, or on the way. */
+    private val _pending = MutableStateFlow<List<PendingSend>>(emptyList())
+    val pending: StateFlow<List<PendingSend>> = _pending.asStateFlow()
+
+    /** Texts put back after a send failed, by [draftKey], for their screen to take. */
+    private val returnedDrafts = HashMap<String, ReturnedDraft>()
+    private val _draftReturned = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val draftReturned: SharedFlow<String> = _draftReturned.asSharedFlow()
+
+    /** Things to tell the user that belong to no screen in particular. */
+    private val _notices = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val notices: SharedFlow<String> = _notices.asSharedFlow()
+
+    /** Send a message (it waits for the connection if there's none). */
+    fun send(thread: String, text: String, images: List<String>, queue: Boolean) {
+        val pending = PendingSend(newOp(), thread = thread, project = null, text = text)
+        hold(pending, draftKey(thread)) { client.send(thread, text, images, queue, pending.op) }
+    }
+
+    /** Start a thread (it waits for the connection if there's none); completes with its id. */
+    fun newThread(options: NewThreadOptions): Deferred<String> {
+        val op = newOp()
+        val pending = PendingSend(op, thread = null, project = options.cwd, text = options.prompt)
+        return hold(pending, newThreadDraftKey(options.cwd)) { client.newThread(options.copy(op = op)) }
+    }
+
+    private fun <T> hold(pending: PendingSend, draft: String, call: suspend () -> T): Deferred<T> {
+        _pending.value += pending
+        return scope.async {
+            try {
+                call()
+            } catch (e: ClientException) {
+                // Not sent: the text goes back where it was written.
+                // It went out once and may have run: the screen says so.
+                val warning = (e as? ClientException.Unconfirmed)?.message
+                returnedDrafts[draft] = ReturnedDraft(pending.text, warning)
+                _draftReturned.tryEmit(draft)
+                if (e !is ClientException.Cancelled) _notices.tryEmit(e.message.orEmpty())
+                throw e
+            } finally {
+                _pending.value -= pending
+            }
+        }
+    }
+
+    /** Take back a message or new thread still waiting for the connection. */
+    fun cancel(pending: PendingSend) {
+        try {
+            client.cancelHeld(pending.op)
+        } catch (e: ClientException) {
+            _notices.tryEmit(e.message.orEmpty())
+        }
+    }
+
+    /** The text of a failed or cancelled send for this draft, once. */
+    fun takeDraft(key: String): ReturnedDraft? = returnedDrafts.remove(key)
+
+    suspend fun stop(thread: String) = client.stop(thread)
+
+    suspend fun answerPermission(thread: String, item: Long, allow: Boolean, remember: Boolean) =
+        client.answerPermission(thread, item, allow, remember)
+
+    suspend fun answerQuestion(thread: String, item: Long, answers: List<AnswerInfo>) =
+        client.answerQuestion(thread, item, answers)
+
+    suspend fun image(ref: String): ImageData = client.image(ref)
+
+    /** Shrink a picked photo to a sensible size and hand it to the Mac; returns its ref. */
+    suspend fun uploadPhoto(uri: Uri): String {
+        val bytes = withContext(Dispatchers.IO) { jpeg(uri) }
+        val name = withContext(Dispatchers.IO) { displayName(uri) }
+            ?.substringBeforeLast('.')?.let { "$it.jpg" } ?: "photo.jpg"
+        return client.upload(name, "image/jpeg", bytes)
+    }
+
+    /** The picked file's name, as the picker gives it. */
+    private fun displayName(uri: Uri): String? =
+        app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+        }
+
+    private fun jpeg(uri: Uri): ByteArray {
+        val source = ImageDecoder.createSource(app.contentResolver, uri)
+        val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            val size = info.size
+            val longest = maxOf(size.width, size.height)
+            if (longest > MAX_PHOTO_SIDE) {
+                val scale = MAX_PHOTO_SIDE.toFloat() / longest
+                decoder.setTargetSize((size.width * scale).toInt(), (size.height * scale).toInt())
+            }
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        }
+        return ByteArrayOutputStream().use { out ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+            bitmap.recycle()
+            out.toByteArray()
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Platform: what the core asks for. None of these call back into it directly.
+
+    override fun openSocket(conn: ULong, url: String) {
+        if (BuildConfig.TAILNET_CHECK && needsTailscale(url) && !tailnetActive()) {
+            main.post { client.onClosed(conn, app.getString(R.string.error_tailscale_off)) }
+            return
+        }
+        val request = Request.Builder().url(url).build()
+        val listener = SocketListener(conn)
+        val socket = http.newWebSocket(request, listener)
+        sockets[conn] = socket
+        // It may have failed before it was in the map: don't keep it there.
+        if (listener.done) sockets.remove(conn, socket)
+    }
+
+    override fun sendFrame(conn: ULong, frame: ByteArray) {
+        sockets[conn]?.send(frame.toByteString())
+    }
+
+    override fun closeSocket(conn: ULong) {
+        // Abandoned: no need for a closing handshake.
+        sockets.remove(conn)?.cancel()
+    }
+
+    override fun setTimer(timer: ULong, delayMs: ULong) {
+        main.removeCallbacksAndMessages(timerToken)
+        main.postAtTime({ client.onTimer(timer) }, timerToken, SystemClock.uptimeMillis() + delayMs.toLong())
+    }
+
+    override fun paired(host: String, deviceId: String, token: Secret, hostName: String) {
+        val pairing = Pairing(host, deviceId, token.reveal(), hostName)
+        // The code is spent: if saving fails, keep the pairing for this run
+        // rather than lose it (and never let it throw into the core).
+        scope.launch(storeIo) {
+            try {
+                store.save(pairing)
+            } catch (e: Exception) {
+                val why = e.localizedMessage ?: e.javaClass.simpleName
+                _problem.value = app.getString(R.string.error_pairing_not_saved, why)
+            }
+        }
+        main.post {
+            saved = pairing
+            _pairing.value = PairedMac(host, deviceId, hostName)
+            _pairingWith.value = null
+        }
+    }
+
+    override fun wake() {
+        wakes.trySend(Unit)
+    }
+
+    private inner class SocketListener(private val conn: ULong) : WebSocketListener() {
+        @Volatile
+        var done = false
+
+        override fun onOpen(webSocket: WebSocket, response: Response) = client.onOpen(conn)
+
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) = client.onBinary(conn, bytes.toByteArray())
+
+        override fun onMessage(webSocket: WebSocket, text: String) = client.onText(conn, text)
+
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            webSocket.close(1000, null)
+        }
+
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            done = true
+            sockets.remove(conn, webSocket)
+            client.onClosed(conn, reason.ifBlank { null })
+        }
+
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            done = true
+            sockets.remove(conn, webSocket)
+            client.onClosed(conn, describe(t))
+        }
+    }
+
+    private fun describe(t: Throwable): String = when (t) {
+        is UnknownHostException -> app.getString(R.string.error_unknown_host)
+        is ConnectException -> app.getString(R.string.error_not_answering)
+        is SocketTimeoutException -> app.getString(R.string.error_timed_out)
+        else -> t.message ?: t.javaClass.simpleName
+    }
+
+    private fun tailnetActive(): Boolean =
+        connectivity.getLinkProperties(connectivity.activeNetwork)?.let(::onTailnet) ?: false
+
+    private companion object {
+        const val FRAME_MS = 16L
+        const val PAUSE_AFTER_MS = 60_000L
+        const val MAX_PHOTO_SIDE = 2048
+
+        /**
+         * Whether a network has a Tailscale address (100.64.0.0/10 or
+         * fd7a:115c:a1e0::/48): any VPN won't do, the tailnet's names only
+         * resolve, and its Macs only answer, on Tailscale's.
+         */
+        fun onTailnet(link: LinkProperties): Boolean = link.linkAddresses.any { linkAddress ->
+            val bytes = linkAddress.address.address
+            when (bytes.size) {
+                4 -> bytes[0] == 100.toByte() && (bytes[1].toInt() and 0xC0) == 0x40
+                16 -> bytes[0] == 0xfd.toByte() && bytes[1] == 0x7a.toByte() && bytes[2] == 0x11.toByte() &&
+                    bytes[3] == 0x5c.toByte() && bytes[4] == 0xa1.toByte() && bytes[5] == 0xe0.toByte()
+                else -> false
+            }
+        }
+
+        /** Tailnet names and addresses are reachable only with Tailscale on. */
+        fun needsTailscale(url: String): Boolean {
+            val host = runCatching { URI(url).host }.getOrNull() ?: return false
+            if (host.endsWith(".ts.net")) return true
+            val parts = host.split('.').mapNotNull { it.toIntOrNull() }
+            // 100.64.0.0/10: Tailscale's addresses.
+            return parts.size == 4 && parts[0] == 100 && parts[1] in 64..127
+        }
+
+        fun deviceName(context: Context): String =
+            Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)
+                ?.takeIf { it.isNotBlank() }
+                ?: "${Build.MANUFACTURER} ${Build.MODEL}"
+    }
+}

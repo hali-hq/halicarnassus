@@ -1,0 +1,34 @@
+package com.halicarnassus.android
+
+import android.app.Application
+import coil3.ImageLoader
+import coil3.PlatformContext
+import coil3.SingletonImageLoader
+import coil3.disk.DiskCache
+import coil3.disk.directory
+import com.halicarnassus.android.data.HalImageFetcher
+import com.halicarnassus.android.data.Hub
+
+class HalApp : Application(), SingletonImageLoader.Factory {
+    lateinit var hub: Hub
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        hub = Hub(this)
+    }
+
+    override fun newImageLoader(context: PlatformContext): ImageLoader =
+        ImageLoader.Builder(context)
+            .components {
+                add(HalImageFetcher.Factory(hub))
+                add(HalImageFetcher.Key())
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(context.cacheDir.resolve("hal-images"))
+                    .maxSizeBytes(64L * 1024 * 1024)
+                    .build()
+            }
+            .build()
+}

@@ -1,0 +1,457 @@
+//! One open thread's transcript: the stretch of it the app holds, kept up
+//! with [`Event::Items`](hal_remote_proto::Event::Items) deltas, and what
+//! changed since the app last looked.
+
+use std::collections::BTreeSet;
+
+use hal_remote_proto as proto;
+
+use crate::views::{TranscriptPatch, item_view, to_i64};
+
+/// The most items held per thread: past it (and some slack), the oldest go
+/// (and can be read again by scrolling back).
+const MAX_HELD: usize = 2_000;
+/// How far past [`MAX_HELD`] before trimming. Trimming reshapes the app's
+/// list (a full resend), so it happens once per this many items, not on every
+/// delta of a long thread.
+const TRIM_SLACK: usize = 250;
+/// The most held once the user scrolled back: trimming the oldest would take
+/// away what they're reading, so it waits for this higher cap, and scrolling
+/// back stops there.
+const MAX_SCROLLED_BACK: usize = 4 * MAX_HELD;
+
+/// What applying a delta found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Applied {
+    Ok,
+    /// Items are missing between what's held and what came: open it again.
+    Resync,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Transcript {
+    /// Items before `items[0]` that the Mac still has.
+    earlier: u64,
+    /// Item `earlier + i` at `i`.
+    items: Vec<proto::Item>,
+    /// A transcript reply arrived since it was (re)opened.
+    loaded: bool,
+    loading_earlier: bool,
+    error: Option<String>,
+    /// The app must replace its whole list.
+    reset: bool,
+    /// Places (from 0) whose item changed or was added.
+    changed: BTreeSet<usize>,
+    /// Something else in the patch changed (length, loading, error).
+    touched: bool,
+    /// A delta didn't fit; deltas are ignored until a reopen replaces it all.
+    stale: bool,
+    /// The user scrolled back (earlier items were loaded) since it was last
+    /// (re)opened.
+    scrolled_back: bool,
+}
+
+/// A [`TranscriptPatch`] with its items not yet made into views.
+pub(crate) struct RawPatch {
+    thread: String,
+    reset: bool,
+    earlier: u64,
+    len: u64,
+    /// Items and their places.
+    items: Vec<(proto::Item, u64)>,
+    loaded: bool,
+    loading_earlier: bool,
+    error: Option<String>,
+}
+
+impl RawPatch {
+    pub(crate) fn thread(&self) -> &str {
+        &self.thread
+    }
+
+    /// Make the views (parsing markdown).
+    pub(crate) fn finish(self) -> TranscriptPatch {
+        TranscriptPatch {
+            thread: self.thread,
+            reset: self.reset,
+            earlier: to_i64(self.earlier),
+            len: to_i64(self.len),
+            items: self.items.iter().map(|(item, ix)| item_view(item, *ix)).collect(),
+            loaded: self.loaded,
+            loading_earlier: self.loading_earlier,
+            error: self.error,
+        }
+    }
+}
+
+impl Transcript {
+    /// A transcript waiting for its first reply.
+    pub(crate) fn new() -> Self {
+        Transcript { reset: true, ..Transcript::default() }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// The first item held, for asking what comes before it.
+    pub(crate) fn first_id(&self) -> Option<u64> {
+        self.items.first().map(|item| item.id)
+    }
+
+    pub(crate) fn can_load_earlier(&self) -> bool {
+        self.loaded
+            && self.earlier > 0
+            && !self.loading_earlier
+            && self.items.len() < MAX_SCROLLED_BACK
+    }
+
+    /// The end of the transcript, as an open (or reopen) returned it:
+    /// replaces everything held.
+    pub(crate) fn replace(&mut self, transcript: proto::Transcript) {
+        self.earlier = transcript.earlier;
+        self.items = transcript.items;
+        self.items.sort_by_key(|item| item.ix);
+        self.loaded = true;
+        self.loading_earlier = false;
+        self.error = None;
+        self.reset = true;
+        self.stale = false;
+        self.scrolled_back = false;
+        self.changed.clear();
+        self.trim();
+    }
+
+    /// Items from before the first one held.
+    pub(crate) fn prepend(&mut self, transcript: proto::Transcript) {
+        self.loading_earlier = false;
+        self.touched = true;
+        let mut items: Vec<_> =
+            transcript.items.into_iter().filter(|item| item.ix < self.earlier).collect();
+        if items.is_empty() {
+            // Nothing more: the Mac has nothing before what's held.
+            self.earlier = transcript.earlier.min(self.earlier);
+            return;
+        }
+        items.sort_by_key(|item| item.ix);
+        // They must run on, without a gap, into what's held.
+        let runs_on = items.windows(2).all(|w| w[0].ix + 1 == w[1].ix)
+            && items.last().is_some_and(|last| last.ix + 1 == self.earlier);
+        if !runs_on {
+            self.error = Some("The Mac sent earlier items with a gap".to_owned());
+            return;
+        }
+        self.earlier = items[0].ix;
+        self.scrolled_back = true;
+        items.append(&mut self.items);
+        self.items = items;
+        self.reset = true;
+        self.changed.clear();
+    }
+
+    pub(crate) fn set_loading_earlier(&mut self) {
+        self.loading_earlier = true;
+        self.touched = true;
+    }
+
+    /// Stop waiting for a first reply that won't come.
+    pub(crate) fn fail_if_unloaded(&mut self, error: &str) {
+        if !self.loaded {
+            self.fail(error.to_owned());
+        }
+    }
+
+    pub(crate) fn fail(&mut self, error: String) {
+        self.loading_earlier = false;
+        self.error = Some(error);
+        self.touched = true;
+    }
+
+    /// An [`Event::Items`](proto::Event::Items) delta: replace items by
+    /// place, add new ones at the end, drop any past `len`.
+    pub(crate) fn apply(&mut self, mut items: Vec<proto::Item>, len: u64) -> Applied {
+        if !self.loaded || self.stale {
+            // Before the reply that (re)opens it: that reply is newer.
+            return Applied::Ok;
+        }
+        items.sort_by_key(|item| item.ix);
+        for item in items {
+            let Some(place) = item.ix.checked_sub(self.earlier) else {
+                // Before the stretch held: the app reads it if it scrolls back.
+                continue;
+            };
+            let place = usize::try_from(place).unwrap_or(usize::MAX);
+            match self.items.get(place) {
+                Some(held) if held.id == item.id => {
+                    self.items[place] = item;
+                    self.changed.insert(place);
+                }
+                Some(_) => {
+                    // Something was inserted (or moved) here: reshape the list.
+                    if let Some(old) = self.items.iter().position(|held| held.id == item.id) {
+                        self.items.remove(old);
+                    }
+                    let place = place.min(self.items.len());
+                    self.items.insert(place, item);
+                    self.reset = true;
+                }
+                None if place == self.items.len() => {
+                    self.items.push(item);
+                    self.changed.insert(place);
+                }
+                None => return self.go_stale(),
+            }
+        }
+        let keep = usize::try_from(len.saturating_sub(self.earlier)).unwrap_or(usize::MAX);
+        if self.items.len() > keep {
+            self.items.truncate(keep);
+            self.touched = true;
+        } else if self.items.len() < keep {
+            return self.go_stale();
+        }
+        self.trim();
+        Applied::Ok
+    }
+
+    /// Ask for one reopen, and ignore deltas until it comes.
+    fn go_stale(&mut self) -> Applied {
+        self.stale = true;
+        Applied::Resync
+    }
+
+    /// Drop the oldest items down to the cap ([`MAX_HELD`], or
+    /// [`MAX_SCROLLED_BACK`] once the user scrolled back), once past it by
+    /// the slack.
+    fn trim(&mut self) {
+        let cap = if self.scrolled_back { MAX_SCROLLED_BACK } else { MAX_HELD };
+        if self.items.len() <= cap + TRIM_SLACK {
+            return;
+        }
+        let extra = self.items.len() - cap;
+        self.items.drain(..extra);
+        self.earlier += extra as u64;
+        self.reset = true;
+        self.changed.clear();
+    }
+
+    /// What changed since the last patch, if anything did.
+    pub(crate) fn take_patch(&mut self, thread: &str) -> Option<RawPatch> {
+        if !self.reset && !self.touched && self.changed.is_empty() {
+            return None;
+        }
+        let earlier = self.earlier;
+        let place = |i: usize| earlier + i as u64;
+        let items = if self.reset {
+            self.items.iter().enumerate().map(|(i, item)| (item.clone(), place(i))).collect()
+        } else {
+            self.changed
+                .iter()
+                .filter_map(|&i| Some((self.items.get(i)?.clone(), place(i))))
+                .collect()
+        };
+        let patch = RawPatch {
+            thread: thread.to_owned(),
+            reset: self.reset,
+            earlier,
+            len: place(self.items.len()),
+            items,
+            loaded: self.loaded,
+            loading_earlier: self.loading_earlier,
+            error: self.error.clone(),
+        };
+        self.reset = false;
+        self.touched = false;
+        self.changed.clear();
+        Some(patch)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::views::{ItemBody, ItemView};
+
+    pub(crate) fn notice(id: u64, ix: u64, text: &str) -> proto::Item {
+        proto::Item {
+            id,
+            ix,
+            at: None,
+            kind: proto::ItemKind::Notice { text: text.into(), error: false },
+        }
+    }
+
+    fn texts(t: &Transcript) -> Vec<String> {
+        t.items
+            .iter()
+            .map(|item| match &item.kind {
+                proto::ItemKind::Notice { text, .. } => text.clone(),
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    /// The app's list, kept the way [`TranscriptPatch`]'s docs say.
+    pub(crate) fn follow(list: &mut Vec<ItemView>, patch: TranscriptPatch) {
+        if patch.reset {
+            *list = patch.items;
+            return;
+        }
+        for item in patch.items {
+            let at = usize::try_from(item.ix - patch.earlier).unwrap();
+            if at < list.len() {
+                list[at] = item;
+            } else {
+                assert_eq!(at, list.len(), "new items come in order");
+                list.push(item);
+            }
+        }
+        list.truncate(usize::try_from(patch.len - patch.earlier).unwrap());
+    }
+
+    impl Transcript {
+        fn patch(&mut self) -> Option<TranscriptPatch> {
+            self.take_patch("t").map(RawPatch::finish)
+        }
+    }
+
+    fn opened(earlier: u64, items: Vec<proto::Item>) -> Transcript {
+        let mut t = Transcript::new();
+        t.replace(proto::Transcript { thread: "t".into(), items, earlier });
+        t
+    }
+
+    #[test]
+    fn deltas_replace_append_and_cut() {
+        let mut t = opened(10, vec![notice(1, 10, "a"), notice(2, 11, "b")]);
+        let mut list = Vec::new();
+        follow(&mut list, t.patch().unwrap());
+        assert_eq!(list.len(), 2);
+        assert!(t.patch().is_none(), "nothing changed since");
+
+        assert_eq!(t.apply(vec![notice(3, 12, "c"), notice(2, 11, "B")], 13), Applied::Ok);
+        let patch = t.patch().unwrap();
+        assert!(!patch.reset);
+        assert_eq!(patch.items.iter().map(|i| i.ix).collect::<Vec<_>>(), [11, 12]);
+        follow(&mut list, patch);
+        assert_eq!(texts(&t), ["a", "B", "c"]);
+        assert_eq!(list.iter().map(|i| i.id).collect::<Vec<_>>(), [1, 2, 3]);
+
+        // The thread was rewound to two items, then grew again.
+        assert_eq!(t.apply(vec![], 12), Applied::Ok);
+        assert_eq!(t.apply(vec![notice(4, 12, "d")], 13), Applied::Ok);
+        follow(&mut list, t.patch().unwrap());
+        assert_eq!(list.iter().map(|i| i.id).collect::<Vec<_>>(), [1, 2, 4]);
+    }
+
+    #[test]
+    fn a_gap_or_shortfall_asks_for_a_reopen_once() {
+        let mut t = opened(0, vec![notice(1, 0, "a")]);
+        assert_eq!(t.apply(vec![notice(3, 2, "c")], 3), Applied::Resync);
+        // Later deltas wait for the reopen rather than asking again.
+        assert_eq!(t.apply(vec![notice(4, 3, "d")], 4), Applied::Ok);
+        t.replace(proto::Transcript {
+            thread: "t".into(),
+            items: vec![notice(4, 3, "d")],
+            earlier: 3,
+        });
+        assert_eq!(t.apply(vec![notice(5, 4, "e")], 5), Applied::Ok);
+        assert_eq!(t.len(), 2);
+        let mut t = opened(0, vec![notice(1, 0, "a")]);
+        assert_eq!(t.apply(vec![], 2), Applied::Resync);
+    }
+
+    #[test]
+    fn an_insert_reshapes_the_list() {
+        let mut t = opened(0, vec![notice(1, 0, "a"), notice(2, 1, "b")]);
+        t.patch();
+        assert_eq!(t.apply(vec![notice(9, 1, "new"), notice(2, 2, "b")], 3), Applied::Ok);
+        let patch = t.patch().unwrap();
+        assert!(patch.reset);
+        let shape: Vec<_> = patch.items.iter().map(|i| (i.id, i.ix)).collect();
+        assert_eq!(shape, [(1, 0), (9, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn earlier_items_go_in_front() {
+        let mut t = opened(2, vec![notice(3, 2, "c")]);
+        t.patch();
+        assert!(t.can_load_earlier());
+        t.set_loading_earlier();
+        assert!(!t.can_load_earlier());
+        assert!(t.patch().unwrap().loading_earlier);
+        t.prepend(proto::Transcript {
+            thread: "t".into(),
+            items: vec![notice(1, 0, "a"), notice(2, 1, "b")],
+            earlier: 0,
+        });
+        let patch = t.patch().unwrap();
+        assert!(patch.reset && !patch.loading_earlier);
+        assert_eq!(patch.earlier, 0);
+        assert_eq!(texts(&t), ["a", "b", "c"]);
+        assert!(!t.can_load_earlier());
+    }
+
+    #[test]
+    fn earlier_items_with_a_gap_are_refused() {
+        let mut t = opened(5, vec![notice(6, 5, "f")]);
+        t.set_loading_earlier();
+        t.prepend(proto::Transcript {
+            thread: "t".into(),
+            items: vec![notice(1, 0, "a")],
+            earlier: 0,
+        });
+        let patch = t.patch().unwrap();
+        assert_eq!(patch.earlier, 5);
+        assert!(patch.error.is_some() && !patch.loading_earlier);
+    }
+
+    #[test]
+    fn only_the_newest_items_are_held_trimmed_in_batches() {
+        let over = (MAX_HELD + TRIM_SLACK) as u64;
+        let mut t = opened(0, (0..over).map(|i| notice(i, i, "x")).collect());
+        assert_eq!(t.len(), MAX_HELD + TRIM_SLACK, "within the slack: kept");
+        t.patch();
+        // One more trims back to the cap, in one reshape...
+        assert_eq!(t.apply(vec![notice(over, over, "y")], over + 1), Applied::Ok);
+        let patch = t.patch().unwrap();
+        assert!(patch.reset);
+        assert_eq!(patch.items.len(), MAX_HELD);
+        assert_eq!(patch.earlier, i64::try_from(over + 1).unwrap() - MAX_HELD as i64);
+        // ...and the next delta is a small patch again.
+        assert_eq!(t.apply(vec![notice(over + 1, over + 1, "z")], over + 2), Applied::Ok);
+        let patch = t.patch().unwrap();
+        assert!(!patch.reset && patch.items.len() == 1);
+    }
+
+    #[test]
+    fn what_the_user_scrolled_back_to_isnt_trimmed_away() {
+        let held = MAX_HELD as u64;
+        let first = 10_000;
+        let mut t = opened(first, (first..first + held).map(|i| notice(i, i, "x")).collect());
+        t.set_loading_earlier();
+        let older = (first - 100..first).map(|i| notice(i, i, "old")).collect();
+        t.prepend(proto::Transcript { thread: "t".into(), items: older, earlier: first - 100 });
+        t.patch();
+        // A long stream after scrolling back: small patches, the old items stay.
+        for ix in (first + held..).take(TRIM_SLACK * 2) {
+            assert_eq!(t.apply(vec![notice(ix, ix, "new")], ix + 1), Applied::Ok);
+            assert!(!t.patch().unwrap().reset);
+        }
+        assert_eq!(t.first_id(), Some(first - 100));
+        // Scrolling back stops at the higher cap.
+        let mut far = opened(0, vec![]);
+        far.items = (0..MAX_SCROLLED_BACK as u64).map(|i| notice(i, i, "x")).collect();
+        far.earlier = 5;
+        assert!(!far.can_load_earlier());
+    }
+
+    #[test]
+    fn deltas_before_the_first_reply_are_dropped() {
+        let mut t = Transcript::new();
+        assert_eq!(t.apply(vec![notice(1, 0, "a")], 1), Applied::Ok);
+        let patch = t.patch().unwrap();
+        assert!(patch.reset && !patch.loaded && patch.items.is_empty());
+        let patch = opened(0, vec![notice(1, 0, "x")]).patch().unwrap();
+        assert!(matches!(patch.items[0].body, ItemBody::Notice { .. }));
+    }
+}

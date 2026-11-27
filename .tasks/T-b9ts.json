@@ -8,6 +8,18 @@
       "by": "Paulius Imbrasas",
       "text": "Decided (coordinator, 2026-11-27): the core is **sans-IO**. Each app does its own networking with the platform's WebSocket client (OkHttp on Android, URLSessionWebSocketTask on iOS) and feeds frames to the core; the core builds request frames, applies replies and events to its state, decides reconnect backoff and what to resend after a reconnect, and hands snapshots to the UI. Why: no TLS verifier setup on Android (rustls-platform-verifier needs JNI init), native proxy/VPN, background and doze behaviour, a smaller library, and a core that tests without sockets.",
       "thread": "Android app for Hali via Tailscale"
+    },
+    {
+      "at": 1795805619,
+      "by": "Paulius Imbrasas",
+      "text": "Core is ready for review on branch mobile-android (not done: the coordinator merges). mobile/core is its own workspace on hal-remote-proto v2 (Noise NNpsk0 with commit-then-reveal). It's sans-IO: a Session state machine returns effects, and HalClient (UniFFI 0.33 proc-macros) dispatches them to a Kotlin/Swift Platform callback in order and outside the lock. take_changes() gives conflated changes, with markdown parsed after unlocking. Request/reply calls are async. Covered: binary frames sealed by the channel, a refusal before the handshake backs off and keeps credentials, a sealed no stops, a spent pairing code is never retried, the pairing code is exposed as ConnectionState::Pairing, op ids per NewThread/Send are resent across reconnects, transcripts take deltas (gap means one reopen; capped at 2,000 items, trimmed in batches), markdown is a pulldown-cmark tree (nesting capped at 32, http(s) links only), and the Unknown variants are mapped. 33 tests, including a scripted Mac running the real host handshake; clippy is clean with the review lint set. Also mobile/core/fake-host for driving apps. The .so is 1.94 MB arm64 and 1.92 MB x86_64. Swift bindings aren't generated yet (T-rbdz); the crate would need a staticlib crate-type for iOS.",
+      "thread": "Mobile core + Android app (T-b9ts, T-gvqx)"
+    },
+    {
+      "at": 1795814739,
+      "by": "Paulius Imbrasas",
+      "text": "Landed on main (squash of mobile-android). `mobile/core` is its own Cargo workspace: a sans-IO Rust core over `crates/remote-proto` v2 (Noise handshake, commit-then-reveal pairing code, two-sided confirmation, the spent-code rule, unauthenticated refusals that only back off). A `Session` state machine handles reconnect backoff, resync, transcripts with batched trimming, held ops (sent and never-sent tracked, a 9-minute limit, a cap of 20, cancel), and markdown parsed with pulldown-cmark (depth-capped, http(s) links only). `HalClient` has UniFFI 0.33 bindings, with secrets as opaque `Secret` objects. `fake-host` is a dev host. 42 tests; reviewed four times. Swift bindings for iOS (T-rbdz) not generated yet.",
+      "thread": "Android app for Hali via Tailscale"
     }
   ],
   "created": 1795800919,
@@ -19,7 +31,7 @@
   ],
   "priority": 2,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Mobile core: shared Rust client for the remote API, with Kotlin and Swift bindings (mobile/core)",
-  "updated": 1795801187
+  "updated": 1795814739
 }

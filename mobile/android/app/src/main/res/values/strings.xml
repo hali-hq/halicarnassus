@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Halicarnassus</string>
+
+    <!-- Connection -->
+    <string name="error_tailscale_off">Tailscale is off: turn it on to reach your Mac</string>
+    <string name="error_unknown_host">Can\'t find your Mac: is Tailscale on?</string>
+    <string name="error_not_answering">Your Mac isn\'t answering: is it awake, with remote access on?</string>
+    <string name="error_timed_out">Your Mac took too long to answer</string>
+    <string name="status_connected">Connected</string>
+    <string name="status_connecting">Connecting…</string>
+    <string name="status_pairing">Waiting for the Mac</string>
+    <string name="status_waiting">Offline, retrying</string>
+    <string name="status_paused">Paused</string>
+    <string name="status_refused">Not allowed</string>
+    <string name="status_not_paired">Not paired</string>
+    <string name="banner_cant_reach">Can\'t reach %1$s</string>
+    <string name="error_pairing_not_saved">Paired, but this phone couldn\'t save it (%1$s): you\'ll need to pair again after the app restarts.</string>
+    <string name="key_problem_title">Couldn\'t read this phone\'s key</string>
+    <string name="key_problem_forget_title">Pair again?</string>
+    <string name="key_problem_forget_body">This phone forgets the Mac it was paired with. Scan a new code from the Mac to use it again.</string>
+    <string name="key_problem_body">The pairing is still here, but Android\'s key store didn\'t answer (%1$s).</string>
+
+    <!-- Actions -->
+    <string name="action_retry">Retry</string>
+    <string name="action_pair_again">Pair again</string>
+    <string name="action_open_tailscale">Open Tailscale</string>
+    <string name="action_back">Back</string>
+    <string name="action_close">Close</string>
+    <string name="action_more">More options</string>
+    <string name="action_unpair">Unpair</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_new_thread">New thread</string>
+    <string name="action_start">Start</string>
+    <string name="action_send">Send</string>
+    <string name="action_stop">Stop</string>
+    <string name="action_attach_photos">Add photos</string>
+    <string name="action_paste">Paste</string>
+    <string name="action_expand">Show details</string>
+    <string name="action_collapse">Hide details</string>
+    <string name="action_scroll_to_end">Jump to the latest</string>
+
+    <!-- Content descriptions -->
+    <string name="cd_needs_input">Needs your input</string>
+    <string name="cd_image">Image</string>
+    <string name="cd_remove_photo">Remove photo</string>
+    <string name="cd_tool_failed">Failed</string>
+
+    <!-- Pairing -->
+    <string name="pair_title">Pair with your Mac</string>
+    <string name="pair_body">On your Mac, open Settings → Mobile, turn on Let phones connect, click Pair a phone and scan the code here. This phone needs Tailscale on, in the same tailnet as the Mac.</string>
+    <string name="pair_scan">Scan QR code</string>
+    <string name="pair_scan_failed">That QR code isn\'t a Halicarnassus pairing code</string>
+    <string name="pair_paste_label">Or paste the pairing code</string>
+    <string name="pair_not_a_link">Not a pairing code from your Mac</string>
+    <string name="pair_confirm_title">Compare the codes</string>
+    <string name="pair_confirm_body">Check that your Mac shows the same code, then tap Codes match here and Allow on the Mac.</string>
+    <string name="pair_confirm_waiting">Now click Allow on your Mac.</string>
+    <string name="pair_codes_match">Codes match</string>
+    <string name="pair_codes_differ">They don\'t match</string>
+    <string name="pair_action">Pair</string>
+    <string name="pair_pairing">Pairing with %1$s…</string>
+    <string name="pair_refused">%1$s didn\'t pair</string>
+    <string name="pair_new_code">Show a new code on your Mac (Settings → Mobile → Pair a phone) and scan it here.</string>
+    <string name="pair_scan_new">Scan a new code</string>
+
+    <!-- Projects and threads -->
+    <string name="projects_empty">No projects on your Mac yet</string>
+    <plurals name="project_running">
+        <item quantity="one">%1$s · %2$d running</item>
+        <item quantity="other">%1$s · %2$d running</item>
+    </plurals>
+    <plurals name="thread_count">
+        <item quantity="one">%d thread</item>
+        <item quantity="other">%d threads</item>
+    </plurals>
+    <plurals name="need_input_badge">
+        <item quantity="one">%d waiting</item>
+        <item quantity="other">%d waiting</item>
+    </plurals>
+    <string name="unpair_title">Unpair this phone?</string>
+    <string name="unpair_body">It forgets %1$s. To use it again, scan a new pairing code. You can also remove this phone on the Mac, in Settings → Mobile.</string>
+    <string name="threads_empty">No threads here yet</string>
+    <string name="threads_empty_body">Start one with New thread.</string>
+    <string name="untitled_thread">New thread</string>
+    <string name="thread_running">Working</string>
+    <string name="thread_idle">Idle</string>
+    <string name="thread_needs_input">Needs your input</string>
+
+    <!-- A thread -->
+    <string name="thread_cant_open">Couldn\'t open this thread</string>
+    <string name="thread_empty">No messages yet</string>
+    <string name="thread_working">Working…</string>
+    <string name="thinking">Thinking</string>
+    <string name="thinking_now">Thinking…</string>
+    <string name="tool_input">Input</string>
+    <string name="tool_output">Output</string>
+    <string name="tool_error">Error</string>
+    <string name="tool_truncated">Cut short: the rest is on the Mac</string>
+    <string name="permission_ask">Allow %1$s?</string>
+    <string name="permission_ask_why">Allow %1$s? %2$s</string>
+    <string name="permission_allow">Allow</string>
+    <string name="permission_always">Always allow</string>
+    <string name="permission_deny">Deny</string>
+    <string name="permission_denied">Denied</string>
+    <string name="question_other">Something else</string>
+    <string name="question_other_hint">Your answer</string>
+    <string name="question_submit">Answer</string>
+    <string name="turn_done">Done</string>
+    <string name="turn_stopped">Stopped</string>
+    <string name="turn_failed">Ended: %1$s</string>
+    <string name="composer_message">Message</string>
+    <string name="composer_steer">Steer the agent</string>
+    <string name="composer_queue">Queue for after this turn</string>
+    <string name="pending_waiting">Waiting to send · kept while the app is open</string>
+    <string name="pending_heading">Waiting to send</string>
+    <string name="pending_new_thread">New thread: %1$s</string>
+    <string name="pending_in_thread">%1$s: %2$s</string>
+    <string name="new_thread_pending">Will start when connected</string>
+
+    <!-- New thread -->
+    <string name="new_thread_title">New thread</string>
+    <string name="new_thread_project">Project</string>
+    <string name="new_thread_prompt">What should it do?</string>
+    <string name="new_thread_worktree">Work in a new worktree</string>
+    <string name="new_thread_worktree_body">On a branch of its own, apart from the project\'s checkout</string>
+    <string name="new_thread_branch">Branch</string>
+    <string name="new_thread_loading_models">Getting models…</string>
+    <string name="new_thread_models_failed">Couldn\'t get the models: %1$s</string>
+    <string name="new_thread_model">Model</string>
+    <string name="new_thread_effort">Effort</string>
+    <string name="new_thread_mode">Permissions</string>
+    <string name="option_default">Default</string>
+    <string name="mode_default_body">What new threads get on the Mac</string>
+    <string name="mode_auto">Auto</string>
+    <string name="mode_auto_body">Routine actions run; risky ones are blocked</string>
+    <string name="mode_ask">Ask</string>
+    <string name="mode_ask_body">Asks before anything that isn\'t read-only</string>
+    <string name="mode_accept_edits">Accept edits</string>
+    <string name="mode_accept_edits_body">File edits run; other actions ask</string>
+    <string name="mode_plan">Plan</string>
+    <string name="mode_plan_body">Plans without changing anything</string>
+    <string name="mode_full_access">Full access</string>
+    <string name="mode_full_access_body">Never asks</string>
+</resources>
