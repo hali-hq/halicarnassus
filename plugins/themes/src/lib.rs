@@ -108,11 +108,12 @@ impl Slot {
 }
 
 /// The app icons (the host's `app-icon` names) and what the picker calls them.
-const APP_ICONS: [(&str, &str); 4] = [
+const APP_ICONS: [(&str, &str); 5] = [
     ("original", "Original"),
     ("pale-blue", "Pale blue"),
     ("blueprint", "Blueprint"),
     ("golden-hour", "Golden hour"),
+    ("midday", "Midday"),
 ];
 
 // The former segmented controls stored indexes. These stops also keep the
@@ -701,7 +702,7 @@ impl Plugin for Themes {
             .setting(
                 "app-icon",
                 "App icon",
-                "icon dock logo blueprint blue original golden hour sunset sky mountain rock",
+                "icon dock logo blueprint blue original golden hour sunset midday daylight clouds cumulus sky mountain rock",
             )
             .command("settings", "Appearance…", None);
         for theme in THEMES {

@@ -12,8 +12,13 @@ use gpui::{AssetSource, Image, ImageFormat, SharedString, Svg, prelude::*, svg};
 pub const APP_ICON: &str = "halicarnassus";
 
 impl AppIcon {
-    pub const ALL: [AppIcon; 4] =
-        [AppIcon::Original, AppIcon::PaleBlue, AppIcon::Blueprint, AppIcon::GoldenHour];
+    pub const ALL: [AppIcon; 5] = [
+        AppIcon::Original,
+        AppIcon::PaleBlue,
+        AppIcon::Blueprint,
+        AppIcon::GoldenHour,
+        AppIcon::Midday,
+    ];
 
     /// Its name in the contract (`app-icon`) and in icon names.
     pub fn name(self) -> &'static str {
@@ -22,6 +27,7 @@ impl AppIcon {
             AppIcon::PaleBlue => "pale-blue",
             AppIcon::Blueprint => "blueprint",
             AppIcon::GoldenHour => "golden-hour",
+            AppIcon::Midday => "midday",
         }
     }
 
@@ -36,6 +42,7 @@ impl AppIcon {
             AppIcon::PaleBlue => include_bytes!("../../assets/icon-pale-blue.png"),
             AppIcon::Blueprint => include_bytes!("../../assets/icon-blueprint.png"),
             AppIcon::GoldenHour => include_bytes!("../../assets/icon-golden-hour.png"),
+            AppIcon::Midday => include_bytes!("../../assets/icon-midday.png"),
         }
     }
 

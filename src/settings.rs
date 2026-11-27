@@ -144,6 +144,8 @@ pub enum AppIcon {
     Blueprint,
     /// Perched on a craggy limestone promontory under a golden-hour sky.
     GoldenHour,
+    /// Bright Mediterranean midday sun with billowing 3D cumulus clouds.
+    Midday,
 }
 
 /// Which releases a release build follows.
