@@ -406,18 +406,6 @@ mod tests {
     }
 
     #[test]
-    fn a_plugin_asks_for_web_markdown_with_its_first_line() {
-        let web = Document::for_plugin("<!-- hal:web -->\n<b>bold</b>", false, None);
-        let [Block::Paragraph(p)] = &web.blocks[..] else { panic!("expected a paragraph") };
-        assert_eq!(p.text, "bold");
-        let plain = Document::for_plugin("<b>bold</b>", false, None);
-        let [Block::Paragraph(p)] = &plain.blocks[..] else { panic!("expected a paragraph") };
-        assert_eq!(p.text, "<b>bold</b>");
-        assert_eq!(super::super::web_source("<!-- hal:web -->\r\nx"), Some("x"));
-        assert_eq!(super::super::web_source("x <!-- hal:web -->"), None);
-    }
-
-    #[test]
     fn plain_markdown_keeps_tags_and_web_pictures_as_text() {
         let source = format!("Vec<String> <img alt=P1 src=\"{BADGE}\"> ![shot](https://x.y/a.png)");
         let doc = Document::parse(&source, false);

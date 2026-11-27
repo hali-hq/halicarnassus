@@ -197,18 +197,15 @@ fn targets(trees: &[Rc<Tree>], with_text: bool) -> Vec<Target> {
     out
 }
 
-/// A markdown node's text as written, without a web-markdown line.
-fn shown(md: &str) -> String {
-    crate::ui::markdown::web_source(md).unwrap_or(md).to_owned()
-}
-
 /// In document order (trees list children by index; the root is last).
 fn walk(nodes: &[t::Node], ix: usize, with_text: bool, out: &mut Vec<Target>) {
     let Some(node) = nodes.get(ix) else { return };
     match &node.kind {
         t::NodeKind::TextInput(spec) => out.push(Target::Input { id: spec.id.clone() }),
         t::NodeKind::Text(spec) if with_text => out.push(Target::Text(spec.content.clone())),
-        t::NodeKind::Markdown(md) if with_text => out.push(Target::Text(shown(md))),
+        t::NodeKind::Markdown(md) | t::NodeKind::WebMarkdown(md) if with_text => {
+            out.push(Target::Text(md.clone()));
+        }
         t::NodeKind::FileView(spec) => out.push(Target::FileView(spec.file)),
         _ => {}
     }
@@ -253,7 +250,7 @@ fn collect_text(nodes: &[t::Node], ix: usize, texts: &mut Vec<String>, icon: &mu
     let Some(node) = nodes.get(ix) else { return };
     match &node.kind {
         t::NodeKind::Text(spec) => texts.push(spec.content.clone()),
-        t::NodeKind::Markdown(md) => texts.push(shown(md)),
+        t::NodeKind::Markdown(md) | t::NodeKind::WebMarkdown(md) => texts.push(md.clone()),
         t::NodeKind::Icon(name) if icon.is_none() => *icon = Some(name.clone()),
         _ => {}
     }

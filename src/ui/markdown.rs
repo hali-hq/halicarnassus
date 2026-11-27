@@ -775,31 +775,12 @@ impl Document {
         parse_document(text, routed_links, base.as_ref(), false)
     }
 
-    /// A plugin's markdown: web markdown (`for_web`) if it starts with the
-    /// WIT's marker line, else `for_file` with `path`.
-    pub fn for_plugin(source: &str, routed_links: bool, path: Option<&str>) -> Self {
-        match web_source(source) {
-            Some(web) => Self::for_web(web, routed_links),
-            None => Self::for_file(source, routed_links, path),
-        }
-    }
-
     /// Markdown written for the web (a GitHub comment): its HTML is drawn,
     /// and `http(s)` pictures are downloaded (see `remote_image`). Agent
     /// text isn't: there `Vec<T>` is text, not a tag.
     pub fn for_web(text: &str, routed_links: bool) -> Self {
         parse_document(text, routed_links, None, true)
     }
-}
-
-/// The line that starts a plugin's web markdown (the SDK's `WEB_MARKDOWN`,
-/// documented on the WIT's `node-kind::markdown`).
-const WEB_MARKDOWN: &str = "<!-- hal:web -->";
-
-/// `source` without its web-markdown line, if it starts with one.
-pub fn web_source(source: &str) -> Option<&str> {
-    let rest = source.strip_prefix(WEB_MARKDOWN)?;
-    Some(rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n')).unwrap_or(rest))
 }
 
 /// Destinations supplied by the containing view for interactive links.

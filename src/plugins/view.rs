@@ -279,11 +279,15 @@ impl Tree {
                     t::NodeKind::Text(spec) => Content::Text(spec.content.clone().into()),
                     t::NodeKind::Markdown(source) => {
                         let routed = handler_of(node, t::EventKind::Link).is_some();
-                        Content::Markdown(markdown::Document::for_plugin(
+                        Content::Markdown(markdown::Document::for_file(
                             source,
                             routed,
                             reference.strip_prefix("file:"),
                         ))
+                    }
+                    t::NodeKind::WebMarkdown(source) => {
+                        let routed = handler_of(node, t::EventKind::Link).is_some();
+                        Content::Markdown(markdown::Document::for_web(source, routed))
                     }
                     _ => Content::Nothing,
                 },
@@ -964,7 +968,8 @@ impl PluginView {
                 let selectable = spec.selectable || !inherited.pressable;
                 el = if selectable { el.child(sel.text(text)) } else { el.child(text) };
             }
-            t::NodeKind::Markdown(source) => {
+            t::NodeKind::Markdown(source) | t::NodeKind::WebMarkdown(source) => {
+                let web = matches!(node.kind, t::NodeKind::WebMarkdown(_));
                 let on_link = handler_of(node, t::EventKind::Link).map(|h| {
                     let at = NodeAt { tree: tree.clone(), ix };
                     let view = cx.entity().downgrade();
@@ -986,7 +991,11 @@ impl PluginView {
                 let doc = match &tree.prepared[ix].content {
                     Content::Markdown(doc) => doc,
                     _ => {
-                        parsed = markdown::Document::for_plugin(source, on_link.is_some(), None);
+                        parsed = if web {
+                            markdown::Document::for_web(source, on_link.is_some())
+                        } else {
+                            markdown::Document::parse(source, on_link.is_some())
+                        };
                         &parsed
                     }
                 };

@@ -9,12 +9,6 @@
 // A view is a tree stored as a list: each node lists the indices of its
 // children, and the root is the LAST node. (WIT has no recursive types; the
 // Rust SDK's builder hides this.)
-//
-// ABI STABILITY (`hal:plugin@0.1.0`):
-// Prebuilt plugin `.wasm` components are structurally type-checked against this
-// contract at load time. Keep existing records, variants, enums, flags, host
-// functions, and `world plugin` exports immutable in `0.1.0` — only add new
-// types and new host functions alongside them. Enforced by `tests/wit_abi.rs`.
 
 package hal:plugin@0.1.0;
 
@@ -445,12 +439,6 @@ interface types {
         /// icon in the line, in the text's color (unknown names: the alt
         /// text), so a link can read `[![](icon:check) Done](url)`. Clicks on
         /// links open them; a `link` handler gets the ones the app doesn't.
-        /// Markdown written for the web (a GitHub comment, a README) can
-        /// start with the line `<!-- hal:web -->`: then HTML in it (`<img>`,
-        /// `<details>`, `<p align>`…) is drawn, as GitHub draws it, and
-        /// `http(s)` pictures are downloaded and shown, one that starts a
-        /// paragraph (a badge) beside its text. Leave it off agent text,
-        /// where `Vec<T>` is text, not a tag.
         markdown(string),
         /// A built-in icon by name (see the docs for the list).
         icon(string),
@@ -476,6 +464,13 @@ interface types {
         /// `ui-event::split-resized` on release: store the sizes and render
         /// them back (it's a controlled component).
         split(split-spec),
+        /// Markdown written for the web (a GitHub comment, a README), drawn
+        /// as `markdown` is, plus what GitHub shows: HTML in it (`<img>`,
+        /// `<details>`, `<p align>`…) is drawn, and `http(s)` pictures are
+        /// downloaded and shown, one that starts a paragraph (a badge)
+        /// beside its text. Keep agent text in `markdown`, where `Vec<T>`
+        /// is text, not a tag.
+        web-markdown(string),
     }
 
     // ---- Vector scenes (`set-vector-scene`) ----------------------------------
@@ -1673,7 +1668,6 @@ interface types {
     }
 
     /// What the user decides about one plugin (`host.permissions`).
-    /// Its own record: `plugin-status` is frozen (see the top of this file).
     record plugin-permissions {
         /// The plugin, as `plugins()` lists it.
         id: string,

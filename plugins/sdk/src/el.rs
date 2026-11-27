@@ -320,12 +320,8 @@ pub fn markdown(source: impl Into<String>) -> El {
 /// [`markdown`], with its HTML drawn and `http(s)` pictures downloaded and
 /// shown. Keep agent text in [`markdown`], where `Vec<T>` stays text.
 pub fn web_markdown(source: impl Into<String>) -> El {
-    El::new(NodeKind::Markdown(format!("{WEB_MARKDOWN}\n{}", source.into())))
+    El::new(NodeKind::WebMarkdown(source.into()))
 }
-
-/// The first line that makes a `markdown` node's text web markdown (see
-/// [`web_markdown`] and the WIT's `node-kind::markdown`).
-pub const WEB_MARKDOWN: &str = "<!-- hal:web -->";
 
 /// A built-in icon (see the module docs). Size it with `size(..)`, color it
 /// with `text_color(..)`; defaults to 16px in the current text color.

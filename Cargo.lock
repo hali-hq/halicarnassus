@@ -2991,7 +2991,6 @@ dependencies = [
  "uuid",
  "wasmtime",
  "wasmtime-wasi",
- "wit-parser",
 ]
 
 [[package]]

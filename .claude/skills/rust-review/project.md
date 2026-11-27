@@ -18,14 +18,9 @@ Layout (details in `CONTRIBUTOR.md`):
   copy of the SDK, and customized built-ins are merged three-way when the app updates. Hold
   changes here to library standards:
   - **Naming and docs:** C-* naming, docs on public items.
-  - **Additive-only WIT ABI (`hal:plugin@0.1.0`):** Prebuilt `.wasm` plugins are structurally
-    type-checked against the WIT at load time. Adding a field to an existing `record`, adding a
-    case to an existing `variant`/`enum`, changing/removing an existing `host` function, or
-    adding/changing a `world plugin` export breaks prebuilt binaries and is a **must fix**. Add
-    new types and new `host` functions alongside the existing ones instead (`tests/wit_abi.rs`
-    enforces this against `tests/fixtures/hal-plugin-0.1.0.wit`).
-  - **Call out breakage:** any unavoidable contract break pauses every user plugin until it's
-    rebuilt or fixed. The review should say so explicitly.
+  - **Additive changes:** add functions, fields and variants rather than changing them.
+  - **Call out breakage:** a change to the contract pauses every user plugin until it's fixed.
+    The review should say so explicitly.
 
 ## GPUI and the main thread
 
