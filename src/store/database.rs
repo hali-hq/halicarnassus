@@ -1,6 +1,14 @@
 //! Conversation metadata and ordered transcript items share one transaction.
 //! A schema version of zero is importable only when the database is empty.
-use std::{fs, io::ErrorKind, path::Path, sync::OnceLock};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::Path,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use futures::executor::block_on;
@@ -10,6 +18,16 @@ use turso::{Builder, Connection, Database};
 use super::{Index, ThreadSnapshot, ThreadWrite};
 
 static DATABASE: OnceLock<Database> = OnceLock::new();
+static TURNS_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic counter bumped whenever committed thread/turn usage data changes.
+pub fn turns_revision() -> u64 {
+    TURNS_REVISION.load(Ordering::Acquire)
+}
+
+fn bump_turns_revision() {
+    TURNS_REVISION.fetch_add(1, Ordering::Release);
+}
 pub const NAME: &str = "conversations.sqlite";
 const HANDBACK: &str = "[Subagent hand-back]";
 
@@ -799,6 +817,9 @@ pub(super) async fn backfill_pricing_in(db: &Database, fingerprint: &str) -> Res
     )
     .await?;
     tx.commit().await?;
+    if !ids.is_empty() {
+        bump_turns_revision();
+    }
     Ok(ids.len())
 }
 
@@ -824,6 +845,9 @@ pub(super) async fn commit(
         .await?;
     }
     tx.commit().await?;
+    if !writes.is_empty() || !deleted.is_empty() || index.is_some() {
+        bump_turns_revision();
+    }
     Ok(())
 }
 

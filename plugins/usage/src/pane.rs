@@ -25,10 +25,12 @@ use hal_sdk::{
 use crate::{
     KIND, LAYOUTS, PANE_TITLE, UsagePlugin, display_cost, display_signed_cost, key_label,
     model::{self, Axis, Bar, BarId, MarkerKind, Scale, Tokens, Usage},
+    overview::OverviewState,
     sub_tokens,
 };
 
 const LAUNCHER: &str = "new";
+const OVERVIEW: &str = "overview";
 const FOLLOW: &str = "follow";
 
 /// Row heights (px).
@@ -63,9 +65,11 @@ const PART_NAMES: [&str; 5] = ["cache read", "cache written", "uncached input", 
 /// What a pane shows, as its reference's id says.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Source {
-    /// `new`: the launcher, which follows once drawn.
+    /// `new`: the launcher, which opens the cross-thread overview once drawn.
     #[default]
     Launcher,
+    /// `overview`: cross-thread cost, tokens and charts across all threads.
+    Overview,
     /// `follow`: the thread you're in, as it changes.
     Follow,
     /// `<thread id>`.
@@ -76,6 +80,7 @@ impl Source {
     pub fn parse(id: &str) -> Source {
         match id {
             "" | LAUNCHER => Source::Launcher,
+            OVERVIEW => Source::Overview,
             FOLLOW => Source::Follow,
             thread => Source::Thread(thread.to_owned()),
         }
@@ -84,6 +89,7 @@ impl Source {
     pub fn id(&self) -> String {
         match self {
             Source::Launcher => LAUNCHER.to_owned(),
+            Source::Overview => OVERVIEW.to_owned(),
             Source::Follow => FOLLOW.to_owned(),
             Source::Thread(thread) => thread.clone(),
         }
@@ -101,7 +107,8 @@ impl Source {
     pub fn thread(&self) -> Option<String> {
         match self {
             Source::Thread(thread) => Some(thread.clone()),
-            Source::Follow | Source::Launcher => followed(),
+            Source::Follow => followed(),
+            Source::Overview | Source::Launcher => None,
         }
     }
 }
@@ -118,8 +125,8 @@ pub fn followed() -> Option<String> {
 pub struct PaneView {
     /// What it was drawn for last (its reference).
     reference: String,
-    source: Source,
-    /// The launcher asked to follow (once per view).
+    pub(crate) source: Source,
+    /// The launcher asked to open the overview (once per view).
     launched: bool,
     /// The thread drawn last: another one starts over.
     thread: Option<String>,
@@ -128,6 +135,8 @@ pub struct PaneView {
     /// The header's menu is open, and the row its highlight is on.
     pub menu: bool,
     menu_at: usize,
+    /// State for the cross-thread overview (`Source::Overview`).
+    pub(crate) overview: OverviewState,
     /// The marker picked with the marker keys (an index into the usage's
     /// markers); picking a bar drops it.
     marker: Option<usize>,
@@ -161,7 +170,7 @@ pub fn scene_name(key: &str) -> String {
 }
 
 /// A row of the thread menu.
-struct MenuEntry {
+pub(crate) struct MenuEntry {
     label: String,
     hint: String,
     to: Source,
@@ -255,15 +264,16 @@ impl PaneView {
 }
 
 /// The key labels the pane shows, read before it borrows its state.
-struct Labels {
-    expand: String,
-    goto: String,
-    units: String,
-    fit: String,
-    follow: String,
-    this_thread: String,
-    menu: String,
-    hints: String,
+pub(crate) struct Labels {
+    pub(crate) expand: String,
+    pub(crate) goto: String,
+    pub(crate) units: String,
+    pub(crate) fit: String,
+    pub(crate) follow: String,
+    pub(crate) this_thread: String,
+    pub(crate) overview: String,
+    pub(crate) menu: String,
+    pub(crate) hints: String,
 }
 
 impl UsagePlugin {
@@ -282,6 +292,9 @@ impl UsagePlugin {
                 if pane.chart.take().is_some() {
                     host::clear_vector_scene(&scene_name(&key));
                 }
+                if pane.source == Source::Overview {
+                    pane.overview.clear_scenes();
+                }
                 pane.reference = reference.clone();
                 pane.launched = false;
                 pane.menu = false;
@@ -290,17 +303,17 @@ impl UsagePlugin {
             let mut source = Source::of(view);
             let mut focus = false;
             if source == Source::Launcher {
-                // The launcher becomes a pane following the thread you're in.
+                // The launcher becomes the cross-thread overview.
                 if !pane.launched {
                     pane.launched = true;
                     host::call_plugin(
                         LAYOUTS,
                         "show-instead",
-                        &[reference, Source::Follow.reference()],
+                        &[reference, Source::Overview.reference()],
                     );
                     focus = true;
                 }
-                source = Source::Follow;
+                source = Source::Overview;
             }
             pane.source = source.clone();
             let result = (source, pane.menu.then_some(pane.menu_at), pane.tokens);
@@ -313,6 +326,9 @@ impl UsagePlugin {
             host::focus_view_itself(view.id);
         }
         let labels = self.labels();
+        if source == Source::Overview {
+            return self.overview_pane(view, &key, menu, tokens, &labels);
+        }
         let thread = source.thread();
         let header = self.header(view.id, &source, thread.as_deref(), menu, tokens, &labels);
         let moved = self.panes.get(view.id).is_some_and(|p| p.thread != thread);
@@ -322,8 +338,14 @@ impl UsagePlugin {
                 Some("Go to a thread, or pick one in the menu above."),
             ),
             Some(thread) => {
-                self.data(&thread);
-                self.body(view, &key, &thread, &labels)
+                if host::thread(&thread).is_none()
+                    && host::archived_threads().iter().any(|a| a.id == thread)
+                {
+                    archived_thread_message(&thread)
+                } else {
+                    self.data(&thread);
+                    self.body(view, &key, &thread, &labels)
+                }
             }
         };
         // A following pane moved on: drop the thread it showed, unless
@@ -360,8 +382,10 @@ impl UsagePlugin {
             fit: key("fit"),
             follow: key("follow"),
             this_thread: key("this-thread"),
+            overview: key("overview"),
             menu: key("menu"),
             hints: [
+                format!("{} overview", key("overview")),
                 format!("{}{} bars", key("prev"), key("next")),
                 format!("{}{} markers", key("prev-marker"), key("next-marker")),
                 format!("{} expand", key("expand")),
@@ -369,7 +393,6 @@ impl UsagePlugin {
                 format!("{}{} zoom", key("zoom-in"), key("zoom-out")),
                 format!("{} fit", key("fit")),
                 format!("{} $/tokens", key("units")),
-                format!("{} follow", key("follow")),
                 format!("{} threads", key("menu")),
             ]
             .join("  ·  "),
@@ -432,6 +455,22 @@ impl UsagePlugin {
                 .on_click(action(act, view))
                 .child(label.to_owned())
         };
+        let back = div()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(4.)
+            .px(7.)
+            .py(3.)
+            .rounded(6.)
+            .text_xs()
+            .text_color("text-muted")
+            .hover(|s| s.bg("surface-hover").text_color("text"))
+            .cursor_pointer()
+            .tooltip(format!("Back to overview ({})", labels.overview))
+            .on_click(action("source", OVERVIEW))
+            .child(icon("arrow-left").size(12.))
+            .child("Overview");
         div()
             .flex_none()
             .flex_row()
@@ -441,6 +480,8 @@ impl UsagePlugin {
             .py(6.)
             .border_b(1.)
             .border_color("border")
+            .child(back)
+            .child(div().w(1.).h(14.).bg("border"))
             .child(div().flex_1().min_w_0().flex_row().child(picker))
             .child(
                 div()
@@ -480,11 +521,13 @@ impl UsagePlugin {
             }
             let reference = std::mem::take(&mut pane.reference);
             let tokens = pane.tokens;
+            let overview = std::mem::take(&mut pane.overview);
             *pane = PaneView {
                 reference,
                 source: pane.source.clone(),
                 launched: true,
                 tokens,
+                overview,
                 ..PaneView::default()
             };
             pane.thread = Some(thread.to_owned());
@@ -549,6 +592,9 @@ impl UsagePlugin {
 
     /// The pane's own clicks.
     pub(crate) fn pane_action(&mut self, view: u64, name: &str, arg: &str) {
+        if self.overview_action(view, name, arg) {
+            return;
+        }
         match name {
             "focus" => host::focus_view_itself(view),
             // The menu's keys are taken only while it's open.
@@ -598,8 +644,13 @@ impl UsagePlugin {
         if self.menu_key(view, name) {
             return;
         }
+        if self.panes.get(view).is_some_and(|p| p.source == Source::Overview) {
+            self.overview_key(view, name);
+            return;
+        }
         match name {
             "units" => return self.toggle_tokens(Some(view)),
+            "overview" => return self.switch(view, &Source::Overview),
             "follow" => return self.switch(view, &Source::Follow),
             "this-thread" => {
                 if let Some(thread) = self.panes.get(view).and_then(|p| p.thread.clone()) {
@@ -706,8 +757,10 @@ impl UsagePlugin {
         let entries = menu_entries(&source, thread.as_deref(), &self.labels());
         let Some(pane) = self.panes.get_mut(view) else { return false };
         match name {
-            "menu-down" => pane.menu_at = (pane.menu_at + 1).min(entries.len().saturating_sub(1)),
-            "menu-up" => pane.menu_at = pane.menu_at.saturating_sub(1),
+            "menu-down" | "list-down" => {
+                pane.menu_at = (pane.menu_at + 1).min(entries.len().saturating_sub(1))
+            }
+            "menu-up" | "list-up" => pane.menu_at = pane.menu_at.saturating_sub(1),
             "expand" => {
                 if let Some(entry) = entries.get(pane.menu_at) {
                     let to = entry.to.clone();
@@ -724,7 +777,7 @@ impl UsagePlugin {
     }
 
     /// Have pane `view` show `to` instead.
-    fn switch(&mut self, view: u64, to: &Source) {
+    pub(crate) fn switch(&mut self, view: u64, to: &Source) {
         let Some(pane) = self.panes.get_mut(view) else { return };
         pane.menu = false;
         self.keys = None;
@@ -762,15 +815,28 @@ fn visible_item(thread: &str, item: u64) -> u64 {
         .unwrap_or(item)
 }
 
-/// The thread menu's rows: follow, stay (while following), recent threads.
-fn menu_entries(source: &Source, thread: Option<&str>, labels: &Labels) -> Vec<MenuEntry> {
-    let mut out = vec![MenuEntry {
-        label: "Follow the thread you're in".into(),
-        hint: labels.follow.clone(),
-        to: Source::Follow,
-        checked: *source == Source::Follow,
-        tip: None,
-    }];
+/// The thread menu's rows: overview, follow, stay (while following), recent threads.
+pub(crate) fn menu_entries(
+    source: &Source,
+    thread: Option<&str>,
+    labels: &Labels,
+) -> Vec<MenuEntry> {
+    let mut out = vec![
+        MenuEntry {
+            label: "Overview (all threads)".into(),
+            hint: labels.overview.clone(),
+            to: Source::Overview,
+            checked: *source == Source::Overview,
+            tip: None,
+        },
+        MenuEntry {
+            label: "Follow the thread you're in".into(),
+            hint: labels.follow.clone(),
+            to: Source::Follow,
+            checked: *source == Source::Follow,
+            tip: None,
+        },
+    ];
     if let Some(thread) = thread.filter(|_| *source == Source::Follow) {
         out.push(MenuEntry {
             label: "Stay on this thread".into(),
@@ -797,7 +863,7 @@ fn menu_entries(source: &Source, thread: Option<&str>, labels: &Labels) -> Vec<M
 }
 
 /// The menu, its row `at` highlighted.
-fn thread_menu(entries: &[MenuEntry], at: usize) -> El {
+pub(crate) fn thread_menu(entries: &[MenuEntry], at: usize) -> El {
     let mut rows = entries.iter().enumerate().map(|(i, e)| {
         let mut item = ui::menu_item(&e.label)
             .hint(&e.hint)
@@ -813,12 +879,56 @@ fn thread_menu(entries: &[MenuEntry], at: usize) -> El {
         .w(320.)
         .max_h(420.)
         .scroll_y();
-    // Follow (and stay), then a heading, then the threads.
+    // Overview, follow (and stay), then a heading, then the threads.
     let fixed = entries.iter().take_while(|e| e.tip.is_none()).count();
     for row in rows.by_ref().take(fixed) {
         menu = menu.child(row);
     }
     menu.child(ui::menu_heading("Threads")).children(rows)
+}
+
+fn archived_thread_message(thread: &str) -> El {
+    div()
+        .p(20.)
+        .flex_col()
+        .gap(10.)
+        .child(text("This thread is archived.").text_sm().text_color("text-muted"))
+        .child(
+            text("Archived threads aren't loaded in memory, so their turn-by-turn timeline is unavailable until restored.")
+                .text_xs()
+                .text_color("text-faint"),
+        )
+        .child(
+            div()
+                .flex_row()
+                .gap(8.)
+                .child(
+                    div()
+                        .px(10.)
+                        .py(4.)
+                        .rounded(6.)
+                        .border_1()
+                        .border_color("border")
+                        .text_xs()
+                        .text_color("text")
+                        .cursor_pointer()
+                        .hover(|s| s.bg("surface-hover"))
+                        .on_click(action("unarchive-open", thread))
+                        .child("Unarchive & view timeline"),
+                )
+                .child(
+                    div()
+                        .px(10.)
+                        .py(4.)
+                        .rounded(6.)
+                        .text_xs()
+                        .text_color("text-muted")
+                        .cursor_pointer()
+                        .hover(|s| s.bg("surface-hover").text_color("text"))
+                        .on_click(action("source", OVERVIEW))
+                        .child("Back to overview"),
+                ),
+        )
 }
 
 fn message(title: &str, detail: Option<&str>) -> El {
@@ -1534,7 +1644,9 @@ mod tests {
 
     #[test]
     fn sources_round_trip_through_their_ids() {
-        for source in [Source::Launcher, Source::Follow, Source::Thread("abc-123".into())] {
+        for source in
+            [Source::Launcher, Source::Overview, Source::Follow, Source::Thread("abc-123".into())]
+        {
             assert_eq!(Source::parse(&source.id()), source);
         }
         assert_eq!(Source::parse(""), Source::Launcher);

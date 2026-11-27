@@ -1,14 +1,16 @@
-//! Token usage: how a thread's cost, tokens and prompt cache changed turn by
-//! turn, and what the cache saved, in dollars.
+//! Token usage: cost, tokens and prompt cache across threads (overview) and
+//! turn by turn for a single thread, and what the cache saved in dollars.
 //!
-//! - **The pane** ([`pane`], `hal.usage:<thread>`, or `hal.usage:follow` for
-//!   the thread you're in): a timeline of the thread's turns, expandable
-//!   into their API requests. *Token usage* (⌥⌘U, ⌘K, or a new pane's
-//!   launcher `hal.usage:new`) opens one following the thread you're in.
+//! - **The pane** ([`pane`], `hal.usage:overview`, `hal.usage:<thread>`, or
+//!   `hal.usage:follow`): *Token usage* (⌥⌘U, ⌘K, or a new pane's launcher
+//!   `hal.usage:new`) opens the cross-thread overview ([`overview`], Today by
+//!   default, with 7d/30d/All and project/provider filters). Clicking any
+//!   thread drills into its turn-by-turn timeline (`hal.usage:<thread>`), with
+//!   a back button (`/` or `⌫`) to return to the overview.
 //! - **The summary** (`summary`, props `{"thread": …}`): cost, saved by
 //!   cache, hit rate and the subagents' share, with a button that opens the
-//!   pane on the thread. The conversation's drawer mounts it in its Session
-//!   section.
+//!   pane directly on that thread's timeline. The conversation's drawer mounts
+//!   it in its Session section.
 //!
 //! The conversation mounts the summary only while this plugin extends its
 //! [`SESSION`] point; without it, Session shows its own Cost row.
@@ -35,6 +37,7 @@ use hal_sdk::{
 
 mod fixture;
 mod model;
+mod overview;
 mod pane;
 
 use model::{
@@ -64,13 +67,13 @@ const FAKE_NOTE: &str = "Made-up usage (fixture)";
 const GAP_PX: f64 = 28.;
 
 /// Keys taken while a pane has the keyboard: (name, title, defaults).
-const KEYS: [(&str, &str, &[&str]); 20] = [
+const KEYS: [(&str, &str, &[&str]); 27] = [
     ("prev", "Token usage: Previous bar", &["left", "h"]),
     ("next", "Token usage: Next bar", &["right", "l"]),
     ("first", "Token usage: First bar", &["home"]),
     ("last", "Token usage: Last bar", &["end"]),
-    ("expand", "Token usage: Expand or collapse the turn", &["enter"]),
-    ("goto", "Token usage: Go to the message in the conversation", &["g"]),
+    ("expand", "Token usage: Expand turn or open selected thread", &["enter"]),
+    ("goto", "Token usage: Go to the conversation", &["g"]),
     ("zoom-in", "Token usage: Zoom in", &["=", "+"]),
     ("zoom-out", "Token usage: Zoom out", &["-"]),
     ("fit", "Token usage: Fit the whole thread", &["0"]),
@@ -79,16 +82,24 @@ const KEYS: [(&str, &str, &[&str]); 20] = [
     ("units", "Token usage: Show dollars or tokens", &["t"]),
     ("follow", "Token usage: Follow the thread you're in", &["f"]),
     ("this-thread", "Token usage: Stay on this thread", &["p"]),
+    ("overview", "Token usage: Back to overview", &["/", "backspace"]),
+    ("range-today", "Token usage: Overview — Today", &["1"]),
+    ("range-7d", "Token usage: Overview — Last 7 days", &["2"]),
+    ("range-30d", "Token usage: Overview — Last 30 days", &["3"]),
+    ("range-all", "Token usage: Overview — All time", &["4"]),
+    ("list-up", "Token usage: Previous thread in overview or menu", &["k"]),
+    ("list-down", "Token usage: Next thread in overview or menu", &["j"]),
     ("prev-marker", "Token usage: Previous marker (message, compaction, model)", &[","]),
     ("next-marker", "Token usage: Next marker (message, compaction, model)", &["."]),
-    ("menu", "Token usage: Pick the thread", &["m"]),
-    // Only while the thread menu is open (see `MENU_ONLY`).
-    ("menu-up", "Token usage: Previous thread in the menu", &["up", "k"]),
-    ("menu-down", "Token usage: Next thread in the menu", &["down", "j"]),
-    ("close-menu", "Token usage: Close the menu", &["escape"]),
+    ("menu", "Token usage: Pick a thread or overview", &["m"]),
+    // Only while the thread menu is open (or Esc clears a filter): otherwise the arrows
+    // scroll the pane, as in any view.
+    ("menu-up", "Token usage: Previous thread in the menu", &["up"]),
+    ("menu-down", "Token usage: Next thread in the menu", &["down"]),
+    ("close-menu", "Token usage: Close the menu or clear filters", &["escape"]),
 ];
-/// Keys taken only while a pane's thread menu is open: otherwise the arrows
-/// scroll the pane, as in any view.
+/// Keys taken only while a pane's thread menu is open (or `close-menu` when
+/// an overview filter is active): otherwise the arrows scroll the pane.
 const MENU_ONLY: [&str; 3] = ["menu-up", "menu-down", "close-menu"];
 
 /// A thread's usage, worked out, and what it was worked out from.
@@ -160,8 +171,8 @@ struct UsagePlugin {
     /// Made-up usage for threads the host has none for (`fixture on`): a
     /// dev switch, kept in memory only, so a reload turns it off.
     fixture: bool,
-    /// Whether the menu's keys are claimed now (`MENU_ONLY`).
-    claimed_menu: Option<bool>,
+    /// Last `(menu, filter)` pair used to claim conditional keys (`MENU_ONLY`).
+    claimed_keys: Option<(bool, bool)>,
 }
 
 /// How often the costly steps ran (`stats`), to check that streaming
@@ -179,12 +190,16 @@ impl Plugin for UsagePlugin {
     fn manifest(&self) -> Manifest {
         let mut m = manifest(ID, "Token usage")
             .description(
-                "A thread's cost, tokens and prompt cache over time, and what the cache saved",
+                "Cost, tokens and prompt cache across threads and turn by turn, and what the cache saved",
             )
             .panel(PANE, PANE_TITLE)
             .viewer(KIND, PANE)
             .panel(SUMMARY, "Token usage: summary")
-            .command("open-pane", PANE_TITLE, Some("alt-cmd-u"));
+            .command("open-pane", PANE_TITLE, Some("alt-cmd-u"))
+            .command_keywords(
+                "open-pane",
+                &["usage", "tokens", "cost", "spend", "billing", "charts", "overview"],
+            );
         for (name, title, defaults) in KEYS {
             m = m.key(name, title, defaults);
         }
@@ -270,6 +285,7 @@ impl Plugin for UsagePlugin {
                     if let Some(scene) = pane.scene.take() {
                         host::clear_vector_scene(&scene);
                     }
+                    pane.overview.clear_scenes();
                 }
                 // Off-screen panes keep their zoom, scroll, selection and
                 // expanded turns, but drop their vector scenes until shown again.
@@ -284,6 +300,7 @@ impl Plugin for UsagePlugin {
                         if let Some(scene) = pane.scene.take() {
                             host::clear_vector_scene(&scene);
                         }
+                        pane.overview.clear_scenes();
                         pane.menu = false;
                     }
                 }
@@ -306,7 +323,9 @@ impl Plugin for UsagePlugin {
 
 impl UsagePlugin {
     /// Say what we care about: the views, keys, the thread list (the
-    /// menu, following), and what's said in the threads shown.
+    /// menu, following), and what's said in the threads shown. For individual
+    /// views, narrow per-view subscriptions keep the cross-thread overview
+    /// from re-rendering while unrelated threads stream.
     fn declare(&self, view: Option<&ViewInfo>) {
         let mut shown: Vec<String> = self.threads.keys().cloned().collect();
         if let Some(view) = view {
@@ -317,8 +336,53 @@ impl UsagePlugin {
             Interest::all(Topic::Keybindings),
             Interest::all(Topic::Threads),
             Interest::all(Topic::Models),
-            Interest::threads(Topic::ThreadItems, shown),
+            Interest::threads(Topic::ThreadItems, shown.clone()),
         ]);
+        if let Some(view) = view {
+            match view.surface.as_str() {
+                PANE => match Source::of(view) {
+                    Source::Overview | Source::Launcher => {
+                        let menu_open = self.panes.get(view.id).is_some_and(|p| p.menu);
+                        let mut view_interests = vec![
+                            Interest::all(Topic::Views),
+                            Interest::all(Topic::Keybindings),
+                            Interest::all(Topic::Models),
+                        ];
+                        if menu_open {
+                            view_interests.push(Interest::all(Topic::Threads));
+                        }
+                        interests::subscribe_view(view.id, &view_interests);
+                    }
+                    source => {
+                        let own: Vec<String> = source.thread().into_iter().collect();
+                        interests::subscribe_view(
+                            view.id,
+                            &[
+                                Interest::all(Topic::Views),
+                                Interest::all(Topic::Keybindings),
+                                Interest::all(Topic::Threads),
+                                Interest::all(Topic::Models),
+                                Interest::threads(Topic::ThreadItems, own),
+                            ],
+                        );
+                    }
+                },
+                SUMMARY => {
+                    let own: Vec<String> =
+                        prop(view, "thread").filter(|t| !t.is_empty()).into_iter().collect();
+                    interests::subscribe_view(
+                        view.id,
+                        &[
+                            Interest::all(Topic::Keybindings),
+                            Interest::all(Topic::Models),
+                            Interest::threads(Topic::Threads, own.clone()),
+                            Interest::threads(Topic::ThreadItems, own),
+                        ],
+                    );
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Drop the threads no view shows any more (also when a following pane
@@ -337,7 +401,8 @@ impl UsagePlugin {
                 let id = Ref::parse(&v.reference)?.id_of(KIND)?.to_owned();
                 match Source::parse(&id) {
                     Source::Thread(thread) => Some(thread),
-                    _ => pane::followed(),
+                    Source::Follow => pane::followed(),
+                    Source::Overview | Source::Launcher => None,
                 }
             })
             .collect();
@@ -580,15 +645,16 @@ impl UsagePlugin {
             ))
     }
 
-    /// *Token usage*: a pane following the thread you're in, or (from a
-    /// summary in the conversation drawer) as a tab in that thread's pane.
+    /// *Token usage*: the cross-thread overview by default, or (from a
+    /// summary in the conversation drawer) that thread's timeline as a tab in
+    /// its pane.
     fn open_pane(&mut self, view: Option<&ViewInfo>, thread: Option<&str>) {
         self.focus_next = true;
         if let Some(thread) = thread {
             let reference = Source::Thread(thread.to_owned()).reference();
             workspace::open_in_thread_tab(view.map(|v| v.id), thread, &reference);
         } else {
-            host::open(&Source::Follow.reference(), Placement::Auto);
+            host::open(&Source::Overview.reference(), Placement::Auto);
         }
     }
 
@@ -599,7 +665,7 @@ impl UsagePlugin {
         let mut shown: Vec<(String, String, String)> = vec![(
             Source::Launcher.reference(),
             PANE_TITLE.to_owned(),
-            "Cost, tokens and cache of the thread you're in".to_owned(),
+            "Cost, tokens and cache across threads".to_owned(),
         )];
         let mut refs: Vec<String> = host::views()
             .into_iter()
@@ -613,8 +679,11 @@ impl UsagePlugin {
             let source = Source::parse(reference.strip_prefix(&prefix).unwrap_or_default());
             let (title, detail) = match &source {
                 Source::Launcher => continue,
+                Source::Overview => {
+                    (PANE_TITLE.to_owned(), "Cost, tokens and cache across threads".to_owned())
+                }
                 Source::Follow => {
-                    (PANE_TITLE.to_owned(), "Follows the thread you're in".to_owned())
+                    (format!("{PANE_TITLE} · Following"), "Follows the thread you're in".to_owned())
                 }
                 Source::Thread(thread) => {
                     let name = host::thread(thread)
@@ -629,6 +698,11 @@ impl UsagePlugin {
         if self.published.as_ref() == Some(&shown) {
             return;
         }
+        let keywords: Vec<String> =
+            ["usage", "tokens", "cost", "spend", "billing", "charts", "overview"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
         let entries: Vec<CatalogEntry> = shown
             .iter()
             .map(|(reference, title, detail)| CatalogEntry {
@@ -636,6 +710,7 @@ impl UsagePlugin {
                 title: title.clone(),
                 icon: Some("columns".into()),
                 detail: Some(detail.clone()),
+                keywords: keywords.clone(),
                 ..Default::default()
             })
             .collect();
@@ -650,18 +725,27 @@ impl UsagePlugin {
             .map_or(&[], |(_, k)| k.as_slice())
     }
 
-    /// Read our keys and claim them (the menu's only while a menu is open,
-    /// however it opened or closed: they're claimed for every pane at once).
+    /// Read our keys and claim them (the menu's arrows only while a menu is
+    /// open; `escape` also while an overview filter is active).
     fn sync_keys(&mut self) {
         let menu = self.panes.values().any(|p| p.menu);
-        if self.keys.is_none() || self.claimed_menu != Some(menu) {
-            self.claimed_menu = Some(menu);
+        let filter =
+            self.panes.values().any(|p| p.source == Source::Overview && p.overview.has_filter());
+        let state = (menu, filter);
+        if self.keys.is_none() || self.claimed_keys != Some(state) {
+            self.claimed_keys = Some(state);
             let keys: Vec<_> =
                 KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
             host::set_view_keys(
                 &keys
                     .iter()
-                    .filter(|(name, _)| menu || !MENU_ONLY.contains(name))
+                    .filter(|(name, _)| {
+                        if *name == "close-menu" {
+                            menu || filter
+                        } else {
+                            menu || !MENU_ONLY.contains(name)
+                        }
+                    })
                     .flat_map(|(_, k)| k.iter().cloned())
                     .collect::<Vec<_>>(),
             );

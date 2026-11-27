@@ -4,6 +4,7 @@
 //! imported together on first open and kept as a recovery copy.
 pub mod database;
 pub mod query;
+pub mod usage;
 
 use std::{
     collections::BTreeMap,

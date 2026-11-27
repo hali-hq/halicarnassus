@@ -338,6 +338,16 @@ impl Host for HostState {
         out
     }
 
+    fn usage_overview(&mut self, query: t::UsageQuery) -> t::UsageOverviewState {
+        let query = super::usage_cache::from_wit_query(query);
+        let view = self.render_view;
+        let (state, needs_effect) = super::usage_cache::peek(&query, view, self.app());
+        if needs_effect {
+            self.effects.push(Effect::RefreshUsageOverview(view, query));
+        }
+        state
+    }
+
     fn item_forkable(&mut self, thread: String, item: u64) -> bool {
         self.reads("item-forkable", &[Topic::ThreadItems], Read::Thread(&thread));
         let cx = self.app();

@@ -1859,6 +1859,7 @@ fn reach(effect: &Effect) -> Reach {
         // again itself when the answer is new.
         | Effect::SetMenus(_)
         | Effect::RefreshHostChanges
+        | Effect::RefreshUsageOverview(..)
         // The updater draws views again itself when its state changes.
         | Effect::Update(_)
         // The app quits.
@@ -2251,6 +2252,9 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             }
             Effect::SetMenus(menus) => super::menus::set(plugin_id, menus, cx),
             Effect::RefreshHostChanges => crate::instance::refresh_host_changes(cx),
+            Effect::RefreshUsageOverview(view_id, query) => {
+                super::usage_cache::refresh(plugin_id, view_id, query, cx);
+            }
             Effect::Update(request) => crate::updater::handle(request, cx),
             // Not now: let the plugin's call finish first.
             Effect::ConfirmProfileReset => cx.defer(crate::data_folder::confirm_reset),
@@ -2826,8 +2830,20 @@ pub(crate) mod tests {
             Effect::SetViewKeys(Vec::new()),
             // Sidebar, settings, composer, agents, notifications: timers.
             Effect::SetTimer(1000, "tick".into()),
-            // Usage's charts: `set_vector_scene` / `clear_vector_scene`.
+            // Usage's charts: `set_vector_scene` / `clear_vector_scene`, and
+            // `usage_overview`'s background refresh.
             Effect::VectorScene("chart".into()),
+            Effect::RefreshUsageOverview(
+                Some(1),
+                crate::store::usage::Query {
+                    from_at: None,
+                    to_at: None,
+                    bucket: crate::store::usage::Bucket::Hour,
+                    utc_offset: 0,
+                    project: None,
+                    provider: None,
+                },
+            ),
             // About: `app_info` refreshes what the host has changed.
             Effect::RefreshHostChanges,
             // Layouts: what's off screen, glides, drags, motion.

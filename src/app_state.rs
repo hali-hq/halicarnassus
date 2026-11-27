@@ -1639,6 +1639,7 @@ impl AppState {
     /// A save went through. If saves had been failing: with nothing waiting
     /// to be tried again, they work again; otherwise try those now.
     fn saved(&mut self, cx: &mut Context<Self>) {
+        crate::plugins::usage_cache::notify_if_changed(cx);
         if !self.unsaved.is_empty() || self.retry_task.is_some() {
             // Others went through, so whatever stopped those may be gone
             // (space freed): try them soon rather than at the end of a long

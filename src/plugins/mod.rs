@@ -62,6 +62,7 @@ mod slider;
 pub mod storm;
 pub mod toolchain;
 pub mod upstream;
+pub mod usage_cache;
 pub mod vector;
 pub mod vector_export;
 pub mod view;

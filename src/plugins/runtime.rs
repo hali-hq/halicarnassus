@@ -144,6 +144,8 @@ pub enum Effect {
     SetMenus(Vec<wit::hal::plugin::host::Menu>),
     /// Ask git again for `app-info`'s `host-changes`.
     RefreshHostChanges,
+    /// Aggregate cross-thread usage off the main thread for `usage-overview`.
+    RefreshUsageOverview(Option<u64>, crate::store::usage::Query),
     /// `check-for-updates`, `install-update`, `set-update-channel`.
     Update(crate::updater::Request),
     /// `set-app-icon`. Views draw the app icon again (a new epoch).
@@ -366,7 +368,8 @@ pub struct HostState {
     /// The same for each view that declared for itself (`subscribe-view`).
     pub last_declared_views:
         std::collections::HashMap<u64, std::sync::Arc<super::interests::Declared>>,
-    /// The view rendering now, while `render_check` is set.
+    /// The view rendering now (`with_read_check` sets it in both debug and
+    /// release builds).
     pub render_view: Option<u64>,
     /// `render_check` is that view's own declaration, not its plugin's.
     pub render_own: bool,

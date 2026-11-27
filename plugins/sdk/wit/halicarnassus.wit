@@ -1590,6 +1590,126 @@ interface types {
         rate: model-rate,
     }
 
+    /// Time bucketing for `usage-overview`.
+    enum usage-bucket { hour, day }
+
+    /// What slice of saved conversation usage `usage-overview` summarizes.
+    record usage-query {
+        /// Earliest `activity_at` (Unix seconds, inclusive); none for all time.
+        from-at: option<u64>,
+        /// Latest `activity_at` (Unix seconds, exclusive); none for open-ended.
+        to-at: option<u64>,
+        /// Bucket granularity for the time series.
+        bucket: usage-bucket,
+        /// Local timezone offset from UTC in seconds (`utc-offset()`), used to
+        /// align hour/day bucket boundaries with the user's local clock.
+        utc-offset: s32,
+        /// Filter to one project path (exact match; empty string for no project);
+        /// none for every project.
+        project: option<string>,
+        /// Filter to one provider id (e.g. "hal.claude"); none for every provider.
+        provider: option<string>,
+    }
+
+    /// Totals across all matching turns.
+    record usage-totals {
+        turns: u64,
+        threads: u64,
+        tokens-measured-turns: u64,
+        usd-measured-turns: u64,
+        estimated-usd-turns: u64,
+        input-tokens: u64,
+        output-tokens: u64,
+        cache-read-tokens: u64,
+        cache-written-5m-tokens: u64,
+        cache-written-1h-tokens: u64,
+        total-tokens: u64,
+        cost-usd: f64,
+        main-cost-usd: f64,
+        sub-cost-usd: f64,
+        saved-usd: f64,
+        request-count: u64,
+        tool-call-count: u64,
+    }
+
+    /// One (time bucket, provider) point for the stacked time-series chart.
+    record usage-bucket-row {
+        /// Start of the local bucket in Unix seconds (aligned to hour or day
+        /// boundary in `query.utc-offset`).
+        bucket-start: u64,
+        provider: string,
+        turns: u64,
+        total-tokens: u64,
+        cost-usd: f64,
+        saved-usd: f64,
+    }
+
+    /// Usage grouped by (provider, model).
+    record usage-model-row {
+        provider: string,
+        model: string,
+        turns: u64,
+        input-tokens: u64,
+        output-tokens: u64,
+        cache-read-tokens: u64,
+        cache-written-tokens: u64,
+        total-tokens: u64,
+        cost-usd: f64,
+        saved-usd: f64,
+        estimated-usd: bool,
+    }
+
+    /// Usage grouped by project path (empty string when a thread has no project).
+    record usage-project-row {
+        project: string,
+        threads: u64,
+        turns: u64,
+        total-tokens: u64,
+        cost-usd: f64,
+        saved-usd: f64,
+        estimated-usd: bool,
+    }
+
+    /// Usage grouped by thread, for the top-threads list and drill-down.
+    record usage-thread-row {
+        thread-id: string,
+        title: string,
+        project: string,
+        provider: string,
+        archived: bool,
+        turns: u64,
+        total-tokens: u64,
+        cost-usd: f64,
+        saved-usd: f64,
+        estimated-usd: bool,
+        last-activity: u64,
+    }
+
+    /// Cross-thread usage summary for a `usage-query`.
+    record usage-overview-data {
+        /// Monotonic store revision this snapshot was computed at.
+        revision: u64,
+        totals: usage-totals,
+        buckets: list<usage-bucket-row>,
+        models: list<usage-model-row>,
+        projects: list<usage-project-row>,
+        /// Top threads ordered by cost (up to 30).
+        threads-by-cost: list<usage-thread-row>,
+        /// Top threads ordered by total tokens (up to 30).
+        threads-by-tokens: list<usage-thread-row>,
+    }
+
+    /// Result of `host.usage-overview`: cached snapshot (if ready) and whether
+    /// a background refresh is in flight.
+    record usage-overview-state {
+        /// True while the host is running the query off the main thread.
+        loading: bool,
+        /// Cached snapshot (possibly from an earlier revision while refreshing).
+        data: option<usage-overview-data>,
+        /// Last query error, if any.
+        error: option<string>,
+    }
+
     variant item {
         user(tuple<string, list<attachment>>),
         /// (text, still streaming)
@@ -2095,7 +2215,7 @@ interface host {
         input-span, input-chip, message-sender, work-location, mention-source, send-options,
         background-task, extension, extension-ref, axis, drag-state, drag-card, reference-hover,
         notification-spec, notification,
-        thread-token-usage, thread-turn-log, thread-model-price, color, vector-scene, text-measure, vector-zoom-op,
+        thread-token-usage, thread-turn-log, thread-model-price, usage-query, usage-overview-state, color, vector-scene, text-measure, vector-zoom-op,
     };
 
     /// A line in your log, as if printed (see `log-lines`).
@@ -2155,6 +2275,12 @@ interface host {
     /// Effective per-million-token rates for every model referenced by `thread`
     /// (snapshotted turn rates plus active catalog schedules).
     thread-model-prices: func(thread: string) -> list<thread-model-price>;
+    /// Cross-thread usage totals and breakdowns for `query`, aggregated from
+    /// saved conversation turns off the main thread. Returns the cached result
+    /// immediately (or `data: none, loading: true` on a cold cache) and draws
+    /// your views again once the background query completes or saved turns
+    /// change while your overview view is on screen.
+    usage-overview: func(query: usage-query) -> usage-overview-state;
     /// Models offered by enabled providers, qualified as `<provider>:<model>`. Picking one for a new
     /// thread makes it run on that provider; a thread that has started keeps
     /// its provider.

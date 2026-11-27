@@ -11,7 +11,7 @@ use turso_parser::{
 
 // The project index includes archived threads and maps worktrees to their parent project.
 // A retained but unlisted thread has a NULL project.
-const THREAD_STATS_VIEW: &str = "CREATE TEMP VIEW thread_stats AS
+pub(super) const THREAD_STATS_VIEW: &str = "CREATE TEMP VIEW thread_stats AS
     WITH membership AS (
       SELECT json_extract(p.value,'$.path') AS project, t.value AS id, 0 AS archived
       FROM settings s, json_each(s.value,'$.projects') p, json_each(p.value,'$.threads') t
@@ -28,7 +28,7 @@ const THREAD_STATS_VIEW: &str = "CREATE TEMP VIEW thread_stats AS
     FROM threads t LEFT JOIN membership m ON m.id=t.id";
 
 // Reconciled per-turn usage, coverage, attribution, and observable queue/response latency.
-const TURN_USAGE_VIEW: &str = "CREATE TEMP VIEW turn_usage AS
+pub(super) const TURN_USAGE_VIEW: &str = "CREATE TEMP VIEW turn_usage AS
     SELECT
       u.thread_id,
       s.title AS thread_title,

@@ -76,7 +76,7 @@
 //! The contract grows by adding fields to its records. Build the ones you
 //! pass in ([`NotificationSpec`], [`SendOptions`], [`CatalogEntry`],
 //! [`CommandState`], [`BackdropSpec`], [`MentionSource`], [`Mentionable`],
-//! [`SpawnOptions`], [`WorkspaceContext`], [`ThreadOptions`]) with
+//! [`SpawnOptions`], [`WorkspaceContext`], [`ThreadOptions`], [`UsageQuery`]) with
 //! `..Default::default()`, so a new field doesn't stop your plugin building:
 //!
 //! ```ignore
@@ -684,6 +684,20 @@ pub fn open_project_settings(path: &str) {
 impl Default for ProjectSettings {
     fn default() -> Self {
         ProjectSettings { name: None, initials: None, provider: None, model: None, effort: None }
+    }
+}
+
+/// All-time daily overview with no project or provider filter.
+impl Default for UsageQuery {
+    fn default() -> Self {
+        UsageQuery {
+            from_at: None,
+            to_at: None,
+            bucket: UsageBucket::Day,
+            utc_offset: 0,
+            project: None,
+            provider: None,
+        }
     }
 }
 

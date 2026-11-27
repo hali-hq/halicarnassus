@@ -430,6 +430,7 @@ fn spawn_backfill(cx: &mut App) {
                 log!("[pricing] backfilled {n} thread(s) with updated pricing");
                 cx.update(|cx| {
                     interests::bump(Change::topic(Topic::Models), cx);
+                    crate::plugins::usage_cache::notify_if_changed(cx);
                 });
             }
             Err(err) => log!("[pricing] backfill failed: {err:#}"),

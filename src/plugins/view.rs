@@ -2929,11 +2929,11 @@ fn with_read_check<R>(
     // the registry has anything), so the check follows what decides renders.
     let own = data.last_declared_views.get(&view).cloned();
     let (declared, own) = match (own, check) {
-        (Some(own), None | Some((_, true))) | (None, Some((own, true))) => (own, true),
-        (_, Some((plugin, false))) => (data.last_declared.clone().unwrap_or(plugin), false),
-        (None, None) => return render(store),
+        (Some(own), None | Some((_, true))) | (None, Some((own, true))) => (Some(own), true),
+        (_, Some((plugin, false))) => (Some(data.last_declared.clone().unwrap_or(plugin)), false),
+        (None, None) => (None, false),
     };
-    data.render_check = Some(declared);
+    data.render_check = declared;
     data.render_view = Some(view);
     data.render_own = own;
     let result = render(store);
