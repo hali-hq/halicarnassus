@@ -254,7 +254,7 @@ tap "Message"
 type_text "smoke stop"
 tap "Send"
 tap_when "Stop" 15
-wait_for "Stopped.*" 15
+wait_for "Interrupted.*" 15
 
 alive
 echo "PASS"

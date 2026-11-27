@@ -5,20 +5,20 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -78,31 +78,51 @@ class PairedScope : ViewModel(), ViewModelStoreOwner {
 
 /** Pairing until paired, then projects → threads → a thread. */
 @Composable
-fun HalAppUi(hub: Hub) {
+fun HalAppUi(
+    hub: Hub,
+    themeChoice: HalThemeChoice,
+    onChooseTheme: (HalThemeChoice) -> Unit,
+) {
     val startup by hub.startup.collectAsStateWithLifecycle()
     val pairing by hub.pairing.collectAsStateWithLifecycle()
     val pairingWith by hub.pairingWith.collectAsStateWithLifecycle()
     val scope: PairedScope = viewModel()
+    var showAppearance by rememberSaveable { mutableStateOf(false) }
+
     when (val s = startup) {
-        Startup.Loading -> return Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator()
+        Startup.Loading -> return Box(
+            Modifier.fillMaxSize().halCanvasBackground(HalTheme.colors),
+            contentAlignment = Alignment.Center,
+        ) {
+            PulsingDot(size = 10.dp)
         }
         is Startup.KeyProblem -> return KeyProblem(s.message, hub::loadPairing, hub::forgetStored)
         Startup.Ready -> {}
     }
+
     val paired = pairing?.deviceId?.takeIf { pairingWith == null }
     scope.use(paired)
     if (paired == null) {
-        PairScreen(hub)
-        return
+        PairScreen(hub, onOpenAppearance = { showAppearance = true })
+    } else {
+        CompositionLocalProvider(LocalViewModelStoreOwner provides scope) {
+            key(paired) {
+                PairedNav(hub, onOpenAppearance = { showAppearance = true })
+            }
+        }
     }
-    CompositionLocalProvider(LocalViewModelStoreOwner provides scope) {
-        key(paired) { PairedNav(hub) }
+
+    if (showAppearance) {
+        AppearanceSheet(
+            choice = themeChoice,
+            onSelect = onChooseTheme,
+            onDismiss = { showAppearance = false },
+        )
     }
 }
 
 @Composable
-private fun PairedNav(hub: Hub) {
+private fun PairedNav(hub: Hub, onOpenAppearance: () -> Unit) {
     val backStack = rememberNavBackStack(ProjectsKey)
     val back: () -> Unit = { if (backStack.size > 1) backStack.removeAt(backStack.lastIndex) }
     NavDisplay(
@@ -114,7 +134,11 @@ private fun PairedNav(hub: Hub) {
         ),
         entryProvider = entryProvider {
             entry<ProjectsKey> {
-                ProjectsScreen(hub, onOpenProject = { backStack.add(ThreadsKey(it)) })
+                ProjectsScreen(
+                    hub = hub,
+                    onOpenProject = { backStack.add(ThreadsKey(it)) },
+                    onOpenAppearance = onOpenAppearance,
+                )
             }
             entry<ThreadsKey> { key ->
                 ThreadsScreen(
@@ -145,35 +169,53 @@ private fun PairedNav(hub: Hub) {
 /** The Keystore didn't answer at start: the pairing is kept, try again. */
 @Composable
 private fun KeyProblem(message: String, onRetry: () -> Unit, onForget: () -> Unit) {
+    val colors = HalTheme.colors
     var confirm by remember { mutableStateOf(false) }
     if (confirm) {
         AlertDialog(
             onDismissRequest = { confirm = false },
+            containerColor = colors.menuBg,
+            titleContentColor = colors.text,
+            textContentColor = colors.textMuted,
+            shape = RoundedCornerShape(12.dp),
             title = { Text(stringResource(R.string.key_problem_forget_title)) },
             text = { Text(stringResource(R.string.key_problem_forget_body)) },
             confirmButton = {
                 TextButton(onClick = {
                     confirm = false
                     onForget()
-                }) { Text(stringResource(R.string.action_pair_again)) }
+                }) { Text(stringResource(R.string.action_pair_again), color = colors.danger) }
             },
-            dismissButton = { TextButton(onClick = { confirm = false }) { Text(stringResource(R.string.action_cancel)) } },
+            dismissButton = {
+                TextButton(onClick = { confirm = false }) {
+                    Text(stringResource(R.string.action_cancel), color = colors.textMuted)
+                }
+            },
         )
     }
-    Surface(Modifier.fillMaxSize()) {
+    Box(Modifier.fillMaxSize().halCanvasBackground(colors)) {
         Column(
             Modifier.fillMaxSize().padding(32.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text(stringResource(R.string.key_problem_title), style = MaterialTheme.typography.titleLarge)
+            Text(
+                stringResource(R.string.key_problem_title),
+                style = MaterialTheme.typography.titleLarge,
+                color = colors.text,
+            )
             Text(
                 stringResource(R.string.key_problem_body, message),
                 style = MaterialTheme.typography.bodyMedium,
+                color = colors.textMuted,
                 textAlign = TextAlign.Center,
             )
-            Button(onClick = onRetry) { Text(stringResource(R.string.action_retry)) }
-            TextButton(onClick = { confirm = true }) { Text(stringResource(R.string.action_pair_again)) }
+            Button(onClick = onRetry, shape = RoundedCornerShape(8.dp)) {
+                Text(stringResource(R.string.action_retry))
+            }
+            TextButton(onClick = { confirm = true }) {
+                Text(stringResource(R.string.action_pair_again), color = colors.textMuted)
+            }
         }
     }
 }

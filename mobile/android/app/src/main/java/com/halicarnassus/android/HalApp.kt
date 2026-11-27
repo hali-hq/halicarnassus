@@ -8,14 +8,18 @@ import coil3.disk.DiskCache
 import coil3.disk.directory
 import com.halicarnassus.android.data.HalImageFetcher
 import com.halicarnassus.android.data.Hub
+import com.halicarnassus.android.ui.ThemeStore
 
 class HalApp : Application(), SingletonImageLoader.Factory {
     lateinit var hub: Hub
+        private set
+    lateinit var themes: ThemeStore
         private set
 
     override fun onCreate() {
         super.onCreate()
         hub = Hub(this)
+        themes = ThemeStore(this)
     }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader =

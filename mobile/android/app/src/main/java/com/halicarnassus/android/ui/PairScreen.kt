@@ -1,37 +1,42 @@
 package com.halicarnassus.android.ui
 
+import android.content.ClipboardManager
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
-import android.content.ClipboardManager
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
-import com.halicarnassus.core.PairingInfo
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentPaste
+import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -44,25 +49,29 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.error
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
-import androidx.activity.compose.BackHandler
 import com.halicarnassus.android.BuildConfig
 import com.halicarnassus.android.R
 import com.halicarnassus.android.data.Hub
 import com.halicarnassus.core.ConnectionState
+import com.halicarnassus.core.PairingInfo
 import com.halicarnassus.core.parsePairingLink
 import kotlinx.coroutines.launch
 
@@ -71,7 +80,8 @@ import kotlinx.coroutines.launch
  * scanner, or paste its text. Nothing outside the app can start a pairing.
  */
 @Composable
-fun PairScreen(hub: Hub) {
+fun PairScreen(hub: Hub, onOpenAppearance: () -> Unit) {
+    val colors = HalTheme.colors
     val pairingWith by hub.pairingWith.collectAsStateWithLifecycle()
     val pairing by hub.pairing.collectAsStateWithLifecycle()
     val connection by hub.connection.collectAsStateWithLifecycle()
@@ -83,9 +93,9 @@ fun PairScreen(hub: Hub) {
     val pairPasted = { info: PairingInfo ->
         // The code is spent once used: if it came from the clipboard (the
         // paste button or a long-press paste), don't leave it there.
-        val clipboard = context.getSystemService(ClipboardManager::class.java)
-        val clip = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)
-        if (clip != null && clip.toString().trim() == link.text.toString().trim()) clipboard.clearPrimaryClip()
+        val clipboardManager = context.getSystemService(ClipboardManager::class.java)
+        val clip = clipboardManager?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)
+        if (clip != null && clip.toString().trim() == link.text.toString().trim()) clipboardManager.clearPrimaryClip()
         // The code is spent once tried: don't leave it to be tried again.
         link.clearText()
         hub.pair(info)
@@ -95,94 +105,200 @@ fun PairScreen(hub: Hub) {
     val parsed = remember(link.text) { parsePairingLink(link.text.toString(), BuildConfig.DEBUG) }
     val scanFailed = stringResource(R.string.pair_scan_failed)
 
-    Scaffold { padding ->
-        Box(Modifier.fillMaxSize().padding(padding).imePadding(), contentAlignment = Alignment.Center) {
-            Column(
-                Modifier
-                    .widthIn(max = 480.dp)
-                    .verticalScroll(rememberScrollState())
-                    .padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(96.dp)) {
+    Box(Modifier.fillMaxSize().halCanvasBackground(colors)) {
+        Scaffold(
+            containerColor = Color.Transparent,
+            contentColor = colors.text,
+        ) { padding ->
+            Box(Modifier.fillMaxSize().padding(padding).imePadding()) {
+                IconButton(
+                    onClick = onOpenAppearance,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp),
+                ) {
                     Icon(
-                        painterResource(R.drawable.ic_launcher_foreground),
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        Icons.Outlined.Palette,
+                        contentDescription = stringResource(R.string.action_appearance),
+                        tint = colors.textMuted,
                     )
                 }
-                Text(stringResource(R.string.pair_title), style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center)
-                Text(
-                    stringResource(R.string.pair_body),
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                )
-                val trying = pairingWith
-                if (trying != null) {
-                    // Leaving while pairing gives it up (the code is spent either way).
-                    BackHandler(onBack = hub::cancelPairing)
-                    Pairing(trying.host, connection, onConfirm = hub::confirmPairing, onCancel = hub::cancelPairing)
-                } else {
-                    Button(
-                        onClick = {
-                            scanError = null
-                            val options = GmsBarcodeScannerOptions.Builder()
-                                .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
-                                .enableAutoZoom()
-                                .build()
-                            GmsBarcodeScanning.getClient(context, options).startScan()
-                                .addOnSuccessListener { code ->
-                                    val found = code.rawValue?.let { parsePairingLink(it, BuildConfig.DEBUG) }
-                                    if (found != null) hub.pair(found) else scanError = scanFailed
-                                }
-                                .addOnFailureListener { scanError = it.localizedMessage ?: scanFailed }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Icon(Icons.Outlined.QrCodeScanner, null, Modifier.padding(end = 8.dp))
-                        Text(stringResource(R.string.pair_scan))
+                Column(
+                    Modifier
+                        .align(Alignment.Center)
+                        .widthIn(max = 480.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 24.dp, vertical = 32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    // Warm lit-stone brand mark over a soft sand aura (matching desktop greeting()).
+                    Box(contentAlignment = Alignment.Center) {
+                        Box(
+                            Modifier
+                                .size(180.dp)
+                                .background(
+                                    Brush.radialGradient(
+                                        colors = listOf(
+                                            colors.accent.copy(alpha = if (colors.isLight) 0.20f else 0.24f),
+                                            Color.Transparent,
+                                        ),
+                                    ),
+                                ),
+                        )
+                        Image(
+                            painter = painterResource(R.drawable.ic_hal_brand),
+                            contentDescription = null,
+                            modifier = Modifier.size(92.dp),
+                        )
                     }
-                    scanError?.let {
-                        Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                    }
-                    OutlinedTextField(
-                        state = link,
-                        label = { Text(stringResource(R.string.pair_paste_label)) },
-                        placeholder = { Text("HAL-PAIR-2 …") },
-                        lineLimits = TextFieldLineLimits.SingleLine,
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Ascii,
-                            autoCorrectEnabled = false,
-                            imeAction = ImeAction.Go,
-                        ),
-                        onKeyboardAction = { parsed?.let(pairPasted) },
-                        isError = link.text.isNotBlank() && parsed == null,
-                        supportingText = if (link.text.isNotBlank() && parsed == null) {
-                            { Text(stringResource(R.string.pair_not_a_link)) }
-                        } else {
-                            null
-                        },
-                        trailingIcon = {
-                            IconButton(onClick = {
-                                scope.launch {
-                                    val text = clipboard.getClipEntry()?.clipData?.takeIf { it.itemCount > 0 }
-                                        ?.getItemAt(0)?.coerceToText(context)?.toString()
-                                    if (text != null) link.setTextAndPlaceCursorAtEnd(text.trim())
-                                }
-                            }) { Icon(Icons.Outlined.ContentPaste, stringResource(R.string.action_paste)) }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
+                    Text(
+                        stringResource(R.string.pair_title),
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = colors.text,
+                        textAlign = TextAlign.Center,
                     )
-                    FilledTonalButton(
-                        onClick = { parsed?.let(pairPasted) },
-                        enabled = parsed != null,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text(stringResource(R.string.pair_action)) }
-                    if (pairing != null) {
-                        // Re-pairing from a link while paired: offer the way back.
-                        TextButton(onClick = hub::cancelPairing) { Text(stringResource(R.string.action_cancel)) }
+                    Text(
+                        stringResource(R.string.pair_body),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.textMuted,
+                        textAlign = TextAlign.Center,
+                    )
+                    val trying = pairingWith
+                    if (trying != null) {
+                        // Leaving while pairing gives it up (the code is spent either way).
+                        BackHandler(onBack = hub::cancelPairing)
+                        Pairing(trying.host, connection, onConfirm = hub::confirmPairing, onCancel = hub::cancelPairing)
+                    } else {
+                        val buttonShape = RoundedCornerShape(8.dp)
+                        Button(
+                            onClick = {
+                                scanError = null
+                                val options = GmsBarcodeScannerOptions.Builder()
+                                    .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+                                    .enableAutoZoom()
+                                    .build()
+                                GmsBarcodeScanning.getClient(context, options).startScan()
+                                    .addOnSuccessListener { code ->
+                                        val found = code.rawValue?.let { parsePairingLink(it, BuildConfig.DEBUG) }
+                                        if (found != null) hub.pair(found) else scanError = scanFailed
+                                    }
+                                    .addOnFailureListener { scanError = it.localizedMessage ?: scanFailed }
+                            },
+                            shape = buttonShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accent,
+                                contentColor = colors.appBg,
+                            ),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Outlined.QrCodeScanner, null, Modifier.padding(end = 8.dp).size(18.dp))
+                            Text(stringResource(R.string.pair_scan))
+                        }
+                        scanError?.let {
+                            Text(it, color = colors.danger, style = MaterialTheme.typography.bodySmall)
+                        }
+                        val isLinkError = link.text.isNotBlank() && parsed == null
+                        val pasteLabel = stringResource(R.string.pair_paste_label)
+                        val notALinkMsg = stringResource(R.string.pair_not_a_link)
+                        val fieldInteraction = remember { MutableInteractionSource() }
+                        val fieldFocused by fieldInteraction.collectIsFocusedAsState()
+                        val borderColor = when {
+                            isLinkError -> colors.danger
+                            fieldFocused -> colors.borderStrong
+                            else -> colors.border
+                        }
+                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Surface(
+                                color = colors.surface,
+                                shape = buttonShape,
+                                border = BorderStroke(1.dp, borderColor),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 12.dp, end = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    BasicTextField(
+                                        state = link,
+                                        interactionSource = fieldInteraction,
+                                        lineLimits = TextFieldLineLimits.SingleLine,
+                                        keyboardOptions = KeyboardOptions(
+                                            keyboardType = KeyboardType.Ascii,
+                                            autoCorrectEnabled = false,
+                                            imeAction = ImeAction.Go,
+                                        ),
+                                        onKeyboardAction = { parsed?.let(pairPasted) },
+                                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                            color = colors.text,
+                                            fontFamily = CodeFont,
+                                        ),
+                                        cursorBrush = SolidColor(colors.accent),
+                                        decorator = { inner ->
+                                            Box(
+                                                Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                                contentAlignment = Alignment.CenterStart,
+                                            ) {
+                                                if (link.text.isEmpty()) {
+                                                    Text(
+                                                        pasteLabel,
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        color = colors.textFaint,
+                                                    )
+                                                }
+                                                inner()
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .semantics {
+                                                contentDescription = pasteLabel
+                                                if (isLinkError) error(notALinkMsg)
+                                            },
+                                    )
+                                    IconButton(onClick = {
+                                        scope.launch {
+                                            val text = clipboard.getClipEntry()?.clipData?.takeIf { it.itemCount > 0 }
+                                                ?.getItemAt(0)?.coerceToText(context)?.toString()
+                                            if (text != null) link.setTextAndPlaceCursorAtEnd(text.trim())
+                                        }
+                                    }) {
+                                        Icon(
+                                            Icons.Outlined.ContentPaste,
+                                            stringResource(R.string.action_paste),
+                                            modifier = Modifier.size(18.dp),
+                                            tint = colors.textMuted,
+                                        )
+                                    }
+                                }
+                            }
+                            if (isLinkError) {
+                                Text(
+                                    stringResource(R.string.pair_not_a_link),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.danger,
+                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { parsed?.let(pairPasted) },
+                            enabled = parsed != null,
+                            shape = buttonShape,
+                            border = BorderStroke(1.dp, if (parsed != null) colors.borderStrong else colors.border),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (parsed != null) colors.menuBg else Color.Transparent,
+                                contentColor = colors.text,
+                                disabledContentColor = colors.textFaint,
+                            ),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        ) { Text(stringResource(R.string.pair_action)) }
+                        if (pairing != null) {
+                            // Re-pairing from a link while paired: offer the way back.
+                            TextButton(onClick = hub::cancelPairing) {
+                                Text(stringResource(R.string.action_cancel), color = colors.textMuted)
+                            }
+                        }
                     }
                 }
             }
@@ -197,40 +313,50 @@ private fun Pairing(
     onConfirm: (Boolean) -> Unit,
     onCancel: () -> Unit,
 ) {
+    val colors = HalTheme.colors
     if (connection is ConnectionState.Pairing) {
         ConfirmCode(connection.code, connection.confirmed, onConfirm, onCancel)
         return
     }
+    val refused = connection is ConnectionState.Refused
     val problem = when (connection) {
         is ConnectionState.Refused -> connection.message
         is ConnectionState.Waiting -> connection.error
         else -> null
     }
-    Card(
-        colors = if (connection is ConnectionState.Refused) {
-            CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
-        } else {
-            CardDefaults.cardColors()
-        },
+    Surface(
+        color = if (refused) colors.dangerCardBg else colors.surface,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, if (refused) colors.danger.copy(alpha = 0.35f) else colors.border),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (connection !is ConnectionState.Refused) {
-                CircularProgressIndicator(Modifier.size(28.dp).align(Alignment.CenterHorizontally))
+            if (!refused) {
+                PulsingDot(size = 10.dp, modifier = Modifier.align(Alignment.CenterHorizontally))
             }
             Text(
                 stringResource(
-                    if (connection is ConnectionState.Refused) R.string.pair_refused else R.string.pair_pairing,
+                    if (refused) R.string.pair_refused else R.string.pair_pairing,
                     host.substringAfter("://"),
                 ),
                 style = MaterialTheme.typography.titleMedium,
+                color = colors.text,
             )
-            problem?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-            if (connection is ConnectionState.Refused && problem?.contains("new code") != true) {
-                Text(stringResource(R.string.pair_new_code), style = MaterialTheme.typography.bodyMedium)
+            problem?.let {
+                Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.textMuted)
+            }
+            if (refused && problem?.contains("new code") != true) {
+                Text(
+                    stringResource(R.string.pair_new_code),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.textMuted,
+                )
             }
             TextButton(onClick = onCancel, modifier = Modifier.align(Alignment.End)) {
-                Text(stringResource(if (connection is ConnectionState.Refused) R.string.pair_scan_new else R.string.action_cancel))
+                Text(
+                    stringResource(if (refused) R.string.pair_scan_new else R.string.action_cancel),
+                    color = if (refused) colors.danger else colors.textMuted,
+                )
             }
         }
     }
@@ -242,35 +368,63 @@ private fun Pairing(
  */
 @Composable
 private fun ConfirmCode(code: String, confirmed: Boolean, onConfirm: (Boolean) -> Unit, onCancel: () -> Unit) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    val colors = HalTheme.colors
+    val buttonShape = RoundedCornerShape(8.dp)
+    Surface(
+        color = colors.surface,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
         Column(
             Modifier.padding(20.dp).fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(stringResource(R.string.pair_confirm_title), style = MaterialTheme.typography.titleMedium)
+            Text(
+                stringResource(R.string.pair_confirm_title),
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.text,
+            )
             Text(
                 code,
-                style = MaterialTheme.typography.displayMedium.copy(fontFamily = CodeFont),
-                color = MaterialTheme.colorScheme.primary,
+                style = MaterialTheme.typography.displayMedium,
+                color = colors.text,
                 modifier = Modifier.semantics { contentDescription = code.toList().joinToString(" ") },
             )
             Text(
                 stringResource(if (confirmed) R.string.pair_confirm_waiting else R.string.pair_confirm_body),
                 style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = colors.textMuted,
                 textAlign = TextAlign.Center,
             )
             if (confirmed) {
-                CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                PulsingDot(size = 10.dp)
                 TextButton(onClick = onCancel, modifier = Modifier.align(Alignment.End)) {
-                    Text(stringResource(R.string.action_cancel))
+                    Text(stringResource(R.string.action_cancel), color = colors.textMuted)
                 }
             } else {
-                Button(onClick = { onConfirm(true) }, modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = { onConfirm(true) },
+                    shape = buttonShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.accent,
+                        contentColor = colors.appBg,
+                    ),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) {
                     Text(stringResource(R.string.pair_codes_match))
                 }
-                OutlinedButton(onClick = { onConfirm(false) }, modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = { onConfirm(false) },
+                    shape = buttonShape,
+                    border = BorderStroke(1.dp, colors.borderStrong),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = colors.menuBg,
+                        contentColor = colors.text,
+                    ),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) {
                     Text(stringResource(R.string.pair_codes_differ))
                 }
             }

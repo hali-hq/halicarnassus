@@ -2,52 +2,61 @@ package com.halicarnassus.android.ui
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
-import androidx.compose.material.icons.outlined.Block
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Build
-import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material.icons.outlined.ExpandLess
-import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Language
-import androidx.compose.material.icons.outlined.Lightbulb
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -57,12 +66,17 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.halicarnassus.android.R
 import com.halicarnassus.core.AnswerInfo
 import com.halicarnassus.core.ItemBody
@@ -96,14 +110,19 @@ fun contentType(item: ItemView): Int = when (item.body) {
 }
 
 @Composable
-fun TranscriptItem(item: ItemView, actions: TranscriptActions, modifier: Modifier = Modifier) {
-    val padded = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
+fun TranscriptItem(
+    item: ItemView,
+    actions: TranscriptActions,
+    inRunningTurn: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val padded = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
     when (val body = item.body) {
-        is ItemBody.User -> UserMessage(body, padded)
-        is ItemBody.Assistant -> SelectionContainer(padded) { Markdown(body.blocks) }
+        is ItemBody.User -> UserMessage(body, padded.padding(top = 6.dp))
+        is ItemBody.Assistant -> SelectionContainer(padded.padding(vertical = 2.dp)) { Markdown(body.blocks) }
         is ItemBody.Thinking -> Thinking(body, padded)
-        is ItemBody.Tool -> ToolRow(item.id, body.tool, actions, padded)
-        is ItemBody.TurnEnd -> TurnEnd(body, actions.stoppedByUser(item), padded)
+        is ItemBody.Tool -> ToolRow(item.id, body.tool, actions, inRunningTurn, padded)
+        is ItemBody.TurnEnd -> TurnEnd(body, actions.stoppedByUser(item), padded.padding(vertical = 4.dp))
         is ItemBody.Notice -> Notice(body, padded)
         ItemBody.Unknown -> Unit
     }
@@ -111,12 +130,14 @@ fun TranscriptItem(item: ItemView, actions: TranscriptActions, modifier: Modifie
 
 @Composable
 private fun UserMessage(body: ItemBody.User, modifier: Modifier) {
+    val colors = HalTheme.colors
+    val fromOther = body.sender != null
     Column(modifier.padding(start = 48.dp), horizontalAlignment = Alignment.End) {
         body.sender?.let {
             Text(
                 it,
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = colors.textMuted,
                 modifier = Modifier.padding(bottom = 4.dp, end = 4.dp),
             )
         }
@@ -130,9 +151,10 @@ private fun UserMessage(body: ItemBody.User, modifier: Modifier) {
         }
         if (body.text.isNotBlank()) {
             Surface(
-                color = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp),
+                color = if (fromOther) colors.surface else colors.userBubble,
+                contentColor = colors.text,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, if (fromOther) colors.accentSoft else colors.border),
             ) {
                 SelectionContainer {
                     Text(
@@ -148,40 +170,51 @@ private fun UserMessage(body: ItemBody.User, modifier: Modifier) {
 
 @Composable
 private fun Thinking(body: ItemBody.Thinking, modifier: Modifier) {
+    val colors = HalTheme.colors
     var open by rememberSaveable { mutableStateOf(false) }
     Column(modifier.animateContentSize()) {
         Row(
-            Modifier.clickable(
-                onClickLabel = stringResource(if (open) R.string.action_collapse else R.string.action_expand),
-            ) { open = !open }.padding(vertical = 4.dp),
+            Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(
+                    onClickLabel = stringResource(if (open) R.string.action_collapse else R.string.action_expand),
+                ) { open = !open }
+                .heightIn(min = 40.dp)
+                .padding(horizontal = 4.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Icon(
-                Icons.Outlined.Lightbulb,
+                painterResource(R.drawable.ic_sparkle),
                 contentDescription = null,
-                modifier = Modifier.size(18.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(14.dp),
+                tint = colors.textFaint,
             )
-            Spacer(Modifier.width(8.dp))
             Text(
                 stringResource(if (body.streaming) R.string.thinking_now else R.string.thinking),
                 style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = colors.textFaint,
             )
             Icon(
-                if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                if (open) Icons.Outlined.KeyboardArrowDown else Icons.AutoMirrored.Outlined.KeyboardArrowRight,
                 contentDescription = null,
-                modifier = Modifier.size(18.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
+                tint = colors.textFaint,
             )
+            if (body.streaming) {
+                PulsingDot(color = colors.accent, size = 6.dp)
+            }
         }
-        if (open) {
-            Text(
-                body.text,
-                style = MaterialTheme.typography.bodyMedium.copy(fontStyle = FontStyle.Italic),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 26.dp, top = 2.dp),
-            )
+        if (open && body.text.isNotBlank()) {
+            Row(Modifier.height(IntrinsicSize.Min).padding(start = 10.dp, top = 2.dp, bottom = 4.dp)) {
+                Box(Modifier.width(1.dp).fillMaxHeight().background(colors.border))
+                Text(
+                    body.text,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.textMuted,
+                    modifier = Modifier.padding(start = 12.dp),
+                )
+            }
         }
     }
 }
@@ -197,110 +230,178 @@ private fun toolIcon(name: String): ImageVector = when (name.lowercase(Locale.RO
     else -> Icons.Outlined.Build
 }
 
-/** A tool call: one line until tapped. Permission prompts and questions show at once. */
+/**
+ * A tool call, matching desktop `plugins/conversation`:
+ * - Normal calls: flat borderless row with monospace summary and green/red/pulsing status.
+ * - Pending permissions: amber-tinted bordered card.
+ * - Pending questions: standalone sand-tinted bordered card; answered questions collapse to a compact Q/A summary.
+ */
 @Composable
-private fun ToolRow(id: Long, tool: ToolView, actions: TranscriptActions, modifier: Modifier) {
+private fun ToolRow(
+    id: Long,
+    tool: ToolView,
+    actions: TranscriptActions,
+    inRunningTurn: Boolean,
+    modifier: Modifier,
+) {
+    val colors = HalTheme.colors
+    if (tool.questions.isNotEmpty()) {
+        if (tool.answers.isEmpty()) {
+            QuestionCard(id, tool, actions.failures, modifier) {
+                actions.answerQuestion(id, it)
+            }
+        } else {
+            AnsweredQuestions(tool, modifier)
+        }
+        return
+    }
+
     var open by rememberSaveable { mutableStateOf(false) }
+    val permission = tool.permission
+    val pending = permission is PermissionState.Pending
+    val denied = permission == PermissionState.Denied
     val failed = tool.output?.error == true
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = RoundedCornerShape(14.dp),
-        modifier = modifier,
-    ) {
+    val succeeded = tool.output != null && !failed && !denied
+    val inFlight = tool.output == null && inRunningTurn && !denied && !pending
+
+    val toolContent: @Composable () -> Unit = {
         Column(Modifier.animateContentSize()) {
             Row(
                 Modifier
                     .fillMaxWidth()
+                    .clip(RoundedCornerShape(6.dp))
                     .clickable(
                         onClickLabel = stringResource(if (open) R.string.action_collapse else R.string.action_expand),
                     ) { open = !open }
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .heightIn(min = 42.dp)
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Icon(
                     toolIcon(tool.name),
                     contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(15.dp),
+                    tint = if (pending) colors.textMuted else colors.textFaint,
                 )
-                Spacer(Modifier.width(10.dp))
-                Text(tool.name, style = MaterialTheme.typography.labelLarge)
-                Spacer(Modifier.width(8.dp))
+                Text(
+                    tool.name,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (pending) colors.text else colors.textMuted,
+                    maxLines = 1,
+                )
                 Text(
                     tool.summary,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = CodeFont, fontSize = 12.sp),
+                    color = if (pending) colors.textMuted else colors.textFaint,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 when {
-                    tool.permission == PermissionState.Denied -> Icon(
-                        Icons.Outlined.Block,
-                        contentDescription = stringResource(R.string.permission_denied),
-                        modifier = Modifier.size(18.dp),
-                        tint = MaterialTheme.colorScheme.error,
+                    denied -> HalPill(
+                        text = stringResource(R.string.permission_denied),
+                        fg = colors.danger,
+                        bg = colors.dangerSoft,
                     )
                     failed -> Icon(
-                        Icons.Outlined.ErrorOutline,
+                        Icons.Outlined.Close,
                         contentDescription = stringResource(R.string.cd_tool_failed),
-                        modifier = Modifier.size(18.dp),
-                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(15.dp),
+                        tint = colors.danger,
                     )
+                    succeeded -> Icon(
+                        Icons.Outlined.Check,
+                        contentDescription = stringResource(R.string.cd_tool_succeeded),
+                        modifier = Modifier.size(15.dp),
+                        tint = colors.success,
+                    )
+                    inFlight -> PulsingDot(color = colors.accent, size = 7.dp)
                 }
                 Icon(
-                    if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                    if (open) Icons.Outlined.KeyboardArrowDown else Icons.AutoMirrored.Outlined.KeyboardArrowRight,
                     contentDescription = null,
-                    modifier = Modifier.size(20.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp),
+                    tint = if (pending) colors.textMuted else colors.textFaint,
                 )
-            }
-            val permission = tool.permission
-            if (permission is PermissionState.Pending) {
-                PermissionPrompt(tool.name, permission, actions.failures, Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp)) {
-                    allow, remember -> actions.answerPermission(id, allow, remember)
-                }
-            }
-            if (tool.questions.isNotEmpty()) {
-                if (tool.answers.isEmpty()) {
-                    QuestionForm(id, tool.questions, actions.failures, Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp)) {
-                        actions.answerQuestion(id, it)
-                    }
-                } else {
-                    Answers(tool.answers, Modifier.padding(start = 40.dp, end = 12.dp, bottom = 12.dp))
-                }
             }
             if (tool.images.isNotEmpty()) {
                 Row(
-                    Modifier.horizontalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                    Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .padding(start = 22.dp, top = 4.dp, bottom = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     tool.images.forEach { HalThumbnail(it, 120.dp) }
                 }
             }
             AnimatedVisibility(open) {
-                Column(
-                    Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ToolDetails(tool, Modifier.padding(start = 22.dp, top = 4.dp, bottom = 4.dp))
+            }
+        }
+    }
+
+    if (permission is PermissionState.Pending) {
+        Surface(
+            color = colors.warningCardBg,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, colors.warning.copy(alpha = 0.35f)),
+            modifier = modifier,
+        ) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    CodeBlock(tool.input, label = stringResource(R.string.tool_input))
-                    tool.output?.let { output ->
-                        if (output.text.isNotEmpty()) {
-                            CodeBlock(
-                                output.text,
-                                label = stringResource(if (output.error) R.string.tool_error else R.string.tool_output),
-                                error = output.error,
-                            )
-                        }
-                        if (output.truncated) {
-                            Text(
-                                stringResource(R.string.tool_truncated),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
+                    Icon(
+                        Icons.Outlined.Shield,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = colors.warning,
+                    )
+                    Text(
+                        stringResource(R.string.permission_ask, tool.name),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.text,
+                    )
                 }
+                permission.description?.takeIf { it.isNotBlank() }?.let { desc ->
+                    Text(desc, style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
+                }
+                toolContent()
+                PermissionButtons(permission, actions.failures) { allow, remember ->
+                    actions.answerPermission(id, allow, remember)
+                }
+            }
+        }
+    } else {
+        Box(modifier) {
+            toolContent()
+        }
+    }
+}
+
+@Composable
+private fun ToolDetails(tool: ToolView, modifier: Modifier = Modifier) {
+    val colors = HalTheme.colors
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (tool.input.isNotBlank()) {
+            CodeBlock(tool.input, label = stringResource(R.string.tool_input))
+        }
+        tool.output?.let { output ->
+            if (output.text.isNotEmpty()) {
+                CodeBlock(
+                    output.text,
+                    label = stringResource(if (output.error) R.string.tool_error else R.string.tool_output),
+                    error = output.error,
+                )
+            }
+            if (output.truncated) {
+                Text(
+                    stringResource(R.string.tool_truncated),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textFaint,
+                )
             }
         }
     }
@@ -308,193 +409,423 @@ private fun ToolRow(id: Long, tool: ToolView, actions: TranscriptActions, modifi
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PermissionPrompt(
-    tool: String,
+private fun PermissionButtons(
     permission: PermissionState.Pending,
     failures: Int,
-    modifier: Modifier,
     onAnswer: (allow: Boolean, remember: Boolean) -> Unit,
 ) {
+    val colors = HalTheme.colors
     // Disabled once answered, until the Mac's update replaces this row.
     var answered by remember(permission, failures) { mutableStateOf(false) }
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-            permission.description?.let { stringResource(R.string.permission_ask_why, tool, it) }
-                ?: stringResource(R.string.permission_ask, tool),
-            style = MaterialTheme.typography.bodyMedium,
-        )
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), modifier = Modifier.fillMaxWidth()) {
-            OutlinedButton(enabled = !answered, onClick = { answered = true; onAnswer(false, false) }) {
-                Text(stringResource(R.string.permission_deny))
+    val shape = RoundedCornerShape(8.dp)
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        TextButton(
+            enabled = !answered,
+            shape = shape,
+            onClick = { answered = true; onAnswer(false, false) },
+        ) {
+            Text(stringResource(R.string.permission_deny), color = colors.textMuted)
+        }
+        if (permission.canRemember) {
+            OutlinedButton(
+                enabled = !answered,
+                shape = shape,
+                border = BorderStroke(1.dp, colors.borderStrong),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = colors.menuBg,
+                    contentColor = colors.text,
+                ),
+                onClick = { answered = true; onAnswer(true, true) },
+            ) {
+                Text(stringResource(R.string.permission_always))
             }
-            if (permission.canRemember) {
-                FilledTonalButton(enabled = !answered, onClick = { answered = true; onAnswer(true, true) }) {
-                    Text(stringResource(R.string.permission_always))
-                }
-            }
-            Button(enabled = !answered, onClick = { answered = true; onAnswer(true, false) }) {
-                Text(stringResource(R.string.permission_allow))
-            }
+        }
+        Button(
+            enabled = !answered,
+            shape = shape,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = colors.accent,
+                contentColor = colors.appBg,
+                disabledContainerColor = colors.surfaceHover,
+                disabledContentColor = colors.textFaint,
+            ),
+            onClick = { answered = true; onAnswer(true, false) },
+        ) {
+            Text(stringResource(R.string.permission_allow))
         }
     }
 }
 
-/** The agent's questions: pick an option (or several), or write your own. */
+/** The agent's questions: standalone sand-tinted card with bordered option cards. */
 @Composable
-private fun QuestionForm(
+private fun QuestionCard(
     id: Long,
-    questions: List<QuestionView>,
+    tool: ToolView,
     failures: Int,
     modifier: Modifier,
     onSubmit: (List<AnswerInfo>) -> Unit,
 ) {
+    val colors = HalTheme.colors
+    val questions = tool.questions
     val chosen = remember(id) { mutableStateMapOf<Int, Set<String>>() }
     val other = remember(id) { mutableStateMapOf<Int, Boolean>() }
     var sent by remember(id, failures) { mutableStateOf(false) }
+    var openDetails by rememberSaveable(id) { mutableStateOf(false) }
+    val hasDetails = tool.input.isNotBlank() || tool.output != null
     val otherTexts = questions.indices.map { rememberTextFieldState() }
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        questions.forEachIndexed { q, question ->
-            Column(Modifier.selectableGroup()) {
-                if (question.header.isNotBlank()) {
-                    Text(question.header, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                }
-                Text(question.question, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(bottom = 4.dp))
-                val picked = chosen[q].orEmpty()
-                question.options.forEach { option ->
-                    val selected = option.label in picked
-                    val pick = {
-                        chosen[q] = if (question.multiSelect) {
-                            if (selected) picked - option.label else picked + option.label
+    val otherHint = stringResource(R.string.question_other_hint)
+    Surface(
+        color = colors.accentCardBg,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.40f)),
+        modifier = modifier,
+    ) {
+        Column(Modifier.animateContentSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(6.dp))
+                    .let { base ->
+                        if (hasDetails) {
+                            base.clickable(
+                                onClickLabel = stringResource(if (openDetails) R.string.action_collapse else R.string.action_expand),
+                            ) { openDetails = !openDetails }
                         } else {
-                            other[q] = false
-                            setOf(option.label)
+                            base
                         }
                     }
-                    OptionRow(
-                        label = option.label,
-                        description = option.description,
-                        selected = selected,
-                        multi = question.multiSelect,
-                        onClick = pick,
-                    )
-                }
-                val writing = other[q] == true
-                OptionRow(
-                    label = stringResource(R.string.question_other),
-                    description = "",
-                    selected = writing,
-                    multi = question.multiSelect,
-                    onClick = {
-                        other[q] = !writing || !question.multiSelect
-                        if (!question.multiSelect) chosen[q] = emptySet()
-                    },
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Outlined.HelpOutline,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                    tint = colors.accent,
                 )
-                if (writing) {
-                    OutlinedTextField(
-                        state = otherTexts[q],
-                        placeholder = { Text(stringResource(R.string.question_other_hint)) },
-                        modifier = Modifier.fillMaxWidth().padding(start = 48.dp),
+                Text(
+                    stringResource(if (questions.size == 1) R.string.question_title_one else R.string.question_title_many),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.text,
+                    modifier = Modifier.weight(1f),
+                )
+                if (hasDetails) {
+                    Icon(
+                        if (openDetails) Icons.Outlined.KeyboardArrowDown else Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = colors.textMuted,
                     )
                 }
             }
+            if (tool.images.isNotEmpty()) {
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    tool.images.forEach { HalThumbnail(it, 120.dp) }
+                }
+            }
+            AnimatedVisibility(openDetails && hasDetails) {
+                ToolDetails(tool)
+            }
+            questions.forEachIndexed { q, question ->
+                Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (question.header.isNotBlank() || question.multiSelect) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (question.header.isNotBlank()) {
+                                HalPill(
+                                    text = question.header,
+                                    fg = colors.textMuted,
+                                    bg = colors.surfaceHover,
+                                )
+                            }
+                            if (question.multiSelect) {
+                                Text(
+                                    stringResource(R.string.question_choose_any),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.textMuted,
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        question.question,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.text,
+                    )
+                    val picked = chosen[q].orEmpty()
+                    question.options.forEach { option ->
+                        val selected = option.label in picked
+                        val pick = {
+                            chosen[q] = if (question.multiSelect) {
+                                if (selected) picked - option.label else picked + option.label
+                            } else {
+                                other[q] = false
+                                setOf(option.label)
+                            }
+                        }
+                        OptionRow(
+                            label = option.label,
+                            description = option.description,
+                            selected = selected,
+                            multi = question.multiSelect,
+                            onClick = pick,
+                        )
+                    }
+                    val writing = other[q] == true
+                    OptionRow(
+                        label = stringResource(R.string.question_other),
+                        description = "",
+                        selected = writing,
+                        multi = question.multiSelect,
+                        onClick = {
+                            other[q] = !writing || !question.multiSelect
+                            if (!question.multiSelect) chosen[q] = emptySet()
+                        },
+                    )
+                    if (writing) {
+                        Surface(
+                            color = colors.appBg,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, colors.borderStrong),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Box(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                                if (otherTexts[q].text.isEmpty()) {
+                                    Text(
+                                        otherHint,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.textFaint,
+                                    )
+                                }
+                                BasicTextField(
+                                    state = otherTexts[q],
+                                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.text),
+                                    cursorBrush = SolidColor(colors.accent),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .semantics { contentDescription = otherHint },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            val answers = questions.mapIndexed { q, question ->
+                val own = otherTexts[q].text.toString().trim().takeIf { other[q] == true && it.isNotEmpty() }
+                val parts = question.options.map { it.label }.filter { it in chosen[q].orEmpty() } + listOfNotNull(own)
+                AnswerInfo(question.question, parts.joinToString(", "))
+            }
+            Button(
+                enabled = !sent && answers.all { it.answer.isNotEmpty() },
+                shape = RoundedCornerShape(8.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.accent,
+                    contentColor = colors.appBg,
+                    disabledContainerColor = colors.surfaceHover,
+                    disabledContentColor = colors.textFaint,
+                ),
+                onClick = { sent = true; onSubmit(answers) },
+                modifier = Modifier.align(Alignment.End),
+            ) { Text(stringResource(R.string.question_submit)) }
         }
-        val answers = questions.mapIndexed { q, question ->
-            val own = otherTexts[q].text.toString().trim().takeIf { other[q] == true && it.isNotEmpty() }
-            val parts = question.options.map { it.label }.filter { it in chosen[q].orEmpty() } + listOfNotNull(own)
-            AnswerInfo(question.question, parts.joinToString(", "))
-        }
-        Button(
-            enabled = !sent && answers.all { it.answer.isNotEmpty() },
-            onClick = { sent = true; onSubmit(answers) },
-            modifier = Modifier.align(Alignment.End),
-        ) { Text(stringResource(R.string.question_submit)) }
     }
 }
 
 @Composable
 private fun OptionRow(label: String, description: String, selected: Boolean, multi: Boolean, onClick: () -> Unit) {
+    val colors = HalTheme.colors
+    val shape = RoundedCornerShape(8.dp)
     val rowModifier = if (multi) {
         Modifier.toggleable(value = selected, role = Role.Checkbox, onValueChange = { onClick() })
     } else {
         Modifier.selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
     }
-    Row(rowModifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (multi) Checkbox(checked = selected, onCheckedChange = null, modifier = Modifier.padding(12.dp))
-        else RadioButton(selected = selected, onClick = null, modifier = Modifier.padding(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(label, style = MaterialTheme.typography.bodyLarge)
-            if (description.isNotBlank()) {
-                Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Surface(
+        color = if (selected) colors.surfaceOpaque else colors.appBg,
+        shape = shape,
+        border = BorderStroke(1.dp, if (selected) colors.accent else colors.border),
+        modifier = Modifier.fillMaxWidth().clip(shape).then(rowModifier),
+    ) {
+        Row(
+            Modifier.heightIn(min = 48.dp).padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (multi) {
+                Checkbox(
+                    checked = selected,
+                    onCheckedChange = null,
+                    colors = CheckboxDefaults.colors(
+                        checkedColor = colors.accent,
+                        checkmarkColor = colors.appBg,
+                        uncheckedColor = colors.borderStrong,
+                    ),
+                )
+            } else {
+                RadioButton(
+                    selected = selected,
+                    onClick = null,
+                    colors = RadioButtonDefaults.colors(
+                        selectedColor = colors.accent,
+                        unselectedColor = colors.borderStrong,
+                    ),
+                )
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(label, style = MaterialTheme.typography.bodyMedium, color = colors.text)
+                if (description.isNotBlank()) {
+                    Text(description, style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
+                }
             }
         }
     }
 }
 
+/** Answered questions collapse to a quiet Q → A summary matching desktop, with expandable details & images. */
 @Composable
-private fun Answers(answers: List<AnswerInfo>, modifier: Modifier) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        answers.forEach { answer ->
-            Text(answer.question, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Row(verticalAlignment = Alignment.CenterVertically) {
+private fun AnsweredQuestions(tool: ToolView, modifier: Modifier) {
+    val colors = HalTheme.colors
+    var openDetails by rememberSaveable { mutableStateOf(false) }
+    val hasDetails = tool.input.isNotBlank() || tool.output != null
+    Column(modifier.animateContentSize().padding(horizontal = 4.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(6.dp))
+                .let { base ->
+                    if (hasDetails) {
+                        base.clickable(
+                            onClickLabel = stringResource(if (openDetails) R.string.action_collapse else R.string.action_expand),
+                        ) { openDetails = !openDetails }
+                    } else {
+                        base
+                    }
+                }
+                .heightIn(min = 36.dp)
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                Icons.AutoMirrored.Outlined.HelpOutline,
+                contentDescription = null,
+                modifier = Modifier.size(14.dp),
+                tint = colors.textFaint,
+            )
+            Text(
+                stringResource(R.string.question_answered),
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.textMuted,
+                modifier = Modifier.weight(1f),
+            )
+            if (hasDetails) {
                 Icon(
-                    Icons.Outlined.CheckCircle,
+                    if (openDetails) Icons.Outlined.KeyboardArrowDown else Icons.AutoMirrored.Outlined.KeyboardArrowRight,
                     contentDescription = null,
                     modifier = Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.primary,
+                    tint = colors.textFaint,
                 )
-                Spacer(Modifier.width(6.dp))
-                Text(answer.answer, style = MaterialTheme.typography.bodyMedium)
             }
+        }
+        tool.answers.forEach { answer ->
+            Column(Modifier.padding(start = 22.dp)) {
+                Text(answer.question, style = MaterialTheme.typography.bodySmall, color = colors.textFaint)
+                Text(answer.answer, style = MaterialTheme.typography.bodyMedium, color = colors.text)
+            }
+        }
+        if (tool.images.isNotEmpty()) {
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()).padding(start = 22.dp, top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                tool.images.forEach { HalThumbnail(it, 120.dp) }
+            }
+        }
+        AnimatedVisibility(openDetails && hasDetails) {
+            ToolDetails(tool, Modifier.padding(start = 22.dp, top = 4.dp))
         }
     }
 }
 
 @Composable
 private fun TurnEnd(body: ItemBody.TurnEnd, stoppedByUser: Boolean, modifier: Modifier) {
+    val colors = HalTheme.colors
     // A stop the user asked for isn't a failure.
     val stopped = body.subtype == "interrupted" || stoppedByUser
     val failed = body.error && !stopped
+    val lead = when {
+        stopped -> body.durationMs?.let { stringResource(R.string.turn_stopped_for, duration(it)) }
+            ?: stringResource(R.string.turn_stopped)
+        failed && body.subtype == "error_max_turns" -> stringResource(R.string.turn_max_turns)
+        failed -> stringResource(R.string.turn_failed, body.subtype.replace('_', ' '))
+        else -> body.durationMs?.let { stringResource(R.string.turn_worked_for, duration(it)) }
+            ?: stringResource(R.string.turn_worked)
+    }
     val parts = buildList {
-        add(
-            if (stopped) {
-                stringResource(R.string.turn_stopped)
-            } else if (failed) {
-                stringResource(R.string.turn_failed, body.subtype.replace('_', ' '))
-            } else {
-                stringResource(R.string.turn_done)
-            },
-        )
-        body.durationMs?.let { add(duration(it)) }
-        body.costUsd?.let { add(String.format(Locale.US, "$%.2f", it)) }
+        add(lead)
+        body.costUsd?.takeIf { it > 0.0 }?.let { add(String.format(Locale.US, "$%.2f", it)) }
     }
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-        HorizontalDivider(Modifier.weight(1f))
+        Box(Modifier.width(16.dp).height(1.dp).background(colors.borderStrong))
+        Spacer(Modifier.width(10.dp))
         Text(
             parts.joinToString(" · "),
             style = MaterialTheme.typography.labelSmall,
-            color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 12.dp),
+            color = if (failed) colors.danger else colors.textFaint,
         )
-        HorizontalDivider(Modifier.weight(1f))
+        Spacer(Modifier.width(10.dp))
+        Box(Modifier.weight(1f).height(1.dp).background(colors.border))
     }
 }
 
 private fun duration(ms: Long): String {
+    if (ms < 10_000) {
+        return String.format(Locale.US, "%.1fs", ms / 1000.0)
+    }
     val seconds = ms / 1000
     return if (seconds < 60) "${seconds}s" else "${seconds / 60}m ${seconds % 60}s"
 }
 
 @Composable
 private fun Notice(body: ItemBody.Notice, modifier: Modifier) {
-    val color = if (body.error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
-    Row(modifier, horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-        Icon(
-            if (body.error) Icons.Outlined.ErrorOutline else Icons.Outlined.Info,
-            contentDescription = null,
-            modifier = Modifier.size(16.dp),
-            tint = color,
-        )
-        Spacer(Modifier.width(6.dp))
-        Text(body.text, style = MaterialTheme.typography.labelMedium, color = color)
+    val colors = HalTheme.colors
+    val iconTint = if (body.error) colors.danger else colors.textMuted
+    Surface(
+        color = if (body.error) colors.dangerCardBg else colors.surface,
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(
+            1.dp,
+            if (body.error) colors.danger.copy(alpha = 0.30f) else colors.border,
+        ),
+        modifier = modifier,
+    ) {
+        Row(
+            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                if (body.error) Icons.Outlined.ErrorOutline else Icons.Outlined.Info,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                tint = iconTint,
+            )
+            Text(
+                body.text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.text,
+                modifier = Modifier.weight(1f),
+            )
+        }
     }
 }

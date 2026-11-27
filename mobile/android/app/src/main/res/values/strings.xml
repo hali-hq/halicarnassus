@@ -21,6 +21,21 @@
     <string name="key_problem_forget_body">This phone forgets the Mac it was paired with. Scan a new code from the Mac to use it again.</string>
     <string name="key_problem_body">The pairing is still here, but Android\'s key store didn\'t answer (%1$s).</string>
 
+    <!-- Appearance -->
+    <string name="action_appearance">Appearance</string>
+    <string name="appearance_title">Appearance</string>
+    <string name="appearance_theme_heading">Theme</string>
+    <string name="theme_system">System</string>
+    <string name="theme_system_desc">Follow Android\'s light and dark setting</string>
+    <string name="theme_dark">Dark</string>
+    <string name="theme_dark_desc">Neutral zinc surfaces with a sand accent</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_light_desc">Warm parchment and cream, easy on the eyes</string>
+    <string name="theme_oled">OLED Black</string>
+    <string name="theme_oled_desc">Pure black backgrounds, so OLED screens switch pixels off</string>
+    <string name="theme_glass">Glass</string>
+    <string name="theme_glass_desc">Cool frosted slate panels with translucent edges</string>
+
     <!-- Actions -->
     <string name="action_retry">Retry</string>
     <string name="action_pair_again">Pair again</string>
@@ -36,15 +51,21 @@
     <string name="action_stop">Stop</string>
     <string name="action_attach_photos">Add photos</string>
     <string name="action_paste">Paste</string>
+    <string name="action_copy">Copy</string>
+    <string name="action_copied">Copied</string>
+    <string name="code_plain">text</string>
     <string name="action_expand">Show details</string>
     <string name="action_collapse">Hide details</string>
     <string name="action_scroll_to_end">Jump to the latest</string>
 
     <!-- Content descriptions -->
     <string name="cd_needs_input">Needs your input</string>
+    <string name="cd_working">Working</string>
+    <string name="cd_unseen">Finished</string>
     <string name="cd_image">Image</string>
     <string name="cd_remove_photo">Remove photo</string>
     <string name="cd_tool_failed">Failed</string>
+    <string name="cd_tool_succeeded">Done</string>
 
     <!-- Pairing -->
     <string name="pair_title">Pair with your Mac</string>
@@ -91,27 +112,34 @@
     <string name="thread_cant_open">Couldn\'t open this thread</string>
     <string name="thread_empty">No messages yet</string>
     <string name="thread_working">Working…</string>
-    <string name="thinking">Thinking</string>
+    <string name="thinking">Thought</string>
     <string name="thinking_now">Thinking…</string>
     <string name="tool_input">Input</string>
     <string name="tool_output">Output</string>
     <string name="tool_error">Error</string>
     <string name="tool_truncated">Cut short: the rest is on the Mac</string>
     <string name="permission_ask">Allow %1$s?</string>
-    <string name="permission_ask_why">Allow %1$s? %2$s</string>
     <string name="permission_allow">Allow</string>
     <string name="permission_always">Always allow</string>
     <string name="permission_deny">Deny</string>
     <string name="permission_denied">Denied</string>
+    <string name="question_title_one">The agent has a question</string>
+    <string name="question_title_many">The agent has some questions</string>
+    <string name="question_choose_any">choose any</string>
+    <string name="question_answered">You answered</string>
     <string name="question_other">Something else</string>
     <string name="question_other_hint">Your answer</string>
     <string name="question_submit">Answer</string>
-    <string name="turn_done">Done</string>
-    <string name="turn_stopped">Stopped</string>
+    <string name="turn_worked">Worked</string>
+    <string name="turn_worked_for">Worked for %1$s</string>
+    <string name="turn_stopped">Interrupted</string>
+    <string name="turn_stopped_for">Interrupted after %1$s</string>
+    <string name="turn_max_turns">Stopped: max turns</string>
     <string name="turn_failed">Ended: %1$s</string>
     <string name="composer_message">Message</string>
     <string name="composer_steer">Steer the agent</string>
-    <string name="composer_queue">Queue for after this turn</string>
+    <string name="composer_queue">Queue</string>
+    <string name="composer_queue_cd">Queue for after this turn</string>
     <string name="pending_waiting">Waiting to send · kept while the app is open</string>
     <string name="pending_heading">Waiting to send</string>
     <string name="pending_new_thread">New thread: %1$s</string>

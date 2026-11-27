@@ -1,30 +1,52 @@
 package com.halicarnassus.android.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.os.Build
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -37,12 +59,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
-import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.halicarnassus.android.R
 import com.halicarnassus.core.MdAlign
 import com.halicarnassus.core.MdBlock
 import com.halicarnassus.core.MdSpan
+import kotlinx.coroutines.delay
 
 /** Markdown the core parsed, drawn with Compose's own text. */
 @Composable
@@ -54,6 +78,7 @@ fun Markdown(blocks: List<MdBlock>, modifier: Modifier = Modifier) {
 
 @Composable
 private fun MarkdownBlock(block: MdBlock) {
+    val colors = HalTheme.colors
     val type = MaterialTheme.typography
     when (block) {
         is MdBlock.Paragraph -> RichText(block.spans, type.bodyLarge)
@@ -69,10 +94,14 @@ private fun MarkdownBlock(block: MdBlock) {
         is MdBlock.Code -> CodeBlock(block.code, label = block.language)
         is MdBlock.Quote -> Row(Modifier.height(IntrinsicSize.Min)) {
             Box(
-                Modifier.width(3.dp).fillMaxHeight().clip(RoundedCornerShape(2.dp))
-                    .background(MaterialTheme.colorScheme.outlineVariant),
+                Modifier
+                    .width(2.dp)
+                    .fillMaxHeight()
+                    .background(colors.borderStrong),
             )
-            Markdown(block.blocks, Modifier.padding(start = 12.dp))
+            CompositionLocalProvider(LocalContentColor provides colors.textMuted) {
+                Markdown(block.blocks, Modifier.padding(start = 12.dp))
+            }
         }
         is MdBlock.ItemList -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             block.items.forEachIndexed { i, item ->
@@ -86,7 +115,7 @@ private fun MarkdownBlock(block: MdBlock) {
                     Text(
                         marker,
                         style = type.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = colors.textFaint,
                         textAlign = TextAlign.End,
                         modifier = Modifier.widthIn(min = 20.dp).padding(end = 8.dp),
                     )
@@ -95,19 +124,28 @@ private fun MarkdownBlock(block: MdBlock) {
             }
         }
         is MdBlock.Table -> Table(block)
-        MdBlock.Rule -> HorizontalDivider()
+        MdBlock.Rule -> HorizontalDivider(color = colors.border)
     }
 }
 
 @Composable
 private fun RichText(spans: List<MdSpan>, style: TextStyle) {
-    val codeBackground = MaterialTheme.colorScheme.surfaceContainerHighest
-    val link = MaterialTheme.colorScheme.primary
-    val text = remember(spans, codeBackground, link) { annotate(spans, codeBackground, link) }
-    Text(text, style = style)
+    val colors = HalTheme.colors
+    val codeBackground = colors.surfaceRaised.compositeOver(colors.appBg)
+    val codeColor = colors.accentHover
+    val link = colors.info
+    val text = remember(spans, codeBackground, codeColor, link) {
+        annotate(spans, codeBackground, codeColor, link)
+    }
+    Text(text, style = style, color = LocalContentColor.current)
 }
 
-private fun annotate(spans: List<MdSpan>, codeBackground: Color, linkColor: Color): AnnotatedString =
+private fun annotate(
+    spans: List<MdSpan>,
+    codeBackground: Color,
+    codeColor: Color,
+    linkColor: Color,
+): AnnotatedString =
     buildAnnotatedString {
         for (span in spans) {
             val style = SpanStyle(
@@ -115,6 +153,7 @@ private fun annotate(spans: List<MdSpan>, codeBackground: Color, linkColor: Colo
                 fontStyle = if (span.italic) FontStyle.Italic else null,
                 textDecoration = if (span.strike) TextDecoration.LineThrough else null,
                 fontFamily = if (span.code) CodeFont else null,
+                color = if (span.code) codeColor else Color.Unspecified,
                 background = if (span.code) codeBackground else Color.Unspecified,
             )
             // The core only passes web links; check again before making one tappable.
@@ -130,29 +169,81 @@ private fun annotate(spans: List<MdSpan>, codeBackground: Color, linkColor: Colo
         }
     }
 
-/** Code and tool output: monospace, scrolling sideways rather than wrapping. */
+/** Code and tool output: monospace, bordered, with language header and Copy button. */
 @Composable
 fun CodeBlock(code: String, modifier: Modifier = Modifier, label: String? = null, error: Boolean = false) {
+    val colors = HalTheme.colors
+    val context = LocalContext.current
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500)
+            copied = false
+        }
+    }
+    val borderColor = if (error) colors.danger.copy(alpha = 0.35f) else colors.border
+    val headerLabel = label?.takeIf { it.isNotBlank() } ?: stringResource(R.string.code_plain)
     Surface(
-        color = if (error) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
-        contentColor = if (error) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface,
-        shape = RoundedCornerShape(12.dp),
+        color = colors.codeBg,
+        contentColor = if (error) colors.danger else colors.text,
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, borderColor),
         modifier = modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-            if (!label.isNullOrBlank()) {
+        Column {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
-                    label,
+                    headerLabel,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(bottom = 4.dp),
+                    color = if (error) colors.danger else colors.textFaint,
+                    modifier = Modifier.weight(1f),
                 )
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable {
+                            val clip = context.getSystemService(ClipboardManager::class.java)
+                            clip?.setPrimaryClip(ClipData.newPlainText(headerLabel, code))
+                            // Android 13+ shows its own system clipboard confirmation toast.
+                            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                                copied = true
+                            }
+                        }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
+                        contentDescription = null,
+                        modifier = Modifier.size(13.dp),
+                        tint = if (copied) colors.success else colors.textFaint,
+                    )
+                    Text(
+                        stringResource(if (copied) R.string.action_copied else R.string.action_copy),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (copied) colors.success else colors.textFaint,
+                    )
+                }
             }
+            HorizontalDivider(color = borderColor)
             Text(
                 code,
-                style = MaterialTheme.typography.bodySmall.copy(fontFamily = CodeFont),
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = CodeFont,
+                    lineHeight = 19.sp,
+                ),
+                color = if (error) colors.danger else colors.text,
                 softWrap = false,
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
             )
         }
     }
@@ -161,14 +252,31 @@ fun CodeBlock(code: String, modifier: Modifier = Modifier, label: String? = null
 /** A table whose columns are as wide as their widest cell (within limits). */
 @Composable
 private fun Table(table: MdBlock.Table) {
-    val cellColor = MaterialTheme.colorScheme.surfaceContainerLow
+    val colors = HalTheme.colors
+    val headerBg = colors.surfaceRaised.compositeOver(colors.appBg)
+    val oddRowBg = colors.text.copy(alpha = 0.035f).compositeOver(colors.appBg)
+    val evenRowBg = colors.appBg
+    val codeBackground = headerBg
+    val codeColor = colors.accentHover
+    val linkColor = colors.info
     val rows = remember(table) { listOf(table.header) + table.rows.map { it.cells } }
     val columns = rows.maxOf { it.size }
     if (columns == 0) return
-    Box(Modifier.clip(RoundedCornerShape(8.dp)).horizontalScroll(rememberScrollState())) {
+    val shape = RoundedCornerShape(8.dp)
+    Box(
+        Modifier
+            .clip(shape)
+            .border(1.dp, colors.border, shape)
+            .horizontalScroll(rememberScrollState()),
+    ) {
         Layout(
             content = {
                 rows.forEachIndexed { r, cells ->
+                    val cellBg = when {
+                        r == 0 -> headerBg
+                        r % 2 == 0 -> oddRowBg
+                        else -> evenRowBg
+                    }
                     for (c in 0 until columns) {
                         val cell = cells.getOrNull(c)
                         val align = when (table.alignments.getOrNull(c)) {
@@ -177,20 +285,21 @@ private fun Table(table: MdBlock.Table) {
                             else -> TextAlign.Start
                         }
                         val style = if (r == 0) MaterialTheme.typography.labelLarge else MaterialTheme.typography.bodyMedium
-                        val text = remember(cell) {
-                            annotate(cell?.spans.orEmpty(), Color.Unspecified, Color.Unspecified)
+                        val text = remember(cell, codeBackground, codeColor, linkColor) {
+                            annotate(cell?.spans.orEmpty(), codeBackground, codeColor, linkColor)
                         }
                         Text(
                             text,
                             style = style,
+                            color = colors.text,
                             textAlign = align,
-                            modifier = Modifier.background(cellColor).padding(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.background(cellBg).padding(horizontal = 10.dp, vertical = 6.dp),
                         )
                     }
                 }
             },
-            // The gaps between rows show through as lines.
-            modifier = Modifier.background(MaterialTheme.colorScheme.outlineVariant),
+            // The 1dp gap between rows shows through as horizontal separators.
+            modifier = Modifier.background(colors.border),
         ) { measurables, _ ->
             val min = 72.dp.roundToPx()
             val max = 240.dp.roundToPx()

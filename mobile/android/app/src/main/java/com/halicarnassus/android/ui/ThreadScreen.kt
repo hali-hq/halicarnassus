@@ -8,6 +8,12 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -24,7 +31,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
@@ -32,19 +42,15 @@ import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.Schedule
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SmallFloatingActionButton
@@ -52,27 +58,30 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.derivedStateOf
-import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
@@ -186,6 +195,7 @@ class ThreadViewModel(private val hub: Hub, val thread: String) : ViewModel(), T
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ThreadScreen(hub: Hub, threadId: String, onBack: () -> Unit) {
+    val colors = HalTheme.colors
     val vm = viewModel(key = threadId) { ThreadViewModel(hub, threadId) }
     val threads by hub.threads.collectAsStateWithLifecycle()
     val connection by hub.connection.collectAsStateWithLifecycle()
@@ -215,103 +225,137 @@ fun ThreadScreen(hub: Hub, threadId: String, onBack: () -> Unit) {
         vm.attachments.add(it)
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            thread?.title ?: stringResource(R.string.untitled_thread),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        val sub = listOfNotNull(
-                            thread?.branch,
-                            stringResource(if (running) R.string.thread_running else R.string.thread_idle),
-                        ).joinToString(" · ")
-                        Text(
-                            sub,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.action_back))
-                    }
-                },
-            )
-        },
-        snackbarHost = { SnackbarHost(snackbar) },
-        bottomBar = {
-            Composer(
-                draft = vm.draft,
-                attachments = vm.attachments,
-                running = running,
-                queue = vm.queue,
-                onQueueChange = { vm.queue = it },
-                onAttach = {
-                    pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                },
-                onSend = vm::send,
-                onStop = vm::stop,
-                pending = pending.filter { it.thread == threadId },
-                offline = connection !is ConnectionState.Connected,
-                onCancel = hub::cancel,
-                warning = vm.warning,
-            )
-        },
-        contentWindowInsets = WindowInsets(0),
-    ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding)) {
-            Column(Modifier.fillMaxSize()) {
-                ConnectionBanner(hub)
-                when {
-                    transcript.error != null && empty ->
-                        EmptyState(stringResource(R.string.thread_cant_open), body = transcript.error)
-                    !transcript.loaded -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator()
-                    }
-                    empty -> EmptyState(stringResource(R.string.thread_empty))
-                    else -> LazyColumn(
-                        state = listState,
-                        reverseLayout = true,
-                        contentPadding = PaddingValues(vertical = 8.dp),
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        item(key = "working", contentType = "working") {
-                            if (running) Working()
+    Box(Modifier.fillMaxSize().halCanvasBackground(colors)) {
+        Scaffold(
+            containerColor = Color.Transparent,
+            contentColor = colors.text,
+            topBar = {
+                Column {
+                    TopAppBar(
+                        colors = halTopAppBarColors(),
+                        title = {
+                            Column {
+                                Text(
+                                    thread?.title ?: stringResource(R.string.untitled_thread),
+                                    style = MaterialTheme.typography.titleLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    thread?.branch?.let { branch ->
+                                        Text(
+                                            branch,
+                                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = CodeFont),
+                                            color = colors.textFaint,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
+                                        Text("·", style = MaterialTheme.typography.labelMedium, color = colors.textFaint)
+                                    }
+                                    Text(
+                                        stringResource(if (running) R.string.thread_running else R.string.thread_idle),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (running) colors.accent else colors.textFaint,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        },
+                        navigationIcon = {
+                            IconButton(onClick = onBack) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.action_back))
+                            }
+                        },
+                    )
+                    HorizontalDivider(color = colors.border)
+                }
+            },
+            snackbarHost = { SnackbarHost(snackbar) },
+            bottomBar = {
+                Composer(
+                    draft = vm.draft,
+                    attachments = vm.attachments,
+                    running = running,
+                    queue = vm.queue,
+                    onQueueChange = { vm.queue = it },
+                    onAttach = {
+                        pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                    onSend = vm::send,
+                    onStop = vm::stop,
+                    pending = pending.filter { it.thread == threadId },
+                    offline = connection !is ConnectionState.Connected,
+                    onCancel = hub::cancel,
+                    warning = vm.warning,
+                )
+            },
+            contentWindowInsets = WindowInsets(0),
+        ) { padding ->
+            Box(Modifier.fillMaxSize().padding(padding)) {
+                Column(Modifier.fillMaxSize()) {
+                    ConnectionBanner(hub)
+                    when {
+                        transcript.error != null && empty ->
+                            EmptyState(stringResource(R.string.thread_cant_open), body = transcript.error)
+                        !transcript.loaded -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            PulsingDot(size = 10.dp)
                         }
-                        items(
-                            count = items.size,
-                            key = { items[items.size - 1 - it].id },
-                            contentType = { contentType(items[items.size - 1 - it]) },
-                        ) {
-                            TranscriptItem(items[items.size - 1 - it], vm)
-                        }
-                        if (transcript.earlier > 0) {
-                            item(key = "earlier", contentType = "earlier") {
-                                // Shown means scrolled up to it: read further back.
-                                LaunchedEffect(transcript.earlier) { vm.loadEarlier() }
-                                Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
-                                    CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                        empty -> EmptyState(stringResource(R.string.thread_empty))
+                        else -> {
+                            val lastTurnEnd = items.indexOfLast { it.body is ItemBody.TurnEnd }
+                            LazyColumn(
+                                state = listState,
+                                reverseLayout = true,
+                                contentPadding = PaddingValues(vertical = 8.dp),
+                                modifier = Modifier.fillMaxSize(),
+                            ) {
+                                item(key = "working", contentType = "working") {
+                                    if (running) Working()
+                                }
+                                items(
+                                    count = items.size,
+                                    key = { items[items.size - 1 - it].id },
+                                    contentType = { contentType(items[items.size - 1 - it]) },
+                                ) { offset ->
+                                    val ix = items.size - 1 - offset
+                                    TranscriptItem(
+                                        item = items[ix],
+                                        actions = vm,
+                                        inRunningTurn = running && ix > lastTurnEnd,
+                                    )
+                                }
+                                if (transcript.earlier > 0) {
+                                    item(key = "earlier", contentType = "earlier") {
+                                        // Shown means scrolled up to it: read further back.
+                                        LaunchedEffect(transcript.earlier) { vm.loadEarlier() }
+                                        Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                                            PulsingDot(size = 8.dp)
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            AnimatedVisibility(
-                visible = !atBottom && !empty,
-                enter = scaleIn() + fadeIn(),
-                exit = scaleOut() + fadeOut(),
-                modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
-            ) {
-                SmallFloatingActionButton(onClick = { scope.launch { listState.animateScrollToItem(0) } }) {
-                    Icon(Icons.Filled.KeyboardArrowDown, stringResource(R.string.action_scroll_to_end))
+                AnimatedVisibility(
+                    visible = !atBottom && !empty,
+                    enter = scaleIn() + fadeIn(),
+                    exit = scaleOut() + fadeOut(),
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
+                ) {
+                    SmallFloatingActionButton(
+                        onClick = { scope.launch { listState.animateScrollToItem(0) } },
+                        shape = CircleShape,
+                        containerColor = colors.menuBg,
+                        contentColor = colors.text,
+                        modifier = Modifier.border(1.dp, colors.borderStrong, CircleShape),
+                    ) {
+                        Icon(Icons.Filled.KeyboardArrowDown, stringResource(R.string.action_scroll_to_end))
+                    }
                 }
             }
         }
@@ -322,23 +366,25 @@ private const val MAX_PHOTOS = 6
 
 @Composable
 private fun Working() {
+    val colors = HalTheme.colors
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+        PulsingDot(color = colors.accent, size = 8.dp)
         Spacer(Modifier.width(10.dp))
         Text(
             stringResource(R.string.thread_working),
             style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = colors.textMuted,
         )
     }
 }
 
 /**
- * The message box: photos, text, send. While a turn runs, a message steers it
- * unless "queue" is on, and a stop button ends the turn.
+ * Inset bordered composer card matching desktop `plugins/composer`:
+ * text above, quiet toolbar below with attach, inline Queue toggle while running,
+ * neutral circular Stop, and sand circular arrow-up Send.
  */
 @Composable
 private fun Composer(
@@ -355,79 +401,183 @@ private fun Composer(
     onCancel: (PendingSend) -> Unit,
     warning: String?,
 ) {
-    Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
-        Column(
-            Modifier.navigationBarsPadding().imePadding().padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            warning?.let {
-                Text(
-                    it,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(horizontal = 12.dp),
+    val colors = HalTheme.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val canSend = (draft.text.isNotBlank() || attachments.items.isNotEmpty()) && !attachments.uploading
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .imePadding()
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        warning?.let {
+            Text(
+                it,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.danger,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+        }
+        // Sent but not yet with the Mac: say so while there's no connection.
+        if (offline) {
+            pending.forEach { item ->
+                PendingRow(
+                    item.text.ifEmpty { "\uD83D\uDCF7" },
+                    onCancel = { onCancel(item) },
+                    modifier = Modifier.padding(horizontal = 4.dp),
                 )
             }
-            // Sent but not yet with the Mac: say so while there's no connection.
-            if (offline) {
-                pending.forEach { item ->
-                    PendingRow(
-                        item.text.ifEmpty { "\uD83D\uDCF7" },
-                        onCancel = { onCancel(item) },
-                        modifier = Modifier.padding(start = 12.dp),
+        }
+        Surface(
+            color = colors.surfaceOpaque,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, if (focused) colors.borderStrong else colors.border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 4.dp)) {
+                if (attachments.items.isNotEmpty()) {
+                    AttachmentRow(
+                        attachments.items,
+                        attachments::remove,
+                        Modifier.padding(end = 6.dp, bottom = 8.dp),
                     )
                 }
-            }
-            if (attachments.items.isNotEmpty()) {
-                AttachmentRow(attachments.items, attachments::remove, Modifier.padding(horizontal = 8.dp))
-            }
-            if (running) {
-                FilterChip(
-                    selected = queue,
-                    onClick = { onQueueChange(!queue) },
-                    label = { Text(stringResource(R.string.composer_queue)) },
-                    leadingIcon = { Icon(Icons.Outlined.Schedule, null, Modifier.size(18.dp)) },
-                    modifier = Modifier.padding(horizontal = 8.dp),
-                )
-            }
-            Row(verticalAlignment = Alignment.Bottom) {
-                IconButton(onClick = onAttach) {
-                    Icon(Icons.Outlined.AddPhotoAlternate, stringResource(R.string.action_attach_photos))
-                }
-                TextField(
+                val placeholder = stringResource(if (running) R.string.composer_steer else R.string.composer_message)
+                BasicTextField(
                     state = draft,
-                    placeholder = {
-                        Text(stringResource(if (running) R.string.composer_steer else R.string.composer_message))
-                    },
+                    interactionSource = interactionSource,
                     lineLimits = TextFieldLineLimits.MultiLine(1, 6),
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                    shape = RoundedCornerShape(24.dp),
-                    colors = TextFieldDefaults.colors(
-                        focusedIndicatorColor = Color.Transparent,
-                        unfocusedIndicatorColor = Color.Transparent,
-                        disabledIndicatorColor = Color.Transparent,
-                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    ),
-                    modifier = Modifier.weight(1f),
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.text),
+                    cursorBrush = SolidColor(colors.accent),
+                    decorator = { inner ->
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 24.dp)
+                                .padding(end = 6.dp, bottom = 2.dp),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            if (draft.text.isEmpty()) {
+                                Text(
+                                    placeholder,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = colors.textFaint,
+                                )
+                            }
+                            inner()
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = placeholder },
                 )
-                if (running) {
-                    FilledTonalIconButton(
-                        onClick = onStop,
-                        colors = IconButtonDefaults.filledTonalIconButtonColors(
-                            containerColor = MaterialTheme.colorScheme.errorContainer,
-                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                        ),
-                        modifier = Modifier.padding(start = 4.dp, bottom = 4.dp),
-                    ) { Icon(Icons.Filled.Stop, stringResource(R.string.action_stop)) }
-                }
-                val canSend = (draft.text.isNotBlank() || attachments.items.isNotEmpty()) && !attachments.uploading
-                FilledIconButton(
-                    onClick = onSend,
-                    enabled = canSend,
-                    modifier = Modifier.padding(start = 4.dp, bottom = 4.dp),
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Icon(Icons.AutoMirrored.Filled.Send, stringResource(R.string.action_send))
+                    IconButton(
+                        onClick = onAttach,
+                        modifier = Modifier.size(40.dp),
+                    ) {
+                        Icon(
+                            Icons.Outlined.AddPhotoAlternate,
+                            contentDescription = stringResource(R.string.action_attach_photos),
+                            modifier = Modifier.size(20.dp),
+                            tint = colors.textMuted,
+                        )
+                    }
+                    if (running) {
+                        val queueCd = stringResource(R.string.composer_queue_cd)
+                        val chipShape = RoundedCornerShape(8.dp)
+                        Surface(
+                            color = if (queue) colors.accentSoft else Color.Transparent,
+                            shape = chipShape,
+                            border = BorderStroke(1.dp, if (queue) colors.accent else colors.border),
+                            modifier = Modifier
+                                .clip(chipShape)
+                                .toggleable(
+                                    value = queue,
+                                    role = Role.Checkbox,
+                                    onValueChange = onQueueChange,
+                                )
+                                .semantics { contentDescription = queueCd },
+                        ) {
+                            Row(
+                                Modifier.heightIn(min = 34.dp).padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(
+                                    Icons.Outlined.Schedule,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                    tint = if (queue) colors.accent else colors.textFaint,
+                                )
+                                Text(
+                                    stringResource(R.string.composer_queue),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (queue) colors.text else colors.textMuted,
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (running) {
+                        val stopCd = stringResource(R.string.action_stop)
+                        Box(
+                            Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .clickable(role = Role.Button, onClick = onStop)
+                                .semantics { contentDescription = stopCd },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.surfaceHover)
+                                    .border(1.dp, colors.borderStrong, CircleShape),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    Icons.Filled.Stop,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = colors.text,
+                                )
+                            }
+                        }
+                    }
+                    val sendCd = stringResource(R.string.action_send)
+                    Box(
+                        Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .clickable(enabled = canSend, role = Role.Button, onClick = onSend)
+                            .semantics { contentDescription = sendCd },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(if (canSend) colors.accent else colors.surfaceHover),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Rounded.ArrowUpward,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                                tint = if (canSend) colors.appBg else colors.textFaint,
+                            )
+                        }
+                    }
                 }
             }
         }
