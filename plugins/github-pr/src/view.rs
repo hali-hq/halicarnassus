@@ -959,7 +959,7 @@ fn summary(pane_key: &str, key: &Key, pr: &Pr, ui: &PrUi) -> El {
     let body = if pr.body.trim().is_empty() {
         text("No description.").text_sm().text_color("text-faint")
     } else {
-        markdown(pr.body.clone())
+        web_markdown(pr.body.clone())
     };
     div()
         .id(format!("summary:{pane_key}:{key}"))
@@ -1257,7 +1257,7 @@ fn card(h: CardHead<'_>) -> El {
 }
 
 fn card_body(body: &str) -> El {
-    div().px(12.).py(8.).text_sm().child(markdown(body.to_owned()))
+    div().px(12.).py(8.).text_sm().child(web_markdown(body.to_owned()))
 }
 
 fn inline_comments(comments: &[InlineComment]) -> El {
@@ -1274,7 +1274,7 @@ fn inline_comments(comments: &[InlineComment]) -> El {
                 .border_l(2.)
                 .border_color("border-strong")
                 .child(text(place).mono().text_xs().text_color("text-muted").truncate())
-                .child(div().text_sm().child(markdown(c.body.clone())))
+                .child(div().text_sm().child(web_markdown(c.body.clone())))
         }),
     )
 }

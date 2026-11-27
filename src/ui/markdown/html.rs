@@ -69,7 +69,9 @@ impl TokenSink for Sink {
     fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
         let mut items = self.items.borrow_mut();
         match token {
-            Token::TagToken(tag) if matches!(tag.name.as_ref(), "script" | "style") => {
+            // `rp` is ruby's fallback text: browsers that draw ruby hide it,
+            // and review bots put text in it for that reason.
+            Token::TagToken(tag) if matches!(tag.name.as_ref(), "script" | "style" | "rp") => {
                 let mut hidden = self.hidden.borrow_mut();
                 if tag.kind == TagKind::StartTag && hidden.is_none() {
                     *hidden = Some(tag.name);
@@ -348,6 +350,83 @@ mod tests {
 
     fn file(source: &str) -> Document {
         Document::for_file(source, false, Some("/project/docs/README.md"))
+    }
+
+    const BADGE: &str = "https://greptile-static-assets.s3.amazonaws.com/badges/p1.svg?v=9";
+
+    #[test]
+    fn web_markdown_draws_a_leading_badge_beside_its_text() {
+        let source = format!(
+            "<a href=\"\"><img alt=\"P1\" src=\"{BADGE}\" align=\"top\"></a> **QA delays tasks**\n\nNext"
+        );
+        let doc = Document::for_web(&source, false);
+        assert_eq!(doc.gallery.as_ref(), [BADGE]);
+        let [Block::Paragraph(first), Block::Paragraph(next)] = &doc.blocks[..] else {
+            panic!("expected two paragraphs")
+        };
+        assert_eq!(first.text.trim(), "QA delays tasks");
+        assert_eq!(
+            first.leading,
+            [super::super::LeadingPicture { index: 0, alt: "P1".into(), link: None }]
+        );
+        assert_eq!(next.text, "Next");
+        assert!(next.leading.is_empty());
+    }
+
+    #[test]
+    fn web_markdown_fetches_linked_and_markdown_pictures() {
+        let source = format!(
+            "<p align=center><a href=\"https://x.y\"><img src=\"{BADGE}\" width=40></a></p>\n\n![shot](https://x.y/a.png) <b>bold</b>"
+        );
+        let doc = Document::for_web(&source, false);
+        assert_eq!(doc.gallery.as_ref(), [BADGE, "https://x.y/a.png"]);
+        let [Block::Html(_, centered), Block::Paragraph(p)] = &doc.blocks[..] else {
+            panic!("expected a group and a paragraph")
+        };
+        let [Block::Picture { link, .. }] = &centered[..] else { panic!("expected a picture") };
+        assert_eq!(link.as_deref(), Some("https://x.y"));
+        assert_eq!(p.text, "shot bold");
+        assert_eq!(p.pictures.len(), 1);
+    }
+
+    #[test]
+    fn web_pictures_in_headings_leave_the_line_and_rp_is_hidden() {
+        let source = format!(
+            "<h2><ruby><rp>Hidden</rp></ruby><a href=\"https://x.y\"><img alt=\"Retrigger\" src=\"{BADGE}\"></a>Score</h2>"
+        );
+        let doc = Document::for_web(&source, false);
+        let [Block::Html(_, inside)] = &doc.blocks[..] else { panic!("expected a group") };
+        let [Block::Paragraph(line) | Block::Heading(_, line)] = &inside[..] else {
+            panic!("expected one line: {inside:?}")
+        };
+        assert_eq!(line.text, "Score");
+        let [pic] = &line.pictures[..] else { panic!("expected a picture") };
+        assert_eq!(pic.fallback.as_deref(), Some("Retrigger"));
+        assert_eq!(pic.link.as_deref(), Some("https://x.y"));
+    }
+
+    #[test]
+    fn a_plugin_asks_for_web_markdown_with_its_first_line() {
+        let web = Document::for_plugin("<!-- hal:web -->\n<b>bold</b>", false, None);
+        let [Block::Paragraph(p)] = &web.blocks[..] else { panic!("expected a paragraph") };
+        assert_eq!(p.text, "bold");
+        let plain = Document::for_plugin("<b>bold</b>", false, None);
+        let [Block::Paragraph(p)] = &plain.blocks[..] else { panic!("expected a paragraph") };
+        assert_eq!(p.text, "<b>bold</b>");
+        assert_eq!(super::super::web_source("<!-- hal:web -->\r\nx"), Some("x"));
+        assert_eq!(super::super::web_source("x <!-- hal:web -->"), None);
+    }
+
+    #[test]
+    fn plain_markdown_keeps_tags_and_web_pictures_as_text() {
+        let source = format!("Vec<String> <img alt=P1 src=\"{BADGE}\"> ![shot](https://x.y/a.png)");
+        let doc = Document::parse(&source, false);
+        assert!(doc.gallery.is_empty());
+        let [Block::Paragraph(p)] = &doc.blocks[..] else { panic!("expected a paragraph") };
+        assert!(p.text.starts_with("Vec<String> <img"), "{}", p.text);
+        assert!(p.text.ends_with("shot"), "{}", p.text);
+        // In a file, a web picture is still its alt text.
+        assert!(file("![shot](https://x.y/a.png)").gallery.is_empty());
     }
 
     #[test]

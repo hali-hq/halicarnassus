@@ -624,6 +624,55 @@ fn is_local(ip: IpAddr) -> bool {
     }
 }
 
+/// An agent for what the app itself fetches from the internet (pictures in
+/// a pull request): the inverse of a plugin's agent. Text someone else wrote
+/// picks the URL, so it mustn't reach this Mac or the local network: names
+/// that stay local are refused unlooked-up, and only public addresses a
+/// lookup returns are connected to (redirects included). No proxy.
+pub fn public_agent(timeout: Duration) -> Agent {
+    let config = Config::builder()
+        .proxy(None)
+        .timeout_global(Some(timeout))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
+        .user_agent(concat!("Halicarnassus/", env!("CARGO_PKG_VERSION")))
+        .build();
+    Agent::with_parts(config, DefaultConnector::default(), PublicOnly)
+}
+
+/// [`public_agent`]'s resolver.
+#[derive(Debug)]
+struct PublicOnly;
+
+/// Whether connecting to `ip` could reach this Mac or the local network:
+/// [`is_local`], or an address the system treats as this Mac (0.0.0.0, ::).
+fn reaches_inside(ip: IpAddr) -> bool {
+    is_local(ip) || ip.is_unspecified()
+}
+
+impl Resolver for PublicOnly {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        _config: &Config,
+        _timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let host = uri.host().unwrap_or_default();
+        match classify(host) {
+            HostKind::Loopback | HostKind::Local => return Err(ureq::Error::HostNotFound),
+            HostKind::Ip(ip) if reaches_inside(ip) => return Err(ureq::Error::HostNotFound),
+            HostKind::Ip(_) | HostKind::Public => {}
+        }
+        let mut public = ResolvedSocketAddrs::from_fn(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+        for addr in system_lookup(uri)?.iter().filter(|a| !reaches_inside(a.ip())) {
+            if public.try_push(*addr).is_err() {
+                break;
+            }
+        }
+        if public.is_empty() { Err(ureq::Error::HostNotFound) } else { Ok(public) }
+    }
+}
+
 // ---- The app's registry, and the pump ----------------------------------------
 
 static PUMP: Mutex<Option<mpsc::UnboundedSender<Key>>> = Mutex::new(None);
@@ -848,6 +897,19 @@ mod tests {
 
     fn body(reg: &Registry, handle: u32) -> String {
         String::from_utf8(reg.read(PLUGIN, handle, 0, usize::MAX).unwrap().data).unwrap()
+    }
+
+    #[test]
+    fn the_public_agent_never_reaches_this_mac() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let agent = public_agent(Duration::from_secs(2));
+        for host in ["127.0.0.1", "localhost", "[::ffff:127.0.0.1]", "0.0.0.0", "printer.local"] {
+            let url = format!("http://{host}:{port}/");
+            assert!(agent.get(&url).call().is_err(), "{url} went through");
+        }
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
 
     #[test]

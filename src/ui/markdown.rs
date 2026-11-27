@@ -24,6 +24,7 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Tag, TagEnd};
 use crate::ui::{
     Tooltip, fonts,
     icons::Icon,
+    remote_image,
     selection::{InlineIcon, SelCtx},
     theme,
 };
@@ -94,6 +95,11 @@ struct InlinePicture {
     index: usize,
     alt: std::ops::Range<usize>,
     width: Option<html::Width>,
+    /// Alt text that isn't in the line (a web picture in a heading): what
+    /// shows if the picture can't.
+    fallback: Option<String>,
+    /// Where a click goes (`<a><img></a>`), rather than to the gallery.
+    link: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -109,6 +115,16 @@ struct Inline {
     icons: Vec<(usize, Icon)>,
     /// Gallery index and alt-text range for each local picture in this block.
     pictures: Vec<InlinePicture>,
+    /// Pictures that start the paragraph (a review bot's badge), drawn
+    /// beside its text rather than below it. Only in web markdown.
+    leading: Vec<LeadingPicture>,
+}
+
+#[derive(Debug, PartialEq)]
+struct LeadingPicture {
+    index: usize,
+    alt: String,
+    link: Option<String>,
 }
 
 impl Inline {
@@ -124,7 +140,7 @@ impl Inline {
     }
 
     fn is_blank(&self) -> bool {
-        self.text.trim().is_empty() && self.pictures.is_empty()
+        self.text.trim().is_empty() && self.pictures.is_empty() && self.leading.is_empty()
     }
 
     /// The finished text, shared: made once, not on every frame that draws
@@ -278,8 +294,19 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
     Document::parse(text, routed_links).blocks
 }
 
-fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>) -> Document {
+/// `web`: markdown written for the web (see `Document::for_web`).
+fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>, web: bool) -> Document {
     let mut gallery = Vec::new();
+    // Where a picture's `src` is: a path on disk, or (on the web) its URL.
+    let resolve = |src: &str| {
+        if web && is_web(src) {
+            return Some(src.to_owned());
+        }
+        base.and_then(|base| base.join(src).ok())
+            .and_then(|url| url.to_file_path().ok())
+            .and_then(|p| p.into_os_string().into_string().ok())
+    };
+    let mut in_paragraph = false;
     let mut section_links = false;
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
@@ -310,7 +337,7 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>) -> Do
     }
 
     let mut excess_groups = 0usize;
-    for (item, range) in html::events(text, options, base.is_some()) {
+    for (item, range) in html::events(text, options, base.is_some() || web) {
         let event = match item {
             html::Item::Markdown(event) => event,
             html::Item::Text(s) => {
@@ -357,19 +384,39 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>) -> Do
                 continue;
             }
             html::Item::Picture { src, alt, width } => {
-                if let Some(path) = base
-                    .and_then(|base| base.join(&src).ok())
-                    .and_then(|url| url.to_file_path().ok())
-                    .and_then(|p| p.into_os_string().into_string().ok())
-                {
-                    if table.is_some() || heading.is_some() {
+                if let Some(path) = resolve(&src) {
+                    let leading = web
+                        && in_paragraph
+                        && table.is_none()
+                        && heading.is_none()
+                        && inline.as_ref().is_some_and(|i| i.text.trim().is_empty());
+                    if leading && let Some(content) = inline.as_mut() {
+                        content.leading.push(LeadingPicture {
+                            index: gallery.len(),
+                            alt,
+                            link: link_stack
+                                .last()
+                                .map(|(_, link, _)| link.clone())
+                                .filter(|link| !link.is_empty()),
+                        });
+                    } else if table.is_some() || heading.is_some() {
                         let content = inline.get_or_insert_default();
                         let at = content.text.len();
-                        content.push(&alt, style);
+                        // A web picture shows under the line (or its alt
+                        // text, if it can't be fetched): don't say it twice.
+                        let separate = web && is_web(&path);
+                        if !separate {
+                            content.push(&alt, style);
+                        }
                         content.pictures.push(InlinePicture {
                             index: gallery.len(),
                             alt: at..content.text.len(),
                             width,
+                            link: link_stack
+                                .last()
+                                .map(|(_, link, _)| link.clone())
+                                .filter(|link| separate && !link.is_empty()),
+                            fallback: separate.then_some(alt),
                         });
                     } else {
                         flush(&mut stack, &mut inline, &mut heading);
@@ -396,6 +443,7 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>) -> Do
         match event {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => {
+                    in_paragraph = true;
                     if table.is_none() {
                         flush(&mut stack, &mut inline, &mut heading);
                         inline = Some(Inline::default());
@@ -492,17 +540,15 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>) -> Do
                         inline.icons.push((inline.text.len(), icon));
                         inline.push(ICON_SPACE, style);
                         in_icon = true;
-                    } else if let Some(path) = base
-                        .and_then(|base| base.join(&dest_url).ok())
-                        .and_then(|url| url.to_file_path().ok())
-                        .and_then(|path| path.into_os_string().into_string().ok())
-                    {
+                    } else if let Some(path) = resolve(&dest_url) {
                         let inline = inline.get_or_insert_default();
                         let at = inline.text.len();
                         inline.pictures.push(InlinePicture {
                             index: gallery.len(),
                             alt: at..at,
                             width: None,
+                            fallback: None,
+                            link: None,
                         });
                         picture_alt = true;
                         gallery.push(path);
@@ -512,6 +558,7 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>) -> Do
             },
             Event::End(tag) => match tag {
                 TagEnd::Paragraph | TagEnd::Heading(_) => {
+                    in_paragraph = false;
                     if table.is_none() {
                         flush(&mut stack, &mut inline, &mut heading);
                     }
@@ -725,8 +772,34 @@ impl Document {
     /// Markdown in a file pane resolves local destinations from its document.
     pub fn for_file(text: &str, routed_links: bool, path: Option<&str>) -> Self {
         let base = path.and_then(|p| url::Url::from_file_path(p).ok());
-        parse_document(text, routed_links, base.as_ref())
+        parse_document(text, routed_links, base.as_ref(), false)
     }
+
+    /// A plugin's markdown: web markdown (`for_web`) if it starts with the
+    /// WIT's marker line, else `for_file` with `path`.
+    pub fn for_plugin(source: &str, routed_links: bool, path: Option<&str>) -> Self {
+        match web_source(source) {
+            Some(web) => Self::for_web(web, routed_links),
+            None => Self::for_file(source, routed_links, path),
+        }
+    }
+
+    /// Markdown written for the web (a GitHub comment): its HTML is drawn,
+    /// and `http(s)` pictures are downloaded (see `remote_image`). Agent
+    /// text isn't: there `Vec<T>` is text, not a tag.
+    pub fn for_web(text: &str, routed_links: bool) -> Self {
+        parse_document(text, routed_links, None, true)
+    }
+}
+
+/// The line that starts a plugin's web markdown (the SDK's `WEB_MARKDOWN`,
+/// documented on the WIT's `node-kind::markdown`).
+const WEB_MARKDOWN: &str = "<!-- hal:web -->";
+
+/// `source` without its web-markdown line, if it starts with one.
+pub fn web_source(source: &str) -> Option<&str> {
+    let rest = source.strip_prefix(WEB_MARKDOWN)?;
+    Some(rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n')).unwrap_or(rest))
 }
 
 /// Destinations supplied by the containing view for interactive links.
@@ -959,6 +1032,32 @@ fn render_inline_with(
     color: Hsla,
     adjust: &dyn Fn(&mut Font),
 ) -> AnyElement {
+    if !inline.leading.is_empty() {
+        let pictures = inline.leading.iter().map(|pic| {
+            div()
+                .flex_none()
+                .max_w_full()
+                .child(picture(pic.index, &pic.alt, None, pic.link.as_deref(), ctx))
+                .into_any_element()
+        });
+        let pictures: Vec<_> = pictures.collect();
+        let mut row = div().flex().flex_wrap().items_start().gap_1p5().w_full().children(pictures);
+        if !inline.text.trim().is_empty() {
+            row = row
+                .child(div().flex_1().min_w_0().child(render_pictured(inline, ctx, color, adjust)));
+        }
+        return row.into_any_element();
+    }
+    render_pictured(inline, ctx, color, adjust)
+}
+
+/// `inline`'s text, then the pictures in it.
+fn render_pictured(
+    inline: &Inline,
+    ctx: &mut Ctx<'_>,
+    color: Hsla,
+    adjust: &dyn Fn(&mut Font),
+) -> AnyElement {
     let runs = text_runs(inline, color, adjust);
     if inline.pictures.is_empty() {
         return render_runs(inline, ctx, color, runs);
@@ -966,18 +1065,20 @@ fn render_inline_with(
     let mut column = div().flex().flex_col().gap_2().w_full();
     let standalone =
         matches!(inline.pictures.as_slice(), [pic] if pic.alt == (0..inline.text.len()));
-    if !standalone {
+    if !standalone && !inline.text.trim().is_empty() {
         column = column.child(render_runs(inline, ctx, color, runs));
     }
+    // A line's pictures sit side by side, as on a web page: badges share a
+    // row, and a full-width picture takes one of its own.
+    let mut row = div().flex().flex_wrap().items_start().gap_2().w_full();
     for pic in &inline.pictures {
-        column = column.child(picture(
-            pic.index,
-            inline.text.get(pic.alt.clone()).unwrap_or_default(),
-            pic.width,
-            None,
-            ctx,
-        ));
+        let alt = match &pic.fallback {
+            Some(alt) => alt,
+            None => inline.text.get(pic.alt.clone()).unwrap_or_default(),
+        };
+        row = row.child(picture(pic.index, alt, pic.width, pic.link.as_deref(), ctx));
     }
+    column = column.child(row);
     column.into_any_element()
 }
 
@@ -991,10 +1092,21 @@ fn picture(
     let gallery = ctx.gallery.clone();
     let path = &gallery[index];
     let fallback = SharedString::from(if alt.is_empty() { path.clone() } else { alt.to_owned() });
-    let image = crate::ui::thumbnail::scoped_image(path)
-        .size_full()
-        .with_fallback(move || div().child(fallback.clone()).into_any_element());
-    let el = width.map_or_else(|| div().w_full(), |w| w.apply(div()));
+    let remote = is_web(path);
+    let image =
+        if remote { remote_image::image(path) } else { crate::ui::thumbnail::scoped_image(path) };
+    let image =
+        image.size_full().with_fallback(move || div().child(fallback.clone()).into_any_element());
+    let el = match width {
+        Some(w) => w.apply(div()),
+        // A picture from the web is as big as it is (a badge stays small),
+        // no wider than the column. Until it's here, it takes no room.
+        None if remote => match remote_image::outcome(path) {
+            Some(Ok(fetched)) => div().w(fetched.size.width).max_w_full(),
+            _ => div(),
+        },
+        None => div().w_full(),
+    };
     let link = link.map(str::to_owned);
     let anchors = ctx.anchors.clone();
     el.id(ctx.next_id())
@@ -1006,10 +1118,36 @@ fn picture(
                     follow_link(link, None, window, cx);
                 }
             } else {
-                crate::plugins::registry::open_image_gallery(&gallery, index, cx);
+                let (paths, index) = on_disk(&gallery, index);
+                if !paths.is_empty() {
+                    crate::plugins::registry::open_image_gallery(&paths, index, cx);
+                }
             }
         })
         .into_any_element()
+}
+
+/// The gallery as files for the image viewer: a web picture is its
+/// download, and is left out until it's here. `index` follows the one
+/// clicked (the first, if it's left out).
+fn on_disk(gallery: &[String], index: usize) -> (Vec<String>, usize) {
+    let mut paths = Vec::with_capacity(gallery.len());
+    let mut at = 0;
+    for (i, path) in gallery.iter().enumerate() {
+        let path = if is_web(path) {
+            match remote_image::outcome(path) {
+                Some(Ok(fetched)) => fetched.path.to_string_lossy().into_owned(),
+                _ => continue,
+            }
+        } else {
+            path.clone()
+        };
+        if i == index {
+            at = paths.len();
+        }
+        paths.push(path);
+    }
+    (paths, at)
 }
 
 /// How `inline` is drawn, run by run: what drawing it lays out, and what
@@ -1255,11 +1393,17 @@ mod tests {
         let doc = Document::for_file(text, false, Some("/tmp/report/README.md"));
         assert_eq!(doc.gallery.as_ref(), ["/tmp/report/img/a b.png", "/tmp/b.png"]);
         let Block::Paragraph(first) = &doc.blocks[0] else { panic!() };
-        assert_eq!(first.pictures, [InlinePicture { index: 0, alt: 0..3, width: None }]);
+        assert_eq!(
+            first.pictures,
+            [InlinePicture { index: 0, alt: 0..3, width: None, fallback: None, link: None }]
+        );
         let Block::Paragraph(links) = &doc.blocks[1] else { panic!() };
         assert_eq!(links.links[0].url, "file:///tmp/notes.md#L3");
         let Block::Paragraph(last) = &doc.blocks[2] else { panic!() };
-        assert_eq!(last.pictures, [InlinePicture { index: 1, alt: 0..0, width: None }]);
+        assert_eq!(
+            last.pictures,
+            [InlinePicture { index: 1, alt: 0..0, width: None, fallback: None, link: None }]
+        );
         assert!(Document::parse(text, false).gallery.is_empty());
     }
 

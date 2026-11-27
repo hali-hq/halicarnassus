@@ -9415,6 +9415,12 @@ pub mod hal {
                 /// icon in the line, in the text's color (unknown names: the alt
                 /// text), so a link can read `[![](icon:check) Done](url)`. Clicks on
                 /// links open them; a `link` handler gets the ones the app doesn't.
+                /// Markdown written for the web (a GitHub comment, a README) can
+                /// start with the line `<!-- hal:web -->`: then HTML in it (`<img>`,
+                /// `<details>`, `<p align>`…) is drawn, as GitHub draws it, and
+                /// `http(s)` pictures are downloaded and shown, one that starts a
+                /// paragraph (a badge) beside its text. Leave it off agent text,
+                /// where `Vec<T>` is text, not a tag.
                 Markdown(_rt::String),
                 /// A built-in icon by name (see the docs for the list).
                 Icon(_rt::String),

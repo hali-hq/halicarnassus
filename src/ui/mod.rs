@@ -8,6 +8,7 @@ pub mod fonts;
 pub mod icons;
 pub mod markdown;
 pub mod motion;
+pub mod remote_image;
 pub mod selection;
 pub mod terminal;
 pub mod text_input;

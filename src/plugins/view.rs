@@ -279,7 +279,7 @@ impl Tree {
                     t::NodeKind::Text(spec) => Content::Text(spec.content.clone().into()),
                     t::NodeKind::Markdown(source) => {
                         let routed = handler_of(node, t::EventKind::Link).is_some();
-                        Content::Markdown(markdown::Document::for_file(
+                        Content::Markdown(markdown::Document::for_plugin(
                             source,
                             routed,
                             reference.strip_prefix("file:"),
@@ -986,7 +986,7 @@ impl PluginView {
                 let doc = match &tree.prepared[ix].content {
                     Content::Markdown(doc) => doc,
                     _ => {
-                        parsed = markdown::Document::parse(source, on_link.is_some());
+                        parsed = markdown::Document::for_plugin(source, on_link.is_some(), None);
                         &parsed
                     }
                 };
