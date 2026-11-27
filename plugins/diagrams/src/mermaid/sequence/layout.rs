@@ -12,10 +12,15 @@ use hal_sdk::{
 };
 
 use super::{Event, Figure, Fragment, Head, Message, Note, Sequence, Side};
-use crate::diagram::{Measure, faded, look, token};
+use crate::diagram::{Measure, faded, look, token, wrap};
 
 /// Message text, and notes'.
 const MSG_SIZE: f32 = 12.5;
+/// Labels wider than these wrap (messages and `Note over` get this per
+/// column gap they span).
+const MAX_HEAD_W: f32 = 180.;
+const MAX_MSG_W: f32 = 220.;
+const MAX_NOTE_W: f32 = 220.;
 /// Fragment keywords and conditions, `box` titles.
 const LABEL_SIZE: f32 = look::SMALL_SIZE;
 const NUMBER_SIZE: f32 = 10.;
@@ -181,7 +186,7 @@ pub(super) fn layout(seq: &Sequence, m: &mut dyn Measure) -> VectorScene {
     for (i, p) in seq.participants.iter().enumerate() {
         let (w, h) = head[i];
         let s = Span::new(centers[i] - w / 2., life_top - h, centers[i] + w / 2., life_top);
-        header(&mut canvas, p.figure, &p.label, sizes.heads[i], s);
+        header(&mut canvas, p.figure, &sizes.head_labels[i], sizes.heads[i], s);
     }
 
     // The events.
@@ -193,8 +198,8 @@ pub(super) fn layout(seq: &Sequence, m: &mut dyn Measure) -> VectorScene {
         frames: Vec::new(),
         canvas: &mut canvas,
     };
-    for (event, size) in seq.events.iter().zip(&sizes.events) {
-        walk.event(event, *size, &sizes);
+    for (i, (event, size)) in seq.events.iter().zip(&sizes.events).enumerate() {
+        walk.event(event, &sizes.event_labels[i], *size, &sizes);
     }
     while !walk.frames.is_empty() {
         walk.close(&sizes);
@@ -221,7 +226,7 @@ pub(super) fn layout(seq: &Sequence, m: &mut dyn Measure) -> VectorScene {
         for (i, p) in seq.participants.iter().enumerate() {
             let (w, h) = head[i];
             let s = Span::new(centers[i] - w / 2., life_end, centers[i] + w / 2., life_end + h);
-            header(&mut canvas, p.figure, &p.label, sizes.heads[i], s);
+            header(&mut canvas, p.figure, &sizes.head_labels[i], sizes.heads[i], s);
         }
         bottom += head_h;
     }
@@ -286,12 +291,14 @@ pub(super) fn layout(seq: &Sequence, m: &mut dyn Measure) -> VectorScene {
     .shapes(shapes.map(|s| moved(s, dx, dy)))
 }
 
-/// Every text's size, measured in one call.
+/// Every text's size, measured once (and once more for what wraps).
 struct Sizes {
     heads: Vec<(f32, f32)>,
+    head_labels: Vec<String>,
     title: (f32, f32),
     /// Each event's text: a message's, a note's, a fragment's condition.
     events: Vec<(f32, f32)>,
+    event_labels: Vec<String>,
     /// Each fragment's keyword, by [`Fragment`] order.
     keywords: Vec<(f32, f32)>,
 }
@@ -328,6 +335,42 @@ impl Sizes {
         );
         let mut sized = m.measure(&texts);
         sized.resize(texts.len(), (0., 0.));
+        let n = seq.participants.len();
+        let e = seq.events.len();
+        let mut again = Vec::new();
+        for (i, text) in texts.iter_mut().enumerate().take(n) {
+            if sized[i].0 > MAX_HEAD_W {
+                let wrapped = wrap(&text.content, sized[i].0, MAX_HEAD_W);
+                if wrapped != text.content {
+                    text.content = wrapped;
+                    again.push(i);
+                }
+            }
+        }
+        for (j, event) in seq.events.iter().enumerate() {
+            let max = match event {
+                Event::Message(msg) => MAX_MSG_W * msg.from.abs_diff(msg.to).max(1) as f32,
+                Event::Note(Note { side: Side::Over, a, b, .. }) => {
+                    MAX_NOTE_W * a.abs_diff(*b).max(1) as f32
+                }
+                Event::Note(_) => MAX_NOTE_W,
+                _ => continue,
+            };
+            let i = n + 1 + j;
+            if sized[i].0 > max {
+                let wrapped = wrap(&texts[i].content, sized[i].0, max);
+                if wrapped != texts[i].content {
+                    texts[i].content = wrapped;
+                    again.push(i);
+                }
+            }
+        }
+        if !again.is_empty() {
+            let wrapped: Vec<TextMeasure> = again.iter().map(|&i| texts[i].clone()).collect();
+            for (k, size) in m.measure(&wrapped).into_iter().enumerate().take(again.len()) {
+                sized[again[k]] = size;
+            }
+        }
         for (t, size) in texts.iter().zip(sized.iter_mut()) {
             if t.content.is_empty() {
                 // Nothing takes no room.
@@ -336,12 +379,16 @@ impl Sizes {
                 size.0 *= TEXT_HEADROOM;
             }
         }
-        let n = seq.participants.len();
-        let e = seq.events.len();
+        let mut labels = texts.into_iter().map(|t| t.content);
+        let head_labels: Vec<String> = labels.by_ref().take(n).collect();
+        let _title = labels.next();
+        let event_labels: Vec<String> = labels.take(e).collect();
         Sizes {
             heads: sized[..n].to_vec(),
+            head_labels,
             title: sized[n],
             events: sized[n + 1..n + 1 + e].to_vec(),
+            event_labels,
             keywords: sized[n + 1 + e..].to_vec(),
         }
     }
@@ -429,11 +476,11 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    fn event(&mut self, event: &Event, size: (f32, f32), sizes: &Sizes) {
+    fn event(&mut self, event: &Event, text: &str, size: (f32, f32), sizes: &Sizes) {
         match event {
-            Event::Message(msg) if msg.from == msg.to => self.self_message(msg, size),
-            Event::Message(msg) => self.message(msg, size),
-            Event::Note(note) => self.note(note, size),
+            Event::Message(msg) if msg.from == msg.to => self.self_message(msg, text, size),
+            Event::Message(msg) => self.message(msg, text, size),
+            Event::Note(note) => self.note(note, text, size),
             Event::Activate(p) => {
                 self.active[*p].push(self.anchor);
                 self.ink_column(*p);
@@ -495,7 +542,7 @@ impl Walk<'_> {
         if right { mid + BAR_W / 2. } else { mid - BAR_W / 2. }
     }
 
-    fn message(&mut self, msg: &Message, (tw, th): (f32, f32)) {
+    fn message(&mut self, msg: &Message, text: &str, (tw, th): (f32, f32)) {
         let line_y = self.y + if th > 0. { th + TEXT_GAP } else { 2. };
         if msg.activate {
             self.active[msg.to].push(line_y);
@@ -507,7 +554,7 @@ impl Walk<'_> {
         self.arrow(msg, &[(x0, line_y), (x1, line_y)], dir);
         let mid = (x0 + x1) / 2.;
         if th > 0. {
-            self.text(mid, self.y + th / 2., &msg.text, tw, th);
+            self.text(mid, self.y + th / 2., text, tw, th);
         }
         if let Some(n) = msg.number {
             self.number(x0, line_y, n);
@@ -527,7 +574,7 @@ impl Walk<'_> {
     }
 
     /// A message to itself: a loop out to the right and back, its text above.
-    fn self_message(&mut self, msg: &Message, (tw, th): (f32, f32)) {
+    fn self_message(&mut self, msg: &Message, text: &str, (tw, th): (f32, f32)) {
         let p = msg.from;
         let top = self.y + if th > 0. { th + TEXT_GAP } else { 2. };
         let bottom = top + LOOP.1;
@@ -541,7 +588,7 @@ impl Walk<'_> {
         if th > 0. {
             let at = x0 + 6.;
             self.canvas.front.push(
-                VectorText::new(at, self.y + th / 2., msg.text.clone(), MSG_SIZE)
+                VectorText::new(at, self.y + th / 2., text.to_owned(), MSG_SIZE)
                     .color(look::TEXT)
                     .into(),
             );
@@ -645,7 +692,7 @@ impl Walk<'_> {
         self.canvas.grow(Span::new(cx - tw / 2., cy - th / 2., cx + tw / 2., cy + th / 2.));
     }
 
-    fn note(&mut self, note: &Note, (tw, th): (f32, f32)) {
+    fn note(&mut self, note: &Note, text: &str, (tw, th): (f32, f32)) {
         let (lo, hi) = (note.a.min(note.b), note.a.max(note.b));
         let w = tw + NOTE_PAD.0 * 2.;
         let h = th + NOTE_PAD.1 * 2.;
@@ -667,7 +714,7 @@ impl Walk<'_> {
                 .into(),
         );
         if th > 0. {
-            self.text(x + w / 2., top + h / 2., &note.text, tw, th);
+            self.text(x + w / 2., top + h / 2., text, tw, th);
         }
         self.ink(x, x + w);
         self.canvas.grow(Span::new(x, top, x + w, top + h));

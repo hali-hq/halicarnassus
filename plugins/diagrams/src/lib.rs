@@ -39,10 +39,10 @@ const EXPANDED: &str = "expanded";
 const CACHE: usize = 96;
 /// An inline drawing is no taller than this: a tall one shows narrower…
 const MAX_INLINE_HEIGHT: f32 = 800.;
-/// …but never smaller than this share of actual size, where text gets hard
-/// to read: one too wide for the message scrolls sideways instead, and one
-/// too tall is taller than `MAX_INLINE_HEIGHT`.
-const MIN_INLINE_SCALE: f32 = 0.75;
+/// …but height-capping alone won't shrink it below this share of actual size,
+/// so a very tall diagram scrolls vertically with the message rather than
+/// turning into a narrow strip. Width always scales down to fit the pane.
+const MIN_HEIGHT_SCALE: f32 = 0.75;
 /// Space around an inline drawing.
 const INLINE_PAD: f32 = 12.;
 /// A block's frame (`block`).
@@ -185,28 +185,12 @@ impl Diagrams {
         let body = match &entry.drawn {
             Ok(d) => {
                 let (w, h) = (d.scene.width.max(1.), d.scene.height.max(1.));
-                let picture = vector(&scene_name(key, false), &d.scene);
-                // Inside the block's frame and padding.
-                let room = view.width - (INLINE_PAD + BORDER) * 2.;
-                if room <= 0. {
-                    // Not laid out yet: as wide as the message, at most actual size.
-                    let max_w = w.min(w * MAX_INLINE_HEIGHT / h);
-                    let picture = picture.w_full().max_w(max_w).aspect_ratio(w / h);
-                    div().w_full().p(INLINE_PAD).flex_row().justify_center().child(picture)
-                } else {
-                    let scale = inline_scale(w, h, room);
-                    let picture = picture.w(w * scale).h(h * scale).flex_none();
-                    if w * scale <= room + 0.5 {
-                        div().w_full().p(INLINE_PAD).flex_row().justify_center().child(picture)
-                    } else {
-                        // Wider than the message: scrolls sideways.
-                        div()
-                            .id(format!("wide-{key:016x}"))
-                            .w_full()
-                            .scroll_x_only()
-                            .child(div().p(INLINE_PAD).flex_row().child(picture))
-                    }
-                }
+                let max_w = inline_max_width(w, h);
+                let picture = vector(&scene_name(key, false), &d.scene)
+                    .w_full()
+                    .max_w(max_w)
+                    .aspect_ratio(w / h);
+                div().w_full().p(INLINE_PAD).flex_row().justify_center().child(picture)
             }
             Err(why) => not_drawn(&entry.source, why),
         };
@@ -418,12 +402,12 @@ impl Diagrams {
     }
 }
 
-/// How big a `w` x `h` drawing shows in a message `room` px wide, as a share
-/// of actual size: as wide as the message, no taller than
-/// `MAX_INLINE_HEIGHT`, never above actual size, never below
-/// `MIN_INLINE_SCALE`.
-fn inline_scale(w: f32, h: f32, room: f32) -> f32 {
-    (room / w).min(MAX_INLINE_HEIGHT / h).clamp(MIN_INLINE_SCALE, 1.)
+/// The widest an inline `w` x `h` drawing shows: at most actual size, and
+/// narrowed for tall drawings so they stay within `MAX_INLINE_HEIGHT` down to
+/// `MIN_HEIGHT_SCALE`. The container's `w_full()` always shrinks it further to
+/// fit the message pane.
+fn inline_max_width(w: f32, h: f32) -> f32 {
+    w * (MAX_INLINE_HEIGHT / h).clamp(MIN_HEIGHT_SCALE, 1.)
 }
 
 /// Draw a block in `lang`.
@@ -555,15 +539,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inline_drawings_fit_the_message_but_stay_readable() {
-        // Small: actual size, never blown up.
-        assert_eq!(inline_scale(300., 200., 800.), 1.);
-        // Wider than the message: shrunk to fit it…
-        assert_eq!(inline_scale(1000., 200., 800.), 0.8);
-        // …but not below the floor, so it scrolls sideways instead.
-        assert_eq!(inline_scale(3000., 200., 800.), MIN_INLINE_SCALE);
-        // Tall: no taller than the cap, but not below the floor either.
-        assert_eq!(inline_scale(300., 1000., 800.), 0.8);
-        assert_eq!(inline_scale(300., 4000., 800.), MIN_INLINE_SCALE);
+    fn inline_max_width_caps_actual_size_and_tall_drawings() {
+        // Normal: capped at actual width (never blown up; w_full shrinks if pane is narrower).
+        assert_eq!(inline_max_width(300., 200.), 300.);
+        assert_eq!(inline_max_width(1400., 200.), 1400.);
+        // Moderately tall: narrowed so height hits MAX_INLINE_HEIGHT.
+        assert_eq!(inline_max_width(300., 1000.), 240.);
+        // Very tall: doesn't collapse below MIN_HEIGHT_SCALE of actual width.
+        assert_eq!(inline_max_width(300., 4000.), 300. * MIN_HEIGHT_SCALE);
     }
 }

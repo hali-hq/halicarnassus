@@ -35,7 +35,7 @@ use hal_sdk::{TextMeasure, Weight};
 
 use super::solve::{Con, solve};
 use super::{Dir, End, Graph, Line, MAX_GROUPS, Shape};
-use crate::diagram::{Measure, look};
+use crate::diagram::{Measure, look, wrap};
 
 /// Around a group's members, and above them for its title.
 pub(super) const PAD: f32 = 14.;
@@ -308,32 +308,6 @@ fn node_size(shape: Shape, (tw, th): (f32, f32)) -> (f32, f32) {
         Shape::Document => (w, h + 8.),
         Shape::Rect | Shape::Round | Shape::Stadium | Shape::Subroutine => (w, h),
     }
-}
-
-/// `text`, `width` px wide, broken at spaces to about `max`.
-fn wrap(text: &str, width: f32, max: f32) -> String {
-    let widest = text.lines().map(|l| l.chars().count()).max().unwrap_or(0).max(1);
-    let per_char = (width / widest as f32).max(0.1);
-    let fit = ((max / per_char) as usize).max(8);
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let (mut current, mut len) = (String::new(), 0);
-        for word in line.split(' ') {
-            let n = word.chars().count();
-            if len > 0 && len + 1 + n > fit {
-                out.push(std::mem::take(&mut current));
-                len = 0;
-            }
-            if len > 0 {
-                current.push(' ');
-                len += 1;
-            }
-            current.push_str(word);
-            len += n;
-        }
-        out.push(current);
-    }
-    out.join("\n")
 }
 
 // ---- Which subgraphs are laid out on their own ----------------------------------------

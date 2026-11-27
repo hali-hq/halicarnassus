@@ -68,15 +68,44 @@ fn assert_inside(scene: &VectorScene) {
 
 #[test]
 fn columns_make_room_for_their_messages() {
-    let long = "a message with rather a lot to say about it";
-    let s = scene(&format!("sequenceDiagram\nA->>B: hi\nB->>C: {long}\nC-->>A: ok"));
+    let medium = "a message wider than headers";
+    let s = scene(&format!("sequenceDiagram\nA->>B: hi\nB->>C: {medium}\nC-->>A: ok"));
     let lines = lifelines(&s);
     assert_eq!(lines.len(), 3);
     assert!(lines[0] < lines[1] && lines[1] < lines[2]);
-    let (tw, _) = Estimate.one(long, MSG_SIZE);
+    let (tw, _) = Estimate.one(medium, MSG_SIZE);
     assert!(lines[2] - lines[1] >= tw + MSG_PAD * 2., "{lines:?}");
     // A short message keeps its columns as close as their headers allow.
     assert!(lines[1] - lines[0] < tw);
+    assert_inside(&s);
+}
+
+#[test]
+fn wraps_long_messages_notes_and_headers() {
+    let long_msg = "start with ANTHROPIC_CUSTOM_HEADERS and some extra details to wrap";
+    let long_span = "PUT /v8/management/thread-prefs {thread: work, mode: switch}";
+    let long_head = "Very Long Participant Header Name Here";
+    let long_note = "A fairly long note that should wrap onto multiple lines instead of stretching";
+    let s = scene(&format!(
+        "sequenceDiagram\n\
+         participant A as {long_head}\n\
+         participant B\n\
+         participant C\n\
+         participant D\n\
+         A->>B: {long_msg}\n\
+         A->>D: {long_span}\n\
+         Note right of C: {long_note}"
+    ));
+    let lines = lifelines(&s);
+    assert_eq!(lines.len(), 4);
+    // Adjacent message wrapped instead of stretching B..A to the full single-line width.
+    let (single_w, _) = Estimate.one(long_msg, MSG_SIZE);
+    assert!(lines[1] - lines[0] < single_w, "{lines:?} vs {single_w}");
+    // Multi-column message had room across 3 gaps so it stayed on one line.
+    assert_eq!(texts(&s, long_span).len(), 1);
+    // Long header and side note wrapped onto multiple lines.
+    assert!(s.shapes.iter().any(|sh| matches!(sh, VectorShape::Text(t) if t.content.contains('\n') && t.content.contains("Very Long"))));
+    assert!(s.shapes.iter().any(|sh| matches!(sh, VectorShape::Text(t) if t.content.contains('\n') && t.content.contains("fairly long note"))));
     assert_inside(&s);
 }
 
