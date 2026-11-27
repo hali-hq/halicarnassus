@@ -79,6 +79,13 @@ alacritty_terminal = { version = "0.26", default-features = false }
 syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
 two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
+# The remote API for the mobile apps (src/remote/): its wire protocol, a
+# sync WebSocket server (already in Cargo.lock), the pairing QR code, and
+# random codes and tokens.
+hal-remote-proto = { path = "crates/remote-proto" }
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+qrcodegen = "1.8"
+getrandom = "0.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The Dock icon when running as a bare binary (e.g. `cargo run`), and frosted
@@ -87,7 +94,7 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "NSApplication", "NSImage", "NSResponder", "NSWindow", "NSView", "NSVisualEffectView",
     "NSAppearance", "NSColor", "NSGraphics", "NSStackView", "NSTextField", "NSControl", "NSFont", "NSFontDescriptor",
-    "NSLayoutConstraint", "NSUserInterfaceLayout", "NSText", "NSGlassEffectView", "NSAlert", "NSEvent", "NSImageRep", "NSBitmapImageRep", "NSGraphicsContext", "NSWorkspace", "NSAccessibility", "NSImageView", "NSButton", "NSRunningApplication", "NSColorSpace", "objc2-quartz-core",
+    "NSLayoutConstraint", "NSUserInterfaceLayout", "NSText", "NSGlassEffectView", "NSAlert", "NSEvent", "NSImageRep", "NSBitmapImageRep", "NSGraphicsContext", "NSWorkspace", "NSAccessibility", "NSImageView", "NSButton", "NSRunningApplication", "NSColorSpace", "NSPasteboard", "objc2-quartz-core",
     "objc2-core-graphics", "objc2-core-foundation",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSArray", "NSGeometry", "NSObject", "NSString", "NSURL", "NSURLRequest", "NSUUID", "NSError", "NSDictionary", "NSKeyValueObserving", "NSJSONSerialization", "NSValue", "NSBundle", "NSProgress", "NSURLResponse", "NSDate", "NSRunLoop"] }

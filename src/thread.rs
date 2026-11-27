@@ -477,6 +477,8 @@ pub struct Thread {
     /// The running turn is housekeeping (a quiet message started it and
     /// nothing else was sent since): its end isn't activity either.
     quiet_turn: bool,
+    /// The last turn to end was housekeeping (see `quiet_turn`).
+    last_turn_quiet: bool,
     /// A fork: the next process starts a new session from `session_id`'s.
     pub fork_pending: bool,
     /// With `fork_pending`: only `session_id`'s conversation up to this
@@ -754,6 +756,7 @@ impl Thread {
             cache: None,
             request_started: None,
             quiet_turn: false,
+            last_turn_quiet: false,
             fork_pending: false,
             resume_at: None,
             checkpoint: None,
@@ -1396,6 +1399,12 @@ impl Thread {
             self.persist_from = 0;
         }
         self.persist_dirty = true;
+    }
+
+    /// The last turn to end was housekeeping, not activity (a quiet
+    /// message started it): nothing to tell the user about.
+    pub fn last_turn_quiet(&self) -> bool {
+        self.last_turn_quiet
     }
 
     pub fn is_running(&self) -> bool {
@@ -3200,7 +3209,8 @@ impl Thread {
                 {
                     self.notice(text, true);
                 }
-                if !std::mem::take(&mut self.quiet_turn) {
+                self.last_turn_quiet = std::mem::take(&mut self.quiet_turn);
+                if !self.last_turn_quiet {
                     self.updated_at = store::now_unix();
                 }
                 self.refresh_location(cx);

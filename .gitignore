@@ -1,7 +1,11 @@
 /target
+# Build output at any depth (crates/*/target, plugins/target, …).
+target/
 .DS_Store
 /plugins/target
 /plugins/sdk/gen/target
 /.claude/worktrees
 /.hal/worktrees
 __pycache__/
+# A library: the host and mobile/core lockfiles cover it.
+/crates/remote-proto/Cargo.lock

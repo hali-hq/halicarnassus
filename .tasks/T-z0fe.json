@@ -1,0 +1,18 @@
+{
+  "blocked-by": [
+    "T-gvqx"
+  ],
+  "comments": [],
+  "created": 1795800930,
+  "description": "The user wants a notification when a thread finishes, asks for permission or a question, or fails. Tapping it opens that thread.\n\nApproach: no FCM or third-party push service, so nothing leaves the tailnet. A foreground service (type `remoteMessaging`) keeps the core's light notification subscription open over Tailscale while the app is closed, with a quiet persistent notification and an on/off switch. Don't notify for a thread that's on screen. If battery use turns out bad, revisit FCM.",
+  "id": "T-z0fe",
+  "labels": [
+    "remote",
+    "mobile"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Android notifications: a thread finished, needs input or failed",
+  "updated": 1795800930
+}

@@ -225,6 +225,7 @@ pub fn init(cx: &mut App) {
     let state = app_state::get(cx);
     cx.observe(&state, |state, cx| {
         let changes = state.update(cx, |s, _| s.take_changes());
+        crate::remote::state_changed(&changes, cx);
         state_changed(changes, cx);
     })
     .detach();
@@ -293,6 +294,7 @@ pub fn init(cx: &mut App) {
     // queued, or whose last save failed.
     cx.on_app_quit(|cx| {
         registry::save_all_kv(cx);
+        crate::remote::flush_on_exit(cx);
         async {}
     })
     .detach();
@@ -304,7 +306,14 @@ pub fn init(cx: &mut App) {
     toolchain::init(cx);
     skill::write(cx);
     cli::start(cx);
+    crate::remote::init(cx);
     manager::start(cx);
+}
+
+/// App-wide settings or status changed: views that show them draw again.
+pub fn settings_changed(cx: &mut App) {
+    use runtime::wit::hal::plugin::host::Topic;
+    interests::bump(interests::Change::topic(Topic::Settings), cx);
 }
 
 /// What each thread looked like to plugins when it last changed

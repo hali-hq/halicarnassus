@@ -637,6 +637,7 @@ fn hand_over_and_exec(
     // Exec skips the quit hooks: write storage that's queued, or that a failed
     // save (or `save-state` just now) left unsaved, as quitting would.
     plugins::registry::save_all_kv(cx);
+    crate::remote::flush_on_exit(cx);
     let window = cx.windows().first().and_then(|w| {
         w.update(cx, |_, window, cx| {
             let display = window.display(cx).map(|d| u64::from(d.id()));

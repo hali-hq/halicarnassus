@@ -1,0 +1,699 @@
+//! What Halicarnassus (the host) and its mobile apps say to each other.
+//!
+//! The host serves this, and the mobile core (`mobile/core`) speaks it, so the
+//! two sides share these types and can't drift apart. They're the wire's own
+//! shapes, not the host's stored ones: changing how threads are saved mustn't
+//! break a phone app built earlier.
+//!
+//! # Transport
+//!
+//! - **One WebSocket per app**, at `ws://<mac>.<tailnet>.ts.net:<port>/v1/ws`.
+//!   The host listens on a local socket only and manages a `tailscale serve
+//!   --http` entry that forwards to it, so only the tailnet reaches it. Plain
+//!   `ws://` on purpose: the security is end to end, in the frames themselves
+//!   (below), and needs no certificates.
+//! - **Binary frames**, each a piece of a sealed message (see [`secure`]). A
+//!   message is one JSON [`ClientMessage`] up or [`ServerMessage`] down.
+//!   Requests carry an `id` the reply repeats; events have none.
+//!
+//! # Security
+//!
+//! Every connection runs in a Noise channel ([`secure`]: `NNpsk0`,
+//! X25519, ChaCha20-Poly1305, SHA-256) keyed by a secret both sides already
+//! have: the pairing code when pairing, the device's token after. So:
+//!
+//! - **Neither secret crosses the wire in the clear**, and nothing about
+//!   them can be learned from what does (both are 128+ random bits). The
+//!   pairing code never crosses it at all; the token crosses once, sealed, in
+//!   the Welcome that pairs.
+//! - **Everything after the handshake is encrypted and authenticated**, both
+//!   ways, with keys fresh to the connection (forward secrecy). Something in
+//!   the middle (a hostile network answering for the Mac's name while the
+//!   phone has Tailscale off, a relay, a compromised tailnet device) can't
+//!   read, change, replay, reorder or inject a frame, nor take over a
+//!   connection after it starts. Any failure closes the connection.
+//! - **The host proves itself first.** The app learns whether it's talking
+//!   to its Mac from the host's handshake reply, and sends nothing but the
+//!   opening frame to anything else.
+//!
+//! The steps:
+//!
+//! 1. App: the opening frame ([`secure::ClientHandshake::start`]): in the
+//!    clear, the [`secure::Opening`] (protocol, and the device id or "pairing",
+//!    nothing secret), then the first Noise message.
+//! 2. Host: looks up the secret, answers with the second Noise message
+//!    ([`secure::HostOpening::accept`]), or with a [`secure::Refusal`] text
+//!    frame and closes. A refusal is unauthenticated: the app shows it and
+//!    retries with backoff, but never forgets its credentials over one.
+//! 3. App: checks the reply ([`secure::ClientHandshake::finish`]) and hangs up
+//!    if it fails. Then sends the reveal frame `finish` gives it, and
+//!    [`Request::Hello`], both sealed.
+//! 4. Host: acts on nothing before that Hello, the first message
+//!    [`secure::Channel::open`] returns (it takes the reveal itself), which
+//!    proves the app knows the secret. It answers [`Response::Welcome`], or an
+//!    error reply and closes. Any request before the Hello is refused.
+//!
+//! **Pairing.** Settings on the Mac shows a QR code with a [`PairingLink`]
+//! (the address and a one-time code that expires). The app scans it with its
+//! own scanner, connects with [`secure::Auth::Pair`] and sends a Hello with
+//! its `device_name`. Both sides then show the channel's
+//! [`secure::Channel::pairing_code`], six digits fixed by commit-then-reveal
+//! so a man in the middle who knows the code can't make them match; the Mac
+//! asks "Pair 'Pixel 9'?" and the user checks the digits match and clicks
+//! Allow. **The app confirms too**: it accepts a pairing Welcome only after
+//! the user has tapped "Codes match" on the phone. Otherwise a man in the
+//! middle who knows the code could skip the comparison by sending the phone a
+//! Welcome of its own. Only then does
+//! the Welcome carry a new `device_id` and `token` for the app to keep
+//! (Keystore/Keychain). **The code is used up the moment the host answers a
+//! pairing opening with it** (whatever happens next: the app hangs up, the
+//! user denies, it times out), not at the Hello. Otherwise a man in the middle
+//! who knows the code could open connection after connection to the Mac, read
+//! each one's code from the host's reply (it holds both nonces by then) and
+//! hang up until one matches the code its own phone leg shows. Used up at the
+//! reply, it gets one guess in a million. The price: replaying a recorded
+//! opening burns the code, and the user shows a new QR. An app whose pairing
+//! connection drops must ask for a new QR rather than retry with the code. The user can revoke a device in Settings, which
+//! also closes its connections.
+//!
+//! # Keeping up
+//!
+//! After the hello, a [`Mode::Full`] connection gets [`Event::Projects`] and an
+//! [`Event::Thread`] for every thread, then those again whenever they change.
+//! [`Request::OpenThread`] returns the end of a transcript and subscribes to
+//! that thread's [`Event::Items`] until [`Request::CloseThread`]. A
+//! [`Mode::Notifications`] connection gets only [`Event::Notify`]: it's what a
+//! phone keeps open in the background.
+//!
+//! The connection drops when the Mac sleeps, the network changes or the app
+//! restarts in place. The app reconnects with backoff, says hello again and
+//! reopens the threads it shows: everything it gets then replaces what it had.
+//!
+//! # Compatibility
+//!
+//! [`PROTOCOL`] goes up only for changes an older peer would misread. New
+//! request kinds, events and optional fields don't bump it: a peer ignores
+//! events it doesn't know ([`Event::Unknown`]) and fields it doesn't know, and
+//! answers a request it doesn't know with an error reply.
+
+use serde::{Deserialize, Serialize};
+
+pub mod secure;
+
+/// The protocol version both sides must speak. See "Compatibility" above.
+pub const PROTOCOL: u32 = 2;
+
+/// The WebSocket's path on the host.
+pub const WS_PATH: &str = "/v1/ws";
+
+// ---------------------------------------------------------------------------
+// Envelopes
+
+/// App → host: a request with the id its reply will carry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClientMessage {
+    pub id: u64,
+    #[serde(flatten)]
+    pub request: Request,
+}
+
+/// Host → app.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "message", rename_all = "snake_case")]
+pub enum ServerMessage {
+    /// The answer to the request with that id.
+    Reply {
+        id: u64,
+        #[serde(flatten)]
+        result: ReplyResult,
+    },
+    /// Something changed. Not an answer to anything.
+    Event(Event),
+}
+
+/// A reply's outcome: `{"ok": …}` or `{"error": "…"}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyResult {
+    Ok(Response),
+    /// What went wrong, in words fit to show the user.
+    Error(String),
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "request", rename_all = "snake_case")]
+pub enum Request {
+    /// The first message on every channel (see "Security"). Answered with
+    /// [`Response::Welcome`]. `device_name`: when pairing, what Settings will
+    /// show and ask about ("Pixel 9").
+    Hello {
+        protocol: u32,
+        mode: Mode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_name: Option<String>,
+    },
+    /// The models a new thread can use. Answered with [`Response::Models`].
+    Models {
+        /// The folder the new thread will work in: its project's own default
+        /// model, if it has one, is the one marked [`Model::default`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    /// Archived threads, most recently archived first, optionally matching a
+    /// query (title, first message or project). Answered with
+    /// [`Response::Archived`].
+    Archived {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+    },
+    /// The last `last` items of a thread, and its [`Event::Items`] from now
+    /// on. Answered with [`Response::Transcript`]. Opening it again resends
+    /// the end of it (after a reconnect, say).
+    OpenThread { thread: String, last: u32 },
+    /// Stop sending its [`Event::Items`].
+    CloseThread { thread: String },
+    /// Up to `count` items before the item with id `before`, for scrolling
+    /// back. Answered with [`Response::Transcript`].
+    EarlierItems { thread: String, before: u64, count: u32 },
+    /// Start a thread and send it its first message. Answered with
+    /// [`Response::ThreadStarted`].
+    NewThread(NewThread),
+    /// Send a message. While a turn runs, it steers (the agent reads it at its
+    /// next step), unless `queue`, which holds it until the turn ends.
+    Send {
+        thread: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Upload>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        queue: bool,
+        /// See [`NewThread::op`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        op: Option<String>,
+    },
+    /// Stop the turn in progress.
+    Stop { thread: String },
+    /// Answer the permission prompt on a tool item ([`Tool::permission`]).
+    /// `remember`: allow it from now on (the agent's suggested rule).
+    AnswerPermission { thread: String, item: u64, allow: bool, remember: bool },
+    /// Answer the questions on a tool item ([`Tool::questions`]): one per
+    /// question, the chosen labels joined with ", " (or the user's own words).
+    AnswerQuestion { thread: String, item: u64, answers: Vec<Answer> },
+    /// An image's bytes. Answered with [`Response::Image`].
+    Image { image: ImageRef },
+    /// Hand the host an image to attach to a later [`Request::Send`] or
+    /// [`Request::NewThread`]. Answered with [`Response::Uploaded`].
+    Upload { name: String, media_type: String, data_base64: String },
+    /// One this host doesn't know yet (from a newer app): answer it with an
+    /// error reply, keeping the connection.
+    #[serde(other)]
+    Unknown,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+/// What a connection is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// The app on screen: projects, threads, transcripts, notifications.
+    #[default]
+    Full,
+    /// Only [`Event::Notify`], for staying connected in the background.
+    Notifications,
+}
+
+/// How [`Request::NewThread`] sets a thread up. Left out: what a new thread
+/// in that project gets in the app.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NewThread {
+    /// The project's folder ([`Project::path`]), or a folder in it.
+    pub cwd: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Upload>,
+    /// Work in a new git worktree of the project's repository, on a branch of
+    /// this name (as `hal thread new --worktree`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// A [`Model::value`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// One of the model's [`Model::effort_levels`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// A random id the app makes for this one user action and sends again
+    /// with the same request if it retries after a reconnect (when the reply
+    /// never came). The host does an op at most once per device (it
+    /// remembers them for ten minutes) and answers a repeat with the first
+    /// reply, so a retry can't start a second turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    /// A classifier approves routine actions and blocks risky ones.
+    Auto,
+    /// Ask before anything that isn't read-only.
+    Ask,
+    AcceptEdits,
+    Plan,
+    /// Never ask.
+    FullAccess,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    pub question: String,
+    pub answer: String,
+}
+
+/// An image [`Request::Upload`] handed the host, to attach to a message.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Upload(pub String);
+
+/// An image the host can send ([`Request::Image`]): an attachment in a
+/// transcript or a project's icon. Opaque to the app; the host only answers
+/// for refs it handed out, never for arbitrary paths.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ImageRef(pub String);
+
+// ---------------------------------------------------------------------------
+// Responses
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "response", rename_all = "snake_case")]
+pub enum Response {
+    Welcome(Welcome),
+    Models {
+        models: Vec<Model>,
+    },
+    Archived {
+        threads: Vec<ThreadSummary>,
+    },
+    Transcript(Transcript),
+    ThreadStarted {
+        thread: String,
+    },
+    Image {
+        media_type: String,
+        data_base64: String,
+    },
+    Uploaded {
+        upload: Upload,
+    },
+    /// Done, nothing to say.
+    Done,
+    /// One this app doesn't know yet (from a newer host): the request it
+    /// answers fails with an error rather than waiting for ever.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Welcome {
+    pub protocol: u32,
+    /// The Mac's name, for the app to show ("Ada's MacBook Pro").
+    pub host_name: String,
+    /// The app's version string (`hal whoami`).
+    pub host_version: String,
+    /// What [`secure::Auth::Device`] takes from now on.
+    pub device_id: String,
+    /// Only when this connection paired: the token to keep and key later
+    /// connections with. Never sent again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for Welcome {
+    /// Without the token, so logging a message can't leak it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Welcome")
+            .field("protocol", &self.protocol)
+            .field("host_name", &self.host_name)
+            .field("host_version", &self.host_version)
+            .field("device_id", &self.device_id)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Model {
+    /// What [`NewThread::model`] takes: `<provider>:<model>`.
+    pub value: String,
+    pub display_name: String,
+    pub description: String,
+    /// The provider's name ("Claude Code", "Codex"), to group them by.
+    pub provider: String,
+    /// Empty: the model takes no effort setting.
+    pub effort_levels: Vec<String>,
+    /// What a new thread gets when it doesn't say.
+    pub default: bool,
+}
+
+/// A stretch of a transcript, oldest first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Transcript {
+    pub thread: String,
+    pub items: Vec<Item>,
+    /// Items before the first one here, for [`Request::EarlierItems`].
+    pub earlier: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Events
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    /// Every project, in the user's order. Sent in full whenever one changes.
+    Projects { projects: Vec<Project> },
+    /// A thread appeared or changed (status, title, needs input, …).
+    Thread(ThreadSummary),
+    /// A thread was deleted or archived: drop it.
+    ThreadRemoved { thread: String },
+    /// Items of an open thread that were added or changed since the last
+    /// time, whole: replace the app's copy of each by id, or add it at
+    /// [`Item::ix`]. `len`: how many items the thread has now; drop any at or
+    /// past it.
+    Items { thread: String, items: Vec<Item>, len: u64 },
+    /// Worth telling the user, even with the app closed.
+    Notify(Notification),
+    /// One this app doesn't know yet (from a newer host): ignore it.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Project {
+    /// Its folder on the Mac; what [`NewThread::cwd`] takes.
+    pub path: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<ImageRef>,
+    /// Its threads' ids in the user's order (newest first unless moved).
+    pub threads: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSummary {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Its [`Project::path`].
+    pub project: String,
+    /// The folder it works in: the project's, or a worktree of it.
+    pub cwd: String,
+    /// The git branch it works on, if it's in a worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub status: ThreadStatus,
+    /// A permission prompt or question waits on the user.
+    pub needs_input: bool,
+    /// Finished since the user last looked at it (on any device).
+    pub unseen: bool,
+    /// Unix seconds.
+    pub updated_at: u64,
+    /// The thread that started it or that it's a fork of: the app nests it
+    /// under that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadStatus {
+    Idle,
+    /// A turn is in flight.
+    Running,
+    /// One this app doesn't know yet: show it as idle.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notification {
+    pub thread: String,
+    pub kind: NotificationKind,
+    /// The thread's title, or its project's name.
+    pub title: String,
+    /// A line about it: the end of the reply, the tool asking, the error.
+    pub body: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationKind {
+    /// A turn ended.
+    Finished,
+    /// A permission prompt or question waits on the user.
+    NeedsInput,
+    /// A turn ended in an error.
+    Failed,
+    /// One this app doesn't know yet: a plain notification.
+    #[serde(other)]
+    Unknown,
+}
+
+// ---------------------------------------------------------------------------
+// Transcript items
+
+/// One entry of a transcript.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Item {
+    /// Stable for the thread's life: deltas replace by it.
+    pub id: u64,
+    /// Where it is in the transcript, from 0.
+    pub ix: u64,
+    /// Unix seconds, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    #[serde(flatten)]
+    pub kind: ItemKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ItemKind {
+    /// A message to the agent.
+    User {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageRef>,
+        /// Who sent it when the user didn't: another thread's title, a
+        /// plugin, a schedule.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<String>,
+    },
+    /// The agent's reply, in markdown. `streaming`: still coming.
+    Assistant {
+        text: String,
+        streaming: bool,
+    },
+    Thinking {
+        text: String,
+        streaming: bool,
+    },
+    Tool(Tool),
+    TurnEnd {
+        error: bool,
+        /// The agent's word for how it ended (`success`, `error_max_turns`…).
+        subtype: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
+    },
+    /// Something the app says (a model switch, an error).
+    Notice {
+        text: String,
+        error: bool,
+    },
+    /// A kind this app doesn't know yet (from a newer host): skip it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// A tool call.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tool {
+    pub name: String,
+    /// One line about what it does ("src/main.rs", "cargo test", "3 files"),
+    /// as the desktop's collapsed row shows it.
+    pub summary: String,
+    /// Its input as JSON text, cut short past [`TEXT_LIMIT`].
+    pub input: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<ToolOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<Permission>,
+    /// For a question tool (AskUserQuestion): what it asks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<Question>,
+    /// And the answers given, once given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<Answer>,
+    /// Images it returned (a screenshot, a file it read).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageRef>,
+}
+
+/// How much text one field carries before the host cuts it short and says so.
+pub const TEXT_LIMIT: usize = 16 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolOutput {
+    /// Cut short past [`TEXT_LIMIT`] (`truncated`).
+    pub text: String,
+    pub error: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Permission {
+    /// Waiting on the user: answer with [`Request::AnswerPermission`].
+    Pending {
+        /// Why the agent asks, when it says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        /// Whether "always allow" is on offer (`remember`).
+        can_remember: bool,
+    },
+    Allowed,
+    Denied,
+    /// One this app doesn't know yet: show no buttons.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    pub question: String,
+    /// A short label for it ("Auth method").
+    pub header: String,
+    pub options: Vec<QuestionOption>,
+    pub multi_select: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: String,
+}
+
+// ---------------------------------------------------------------------------
+// Pairing
+
+/// What the pairing QR code holds: `HAL-PAIR-2 <host>:<port> <code>`. On
+/// purpose not a URL, so a phone's camera doesn't hand it to whichever app
+/// claims the scheme: only the Hali app's own scanner reads it (or a paste).
+#[derive(Clone, PartialEq, Eq)]
+pub struct PairingLink {
+    /// `<mac>.<tailnet>.ts.net:<port>`: no scheme, no path.
+    pub host: String,
+    /// The one-time code: 128 random bits, as 32 lowercase hex digits.
+    pub code: String,
+}
+
+impl std::fmt::Debug for PairingLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingLink").field("host", &self.host).finish_non_exhaustive()
+    }
+}
+
+const PAIR_PREFIX: &str = "HAL-PAIR-2 ";
+
+/// Which hosts [`PairingLink::parse`] accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hosts {
+    /// `<name>.ts.net:<port>` only: what release builds take.
+    Tailnet,
+    /// Any `<name>:<port>` (`127.0.0.1`, the emulator's `10.0.2.2`): debug
+    /// builds only.
+    Any,
+}
+
+impl PairingLink {
+    /// The WebSocket address to connect to.
+    pub fn ws_url(&self) -> String {
+        ws_url(&self.host)
+    }
+
+    /// Read one, as scanned or pasted. `None`: not a pairing link, or not one
+    /// `hosts` allows. Strict on purpose: exactly three space-separated parts,
+    /// a lowercase host of letters, digits, `-` and `.` with a port, and a
+    /// code of 32 to 64 lowercase hex digits (exactly as the Mac keys the
+    /// handshake with it).
+    pub fn parse(text: &str, hosts: Hosts) -> Option<Self> {
+        let rest = text.trim().strip_prefix(PAIR_PREFIX)?;
+        let (host, code) = rest.split_once(' ')?;
+        let (name, port) = host.rsplit_once(':')?;
+        let port_ok = !port.is_empty()
+            && port.len() <= 5
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|p| p != 0);
+        let name_ok = !name.is_empty()
+            && name.len() <= 253
+            && !name.starts_with(['.', '-'])
+            && !name.ends_with(['.', '-'])
+            && !name.contains("..")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+        let tailnet_ok = match hosts {
+            Hosts::Tailnet => name.ends_with(".ts.net") && name.matches('.').count() >= 3,
+            Hosts::Any => true,
+        };
+        let code_ok = (32..=64).contains(&code.len())
+            && code.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        (port_ok && name_ok && tailnet_ok && code_ok)
+            .then(|| PairingLink { host: host.to_owned(), code: code.to_owned() })
+    }
+}
+
+impl std::fmt::Display for PairingLink {
+    /// The QR code's text. It holds the code: show it, never log it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{PAIR_PREFIX}{} {}", self.host, self.code)
+    }
+}
+
+/// The WebSocket address for a host's `<name>:<port>`.
+pub fn ws_url(host: &str) -> String {
+    format!("ws://{host}{WS_PATH}")
+}
+
+/// Cut `text` to at most [`TEXT_LIMIT`] bytes on a character boundary.
+/// Returns whether it cut anything.
+pub fn truncate(text: &mut String) -> bool {
+    if text.len() <= TEXT_LIMIT {
+        return false;
+    }
+    let mut end = TEXT_LIMIT;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    true
+}
+
+#[cfg(test)]
+mod tests;

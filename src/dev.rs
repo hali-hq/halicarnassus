@@ -80,6 +80,12 @@
 //! - `HAL_GRANT_ALL=1`                 allow every capability a plugin asks for ("process", "read-files", "threads"…)
 //!   without the approval card, and lets built-ins drive threads for `hal` input too, so
 //!   tests can send messages through the composer (see src/processes/grants.rs)
+//! - `HAL_REMOTE_TCP=47490`            remote access (`remote`) listens on 127.0.0.1 at that
+//!   port instead of its Unix socket, and leaves Tailscale alone (no `tailscale serve`, no
+//!   user check): for testing the mobile apps' API with a local client. Still off until
+//!   turned on (Settings → Mobile, or `"remote_enabled": true` in settings.json).
+//!   `HAL_REMOTE_LINK_HOST=10.0.2.2` puts that host in the pairing link instead of
+//!   127.0.0.1 (the Android emulator reaches the Mac's loopback as 10.0.2.2)
 
 use std::time::Duration;
 
@@ -90,6 +96,23 @@ use crate::{
     app_state,
     plugins::{self, root::Root},
 };
+
+/// `HAL_REMOTE_LINK_HOST`: with `HAL_REMOTE_TCP`, the host the pairing link
+/// names, for a client that reaches this Mac by another name (`10.0.2.2`
+/// from the Android emulator).
+pub fn remote_link_host() -> Option<String> {
+    let host = std::env::var("HAL_REMOTE_LINK_HOST").ok()?;
+    let host = host.trim();
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        .then(|| host.to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+}
+
+/// `HAL_REMOTE_TCP`: remote access listens on this local port, for tests.
+pub fn remote_tcp_port() -> Option<u16> {
+    std::env::var("HAL_REMOTE_TCP").ok()?.trim().parse().ok()
+}
 
 /// `HAL_FLOAT`: the window floats in a corner without taking the keyboard.
 pub fn float() -> bool {

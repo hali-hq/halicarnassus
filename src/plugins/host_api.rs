@@ -546,7 +546,14 @@ impl Host for HostState {
             .filter_map(|f| project::fuzzy_score(&query, f).map(|s| (s, f)))
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-        scored.into_iter().take(limit as usize).map(|(_, f)| f.clone()).collect()
+        // Never the app's own secrets (a project at the data folder, say).
+        let secret = crate::remote::secrets_under(&path);
+        scored
+            .into_iter()
+            .filter(|(_, f)| !secret(f))
+            .take(limit as usize)
+            .map(|(_, f)| f.clone())
+            .collect()
     }
 
     fn now(&mut self) -> u64 {
@@ -779,11 +786,15 @@ impl Host for HostState {
         self.effects.push(Effect::PickFolder(token, prompt));
     }
     fn import_attachment(&mut self, path: String) -> Result<t::Attachment, String> {
+        if crate::remote::is_secret(Path::new(&path)) {
+            return Err(format!("{path}: the app's own, not for plugins."));
+        }
         attachments::import_file(Path::new(&path))
             .map(|a| to_wit_attachment(&a))
             .map_err(|e| format!("{e:#}"))
     }
     fn import_attachments(&mut self, input: String, paths: Vec<String>) {
+        let paths = paths.into_iter().filter(|p| !crate::remote::is_secret(Path::new(p))).collect();
         self.effects.push(Effect::ImportAttachments(input, paths, self.plugin_name.clone()));
     }
 
@@ -1587,6 +1598,9 @@ impl Host for HostState {
     }
 
     fn read_folder(&mut self, path: String) -> Result<Vec<t::FolderEntry>, String> {
+        if crate::remote::is_secret(Path::new(&path)) {
+            return Err(format!("{path}: the app's own, not for plugins."));
+        }
         crate::textfiles::read_folder(self, &path)
     }
     fn file_open(&mut self, path: String) -> Result<u32, String> {
@@ -1882,6 +1896,79 @@ impl Host for HostState {
         self.builtin_only("change how updates install")?;
         let mode = crate::updater::parse_install_mode(&mode)?;
         self.effects.push(Effect::Update(crate::updater::Request::InstallMode(mode)));
+        Ok(())
+    }
+    fn remote_status(&mut self) -> h::RemoteInfo {
+        self.reads("remote-status", &[Topic::Settings], Read::List);
+        let info = crate::remote::info(self.app());
+        if info.stale {
+            self.effects.push(Effect::Remote(crate::remote::Action::Refresh));
+        }
+        h::RemoteInfo {
+            enabled: info.enabled,
+            listening: info.listening,
+            error: info.error,
+            dns_name: info.dns_name,
+            address: info.address,
+            served: info.served,
+            busy: info.busy,
+            tailscale_note: info.tailscale_note,
+            pairing_open: info.pairing_open,
+            pair_request: info.pair_request.map(|(name, code)| h::RemotePairRequest { name, code }),
+            devices: info
+                .devices
+                .into_iter()
+                .map(|d| h::RemoteDevice {
+                    id: d.id,
+                    name: d.name,
+                    paired_at: d.paired_at,
+                    last_seen: d.last_seen,
+                    connected: d.connected,
+                })
+                .collect(),
+        }
+    }
+    fn set_remote_enabled(&mut self, on: bool) -> Result<(), String> {
+        // Lets phones drive threads: the user's call, in Settings.
+        self.builtin_only("turn remote access on or off")?;
+        self.effects.push(Effect::Remote(crate::remote::Action::Enable(on)));
+        Ok(())
+    }
+    fn remote_pair(&mut self) -> Result<h::RemotePairing, String> {
+        self.builtin_only("pair phones")?;
+        // The last code stops working: its link comes off the clipboard.
+        self.effects.push(Effect::Remote(crate::remote::Action::CodeGone));
+        let pairing = crate::remote::pair(self.app())?;
+        Ok(h::RemotePairing { link: pairing.link, qr: pairing.qr, expires_at: pairing.expires_at })
+    }
+    fn remote_revoke(&mut self, device: String) -> Result<(), String> {
+        self.builtin_only("forget paired phones")?;
+        let saved = crate::remote::revoke_device(&device);
+        // Refused from now on either way: its connections go.
+        self.effects.push(Effect::Remote(crate::remote::Action::Revoke(device)));
+        saved
+    }
+    fn remote_cancel_pairing(&mut self) {
+        // The user's call too, like the others: not `hal` input's.
+        if self.builtin_only("take back pairing codes").is_ok() {
+            crate::remote::cancel_pairing();
+            self.effects.push(Effect::Remote(crate::remote::Action::CodeGone));
+        }
+    }
+    fn remote_copy_pairing_link(&mut self) -> Result<(), String> {
+        self.builtin_only("copy pairing links")?;
+        self.effects.push(Effect::Remote(crate::remote::Action::CopyLink));
+        Ok(())
+    }
+    fn remote_answer_pairing(&mut self, allow: bool) -> Result<(), String> {
+        // Lets a phone in: the user's call, not an agent's.
+        self.builtin_only("allow phones to pair")?;
+        self.effects.push(Effect::Remote(crate::remote::Action::AnswerPairing(allow)));
+        Ok(())
+    }
+    fn remote_setup_serve(&mut self) -> Result<(), String> {
+        self.builtin_only("set up tailscale serve")?;
+        self.effects.push(Effect::Remote(crate::remote::Action::SetupServe));
         Ok(())
     }
     fn set_log_to_disk(&mut self, minutes: u32) -> Result<(), String> {

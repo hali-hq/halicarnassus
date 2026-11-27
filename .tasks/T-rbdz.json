@@ -1,0 +1,18 @@
+{
+  "blocked-by": [
+    "T-b9ts"
+  ],
+  "comments": [],
+  "created": 1795800927,
+  "description": "Same scope as the Android app, in SwiftUI in `mobile/ios`, on the mobile core's Swift bindings. Background notifications on iOS need APNs (an app can't hold a socket in the background), so they need a relay and an Apple developer account: decide when this starts. The user wants Android first (2026-11-27).",
+  "id": "T-rbdz",
+  "labels": [
+    "remote",
+    "mobile"
+  ],
+  "priority": 4,
+  "size": "l",
+  "status": "backlog",
+  "title": "iOS app (SwiftUI) on the shared mobile core",
+  "updated": 1795800927
+}

@@ -1,0 +1,1860 @@
+//! Remote access: the API the mobile apps use to reach this Mac's projects
+//! and threads (T-udio), and the Settings section that turns it on and pairs
+//! phones (T-4th3, through `remote-*` host calls).
+//!
+//! The wire protocol is `hal_remote_proto`. The server listens on a Unix
+//! socket in the data folder (or `127.0.0.1`, see [`Config`]); `tailscale
+//! serve` passes HTTPS on our own port of the Mac's `*.ts.net` name on to
+//! it, so only the tailnet reaches it, with a real certificate. The app
+//! sets that entry up when remote access goes on, takes it down when it goes
+//! off, and repairs it at launch.
+//!
+//! Connections live on threads of their own ([`server`]); what they ask
+//! runs here, on the main thread, like any UI action. Off, nothing listens
+//! and nothing here runs; on with no phone connected, state changes stop at
+//! [`state_changed`]'s first line.
+
+mod convert;
+mod devices;
+mod server;
+mod tailscale;
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    path::PathBuf,
+    sync::{Arc, LazyLock, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+use base64::Engine as _;
+use futures::{StreamExt as _, channel::mpsc};
+use gpui::{App, AsyncApp, Global};
+use hal_remote_proto::{self as proto, Mode, Request, Response, ServerMessage};
+
+use self::{
+    convert::Images,
+    server::{Inbound, Listen, Outbox, Server, Shared},
+    tailscale::ServeAt,
+};
+use crate::{
+    app_state::{self, AppEvent},
+    attachments::Attachment,
+    thread::{Envelope, ItemKind, PermissionState},
+};
+
+/// The HTTPS port `tailscale serve` takes for us on the Mac's tailnet name
+/// (not 443, which the user may serve something else on).
+const DEFAULT_PORT: u16 = 47443;
+/// Where the TCP listener goes, when that's chosen over the Unix socket.
+const DEFAULT_TCP_PORT: u16 = 47444;
+/// Changes to threads go out at most this often: a streaming reply is one
+/// message per this, not one per token.
+const FLUSH_EVERY: Duration = Duration::from_millis(50);
+/// How long what Tailscale said stays fresh for Settings.
+const TAILSCALE_FRESH: Duration = Duration::from_secs(30);
+/// The most items a transcript request returns.
+const MAX_ITEMS: u32 = 500;
+/// Uploads waiting to be sent, at most (the oldest go first).
+const MAX_UPLOADS: usize = 32;
+/// The largest image file sent to a phone.
+const MAX_IMAGE: u64 = 16 << 20;
+
+/// What the connections' threads share with this one.
+static SHARED: LazyLock<Arc<Shared>> = LazyLock::new(|| {
+    Arc::new(Shared {
+        devices: devices::Store::new(private_dir().join("devices.json")),
+        login: Mutex::new(None),
+        link: Mutex::new(None),
+    })
+});
+
+/// Where to listen and how, from the settings (`remote_listen`,
+/// `remote_port`, `remote_tcp_port`) or `HAL_REMOTE_TCP` (tests).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Config {
+    listen: Listen,
+    /// The HTTPS port on the tailnet name.
+    port: u16,
+    /// Set `tailscale serve` up and down, and check the Tailscale user.
+    /// Off for `HAL_REMOTE_TCP`: a test instance mustn't touch the tailnet.
+    tailscale: bool,
+}
+
+impl Config {
+    fn current() -> Self {
+        if let Some(port) = crate::dev::remote_tcp_port() {
+            return Config { listen: Listen::Tcp(port), port, tailscale: false };
+        }
+        let (listen, port, tcp_port) =
+            crate::settings::get(|s| (s.remote_listen.clone(), s.remote_port, s.remote_tcp_port));
+        let listen = match listen.as_deref() {
+            Some("tcp") => Listen::Tcp(tcp_port.unwrap_or(DEFAULT_TCP_PORT)),
+            _ => Listen::Unix(socket_path()),
+        };
+        Config { listen, port: port.unwrap_or(DEFAULT_PORT), tailscale: true }
+    }
+
+    /// What `tailscale serve` passes connections on to.
+    fn target(&self) -> String {
+        match &self.listen {
+            Listen::Unix(path) => format!("unix:{}", path.display()),
+            Listen::Tcp(port) => format!("http://127.0.0.1:{port}"),
+        }
+    }
+}
+
+/// The Unix socket, in a folder of its own that only this user can enter
+/// (`server::bind_unix` makes it so): `<data>/remote/`, unless that path is
+/// too long for a socket; then one in the user's own temporary folder
+/// (`$TMPDIR`, private on macOS), named after the data folder.
+fn socket_path() -> PathBuf {
+    let data = crate::store::data_dir();
+    let preferred = data.join("remote").join("remote.sock");
+    if preferred.as_os_str().len() <= 100 {
+        return preferred;
+    }
+    let hash =
+        data.as_os_str().as_encoded_bytes().iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+        });
+    std::env::temp_dir().join(format!("hal-remote-{hash:016x}")).join("remote.sock")
+}
+
+/// `<data>/remote/`: the paired phones' tokens (and the socket, when its
+/// path fits there). Only the user can enter it.
+fn private_dir() -> PathBuf {
+    crate::store::data_dir().join("remote")
+}
+
+/// The folders plugins mustn't reach into, made if they're missing (so they
+/// resolve) and resolved once: as written, and through any symlinks.
+fn secret_dirs() -> &'static [PathBuf] {
+    static DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    DIRS.get_or_init(|| {
+        let socket = socket_path();
+        let dirs = [Some(private_dir()), socket.parent().map(PathBuf::from)];
+        let mut out = Vec::new();
+        for dir in dirs.into_iter().flatten() {
+            if let Err(err) = server::ensure_private_dir(&dir) {
+                log!("[remote] {err}");
+            }
+            out.push(folded(&dir));
+            if let Ok(real) = dir.canonicalize() {
+                out.push(folded(&real));
+            }
+        }
+        out
+    })
+}
+
+/// Whether `path` is one plugins mustn't read or write: anything in the
+/// folders that hold the paired phones' tokens and the socket. Fails closed:
+/// a path with `..` in it, or one that can't be resolved, counts. Compared
+/// without regard to case, as the Mac's disks are.
+pub fn is_secret(path: &std::path::Path) -> bool {
+    is_secret_in(path, secret_dirs())
+}
+
+/// Whether anything under `dir` could be secret: it's in a secret folder,
+/// or one is inside it. A cheap check before [`is_secret`] on each of many
+/// files there.
+pub fn may_hold_secrets(dir: &std::path::Path) -> bool {
+    may_hold_secrets_in(dir, secret_dirs())
+}
+
+/// For many files in `dir` (search results, as paths relative to it):
+/// whether each is secret. Resolves `dir` once, then checks each by prefix
+/// (lowercased), not by resolving it. A file in `dir` that's a symlink into
+/// a secret folder isn't caught this way: search results only list files,
+/// and reading one goes through [`is_secret`].
+pub fn secrets_under(dir: &std::path::Path) -> impl Fn(&str) -> bool + use<> {
+    secrets_under_in(dir, secret_dirs())
+}
+
+fn secrets_under_in<'d>(
+    dir: &std::path::Path,
+    dirs: &'d [PathBuf],
+) -> impl Fn(&str) -> bool + use<'d> {
+    let guard = may_hold_secrets_in(dir, dirs);
+    let root = guard.then(|| resolve(dir)).flatten().map(|r| folded(&r));
+    move |file: &str| {
+        if !guard {
+            return false;
+        }
+        let Some(root) = &root else { return true };
+        let path = root.join(file.to_lowercase());
+        file.contains("..") || dirs.iter().any(|secret| path.starts_with(secret))
+    }
+}
+
+fn may_hold_secrets_in(dir: &std::path::Path, dirs: &[PathBuf]) -> bool {
+    let Some(resolved) = resolve(dir) else { return true };
+    [folded(dir), folded(&resolved)]
+        .iter()
+        .any(|dir| dirs.iter().any(|secret| secret.starts_with(dir) || dir.starts_with(secret)))
+}
+
+fn is_secret_in(path: &std::path::Path, dirs: &[PathBuf]) -> bool {
+    if path.components().any(|c| c == std::path::Component::ParentDir) {
+        return true;
+    }
+    let Some(resolved) = resolve(path) else { return true };
+    let candidates = [folded(path), folded(&resolved)];
+    candidates.iter().any(|p| dirs.iter().any(|dir| p.starts_with(dir)))
+}
+
+/// A path lowercased, for comparing as a case-insensitive disk would.
+fn folded(path: &std::path::Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_lowercase())
+}
+
+/// Where `path` leads: through symlinks, even to a file that isn't there
+/// (yet), its nearest folder that is resolved and the rest as written.
+/// `None` when that can't be worked out (a loop, a `..` past a missing
+/// folder).
+fn resolve(path: &std::path::Path) -> Option<PathBuf> {
+    let mut path = path.to_path_buf();
+    for _ in 0..16 {
+        if let Ok(real) = path.canonicalize() {
+            return Some(real);
+        }
+        if let Ok(target) = std::fs::read_link(&path) {
+            path = path.parent()?.join(target);
+            continue;
+        }
+        let mut rest = Vec::new();
+        let mut base = path.as_path();
+        loop {
+            if let Ok(real) = base.canonicalize() {
+                let mut out = real;
+                for part in rest.iter().rev() {
+                    out.push(part);
+                }
+                return Some(out);
+            }
+            if std::fs::symlink_metadata(base).is_ok() {
+                // There, but not resolvable (a dangling link on the way).
+                return None;
+            }
+            rest.push(base.file_name()?.to_owned());
+            base = base.parent()?;
+        }
+    }
+    None
+}
+
+/// What a host call asks for (`Effect::Remote`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Enable(bool),
+    /// A phone was forgotten ([`revoke_device`]): drop its connections.
+    Revoke(String),
+    /// Set `tailscale serve` up again.
+    SetupServe,
+    /// Look at Tailscale again (Settings is showing stale news).
+    Refresh,
+    /// The user's answer to a pairing ([`Info::pair_request`]).
+    AnswerPairing(bool),
+    /// Put the pairing link on the clipboard, to take it off again once
+    /// its code is gone.
+    CopyLink,
+    /// The code was taken back: off the clipboard with it.
+    CodeGone,
+}
+
+struct Remote {
+    tx: mpsc::UnboundedSender<Inbound>,
+    server: Option<Server>,
+    starting: bool,
+    /// Why it isn't listening (or `tailscale serve` failed), while on.
+    error: Option<String>,
+    conns: BTreeMap<u64, Conn>,
+    dirty: Dirty,
+    /// What the full connections were told last.
+    sent_projects: Vec<proto::Project>,
+    sent_threads: HashMap<String, proto::ThreadSummary>,
+    images: Images,
+    /// Images uploaded and not sent yet: (upload id, device, the stored copy).
+    uploads: VecDeque<(String, String, Attachment)>,
+    tailscale: Ts,
+    devices_loaded: bool,
+    /// A phone asking to pair, waiting for the user's Allow.
+    pair_prompt: Option<PairPrompt>,
+    /// The last save of the paired phones failed: shown, and retried, until
+    /// one works (turning remote access off and on doesn't clear it).
+    save_failed: bool,
+    saves_in_flight: usize,
+    /// When a save last started.
+    saved_at: Option<Instant>,
+    /// The pairing link put on the clipboard, to take off with its code.
+    copied_link: Option<clipboard::Copied>,
+    /// Ops done lately (by device and op id) and their replies, so a retry
+    /// gets the first reply rather than doing it again.
+    ops: HashMap<(String, String), Op>,
+}
+
+struct PairPrompt {
+    conn: u64,
+    name: String,
+    code: String,
+    answer: std::sync::mpsc::Sender<bool>,
+}
+
+/// An op: when it came, and its reply (once there is one).
+struct Op {
+    at: Instant,
+    reply: futures::future::Shared<futures::channel::oneshot::Receiver<Result<Response, String>>>,
+}
+
+impl Global for Remote {}
+
+/// What Tailscale said last, and what the app is doing with it.
+#[derive(Default)]
+struct Ts {
+    /// `Err`: Tailscale isn't installed or didn't answer.
+    status: Option<Result<tailscale::Status, String>>,
+    serve: Option<ServeAt>,
+    checked: Option<Instant>,
+    checking: bool,
+    /// Setting `serve` up or taking it down.
+    busy: bool,
+}
+
+struct Conn {
+    device: String,
+    mode: Mode,
+    out: Outbox,
+    /// Threads it has open: the item revisions it was last sent.
+    open: HashMap<String, Vec<u64>>,
+}
+
+#[derive(Default)]
+struct Dirty {
+    list: bool,
+    threads: BTreeSet<String>,
+    items: BTreeSet<String>,
+    armed: bool,
+}
+
+/// Start it if it's on. Once, at launch (and after a restart in place).
+pub fn init(cx: &mut App) {
+    let (tx, mut rx) = mpsc::unbounded();
+    cx.set_global(Remote {
+        tx,
+        server: None,
+        starting: false,
+        error: None,
+        conns: BTreeMap::new(),
+        dirty: Dirty::default(),
+        sent_projects: Vec::new(),
+        sent_threads: HashMap::new(),
+        images: Images::default(),
+        uploads: VecDeque::new(),
+        tailscale: Ts::default(),
+        devices_loaded: false,
+        pair_prompt: None,
+        copied_link: None,
+        save_failed: false,
+        saves_in_flight: 0,
+        saved_at: None,
+        ops: HashMap::new(),
+    });
+    cx.spawn(async move |cx| {
+        while let Some(inbound) = rx.next().await {
+            cx.update(|cx| self::inbound(inbound, cx));
+        }
+    })
+    .detach();
+    let state = app_state::get(cx);
+    cx.subscribe(&state, |_, event: &AppEvent, cx| {
+        let wanted = matches!(event, AppEvent::TurnFinished(_))
+            || matches!(event, AppEvent::ThreadInput(change) if change.pending);
+        if !wanted || cx.global::<Remote>().conns.is_empty() {
+            return;
+        }
+        let event = event.clone();
+        // Not mid-update of the app state: reading the thread.
+        cx.defer(move |cx| notify(&event, cx));
+    })
+    .detach();
+    let load = cx.background_executor().spawn(async {
+        // The private folders exist from now on, so plugin file calls can
+        // always resolve them (`is_secret`).
+        secret_dirs();
+        drop(SHARED.devices.lock());
+    });
+    cx.spawn(async move |cx| {
+        load.await;
+        cx.update(|cx| {
+            cx.global_mut::<Remote>().devices_loaded = true;
+            if crate::settings::get(|s| s.remote_enabled) {
+                start(cx);
+            }
+            settings_changed(cx);
+        });
+    })
+    .detach();
+}
+
+fn settings_changed(cx: &mut App) {
+    crate::plugins::settings_changed(cx);
+}
+
+// ---- On and off -----------------------------------------------------------------------------
+
+pub fn act(action: Action, cx: &mut App) {
+    match action {
+        Action::Enable(on) => {
+            if let Err(err) = crate::settings::update(|s| s.remote_enabled = on) {
+                log!("[remote] couldn't save the setting: {err}");
+            }
+            if on {
+                start(cx)
+            } else {
+                stop(cx)
+            }
+            retry_save(cx);
+        }
+        Action::Revoke(id) => forget(&id, cx),
+        Action::SetupServe => {
+            cx.global_mut::<Remote>().error = None;
+            check_tailscale(true, cx);
+        }
+        // Settings hears when the answers come.
+        Action::Refresh => {
+            if retry_due(cx.global::<Remote>()) {
+                retry_save(cx);
+            }
+            return check_tailscale(false, cx);
+        }
+        Action::CopyLink => copy_link(cx),
+        Action::CodeGone => forget_copied_link(cx),
+        Action::AnswerPairing(allow) => {
+            if let Some(prompt) = cx.global_mut::<Remote>().pair_prompt.take() {
+                let _ = prompt.answer.send(allow);
+            }
+        }
+    }
+    settings_changed(cx);
+}
+
+/// Turn it on. Behind Tailscale it listens only once `tailscale serve`
+/// says our port is free or already ours ([`check_tailscale`]); the test
+/// listener starts at once.
+fn start(cx: &mut App) {
+    let config = Config::current();
+    cx.global_mut::<Remote>().error = None;
+    if config.tailscale {
+        check_tailscale(true, cx);
+    } else {
+        listen(config, cx);
+    }
+}
+
+fn listen(config: Config, cx: &mut App) {
+    let remote = cx.global_mut::<Remote>();
+    if remote.server.is_some() || remote.starting {
+        return;
+    }
+    remote.starting = true;
+    let tx = remote.tx.clone();
+    let listen = config.listen.clone();
+    // `tailscale serve`'s identity headers: genuine on the socket, forgeable
+    // by local processes over TCP, but still what keeps out other tailnet
+    // users, tagged and shared devices and Funnel there.
+    let check_login = config.tailscale;
+    let bind = cx.background_executor().spawn(async move {
+        // A restart in place can find the old socket a moment longer.
+        let mut tries = 0;
+        loop {
+            match Server::start(listen.clone(), check_login, SHARED.clone(), tx.clone()) {
+                Ok(server) => return Ok(server),
+                Err(err) if tries >= 3 => return Err(err),
+                Err(_) => tries += 1,
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    });
+    cx.spawn(async move |cx| {
+        let result = bind.await;
+        cx.update(|cx| {
+            let remote = cx.global_mut::<Remote>();
+            remote.starting = false;
+            let on = crate::settings::get(|s| s.remote_enabled);
+            match result {
+                // Turned off while it was starting.
+                Ok(server) if !on => server.stop(),
+                Ok(server) => {
+                    log!("[remote] listening on {:?}", server.listen());
+                    remote.server = Some(server);
+                }
+                Err(err) => {
+                    log!("[remote] {err}");
+                    remote.error = Some(err);
+                }
+            }
+            // Now set `serve` up for it, if it isn't.
+            check_tailscale(true, cx);
+            settings_changed(cx);
+        });
+    })
+    .detach();
+}
+
+/// Stop listening and drop every connection; `why`, when it wasn't asked.
+fn stop_listening(why: Option<String>, cx: &mut App) {
+    let remote = cx.global_mut::<Remote>();
+    for conn in std::mem::take(&mut remote.conns).into_values() {
+        conn.out.close();
+    }
+    remote.sent_projects.clear();
+    remote.sent_threads.clear();
+    for (_, _, upload) in remote.uploads.drain(..) {
+        drop_upload(upload);
+    }
+    if let Some(prompt) = remote.pair_prompt.take() {
+        let _ = prompt.answer.send(false);
+    }
+    if let Some(why) = why {
+        log!("[remote] stopped listening: {why}");
+        remote.error = Some(why);
+    }
+    if let Some(server) = remote.server.take() {
+        cx.background_executor().spawn(async move { server.stop() }).detach();
+    }
+}
+
+fn stop(cx: &mut App) {
+    stop_listening(None, cx);
+    cx.global_mut::<Remote>().error = None;
+    cancel_pairing();
+    forget_copied_link(cx);
+    let config = Config::current();
+    if config.tailscale {
+        take_serve_down(config, cx);
+    }
+}
+
+/// Forget a paired phone: refused from now on, and saved before this says
+/// it's done. Then its connections and uploads go ([`Action::Revoke`]).
+pub fn revoke_device(id: &str) -> Result<(), String> {
+    let known = SHARED.devices.peek().as_mut().is_some_and(|devices| devices.revoke(id));
+    if known { Ok(()) } else { Err("There's no such phone.".into()) }
+}
+
+/// A phone was forgotten: hang up on it now (nothing more it was sent goes
+/// out), delete its uploads, and save, off the main thread. A save that
+/// fails shows in Settings.
+fn forget(id: &str, cx: &mut App) {
+    drop_connections_of(id, cx);
+    save_devices(cx);
+}
+
+/// What Settings says while the paired phones couldn't be saved.
+const UNSAVED: &str = "Couldn't save that a phone was forgotten: it would be allowed back \
+                       after a restart. Retrying…";
+
+/// Save the paired phones off the main thread. A failure is remembered
+/// ([`Remote::save_failed`]) and shown until a save works: retried when
+/// remote access is turned on or off, when Settings looks again, and on the
+/// way out ([`flush_on_exit`]).
+fn save_devices(cx: &mut App) {
+    let remote = cx.global_mut::<Remote>();
+    remote.saves_in_flight += 1;
+    remote.saved_at = Some(Instant::now());
+    let save = cx.background_executor().spawn(async { SHARED.devices.save() });
+    cx.spawn(async move |cx| {
+        let result = save.await;
+        cx.update(|cx| {
+            let remote = cx.global_mut::<Remote>();
+            remote.saves_in_flight -= 1;
+            let failed = match result {
+                Ok(()) => false,
+                Err(err) => {
+                    log!("[remote] couldn't save the paired phones: {err}");
+                    true
+                }
+            };
+            if remote.save_failed != failed {
+                remote.save_failed = failed;
+                settings_changed(cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// Whether a failed save is due another try (Settings asks, at most every
+/// so often, while it shows the failure).
+fn retry_due(remote: &Remote) -> bool {
+    remote.save_failed
+        && remote.saves_in_flight == 0
+        && remote.saved_at.is_none_or(|at| at.elapsed() > TAILSCALE_FRESH)
+}
+
+/// Retry a save that failed.
+fn retry_save(cx: &mut App) {
+    let remote = cx.global::<Remote>();
+    if remote.save_failed && remote.saves_in_flight == 0 {
+        save_devices(cx);
+    }
+}
+
+/// On the way out (quitting, or restarting in place, which skips the quit
+/// hooks): write the paired phones now if a save failed or is under way,
+/// so a forgotten phone stays forgotten.
+pub fn flush_on_exit(cx: &mut App) {
+    let Some(remote) = cx.try_global::<Remote>() else { return };
+    if remote.save_failed || remote.saves_in_flight > 0 {
+        // Waits for one under way (saves go one at a time), then writes
+        // what's in memory now.
+        if let Err(err) = SHARED.devices.save() {
+            log!("[remote] couldn't save the paired phones on the way out: {err}");
+        }
+    }
+}
+
+/// The pairing card closed: its code stops working now.
+pub fn cancel_pairing() {
+    if let Some(devices) = SHARED.devices.peek().as_mut() {
+        devices.cancel_code();
+    }
+    *SHARED.link.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn drop_connections_of(id: &str, cx: &mut App) {
+    let remote = cx.global_mut::<Remote>();
+    remote.conns.retain(|_, conn| {
+        let keep = conn.device != id;
+        if !keep {
+            conn.out.hang_up_now();
+        }
+        keep
+    });
+    let (gone, kept) =
+        std::mem::take(&mut remote.uploads).into_iter().partition(|(_, d, _)| d == id);
+    remote.uploads = kept;
+    for (_, _, upload) in Vec::from(gone) {
+        drop_upload(upload);
+    }
+}
+
+/// Delete an uploaded image that was never sent.
+fn drop_upload(upload: Attachment) {
+    if let Err(err) = std::fs::remove_file(&upload.path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        log!("[remote] couldn't delete an unsent upload: {err}");
+    }
+}
+
+/// Whether device `id` is still paired: checked again before acting on
+/// what it asked, since it may have been forgotten meanwhile.
+fn still_paired(id: &str) -> bool {
+    SHARED.devices.peek().as_ref().is_some_and(|devices| devices.token(id).is_some())
+}
+
+// ---- Tailscale ------------------------------------------------------------------------------
+
+/// Ask Tailscale how things stand, in the background, and act on it:
+/// listen while it's on and our port is free or ours (no Funnel), stop
+/// listening when it isn't; `repair`: also set `serve` up when our entry is
+/// missing (or left over as HTTPS from an earlier build).
+fn check_tailscale(repair: bool, cx: &mut App) {
+    let config = Config::current();
+    if !config.tailscale {
+        return;
+    }
+    let ts = &mut cx.global_mut::<Remote>().tailscale;
+    if ts.checking || ts.busy {
+        return;
+    }
+    ts.checking = true;
+    let target = config.target();
+    let port = config.port;
+    let look = cx.background_executor().spawn(async move {
+        let cli = tailscale::cli().ok_or_else(|| {
+            "Tailscale isn't installed: get it from tailscale.com and sign in.".to_owned()
+        })?;
+        let status = tailscale::status(&cli)?;
+        let serve = match (&status.dns_name, status.running()) {
+            (Some(name), true) => Some(tailscale::serve_status(&cli, name, port, &target)?),
+            _ => None,
+        };
+        Ok::<_, String>((status, serve))
+    });
+    cx.spawn(async move |cx| {
+        let result = look.await;
+        cx.update(|cx| {
+            let remote = cx.global_mut::<Remote>();
+            let ts = &mut remote.tailscale;
+            ts.checking = false;
+            ts.checked = Some(Instant::now());
+            let login = match result {
+                Ok((status, serve)) => {
+                    ts.serve = serve;
+                    let login = status.login.clone();
+                    ts.status = Some(Ok(status));
+                    login
+                }
+                Err(err) => {
+                    ts.status = Some(Err(err));
+                    ts.serve = None;
+                    None
+                }
+            };
+            *SHARED.login.lock().unwrap_or_else(|e| e.into_inner()) = login;
+            let usable = matches!(&ts.status, Some(Ok(s)) if s.running() && !s.tagged);
+            let serve = ts.serve.clone();
+            let on = crate::settings::get(|s| s.remote_enabled);
+            match serve {
+                // Someone else's, or public: fail closed.
+                Some(ServeAt::Other(what)) => {
+                    if remote.server.is_some() || remote.starting {
+                        stop_listening(
+                            Some(format!(
+                                "tailscale serve's port {} isn't remote access's alone ({what}), \
+                                 so it stopped.",
+                                config.port
+                            )),
+                            cx,
+                        );
+                    }
+                }
+                Some(ServeAt::Nothing | ServeAt::Ours { .. }) if on && usable => {
+                    if remote.server.is_none() {
+                        listen(config, cx);
+                    } else if repair {
+                        match serve {
+                            Some(ServeAt::Nothing) => set_serve_up(None, cx),
+                            Some(ServeAt::Ours { https: true }) => set_serve_up(Some(true), cx),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            settings_changed(cx);
+        });
+    })
+    .detach();
+}
+
+/// Have `tailscale serve` pass our port on to us over HTTP (taking down an
+/// HTTPS entry of ours first, from an earlier build).
+fn set_serve_up(old: Option<bool>, cx: &mut App) {
+    let config = Config::current();
+    let remote = cx.global_mut::<Remote>();
+    if remote.tailscale.busy {
+        return;
+    }
+    remote.tailscale.busy = true;
+    let work = cx.background_executor().spawn(async move {
+        let cli = tailscale::cli().ok_or("Tailscale isn't installed.")?;
+        if let Some(old) = old {
+            tailscale::teardown_serve(&cli, config.port, old)?;
+        }
+        tailscale::setup_serve(&cli, config.port, &config.target())
+    });
+    cx.spawn(async move |cx| {
+        let result = work.await;
+        cx.update(|cx| {
+            let remote = cx.global_mut::<Remote>();
+            remote.tailscale.busy = false;
+            if let Err(err) = result {
+                log!("[remote] {err}");
+                remote.error = Some(err);
+            }
+            // And check it's ours now.
+            check_tailscale(false, cx);
+            settings_changed(cx);
+        });
+    })
+    .detach();
+}
+
+/// Take our `serve` entry down, if it's still ours (never another's on our
+/// port).
+fn take_serve_down(config: Config, cx: &mut App) {
+    cx.global_mut::<Remote>().tailscale.busy = true;
+    let work = cx.background_executor().spawn(async move {
+        let cli = tailscale::cli().ok_or("Tailscale isn't installed.")?;
+        let status = tailscale::status(&cli)?;
+        let running = status.running();
+        let Some(name) = status.dns_name.filter(|_| running) else { return Ok(()) };
+        if let ServeAt::Ours { https } =
+            tailscale::serve_status(&cli, &name, config.port, &config.target())?
+        {
+            tailscale::teardown_serve(&cli, config.port, https)?;
+        }
+        Ok::<_, String>(())
+    });
+    cx.spawn(async move |cx| {
+        let result = work.await;
+        cx.update(|cx| {
+            cx.global_mut::<Remote>().tailscale.busy = false;
+            if let Err(err) = result {
+                log!("[remote] couldn't take `tailscale serve` down: {err}");
+            }
+            check_tailscale(false, cx);
+        });
+    })
+    .detach();
+}
+
+/// `http://<mac>.<tailnet>.ts.net:<port>`, or the test listener's address.
+fn address(remote: &Remote) -> Option<String> {
+    let config = Config::current();
+    if !config.tailscale {
+        let Listen::Tcp(port) = config.listen else { return None };
+        let host = crate::dev::remote_link_host().unwrap_or_else(|| "127.0.0.1".into());
+        return Some(format!("http://{host}:{port}"));
+    }
+    let Some(Ok(status)) = &remote.tailscale.status else { return None };
+    status.dns_name.as_ref().map(|name| format!("http://{name}:{}", config.port))
+}
+
+// ---- What Settings shows ------------------------------------------------------------------
+
+/// Remote access, for Settings.
+pub struct Info {
+    pub enabled: bool,
+    pub listening: bool,
+    pub error: Option<String>,
+    pub dns_name: Option<String>,
+    pub address: Option<String>,
+    pub served: bool,
+    pub busy: bool,
+    pub tailscale_note: Option<String>,
+    pub devices: Vec<DeviceInfo>,
+    /// What Tailscale said is stale: look again (`Action::Refresh`).
+    pub stale: bool,
+    /// A pairing code is on offer.
+    pub pairing_open: bool,
+    /// A phone asking to pair: its name and the six digits it shows.
+    pub pair_request: Option<(String, String)>,
+}
+
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub paired_at: u64,
+    pub last_seen: Option<u64>,
+    pub connected: bool,
+}
+
+pub fn info(cx: &App) -> Info {
+    let enabled = crate::settings::get(|s| s.remote_enabled);
+    let Some(remote) = cx.try_global::<Remote>() else {
+        return Info {
+            enabled,
+            listening: false,
+            error: None,
+            dns_name: None,
+            address: None,
+            served: false,
+            busy: false,
+            tailscale_note: None,
+            devices: Vec::new(),
+            stale: false,
+            pairing_open: false,
+            pair_request: None,
+        };
+    };
+    let config = Config::current();
+    let ts = &remote.tailscale;
+    let status = ts.status.as_ref().and_then(|s| s.as_ref().ok());
+    let note = match &ts.status {
+        _ if !config.tailscale => {
+            Some("A test listener (HAL_REMOTE_TCP): Tailscale isn't used.".into())
+        }
+        Some(Err(err)) => Some(err.clone()),
+        Some(Ok(s)) if !s.running() => Some(format!(
+            "Tailscale isn't connected ({}): open it and sign in.",
+            if s.backend.is_empty() { "stopped" } else { s.backend.as_str() }
+        )),
+        Some(Ok(s)) if s.tagged => Some(
+            "This Mac is a tagged Tailscale device. Remote access needs it signed in as your \
+             own user, so only your devices can reach it."
+                .into(),
+        ),
+        _ => match &ts.serve {
+            Some(ServeAt::Other(what)) => Some(format!(
+                "tailscale serve already uses port {} for something else ({what}). Set \
+                 `remote_port` in settings.json to another port.",
+                config.port
+            )),
+            _ => None,
+        },
+    };
+    let connected: BTreeSet<&str> = remote.conns.values().map(|c| c.device.as_str()).collect();
+    let devices = SHARED
+        .devices
+        .peek()
+        .as_ref()
+        .map(|devices| {
+            devices
+                .list()
+                .map(|d| DeviceInfo {
+                    id: d.id.clone(),
+                    name: d.name.clone(),
+                    paired_at: d.paired_at,
+                    last_seen: d.last_seen,
+                    connected: connected.contains(d.id.as_str()),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Info {
+        enabled,
+        listening: remote.server.is_some(),
+        error: remote.save_failed.then(|| UNSAVED.to_owned()).or_else(|| remote.error.clone()),
+        dns_name: status.and_then(|s| s.dns_name.clone()),
+        address: address(remote),
+        served: !config.tailscale || matches!(ts.serve, Some(ServeAt::Ours { .. })),
+        busy: ts.busy || remote.starting,
+        tailscale_note: note,
+        devices,
+        // Not while a check or a setup runs: asking then would do nothing,
+        // and Settings would ask again on every render.
+        pairing_open: SHARED
+            .devices
+            .peek()
+            .as_ref()
+            .is_some_and(|devices| devices.code_open(Instant::now())),
+        pair_request: remote.pair_prompt.as_ref().map(|p| (p.name.clone(), p.code.clone())),
+        stale: retry_due(remote)
+            || config.tailscale
+                && !ts.checking
+                && !ts.busy
+                && ts.checked.is_none_or(|at| at.elapsed() > TAILSCALE_FRESH),
+    }
+}
+
+/// A pairing code for a phone to scan.
+pub struct Pairing {
+    pub link: String,
+    pub qr: Vec<String>,
+    pub expires_at: u64,
+}
+
+pub fn pair(cx: &App) -> Result<Pairing, String> {
+    let remote = cx.try_global::<Remote>().ok_or("Remote access isn't ready yet.")?;
+    if remote.server.is_none() {
+        return Err("Turn remote access on first.".into());
+    }
+    // `<mac>.<tailnet>.ts.net:<port>`, as the link takes it: no scheme,
+    // lowercase (the trailing dot went when Tailscale's answer was read).
+    let host = address(remote)
+        .and_then(|address| address.strip_prefix("http://").map(str::to_ascii_lowercase))
+        .ok_or("The Mac's Tailscale name isn't known yet: is Tailscale running and signed in?")?;
+    let code = SHARED
+        .devices
+        .peek()
+        .as_mut()
+        .map(|devices| devices.new_code(Instant::now()))
+        .ok_or("Still reading the paired devices: try again in a moment.")?;
+    // It holds the code: shown, never logged.
+    let link = proto::PairingLink { host, code }.to_string();
+    *SHARED.link.lock().unwrap_or_else(|e| e.into_inner()) = Some(link.clone());
+    Ok(Pairing {
+        qr: qr_rows(&link)?,
+        link,
+        expires_at: crate::store::now_unix() + devices::CODE_LIFETIME.as_secs(),
+    })
+}
+
+/// Copy the link of the code on offer, and take it off the clipboard when
+/// the code expires (if it's still there then).
+fn copy_link(cx: &mut App) {
+    let expires = SHARED.devices.peek().as_ref().and_then(|d| d.code_expires(Instant::now()));
+    let link = SHARED.link.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (Some(expires), Some(link)) = (expires, link) else { return };
+    let copied = clipboard::put(cx, &link);
+    cx.global_mut::<Remote>().copied_link = Some(copied.clone());
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(expires.saturating_duration_since(Instant::now())).await;
+        cx.update(|cx| {
+            if cx.global::<Remote>().copied_link.as_ref() == Some(&copied) {
+                forget_copied_link(cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// The code the copied link holds is gone: clear the clipboard if it still
+/// holds that link (not if the user copied something else since).
+fn forget_copied_link(cx: &mut App) {
+    let Some(copied) = cx.global_mut::<Remote>().copied_link.take() else { return };
+    clipboard::take_back(cx, &copied);
+}
+
+/// The clipboard, for the pairing link: on the Mac marked concealed and
+/// transient (`org.nspasteboard.*`), so clipboard managers and Universal
+/// Clipboard leave it alone, and taken back only if nothing was copied
+/// since (the pasteboard's change count).
+mod clipboard {
+    use gpui::App;
+
+    /// What was put there, to tell whether it's still there.
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct Copied {
+        text: String,
+        change: Option<isize>,
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn put(_cx: &mut App, text: &str) -> Copied {
+        use objc2_app_kit::{NSPasteboard, NSPasteboardContentsOptions};
+        use objc2_foundation::{NSData, NSString};
+        let board = NSPasteboard::generalPasteboard();
+        // Clears it, and keeps what's put next on this Mac: Universal
+        // Clipboard doesn't hand it to the user's other devices.
+        board.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+        // `NSPasteboardTypeString`'s value.
+        let string_type = NSString::from_str("public.utf8-plain-text");
+        board.setString_forType(&NSString::from_str(text), &string_type);
+        // The nspasteboard.org convention clipboard managers follow:
+        // Concealed, don't show or keep it in their history (it's a secret);
+        // Transient, don't keep it at all (it's short-lived).
+        let marker = NSData::with_bytes(&[]);
+        for kind in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"] {
+            board.setData_forType(Some(&marker), &NSString::from_str(kind));
+        }
+        Copied { text: text.to_owned(), change: Some(board.changeCount()) }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn take_back(_cx: &mut App, copied: &Copied) {
+        let board = objc2_app_kit::NSPasteboard::generalPasteboard();
+        if Some(board.changeCount()) == copied.change {
+            board.clearContents();
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn put(cx: &mut App, text: &str) -> Copied {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
+        Copied { text: text.to_owned(), change: None }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn take_back(cx: &mut App, copied: &Copied) {
+        let current = cx.read_from_clipboard().and_then(|item| item.text());
+        if current.as_deref() == Some(copied.text.as_str()) {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+        }
+    }
+}
+
+/// A QR code of `text`, a row per string: `#` dark, space light.
+fn qr_rows(text: &str) -> Result<Vec<String>, String> {
+    let qr = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium)
+        .map_err(|err| format!("Couldn't make a QR code: {err:?}"))?;
+    let size = qr.size();
+    Ok((0..size)
+        .map(|y| (0..size).map(|x| if qr.get_module(x, y) { '#' } else { ' ' }).collect())
+        .collect())
+}
+
+// ---- Connections ----------------------------------------------------------------------------
+
+fn inbound(inbound: Inbound, cx: &mut App) {
+    match inbound {
+        Inbound::Connected { conn, device, mode, out } => {
+            // Forgotten between its proof and now.
+            if !still_paired(&device) {
+                out.close();
+                return;
+            }
+            if mode == Mode::Full {
+                welcome(&out, cx);
+            }
+            let remote = cx.global_mut::<Remote>();
+            if remote.server.is_none() {
+                // Turned off meanwhile.
+                out.close();
+                return;
+            }
+            remote.conns.insert(conn, Conn { device, mode, out, open: HashMap::new() });
+            settings_changed(cx);
+        }
+        Inbound::Request { conn, id, request } => {
+            cx.spawn(async move |cx| {
+                let result = handle(conn, request, cx).await;
+                cx.update(|cx| {
+                    if let Some(conn) = cx.global::<Remote>().conns.get(&conn) {
+                        conn.out.reply(id, result);
+                    }
+                });
+            })
+            .detach();
+        }
+        Inbound::Closed { conn } => {
+            let remote = cx.global_mut::<Remote>();
+            if remote.conns.remove(&conn).is_some() && !has_full(remote) {
+                remote.sent_projects.clear();
+                remote.sent_threads.clear();
+            }
+            settings_changed(cx);
+        }
+        Inbound::DevicesChanged => settings_changed(cx),
+        Inbound::PairFailed { why } => {
+            cx.global_mut::<Remote>().error = Some(why);
+            settings_changed(cx);
+        }
+        Inbound::CodeUsed => {
+            forget_copied_link(cx);
+            settings_changed(cx);
+        }
+        Inbound::PairRequest { conn, name, code, answer } => {
+            let remote = cx.global_mut::<Remote>();
+            if let Some(old) = remote.pair_prompt.replace(PairPrompt { conn, name, code, answer }) {
+                let _ = old.answer.send(false);
+            }
+            settings_changed(cx);
+        }
+        Inbound::PairDone { conn } => {
+            let prompt = &mut cx.global_mut::<Remote>().pair_prompt;
+            if prompt.as_ref().is_some_and(|p| p.conn == conn) {
+                *prompt = None;
+                settings_changed(cx);
+            }
+        }
+    }
+}
+
+fn has_full(remote: &Remote) -> bool {
+    remote.conns.values().any(|c| c.mode == Mode::Full)
+}
+
+/// A full connection's start: every project and thread.
+fn welcome(out: &Outbox, cx: &mut App) {
+    let mut images = std::mem::take(&mut cx.global_mut::<Remote>().images);
+    let projects = convert::projects(cx, &mut images);
+    let threads = convert::summaries(cx);
+    out.send(&ServerMessage::Event(proto::Event::Projects { projects: projects.clone() }));
+    for summary in threads.values() {
+        out.send(&ServerMessage::Event(proto::Event::Thread(summary.clone())));
+    }
+    let remote = cx.global_mut::<Remote>();
+    remote.images = images;
+    if !has_full(remote) {
+        remote.sent_projects = projects;
+        remote.sent_threads = threads;
+    }
+}
+
+/// The app state changed (`AppState::take_changes`): tell full connections
+/// about it, a moment later and once for the burst.
+pub fn state_changed(changes: &app_state::StateChanges, cx: &mut App) {
+    if !cx.has_global::<Remote>() {
+        return;
+    }
+    let remote = cx.global_mut::<Remote>();
+    if !has_full(remote) {
+        return;
+    }
+    let dirty = &mut remote.dirty;
+    dirty.list |= changes.list;
+    for (thread, items) in &changes.threads {
+        dirty.threads.insert(thread.clone());
+        if *items {
+            dirty.items.insert(thread.clone());
+        }
+    }
+    if std::mem::replace(&mut dirty.armed, true) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(FLUSH_EVERY).await;
+        cx.update(flush);
+    })
+    .detach();
+}
+
+fn flush(cx: &mut App) {
+    let remote = cx.global_mut::<Remote>();
+    let dirty = std::mem::take(&mut remote.dirty);
+    if !has_full(remote) {
+        return;
+    }
+    let mut events = Vec::new();
+    let mut images = std::mem::take(&mut remote.images);
+    let mut sent_threads = std::mem::take(&mut remote.sent_threads);
+    if dirty.list {
+        let projects = convert::projects(cx, &mut images);
+        let remote = cx.global_mut::<Remote>();
+        if projects != remote.sent_projects {
+            events.push(proto::Event::Projects { projects: projects.clone() });
+            remote.sent_projects = projects;
+        }
+        let now = convert::summaries(cx);
+        for gone in sent_threads.keys().filter(|id| !now.contains_key(*id)) {
+            events.push(proto::Event::ThreadRemoved { thread: gone.clone() });
+        }
+        for (id, summary) in &now {
+            if sent_threads.get(id) != Some(summary) {
+                events.push(proto::Event::Thread(summary.clone()));
+            }
+        }
+        sent_threads = now;
+    } else {
+        for id in &dirty.threads {
+            match convert::thread_summary(id, cx) {
+                Some(summary) if sent_threads.get(id) != Some(&summary) => {
+                    events.push(proto::Event::Thread(summary.clone()));
+                    sent_threads.insert(id.clone(), summary);
+                }
+                Some(_) => {}
+                None => {
+                    if sent_threads.remove(id).is_some() {
+                        events.push(proto::Event::ThreadRemoved { thread: id.clone() });
+                    }
+                }
+            }
+        }
+    }
+    let items = item_changes(&dirty.items, &mut images, cx);
+    let remote = cx.global_mut::<Remote>();
+    remote.images = images;
+    remote.sent_threads = sent_threads;
+    for conn in remote.conns.values_mut().filter(|c| c.mode == Mode::Full) {
+        for event in &events {
+            conn.out.send(&ServerMessage::Event(event.clone()));
+        }
+        for (thread, revs, changed) in &items {
+            let Some(sent) = conn.open.get_mut(thread) else { continue };
+            let new: Vec<proto::Item> = changed
+                .iter()
+                .filter(|item| {
+                    let ix = item.ix as usize;
+                    sent.get(ix) != revs.get(ix)
+                })
+                .cloned()
+                .collect();
+            if new.is_empty() && sent.len() == revs.len() {
+                continue;
+            }
+            *sent = revs.clone();
+            let len = revs.len() as u64;
+            let event = proto::Event::Items { thread: thread.clone(), items: new, len };
+            conn.out.send(&ServerMessage::Event(event));
+        }
+        for event in &events {
+            if let proto::Event::ThreadRemoved { thread } = event {
+                conn.open.remove(thread);
+            }
+        }
+    }
+}
+
+/// For each thread whose items changed and that a connection has open: its
+/// item revisions now, and the items any connection may lack (those whose
+/// revision differs from the oldest a connection was sent).
+fn item_changes(
+    threads: &BTreeSet<String>,
+    images: &mut Images,
+    cx: &App,
+) -> Vec<(String, Vec<u64>, Vec<proto::Item>)> {
+    let remote = cx.global::<Remote>();
+    let state = app_state::get(cx);
+    let state = state.read(cx);
+    let mut out = Vec::new();
+    for id in threads {
+        let sent: Vec<&Vec<u64>> = remote.conns.values().filter_map(|c| c.open.get(id)).collect();
+        if sent.is_empty() {
+            continue;
+        }
+        let Some(thread) = state.thread(id, cx) else { continue };
+        let revs = state.item_revs(id).to_vec();
+        let thread = thread.read(cx);
+        // Items only change once the transcript is in memory.
+        let Ok(items) = thread.history() else { continue };
+        let changed = revs
+            .iter()
+            .enumerate()
+            .filter(|(ix, rev)| sent.iter().any(|s| s.get(*ix) != Some(rev)))
+            .filter_map(|(ix, _)| Some(convert::item(items.get(ix)?, ix, &thread.cwd, images)))
+            .collect();
+        out.push((id.clone(), revs, changed));
+    }
+    out
+}
+
+/// A turn ended or a prompt appeared: tell every connection.
+fn notify(event: &AppEvent, cx: &mut App) {
+    let state = app_state::get(cx);
+    let (thread_id, item) = match event {
+        AppEvent::TurnFinished(id) => (id.as_str(), None),
+        AppEvent::ThreadInput(change) => (change.thread.as_str(), Some(change.item)),
+        _ => return,
+    };
+    let state = state.read(cx);
+    let Some(project) =
+        state.projects.iter().find(|p| p.threads.iter().any(|t| t.read(cx).id == thread_id))
+    else {
+        return;
+    };
+    let Some(thread) = state.thread(thread_id, cx) else { return };
+    let thread = thread.read(cx);
+    let notification = match item {
+        None => convert::turn_finished(thread, &project.name),
+        Some(item) => convert::needs_input(thread, item, &project.name),
+    };
+    let Some(notification) = notification else { return };
+    let message = ServerMessage::Event(proto::Event::Notify(notification));
+    for conn in cx.global::<Remote>().conns.values() {
+        conn.out.send(&message);
+    }
+}
+
+// ---- Requests -------------------------------------------------------------------------------
+
+/// How long an op's reply is kept for a retry.
+const OP_MEMORY: Duration = Duration::from_secs(10 * 60);
+/// Ops remembered per phone.
+const MAX_OPS: usize = 256;
+
+/// A request, done once per op id (`NewThread::op`, `Send`'s): a repeat
+/// from the same device gets the first reply.
+async fn handle(conn: u64, request: Request, cx: &mut AsyncApp) -> Result<Response, String> {
+    use futures::FutureExt as _;
+    let op = match &request {
+        Request::Send { op, .. } => op.clone(),
+        Request::NewThread(new) => new.op.clone(),
+        _ => None,
+    };
+    let device = cx.update(|cx| cx.global::<Remote>().conns.get(&conn).map(|c| c.device.clone()));
+    let (Some(op), Some(device)) = (op, device) else {
+        return answer(conn, request, cx).await;
+    };
+    let key = (device, op);
+    let (done, reply) = futures::channel::oneshot::channel();
+    let earlier = cx.update(|cx| {
+        let ops = &mut cx.global_mut::<Remote>().ops;
+        ops.retain(|_, op| op.at.elapsed() < OP_MEMORY);
+        if let Some(op) = ops.get(&key) {
+            return Some(op.reply.clone());
+        }
+        // No more than so many per phone: its own oldest goes, never
+        // another phone's.
+        let device = &key.0;
+        while ops.keys().filter(|(d, _)| d == device).count() >= MAX_OPS {
+            let oldest = ops
+                .iter()
+                .filter(|((d, _), _)| d == device)
+                .min_by_key(|(_, op)| op.at)
+                .map(|(k, _)| k.clone());
+            let Some(oldest) = oldest else { break };
+            ops.remove(&oldest);
+        }
+        ops.insert(key, Op { at: Instant::now(), reply: reply.shared() });
+        None
+    });
+    if let Some(earlier) = earlier {
+        return earlier.await.unwrap_or_else(|_| Err("Its first try didn't finish.".into()));
+    }
+    let result = answer(conn, request, cx).await;
+    let _ = done.send(result.clone());
+    result
+}
+
+async fn answer(conn: u64, request: Request, cx: &mut AsyncApp) -> Result<Response, String> {
+    let (device, mode) = cx
+        .update(|cx| {
+            let conn = cx.global::<Remote>().conns.get(&conn)?;
+            Some((conn.device.clone(), conn.mode))
+        })
+        .ok_or("This connection is closing.")?;
+    match request {
+        Request::Hello { .. } => Err("This connection said hello already.".into()),
+        Request::Unknown => Err("The Mac's app doesn't know that request: update it.".into()),
+        Request::Models { cwd } => {
+            // Which project's defaults: resolved off the main thread, as for
+            // a new thread; a folder that's in none gets the global default.
+            let projects = project_paths(cx);
+            let dir = match cwd {
+                Some(cwd) => {
+                    cx.background_executor().spawn(async move { models_dir(&cwd, &projects) }).await
+                }
+                None => None,
+            };
+            Ok(cx.update(|cx| models(dir.as_deref(), cx)))
+        }
+        Request::Archived { query } => Ok(cx.update(|cx| {
+            let state = app_state::get(cx);
+            let threads = state
+                .read(cx)
+                .archived
+                .iter()
+                .filter(|a| query.as_deref().is_none_or(|q| convert::archived_matches(a, q)))
+                .map(convert::archived)
+                .collect();
+            Response::Archived { threads }
+        })),
+        Request::OpenThread { thread, last } => {
+            if mode != Mode::Full {
+                return Err("A notifications connection doesn't open threads.".into());
+            }
+            let entity = loaded(&thread, cx).await?;
+            cx.update(|cx| {
+                allowed(conn, &device, cx)?;
+                let state = app_state::get(cx);
+                let revs = state.read(cx).item_revs(&thread).to_vec();
+                let mut images = std::mem::take(&mut cx.global_mut::<Remote>().images);
+                let t = entity.read(cx);
+                let items = t.history()?;
+                let start = items.len().saturating_sub(last.min(MAX_ITEMS) as usize);
+                let items: Vec<proto::Item> = items[start..]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| convert::item(item, start + i, &t.cwd, &mut images))
+                    .collect();
+                let remote = cx.global_mut::<Remote>();
+                remote.images = images;
+                if let Some(conn) = remote.conns.get_mut(&conn) {
+                    conn.open.insert(thread.clone(), revs);
+                }
+                // Looking at it on the phone is looking at it.
+                state.update(cx, |s, cx| s.mark_seen(&thread, cx));
+                Ok(Response::Transcript(proto::Transcript { thread, items, earlier: start as u64 }))
+            })
+        }
+        Request::CloseThread { thread } => {
+            cx.update(|cx| {
+                if let Some(conn) = cx.global_mut::<Remote>().conns.get_mut(&conn) {
+                    conn.open.remove(&thread);
+                }
+            });
+            Ok(Response::Done)
+        }
+        Request::EarlierItems { thread, before, count } => {
+            if mode != Mode::Full {
+                return Err("A notifications connection doesn't read transcripts.".into());
+            }
+            let entity = loaded(&thread, cx).await?;
+            cx.update(|cx| {
+                allowed(conn, &device, cx)?;
+                let mut images = std::mem::take(&mut cx.global_mut::<Remote>().images);
+                let t = entity.read(cx);
+                let items = t.history()?;
+                let end = items
+                    .iter()
+                    .position(|item| item.id == before)
+                    .ok_or("That item isn't in the thread.")?;
+                let start = end.saturating_sub(count.min(MAX_ITEMS) as usize);
+                let items: Vec<proto::Item> = items[start..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| convert::item(item, start + i, &t.cwd, &mut images))
+                    .collect();
+                cx.global_mut::<Remote>().images = images;
+                Ok(Response::Transcript(proto::Transcript { thread, items, earlier: start as u64 }))
+            })
+        }
+        Request::NewThread(new) => new_thread(new, conn, &device, cx).await,
+        Request::Send { thread, text, images, queue, op: _ } => {
+            let entity = loaded(&thread, cx).await?;
+            cx.update(|cx| {
+                allowed(conn, &device, cx)?;
+                if entity.read(cx).has_pending_permission() {
+                    return Err("The thread is waiting for an answer to its question first.".into());
+                }
+                if text.trim().is_empty() && images.is_empty() {
+                    return Err("Nothing to send.".into());
+                }
+                // Ready first, so a failure doesn't lose the uploads.
+                entity.update(cx, |t, _| t.prepare_history())?;
+                let attachments = take_uploads(&device, &images, cx)?;
+                entity.update(cx, |t, cx| {
+                    if queue {
+                        t.queue_with(text, attachments, Envelope::default(), cx);
+                    } else {
+                        t.send_with(text, attachments, Envelope::default(), cx);
+                    }
+                    Ok(Response::Done)
+                })
+            })
+        }
+        Request::Stop { thread } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            find(&thread, cx)?.update(cx, |t, cx| t.interrupt(cx));
+            Ok(Response::Done)
+        }),
+        Request::AnswerPermission { thread, item, allow, remember } => {
+            let entity = loaded(&thread, cx).await?;
+            cx.update(|cx| {
+                allowed(conn, &device, cx)?;
+                entity.update(cx, |t, cx| {
+                    let (ix, can_remember) = pending_tool(t, item, false)?;
+                    // "Always allow" only where the agent offered a rule for it.
+                    t.answer_permission(ix, allow, remember && can_remember, cx);
+                    Ok(Response::Done)
+                })
+            })
+        }
+        Request::AnswerQuestion { thread, item, answers } => {
+            let entity = loaded(&thread, cx).await?;
+            cx.update(|cx| {
+                allowed(conn, &device, cx)?;
+                entity.update(cx, |t, cx| {
+                    let (ix, _) = pending_tool(t, item, true)?;
+                    let answers = answers.into_iter().map(|a| (a.question, a.answer)).collect();
+                    t.answer_question(ix, answers, cx);
+                    Ok(Response::Done)
+                })
+            })
+        }
+        Request::Image { image } => {
+            let path = cx.update(|cx| {
+                allowed(conn, &device, cx)?;
+                cx.global::<Remote>()
+                    .images
+                    .get(&image)
+                    .map(std::path::Path::to_path_buf)
+                    .ok_or_else(|| "No such image.".to_owned())
+            })?;
+            cx.background_executor()
+                .spawn(async move {
+                    use std::io::Read as _;
+                    let media_type = crate::attachments::media_type_for(&path)
+                        .ok_or("That isn't an image.")?
+                        .to_owned();
+                    let (file, meta) = crate::plugins::fs::open_regular_file(&path)
+                        .map_err(|err| format!("Couldn't read it: {err}"))?;
+                    if meta.len() > MAX_IMAGE {
+                        return Err("That image is too big to send.".into());
+                    }
+                    let mut bytes = Vec::new();
+                    file.take(MAX_IMAGE)
+                        .read_to_end(&mut bytes)
+                        .map_err(|err| format!("Couldn't read it: {err}"))?;
+                    let data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    Ok(Response::Image { media_type, data_base64 })
+                })
+                .await
+        }
+        Request::Upload { name, media_type, data_base64 } => {
+            let attachment = cx
+                .background_executor()
+                .spawn(async move {
+                    if !matches!(
+                        media_type.as_str(),
+                        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                    ) {
+                        return Err(format!(
+                            "The Mac takes PNG, JPEG, GIF or WebP images, not {media_type}."
+                        ));
+                    }
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(data_base64.as_bytes())
+                        .map_err(|err| format!("The image didn't arrive whole: {err}"))?;
+                    crate::attachments::store_bytes(bytes, &media_type, name)
+                        .map_err(|err| format!("Couldn't keep the image: {err:#}"))
+                })
+                .await?;
+            let id = devices::random_hex(16);
+            cx.update(|cx| {
+                if let Err(err) = allowed(conn, &device, cx) {
+                    drop_upload(attachment);
+                    return Err(err);
+                }
+                let uploads = &mut cx.global_mut::<Remote>().uploads;
+                uploads.push_back((id.clone(), device, attachment));
+                while uploads.len() > MAX_UPLOADS {
+                    if let Some((_, _, old)) = uploads.pop_front() {
+                        drop_upload(old);
+                    }
+                }
+                Ok(Response::Uploaded { upload: proto::Upload(id) })
+            })
+        }
+    }
+}
+
+/// The connection is still open and its phone still paired: checked last
+/// thing before acting, as either may have gone while a request waited.
+fn allowed(conn: u64, device: &str, cx: &App) -> Result<(), String> {
+    if cx.global::<Remote>().conns.contains_key(&conn) && still_paired(device) {
+        Ok(())
+    } else {
+        Err("This phone isn't paired with the Mac any more.".into())
+    }
+}
+
+fn find(id: &str, cx: &App) -> Result<gpui::Entity<crate::thread::Thread>, String> {
+    app_state::get(cx)
+        .read(cx)
+        .thread(id, cx)
+        .ok_or_else(|| "There's no such thread (it may have been archived).".to_owned())
+}
+
+/// The thread, with its transcript read in (in the background, if it
+/// wasn't: the main thread doesn't wait on the database).
+async fn loaded(
+    id: &str,
+    cx: &mut AsyncApp,
+) -> Result<gpui::Entity<crate::thread::Thread>, String> {
+    let thread = cx.update(|cx| find(id, cx))?;
+    if let Some(load) = cx.update(|cx| thread.update(cx, |t, cx| t.load_history(cx))) {
+        load.await?;
+    }
+    Ok(thread)
+}
+
+/// The index of the tool at `item` if a prompt (`question`: a question)
+/// still waits on it, and whether "always allow" is on offer for it.
+fn pending_tool(
+    thread: &crate::thread::Thread,
+    item: u64,
+    question: bool,
+) -> Result<(usize, bool), String> {
+    let ix = thread.item_index(item).ok_or("That item isn't in the thread.")?;
+    let waiting = thread.history()?.get(ix).and_then(|i| match &i.kind {
+        ItemKind::Tool(tool) if (tool.name == convert::QUESTION_TOOL) == question => {
+            match &tool.permission {
+                Some(PermissionState::Pending(request)) => Some(!request.suggestions.is_empty()),
+                _ => None,
+            }
+        }
+        _ => None,
+    });
+    if let Some(can_remember) = waiting {
+        Ok((ix, can_remember))
+    } else if question {
+        Err("No question waits there (it may have been answered on the Mac).".into())
+    } else {
+        Err("No permission prompt waits there (it may have been answered on the Mac).".into())
+    }
+}
+
+/// The attachments `uploads` stand for, taken out of the waiting list.
+fn take_uploads(
+    device: &str,
+    uploads: &[proto::Upload],
+    cx: &mut App,
+) -> Result<Vec<Attachment>, String> {
+    let waiting = &mut cx.global_mut::<Remote>().uploads;
+    let known = uploads.iter().all(|u| waiting.iter().any(|(id, d, _)| *id == u.0 && d == device));
+    if !known {
+        return Err("An image didn't make it to the Mac: attach it again.".into());
+    }
+    Ok(uploads
+        .iter()
+        .filter_map(|u| {
+            let at = waiting.iter().position(|(id, _, _)| *id == u.0)?;
+            waiting.remove(at).map(|(_, _, attachment)| attachment)
+        })
+        .collect())
+}
+
+/// The models a new thread can use, as the desktop's picker shows them
+/// ([`convert::picker_models`]), each under the exact id it uses (so a phone's choice and the Mac's settings name a model the
+/// same way), and the default marked as the desktop's new-thread composer
+/// would pick it there: in `dir`'s project ([`crate::agent::plugins::
+/// default_model_for`]), else the global default.
+fn models(dir: Option<&std::path::Path>, cx: &mut App) -> Response {
+    let default = match dir {
+        Some(dir) => crate::agent::plugins::default_model_for(dir, cx),
+        None => crate::agent::plugins::default_model(cx),
+    };
+    let listed = crate::agent::plugins::providers(cx)
+        .into_iter()
+        .filter(|(_, info)| !info.off && info.available)
+        .flat_map(|(id, info)| {
+            let provider = info.name.clone();
+            info.models.into_iter().map(move |m| {
+                let raw = format!("{id}:{}", m.value);
+                let value = convert::model_id(&raw, &m.display_name, &m.description);
+                convert::Listed {
+                    raw,
+                    model: proto::Model {
+                        default: false,
+                        value,
+                        display_name: m.display_name,
+                        description: m.description,
+                        provider: provider.clone(),
+                        effort_levels: m.effort_levels,
+                    },
+                }
+            })
+        })
+        .collect();
+    let models = convert::picker_models(listed, default.as_deref());
+    Response::Models { models }
+}
+
+async fn new_thread(
+    new: proto::NewThread,
+    conn: u64,
+    device: &str,
+    cx: &mut AsyncApp,
+) -> Result<Response, String> {
+    let proto::NewThread { cwd, prompt, images, worktree, model, effort, mode, title, op: _ } = new;
+    let projects = project_paths(cx);
+    let dir =
+        cx.background_executor().spawn(async move { project_folder(&cwd, &projects) }).await?;
+    cx.update(|cx| {
+        allowed(conn, device, cx)?;
+        let attachments = take_uploads(device, &images, cx)?;
+        let setup = app_state::NewThread {
+            model,
+            effort,
+            mode: mode.map(permission_mode),
+            title,
+            ..Default::default()
+        };
+        let state = app_state::get(cx);
+        let thread = match &worktree {
+            Some(name) => {
+                state.update(cx, |s, cx| s.start_in_worktree(&dir, name, None, setup, cx))?
+            }
+            None => state.update(cx, |s, cx| s.start_thread_with(dir, None, setup, cx)),
+        };
+        if !prompt.trim().is_empty() || !attachments.is_empty() {
+            thread.update(cx, |t, cx| t.send_with(prompt, attachments, Envelope::default(), cx));
+        }
+        Ok(Response::ThreadStarted { thread: thread.read(cx).id.clone() })
+    })
+}
+
+/// The projects' folders.
+fn project_paths(cx: &mut AsyncApp) -> Vec<PathBuf> {
+    cx.update(|cx| app_state::get(cx).read(cx).projects.iter().map(|p| p.path.clone()).collect())
+}
+
+/// The folder whose project defaults `Models` marks: `cwd` if it's in a
+/// project (the same check as a new thread's), else none (the global
+/// default). Reads the disk: not on the main thread.
+fn models_dir(cwd: &str, projects: &[PathBuf]) -> Option<PathBuf> {
+    project_folder(cwd, projects).ok()
+}
+
+/// `cwd`, resolved, if it's in one of `projects` (or in a git worktree of
+/// one): a phone starts threads where the Mac already works, nowhere else.
+/// Reads the disk: not on the main thread.
+fn project_folder(cwd: &str, projects: &[PathBuf]) -> Result<PathBuf, String> {
+    let dir = match PathBuf::from(cwd).canonicalize() {
+        Ok(dir) if dir.is_dir() => dir,
+        _ => return Err(format!("{cwd} isn't a folder on the Mac.")),
+    };
+    let roots: Vec<PathBuf> = projects.iter().filter_map(|p| p.canonicalize().ok()).collect();
+    let inside = |dir: &std::path::Path| roots.iter().any(|root| dir.starts_with(root));
+    let main = || {
+        crate::git::checkout(&dir).and_then(|c| c.main).and_then(|main| main.canonicalize().ok())
+    };
+    if inside(&dir) || main().is_some_and(|main| inside(&main)) {
+        Ok(dir)
+    } else {
+        Err(format!("{cwd} isn't in one of the Mac's projects."))
+    }
+}
+
+fn permission_mode(mode: proto::PermissionMode) -> crate::agent::PermissionMode {
+    use crate::agent::PermissionMode as M;
+    match mode {
+        proto::PermissionMode::Auto => M::Auto,
+        proto::PermissionMode::Ask => M::Ask,
+        proto::PermissionMode::AcceptEdits => M::AcceptEdits,
+        proto::PermissionMode::Plan => M::Plan,
+        proto::PermissionMode::FullAccess => M::FullAccess,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qr_codes_hold_a_pairing_link() {
+        let link = proto::PairingLink {
+            host: "example-mac.tail1234.ts.net:47443".into(),
+            code: devices::random_hex(16),
+        }
+        .to_string();
+        let rows = qr_rows(&link).unwrap();
+        assert!(rows.len() >= 21);
+        assert!(rows.iter().all(|row| row.chars().count() == rows.len()));
+        // The finder pattern's corner.
+        assert!(rows[0].starts_with("#######"));
+    }
+
+    #[test]
+    fn new_threads_only_start_in_projects() {
+        let base = std::env::temp_dir().join(format!("hal-remote-cwd-{}", std::process::id()));
+        let project = base.join("project");
+        let other = base.join("other");
+        std::fs::create_dir_all(project.join("sub")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let projects = [project.clone()];
+        let found = project_folder(project.join("sub").to_str().unwrap(), &projects).unwrap();
+        assert!(found.ends_with("project/sub"));
+        // `..` out of the project.
+        let escape = project.join("../other");
+        assert!(project_folder(escape.to_str().unwrap(), &projects).is_err());
+        assert!(project_folder(other.to_str().unwrap(), &projects).is_err());
+        assert!(project_folder("/no/such/folder", &projects).is_err());
+        // Models: a project's folder picks its defaults; anything else the
+        // global default rather than a refusal.
+        let marked = models_dir(project.to_str().unwrap(), &projects);
+        assert!(marked.is_some_and(|d| d.ends_with("project")));
+        assert_eq!(models_dir(other.to_str().unwrap(), &projects), None);
+        assert_eq!(models_dir("/no/such/folder", &projects), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn plugins_cant_reach_the_secrets() {
+        let base = std::env::temp_dir().join(format!("hal-remote-secrets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data");
+        let secret = data.join("remote");
+        std::fs::create_dir_all(&secret).unwrap();
+        let dirs = [folded(&secret), folded(&secret.canonicalize().unwrap())];
+        let check = |path: &std::path::Path| is_secret_in(path, &dirs);
+        // The file (there or not yet), its temporary files, other case.
+        assert!(check(&secret.join("devices.json")));
+        assert!(check(&secret.join(".devices.json.1.2.tmp")));
+        assert!(check(&data.join("REMOTE").join("Devices.json")));
+        // `..`, even through a folder that doesn't exist yet (which writing
+        // would make).
+        assert!(check(&data.join("nope").join("..").join("remote").join("devices.json")));
+        // Through symlinks, to the file or the folder.
+        let links = base.join("links");
+        std::fs::create_dir_all(&links).unwrap();
+        std::os::unix::fs::symlink(secret.join("devices.json"), links.join("file")).unwrap();
+        std::os::unix::fs::symlink(&secret, links.join("folder")).unwrap();
+        assert!(check(&links.join("file")));
+        assert!(check(&links.join("folder").join("devices.json")));
+        // A dangling link on the way can't be resolved: refused.
+        std::os::unix::fs::symlink(base.join("missing"), links.join("dangling")).unwrap();
+        assert!(check(&links.join("dangling").join("x")));
+        // Folders that hold them, or are in them, get each file checked.
+        assert!(may_hold_secrets_in(&data, &dirs));
+        assert!(may_hold_secrets_in(&secret.join("sub"), &dirs));
+        assert!(!may_hold_secrets_in(&links, &dirs));
+        // Search results under a folder, checked by prefix.
+        let in_data = secrets_under_in(&data, &dirs);
+        assert!(in_data("remote/devices.json"));
+        assert!(in_data("Remote/x"));
+        assert!(in_data("x/../remote/devices.json"));
+        assert!(!in_data("settings.json"));
+        assert!(!secrets_under_in(&links, &dirs)("anything"));
+        // What's not theirs is fine.
+        assert!(!check(&data.join("settings.json")));
+        assert!(!check(&base.join("new-folder").join("notes.md")));
+        assert!(!check(std::path::Path::new("/etc/hosts")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn targets_for_serve() {
+        let unix =
+            Config { listen: Listen::Unix("/d/remote.sock".into()), port: 1, tailscale: true };
+        assert_eq!(unix.target(), "unix:/d/remote.sock");
+        let tcp = Config { listen: Listen::Tcp(47444), port: 1, tailscale: true };
+        assert_eq!(tcp.target(), "http://127.0.0.1:47444");
+    }
+}

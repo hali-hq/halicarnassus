@@ -27,6 +27,7 @@ mod pricing;
 mod processes;
 mod project;
 mod project_icon;
+mod remote;
 mod settings;
 mod stall;
 mod store;

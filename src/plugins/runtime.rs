@@ -316,6 +316,9 @@ pub enum Effect {
     Changed(super::interests::Topics),
     /// `set-log-to-disk` did.
     LogToDiskChanged,
+    /// `set-remote-enabled`, `remote-revoke`, `remote-setup-serve`, or
+    /// `remote-status` finding what Tailscale said stale.
+    Remote(crate::remote::Action),
 }
 
 /// `*mut App`, valid only while the host is inside a call into the plugin.

@@ -1,0 +1,27 @@
+{
+  "Version": "1.104.7-tfb3b9b296-g0651cc45e",
+  "BackendState": "Running",
+  "Self": {
+    "ID": "nExample",
+    "UserID": 123456789,
+    "HostName": "example-mac",
+    "DNSName": "example-mac.tail1234.ts.net.",
+    "OS": "macOS",
+    "Online": true
+  },
+  "MagicDNSSuffix": "tail1234.ts.net",
+  "CertDomains": null,
+  "User": {
+    "123456789": {
+      "ID": 123456789,
+      "LoginName": "someone@example.com",
+      "DisplayName": "Someone",
+      "ProfilePicURL": ""
+    },
+    "999": {
+      "ID": 999,
+      "LoginName": "other@example.com",
+      "DisplayName": "Other"
+    }
+  }
+}

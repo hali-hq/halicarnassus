@@ -958,6 +958,9 @@ fn gate(host: &mut HostState, ask: bool) -> Result<(), String> {
 
 pub fn open(host: &mut HostState, path: &str) -> Result<u32, String> {
     gate(host, true)?;
+    if crate::remote::is_secret(Path::new(path)) {
+        return Err(format!("{path}: the app's own, not for plugins."));
+    }
     let file = TextFile::open(Path::new(path)).map_err(|err| format!("{path}: {err}"))?;
     let handle = registry().next.fetch_add(1, Ordering::Relaxed) + 1;
     registry().files.lock().unwrap().insert((host.plugin_id.clone(), handle), file);

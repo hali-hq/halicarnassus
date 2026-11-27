@@ -13,6 +13,9 @@ use crate::store;
 const MAX_BYTES: usize = 3_700_000;
 /// Long edge we downscale to (Anthropic's recommended maximum).
 const MAX_EDGE: u32 = 1568;
+/// The biggest picture decoded to downscale it, per side and in memory.
+const MAX_DECODE_EDGE: u32 = 16_384;
+const MAX_DECODE_BYTES: u64 = 512 << 20;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Attachment {
@@ -77,7 +80,17 @@ fn fit_for_api(bytes: Vec<u8>, media_type: &str) -> Result<(Vec<u8>, String)> {
     if bytes.len() <= MAX_BYTES {
         return Ok((bytes, media_type.to_owned()));
     }
-    let image = image::load_from_memory(&bytes).context("couldn't decode image")?;
+    // Bytes from outside (a paste, a phone): a small file mustn't claim a
+    // huge picture and take the memory to decode it.
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .context("couldn't read image")?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_EDGE);
+    limits.max_image_height = Some(MAX_DECODE_EDGE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    let image = reader.decode().context("couldn't decode image")?;
     let resized = image.resize(MAX_EDGE, MAX_EDGE, image::imageops::FilterType::Lanczos3);
     let mut out = std::io::Cursor::new(Vec::new());
     // Photos compress far better as JPEG; keep PNG only if it now fits.
@@ -112,6 +125,20 @@ pub fn media_type_for_format(format: gpui::ImageFormat) -> Option<&'static str> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_pictures_too_big_to_decode() {
+        // A PNG header claiming 100000 x 100000 pixels, padded past the
+        // size that's sent as it is.
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png.extend_from_slice(&[0, 0, 0, 13]);
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&100_000u32.to_be_bytes());
+        png.extend_from_slice(&100_000u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        png.resize(MAX_BYTES + 1, 0);
+        assert!(fit_for_api(png, "image/png").is_err());
+    }
 
     #[test]
     fn refuses_non_regular_image_files() {

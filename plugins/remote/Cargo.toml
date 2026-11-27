@@ -1,0 +1,12 @@
+[package]
+name = "remote"
+description = "Settings → Mobile: remote access for the phone apps over Tailscale, pairing, paired phones"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }

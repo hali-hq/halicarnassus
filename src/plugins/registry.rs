@@ -1896,6 +1896,8 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::SubscribeView(..)
         // Its handler tells those who show it.
         | Effect::LogToDiskChanged
+        // Its handler tells Settings itself, once there's news.
+        | Effect::Remote(_)
         // Its handler redraws the views showing the scene, no others.
         | Effect::VectorScene(_)
         // Its handler redraws the views showing the scene, no others.
@@ -2582,6 +2584,7 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             // Bumped below.
             Effect::Changed(_) => {}
             Effect::LogToDiskChanged => super::log_to_disk_changed(cx),
+            Effect::Remote(action) => crate::remote::act(action, cx),
             Effect::ResetPlugin(id) => {
                 if let Err(err) = manager::reset(&id, cx) {
                     plugin_log!(plugin_id, "[plugins] {err}");

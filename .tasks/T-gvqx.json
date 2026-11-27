@@ -1,0 +1,18 @@
+{
+  "blocked-by": [
+    "T-b9ts"
+  ],
+  "comments": [],
+  "created": 1795800922,
+  "description": "Kotlin + Jetpack Compose (Material 3) in `mobile/android`, on the mobile core (T-b9ts). Must feel like a native Android app.\n\nScope (user, 2026-11-27): pair by scanning the QR code from Settings; projects and their threads with live status and needs-input; a thread's transcript streaming live (markdown, tool calls collapsed, images); new thread in any project (worktree, model, effort, mode); send, queue and stop; approve or deny permission prompts and answer questions; attach photos. Nothing more for now.",
+  "id": "T-gvqx",
+  "labels": [
+    "remote",
+    "mobile"
+  ],
+  "priority": 2,
+  "size": "l",
+  "status": "todo",
+  "title": "Android app: projects, threads, live transcript, new threads, approvals and images",
+  "updated": 1795800922
+}

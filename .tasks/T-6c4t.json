@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-gvqx"
+  ],
+  "comments": [],
+  "created": 1795807044,
+  "description": "The Android app's release build type is debug-signed until there's a real key (`mobile/android/app/build.gradle.kts`). Before anyone sideloads a release build to keep, or before Play:\n\n- Make an upload/release keystore, kept out of the repo (CI secret or a local `keystore.properties` that's ignored).\n- Wire a `signingConfig` for release that reads it, and fails clearly when it's missing.\n- Document how to build and install a signed release.\n\nWhy now rather than later: an app signed with the debug key can't be updated in place by one with the real key. Sideloaded installs then need an uninstall, which loses the pairing (the token is in the Keystore).",
+  "id": "T-6c4t",
+  "labels": [
+    "mobile"
+  ],
+  "priority": 4,
+  "size": "s",
+  "status": "todo",
+  "title": "Android release signing key and signed release builds",
+  "updated": 1795807044
+}

@@ -130,6 +130,20 @@ pub struct Settings {
     /// Per-project overrides keyed by project root path.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<PathBuf, ProjectSettings>,
+    /// Remote access for the mobile apps (Settings → Mobile; `src/remote/`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_enabled: bool,
+    /// The port `tailscale serve` takes for it on the Mac's tailnet name.
+    /// `None`: 47443.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_port: Option<u16>,
+    /// What it listens on: `"unix"` (a socket in the data folder, the
+    /// default) or `"tcp"` (`127.0.0.1:<remote_tcp_port>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_listen: Option<String>,
+    /// With `remote_listen: "tcp"`, the port. `None`: 47444.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_tcp_port: Option<u16>,
 }
 
 /// The app's icons: the same rendered temple in several settings and styles.
@@ -199,6 +213,10 @@ impl Default for Settings {
             app_icon: None,
             claude_off: false,
             projects: BTreeMap::new(),
+            remote_enabled: false,
+            remote_port: None,
+            remote_listen: None,
+            remote_tcp_port: None,
         }
     }
 }

@@ -1,0 +1,42 @@
+{
+  "blocked-by": [
+    "T-udio"
+  ],
+  "comments": [
+    {
+      "at": 1795804263,
+      "by": "Paulius Imbrasas",
+      "text": "Built on branch remote-api-host (commit 289e8275) as plugins/remote (hal.remote, Settings → Mobile). It has the on/off switch, the address and serve status, setup errors with a retry, a QR code (black on white, quiet zone included), Copy link, and paired phones with last seen and Forget. Keyboard: the commands \"Turn Mobile Access On or Off\" and \"Pair a Phone…\", plus Space, P, ↑/↓ and ⌫ inside the section. It sits on new additive WIT host calls (remote-status, set-remote-enabled, remote-pair, remote-revoke, remote-setup-serve), built-ins only, and refused when `hal` drives the UI. Checked on a test instance.",
+      "thread": "Remote API host (T-udio, T-4th3)"
+    },
+    {
+      "at": 1795804778,
+      "by": "Paulius Imbrasas",
+      "text": "Decided with the user (2026-11-27): pairing needs the Mac user's approval. After the handshake, the card shows \"Pair '<device name>'?\" with the channel's 6-digit pairing code, which the phone also shows, and Allow/Deny (with a timeout). The token is issued only on Allow. The first Hello uses the code up. Cancel or closing the card clears the code at once. The QR holds `HAL-PAIR-2 <host>:<port> <code>` (not a URL).",
+      "thread": "Android app for Hali via Tailscale"
+    },
+    {
+      "at": 1795805876,
+      "by": "Paulius Imbrasas",
+      "text": "Pairing confirms on both sides (2026-11-27, from the mobile core review): a man in the middle who knows the code could send the phone a Welcome without the Mac's Allow. So the phone also asks the user to tap \"Codes match\" before it accepts a pairing Welcome. The Mac's Allow and the phone's tap together make it real numeric comparison.",
+      "thread": "Android app for Hali via Tailscale"
+    },
+    {
+      "at": 1795810961,
+      "by": "Paulius Imbrasas",
+      "text": "Landed on main with the remote API. Settings → Mobile (`plugins/remote`): \"Let phones connect\", the address and serve status, Pair a phone with a QR (`HAL-PAIR-2 <host>:<port> <code>`), a \"Pair '<name>'?\" prompt with the 6-digit code and Allow/Deny (keys A/D, refused for `hal`-driven input), a 2-minute timeout, codes cleared on Cancel or Off, and Copy link (this Mac only, concealed, cleared when the code is used or expires). Paired phones are listed with last seen and Forget, which cuts them off at once and is saved before it reports success.",
+      "thread": "Android app for Hali via Tailscale"
+    }
+  ],
+  "created": 1795800916,
+  "description": "A Settings section (a small built-in plugin, per everything-is-a-plugin) over a few new host functions (additive WIT): on/off, the address (`https://<mac>.<tailnet>.ts.net`) and whether `tailscale serve` is set up (offer to set it up), a QR code holding the address and a fresh pairing token, and the paired devices with last-seen time and Revoke. Keyboard-reachable like the other panels.",
+  "id": "T-4th3",
+  "labels": [
+    "remote"
+  ],
+  "priority": 2,
+  "size": "m",
+  "status": "done",
+  "title": "Remote access settings: turn on, pair a phone by QR code, list and revoke devices",
+  "updated": 1795810961
+}

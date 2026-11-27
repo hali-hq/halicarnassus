@@ -43,13 +43,17 @@ fn gate_write(host: &mut HostState) -> Result<(), String> {
 }
 
 /// Plugins pass absolute paths; anything else would depend on the app's cwd.
+/// Never one of the app's secrets ([`crate::remote::is_secret`]): the paired
+/// phones' tokens, and the folder remote access listens in.
 fn absolute(path: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(path);
-    if path.is_absolute() {
-        Ok(path)
-    } else {
-        Err(format!("{}: use an absolute path.", path.display()))
+    if !path.is_absolute() {
+        return Err(format!("{}: use an absolute path.", path.display()));
     }
+    if crate::remote::is_secret(&path) {
+        return Err(format!("{}: the app's own, not for plugins.", path.display()));
+    }
+    Ok(path)
 }
 
 /// Why a non-regular file was refused, in plain words.

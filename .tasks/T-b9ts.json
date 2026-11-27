@@ -1,0 +1,25 @@
+{
+  "blocked-by": [
+    "T-udio"
+  ],
+  "comments": [
+    {
+      "at": 1795801187,
+      "by": "Paulius Imbrasas",
+      "text": "Decided (coordinator, 2026-11-27): the core is **sans-IO**. Each app does its own networking with the platform's WebSocket client (OkHttp on Android, URLSessionWebSocketTask on iOS) and feeds frames to the core; the core builds request frames, applies replies and events to its state, decides reconnect backoff and what to resend after a reconnect, and hands snapshots to the UI. Why: no TLS verifier setup on Android (rustls-platform-verifier needs JNI init), native proxy/VPN, background and doze behaviour, a smaller library, and a core that tests without sockets.",
+      "thread": "Android app for Hali via Tailscale"
+    }
+  ],
+  "created": 1795800919,
+  "description": "Decided with the user (2026-11-27): a shared Rust core with native apps (Compose on Android, SwiftUI on iOS), so both feel native. The core lives in `mobile/core`, uses `remote-proto` from the host, and UniFFI generates Kotlin and Swift bindings.\n\nIt holds: the WebSocket connection (rustls with the platform verifier), reconnect and resync, the projects/threads/transcript state with deltas applied, and markdown parsed to a tree (pulldown-cmark) so both apps draw the same structure natively. It hands snapshots to the app through a callback interface and has no UI types. Tokens are kept by the platform (Keystore/Keychain) and passed in. Testable on macOS against a test instance before any phone.",
+  "id": "T-b9ts",
+  "labels": [
+    "remote",
+    "mobile"
+  ],
+  "priority": 2,
+  "size": "l",
+  "status": "todo",
+  "title": "Mobile core: shared Rust client for the remote API, with Kotlin and Swift bindings (mobile/core)",
+  "updated": 1795801187
+}
