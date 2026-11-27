@@ -74,10 +74,13 @@ pub fn error_response(id: Value, message: &str) -> Value {
     ])
 }
 
-/// `initialize`: we offer the agent no file system or terminal of ours, so
-/// it uses its own.
+/// `initialize`: we offer form elicitation (for `ask_question`) and no file
+/// system or terminal of ours, so the agent uses its own.
 pub fn initialize() -> Value {
-    object([("protocolVersion", Value::Number(1.)), ("clientCapabilities", object([]))])
+    object([
+        ("protocolVersion", Value::Number(1.)),
+        ("clientCapabilities", object([("elicitation", object([("form", object([]))]))])),
+    ])
 }
 
 /// `authenticate` with the Google login `agy` keeps: without it, a session
@@ -499,6 +502,345 @@ pub fn permission_answer(option: Option<&str>) -> Value {
     object([("outcome", outcome)])
 }
 
+/// One choice in a form-elicitation field (`oneOf`/`anyOf` or `enum`).
+struct Choice {
+    /// The value `agy acp` expects back in `content` (`const` or enum string).
+    value: String,
+    /// What the user sees on the card.
+    label: String,
+    description: String,
+}
+
+enum FieldKind {
+    SingleChoice { choices: Vec<Choice>, other_key: Option<String> },
+    MultiChoice { choices: Vec<Choice>, other_key: Option<String> },
+    FreeText,
+    Boolean,
+    Number { integer: bool },
+}
+
+struct ElicitationField {
+    key: String,
+    question: String,
+    kind: FieldKind,
+}
+
+/// Natural ordering for property keys (`q1`, `q2`, …, `q10`) so `BTreeMap`'s
+/// lexicographic order doesn't put `q10` before `q2`.
+fn property_order(key: &str) -> (&str, Option<u64>, &str) {
+    let prefix = key.trim_end_matches(|c: char| c.is_ascii_digit());
+    let suffix = key.strip_prefix(prefix).unwrap_or("");
+    let num = (!suffix.is_empty()).then(|| suffix.parse::<u64>().ok()).flatten();
+    (prefix, num, key)
+}
+
+fn choices_of(schema: &Value) -> Vec<Choice> {
+    if let Some(items) =
+        schema.get("oneOf").or_else(|| schema.get("anyOf")).and_then(Value::as_array)
+    {
+        return items
+            .iter()
+            .filter_map(|item| {
+                let value = str_field(item, "const")?;
+                let label = str_field(item, "title").unwrap_or_else(|| value.clone());
+                let description = str_field(item, "description").unwrap_or_default();
+                Some(Choice { value, label, description })
+            })
+            .collect();
+    }
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        let names = schema.get("enumNames").and_then(Value::as_array);
+        return values
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| {
+                let value = v.as_str()?.to_owned();
+                let label = names
+                    .and_then(|n| n.get(i))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.clone());
+                Some(Choice { value, label, description: String::new() })
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+fn is_plain_string(schema: &Value) -> bool {
+    str_field(schema, "type").as_deref() == Some("string") && choices_of(schema).is_empty()
+}
+
+fn is_choice_field(schema: &Value) -> bool {
+    match str_field(schema, "type").as_deref() {
+        Some("array") => true,
+        Some("string") => !choices_of(schema).is_empty(),
+        _ => false,
+    }
+}
+
+/// Parse an ACP `elicitation/create` `requestedSchema` into ordered questions.
+/// Companion `<key>_other` string fields are folded into their parent choice
+/// field so the card's built-in "Other…" input populates them.
+fn elicitation_fields(params: &Value) -> Vec<ElicitationField> {
+    if matches!(str_field(params, "mode").as_deref(), Some(m) if m != "form") {
+        return Vec::new();
+    }
+    let Some(properties) =
+        params.get("requestedSchema").and_then(|s| s.get("properties")).and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let mut keys: Vec<&String> = properties.keys().collect();
+    keys.sort_by(|a, b| property_order(a).cmp(&property_order(b)));
+
+    let mut fields = Vec::new();
+    let mut seen_questions: BTreeMap<String, usize> = BTreeMap::new();
+    for key in keys {
+        // Companion free-form field (`q1_other`) belongs to `q1`, not a question of its own.
+        if let Some(parent) = key.strip_suffix("_other")
+            && let Some(parent_schema) = properties.get(parent)
+            && is_plain_string(&properties[key])
+            && is_choice_field(parent_schema)
+        {
+            continue;
+        }
+        let prop = &properties[key];
+        let other_key = {
+            let candidate = format!("{key}_other");
+            properties.get(&candidate).is_some_and(is_plain_string).then_some(candidate)
+        };
+        let kind = match str_field(prop, "type").as_deref() {
+            Some("string") => {
+                let choices = choices_of(prop);
+                if choices.is_empty() {
+                    FieldKind::FreeText
+                } else {
+                    FieldKind::SingleChoice { choices, other_key }
+                }
+            }
+            Some("array") => {
+                let choices = prop.get("items").map(choices_of).unwrap_or_default();
+                FieldKind::MultiChoice { choices, other_key }
+            }
+            Some("boolean") => FieldKind::Boolean,
+            Some("integer") => FieldKind::Number { integer: true },
+            Some("number") => FieldKind::Number { integer: false },
+            _ => continue,
+        };
+        let base = str_field(prop, "title")
+            .filter(|s| !s.is_empty())
+            .or_else(|| str_field(prop, "description").filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| key.clone());
+        let count = seen_questions.entry(base.clone()).or_insert(0);
+        *count += 1;
+        let question = if *count == 1 { base } else { format!("{base} ({count})") };
+        fields.push(ElicitationField { key: key.clone(), question, kind });
+    }
+    fields
+}
+
+/// An ACP `elicitation/create` request as Halicarnassus's `AskUserQuestion` card.
+pub fn elicitation_request(
+    id: &str,
+    params: &Value,
+    tool_use_id: String,
+) -> Option<PermissionRequest> {
+    let fields = elicitation_fields(params);
+    if fields.is_empty() {
+        return None;
+    }
+    let questions = fields
+        .into_iter()
+        .map(|field| {
+            let (multi, options) = match field.kind {
+                FieldKind::SingleChoice { choices, .. } => (
+                    false,
+                    choices
+                        .into_iter()
+                        .map(|c| {
+                            object([
+                                ("label", string(&c.label)),
+                                ("description", string(&c.description)),
+                            ])
+                        })
+                        .collect(),
+                ),
+                FieldKind::MultiChoice { choices, .. } => (
+                    true,
+                    choices
+                        .into_iter()
+                        .map(|c| {
+                            object([
+                                ("label", string(&c.label)),
+                                ("description", string(&c.description)),
+                            ])
+                        })
+                        .collect(),
+                ),
+                FieldKind::Boolean => (
+                    false,
+                    vec![
+                        object([("label", string("Yes")), ("description", string(""))]),
+                        object([("label", string("No")), ("description", string(""))]),
+                    ],
+                ),
+                FieldKind::FreeText | FieldKind::Number { .. } => (false, Vec::new()),
+            };
+            object([
+                ("question", string(&field.question)),
+                ("header", string("")),
+                ("multiSelect", Value::Bool(multi)),
+                ("options", Value::Array(options)),
+            ])
+        })
+        .collect();
+    Some(PermissionRequest {
+        request_id: id.to_owned(),
+        tool_name: "AskUserQuestion".to_owned(),
+        input: object([("questions", Value::Array(questions))]),
+        description: str_field(params, "message"),
+        tool_use_id: Some(tool_use_id),
+        suggestions: Vec::new(),
+    })
+}
+
+/// Split a multi-select answer (`", "`-joined option labels in option order,
+/// optionally followed by a free-form "Other" answer) back into `(consts, other)`.
+/// Prefers an exact match consuming the whole string so labels containing `", "`
+/// or sharing a prefix with another label stay unambiguous.
+fn split_multi_answer<'a>(choices: &'a [Choice], answer: &'a str) -> (Vec<&'a str>, &'a str) {
+    const MAX_STEPS: usize = 1024;
+    fn search<'a>(
+        choices: &'a [Choice],
+        index: usize,
+        rest: &'a str,
+        chosen: &mut Vec<&'a str>,
+        best: &mut Option<(bool, usize, Vec<&'a str>, &'a str)>,
+        steps: &mut usize,
+    ) {
+        if *steps >= MAX_STEPS {
+            return;
+        }
+        *steps += 1;
+        if let Some((exact, best_len, _, _)) = best.as_ref()
+            && *exact
+            && *best_len >= chosen.len() + (choices.len() - index)
+        {
+            return;
+        }
+        // Record stopping here: whatever remains is the optional "Other" answer.
+        let exact = rest.is_empty();
+        let better = match best.as_ref() {
+            None => true,
+            Some((best_exact, best_len, _, _)) => {
+                (exact && !best_exact) || (exact == *best_exact && chosen.len() > *best_len)
+            }
+        };
+        if better {
+            *best = Some((exact, chosen.len(), chosen.clone(), rest));
+        }
+        if rest.is_empty() {
+            return;
+        }
+        for (i, choice) in choices.iter().enumerate().skip(index) {
+            if rest == choice.label {
+                chosen.push(&choice.value);
+                search(choices, i + 1, "", chosen, best, steps);
+                chosen.pop();
+            } else if let Some(after) =
+                rest.strip_prefix(&choice.label).and_then(|s| s.strip_prefix(", "))
+            {
+                chosen.push(&choice.value);
+                search(choices, i + 1, after, chosen, best, steps);
+                chosen.pop();
+            }
+        }
+    }
+
+    let mut chosen = Vec::new();
+    let mut best = None;
+    let mut steps = 0;
+    search(choices, 0, answer, &mut chosen, &mut best, &mut steps);
+    match best {
+        Some((_, _, selected, other)) => (selected, other.trim()),
+        None => (Vec::new(), answer.trim()),
+    }
+}
+
+/// Translate the user's `AskUserQuestion` answers (`input.answers`) into an ACP
+/// `elicitation/create` `accept` result. Returns `None` if no answers arrived.
+pub fn elicitation_answer(params: &Value, input: Option<&Value>) -> Option<Value> {
+    let answers = input?.get("answers")?.as_object()?;
+    let fields = elicitation_fields(params);
+    if fields.is_empty() {
+        return None;
+    }
+    let mut content = BTreeMap::new();
+    for field in fields {
+        let Some(answer) = answers.get(&field.question).and_then(Value::as_str) else {
+            continue;
+        };
+        match field.kind {
+            FieldKind::SingleChoice { choices, other_key } => {
+                if let Some(choice) = choices.iter().find(|c| c.label == answer) {
+                    content.insert(field.key, string(&choice.value));
+                } else if let Some(other_key) = other_key {
+                    content.insert(other_key, string(answer));
+                } else {
+                    content.insert(field.key, string(answer));
+                }
+            }
+            FieldKind::MultiChoice { choices, other_key } => {
+                let (selected, other) = split_multi_answer(&choices, answer);
+                let mut values: Vec<Value> = selected.into_iter().map(string).collect();
+                if !other.is_empty() {
+                    if let Some(other_key) = other_key {
+                        content.insert(other_key, string(other));
+                    } else {
+                        values.push(string(other));
+                    }
+                }
+                if !values.is_empty() {
+                    content.insert(field.key, Value::Array(values));
+                }
+            }
+            FieldKind::FreeText => {
+                content.insert(field.key, string(answer));
+            }
+            FieldKind::Boolean => match answer {
+                "Yes" => {
+                    content.insert(field.key, Value::Bool(true));
+                }
+                "No" => {
+                    content.insert(field.key, Value::Bool(false));
+                }
+                _ => {}
+            },
+            FieldKind::Number { integer } => {
+                let trimmed = answer.trim();
+                let parsed = if integer {
+                    trimmed.parse::<i64>().ok().map(|n| n as f64)
+                } else {
+                    trimmed.parse::<f64>().ok().filter(|n| n.is_finite())
+                };
+                if let Some(n) = parsed {
+                    content.insert(field.key, Value::Number(n));
+                }
+            }
+        }
+    }
+    Some(object([("action", string("accept")), ("content", Value::Object(content))]))
+}
+
+pub fn elicitation_decline() -> Value {
+    object([("action", string("decline"))])
+}
+
+pub fn elicitation_cancel() -> Value {
+    object([("action", string("cancel"))])
+}
+
 /// A tool call as an assistant message holding it.
 pub fn tool_use(id: &str, name: String, input: Value) -> ContentBlock {
     ContentBlock::ToolUse { id: id.to_owned(), name, input }
@@ -690,5 +1032,188 @@ mod tests {
                 r#"{"name":"hal","command":"/bin/hal","args":["mcp"],"env":[{"name":"A","value":"b"}]}"#
             )
         );
+    }
+
+    #[test]
+    fn initialize_advertises_form_elicitation() {
+        assert_eq!(
+            initialize(),
+            parse(r#"{"protocolVersion":1,"clientCapabilities":{"elicitation":{"form":{}}}}"#)
+        );
+    }
+
+    #[test]
+    fn elicitation_maps_ask_question_schema_and_answers() {
+        let params = parse(
+            r#"{
+                "sessionId":"s",
+                "toolCallId":"call_1",
+                "mode":"form",
+                "message":"The agent has 2 questions.",
+                "requestedSchema":{
+                    "type":"object",
+                    "properties":{
+                        "q1":{
+                            "type":"string",
+                            "title":"Pick a color?",
+                            "oneOf":[{"const":"1","title":"Red"},{"const":"2","title":"Blue"}]
+                        },
+                        "q1_other":{
+                            "type":"string",
+                            "title":"Other",
+                            "description":"Optional free-form answer to: Pick a color?"
+                        },
+                        "q2":{
+                            "type":"array",
+                            "title":"Pick fruits?",
+                            "items":{
+                                "anyOf":[
+                                    {"const":"1","title":"Apple, Honeycrisp"},
+                                    {"const":"2","title":"Banana"},
+                                    {"const":"3","title":"Cherry"}
+                                ]
+                            }
+                        },
+                        "q2_other":{
+                            "type":"string",
+                            "title":"Other",
+                            "description":"Optional free-form answer to: Pick fruits?"
+                        }
+                    }
+                }
+            }"#,
+        );
+        let req = elicitation_request("e1", &params, "call_1".into()).unwrap();
+        assert_eq!(req.tool_name, "AskUserQuestion");
+        assert_eq!(req.tool_use_id.as_deref(), Some("call_1"));
+        assert_eq!(req.description.as_deref(), Some("The agent has 2 questions."));
+        let qs = req.input.get("questions").and_then(Value::as_array).unwrap();
+        assert_eq!(qs.len(), 2);
+        assert_eq!(str_field(&qs[0], "question").as_deref(), Some("Pick a color?"));
+        assert_eq!(qs[0].get("multiSelect"), Some(&Value::Bool(false)));
+        assert_eq!(str_field(&qs[1], "question").as_deref(), Some("Pick fruits?"));
+        assert_eq!(qs[1].get("multiSelect"), Some(&Value::Bool(true)));
+
+        // Predefined single choice + multi-select with a comma in the label and an "Other" write-in.
+        let answer = elicitation_answer(
+            &params,
+            Some(&parse(
+                r#"{"answers":{"Pick a color?":"Blue","Pick fruits?":"Apple, Honeycrisp, Cherry, Mango, ripe"}}"#,
+            )),
+        )
+        .unwrap();
+        assert_eq!(
+            answer,
+            parse(
+                r#"{"action":"accept","content":{"q1":"2","q2":["1","3"],"q2_other":"Mango, ripe"}}"#
+            )
+        );
+
+        // Single-select write-in goes to `q1_other`, omitting `q1`.
+        let other = elicitation_answer(
+            &params,
+            Some(&parse(r#"{"answers":{"Pick a color?":"Purple","Pick fruits?":"Banana"}}"#)),
+        )
+        .unwrap();
+        assert_eq!(
+            other,
+            parse(r#"{"action":"accept","content":{"q1_other":"Purple","q2":["2"]}}"#)
+        );
+
+        // Missing `answers` (e.g. generic approve) returns None so the caller declines.
+        assert_eq!(elicitation_answer(&params, None), None);
+        assert_eq!(elicitation_answer(&params, Some(&parse("{}"))), None);
+        assert_eq!(elicitation_decline(), parse(r#"{"action":"decline"}"#));
+        assert_eq!(elicitation_cancel(), parse(r#"{"action":"cancel"}"#));
+    }
+
+    #[test]
+    fn elicitation_orders_numbered_questions_and_handles_prefixes_and_primitives() {
+        // q10 must come after q2, not before it.
+        let params = parse(
+            r#"{
+                "mode":"form",
+                "requestedSchema":{
+                    "type":"object",
+                    "properties":{
+                        "q1":{"type":"string","title":"First"},
+                        "q2":{"type":"boolean","title":"Proceed?"},
+                        "q10":{"type":"integer","title":"Count"},
+                        "q11":{
+                            "type":"array",
+                            "title":"Shades",
+                            "items":{"enum":["Red","Red, Green"]}
+                        }
+                    }
+                }
+            }"#,
+        );
+        let req = elicitation_request("e2", &params, "elicit:e2".into()).unwrap();
+        let titles: Vec<String> = req
+            .input
+            .get("questions")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|q| str_field(q, "question"))
+            .collect();
+        assert_eq!(titles, ["First", "Proceed?", "Count", "Shades"]);
+
+        let reply = elicitation_answer(
+            &params,
+            Some(&parse(
+                r#"{"answers":{"First":"hello","Proceed?":"Yes","Count":"42","Shades":"Red, Green"}}"#,
+            )),
+        )
+        .unwrap();
+        assert_eq!(
+            reply,
+            parse(
+                r#"{"action":"accept","content":{"q1":"hello","q2":true,"q10":42,"q11":["Red, Green"]}}"#
+            )
+        );
+
+        // Plain string `foo` + `foo_other` keeps both fields, and MultiChoice without
+        // `_other` preserves a write-in alongside predefined choices.
+        let extra = parse(
+            r#"{
+                "mode":"form",
+                "requestedSchema":{
+                    "type":"object",
+                    "properties":{
+                        "foo":{"type":"string","title":"Name"},
+                        "foo_other":{"type":"string","title":"Nickname"},
+                        "tags":{"type":"array","title":"Tags","items":{"enum":["a","b"]}}
+                    }
+                }
+            }"#,
+        );
+        let extra_req = elicitation_request("e5", &extra, "s:elicit:1".into()).unwrap();
+        let extra_titles: Vec<String> = extra_req
+            .input
+            .get("questions")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|q| str_field(q, "question"))
+            .collect();
+        assert_eq!(extra_titles, ["Name", "Nickname", "Tags"]);
+        let extra_reply = elicitation_answer(
+            &extra,
+            Some(&parse(r#"{"answers":{"Name":"Ada","Nickname":"Countess","Tags":"a, custom"}}"#)),
+        )
+        .unwrap();
+        assert_eq!(
+            extra_reply,
+            parse(
+                r#"{"action":"accept","content":{"foo":"Ada","foo_other":"Countess","tags":["a","custom"]}}"#
+            )
+        );
+
+        // URL mode and empty schemas are declined.
+        let url_mode = parse(r#"{"mode":"url","url":"https://example.com"}"#);
+        assert!(elicitation_request("e3", &url_mode, "elicit:e3".into()).is_none());
+        let empty = parse(r#"{"mode":"form","requestedSchema":{"type":"object","properties":{}}}"#);
+        assert!(elicitation_request("e4", &empty, "elicit:e4".into()).is_none());
     }
 }

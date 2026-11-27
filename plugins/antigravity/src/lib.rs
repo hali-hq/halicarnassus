@@ -16,7 +16,9 @@
 //!   message starts a turn (`session/prompt`). ACP can't add to a running
 //!   turn, so a message sent meanwhile waits for it to end and starts the
 //!   next; the agent's echo says when it was read. Model, thinking level
-//!   and mode are session config options. Approvals are permission cards.
+//!   and mode are session config options. Approvals are permission cards, and
+//!   `ask_question` form elicitations (`elicitation/create`) are `AskUserQuestion`
+//!   cards.
 //! - **The `hal` tool** is given to Antigravity as an MCP server. Its calls
 //!   go through without asking, unless the thread's rules ask before `hal`
 //!   commands ([`agent::Rules::asks_before_hal`]).
@@ -139,6 +141,13 @@ struct Sess {
     /// Approvals waiting for the user: our request id → (the agent's
     /// request id, its params).
     approvals: BTreeMap<String, (Value, Value)>,
+    /// Form elicitations (`ask_question`) waiting for the user: our request
+    /// id → (the agent's request id, its params).
+    elicitations: BTreeMap<String, (Value, Value)>,
+    /// `ask_question` calls held back until `elicitation/create` arrives, so
+    /// the transcript shows one `AskUserQuestion` card built from the schema
+    /// instead of a raw `ask_question` row.
+    deferred_questions: BTreeMap<String, Value>,
     /// Tool calls the user denied, whose results say so.
     denied: Vec<String>,
     /// Tool calls shown this turn: id → whether it has finished.
@@ -170,6 +179,8 @@ persist!(Sess {
     pending,
     queued,
     approvals,
+    elicitations,
+    deferred_questions,
     denied,
     tools,
     open,
@@ -231,9 +242,13 @@ impl Sess {
     fn end_turn(&mut self) -> Vec<Event> {
         self.prompting = false;
         self.tools.clear();
+        self.deferred_questions.clear();
         self.denied.clear();
         let mut events = self.close();
         for ours in std::mem::take(&mut self.approvals).into_keys() {
+            events.push(Event::PermissionWithdrawn { request_id: ours });
+        }
+        for ours in std::mem::take(&mut self.elicitations).into_keys() {
             events.push(Event::PermissionWithdrawn { request_id: ours });
         }
         events
@@ -278,9 +293,22 @@ impl Sess {
         let Some(id) = str_field(update, "toolCallId") else {
             return Vec::new();
         };
+        let is_ask = str_field(update, "name").as_deref() == Some("ask_question");
+        let deferred = if !self.tools.contains_key(&id)
+            && (is_ask || self.deferred_questions.contains_key(&id))
+        {
+            if !acp::finished(update) {
+                self.deferred_questions.entry(id).or_insert_with(|| update.clone());
+                return Vec::new();
+            }
+            // Finished without an `elicitation/create`: fall back to showing it normally.
+            self.deferred_questions.remove(&id)
+        } else {
+            None
+        };
         let mut events = self.close();
         if !self.tools.contains_key(&id) {
-            let (name, input) = acp::tool(update, &self.servers());
+            let (name, input) = acp::tool(deferred.as_ref().unwrap_or(update), &self.servers());
             events.push(Event::Assistant {
                 message_id: id.clone(),
                 parent_tool_use_id: None,
@@ -297,6 +325,41 @@ impl Sess {
             }
         }
         events
+    }
+
+    /// Turn an ACP `elicitation/create` request into an `AskUserQuestion` card.
+    /// Returns `None` if the request isn't a supported form schema.
+    fn elicitation(&mut self, prefix: &str, rpc_id: Value, params: &Value) -> Option<Vec<Event>> {
+        let ours = format!("e{}", acp::id_key(&rpc_id));
+        let deferred_id =
+            str_field(params, "toolCallId").filter(|id| self.deferred_questions.contains_key(id));
+        // Reuse the deferred `ask_question` call's id so its completion update
+        // attaches cleanly; for any other tool (or no id), mint a session-unique
+        // id so resumed sessions or reused RPC ids never collide in `find_tool`.
+        let next_msg = self.messages + 1;
+        let tool_use_id =
+            deferred_id.clone().unwrap_or_else(|| format!("{prefix}:elicit:{next_msg}"));
+        let request = acp::elicitation_request(&ours, params, tool_use_id.clone())?;
+        if let Some(id) = deferred_id {
+            self.deferred_questions.remove(&id);
+            self.tools.insert(id, false);
+        } else {
+            self.messages = next_msg;
+        }
+        let mut events = self.close();
+        events.push(Event::Assistant {
+            message_id: tool_use_id.clone(),
+            parent_tool_use_id: None,
+            blocks: vec![acp::tool_use(
+                &tool_use_id,
+                request.tool_name.clone(),
+                request.input.clone(),
+            )],
+            cache: None,
+        });
+        self.elicitations.insert(ours, (rpc_id, params.clone()));
+        events.push(Event::PermissionRequest(request));
+        Some(events)
     }
 
     /// The agent's plan, as a to-do list.
@@ -698,6 +761,10 @@ impl Antigravity {
                         Self::write(id, &acp::response(theirs, acp::permission_answer(None)))?;
                         events.push(Event::PermissionWithdrawn { request_id: ours });
                     }
+                    for (ours, (theirs, _)) in std::mem::take(&mut sess.elicitations) {
+                        Self::write(id, &acp::response(theirs, acp::elicitation_cancel()))?;
+                        events.push(Event::PermissionWithdrawn { request_id: ours });
+                    }
                 }
                 StopPlan::DropQueued => {
                     sess.queued.clear();
@@ -730,30 +797,46 @@ impl Antigravity {
             Command::StopTask { .. } => {
                 return Err("Antigravity doesn't run background tasks.".into());
             }
-            Command::Allow { request, remember, .. } => {
-                let (theirs, params) = sess
-                    .approvals
-                    .remove(&request.request_id)
-                    .ok_or("That request has been answered.")?;
-                let always = request.suggestions.first().and_then(Value::as_str);
-                // Never "always" unless asked: with no one-time option, the
-                // answer is cancelled.
-                let option = match always {
-                    Some(always) if remember => Some(always.to_owned()),
-                    _ => acp::option_of(&params, &["allow_once"]),
-                };
-                Self::write(id, &acp::response(theirs, acp::permission_answer(option.as_deref())))?;
+            Command::Allow { request, input, remember } => {
+                if let Some((theirs, params)) = sess.elicitations.remove(&request.request_id) {
+                    let reply = acp::elicitation_answer(&params, input.as_ref())
+                        .unwrap_or_else(acp::elicitation_decline);
+                    Self::write(id, &acp::response(theirs, reply))?;
+                } else {
+                    let (theirs, params) = sess
+                        .approvals
+                        .remove(&request.request_id)
+                        .ok_or("That request has been answered.")?;
+                    let always = request.suggestions.first().and_then(Value::as_str);
+                    // Never "always" unless asked: with no one-time option, the
+                    // answer is cancelled.
+                    let option = match always {
+                        Some(always) if remember => Some(always.to_owned()),
+                        _ => acp::option_of(&params, &["allow_once"]),
+                    };
+                    Self::write(
+                        id,
+                        &acp::response(theirs, acp::permission_answer(option.as_deref())),
+                    )?;
+                }
             }
             Command::Deny { request } => {
-                let (theirs, params) = sess
-                    .approvals
-                    .remove(&request.request_id)
-                    .ok_or("That request has been answered.")?;
-                if let Some(tool) = request.tool_use_id {
-                    sess.denied.push(tool);
+                if let Some((theirs, _)) = sess.elicitations.remove(&request.request_id) {
+                    Self::write(id, &acp::response(theirs, acp::elicitation_decline()))?;
+                } else {
+                    let (theirs, params) = sess
+                        .approvals
+                        .remove(&request.request_id)
+                        .ok_or("That request has been answered.")?;
+                    if let Some(tool) = request.tool_use_id {
+                        sess.denied.push(tool);
+                    }
+                    let option = acp::option_of(&params, &["reject_once", "reject_always"]);
+                    Self::write(
+                        id,
+                        &acp::response(theirs, acp::permission_answer(option.as_deref())),
+                    )?;
                 }
-                let option = acp::option_of(&params, &["reject_once", "reject_always"]);
-                Self::write(id, &acp::response(theirs, acp::permission_answer(option.as_deref())))?;
             }
         }
         self.save();
@@ -920,6 +1003,17 @@ impl Antigravity {
                 host::log(&format!("[antigravity] {err}"));
             }
         };
+        if method == "elicitation/create" {
+            // Questions always go to the user, even in Full Access mode.
+            return match sess.elicitation(id, rpc_id.clone(), params) {
+                Some(events) => events,
+                None => {
+                    host::log("[antigravity] declined unsupported elicitation/create");
+                    reply(&acp::response(rpc_id, acp::elicitation_decline()));
+                    Vec::new()
+                }
+            };
+        }
         if method != "session/request_permission" {
             // We offered no file system or terminal: nothing else should come.
             host::log(&format!("[antigravity] declined {method}"));
@@ -1701,14 +1795,116 @@ mod tests {
         s.prompting = true;
         s.chunk("p", false, "half".into());
         s.tools.insert("c1".into(), false);
+        s.deferred_questions.insert("q1".into(), Value::Null);
         s.denied.push("c1".into());
         s.approvals.insert("a1".into(), (Value::String("1".into()), Value::Null));
+        s.elicitations.insert("e2".into(), (Value::String("2".into()), Value::Null));
         let events = s.end_turn();
         assert!(matches!(events[0], Event::BlockStop { .. }));
         assert!(matches!(events[1], Event::Assistant { .. }));
         assert_eq!(events[2], Event::PermissionWithdrawn { request_id: "a1".into() });
+        assert_eq!(events[3], Event::PermissionWithdrawn { request_id: "e2".into() });
         assert!(!s.prompting && s.tools.is_empty() && s.denied.is_empty());
-        assert!(s.approvals.is_empty() && s.open.is_none());
+        assert!(s.approvals.is_empty() && s.elicitations.is_empty());
+        assert!(s.deferred_questions.is_empty() && s.open.is_none());
+    }
+
+    #[test]
+    fn ask_question_defers_until_elicitation_and_completes_once() {
+        let mut s = sess();
+        s.chunk("p", true, "Thinking".into());
+        let started = parse(
+            r#"{"sessionUpdate":"tool_call","toolCallId":"call_q","name":"ask_question","status":"in_progress","kind":"other","rawInput":{"questions":[{"question":"Color?","is_multi_select":false,"options":["Red","Blue"]}]}}"#,
+        );
+        let pending = parse(
+            r#"{"sessionUpdate":"tool_call_update","toolCallId":"call_q","name":"ask_question","status":"pending","kind":"other"}"#,
+        );
+        assert!(s.tool_call(&started).is_empty());
+        assert!(s.tool_call(&pending).is_empty());
+        assert!(s.deferred_questions.contains_key("call_q"));
+
+        // Unsupported elicitation leaves deferred_questions intact.
+        let bad = parse(r#"{"toolCallId":"call_q","mode":"url","url":"https://example.com"}"#);
+        assert!(s.elicitation("p", Value::String("0".into()), &bad).is_none());
+        assert!(s.deferred_questions.contains_key("call_q"));
+        assert!(!s.tools.contains_key("call_q"));
+
+        let elicit = parse(
+            r#"{"toolCallId":"call_q","mode":"form","message":"The agent has a question.","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Color?","oneOf":[{"const":"1","title":"Red"},{"const":"2","title":"Blue"}]},"q1_other":{"type":"string","title":"Other"}}}}"#,
+        );
+        let events = s.elicitation("p", Value::String("1".into()), &elicit).unwrap();
+        // Closes thinking, emits AskUserQuestion tool_use + PermissionRequest with matching id.
+        assert!(matches!(events[0], Event::BlockStop { .. }));
+        assert!(matches!(events[1], Event::Assistant { .. }));
+        assert!(matches!(
+            &events[2],
+            Event::Assistant { message_id, blocks, .. }
+                if message_id == "call_q"
+                    && matches!(&blocks[0], ContentBlock::ToolUse { id, name, .. } if id == "call_q" && name == "AskUserQuestion")
+        ));
+        assert!(matches!(
+            &events[3],
+            Event::PermissionRequest(req)
+                if req.request_id == "e1"
+                    && req.tool_name == "AskUserQuestion"
+                    && req.tool_use_id.as_deref() == Some("call_q")
+        ));
+        assert!(!s.deferred_questions.contains_key("call_q"));
+        assert!(s.elicitations.contains_key("e1"));
+
+        // Post-answer progress update is ignored; completion emits ToolResults once.
+        let running = parse(
+            r#"{"sessionUpdate":"tool_call_update","toolCallId":"call_q","status":"in_progress"}"#,
+        );
+        let done = parse(
+            r#"{"sessionUpdate":"tool_call_update","toolCallId":"call_q","status":"completed"}"#,
+        );
+        assert!(s.tool_call(&running).is_empty());
+        assert!(matches!(&s.tool_call(&done)[..], [Event::ToolResults { .. }]));
+        assert!(s.tool_call(&done).is_empty());
+    }
+
+    #[test]
+    fn ask_question_without_elicitation_falls_back_on_completion() {
+        let mut s = sess();
+        let started = parse(
+            r#"{"sessionUpdate":"tool_call","toolCallId":"call_q","name":"ask_question","status":"in_progress","rawInput":{"questions":[{"question":"Color?","options":["Red"]}]}}"#,
+        );
+        let done = parse(
+            r#"{"sessionUpdate":"tool_call_update","toolCallId":"call_q","status":"completed"}"#,
+        );
+        assert!(s.tool_call(&started).is_empty());
+        let events = s.tool_call(&done);
+        assert!(matches!(
+            &events[0],
+            Event::Assistant { blocks, .. }
+                if matches!(&blocks[0], ContentBlock::ToolUse { name, .. } if name == "ask_question")
+        ));
+        assert!(matches!(&events[1], Event::ToolResults { .. }));
+    }
+
+    #[test]
+    fn elicitation_for_other_tool_uses_its_own_tool_id() {
+        let mut s = sess();
+        let mcp = parse(
+            r#"{"sessionUpdate":"tool_call","toolCallId":"call_mcp","name":"mcp_hal_hal","status":"in_progress","rawInput":{"args":["whoami"]}}"#,
+        );
+        assert!(!s.tool_call(&mcp).is_empty());
+        let elicit = parse(
+            r#"{"toolCallId":"call_mcp","mode":"form","requestedSchema":{"type":"object","properties":{"confirm":{"type":"boolean","title":"Continue?"}}}}"#,
+        );
+        let first = s.elicitation("s1", Value::String("7".into()), &elicit).unwrap();
+        assert!(matches!(
+            &first[1],
+            Event::PermissionRequest(req)
+                if req.request_id == "e7" && req.tool_use_id.as_deref() == Some("s1:elicit:1")
+        ));
+        // A second elicitation with the same RPC id gets a distinct tool_use_id.
+        let second = s.elicitation("s1", Value::String("7".into()), &elicit).unwrap();
+        assert!(matches!(
+            &second[1],
+            Event::PermissionRequest(req) if req.tool_use_id.as_deref() == Some("s1:elicit:2")
+        ));
     }
 
     #[test]
@@ -1778,19 +1974,26 @@ mod tests {
         s.queue_config("mode", "auto".into());
         s.queued.push(vec![parse(r#"{"type":"text","text":"hi"}"#)]);
         s.approvals.insert("a1".into(), (Value::String("1".into()), parse(r#"{"options":[]}"#)));
+        s.elicitations
+            .insert("e2".into(), (Value::String("2".into()), parse(r#"{"mode":"form"}"#)));
+        s.deferred_questions.insert("call_q".into(), parse(r#"{"name":"ask_question"}"#));
         s.chunk("p", false, "x".into());
         let back = <Sess as json::Persist>::from_json(&json::Persist::to_json(&s)).unwrap();
         assert_eq!(back.open_steps, s.open_steps);
         assert_eq!(back.config_queue, s.config_queue);
         assert_eq!(back.queued, s.queued);
         assert_eq!(back.approvals, s.approvals);
+        assert_eq!(back.elicitations, s.elicitations);
+        assert_eq!(back.deferred_questions, s.deferred_questions);
         assert_eq!(back.open, s.open);
 
-        // Older persisted state without `open_steps` or `config_queue` still loads.
+        // Older persisted state without `open_steps`, `config_queue`, or elicitations still loads.
         let legacy = parse(r#"{"cwd":"/repo","mode":"auto"}"#);
         let restored = <Sess as json::Persist>::from_json(&legacy).unwrap();
         assert!(restored.open_steps.is_empty());
         assert!(restored.config_queue.is_empty());
+        assert!(restored.elicitations.is_empty());
+        assert!(restored.deferred_questions.is_empty());
     }
 
     #[test]
