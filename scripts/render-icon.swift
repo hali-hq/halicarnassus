@@ -221,7 +221,9 @@ struct Scene {
         var hit = Hit(t: tmax)
         if d.y < 0 {  // the floor, y = 0
             let t = -o.y / d.y
-            if t > eps && t < hit.t { hit.t = t; hit.n = V(0, 1, 0); hit.prim = -1 }
+            // Clamped for every render, not just FULL_BLEED: a grazing floor hit far
+            // away overflows `Int32(f.x)` in the noise lookup and traps.
+            if t > eps && t < min(hit.t, 10_000) { hit.t = t; hit.n = V(0, 1, 0); hit.prim = -1 }
         }
         let inv = 1 / d
         withUnsafeTemporaryAllocation(of: Int32.self, capacity: 64) { stack in
@@ -350,6 +352,10 @@ func radiance(_ scene: Scene, _ origin: V, _ dir: V, _ rng: inout Rng) -> V {
             }
         }
         if hit.t == .infinity { return sum + throughput * scene.env }
+        if fullBleed && depth == 0 && hit.prim < 0 && hit.t > 70 {
+            let u = min((hit.t - 70) / 90, 1)
+            if rng.next() < u * u * (3 - 2 * u) { return sum + throughput * scene.env }
+        }
 
         let p = o + d * hit.t
         let ng = hit.n
@@ -463,7 +469,10 @@ let exposure: Float = 1.1
 let haze = Float(ProcessInfo.processInfo.environment["HAZE"] ?? "") ?? 0.0012
 
 let scale = Float(size) / 1024
-let tileOrigin = 100 * scale, tileSize = 824 * scale
+let fullBleed = ProcessInfo.processInfo.environment["FULL_BLEED"] == "1"
+let tileFrac = Float(ProcessInfo.processInfo.environment["TILE_FRAC"] ?? "") ?? (824.0 / 1024.0)
+let tileSize = fullBleed ? Float(size) * tileFrac : 824 * scale
+let tileOrigin = fullBleed ? (Float(size) - tileSize) * 0.5 : 100 * scale
 let pixels = UnsafeMutablePointer<UInt8>.allocate(capacity: size * size * 4)
 let start = Date()
 
@@ -474,8 +483,8 @@ prims.withUnsafeBufferPointer { primBuf in
             var rng = Rng(seed: UInt64(row) &* 7919 &+ 1)
             for col in 0..<size {
                 let px = Float(col) + 0.5, py = Float(row) + 0.5
-                let dist = tileDistance(px, py, scale)
-                let coverage = min(max(0.5 - dist, 0), 1)
+                let dist = fullBleed ? -1000.0 : tileDistance(px, py, scale)
+                let coverage: Float = fullBleed ? 1 : min(max(0.5 - dist, 0), 1)
                 var rgb = V(repeating: 0)
                 if coverage > 0 {
                     var acc = V(repeating: 0)
@@ -485,13 +494,17 @@ prims.withUnsafeBufferPointer { primBuf in
                         let v = 1 - (sy - tileOrigin) / tileSize * 2
                         let d = simd_normalize(forward + right * (u * tanHalf) + up * (v * tanHalf))
                         let l = radiance(scene, eye, d, &rng)
-                        acc += simd_min(l, V(repeating: 20))  // tame fireflies
+                        if l.x.isFinite && l.y.isFinite && l.z.isFinite {
+                            acc += simd_min(simd_max(l, V(repeating: 0)), V(repeating: 20))  // tame fireflies
+                        }
                     }
                     rgb = aces(acc / Float(spp) * exposure)
                     rgb = V(srgb(rgb.x), srgb(rgb.y), srgb(rgb.z))
-                    // A hairline highlight just inside the tile edge.
-                    let rim = max(0, 1 - abs(dist + 1.5 * scale) / (1.2 * max(scale, 0.5))) * 0.07
-                    rgb += (V(repeating: 1) - rgb) * rim
+                    if !fullBleed {
+                        // A hairline highlight just inside the tile edge.
+                        let rim = max(0, 1 - abs(dist + 1.5 * scale) / (1.2 * max(scale, 0.5))) * 0.07
+                        rgb += (V(repeating: 1) - rgb) * rim
+                    }
                 }
                 let i = (row * size + col) * 4
                 for (k, c) in [rgb.x, rgb.y, rgb.z].enumerated() {

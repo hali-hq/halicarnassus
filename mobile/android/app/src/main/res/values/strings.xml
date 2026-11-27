@@ -35,6 +35,15 @@
     <string name="theme_oled_desc">Pure black backgrounds, so OLED screens switch pixels off</string>
     <string name="theme_glass">Glass</string>
     <string name="theme_glass_desc">Cool frosted slate panels with translucent edges</string>
+    <string name="appearance_icon_heading">App icon</string>
+    <string name="appearance_icon_note">Updates your launcher icon. Auto (time of day) isn\'t offered on Android because changing icons in the background isn\'t supported.</string>
+    <string name="icon_original">Original</string>
+    <string name="icon_pale_blue">Pale blue</string>
+    <string name="icon_blueprint">Blueprint</string>
+    <string name="icon_midday">Midday</string>
+    <string name="icon_golden_hour">Golden hour</string>
+    <string name="icon_night">Night</string>
+    <string name="icon_storm">Storm</string>
 
     <!-- Actions -->
     <string name="action_retry">Retry</string>
@@ -69,7 +78,7 @@
 
     <!-- Pairing -->
     <string name="pair_title">Pair with your Mac</string>
-    <string name="pair_body">On your Mac, open Settings → Mobile, turn on Let phones connect, click Pair a phone and scan the code here. This phone needs Tailscale on, in the same tailnet as the Mac.</string>
+    <string name="pair_body">On your Mac, open Settings → Mobile, turn on Let phones connect, click Pair a phone and scan the code here. Your phone needs to be on the same Wi-Fi as the Mac, or on its Tailscale network.</string>
     <string name="pair_scan">Scan QR code</string>
     <string name="pair_scan_failed">That QR code isn\'t a Halicarnassus pairing code</string>
     <string name="pair_paste_label">Or paste the pairing code</string>

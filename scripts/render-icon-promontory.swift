@@ -106,7 +106,7 @@ struct GPUParams {
     var lutW: UInt32
     var lutH: UInt32
     var preset: UInt32   // 0 = golden-hour, 1 = midday, 2 = night, 3 = storm
-    var _pad1: UInt32 = 0
+    var fullBleed: UInt32 = 0
 }
 
 // MARK: - Mausoleum geometry & BVH
@@ -532,7 +532,7 @@ struct GPUParams {
     uint lutW;
     uint lutH;
     uint preset;        // 0 = golden-hour, 1 = midday, 2 = night, 3 = storm
-    uint _pad1;
+    uint fullBleed;
 };
 
 // MARK: - RNG & Procedural Noise
@@ -1777,8 +1777,10 @@ kernel void traceBatch(
     if (gid.x >= params.size || gid.y >= params.size) return;
     float scale = params.tile.x;
     float px = float(gid.x) + 0.5f, py = float(gid.y) + 0.5f;
-    float dTile = tileDistance(px, py, scale);
-    if (0.5f - dTile <= 0.0f) return;
+    if (params.fullBleed == 0u) {
+        float dTile = tileDistance(px, py, scale);
+        if (0.5f - dTile <= 0.0f) return;
+    }
 
     uint idx = gid.y * params.size + gid.x;
     Rng shiftRng;
@@ -1965,16 +1967,18 @@ kernel void resolveImage(
     uint idx = gid.y * params.size + gid.x;
     float scale = params.tile.x;
     float px = float(gid.x) + 0.5f, py = float(gid.y) + 0.5f;
-    float dTile = tileDistance(px, py, scale);
-    float coverage = clamp(0.5f - dTile, 0.0f, 1.0f);
+    float dTile = params.fullBleed == 0u ? tileDistance(px, py, scale) : -1000.0f;
+    float coverage = params.fullBleed == 0u ? clamp(0.5f - dTile, 0.0f, 1.0f) : 1.0f;
 
     float3 rgb = float3(0.0f);
     if (coverage > 0.0f) {
         float3 linear = accum[idx].xyz / float(params.sppTotal) * params.sunColor.w;
         rgb = aces(linear);
         rgb = float3(srgb(rgb.x), srgb(rgb.y), srgb(rgb.z));
-        float rim = max(0.0f, 1.0f - fabs(dTile + 1.5f * scale) / (1.2f * max(scale, 0.5f))) * 0.10f;
-        rgb += (float3(1.0f) - rgb) * rim;
+        if (params.fullBleed == 0u) {
+            float rim = max(0.0f, 1.0f - fabs(dTile + 1.5f * scale) / (1.2f * max(scale, 0.5f))) * 0.10f;
+            rgb += (float3(1.0f) - rgb) * rim;
+        }
     }
 
     Rng rng;
@@ -2086,6 +2090,10 @@ let right = simd_normalize(simd_cross(forward, V(0, 1, 0)))
 let up = simd_cross(right, forward)
 let tanHalf = tan(fovDeg * .pi / 180)
 let scale = Float(size) / 1024
+let fullBleed = env["FULL_BLEED"] == "1"
+let tileFrac = Float(env["TILE_FRAC"] ?? "") ?? (824.0 / 1024.0)
+let tileSize = fullBleed ? Float(size) * tileFrac : 824 * scale
+let tileOrigin = fullBleed ? (Float(size) - tileSize) * 0.5 : 100 * scale
 
 var params = GPUParams(
     eye: V4(eye.x, eye.y, eye.z, 0),
@@ -2094,14 +2102,15 @@ var params = GPUParams(
     up: V4(up.x, up.y, up.z, 0),
     sunDir: V4(sunDir.x, sunDir.y, sunDir.z, defaultSunRadDeg * .pi / 180),
     sunColor: V4(sunCol.x, sunCol.y, sunCol.z, exposure),
-    tile: V4(scale, 100 * scale, 824 * scale, tanHalf),
+    tile: V4(scale, tileOrigin, tileSize, tanHalf),
     size: UInt32(size),
     sppTotal: UInt32(spp),
     sppStart: 0,
     sppBatch: UInt32(batchSize),
     lutW: lutW,
     lutH: lutH,
-    preset: preset.rawValue
+    preset: preset.rawValue,
+    fullBleed: fullBleed ? 1 : 0
 )
 
 do {

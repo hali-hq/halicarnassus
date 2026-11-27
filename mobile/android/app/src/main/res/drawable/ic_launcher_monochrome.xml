@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Single-colour silhouette of the Mausoleum at Halicarnassus (stepped pyramid,
+     entablature, peristyle colonnade, tall podium, stepped base) for Android 13+
+     themed icons. Fits strictly inside the 66dp circular safe zone (r <= 32.5dp). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Quadriga pedestal + stepped pyramid roof -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M50,27 H58 V30 H62 V33.2 H66 V36.4 H70 V39.6 H74 V42.8 H76 V44.5 H32 V42.8 H34 V39.6 H38 V36.4 H42 V33.2 H46 V30 H50 Z" />
+    <!-- Entablature -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M33,46 H75 V48.8 H33 Z" />
+    <!-- Peristyle colonnade (5 evenly spaced columns) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M35,50.3 H39.4 V60.5 H35 Z
+            M43.4,50.3 H47.8 V60.5 H43.4 Z
+            M51.8,50.3 H56.2 V60.5 H51.8 Z
+            M60.2,50.3 H64.6 V60.5 H60.2 Z
+            M68.6,50.3 H73.0 V60.5 H68.6 Z" />
+    <!-- Podium crown moulding -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M33,62 H75 V64.5 H33 Z" />
+    <!-- Tall podium -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M35,65.8 H73 V72.2 H35 Z" />
+    <!-- Stepped crepidoma base -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M32.5,73.5 H75.5 V75.5 H32.5 Z M31,76.7 H77 V78.8 H31 Z" />
+</vector>

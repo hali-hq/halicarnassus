@@ -3,7 +3,6 @@ package com.halicarnassus.android.ui
 import android.content.ClipboardManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -54,7 +53,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.error
@@ -81,7 +79,11 @@ import kotlinx.coroutines.launch
  * scanner, or paste its text. Nothing outside the app can start a pairing.
  */
 @Composable
-fun PairScreen(hub: Hub, onOpenAppearance: () -> Unit) {
+fun PairScreen(
+    hub: Hub,
+    appIcon: HalAppIcon = HalAppIcon.ORIGINAL,
+    onOpenAppearance: () -> Unit,
+) {
     val colors = HalTheme.colors
     val pairingWith by hub.pairingWith.collectAsStateWithLifecycle()
     val pairing by hub.pairing.collectAsStateWithLifecycle()
@@ -147,10 +149,10 @@ fun PairScreen(hub: Hub, onOpenAppearance: () -> Unit) {
                                     ),
                                 ),
                         )
-                        Image(
-                            painter = painterResource(R.drawable.ic_hal_brand),
-                            contentDescription = null,
-                            modifier = Modifier.size(92.dp),
+                        HalAppIconArtwork(
+                            icon = appIcon,
+                            size = 92.dp,
+                            cornerRadius = 22.dp,
                         )
                     }
                     Text(

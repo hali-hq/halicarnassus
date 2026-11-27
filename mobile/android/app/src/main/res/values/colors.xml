@@ -1,5 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="window_background">#FFF6F1E4</color>
-    <color name="ic_launcher_background">#FF1E3A5F</color>
+    <color name="ic_launcher_bg_original">#FF12100E</color>
+    <color name="ic_launcher_bg_pale_blue">#FF0C1016</color>
+    <color name="ic_launcher_bg_blueprint">#FF183F7A</color>
+    <color name="ic_launcher_bg_midday">#FF3E88C7</color>
+    <color name="ic_launcher_bg_golden_hour">#FFA894A8</color>
+    <color name="ic_launcher_bg_night">#FF152445</color>
+    <color name="ic_launcher_bg_storm">#FF1B2946</color>
 </resources>

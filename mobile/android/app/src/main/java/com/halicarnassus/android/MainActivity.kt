@@ -24,6 +24,7 @@ class MainActivity : ComponentActivity() {
         val app = application as HalApp
         setContent {
             val choice by app.themes.choice.collectAsStateWithLifecycle()
+            val appIcon by app.appIcons.icon.collectAsStateWithLifecycle()
             HalTheme(choice = choice) {
                 val isLight = HalTheme.colors.isLight
                 SideEffect {
@@ -41,6 +42,8 @@ class MainActivity : ComponentActivity() {
                     hub = app.hub,
                     themeChoice = choice,
                     onChooseTheme = app.themes::set,
+                    appIcon = appIcon,
+                    onChooseAppIcon = app.appIcons::set,
                 )
             }
         }

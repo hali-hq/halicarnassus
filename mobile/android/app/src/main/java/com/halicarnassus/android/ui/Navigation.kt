@@ -82,6 +82,8 @@ fun HalAppUi(
     hub: Hub,
     themeChoice: HalThemeChoice,
     onChooseTheme: (HalThemeChoice) -> Unit,
+    appIcon: HalAppIcon,
+    onChooseAppIcon: (HalAppIcon) -> Unit,
 ) {
     val startup by hub.startup.collectAsStateWithLifecycle()
     val pairing by hub.pairing.collectAsStateWithLifecycle()
@@ -103,7 +105,7 @@ fun HalAppUi(
     val paired = pairing?.deviceId?.takeIf { pairingWith == null }
     scope.use(paired)
     if (paired == null) {
-        PairScreen(hub, onOpenAppearance = { showAppearance = true })
+        PairScreen(hub, appIcon = appIcon, onOpenAppearance = { showAppearance = true })
     } else {
         CompositionLocalProvider(LocalViewModelStoreOwner provides scope) {
             key(paired) {
@@ -116,6 +118,8 @@ fun HalAppUi(
         AppearanceSheet(
             choice = themeChoice,
             onSelect = onChooseTheme,
+            appIcon = appIcon,
+            onSelectAppIcon = onChooseAppIcon,
             onDismiss = { showAppearance = false },
         )
     }

@@ -38,6 +38,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.halicarnassus.android.R
 
@@ -92,12 +94,14 @@ private val GlassPreview = ThemePreviewPalette(
     accent = Color(0xFFDFC69A),
 )
 
-/** Theme picker modeled on desktop Settings → Appearance. */
+/** Theme and app icon picker modeled on desktop Settings → Appearance. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppearanceSheet(
     choice: HalThemeChoice,
     onSelect: (HalThemeChoice) -> Unit,
+    appIcon: HalAppIcon,
+    onSelectAppIcon: (HalAppIcon) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = HalTheme.colors
@@ -119,8 +123,7 @@ fun AppearanceSheet(
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 20.dp)
-                .navigationBarsPadding()
-                .selectableGroup(),
+                .navigationBarsPadding(),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
@@ -134,40 +137,130 @@ fun AppearanceSheet(
                 color = colors.textFaint,
                 modifier = Modifier.padding(top = 2.dp),
             )
-            ThemeOptionCard(
-                name = stringResource(R.string.theme_system),
-                description = stringResource(R.string.theme_system_desc),
-                selected = choice == HalThemeChoice.SYSTEM,
-                onClick = { onSelect(HalThemeChoice.SYSTEM) },
-                preview = { SystemMiniPreview() },
+            Column(
+                Modifier.fillMaxWidth().selectableGroup(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ThemeOptionCard(
+                    name = stringResource(R.string.theme_system),
+                    description = stringResource(R.string.theme_system_desc),
+                    selected = choice == HalThemeChoice.SYSTEM,
+                    onClick = { onSelect(HalThemeChoice.SYSTEM) },
+                    preview = { SystemMiniPreview() },
+                )
+                ThemeOptionCard(
+                    name = stringResource(R.string.theme_dark),
+                    description = stringResource(R.string.theme_dark_desc),
+                    selected = choice == HalThemeChoice.DARK,
+                    onClick = { onSelect(HalThemeChoice.DARK) },
+                    preview = { ThemeMiniPreview(DarkPreview) },
+                )
+                ThemeOptionCard(
+                    name = stringResource(R.string.theme_light),
+                    description = stringResource(R.string.theme_light_desc),
+                    selected = choice == HalThemeChoice.LIGHT,
+                    onClick = { onSelect(HalThemeChoice.LIGHT) },
+                    preview = { ThemeMiniPreview(LightPreview) },
+                )
+                ThemeOptionCard(
+                    name = stringResource(R.string.theme_oled),
+                    description = stringResource(R.string.theme_oled_desc),
+                    selected = choice == HalThemeChoice.OLED,
+                    onClick = { onSelect(HalThemeChoice.OLED) },
+                    preview = { ThemeMiniPreview(OledPreview) },
+                )
+                ThemeOptionCard(
+                    name = stringResource(R.string.theme_glass),
+                    description = stringResource(R.string.theme_glass_desc),
+                    selected = choice == HalThemeChoice.GLASS,
+                    onClick = { onSelect(HalThemeChoice.GLASS) },
+                    preview = { ThemeMiniPreview(GlassPreview) },
+                )
+            }
+            Text(
+                stringResource(R.string.appearance_icon_heading),
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.textFaint,
+                modifier = Modifier.padding(top = 10.dp),
             )
-            ThemeOptionCard(
-                name = stringResource(R.string.theme_dark),
-                description = stringResource(R.string.theme_dark_desc),
-                selected = choice == HalThemeChoice.DARK,
-                onClick = { onSelect(HalThemeChoice.DARK) },
-                preview = { ThemeMiniPreview(DarkPreview) },
+            AppIconGrid(
+                selected = appIcon,
+                onSelect = onSelectAppIcon,
             )
-            ThemeOptionCard(
-                name = stringResource(R.string.theme_light),
-                description = stringResource(R.string.theme_light_desc),
-                selected = choice == HalThemeChoice.LIGHT,
-                onClick = { onSelect(HalThemeChoice.LIGHT) },
-                preview = { ThemeMiniPreview(LightPreview) },
+            Text(
+                stringResource(R.string.appearance_icon_note),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textFaint,
             )
-            ThemeOptionCard(
-                name = stringResource(R.string.theme_oled),
-                description = stringResource(R.string.theme_oled_desc),
-                selected = choice == HalThemeChoice.OLED,
-                onClick = { onSelect(HalThemeChoice.OLED) },
-                preview = { ThemeMiniPreview(OledPreview) },
+        }
+    }
+}
+
+@Composable
+private fun AppIconGrid(
+    selected: HalAppIcon,
+    onSelect: (HalAppIcon) -> Unit,
+) {
+    val rows = HalAppIcon.entries.chunked(4)
+    Column(
+        Modifier.fillMaxWidth().selectableGroup(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        rows.forEach { row ->
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                row.forEach { icon ->
+                    AppIconTile(
+                        icon = icon,
+                        selected = icon == selected,
+                        onClick = { onSelect(icon) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                repeat(4 - row.size) {
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppIconTile(
+    icon: HalAppIcon,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = HalTheme.colors
+    val shape = RoundedCornerShape(8.dp)
+    Surface(
+        color = if (selected) colors.accentSoft else Color.Transparent,
+        shape = shape,
+        border = BorderStroke(1.dp, if (selected) colors.accent else colors.border),
+        modifier = modifier
+            .clip(shape)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick),
+    ) {
+        Column(
+            Modifier.padding(horizontal = 4.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            HalAppIconArtwork(
+                icon = icon,
+                size = 50.dp,
+                cornerRadius = 12.dp,
             )
-            ThemeOptionCard(
-                name = stringResource(R.string.theme_glass),
-                description = stringResource(R.string.theme_glass_desc),
-                selected = choice == HalThemeChoice.GLASS,
-                onClick = { onSelect(HalThemeChoice.GLASS) },
-                preview = { ThemeMiniPreview(GlassPreview) },
+            Text(
+                stringResource(icon.labelRes),
+                style = MaterialTheme.typography.labelSmall,
+                color = if (selected) colors.text else colors.textMuted,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
