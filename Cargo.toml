@@ -123,3 +123,8 @@ opt-level = 2
 
 [build-dependencies]
 cc = "1"
+
+[dev-dependencies]
+# Checks that plugins/sdk/wit/halicarnassus.wit stays ABI-compatible with the
+# frozen 0.1.0 baseline (tests/wit_abi.rs); already in Cargo.lock via wasmtime.
+wit-parser = "0.263"

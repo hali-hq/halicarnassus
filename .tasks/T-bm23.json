@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795751546,
+      "by": "Paulius Imbrasas",
+      "text": "Canceled per user decision: no public prebuilt plugins exist from before c5308fc9, so we keep the 5-field `record project`. Added an automated WIT ABI compatibility test (`tests/wit_abi.rs` against frozen `tests/fixtures/hal-plugin-0.1.0.wit`) and updated `.claude/skills/rust-review/project.md`, `plugins/sdk/wit/halicarnassus.wit`, and `plugins/sdk/src/lib.rs` to enforce additive-only `hal:plugin@0.1.0` changes going forward.",
+      "thread": "T-bm23 plugin ABI compatibility"
+    }
+  ],
   "created": 1795711165,
   "description": "An onboarding.wasm built from f30fe106 fails to load on a host containing c5308fc9. It imports projects from hal:plugin/host@0.1.0 with three ProjectInfo fields. The newer host returns five after adding icon and icon-picked. Reproduced in an isolated instance by placing the old onboarding.wasm in its plugins folder. Preserve the existing ABI for previously built components and let newer plugins read icons. Verify prebuilt binaries from both sides of the change. Found while checking provider migration in T-g9v2.",
   "id": "T-bm23",
@@ -8,7 +15,7 @@
   ],
   "priority": 0,
   "size": "m",
-  "status": "todo",
+  "status": "canceled",
   "title": "Restore prebuilt plugin compatibility across the project icon API change",
-  "updated": 1795711165
+  "updated": 1795751547
 }

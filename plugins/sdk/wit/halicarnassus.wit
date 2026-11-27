@@ -9,6 +9,12 @@
 // A view is a tree stored as a list: each node lists the indices of its
 // children, and the root is the LAST node. (WIT has no recursive types; the
 // Rust SDK's builder hides this.)
+//
+// ABI STABILITY (`hal:plugin@0.1.0`):
+// Prebuilt plugin `.wasm` components are structurally type-checked against this
+// contract at load time. Keep existing records, variants, enums, flags, host
+// functions, and `world plugin` exports immutable in `0.1.0` — only add new
+// types and new host functions alongside them. Enforced by `tests/wit_abi.rs`.
 
 package hal:plugin@0.1.0;
 

@@ -71,11 +71,13 @@
 
 //! ## Records you hand the host
 //!
-//! The contract grows by adding fields to its records. Build the ones you
-//! pass in ([`NotificationSpec`], [`SendOptions`], [`CatalogEntry`],
-//! [`CommandState`], [`BackdropSpec`], [`MentionSource`], [`Mentionable`],
-//! [`SpawnOptions`], [`WorkspaceContext`], [`ThreadOptions`]) with
-//! `..Default::default()`, so a new field doesn't stop your plugin building:
+//! Existing `hal:plugin@0.1.0` WIT records are frozen for prebuilt `.wasm` ABI
+//! compatibility (new fields arrive via new types and host functions, or a
+//! future interface version). Still, build the input records you pass in
+//! ([`NotificationSpec`], [`SendOptions`], [`CatalogEntry`], [`CommandState`],
+//! [`BackdropSpec`], [`MentionSource`], [`Mentionable`], [`SpawnOptions`],
+//! [`WorkspaceContext`], [`ThreadOptions`]) with `..Default::default()` so you
+//! only specify the fields you care about:
 //!
 //! ```ignore
 //! host::notify(&NotificationSpec {

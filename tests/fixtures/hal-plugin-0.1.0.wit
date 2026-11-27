@@ -1,0 +1,3527 @@
+// The Halicarnassus plugin contract.
+//
+// Everything you see in the app is drawn by plugins. The native host owns the
+// Claude Code engine (sessions, threads, persistence) and a small set of
+// primitives that are hard to do well from WebAssembly (text editing with IME,
+// selectable markdown, virtualized lists). Plugins compose those primitives
+// into layouts and panels by returning a *view*: a flat list of nodes.
+//
+// A view is a tree stored as a list: each node lists the indices of its
+// children, and the root is the LAST node. (WIT has no recursive types; the
+// Rust SDK's builder hides this.)
+
+package hal:plugin@0.1.0;
+
+interface types {
+    // ---- References -------------------------------------------------------------
+
+    /// Names something a pane can show, as "<kind>:<id>" (split at the first
+    /// `:`). Built-in kinds:
+    /// - `thread:<id>`: a conversation
+    /// - `file:<absolute path>`: a file
+    /// - `terminal:<id>`: a terminal
+    /// - `panel:<plugin-id>/<panel>`: a fixed panel, mounted as it is
+    /// A plugin's own kinds start with its id: `me.todo:42`. The host resolves
+    /// `panel:` itself and any other kind to the panel that declared it can
+    /// show it (`manifest.viewers`).
+    type reference = string;
+
+    // ---- Styling ------------------------------------------------------------
+
+    /// A theme token (`accent`, `surface`, `text-muted`, …; see the docs) or a
+    /// literal 0xRRGGBBAA color.
+    variant color {
+        token(string),
+        rgba(u32),
+        /// A theme token at an opacity (0–1): soft tints that follow the theme.
+        faded(tuple<string, f32>),
+    }
+
+    /// A soft light around another node, drawn by the host (`style::halo`):
+    /// the focused pane's glow. It fades out from the node's edge, following
+    /// its rounded corners, like light on what's around it. The host paints it
+    /// in one go, with no nodes of yours per step.
+    record halo {
+        /// The `id` of the node it lights around, in the same view. It goes
+        /// where that node is laid out in the same frame, so it keeps up
+        /// with a split's divider while it's dragged (which your render
+        /// hears about only on release). Nothing shows while no node has it.
+        target: string,
+        /// Its color right at the node's edge.
+        color: color,
+        /// How far out it fades to nothing, in px.
+        reach: f32,
+        /// The target's corner radius, which it follows.
+        radius: f32,
+        /// Where it's cut off, in px out from each of the target's edges
+        /// (the gap to its neighbours, say); none to let it fade out. What
+        /// this node's ancestors clip it to applies too.
+        clip: option<sides>,
+    }
+
+    /// A length for each side of a box, in px.
+    record sides {
+        top: f32,
+        right: f32,
+        bottom: f32,
+        left: f32,
+    }
+
+    /// A straight blend between two colors across a node's box. To fade
+    /// something out, blend a token to the same token `faded` to 0.
+    record linear-gradient {
+        /// The direction it runs, in degrees, as in CSS: 0 runs bottom to
+        /// top, 90 left to right, 180 top to bottom.
+        angle: f32,
+        /// The color where it starts, and where along the way (0–1) the
+        /// blend begins.
+        start: color,
+        start-at: f32,
+        /// The color where it ends, and where along the way (0–1) the
+        /// blend is done.
+        end: color,
+        end-at: f32,
+    }
+
+    variant length {
+        px(f32),
+        /// Fraction of the parent (1.0 = 100%).
+        fraction(f32),
+        auto,
+    }
+
+    enum align { start, center, end, stretch, baseline }
+    enum justify { start, center, end, between, around }
+    enum cursor-style { arrow, pointer, text, resize-col, resize-row }
+    enum weight { light, normal, medium, semibold, bold }
+
+    /// One style property. A node's style is a list of these, applied in order
+    /// (later wins), like a utility-class list.
+    variant style {
+        // Layout
+        flex-row,
+        flex-col,
+        flex-wrap,
+        grow(f32),
+        shrink(f32),
+        gap(f32),
+        items(align),
+        justify(justify),
+        self-align(align),
+        w(length),
+        h(length),
+        min-w(length),
+        min-h(length),
+        max-w(length),
+        max-h(length),
+        // Spacing (px)
+        p(f32), px(f32), py(f32), pt(f32), pr(f32), pb(f32), pl(f32),
+        m(f32), mx(f32), my(f32), mt(f32), mr(f32), mb(f32), ml(f32),
+        // Positioning
+        absolute,
+        relative,
+        top(f32),
+        right(f32),
+        bottom(f32),
+        left(f32),
+        inset(f32),
+        overflow-hidden,
+        /// Scrolls vertically (the node needs an `id`).
+        scroll-y,
+        /// Scrolls sideways (the node needs an `id`). A vertical wheel over
+        /// it scrolls it sideways too, as a tab strip wants.
+        scroll-x,
+        // Look
+        bg(color),
+        /// A background that blends from one color to another (in place of
+        /// `bg`; later wins).
+        bg-gradient(linear-gradient),
+        border(f32),
+        border-t(f32),
+        border-r(f32),
+        border-b(f32),
+        border-l(f32),
+        border-color(color),
+        rounded(f32),
+        shadow,
+        opacity(f32),
+        // Text (inherited by descendants)
+        text-color(color),
+        text-size(f32),
+        font-weight(weight),
+        mono,
+        italic,
+        line-height(f32),
+        truncate,
+        text-center,
+        text-right,
+        nowrap,
+        underline,
+        strikethrough,
+        cursor(cursor-style),
+        /// Dragging moves the window; double-click zooms it (custom title bars).
+        window-drag,
+        /// Images: fill the box, cropping instead of letterboxing.
+        object-cover,
+        /// Width over height: the box keeps this shape, its height following
+        /// its width (`w-full` and a `max-w`, say, for a picture that
+        /// shrinks with its pane).
+        aspect-ratio(f32),
+        /// Scrolls sideways only (the node needs an `id`): a vertical wheel
+        /// over it scrolls what's around it, as a wide block in a page wants.
+        scroll-x-only,
+        /// On an `image` showing a vector scene: the user can move about it.
+        /// Scrolling or dragging pans, a pinch or ⌘-scroll zooms around the
+        /// pointer, a double-click fits it again; `vector-zoom` does the same
+        /// from your keys. The host does it all, without a render of yours.
+        pan-zoom,
+        /// Draw a halo (see the record) in this node's place in the drawing
+        /// order: under what's drawn after it, over what's drawn before.
+        /// The node then draws nothing else and takes no room: its other
+        /// styles and its children are left out.
+        halo(halo),
+        /// Text in this font family (inherited), e.g. to preview a font in a
+        /// picker. Prefer `mono` and the app's own font otherwise: they follow
+        /// Settings → Appearance → Fonts.
+        font-family(string),
+    }
+
+    // ---- Nodes --------------------------------------------------------------
+
+    enum event-kind {
+        click,
+        /// A mouse press anywhere outside this node (close menus). On an
+        /// `overlay`, Esc fires it too: the topmost such popup's, unless an
+        /// input or a view's keys took the Esc first.
+        click-outside,
+        right-click,
+        /// Files dragged from Finder were dropped on this node.
+        drop-files,
+        /// The pointer entered or left the node (`action` gets `:in`/`:out`).
+        hover,
+        /// The node can be dragged onto your `drop` targets; `action` is the
+        /// payload they receive. A `tooltip` labels the drag preview.
+        drag,
+        /// Accepts your `drag`s: you get `ui-event::dropped`. The host
+        /// tints the target while hovering, as for a file drop.
+        drop,
+        /// The node can be dragged onto any plugin's `drop-reference` targets;
+        /// `action` is the `reference` it carries. A `tooltip` labels the drag.
+        drag-reference,
+        /// Accepts `drag-reference`s from any plugin (yours included): you
+        /// get `ui-event::reference-dropped`, with the reference as `payload`.
+        drop-reference,
+        /// A click with ⌘ held: you get `ui-event::action` with this action
+        /// instead of the node's `click` action.
+        cmd-click,
+        /// On a `markdown` node: its links that aren't web pages (`http:`,
+        /// `https:`) or the app's own references (`thread:`, `file:/…`) come
+        /// back to you as `ui-event::action` with this action followed by
+        /// the link's URL (`action` "link:" and `mention:task:T-k3f9` give
+        /// "link:mention:task:T-k3f9"), rather than opening outside the app.
+        /// They're drawn as chips, like the app's references. Open the ones
+        /// you don't handle with `host.open-url`.
+        link,
+        /// A click with the middle button (the wheel), released over the
+        /// node: closing a tab, as browsers do.
+        middle-click,
+    }
+
+    record handler {
+        event: event-kind,
+        /// Delivered back to you in `ui-event::action`.
+        action: string,
+    }
+
+    record text-spec {
+        content: string,
+        /// Takes part in mouse selection / ⌘C even inside a node that's
+        /// pressed or dragged (`click`, `right-click`, `drag`…). Text
+        /// anywhere else does either way.
+        selectable: bool,
+    }
+
+    record input-spec {
+        /// Plugin-wide identity of the input (keep it stable across renders).
+        id: string,
+        placeholder: string,
+        /// Keystrokes delivered as `input-key` events instead of editing,
+        /// e.g. ["up", "down", "enter", "tab", "escape"] while a popup is open.
+        intercept: list<string>,
+        /// Grow up to this many lines, then scroll.
+        max-lines: u32,
+    }
+
+    /// A range of an input's text drawn as a chip (see `host.set-input-spans`).
+    record input-span {
+        /// Byte range in the input's text.
+        start: u32,
+        end: u32,
+        /// Sent back to you as `ui-event::action` when the chip is clicked.
+        /// Empty: the chip isn't clickable.
+        action: string,
+    }
+
+    /// A range of an input's text drawn as a chip (see `host.set-input-chips`):
+    /// an `input-span` that can show a label instead of its text.
+    record input-chip {
+        /// Byte range in the input's text.
+        start: u32,
+        end: u32,
+        /// Sent back to you as `ui-event::action` when the chip is clicked.
+        /// Empty: the chip isn't clickable.
+        action: string,
+        /// Drawn in place of the chip's text, on one line and kept together
+        /// when the text wraps (unless it's wider than the input). Empty:
+        /// draw the text. The text stays what's
+        /// edited, copied and read back; the label is only what's shown.
+        label: string,
+    }
+
+    /// Things your plugin offers to `@`-mention in the composer, all of one
+    /// kind (see `host.set-mentionables`). The composer writes a mention as
+    /// `@<kind>:<token>` (e.g. `@task:T-k3f9`), draws it as a chip and sends
+    /// each mentioned item's `context` to Claude with the message.
+    record mention-source {
+        /// The plugin offering them, by id. `set-mentionables` ignores it
+        /// (it's you).
+        plugin: string,
+        /// What their mentions start with after `@`: lowercase letters,
+        /// digits and dashes, e.g. "task". Not "thread" (the composer's own).
+        kind: string,
+        /// What they're called in the popup, e.g. "Tasks".
+        name: string,
+        /// Icon for their rows in the popup, e.g. "check".
+        icon: string,
+        /// Offered only in threads working in one of these folders or below
+        /// (e.g. a repository's checkouts). Empty: everywhere.
+        folders: list<string>,
+        /// Your `call` method that a click on one's chip runs, with its token
+        /// as the only argument (as `host.call-plugin` would). Empty: the
+        /// chips aren't clickable. No colons or whitespace.
+        open-method: string,
+        items: list<mentionable>,
+    }
+
+    /// One thing to mention (see `mention-source`).
+    record mentionable {
+        /// Written after `@<kind>:`, e.g. "T-k3f9". No whitespace, and not
+        /// ending in punctuation (`.`, `,`, `)`…), where a mention stops.
+        token: string,
+        /// Its row in the popup, e.g. the task's title. What's typed after
+        /// `@` is matched against it and the token.
+        title: string,
+        /// Dim text beside the title, e.g. "To do · high".
+        detail: string,
+        /// Drawn in place of the mention's text on its chip. Empty: the text.
+        label: string,
+        /// Icon on its chip in sent messages and on its row in the popup,
+        /// e.g. one for the task's status. Empty: the source's `icon`.
+        icon: string,
+        /// Sent to Claude after a message that mentions it, e.g. the task's
+        /// description. Empty: nothing. `host.mentionables` leaves it out;
+        /// read it with `host.mention-context`.
+        context: string,
+    }
+
+    record list-spec {
+        /// Identity of the list within the view.
+        id: string,
+        /// One key per row. Rows are rendered lazily with `render-item` and
+        /// cached BY KEY: when a row's content changes, give it a new key
+        /// (the host's item keys already include a revision).
+        items: list<string>,
+        /// Stick to the bottom while new rows arrive (chat transcripts).
+        follow-tail: bool,
+    }
+
+    record slot-spec {
+        /// What to show. `panel:<plugin-id>/<panel>` mounts that panel; any
+        /// other kind mounts the panel that declared it shows that kind,
+        /// which reads it from `view-info.reference`. Empty: nothing.
+        show: reference,
+        /// Names this slot within your view (keep it stable, e.g. "pane-3").
+        /// Reported as `view-entry.slot`, so you can tell which of your slots
+        /// a view is in.
+        id: string,
+        /// Passed to the panel as `view-info.props`.
+        props: string,
+    }
+
+    enum overlay-anchor { below-left, below-right, above-left, above-right }
+
+    enum axis { horizontal, vertical }
+
+    record split-spec {
+        /// Identity of the split within the view (keep it stable).
+        id: string,
+        /// `horizontal`: children side by side; `vertical`: stacked.
+        axis: axis,
+        /// One share per child (normalized by the host; missing = equal).
+        sizes: list<f32>,
+        /// No child is dragged smaller than this (px).
+        min-size: f32,
+    }
+
+    /// Where on a `drop` target something was dropped.
+    enum drop-edge { center, left, right, top, bottom }
+
+    record drop-info {
+        /// The target's `drop` action.
+        action: string,
+        /// The dragged node's `drag` action.
+        payload: string,
+        edge: drop-edge,
+    }
+
+    /// One of your drags under way, as `watch-drags` follows it.
+    record drag-state {
+        /// The dragged node's `drag` action.
+        payload: string,
+        /// The `drop` target of yours it would land on now (its action) and
+        /// where on it. None while it's over none of yours.
+        over: option<tuple<string, drop-edge>>,
+    }
+
+    /// A reference dragged over one of your `drop-reference` targets that
+    /// `watch-reference-drops` names, as `hovered-reference` says.
+    record reference-hover {
+        /// The dragged node's `drag-reference` action: the reference.
+        reference: string,
+        /// The target's `drop-reference` action.
+        over: string,
+        edge: drop-edge,
+    }
+
+    /// One of your drags drawn as a small window under the pointer
+    /// (`drag-cards`), rather than its tooltip.
+    record drag-card {
+        /// The `drag` action it's for, all of it.
+        payload: string,
+        /// Its title bar: an icon (a built-in name) and a title.
+        icon: option<string>,
+        title: string,
+        /// The size of what it stands for, in px: the card is that shape,
+        /// scaled down.
+        width: f32,
+        height: f32,
+    }
+
+    record terminal-spec {
+        /// The id of one of your processes spawned with a `pty`. The host
+        /// emulates the terminal (VT parsing, grid, scrollback, selection),
+        /// sends keystrokes and paste to the process, and resizes the PTY to
+        /// fit the node. Its screen survives hot reloads.
+        process: string,
+        /// Font size in px (default: the app's mono size).
+        font-size: option<f32>,
+    }
+
+    record file-view-spec {
+        /// A handle from `file-open`. The host reads and draws only the lines
+        /// on screen, so files of any size scroll smoothly; it handles the
+        /// wheel, the scrollbar and the arrow/page keys itself. Scroll it from
+        /// your code with `file-view-scroll`.
+        file: u32,
+        /// Show line numbers in a gutter.
+        line-numbers: bool,
+        /// Font size in px (default: the app's mono size).
+        font-size: option<f32>,
+    }
+
+    variant node-kind {
+        /// A box. Use styles for layout.
+        container,
+        text(text-spec),
+        /// GitHub-flavored markdown, rendered natively (selectable, code blocks
+        /// with copy buttons, links). A link's title (`[a](url "Title")`)
+        /// shows when it's hovered. `![alt](icon:<name>)` draws a built-in
+        /// icon in the line, in the text's color (unknown names: the alt
+        /// text), so a link can read `[![](icon:check) Done](url)`. Clicks on
+        /// links open them; a `link` handler gets the ones the app doesn't.
+        markdown(string),
+        /// A built-in icon by name (see the docs for the list).
+        icon(string),
+        /// An image file on disk, or `vector:<name>`: a scene you set with
+        /// `set-vector-scene`, drawn as vectors to fill the node.
+        image(string),
+        /// The pulsing activity dot.
+        spinner,
+        /// The native multi-line editor.
+        text-input(input-spec),
+        /// A virtualized, lazily rendered list of rows.
+        %list(list-spec),
+        /// Mount another panel here.
+        slot(slot-spec),
+        /// Children float above everything, anchored to this node.
+        overlay(overlay-anchor),
+        /// A live terminal on one of your PTY processes (needs the `process` capability).
+        terminal(terminal-spec),
+        /// A read-only view of a text file of any size (needs "read-files").
+        file-view(file-view-spec),
+        /// Children laid out along an axis with draggable dividers between
+        /// them. The host resizes live while dragging and sends
+        /// `ui-event::split-resized` on release: store the sizes and render
+        /// them back (it's a controlled component).
+        split(split-spec),
+    }
+
+    // ---- Vector scenes (`set-vector-scene`) ----------------------------------
+
+    /// How a shape is painted. Stroke widths are in px, whatever the scale.
+    record vector-paint {
+        fill: option<color>,
+        stroke: option<color>,
+        stroke-width: f32,
+        /// Dash and gap lengths in px; none for a solid stroke.
+        dash: option<tuple<f32, f32>>,
+    }
+
+    variant vector-segment {
+        line-to(tuple<f32, f32>),
+        /// Two control points, then the end point.
+        cubic-to(tuple<tuple<f32, f32>, tuple<f32, f32>, tuple<f32, f32>>),
+    }
+
+    record vector-path {
+        start: tuple<f32, f32>,
+        segments: list<vector-segment>,
+        /// Join the end back to the start (and fill the inside).
+        closed: bool,
+        /// Draw an arrowhead at the end, along the last segment.
+        arrow: bool,
+        paint: vector-paint,
+    }
+
+    record vector-rect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        /// Corner radius in px.
+        radius: f32,
+        paint: vector-paint,
+    }
+
+    record vector-circle {
+        /// The centre, in scene units.
+        x: f32,
+        y: f32,
+        /// In px, so dots stay round when the scene is stretched.
+        radius: f32,
+        paint: vector-paint,
+    }
+
+    enum vector-align { start, center, end }
+
+    /// Text in a scene, drawn in the app's font (or its mono one). Lines
+    /// break at `\n` only. `x` is where the lines start, centre or end
+    /// (`align`); `y` is the middle of the block of lines. Lines are
+    /// `1.25 × size` apart, as `measure-text` measures them. Text draws over
+    /// the scene's other shapes, in its order among the texts.
+    record vector-text {
+        x: f32,
+        y: f32,
+        content: string,
+        /// The font size: px in a `stretch` scene, scene units in `contain`.
+        size: f32,
+        color: color,
+        weight: weight,
+        mono: bool,
+        align: vector-align,
+    }
+
+    /// A place in a scene that does something when clicked. It draws nothing
+    /// until the pointer is over it: then a highlight (an accent outline,
+    /// `radius` round), a pointing-hand cursor and its tooltip.
+    record vector-hotspot {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        /// Corner radius of the highlight, in the scene's units for size.
+        radius: f32,
+        /// What a click does: an app reference (`thread:<id>`, `file:/…`) or
+        /// a web address (`http:`, `https:`) opens; anything else comes back
+        /// to you as `ui-event::action` with this string.
+        action: string,
+        /// Shown while hovered, `\n` breaking its lines. Empty: none.
+        tooltip: string,
+    }
+
+    variant vector-shape {
+        path(vector-path),
+        rect(vector-rect),
+        circle(vector-circle),
+        text(vector-text),
+        /// Drawn on top of everything else, whatever its place in the list.
+        hotspot(vector-hotspot),
+    }
+
+    /// How a scene meets the box that shows it.
+    enum vector-fit {
+        /// Stretched to fill it, x and y independently: a timeline's points
+        /// can be (seconds, dollars). Stroke widths, dashes, radii and text
+        /// sizes are px, so lines stay thin and dots round.
+        stretch,
+        /// Scaled evenly to fit inside it, centred, like a picture: a diagram.
+        /// Everything is in scene units and scales together, text and
+        /// strokes included; one unit is a px at actual size.
+        contain,
+    }
+
+    /// Shapes in a `width` x `height` coordinate space (y down), drawn to
+    /// the node that shows it as `fit` says. Later shapes draw over earlier
+    /// ones.
+    record vector-scene {
+        width: f32,
+        height: f32,
+        shapes: list<vector-shape>,
+        fit: vector-fit,
+    }
+
+    /// Text to measure (`measure-text`), as a `vector-text` would draw it.
+    record text-measure {
+        content: string,
+        size: f32,
+        weight: weight,
+        mono: bool,
+    }
+
+    /// What `vector-zoom` does to the scenes shown with `pan-zoom`.
+    enum vector-zoom-op { zoom-in, zoom-out, fit, pan-left, pan-right, pan-up, pan-down }
+
+    record node {
+        kind: node-kind,
+        /// Stable identity: needed for hover styles, scrolling and animations.
+        id: option<string>,
+        style: list<style>,
+        /// Styles applied while hovered.
+        hover: list<style>,
+        children: list<u32>,
+        on: list<handler>,
+        tooltip: option<string>,
+    }
+
+    // ---- Views & events ------------------------------------------------------
+
+    record view-info {
+        /// Unique per mounted view (a panel mounted twice gets two ids).
+        id: u64,
+        /// The panel or layout name, unqualified.
+        surface: string,
+        /// From the slot that mounted it.
+        props: string,
+        /// What the slot asked to show: for a panel that shows a kind of
+        /// reference (`manifest.viewers`), the thing to show. Otherwise
+        /// `panel:<plugin-id>/<surface>`, or empty for layouts and modals.
+        reference: reference,
+        /// The view's size in px, as last laid out: the box its slot gives it.
+        /// 0 until the first layout. When it changes (by a whole px) the view
+        /// renders again, so `render` can adapt to the space it has (a
+        /// toolbar that collapses in a narrow pane). A view only learns its
+        /// size after a frame laid out at it, so the first frame at a new size
+        /// shows the old render.
+        width: f32,
+        height: f32,
+    }
+
+    /// Where `open` should put something. The layout decides what that means.
+    enum placement {
+        /// Show it where it's already shown, else in the pane last used.
+        auto,
+        /// In the pane last used, even if it's shown elsewhere.
+        replace,
+        /// In a new pane beside the one last used.
+        beside,
+    }
+
+    record open-request {
+        reference: reference,
+        placement: placement,
+        /// The plugin that asked.
+        %from: string,
+    }
+
+    // ---- Notifications --------------------------------------------------------
+
+    /// How much a notification matters. Toasts for `info` and `success` fade
+    /// after a few seconds; `warning` and `error` ones stay until handled.
+    enum notification-level { info, success, warning, error }
+
+    /// A button on a notification. Pressing it sends its source
+    /// `ui-event::notification-activated` with `id`.
+    record notification-action {
+        id: string,
+        label: string,
+    }
+
+    /// What `host.notify` sends.
+    record notification-spec {
+        /// Replaces your earlier notification with the same key, and
+        /// `withdraw-notification(key)` takes it away (say, "needs input" for
+        /// a thread once it's answered). Empty: always a new one.
+        key: string,
+        /// What sort it is, e.g. "thread.needs-input", "build.failed", so the
+        /// user can mute one sort on its own.
+        kind: string,
+        level: notification-level,
+        title: string,
+        body: option<string>,
+        /// What a click on it opens (`thread:<id>`, `panel:…`, a web page).
+        open: option<reference>,
+        actions: list<notification-action>,
+        /// Stays until handled or dismissed, even at `info` or `success`.
+        sticky: bool,
+    }
+
+    /// A notification as the host keeps it (`host.notifications`).
+    record notification {
+        id: u64,
+        /// The plugin that sent it, or "hal" for `hal notify`.
+        source: string,
+        /// Its name as the user knows it (the plugin's name).
+        source-name: string,
+        key: string,
+        kind: string,
+        level: notification-level,
+        title: string,
+        body: option<string>,
+        open: option<reference>,
+        actions: list<notification-action>,
+        sticky: bool,
+        /// When it was sent (unix milliseconds).
+        at: u64,
+        /// Sent while what it's about (`open`) was on screen in the focused
+        /// window: the user has seen it, so it shows no toast.
+        quiet: bool,
+    }
+
+    /// See `ui-event::notification-activated`.
+    record notification-activation {
+        id: u64,
+        key: string,
+        /// The action's id, or none for a click on the notification itself.
+        action: option<string>,
+    }
+
+    /// A view on screen (see `host.views`).
+    record view-entry {
+        id: u64,
+        /// The plugin rendering it, and which of its panels or layouts.
+        plugin: string,
+        surface: string,
+        reference: reference,
+        props: string,
+        /// The view whose slot mounted it; none for the layout and the modal.
+        parent: option<u64>,
+        /// That slot's `id`: "layout" and "modal" for the top-level views.
+        slot: string,
+    }
+
+    /// What the workspace on screen is about, as the layout says it
+    /// (`set-workspace-context`): what a panel that opens on a folder (git
+    /// history, files, an issue tracker) should open on.
+    record workspace-context {
+        /// The project folder the workspace is tagged with.
+        project: option<string>,
+        /// The thread shown in the workspace's pane focused most recently of
+        /// those showing one; none if no pane there shows a thread.
+        thread: option<string>,
+    }
+
+    /// Something a pane can show, listed in the catalog (`publish-catalog`).
+    record catalog-entry {
+        reference: reference,
+        title: string,
+        /// A built-in icon name.
+        icon: option<string>,
+        /// A second line: a folder, a status…
+        detail: option<string>,
+        /// Something is running there now (a turn, a process), so closing a
+        /// pane that shows it is worth a confirmation.
+        busy: bool,
+        /// What's going on there right now, shown beside it wherever it's
+        /// listed (⌘K, a new pane's picker…). The host's threads say
+        /// "Working" and "Waiting for you"; publish your own for yours.
+        status: option<entry-status>,
+        /// More words to find it by in ⌘K and a new pane's picker, beside
+        /// its title and detail: what people call it ("github", "pr").
+        /// Not shown.
+        keywords: list<string>,
+    }
+
+    /// How a catalog entry's status looks.
+    enum status-kind {
+        /// Busy: a spinner.
+        working,
+        /// Waiting for the user: an amber dot.
+        attention,
+        /// Finished, or something new to look at: a green dot.
+        done,
+        /// Failed: a red dot.
+        failed,
+        /// Anything else worth a word: a faint dot.
+        info,
+    }
+
+    record entry-status {
+        kind: status-kind,
+        /// A few words ("Working", "Waiting for you", "Exited 1"): shown
+        /// beside the mark where there's room, else as its tooltip.
+        label: string,
+    }
+
+    record catalog-item {
+        /// The plugin that published it ("hal" for the host's own: threads and panels).
+        plugin: string,
+        entry: catalog-entry,
+    }
+
+    record input-state {
+        id: string,
+        text: string,
+        /// Byte offset of the cursor.
+        cursor: u32,
+    }
+
+    record attachment {
+        path: string,
+        media-type: string,
+        name: string,
+    }
+
+    variant ui-event {
+        /// A handler fired (click, click-outside, right-click, hover,
+        /// cmd-click, or a `link` on a markdown node, with the link's URL
+        /// after the action).
+        action(string),
+        /// `drop-files` handler: (action, paths).
+        files-dropped(tuple<string, list<string>>),
+        input-changed(input-state),
+        /// Enter pressed (shift-enter inserts a newline).
+        input-submit(input-state),
+        /// An intercepted keystroke: (input, keystroke).
+        input-key(tuple<input-state, string>),
+        /// Images pasted into an input, already imported: (input id, images).
+        input-attachments(tuple<string, list<attachment>>),
+        /// Non-image files pasted into an input (copied in Finder): (input id, paths).
+        input-paths(tuple<string, list<string>>),
+        /// An input gained or lost focus: (input id, focused).
+        input-focus(tuple<string, bool>),
+        /// The user picked files after `pick-files`, or a folder after
+        /// `pick-folder`: (token, paths). Empty if cancelled.
+        files-picked(tuple<string, list<string>>),
+        /// One of your contributed commands ran (keybinding or palette).
+        command(string),
+        /// A `set-timer` fired.
+        timer(string),
+        /// One of your `drag` nodes was dropped on one of your `drop` nodes.
+        dropped(drop-info),
+        /// The user finished dragging a split's divider: (split id, sizes).
+        split-resized(tuple<string, list<f32>>),
+        /// Layouts: someone called `open`. Show the reference somewhere
+        /// (`view` is the layout's view).
+        open-requested(open-request),
+        /// Layouts: someone called `close`. Stop showing the reference.
+        close-requested(reference),
+        /// A `drag-reference` landed on one of your `drop-reference` targets;
+        /// `payload` is the reference.
+        reference-dropped(drop-info),
+        /// While you capture keys (`capture-keys`): a keystroke, e.g.
+        /// "cmd-shift-k". It did nothing else.
+        key-captured(string),
+        /// The user clicked one of your notifications or one of its actions
+        /// (`host.activate-notification`). It's gone from the list by now,
+        /// and its `open` reference, if any, has been opened (for a click on
+        /// the notification itself).
+        notification-activated(notification-activation),
+    }
+
+    variant host-event {
+        active-thread-changed(option<string>),
+        turn-started(string),
+        turn-finished(string),
+        thread-created(string),
+        thread-deleted(string),
+        /// The set of loaded plugins (and so panels/commands) changed.
+        plugins-changed,
+        /// One of YOUR processes produced output: (id, new end offset). Pull
+        /// the bytes with `process-read`. Coalesced: at most about one per frame.
+        process-output(tuple<string, u64>),
+        /// One of your processes exited: (id, exit code; none if killed by a signal).
+        process-exited(tuple<string, option<s32>>),
+        /// A PTY process set its window title (OSC 0/2): (id, title).
+        process-title(tuple<string, string>),
+        /// What's on screen changed: views were mounted or unmounted, or
+        /// what one shows changed. Read it with `views`.
+        views-changed,
+        /// The user moved focus to another view (or none): `focused-view`.
+        focus-changed(option<u64>),
+        /// A plugin published a new catalog, or threads or panels changed.
+        catalog-changed,
+        /// Something you `watch` changed: a file written, created or
+        /// removed, or anything inside a watched folder. Carries the watched
+        /// path. From the OS's file events: a burst of changes arrives as
+        /// one, about 150 ms after it settles (at most a second apart while
+        /// changes keep coming).
+        path-changed(string),
+        /// The user changed a keybinding: re-read your keys (`keys-for`).
+        keybindings-changed,
+        /// A thread's permission prompt or question appeared, or was
+        /// answered (or withdrawn: the turn was interrupted or ended).
+        thread-input(thread-input-event),
+        /// A thread started or finished working, started or stopped
+        /// waiting on input (`needs-input`), or its finished turn was marked
+        /// unseen or seen (`thread-finished-unseen`).
+        thread-status-changed(thread-status-event),
+        /// Items were added to a thread or changed (a message streaming in,
+        /// a tool finishing): (thread, how many items it has now). Compare
+        /// `thread-items` revisions to see which. Coalesced: at most about
+        /// one per thread per frame.
+        thread-items-changed(tuple<string, u64>),
+        /// A notification was sent, replaced, withdrawn or dismissed: read
+        /// them with `notifications`.
+        notifications-changed,
+        /// A plugin offered different things to `@`-mention
+        /// (`set-mentionables`): re-read them with `mentionables` if you
+        /// draw them (chips for the mentions in sent messages, say).
+        mentionables-changed,
+        /// A project folder the host indexes (one passed to `search-files`)
+        /// changed: files in it were created, removed, renamed or written,
+        /// its repository's state moved (a commit, a checkout, staging, a
+        /// branch moving, a worktree added or removed), or its first index
+        /// is ready. Carries the folder, as passed to `search-files`, whose
+        /// results are up to date by now. What git ignores doesn't count.
+        /// A burst of changes arrives as one, about 150 ms after it settles.
+        files-changed(string),
+        /// The repository state of a project folder the host indexes (one
+        /// passed to `search-files`) moved: a commit, a checkout, staging, a
+        /// branch moving, a worktree added or removed; or events were lost,
+        /// so it may have. Carries the folder, as passed to `search-files`.
+        /// Comes right after the `files-changed` that says the same: listen
+        /// to this one to skip plain file edits. A folder the host can't
+        /// watch (the home folder, `/`) never says it.
+        git-changed(string),
+        /// A file you opened with `file-open` changed: it grew and the new
+        /// lines are indexed, it was read again from the start (replaced or
+        /// truncated), or indexing finished or failed. Carries the handle;
+        /// `file` says what it is now. From the OS's file events, so redraw
+        /// on this rather than polling `file`.
+        file-changed(u32),
+        /// One of your workers said something (`worker-emit`): (worker,
+        /// message). Only you hear it, a frame's worth at a time (the rest
+        /// come next frame). See `host.worker-post`.
+        worker-message(tuple<string, string>),
+        /// One of your workers failed: (worker, what went wrong). It
+        /// couldn't start, it crashed, it took too long, or it called
+        /// something workers can't. Its state is gone: the next message
+        /// (one queued already, or your next `worker-post`) starts it
+        /// again, from scratch.
+        worker-error(tuple<string, string>),
+    }
+
+    /// See `host-event::thread-input`.
+    record thread-input-event {
+        thread: string,
+        /// The tool call asking (read it with `thread-item`).
+        tool-id: string,
+        item: u64,
+        /// An AskUserQuestion (answer with `answer-question`) rather than a
+        /// permission prompt (`answer-permission`).
+        question: bool,
+        /// True when it appeared, false once it's settled.
+        pending: bool,
+    }
+
+    /// See `host-event::thread-status-changed`.
+    record thread-status-event {
+        thread: string,
+        status: thread-status,
+        needs-input: bool,
+    }
+
+    // ---- Manifest ------------------------------------------------------------
+
+    /// How a panel that opens as a window is shown, over the dimmed app.
+    /// The host draws the frame; your panel draws what's inside it.
+    enum window-size {
+        /// Narrow and near the top, as tall as your content (cap it
+        /// yourself), in a plain card (⌘K).
+        compact,
+        /// A large dialog with a title bar and a close button (Settings).
+        /// Your panel fills it.
+        dialog,
+    }
+
+    record surface-info {
+        name: string,
+        title: string,
+        description: string,
+        /// Set for a panel that opens as a window rather than in a pane:
+        /// `open(panel:…)` shows it over everything, and the catalog (so
+        /// pane pickers) leaves it out. Only for panels, not layouts.
+        window: option<window-size>,
+    }
+
+    /// A kind of reference a plugin can show, and the panel that shows it.
+    record viewer-info {
+        /// The part of the reference before `:`, e.g. "thread".
+        kind: string,
+        /// One of your panels. It's mounted with `view-info.reference` set.
+        panel: string,
+    }
+
+    record command-info {
+        name: string,
+        title: string,
+        /// Default keybinding, e.g. "cmd-k", "escape", "cmd-shift-p", or a
+        /// chord, "cmd-k cmd-s". The user can change it in Settings.
+        keys: option<string>,
+        /// More words to find it by in ⌘K, beside its title: what people
+        /// call it ("github", "pr"). Not shown.
+        keywords: list<string>,
+    }
+
+    /// A web page address your plugin shows itself, in place of the app's
+    /// browser: a click on a link that matches `pattern` (in a message, a
+    /// file, anywhere the app opens web links) opens `<kind>:<the link>`,
+    /// for your viewer of `kind`. ⌘- and ⌥-clicks still go to the default
+    /// browser. `pattern` is a URL where `*` stands for one path segment;
+    /// the link may go on past it with `/`, `?` or `#`:
+    /// `https://github.com/*/*/pull/*` matches
+    /// `https://github.com/o/r/pull/7/files`. The pattern must name the
+    /// scheme (`http` or `https`) and the host itself, and have a path;
+    /// others are ignored. When two plugins claim a link, a plugin of the
+    /// user's wins over a built-in (and a project's), else the first loaded.
+    /// Only a click with ⌘ or ⌥ gets past a claim (to the default browser);
+    /// `hal open` and notifications follow it too.
+    record link-info {
+        pattern: string,
+        /// One of your `viewers` kinds.
+        kind: string,
+    }
+
+    /// A key your plugin handles itself rather than a command, e.g. the
+    /// composer's "send". The user can rebind it in Settings; ask what it's
+    /// bound to now with `keys-for(name)` and intercept those keystrokes in
+    /// your inputs. Single keystrokes only (no chords).
+    record key-info {
+        name: string,
+        title: string,
+        /// What it's bound to by default, e.g. ["shift-enter", "alt-enter"].
+        defaults: list<string>,
+    }
+
+    /// One setting in a Settings section, so Settings' search finds it.
+    record settings-item {
+        /// Yours to choose. When search opens your section at this setting,
+        /// your panel is mounted with the prop `{"setting": "<id>"}`:
+        /// highlight it.
+        id: string,
+        title: string,
+        /// More words to match, e.g. "dark light colors".
+        keywords: string,
+    }
+
+    /// A section your plugin adds to Settings: one of your panels, mounted
+    /// beside the section list when it's picked.
+    record settings-info {
+        /// One of your panels.
+        panel: string,
+        title: string,
+        /// An icon for the section list, e.g. "palette".
+        icon: string,
+        /// The settings in it, for search.
+        items: list<settings-item>,
+    }
+
+    /// Probes are host-defined, so checking prerequisites grants no plugin process access.
+    variant requirement-probe {
+        executable(string),
+        github-login,
+    }
+
+    record requirement {
+        probe: requirement-probe,
+        title: string,
+        instructions: string,
+    }
+
+    record manifest {
+        requirements: list<requirement>,
+        /// Reverse-DNS-ish unique id, e.g. "hal.sidebar". Panels are referred to
+        /// as "<id>/<panel>".
+        id: string,
+        name: string,
+        version: string,
+        description: string,
+        panels: list<surface-info>,
+        layouts: list<surface-info>,
+        commands: list<command-info>,
+        /// Theme token overrides: (token, 0xRRGGBBAA). Later plugins win.
+        theme: list<tuple<string, u32>>,
+        /// Powers beyond the sandbox, which the user approves once per plugin.
+        /// Known: "process" (spawn processes and terminals, as the user),
+        /// "read-files", "write-files", "web" (open web pages: `webview-open`),
+        /// "local-network" (HTTP to servers on this Mac and the local
+        /// network: `http-request`), and "threads" (drive Claude threads:
+        /// `send`, `queue-message`, `send-queued`, `start-thread`, `answer-permission`,
+        /// `answer-question`, and `set-mode` to anything but `ask`/`plan`).
+        /// Two more say what the plugin is, and need no approval:
+        /// "agent-provider" (it runs threads on an agent CLI: `agent-provide`,
+        /// `agent-emit`) and "importer" (it brings threads in from another
+        /// app: `import-offer`, `import-deliver`).
+        /// Built-ins (and your copies of them) don't need to be approved
+        /// for "threads", "web" or "local-network".
+        capabilities: list<string>,
+        /// The kinds of reference your panels show (`thread`, `file`, …).
+        viewers: list<viewer-info>,
+        /// Sections you add to Settings. Their panels aren't offered to panes.
+        settings: list<settings-info>,
+        /// Skills you teach Claude (see `skill-info`).
+        skills: list<skill-info>,
+        /// For a plugin loaded from a project (`<repo>/.halicarnassus/plugins/`):
+        /// work in every project, not only its own. Ignored for other plugins.
+        app-wide: bool,
+        /// Keys you handle yourself (see `key-info`).
+        keys: list<key-info>,
+        /// Fenced code blocks you draw in markdown (see `fence-info`).
+        fences: list<fence-info>,
+        /// Web links you show yourself (see `link-info`).
+        links: list<link-info>,
+    }
+
+    /// A kind of fenced code block your panel draws wherever markdown shows
+    /// one (messages, plans, files): ```` ```mermaid ````, say. In its place
+    /// the host mounts `panel` as tall as it draws itself, with the props
+    /// `{"lang": "<language>", "source": "<the block's text>"}`. A block
+    /// still being written (no closing fence yet) shows as code until it
+    /// closes, so you don't lay it out again for every word streamed in.
+    /// Languages match without case; `lang` is the block's own spelling.
+    /// When two plugins claim a language, a plugin of the user's wins over a
+    /// built-in, else the first loaded. While your plugin has crashed, or
+    /// `panel` isn't one of yours, blocks show as code.
+    record fence-info {
+        /// The info string's first word, lowercase, e.g. "mermaid".
+        language: string,
+        /// One of your panels.
+        panel: string,
+    }
+
+    /// A skill your plugin teaches Claude. It's written into the app's
+    /// session-only Claude Code plugin as `halicarnassus:<name>`, so only
+    /// `description` is in a session's context until a conversation needs
+    /// the rest. Use it to teach your `call` methods (`hal call <id> …`).
+    /// New sessions see it; running ones pick it up when they restart.
+    record skill-info {
+        /// Lowercase letters, digits and dashes.
+        name: string,
+        /// When to use it, in a line or two (Claude decides from this alone).
+        description: string,
+        /// Markdown.
+        body: string,
+    }
+
+    /// Who ran `hal call` (see the `call` export).
+    record caller {
+        /// The originating plugin for call-plugin. Absent for CLI and host calls.
+        plugin: option<string>,
+        /// The app's thread whose Claude ran it, if any.
+        thread: option<string>,
+        /// The folder it ran in.
+        cwd: string,
+    }
+
+    // ---- App data ------------------------------------------------------------
+
+    enum thread-status { idle, running }
+    enum permission-mode { auto, ask, accept-edits, plan, full-access }
+
+    record project {
+        path: string,
+        name: string,
+        /// In the user's order: new threads go first, and `move-thread`
+        /// reorders them.
+        threads: list<string>,
+        /// The image file to draw as its icon (for `image`): the one the
+        /// user picked (`set-project-icon`), else a logo found in the
+        /// repository. None: draw its initials (the SDK's `project_icon`).
+        icon: option<string>,
+        /// Whether `icon` is one the user picked, which `set-project-icon`
+        /// with none takes away.
+        icon-picked: bool,
+    }
+
+    record thread-summary {
+        id: string,
+        title: option<string>,
+        cwd: string,
+        status: thread-status,
+        /// Unix seconds.
+        updated-at: u64,
+        /// Waiting on the user (permission prompt or question).
+        needs-input: bool,
+        /// Editing a plugin's source (a Customize thread).
+        plugin-source: option<string>,
+        /// Who started it, if a thread or plugin did (`start-thread-with`), or
+        /// the thread it's a fork of.
+        parent: option<thread-parent>,
+    }
+
+    /// Who started a thread.
+    variant thread-parent {
+        /// Another thread (by id): the sidebar nests it under that one.
+        thread(string),
+        /// A plugin (by id), on its own behalf.
+        plugin(string),
+    }
+
+    /// Permission rules for one thread, in Claude Code's settings syntax
+    /// (`Bash(git push:*)`, `Edit(src/**)`, `WebFetch`), on top of the
+    /// user's own settings. `deny` holds in every mode, full access too.
+    record permission-rules {
+        allow: list<string>,
+        deny: list<string>,
+        /// Always ask, even where a mode or rule would allow it.
+        ask: list<string>,
+    }
+
+    /// How `start-thread-with` sets a thread up, before its first message.
+    /// A thread parent supplies omitted model and effort choices. With no
+    /// thread parent, the usual new-thread defaults apply. Mode uses its
+    /// new-thread default independently.
+    record thread-options {
+        /// A model alias or id (`models` lists them).
+        model: option<string>,
+        mode: option<permission-mode>,
+        effort: option<string>,
+        /// Otherwise it's named from its first message.
+        title: option<string>,
+        /// Appended to the system prompt of every session the thread runs
+        /// (kept with the thread, so a restart keeps them too).
+        instructions: option<string>,
+        rules: permission-rules,
+        /// The thread to nest it under, by id, e.g. the `caller.thread` of
+        /// a `call`. The new thread keeps that thread's `deny` and `ask`
+        /// rules on top of `rules`. None: your plugin is its parent.
+        parent: option<string>,
+    }
+
+    /// A thread put away with `archive-thread`: out of its project's list,
+    /// but kept on disk until `delete-thread`.
+    record archived-thread {
+        id: string,
+        title: option<string>,
+        /// The project's folder, where `unarchive-thread` puts it back.
+        project: string,
+        project-name: string,
+        /// The start of its first message.
+        preview: string,
+        /// Unix seconds.
+        updated-at: u64,
+        archived-at: u64,
+    }
+
+    record context-slice {
+        id: string,
+        name: string,
+        tokens: u64,
+        /// "used", "buffer" or "free".
+        kind: string,
+    }
+
+    record context-usage {
+        slices: list<context-slice>,
+        total-tokens: u64,
+        max-tokens: u64,
+        auto-compact-at: option<u64>,
+        /// What's inside the "messages" slice: tool calls, tool results, … (non-zero only).
+        message-parts: list<tuple<string, u64>>,
+    }
+
+    enum outgoing-state {
+        /// Sent while Claude was working; it reads it at its next step.
+        steering,
+        /// Held by the app; sent when the running turn ends.
+        queued,
+    }
+
+    /// A message on its way: not in the transcript until Claude reads it.
+    record outgoing {
+        id: u64,
+        text: string,
+        /// How many attachments go with it.
+        attachments: u32,
+        state: outgoing-state,
+    }
+
+    /// How `send-with` sends a message.
+    record send-options {
+        /// Send on your own behalf, even as a built-in (built-ins otherwise
+        /// send for the user): the transcript names you (`item-sender`) and
+        /// Claude reads a line naming you above the message. A built-in's
+        /// lone slash command (`/compact`) goes without that line, which
+        /// would stop the CLI from running it. Needs "threads", as `send` does.
+        as-plugin: bool,
+        /// Housekeeping rather than activity: the thread keeps its place in
+        /// the sidebar.
+        quiet: bool,
+        /// Kept with the message in the app's own transcript and never sent
+        /// to Claude: (key, value) pairs that whoever draws the transcript
+        /// reads back with `item-meta`, to show the message its own way.
+        /// Keys starting `hal.` are the app's and are dropped here.
+        meta: list<tuple<string, string>>,
+    }
+
+    /// Who sent a message the user didn't type (`host.item-sender`).
+    record message-sender {
+        /// `thread:<id>`: another thread's Claude (`hal thread send`, `hal
+        /// thread new`, `SendMessage`). `plugin:<id>`: a plugin, on its own
+        /// behalf. `session:<name>`: a Claude session outside the app.
+        reference: string,
+        /// What to call it: the thread's title (as it is now, if the thread is
+        /// still around; empty if it has none), the plugin's name, or the
+        /// session's name.
+        name: string,
+    }
+
+    /// Work a thread's session runs beside the conversation: a background
+    /// shell command, a Monitor, a subagent, a workflow (see `thread-tasks`).
+    record background-task {
+        /// Claude Code's task id (what `stop-task` takes).
+        id: string,
+        /// Claude Code's task type: `local_bash` (a background command or a
+        /// Monitor), `local_agent` (a subagent), others for workflows and
+        /// remote work.
+        kind: string,
+        /// The tool that started it (`Bash`, `Monitor`, `Agent`, …), if known.
+        tool: option<string>,
+        /// That tool call's transcript item, if it's still there.
+        item: option<u64>,
+        description: string,
+        /// It runs in the background. False: the turn is waiting for it (a
+        /// subagent in the foreground).
+        background: bool,
+        /// `running`, `completed`, `failed` or `stopped` (also when its
+        /// session ended, taking it with it).
+        status: string,
+        /// Unix seconds.
+        started-at: u64,
+        ended-at: option<u64>,
+        /// The file its output goes to, once known.
+        output-file: option<string>,
+        /// Claude Code's line about how it ended, e.g. "… (exit code 0)".
+        summary: option<string>,
+        /// Subagents: tokens used and tools run so far, and the last tool.
+        tokens: option<u64>,
+        tool-uses: option<u64>,
+        last-tool: option<string>,
+    }
+
+    /// One of your panels mounted in another plugin's view, at a point that
+    /// plugin names (see `host.extend`).
+    record extension {
+        /// Where, e.g. `hal.conversation/drawer`: a section of the
+        /// conversation's drawer, mounted with the props `{"thread": "<id>"}`.
+        point: string,
+        /// One of your panels, unqualified.
+        panel: string,
+        title: string,
+        /// An icon name, e.g. "terminal".
+        icon: string,
+        /// Another of your panels, unqualified, for a short summary the point
+        /// shows apart (the drawer: in the conversation's header, while the
+        /// drawer is closed too). Empty: none. Render nothing when there's
+        /// nothing to say.
+        summary: string,
+        /// Lower comes first.
+        order: s32,
+    }
+
+    /// An extension at some point, from some plugin (see `host.extensions`).
+    record extension-ref {
+        plugin: string,
+        plugin-name: string,
+        /// Qualified: "<plugin-id>/<panel>".
+        panel: string,
+        title: string,
+        icon: string,
+        /// Qualified, or empty.
+        summary: string,
+        order: s32,
+    }
+
+    record thread-info {
+        id: string,
+        title: option<string>,
+        cwd: string,
+        status: thread-status,
+        /// Selected model alias (none = CLI default) and its display name.
+        model: option<string>,
+        model-label: string,
+        /// The concrete model id the CLI reported.
+        resolved-model: option<string>,
+        effort: option<string>,
+        /// Levels the selected model accepts (empty if unknown).
+        effort-levels: list<string>,
+        mode: permission-mode,
+        total-cost: f64,
+        /// Milliseconds since the running turn started.
+        turn-elapsed-ms: option<u64>,
+        context: option<context-usage>,
+        needs-input: bool,
+        plugin-source: option<string>,
+        /// The Claude Code session this thread resumes.
+        session-id: option<string>,
+        /// Messages steered or queued while a turn runs, oldest first.
+        outbox: list<outgoing>,
+        /// When Claude's prompt cache for this conversation expires (unix
+        /// seconds; it may be past), and its lifetime in seconds (300 or 3600).
+        /// None until a request has used the cache.
+        cache-expires-at: option<u64>,
+        cache-ttl: option<u32>,
+        /// Who started it (see `thread-summary.parent`).
+        parent: option<thread-parent>,
+        /// Its `thread-options.instructions` and `rules`.
+        instructions: option<string>,
+        rules: permission-rules,
+    }
+
+    /// Where a thread is working now (`thread-location`).
+    record work-location {
+        /// The folder its session is in: the thread's `cwd`, unless Claude
+        /// moved (`cd`, a worktree). Brought up to date after every tool call.
+        dir: string,
+        /// The top folder of the git checkout `dir` is in; none outside git.
+        checkout: option<string>,
+        /// The branch checked out there; none when HEAD is detached (see
+        /// `commit`) or outside git.
+        branch: option<string>,
+        /// The short commit id, when HEAD is detached.
+        commit: option<string>,
+        /// The checkout is a linked worktree (`git worktree add`), not the
+        /// repository's main checkout.
+        worktree: bool,
+    }
+
+    record item-key {
+        id: u64,
+        /// Changes whenever the item does.
+        rev: u64,
+    }
+
+    record tool-output {
+        content: string,
+        is-error: bool,
+    }
+
+    enum permission-state { none, pending, allowed, denied }
+    enum sub-status { running, done, failed }
+
+    record sub-tool {
+        id: string,
+        name: string,
+        summary: string,
+        status: sub-status,
+    }
+
+    variant sub-step {
+        text(string),
+        tool(sub-tool),
+    }
+
+    record tool-item {
+        id: string,
+        name: string,
+        /// The tool input as JSON.
+        input: string,
+        /// One-line description (paths relative to the thread's cwd).
+        summary: string,
+        output: option<tool-output>,
+        permission: permission-state,
+        /// The CLI's explanation for a pending permission request, if any.
+        permission-detail: option<string>,
+        /// Whether "always allow" means anything for this request (the CLI
+        /// suggested rules to remember).
+        can-always-allow: bool,
+        /// Agent/Task tools: what the subagent did.
+        subagent: list<sub-step>,
+        /// AskUserQuestion: the answers given, (question, answer).
+        answers: option<list<tuple<string, string>>>,
+        expanded: bool,
+    }
+
+    record turn-end {
+        is-error: bool,
+        subtype: string,
+        message: option<string>,
+        duration-ms: option<u64>,
+        cost: option<f64>,
+        output-tokens: option<u64>,
+    }
+
+    /// What one API request used (`token-usage`). Token counts are the
+    /// provider's own: `input` is the uncached part of the prompt.
+    record request-tokens {
+        /// The first transcript item of the reply, to jump to; none if it
+        /// made none (or it's a subagent's, whose replies aren't items).
+        item: option<u64>,
+        /// When the reply started arriving (unix milliseconds).
+        at-ms: u64,
+        model: string,
+        /// The Agent/Task tool call (its tool use id) whose subagent made
+        /// the request; none for the thread's own requests.
+        subagent: option<string>,
+        input: u64,
+        /// For a subagent's request, a lower bound: Claude Code reports
+        /// only what it had generated when the reply started. The turn's
+        /// `model-tokens` have the real total.
+        output: u64,
+        cache-read: u64,
+        /// Cache written with the 5-minute lifetime (1.25x input price).
+        cache-written-5m: u64,
+        /// Cache written with the 1-hour lifetime (2x input price).
+        cache-written-1h: u64,
+    }
+
+    /// One model's share of a turn, as the provider billed it, subagents
+    /// included.
+    record model-tokens {
+        model: string,
+        input: u64,
+        output: u64,
+        cache-read: u64,
+        cache-written-5m: u64,
+        cache-written-1h: u64,
+        /// Dollars; none when the provider doesn't say (local models).
+        cost: option<f64>,
+    }
+
+    /// A turn's use, per model. When all are known, their costs add up to
+    /// its `turn-end`'s `cost`, everything billed included (a `/compact`'s
+    /// summary too).
+    /// Older turns that were the first of a resumed session may show a
+    /// larger `turn-end` cost (the whole session's so far, as Claude Code
+    /// restores it): trust the models' costs.
+    record turn-tokens {
+        /// The turn's `turn-end` item.
+        item: u64,
+        /// When it ended (unix milliseconds).
+        at-ms: u64,
+        models: list<model-tokens>,
+    }
+
+    /// A thread's token use, oldest first. Only what the app recorded:
+    /// turns from before it did (2026-11-24) have neither.
+    record thread-token-usage {
+        requests: list<request-tokens>,
+        turns: list<turn-tokens>,
+    }
+
+    /// Per-turn attribution and timing metadata recorded going forward (`thread-turns`).
+    record turn-meta {
+        /// Stable turn id.
+        id: string,
+        /// The `user` item that initiated the turn, if any.
+        user-item: option<u64>,
+        /// The `turn-end` item that closed the turn, if any.
+        end-item: option<u64>,
+        /// Provider plugin id running this turn.
+        provider: option<string>,
+        /// Model selected when the turn started.
+        requested-model: option<string>,
+        /// Concrete model reported by the provider for this turn.
+        resolved-model: option<string>,
+        /// Effort selected when the turn started.
+        effort: option<string>,
+        /// Unix milliseconds when the message was submitted.
+        submitted-at-ms: option<u64>,
+        /// Unix milliseconds when the message was dispatched to the provider.
+        dispatched-at-ms: option<u64>,
+        /// Unix milliseconds when the first visible assistant output arrived.
+        first-response-at-ms: option<u64>,
+        /// Unix milliseconds when the turn ended.
+        ended-at-ms: option<u64>,
+        /// Turn outcome: "running", "completed", "interrupted", or "error".
+        status: string,
+        /// Whether the provider emitted a turn-level usage summary (even if empty).
+        turn-usage-reported: bool,
+    }
+
+    /// Additive companion to `thread-token-usage` carrying per-turn metadata and
+    /// stable turn-id links aligned with `token-usage`'s `requests` and `turns`.
+    record thread-turn-log {
+        turns: list<turn-meta>,
+        /// Stable turn id for each entry in `token-usage.requests` (same order).
+        request-turns: list<option<string>>,
+        /// Stable turn id for each entry in `token-usage.turns` (same order).
+        turn-summary-turns: list<option<string>>,
+        /// Highest transcript item id inherited from a parent thread when forked;
+        /// items at or below this id belong to the parent thread's usage, not this fork.
+        forked-from-item: option<u64>,
+    }
+
+    variant item {
+        user(tuple<string, list<attachment>>),
+        /// (text, still streaming)
+        assistant(tuple<string, bool>),
+        /// (text, still streaming, expanded)
+        thinking(tuple<string, bool, bool>),
+        tool(tool-item),
+        turn-end(turn-end),
+        /// (text, is error)
+        notice(tuple<string, bool>),
+    }
+
+    record model-info {
+        value: string,
+        display-name: string,
+        description: string,
+        effort-levels: list<string>,
+    }
+
+    /// A plugin with the `agent-provider` capability that has published its catalog.
+    record provider-info {
+        /// The plugin id that qualifies its models as `<id>:<model>`.
+        id: string,
+        name: string,
+        /// Its agent CLI is installed and ready.
+        available: bool,
+        /// Why it isn't, or anything else to tell the user; empty if nothing.
+        note: string,
+        /// The user hasn't turned it off. Off, it offers no models; threads
+        /// already on it keep working.
+        enabled: bool,
+        /// Whether its CLI (or server) is there, when known, even while it's
+        /// off. A provider plugin finds out when called with
+        /// `provider.detect`. None: not known.
+        installed: option<bool>,
+    }
+
+    record slash-command {
+        name: string,
+        description: string,
+        argument-hint: string,
+    }
+
+    enum plugin-state { loaded, building, failed, disabled }
+
+    record plugin-status {
+        requirements: list<requirement>,
+        checking-requirements: bool,
+        setup-error: option<string>,
+        id: string,
+        name: string,
+        description: string,
+        /// The manifest's `version`: the plugin crate's Cargo.toml version
+        /// unless the plugin sets one. Built-ins share the app's; `build`
+        /// tells their builds apart.
+        version: string,
+        state: plugin-state,
+        error: option<string>,
+        /// Has source the host can rebuild (Customize edits it in place).
+        has-source: bool,
+        source-dir: option<string>,
+        /// Shipped with the app (vs. installed or created by the user).
+        builtin: bool,
+        /// A built-in you have your own copy of (made by Customize); the copy
+        /// is what runs, and `source-dir` points at it.
+        customized: bool,
+        /// Your copy doesn't load (`error` says why), so the built-in is
+        /// running in its place until the copy is fixed.
+        paused: bool,
+        /// A newer version of this built-in that couldn't be merged into your
+        /// copy automatically.
+        update: option<plugin-update>,
+        /// Which build is running and where it came from. None until one
+        /// has loaded.
+        build: option<plugin-build>,
+    }
+
+    /// Which build of a plugin is running, and where it came from. See
+    /// `plugin-status.build`.
+    record plugin-build {
+        /// The `.wasm` that's running.
+        wasm: string,
+        /// This app built it from source (at launch or after a change).
+        /// False: it was already built when the app loaded it (by an earlier
+        /// run, another app or a terminal, or shipped prebuilt).
+        fresh: bool,
+        /// Its machine code came from the compiled cache rather than being
+        /// compiled when it loaded.
+        from-cache: bool,
+        /// When the `.wasm` was written (unix seconds).
+        built-at: option<u64>,
+        /// The newest file in the plugin's source folder and the SDK it
+        /// builds against (unix seconds). Later than `built-at`: the source
+        /// changed since, and those changes are unpublished (or their build
+        /// failed). See `plugin-sources`.
+        source-modified-at: option<u64>,
+        /// The git checkout the source is in, if it's in one. It describes
+        /// the source as it is now (refreshed every few seconds).
+        git: option<source-git>,
+        /// A built-in whose source isn't the main checkout on its default
+        /// branch (it's in a linked worktree, or on another branch): fixes
+        /// that land on main won't reach this app until it builds from there.
+        off-main: bool,
+    }
+
+    /// See `plugin-build.git`.
+    record source-git {
+        /// The checkout's top folder.
+        root: string,
+        /// The repository's main checkout, when `root` is a linked worktree
+        /// of it (`git worktree add`).
+        main-checkout: option<string>,
+        /// The branch checked out; none when HEAD is detached.
+        branch: option<string>,
+        /// `branch` is the repository's default branch (origin's HEAD, else
+        /// `main` or `master`).
+        default-branch: bool,
+        /// HEAD's commit, abbreviated.
+        commit: string,
+        /// Files with uncommitted changes (untracked ones included) in the
+        /// plugin's folder and the SDK it builds against. None when there's
+        /// no git to ask (the Mac's developer tools aren't installed).
+        uncommitted: option<u32>,
+    }
+
+    /// How a plugin's source stands against the build that's running. See
+    /// `plugin-sources`.
+    record plugin-source {
+        /// As in `plugin-status.id`.
+        id: string,
+        /// Its source changed since the running build was made, or it has
+        /// source and no build has loaded yet. Saving doesn't load anything:
+        /// `reload-plugin` (Load changes) or `hal build <id>` publishes it.
+        unpublished: bool,
+        /// Saving its source rebuilds and reloads it right away, as edits
+        /// did before publishing was explicit. Off unless the user turns it
+        /// on (`set-plugin-live-reload`).
+        live-reload: bool,
+    }
+
+    /// See `plugin-status.update`. Clean merges that build are applied
+    /// without asking; this is what's left.
+    record plugin-update {
+        /// Files where your changes and the new version's overlap.
+        conflicts: list<string>,
+        /// The merge was clean but doesn't build (e.g. an API it used changed).
+        build-error: option<string>,
+    }
+
+    enum toolchain-state { ready, missing, installing, failed }
+
+    /// The Rust toolchain plugins are built with.
+    record toolchain-info {
+        state: toolchain-state,
+        /// Halicarnassus's own private copy (vs. the user's Rust).
+        managed: bool,
+        version: string,
+        /// Why it's missing, install progress, or what failed.
+        detail: string,
+    }
+
+    /// The Claude Code config folder (`CLAUDE_CONFIG_DIR`) sessions run
+    /// against: its login, settings, skills and session transcripts.
+    /// What new threads start with (Settings → Composer). Unset: carried
+    /// over, i.e. the model and effort of the thread you're in and the mode
+    /// you picked last.
+    record thread-defaults {
+        /// A `model-info.value`.
+        model: option<string>,
+        effort: option<string>,
+        mode: option<permission-mode>,
+    }
+
+    record claude-config-info {
+        /// The folder in use.
+        current: string,
+        /// Chosen in settings; none means `default-dir`.
+        chosen: option<string>,
+        /// Used when nothing is chosen: the app's `$CLAUDE_CONFIG_DIR`, else ~/.claude.
+        default-dir: string,
+        /// Config folders found in the home folder (~/.claude, ~/.claude-work, …).
+        found: list<string>,
+    }
+
+    // ---- Glass -----------------------------------------------------------------
+
+    /// Frosted glass behind one of your nodes (`backdrop-blur`).
+    record backdrop-spec {
+        /// Corner radius, in px.
+        radius: f32,
+        /// A 1px rim around it, drawn above the blur.
+        rim: option<color>,
+        /// The id of a node inside it to leave sharp: the blur goes around it,
+        /// in strips (which can show seams; for text, prefer `title`/`hints`).
+        cutout: option<string>,
+        /// A small card drawn natively in the middle of the glass, so it
+        /// stays sharp above the blur: a title, then (keys, what they do) rows.
+        title: option<string>,
+        hints: list<tuple<string, string>>,
+    }
+
+    // ---- Capabilities ----------------------------------------------------------
+
+    /// Where one of your plugin's capabilities stands (`host.capability`).
+    enum capability-state {
+        /// Usable now.
+        allowed,
+        /// The user is being asked (a call that needs it just asked, or an
+        /// earlier one did) and hasn't answered. Every plugin gets
+        /// `plugins-changed` once they do: retry then.
+        waiting,
+        /// Nobody has asked the user yet: the next call that needs it does.
+        unasked,
+        /// The user said no. They can allow it with `hal grant <id> <capability>`.
+        declined,
+        /// Your manifest doesn't ask for it, or the app can't tell where your
+        /// plugin was loaded from (so it can't be granted).
+        unavailable,
+    }
+
+    // ---- Processes -------------------------------------------------------------
+
+    record spawn-options {
+        /// Program and arguments, e.g. ["git", "status"]. Empty = the user's login shell.
+        command: list<string>,
+        /// The folder to run it in. Empty: the user's home folder.
+        cwd: string,
+        /// Added to (and overriding) the app's environment.
+        env: list<tuple<string, string>>,
+        /// Some((rows, cols)): run on a pseudo-terminal (show it with a
+        /// `terminal` node, which resizes it). None: piped stdin/stdout/stderr,
+        /// with stderr merged into the output stream.
+        pty: option<tuple<u16, u16>>,
+    }
+
+    record process-info {
+        /// Your id for it (unique among your processes).
+        id: string,
+        command: list<string>,
+        cwd: string,
+        pty: bool,
+        running: bool,
+        /// Once exited: the code (none if killed by a signal).
+        exit-code: option<s32>,
+        /// Total bytes of output so far (the end offset for `process-read`).
+        output-len: u64,
+        /// Unix seconds.
+        started-at: u64,
+    }
+
+    record surface-ref {
+        /// Qualified: "<plugin-id>/<name>".
+        id: string,
+        title: string,
+        description: string,
+        is-layout: bool,
+        /// How it opens, if it's a window (see `surface-info.window`).
+        window: option<window-size>,
+    }
+
+    /// Something a shortcut can be bound to (Settings → Keybindings).
+    record keybinding {
+        /// "<plugin-id>/<name>": a command, or a key a plugin declared; or
+        /// "hal/<name>" for the app's own (quit, reload plugins, restart).
+        id: string,
+        title: string,
+        /// The plugin's name, or "Halicarnassus".
+        owner: string,
+        /// A plugin's own key (`key-info`): single keystrokes, no chords.
+        single: bool,
+        /// Its default keys, and what it's bound to now (the user's choice,
+        /// else the defaults). Each is a keystroke ("cmd-k") or a chord
+        /// ("cmd-k cmd-s"), written the way the host writes them.
+        defaults: list<string>,
+        keys: list<string>,
+    }
+
+    /// A section of Settings, from some plugin's manifest.
+    record settings-section {
+        /// Qualified panel: "<plugin-id>/<panel>".
+        panel: string,
+        title: string,
+        icon: string,
+        plugin-name: string,
+        items: list<settings-item>,
+    }
+
+    /// What the app costs right now (`resource-usage`), for a task manager.
+    /// Memory is in bytes of *physical footprint*, the figure Activity
+    /// Monitor shows as "Memory". Times are totals so far, in nanoseconds:
+    /// compare two samples to get a rate.
+    record usage-sample {
+        /// When the app and its processes were measured (ms since the epoch).
+        sampled-at: u64,
+        app: app-usage,
+        /// Every plugin running now.
+        plugins: list<plugin-usage>,
+        /// Every process under the app, parents before their children: each
+        /// thread's Claude session and what it runs, plugins' processes.
+        processes: list<process-usage>,
+    }
+
+    /// The app's own process. `graphics`, `heap` and the rest add up to
+    /// about `footprint`.
+    record app-usage {
+        pid: u32,
+        footprint: u64,
+        /// The most it has used since it started.
+        footprint-peak: u64,
+        /// CPU time it has used (all threads).
+        cpu-ns: u64,
+        /// Window buffers and GPU memory: textures, glyph atlases.
+        graphics: u64,
+        /// The heap: what's in use (`heap-in-use`) plus memory freed but
+        /// kept for reuse.
+        heap: u64,
+        heap-in-use: u64,
+    }
+
+    record plugin-usage {
+        id: string,
+        name: string,
+        /// Its WebAssembly memory, as big as it ever grew (it can't shrink).
+        /// An upper bound: pages it never touched cost nothing.
+        memory: u64,
+        /// Time spent in calls into it (rendering, events, host functions),
+        /// its workers' included.
+        busy-ns: u64,
+        /// How many calls into it.
+        calls: u64,
+    }
+
+    record process-usage {
+        pid: u32,
+        /// Its parent: the app's pid for the app's own children.
+        parent: u32,
+        /// Its executable's name.
+        name: string,
+        footprint: u64,
+        cpu-ns: u64,
+        /// The thread whose Claude session this is (on the session's own
+        /// process, not on what it runs).
+        thread: option<string>,
+        /// (plugin id, process id) when a plugin started it.
+        plugin-process: option<tuple<string, string>>,
+    }
+
+    record process-read-result {
+        data: list<u8>,
+        /// Offset of `data[0]`: larger than requested if older output was
+        /// dropped from the host's buffer (it keeps the last few MB).
+        start: u64,
+        /// Pass this as `offset` next time.
+        end: u64,
+    }
+
+    /// One entry of a folder (`read-folder`).
+    record folder-entry {
+        name: string,
+        /// A folder, or a link to one.
+        is-dir: bool,
+        /// Bytes (0 for folders).
+        size: u64,
+        /// Unix seconds; 0 if unknown.
+        modified: u64,
+        /// Git would ignore it: a .gitignore (this folder's or a parent's),
+        /// .git/info/exclude or the global excludes match it, or it's `.git`.
+        ignored: bool,
+    }
+
+    /// A file opened with `file-open`.
+    record file-info {
+        path: string,
+        /// Bytes so far. The host watches the file: when it grows, the new
+        /// lines are indexed (and a finished search carries on over them);
+        /// when it shrinks or the path names another file, it's read again
+        /// from the start. Either way you get `file-changed`.
+        size: u64,
+        /// Lines found so far (a last line without a line break counts once
+        /// indexing is done).
+        lines: u64,
+        /// Bytes scanned for line breaks so far.
+        indexed: u64,
+        /// Indexing has finished (or stopped at `error`).
+        done: bool,
+        /// There's a NUL byte in the first 8 KB: probably not text.
+        binary: bool,
+        /// Reading failed partway, e.g. the file shrank.
+        error: option<string>,
+    }
+
+    /// Where a `file-view` is and what's selected (`file-view-state`).
+    record file-view-info {
+        /// The first line on screen (0-based) and how many lines fit.
+        top: u64,
+        rows: u32,
+        /// The cursor line (0-based): clicked, moved with the keys, gone to
+        /// with `file-view-scroll`, or a match `file-find-next` went to.
+        cursor: option<u64>,
+        /// The selected lines, first and last (0-based, inclusive), when
+        /// more than the cursor's line is selected.
+        selection: option<tuple<u64, u64>>,
+    }
+
+    /// A search in an open file (`file-find`), as it stands.
+    record file-find-info {
+        query: string,
+        case-sensitive: bool,
+        /// Lines with a match found so far (a line counts once).
+        matches: u64,
+        /// Which of them the cursor is on (0-based), if it's on one.
+        current: option<u64>,
+        /// Bytes searched so far.
+        scanned: u64,
+        /// The whole file has been searched (or reading it failed).
+        done: bool,
+        /// It stopped at the most matching lines it keeps (1,000,000).
+        capped: bool,
+    }
+
+    record command-ref {
+        /// Qualified: "<plugin-id>/<name>".
+        id: string,
+        /// What it says now: its `command-state` title if its plugin set
+        /// one, else its manifest's.
+        title: string,
+        keys: option<string>,
+        plugin-name: string,
+        /// For a command that turns something on and off: whether it's on
+        /// now (`command-state.on`). None: it isn't one.
+        on: option<bool>,
+        /// Its manifest's `keywords`, for search.
+        keywords: list<string>,
+    }
+
+    /// What one of your commands says now, when that depends on state
+    /// (`set-command-state`).
+    record command-state {
+        /// Shown instead of its manifest title in ⌘K (an action that
+        /// changes with state: "Exit focus mode" while it's on). None: the
+        /// manifest's. Settings › Keybindings keeps the manifest's.
+        title: option<string>,
+        /// For a command that turns something on and off, or picks one of
+        /// a few (a theme): whether it's on now. ⌘K ticks the ones that
+        /// are. None: it isn't one.
+        on: option<bool>,
+    }
+}
+
+interface host {
+    use types.{
+        attachment, project, thread-summary, archived-thread, thread-info, item-key, item, model-info, provider-info,
+        thread-options,
+        slash-command, permission-mode, plugin-status, plugin-update, plugin-build, plugin-source, source-git, surface-ref, command-ref, command-state,
+        settings-section, settings-item, keybinding,
+        toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
+        file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, workspace-context, catalog-entry, catalog-item, backdrop-spec,
+        input-span, input-chip, message-sender, work-location, mention-source, send-options,
+        background-task, extension, extension-ref, axis, drag-state, drag-card, reference-hover,
+        notification-spec, notification,
+        thread-token-usage, thread-turn-log, color, vector-scene, text-measure, vector-zoom-op,
+    };
+
+    /// A line in your log, as if printed (see `log-lines`).
+    log: func(message: string);
+
+    // ---- Reading app state (always current) ----------------------------------
+    projects: func() -> list<project>;
+    threads: func() -> list<thread-summary>;
+    active-thread: func() -> option<string>;
+    thread: func(id: string) -> option<thread-info>;
+    /// Where a thread is working now: its folder and git branch.
+    thread-location: func(id: string) -> option<work-location>;
+    /// What a thread's sessions ran beside the conversation, oldest first:
+    /// running ones and the last 50 that ended. Background ones are the
+    /// ones with `background`.
+    thread-tasks: func(thread: string) -> list<background-task>;
+    /// Whether a thread finished a turn the user hasn't looked at yet: it
+    /// ended while they weren't in the thread (the window in the
+    /// background, or the focus elsewhere), and they haven't clicked in it
+    /// or gone to it since. Its next turn clears it too. Show it as done
+    /// (`status-kind::done`); `thread-status-changed` says when it changes.
+    thread-finished-unseen: func(thread: string) -> bool;
+    /// A subagent task's report, once it handed it back: what a background
+    /// agent found (a foreground one's is its tool call's result). The text
+    /// is the subagent's own words, not the user's.
+    task-report: func(thread: string, task: string) -> option<string>;
+    /// Cheap: ids + revisions only. Fetch content with `thread-item`.
+    thread-items: func(thread: string) -> list<item-key>;
+    thread-item: func(thread: string, item: u64) -> option<item>;
+    /// Who sent a `user` item, if the user didn't type it: another thread, a
+    /// plugin or another Claude session. Claude read it under a line naming
+    /// the sender, which the item's text leaves out.
+    item-sender: func(thread: string, item: u64) -> option<message-sender>;
+    /// What was kept with a `user` item (`send-options.meta`), plus what the
+    /// app notes itself: `hal.compact.pre-tokens` and `hal.compact.post-tokens`
+    /// on a `/compact` once it's done (the context's size before and after).
+    item-meta: func(thread: string, item: u64) -> list<tuple<string, string>>;
+    /// When an item entered the transcript (unix seconds): a message when
+    /// Claude read it, a turn's end when the turn ended. None for items from
+    /// before the app recorded times.
+    item-time: func(thread: string, item: u64) -> option<u64>;
+    /// Tokens and cost per API request and per turn.
+    /// Changes come with the thread's items (re-read when they change).
+    /// It copies the whole log: call it only when `token-usage-revision`
+    /// changed.
+    token-usage: func(thread: string) -> thread-token-usage;
+    /// Changes whenever the thread's token log does (a request or turn
+    /// added or updated); cheap to call. Call `token-usage` only when this
+    /// changes. 0 for a thread that isn't there.
+    token-usage-revision: func(thread: string) -> u64;
+    /// Per-turn metadata and stable turn-id links aligned with `token-usage`.
+    /// Call only when `token-usage-revision` or transcript items change.
+    thread-turns: func(thread: string) -> thread-turn-log;
+    /// Models offered by enabled providers, qualified as `<provider>:<model>`. Picking one for a new
+    /// thread makes it run on that provider; a thread that has started keeps
+    /// its provider.
+    models: func() -> list<model-info>;
+    /// Providers that have published a catalog, including those switched off.
+    providers: func() -> list<provider-info>;
+    /// Qualified model for quick questions and background work, when offered.
+    provider-fast-model: func(provider: string) -> option<string>;
+    /// Turn Claude Code on or off as a provider: off, its models leave
+    /// `models` and new threads run on another provider (threads already on
+    /// it keep working). Turning it off fails while no other provider is on.
+    set-claude-enabled: func(on: bool) -> result<_, string>;
+    /// The app started with no saved state: this is its first run on this
+    /// data folder. Stays true until it quits.
+    first-run: func() -> bool;
+    /// The provider a thread runs on (`hal.claude`: Claude Code).
+    thread-provider: func(thread: string) -> option<string>;
+    cli-version: func() -> option<string>;
+    slash-commands: func(cwd: string) -> list<slash-command>;
+    /// The slash commands that are skills (user, project, plugin and bundled
+    /// ones), in the CLI's order. Claude Code runs a skill as `/name`.
+    skills: func(cwd: string) -> list<slash-command>;
+    /// Commands or skills of the provider running this thread, in its project.
+    thread-commands: func(thread: string, skills: bool) -> list<slash-command>;
+    /// Publish this provider's project-local completions. The host calls the
+    /// optional provider.probe-project method with cwd when first requested.
+    agent-project-commands: func(cwd: string, commands: list<slash-command>, skills: list<string>) -> result<_, string>;
+    /// Fuzzy file search in a project (respects .gitignore). Relative paths.
+    search-files: func(cwd: string, query: string, limit: u32) -> list<string>;
+    /// Unix seconds.
+    now: func() -> u64;
+    /// The local timezone's offset from UTC in seconds (now + offset = local time).
+    utc-offset: func() -> s32;
+
+    // ---- Acting on threads (applied right after your call returns) -----------
+    select-thread: func(id: string);
+    /// In the given project (or the active thread's), reusing an empty thread.
+    new-thread: func(cwd: option<string>);
+    /// Like `new-thread`, for a pane of its own: it never reuses an empty
+    /// thread that a view already shows. The thread becomes the active one
+    /// (`host-event::active-thread-changed`).
+    new-pane-thread: func(cwd: option<string>);
+    /// Delete a thread for good, live or archived (its transcript goes too).
+    /// Needs the "threads" capability.
+    delete-thread: func(id: string);
+    /// Put a thread away: it leaves `projects`/`threads` (its turn stops, and
+    /// plugins get `thread-deleted`) but is kept, listed by `archived-threads`.
+    archive-thread: func(id: string);
+    /// Put an archived thread back in its project and make it the active one
+    /// (plugins get `thread-created`).
+    unarchive-thread: func(id: string);
+    /// Archived threads, most recently archived first.
+    archived-threads: func() -> list<archived-thread>;
+    /// Move the project at `path` to position `to` in `projects` (past the
+    /// end: last). The order is saved; new projects go first.
+    move-project: func(path: string, to: u32);
+    /// Take the project at `path` out of `projects`, archiving its threads
+    /// (their turns stop; see `archive-thread`). Restoring one of them puts
+    /// the project back. If it held the active thread, the next project's
+    /// first thread becomes active.
+    remove-project: func(path: string);
+    /// Give the project at `path` the image file at `image` as its icon:
+    /// the app copies it into its own storage (in the background; `projects`
+    /// shows it once it's there) and keeps it. None: back to a logo found in
+    /// the repository, else initials.
+    set-project-icon: func(path: string, image: option<string>);
+    /// Move a thread to position `to` in its project's `threads` (past the
+    /// end: last). The order is saved.
+    move-thread: func(id: string, to: u32);
+    /// Have a thread work in another folder (a full path) from now on, which
+    /// puts it in that folder's project (a worktree's is its repository's),
+    /// added if need be, at the top; within its own project it keeps its
+    /// place. The subthreads it started in its folder go with it. Its next
+    /// message resumes its conversation there. Needs "threads". Errors,
+    /// moving nothing, if the folder isn't one, or it (or one of those
+    /// subthreads) is busy: a turn, a background task, a message on its way
+    /// or a question for the user. Only Claude Code threads can move once
+    /// started. Applied right after your call returns.
+    move-thread-to-folder: func(id: string, folder: string) -> result<_, string>;
+    /// Ask for a folder and start a thread in it.
+    open-folder: func();
+    /// Start a thread in a new git worktree called `name` of the repository
+    /// `cwd` is in, and make it the active thread. The worktree goes in
+    /// `<main checkout>/.hal/worktrees/<name>`. Hal creates the checkout in the
+    /// background on branch `name` (or the existing branch of that name);
+    /// if git fails, the thread says why. The thread joins the main
+    /// checkout's project and shows at once. `prompt`, unless empty, is its
+    /// first message (needs "threads", as `send` does). Returns the thread's
+    /// id. Errors if `cwd` isn't in a git repository, the name won't do as
+    /// a branch, or the folder exists.
+    new-worktree-thread: func(cwd: string, name: string, prompt: string) -> result<string, string>;
+    /// Before a thread's first message: have it work in a new git worktree
+    /// of its repository, at `<main checkout>/.hal/worktrees/<name>` on a
+    /// new branch from the main checkout's HEAD. `text` is the message about to
+    /// be sent: the thread's title is made from it first (by a small model,
+    /// a few seconds), and the worktree named after the title, made clear of
+    /// existing branches and folders; if no title comes soon, after the first
+    /// few words of `text`. Messages sent meanwhile wait (queued in
+    /// `outbox`). The thread moves into the worktree once git is done.
+    /// Returns the folder the worktree goes in
+    /// (`<main checkout>/.hal/worktrees`). Errors if the thread has
+    /// started already or isn't in a git repository. Needs the "threads"
+    /// capability.
+    move-to-new-worktree: func(thread: string, text: string) -> result<string, string>;
+    /// `send`, `queue-message`, `send-queued`, `answer-permission`,
+    /// `answer-question` and `set-mode` (except to `ask` or `plan`) need the
+    /// "threads" capability. Without it they do nothing, log why, and ask the
+    /// user the first time.
+    /// Messages a plugin sends (here and with `start-thread`) are from it: the
+    /// transcript says so (`item-sender`) and Claude reads a line naming it
+    /// above them. Built-ins (and your copies of them), such as the composer,
+    /// send for the user.
+    /// Send a message. While a turn runs it steers: Claude reads it at its next
+    /// step (it shows in `thread-info.outbox` until then).
+    send: func(thread: string, text: string, attachments: list<attachment>);
+    /// `send`, with options (see `send-options`).
+    send-with: func(thread: string, text: string, attachments: list<attachment>, options: send-options);
+    /// Hold a message until the running turn ends, then send it (sends now if idle).
+    queue-message: func(thread: string, text: string, attachments: list<attachment>);
+    /// Take back a queued message (e.g. to edit it): its text and attachments.
+    unqueue-message: func(thread: string, id: u64) -> option<tuple<string, list<attachment>>>;
+    /// Send a queued message now (it steers while a turn runs), still from
+    /// whoever sent it.
+    send-queued: func(thread: string, id: u64);
+    /// Who sent a message in `thread-info.outbox` (by its id), like `item-sender`.
+    outgoing-sender: func(thread: string, id: u64) -> option<message-sender>;
+    /// Start a new thread from this one's conversation so far (it must be idle)
+    /// and switch to it.
+    fork-thread: func(thread: string);
+    /// Whether `fork-thread-at` can fork from this item: a `user` message,
+    /// an `assistant` reply or a `turn-end` whose place in the conversation
+    /// the app recorded (not those from before it did, nor every
+    /// provider's).
+    item-forkable: func(thread: string, item: u64) -> bool;
+    /// Start a new thread from this one's conversation up to `item` (see
+    /// `item-forkable`): through a `turn-end` or an `assistant` reply, or up
+    /// to just before a `user` message, which the caller may put in the new thread's composer to
+    /// edit and send again (`call-plugin("hal.composer", "draft", …)`). The
+    /// thread may be running. Switches to the new thread, nested under this
+    /// one, and returns its id.
+    fork-thread-at: func(thread: string, item: u64) -> result<string, string>;
+    interrupt: func(thread: string);
+    /// Stop one of a thread's running tasks (`background-task.id`), as
+    /// Claude's TaskStop does. Claude is told it was stopped.
+    stop-task: func(thread: string, task: string);
+    set-model: func(thread: string, model: option<string>);
+    set-effort: func(thread: string, effort: option<string>);
+    /// Retitle a thread. A blank title is ignored.
+    rename-thread: func(thread: string, title: string);
+    set-mode: func(thread: string, mode: permission-mode);
+    /// Answer a pending permission prompt on tool `tool-id`.
+    answer-permission: func(thread: string, tool-id: string, allow: bool, always: bool);
+    answer-question: func(thread: string, tool-id: string, answers: list<tuple<string, string>>);
+    /// Toggle the persisted expanded state of a tool call or thinking block.
+    toggle-expanded: func(thread: string, item: u64);
+    /// Show a file picker; the result arrives as `ui-event::files-picked(token, paths)`.
+    pick-files: func(token: string, images-only: bool);
+    /// Show a folder picker titled `prompt` (the button's label); the folder
+    /// arrives as `ui-event::files-picked(token, [path])`, none if cancelled.
+    pick-folder: func(token: string, prompt: string);
+    /// Copy a file into app storage as an attachment (images only). It
+    /// blocks the app while a large image is downscaled: prefer
+    /// `import-attachments`.
+    import-attachment: func(path: string) -> result<attachment, string>;
+    /// Copy image files into app storage as attachments in the background,
+    /// downscaling ones too large to send. They arrive together, in order, as
+    /// one `ui-event::input-attachments(input, attachments)` per call, even
+    /// when none could be imported (an empty list): so you know it's done.
+    /// `input` is any id you like: an input's, for the event to come with
+    /// its view, or one of your own to tell calls apart (calls can finish in
+    /// any order). Files that can't be imported are left out, and the host
+    /// tells the user why in a notification from you.
+    import-attachments: func(input: string, paths: list<string>);
+
+    // ---- UI ------------------------------------------------------------------
+    focus-input: func(id: string);
+    set-input-text: func(id: string, text: string);
+    /// Replace a byte range of an input's text; the cursor lands after it.
+    replace-input-range: func(id: string, start: u32, end: u32, text: string);
+    /// Draw these ranges of an input's text as chips (replacing the ones set
+    /// before), e.g. for @-mentions. The input keeps each chip on its text as
+    /// the user types around it; editing a chip's own text drops it, and
+    /// Backspace or Delete next to one removes all of its text. Arrow keys and
+    /// clicks step over chips. A click on a chip sends you its `action`.
+    /// `set-input-text` clears them. Ranges must be on char boundaries;
+    /// invalid or overlapping ones are ignored.
+    set-input-spans: func(id: string, spans: list<input-span>);
+    /// `set-input-spans` with labels: each chip can be drawn as its `label`
+    /// instead of its text. The input treats a labelled chip as one unit,
+    /// laid out at the label's width; copying it copies its text. Replaces
+    /// the chips set before, by either function.
+    set-input-chips: func(id: string, chips: list<input-chip>);
+    /// Offer things to `@`-mention in the composer (see `mention-source`),
+    /// replacing what you offered of `source.kind` before; no items withdraws
+    /// them. Kept until you change them or your plugin reloads, so offer them
+    /// in `init` (or once you've loaded what they come from) and again when
+    /// they change. An invalid `kind` or `open-method` is ignored (the reason
+    /// goes to the log), and so are items with an invalid token.
+    set-mentionables: func(source: mention-source);
+    /// What plugins offer to `@`-mention in a thread working in `cwd`, each
+    /// item's `context` left empty.
+    mentionables: func(cwd: string) -> list<mention-source>;
+    /// Mount your panels in other plugins' views (see `extension`),
+    /// replacing what you added before; an empty list takes them away. Kept
+    /// until your plugin reloads, so call it in `init`. Extensions naming a
+    /// panel you don't declare are ignored.
+    extend: func(extensions: list<extension>);
+    /// What active plugins add at `point`, by `order`, then plugin id.
+    extensions: func(point: string) -> list<extension-ref>;
+    /// The `context` of what `plugin` offers as `@<kind>:<token>`, if it
+    /// still offers it.
+    mention-context: func(plugin: string, kind: string, token: string) -> option<string>;
+    copy-to-clipboard: func(text: string);
+    /// Put PNG image bytes on the clipboard.
+    copy-image-to-clipboard: func(png: list<u8>);
+    open-url: func(url: string);
+    /// Re-render all your views.
+    request-render: func();
+    /// Set (or replace) a named vector scene: an `image("vector:<name>")`
+    /// node draws it. Scenes are yours alone and last until you clear them or
+    /// unload. Setting the scene it already has costs no redraw.
+    set-vector-scene: func(name: string, scene: vector-scene);
+    clear-vector-scene: func(name: string);
+    /// Move about your scene `name` where it's shown with `pan-zoom`, as the
+    /// pointer would (for your keys: see `key-info`).
+    vector-zoom: func(name: string, op: vector-zoom-op);
+    /// How big each text would be in a vector scene at actual size: (width,
+    /// height) in px, the height `1.25 × size` per line. For laying out
+    /// boxes around labels. Main thread only (a worker can't call it).
+    measure-text: func(texts: list<text-measure>) -> list<tuple<f32, f32>>;
+    /// Rasterize a vector scene (text included, hotspots omitted) to PNG bytes
+    /// at `scale`× (e.g. `2.0`), with theme colors resolved and an optional
+    /// `background` behind it (none for transparent; a translucent theme token
+    /// is composited over `app-bg` so the result stays opaque). Main thread
+    /// only (a worker can't call it).
+    rasterize-vector-scene: func(scene: vector-scene, scale: f32, background: option<color>) -> result<list<u8>, string>;
+    /// Fire `ui-event::timer(token)` after `ms` milliseconds.
+    set-timer: func(ms: u32, token: string);
+    /// Show a panel ("<plugin-id>/<panel>") in a modal layer over everything,
+    /// mounted with `props`. A panel declared as a window gets its frame
+    /// (`surface-info.window`); `open(panel:…)` does the same without props.
+    /// Any other panel draws its own card, 640 px wide.
+    open-modal: func(panel: string, props: string);
+    /// `open-modal`, but the panel fills the whole window, over the app
+    /// dimmed nearly to black, with no frame: it draws everything there,
+    /// and a click anywhere is the panel's (handle one on your background
+    /// to close). Esc and `close-modal` close it, as any modal. For
+    /// previews of images, video and the like.
+    open-fullscreen: func(panel: string, props: string);
+    /// `open-fullscreen` for something the user must finish (onboarding):
+    /// Esc doesn't close it, other modals can't replace it, and only your
+    /// own `close-modal` does.
+    open-blocking: func(panel: string, props: string);
+    close-modal: func();
+    /// Show your panel `panel` (unqualified) at the bottom of the window
+    /// while the user holds modifier keys and nothing else, e.g. to list the
+    /// shortcuts they start. It appears once the same modifiers have been
+    /// held for `delay-ms` milliseconds (at most 10 s), and is mounted with the props
+    /// `{"modifiers": ["cmd", "shift"]}`: those held, of "ctrl", "alt",
+    /// "shift", "cmd" and "fn", in that order. Adding or releasing one while
+    /// it shows mounts it again with the new set. It goes away when every
+    /// modifier is released, a key is pressed (the key does what it always
+    /// does; the panel stays away until the modifiers are all released),
+    /// the mouse is pressed, the window loses focus, or something that takes
+    /// the keys is up (a modal, ⌘P's ghost). It never takes focus or clicks,
+    /// and isn't offered to panes. Your panel draws its own card, in a
+    /// column at most 720 px wide; draw nothing to show nothing.
+    /// One plugin's panel at a time: the latest call wins. `none` stops
+    /// yours. Set it in `init`: it's forgotten when your plugin reloads.
+    set-modifier-hint: func(panel: option<string>, delay-ms: u32);
+    /// Be told when the user holds modifier keys and nothing else, on the
+    /// modifier hint's terms (see `set-modifier-hint`) but with no panel:
+    /// once the same modifiers have been held for `delay-ms` milliseconds
+    /// (at most 10 s), when one is added or released while you've been
+    /// told, and when the hold ends (all released, a key or the mouse
+    /// pressed, the window loses focus, a modal comes up…). Each time you
+    /// get `ui-event::timer(token)`; read what's held with
+    /// `held-modifiers`. For drawing something in your own views while a
+    /// modifier is held (numbers on what a ⌃-digit goes to, say). Any
+    /// number of plugins can watch. `none` stops it. Set it in `init`:
+    /// it's forgotten when your plugin reloads.
+    watch-modifiers: func(token: option<string>, delay-ms: u32);
+    /// The modifiers held, as `watch-modifiers` last told you: those of
+    /// "ctrl", "alt", "shift", "cmd" and "fn", in that order. Empty when
+    /// the hold ended, hasn't lasted your delay yet, or you don't watch.
+    held-modifiers: func() -> list<string>;
+
+    // ---- Notifications --------------------------------------------------------
+    /// Tell the user something: a toast in the window's corner, kept in the
+    /// list (`notifications`) until it's withdrawn, dismissed or clicked.
+    /// One with the same `key` as an earlier one of yours replaces it.
+    /// Returns its id. Fails when you've sent too many lately (more than 20
+    /// in 10 seconds), so a loop can't bury the user.
+    notify: func(spec: notification-spec) -> result<u64, string>;
+    /// Take back your notification with this key, if it's still there.
+    withdraw-notification: func(key: string);
+    /// The notifications not yet withdrawn, dismissed or clicked, oldest
+    /// first (the newest 100). Changes arrive as `host-event::notifications-changed`.
+    notifications: func() -> list<notification>;
+    /// Remove one, whoever sent it: the user closed it.
+    dismiss-notification: func(id: u64);
+    /// The user clicked notification `id` (`action`: none), or one of its
+    /// actions. It's removed; a click on it opens its `open` reference; and
+    /// its source hears `ui-event::notification-activated`.
+    activate-notification: func(id: u64, action: option<string>);
+    /// Draw the toasts: your panel `panel` (unqualified) is mounted in the
+    /// window's bottom-right corner, over the app, in a column 380 px wide
+    /// and as tall as what you draw (draw nothing to show nothing). It's
+    /// hidden while a window (⌘K, Settings) is open. A web page under it
+    /// shows a still picture of itself meanwhile, since pages are drawn over
+    /// the app. It reads `notifications` and draws what it likes. It never
+    /// takes the keyboard, and isn't offered to panes. One plugin at
+    /// a time: the latest call wins; `none` stops yours. Set it in `init`:
+    /// it's forgotten when your plugin reloads.
+    set-toast-panel: func(panel: option<string>);
+
+    // ---- What's shown --------------------------------------------------------
+    /// Ask for something to be shown. The current layout decides where
+    /// (`ui-event::open-requested`); the tiling layout reveals a pane that
+    /// already shows it, else uses the pane you last used. A panel that's a
+    /// window opens over everything instead (see `open-modal`), and `close`
+    /// closes it.
+    open: func(reference: reference, placement: placement);
+    /// Show something in a new pane the user places: ⌘Enter in ⌘K, the
+    /// sidebar's ⌘-click. The host asks the current layout's plugin through
+    /// its `call` export, as `call("open-choosing", [reference], caller)`
+    /// with an empty `cwd` and no `thread`; the tiling layout answers `Ok`
+    /// and shows ⌘P's ghost carrying it (Enter puts a pane showing it there,
+    /// Escape opens nothing). A layout that answers `Err` (as one without
+    /// the method does) gets `open(reference, beside)` instead. A panel
+    /// that's a window opens over everything, as with `open`.
+    open-choosing: func(reference: reference);
+    /// Show something in a new tab of the pane last used, beside what it
+    /// shows now: the sidebar's ⌘⇧-click. Like `open-choosing`, the host
+    /// asks the current layout's plugin through its `call` export, as
+    /// `call("open-in-tab", [reference], caller)`; the tiling layout
+    /// answers `Ok` and adds the tab. A layout that answers `Err` (as one
+    /// without tabs does) gets `open(reference, beside)` instead.
+    open-in-tab: func(reference: reference);
+    /// Ask for something to stop being shown: the layout closes the panes
+    /// that show it (`ui-event::close-requested`). What they showed keeps
+    /// running (a thread, a terminal…).
+    close: func(reference: reference);
+    /// Every view on screen as of the last frame: layout, modal, and every
+    /// panel mounted in a slot, with what it shows and where. Changes arrive
+    /// as `host-event::views-changed`.
+    views: func() -> list<view-entry>;
+    /// The view the user last clicked in or typed into (the innermost one).
+    /// Changes arrive as `host-event::focus-changed`.
+    focused-view: func() -> option<u64>;
+    /// Layouts: what you show in places that aren't on screen now, such as
+    /// the panes of a workspace in another tab. Each call replaces the
+    /// list. Only the current layout's list counts. The host treats those
+    /// references as shown: an empty thread there survives a restart,
+    /// `new-pane-thread` won't reuse it, and the views of slots showing them
+    /// are kept (scroll position and all) until they're back on screen.
+    /// Plugins hear `host-event::views-changed` when it changes, once the
+    /// next frame is drawn, so `views` then lists what that frame drew.
+    set-offscreen: func(references: list<reference>);
+    /// What the current layout shows off screen (`set-offscreen`), e.g. to
+    /// mark threads open in another workspace. `views` lists only what's
+    /// on screen.
+    offscreen: func() -> list<reference>;
+    /// Layouts: say what the workspace on screen is about, whenever that
+    /// changes (switching workspaces, focusing a pane showing another
+    /// thread, tagging it with a project); none for a layout without
+    /// workspaces. Only the current layout's counts. Plugins hear
+    /// `host-event::views-changed` once the next frame is drawn.
+    set-workspace-context: func(context: option<workspace-context>);
+    /// What the current layout says the workspace on screen is about
+    /// (`set-workspace-context`); none if it doesn't say. Open a panel on its
+    /// thread (when the workspace has a project, one in that project), else
+    /// on its project, rather than on `active-thread`, which can be one in
+    /// another workspace. `hal_sdk::workspace::here` does that.
+    current-workspace: func() -> option<workspace-context>;
+    /// The modifier keys held for the click that delivered the
+    /// `ui-event::action` you're handling ("cmd", "alt", "ctrl", "shift"),
+    /// e.g. ⌥-click to open something here rather than where it's shown.
+    /// Empty outside a click.
+    click-modifiers: func() -> list<string>;
+    /// How long ago, in ms, the user last clicked in the window or pressed a
+    /// key that moves about rather than types: one held with ⌘, ⌃ or ⌥, or
+    /// Enter, Escape, Tab, an arrow, Page Up/Down, Home or End. None before
+    /// the first. It tells what the user did from what a plugin or an agent
+    /// did: a `focus-changed` or `active-thread-changed` that follows such
+    /// input within a second or so came from the user.
+    user-input-age: func() -> option<u64>;
+    /// Give the keyboard to view `view`, whichever plugin drew it: to what
+    /// last had focus in it or a view inside it (an input, a terminal, a
+    /// file view), else to the first such thing there. Focus moves to that
+    /// view (`host-event::focus-changed`).
+    focus-view: func(view: u64);
+    /// Give the keyboard to view `view` itself, not to an input inside it,
+    /// e.g. after opening something to read. A view of yours then gets the
+    /// keys you asked for with `set-view-keys`. Arrows, page up/down and
+    /// home/end (⌘↑/⌘↓) scroll its biggest `scroll-y` box. A view also gets
+    /// the keyboard when the user clicks in it outside an input, or when the
+    /// input that had it is no longer drawn.
+    focus-view-itself: func(view: u64);
+    /// Keystrokes your views take while one of them has the keyboard itself
+    /// (see `focus-view-itself`), e.g. ["escape", "e", "shift-s"]. Each
+    /// arrives as `ui-event::input-key` with an empty input id, ahead of
+    /// keybindings and the default scrolling. Ask again whenever what you
+    /// want changes (say, between a list and a detail screen); an empty list
+    /// takes none. Forgotten when your plugin reloads. Not from `init` if
+    /// they come from `keys-for`, which is empty then: on first render is fine.
+    set-view-keys: func(keys: list<string>);
+    /// Make these of your commands (names from your manifest) belong to your
+    /// views: their keys work only while one of your views has the keyboard,
+    /// and there they win over another command with the same keys (⌘L can
+    /// be Go to line in a file pane and focus the composer elsewhere). Other
+    /// commands work everywhere. Replaces the list you set before; set it in
+    /// `init` (it's forgotten when your plugin reloads). ⌘K still lists
+    /// them, and running one there is up to you.
+    scope-commands: func(names: list<string>);
+    /// Say what your command `name` (from your manifest) says and whether
+    /// it's on, now: ⌘K shows that (see `command-state`). Set it in `init`
+    /// and again whenever it changes; setting what it already says costs
+    /// nothing. Forgotten when your plugin reloads.
+    set-command-state: func(name: string, state: command-state);
+    /// Mark some of your `drop`/`drop-reference` targets as items of a
+    /// list laid out along an axis (rows: `vertical`, tabs: `horizontal`),
+    /// by the start of their action (`("row-drop", vertical)` covers
+    /// `row-drop:<id>`). A drag over one lands before or after it, by
+    /// which half the pointer is in (`drop-edge` top/bottom or left/right,
+    /// never center), and the host shows a line where it would go instead
+    /// of the highlight a pane gets. Replaces what you set before; set it
+    /// in `init` (it's forgotten when your plugin reloads).
+    list-drops: func(targets: list<tuple<string, axis>>);
+    /// Follow your drags whose `drag` action starts with one of `prefixes`
+    /// (`"pane:"`), to show where one would land as it moves: you get
+    /// `ui-event::action(action)` when one starts, when the target it
+    /// would land on (or the edge of it) changes, and when it ends, dropped
+    /// or not; `current-drag` says where it is. Over your `drop` targets
+    /// whose action starts with one of `drawn` (`"tile-drop"` covers
+    /// `tile-drop:<id>`), the host draws no highlight while one is under
+    /// way: you show where it lands there. Others keep theirs. Replaces
+    /// what you set before; set it in `init` (it's forgotten when your
+    /// plugin reloads).
+    watch-drags: func(prefixes: list<string>, drawn: list<string>, action: string);
+    /// The drag `watch-drags` follows, while one is under way.
+    current-drag: func() -> option<drag-state>;
+    /// Show what a reference dragged over some of your `drop-reference`
+    /// targets would do yourself (a tab it would become, say): those whose
+    /// action starts with one of `targets` (`"tab-strip"` covers
+    /// `tab-strip:<id>`). The host draws no highlight over them, and you get
+    /// `ui-event::action(action)` when a `drag-reference` comes over one,
+    /// moves to another or to another edge, leaves, or ends, dropped or not.
+    /// `hovered-reference` says where it is. Ask from that event, not from
+    /// `render`.
+    watch-reference-drops: func(targets: list<string>, action: string);
+    /// The reference dragged over one of the targets
+    /// `watch-reference-drops` names, while it's there.
+    hovered-reference: func() -> option<reference-hover>;
+    /// Draw these drags of yours as small windows under the pointer (a
+    /// title bar, a blank body), each matched by its whole `drag` action.
+    /// Replaces what you set before: set it again when they change.
+    drag-cards: func(cards: list<drag-card>);
+    /// Your nodes whose id starts with one of `prefixes` (`"tile-pane-"`)
+    /// glide to their new place, rather than jump there, when a render
+    /// moves them while a drag you follow (`watch-drags`) is under way or
+    /// has just ended: the panes making room as a pane is dragged over
+    /// them. Only their place glides; a new size applies at once. Not while
+    /// pane motion is off (`set-motion`). Replaces what you set before; set
+    /// it in `init` (it's forgotten when your plugin reloads).
+    glide-nodes: func(prefixes: list<string>);
+    /// Make a click on one of your splits' dividers (pressed and let go
+    /// without moving; dragging still resizes) send
+    /// `ui-event::action("<action>:<split id>:<n>")`, divider 0 being the
+    /// one after the split's first child. A click where dividers of several
+    /// splits meet names each of them, joined by `;`:
+    /// `<action>:<split>:<n>;<split>:<n>`. Empty turns it off. Replaces
+    /// what you set before; set it in `init` (it's forgotten when your
+    /// plugin reloads).
+    divider-clicks: func(action: string);
+    /// Draw some of your nodes as sliders, by the start of their `click`
+    /// action: `("idle", 8)` makes a node whose click is `idle:<stop>` a
+    /// slider with stops 0 to 7, at the stop its action names. The node's
+    /// box is the slider (give it a width, and a height of about 20px;
+    /// `hal_sdk::slider` does), its children aren't drawn, and the host
+    /// draws the track and thumb in the theme's colors. Pressing or dragging
+    /// along it, or the arrow keys, Home and End once it has the keyboard,
+    /// send `ui-event::action("idle:<stop>")` each time the stop changes:
+    /// render the new stop back (it's a controlled component). Map stops to
+    /// values yourself, so a scale can be uneven (15 minutes, an hour, a
+    /// day). Replaces what you set before; set it in `init` (it's
+    /// forgotten when your plugin reloads).
+    sliders: func(sliders: list<tuple<string, u32>>);
+    /// The commands that belong to their plugin's views (`scope-commands`),
+    /// as "<plugin-id>/<name>". Settings shows them as such, and doesn't
+    /// count one sharing keys with a global command as a conflict.
+    scoped-commands: func() -> list<string>;
+    /// Replace your entries in the catalog of things a pane can show, e.g.
+    /// one per terminal or open file. Publish again whenever they change.
+    /// An entry `<kind>:new` (titled "New terminal", say) is a launcher: a
+    /// new pane's picker lists it beside "New thread", and ⌘K lists it too
+    /// (as one row with a command of yours that has the same title, which
+    /// then runs on Enter and shows its keys). When a pane is asked
+    /// to show it, your viewer starts the new thing and has the layout show
+    /// that instead (`call-plugin("hal.layouts", "show-instead", [launcher,
+    /// new reference])`); the layout keeps no history of the launcher.
+    publish-catalog: func(entries: list<catalog-entry>);
+    /// Everyone's catalog entries, the host's threads and panels first.
+    catalog: func() -> list<catalog-item>;
+    /// Note that the user went to `key`, so lists can put it first
+    /// (`recent`). The host already notes the places it sees: the thread
+    /// that becomes active, and what the focused view shows (`thread:…`,
+    /// `file:…`, `terminal:…`, a plugin's own kinds; not panels, since
+    /// clicking in a sidebar isn't going there). Call it for the rest: a
+    /// layout showing a panel in a pane, a palette running a command
+    /// (`command:<id>`)… Use references for things on screen, so everyone
+    /// agrees on the keys.
+    visit: func(key: string);
+    /// What the user went to lately, most recent first (at most 200 keys;
+    /// see `visit`). Saved across restarts. Rank by position: ⌘K and the
+    /// tiling layout's pane picker both list what's here first.
+    recent: func() -> list<string>;
+
+    // ---- Layout & plugins -----------------------------------------------------
+    current-layout: func() -> string;
+    set-layout: func(layout: string);
+    surfaces: func() -> list<surface-ref>;
+    /// Every plugin's Settings sections, in load order.
+    settings-sections: func() -> list<settings-section>;
+
+    // ---- Keybindings -----------------------------------------------------------
+    /// Everything a shortcut can be bound to: every command, every key
+    /// plugins declared, and the app's own.
+    keybindings: func() -> list<keybinding>;
+    /// Bind `id` (see `keybinding.id`) to `keys`, replacing what it had
+    /// (empty: nothing); none puts its defaults back. Saved, and applied at
+    /// once. Fails on keys the host can't read. Built-in plugins only.
+    set-keybinding: func(id: string, keys: option<list<string>>) -> result<_, string>;
+    /// What one of your declared keys (`manifest.keys`) is bound to now.
+    /// Read it again on `host-event::keybindings-changed`. Not in `init`:
+    /// the host learns your manifest when `init` returns, so it's empty then.
+    keys-for: func(name: string) -> list<string>;
+    /// While on, every keystroke comes to you as `ui-event::key-captured`
+    /// and does nothing else, so you can record a shortcut that's already
+    /// bound. Turn it off when done; it's off after your plugin reloads.
+    capture-keys: func(on: bool);
+    commands: func() -> list<command-ref>;
+    run-command: func(id: string);
+    /// Call another plugin's `call` export, as `hal call <plugin> <method>
+    /// [args…]` would, right after your call returns: e.g.
+    /// `call-plugin("hal.composer", "mention", [path])`. `plugin` is an id
+    /// or its last dot-separated part. The callee sees no `thread` and the
+    /// active thread's folder as `cwd` (empty when no thread is active), so a
+    /// project's plugin answers only while a thread in its project is active.
+    /// Its answer isn't returned; a failure (no such plugin, an error) goes
+    /// to the app's log under your id. The callee runs with its own
+    /// capabilities and can't tell your call from `hal call`, so a `call`
+    /// method should only do what it would do for Claude or the user.
+    call-plugin: func(plugin: string, method: string, args: list<string>);
+    plugins: func() -> list<plugin-status>;
+    /// Build the plugin `id` if its source changed, and load the result:
+    /// publishing its changes. Saving a plugin's source doesn't load it
+    /// (unless its live reload is on); this does.
+    reload-plugin: func(id: string);
+    /// Built-in plugins only.
+    set-plugin-enabled: func(id: string, enabled: bool);
+    /// Check this plugin again following a suspected prerequisite failure.
+    recheck-requirements: func();
+    /// Which plugins have unpublished source changes, and which reload
+    /// live. One entry per `plugins()` entry with source, same ids, except
+    /// the app's own built-ins when it isn't running from their source
+    /// tree: those ship built and never change (customize one to edit it).
+    plugin-sources: func() -> list<plugin-source>;
+    /// Turn live reload of plugin `id` on or off: when on, saving its source
+    /// rebuilds and reloads it right away. Remembered per plugin.
+    set-plugin-live-reload: func(id: string, on: bool);
+    /// Open a Claude thread working on this plugin's source (copying a built-in
+    /// plugin into the user's plugin folder first). Its edits load when the
+    /// thread publishes them (`hal build`). Built-in plugins only.
+    customize-plugin: func(id: string);
+    /// Scaffold a new plugin from the template and open a Claude thread on it.
+    /// Needs the "threads" capability.
+    create-plugin: func(name: string, idea: string);
+    /// Merge the pending update of a customized built-in into your copy with
+    /// Claude: writes the merge (conflict markers included) into the copy,
+    /// keeps a backup, and opens a Claude thread to finish it. Built-in
+    /// plugins only.
+    merge-plugin-update: func(id: string);
+    /// Stop using your copy of a built-in (it's moved to a backup folder) and
+    /// go back to the built-in. Built-in plugins only.
+    reset-plugin: func(id: string);
+
+    /// The toolchain used to build plugins from source.
+    toolchain: func() -> toolchain-info;
+    /// Install Halicarnassus's private toolchain (minimal Rust + the wasm
+    /// target, ~425 MB on disk, in the app's data folder; no Xcode or admin).
+    /// Built-in plugins only.
+    install-toolchain: func();
+    /// Remove the private toolchain. Built-in plugins only.
+    remove-toolchain: func();
+
+    // ---- Theme ------------------------------------------------------------------
+    /// Replace this plugin's theme overrides while it runs: (token,
+    /// 0xRRGGBBAA). They go on top of its manifest's `theme` and follow the
+    /// same order (later plugins win). They last until the plugin reloads, so
+    /// set them again in `init`. An empty list drops them.
+    set-theme: func(overrides: list<tuple<string, u32>>);
+
+    // ---- Settings ---------------------------------------------------------------
+    claude-config: func() -> claude-config-info;
+    /// Compatibility for hal.claude. The old enable switch and validated config
+    /// folder (for resuming sessions across a config change), without discovery.
+    legacy-claude-settings: func() -> tuple<bool, option<string>>;
+    /// Choose the Claude config folder (none or "": the default; `~` is
+    /// expanded). It must exist. Threads keep working: a thread's session is
+    /// copied into the new folder when it next resumes. Running turns finish
+    /// in the old one. Needs the "process" capability (Claude runs that
+    /// folder's hooks), except for built-ins.
+    set-claude-config-dir: func(dir: option<string>) -> result<_, string>;
+    /// Whether sessions write the prompt cache with the 1-hour lifetime
+    /// instead of 5 minutes (on by default). 1-hour writes cost 2x input
+    /// instead of 1.25x, but an idle thread stays cheap to come back to.
+    prompt-cache-1h: func() -> bool;
+    /// Turn the 1-hour prompt cache on or off. Applies to sessions started
+    /// afterwards; running ones keep what they started with.
+    set-prompt-cache-1h: func(on: bool) -> result<_, string>;
+    /// End a thread's agent process (Claude Code, or a provider plugin's)
+    /// once it has been idle this many minutes: no turn, background task,
+    /// queued message, permission card or question, and nothing it scheduled
+    /// (crons, `/loop` wakeups). Its next message starts it again and resumes
+    /// the conversation. 0: never. 60 by default.
+    idle-session-minutes: func() -> u32;
+    /// Change it (0 turns it off). Checked once a minute.
+    set-idle-session-minutes: func(minutes: u32) -> result<_, string>;
+    /// Saved mini-agent model choice and the model available for this provider.
+    /// An absent choice means the provider's fast model. Background jobs use this too.
+    mini-agent-model: func(provider: option<string>) -> tuple<option<string>, option<string>>;
+    /// Save the model choice shared by the mini-agent and background jobs.
+    set-mini-agent-model: func(choice: option<string>) -> result<_, string>;
+    /// What new threads start with.
+    new-thread-defaults: func() -> thread-defaults;
+    /// Change what new threads start with. Threads already open keep theirs.
+    /// Changing the mode to anything but `ask` or `plan` needs the "threads"
+    /// capability.
+    set-new-thread-defaults: func(defaults: thread-defaults) -> result<_, string>;
+
+    // ---- Storage (per plugin, persisted) --------------------------------------
+    kv-get: func(key: string) -> option<string>;
+    kv-set: func(key: string, value: option<string>);
+
+    // ---- Session state (per plugin, in memory) --------------------------------
+    // Survives hot reloads AND crashes (unlike `save-state`, which a crashed
+    // plugin can't run), but not quitting the app. Write as you go.
+    state-get: func(key: string) -> option<string>;
+    state-set: func(key: string, value: option<string>);
+    state-keys: func() -> list<string>;
+
+    // ---- Capabilities ------------------------------------------------------------
+    use types.{capability-state};
+
+    /// Where `name` ("process", "read-files", "write-files", "threads",
+    /// "web", "local-network") stands for your plugin. Calls that need a capability fail with
+    /// text written for people; ask this after one fails to tell waiting
+    /// for the user from declined without reading the text. Never asks the
+    /// user itself.
+    capability: func(name: string) -> capability-state;
+
+    /// Refuse to `doing` (as in "change the shell new terminals start") if
+    /// input from `hal` set it off rather than the user: a thread driving
+    /// the UI with `hal click`, `keys`, `input`, `run`… Returns whether it
+    /// refused; if so, your log says why and the `hal` command fails with
+    /// it. For changes that would let a thread get around its own rules
+    /// later, such as saving a setting that names a program to run. Never
+    /// refuses in test instances started with `HAL_GRANT_ALL=1`.
+    refuse-hal-input: func(doing: string) -> bool;
+
+    // ---- Processes (needs the "process" capability) -----------------------------
+    // Processes belong to your plugin, not to the running build: they keep
+    // running across hot reloads and crashes. After `init`, call `processes`
+    // to pick them back up. They're stopped when your plugin is disabled,
+    // reset or removed, and when the app quits.
+
+    /// Start a process under your id. Fails if the id is in use (by a running
+    /// or not-yet-forgotten process) or the capability isn't granted.
+    process-spawn: func(id: string, opts: spawn-options) -> result<_, string>;
+    processes: func() -> list<process-info>;
+    process: func(id: string) -> option<process-info>;
+    /// Output from byte offset `offset` (0 = everything still buffered).
+    /// Its process id, to tell the app which process is whose.
+    process-pid: func(id: string) -> option<u32>;
+    process-read: func(id: string, offset: u64, max-bytes: u32) -> option<process-read-result>;
+    process-write: func(id: string, data: list<u8>) -> result<_, string>;
+    process-close-stdin: func(id: string);
+    /// Resize a PTY process (a `terminal` node does this for you).
+    process-resize: func(id: string, rows: u16, cols: u16);
+    /// Send a signal (default SIGTERM; SIGKILL after a grace period if ignored).
+    process-kill: func(id: string, signal: option<s32>);
+    /// Drop an exited process and its buffered output, freeing the id.
+    process-forget: func(id: string);
+
+    // ---- Workers ----------------------------------------------------------------
+    // Heavy work (parsing, indexing, reading many files) off the main thread,
+    // like a web page's Web Workers. A worker is a second copy of your plugin
+    // that runs on a thread of its own: the host calls its `worker` export
+    // with each message you post it, one at a time, in order. It keeps its
+    // own state between messages (it's a separate instance: nothing is
+    // shared with yours), and answers with `worker-emit`, as often as it
+    // likes; each answer reaches you as a `worker-message` host event.
+    //
+    // A worker can't see the app. It may call only `log`, `now`,
+    // `utc-offset`, `home-dir`, `worker-emit`, and, with the capabilities
+    // your plugin has when it posts, `read-file`, `read-file-range`,
+    // `read-folder` ("read-files"), `process`, `process-read` ("process").
+    // Anything else stops it with a `worker-error`. It can't ask the user for
+    // a capability: ask from your plugin (try the call there) first.
+    // A message may take up to a minute. Don't sleep in a worker (it can't be
+    // stopped while it sleeps): post it again from a timer instead. Workers
+    // stop when your plugin is reloaded, disabled or removed, and when the
+    // app quits. A worker that emits faster than you take its messages in
+    // waits in `worker-emit`.
+
+    /// Send `message` to your worker `worker` (any name you like; at most 8
+    /// at once), starting it if it isn't running. Fails for a ninth, or if
+    /// the app couldn't start a thread for it.
+    worker-post: func(worker: string, message: string) -> result<_, string>;
+    /// Stop a worker: the message it's handling is cut short, those queued
+    /// are dropped, and nothing more it emitted reaches you. A later
+    /// `worker-post` starts it again.
+    worker-stop: func(worker: string);
+    /// In a worker: send a message to your plugin (a `worker-message`
+    /// event). Elsewhere it does nothing.
+    worker-emit: func(message: string);
+
+    // ---- Agent providers (needs the "agent-provider" capability) ---------------
+    // A provider runs threads on an agent CLI (see `sdk::agent`). The host
+    // drives it through `call`:
+    //   `agent.start [session, start-request]`  start an agent for a thread;
+    //   `agent.command [session, command]`      a command for it (JSON);
+    //   `agent.stop [session]`                  the thread is done with it.
+    // Answer each at once (start the work, don't wait for it): what comes of
+    // it goes back as events. Keep what you know about a session (its
+    // process, how far you've read) in your session store: it outlives your
+    // crashes and the app's restarts in place, and so do your processes.
+
+    /// Say what you provide, as JSON: `{"name", "available", "note",
+    /// "models": [{"value", "display_name", "description", "effort_levels"}]}`.
+    /// Call it again whenever that changes.
+    agent-provide: func(info: string) -> result<_, string>;
+    /// Events for one of your sessions: a JSON array of agent events. Events
+    /// for a session the app hasn't taken back yet after a restart wait for
+    /// it; those for one it has stopped (`agent.stop`) are refused.
+    agent-emit: func(session: string, events: string) -> result<_, string>;
+
+    // ---- Importing conversations ---------------------------------------------------
+    // An importer brings conversations in from another app (Claude Code, Claude
+    // Desktop, T3 Code, …) as threads; see `sdk::import`. Declare the
+    // "importer" capability (no approval: reading another app's files needs
+    // "read-files", which does). The host drives an importer through `call`:
+    //   `import.list []`    say what you can import, with `import-offer`;
+    //   `import.load [id]`  hand that conversation over, with `import-deliver`.
+    // Answer each at once (start the work, don't wait for it).
+
+    /// What you can import: a JSON array of offers (`sdk::import::Offer`),
+    /// replacing what you offered before. `complete` is false while you're
+    /// still looking; offer what you have so far as you go.
+    import-offer: func(offers: string, complete: bool) -> result<_, string>;
+    /// Your offer `id` as a conversation, as JSON (`sdk::import::Conversation`),
+    /// or why it can't be imported. The host makes it a thread.
+    import-deliver: func(id: string, conversation: result<string, string>) -> result<_, string>;
+    /// Everything the importers offer, as JSON (`sdk::import::Importable`):
+    /// each importer's offers, whether it's still looking, and which offers
+    /// are being imported, failed, or are threads already.
+    importable: func() -> string;
+    /// Ask every importer what it can import now (`import.list`). Read the
+    /// answers with `importable` as they come in.
+    import-refresh: func();
+    /// Import importer `plugin`'s offer `id` as a thread (needs "threads").
+    /// Follow it in `importable`, which has the thread once it's made.
+    import-conversation: func(plugin: string, id: string) -> result<_, string>;
+    /// The user's home folder (absolute), where other apps keep their data.
+    /// Paths the host shows people (`claude-config`) start `~/` for it.
+    home-dir: func() -> string;
+    /// Part of a file: up to `max-bytes` (at most 16 MB) from byte `offset`
+    /// (needs "read-files"). Fewer at the end of the file; none past it.
+    read-file-range: func(path: string, offset: u64, max-bytes: u32) -> result<list<u8>, string>;
+
+    // ---- Resource usage (a task manager) ------------------------------------------
+    use types.{usage-sample};
+
+    /// Memory and CPU of the app, each plugin, and every process under the
+    /// app. While someone keeps calling this, a background thread measures
+    /// about once a second and the call returns its newest figures, so call
+    /// it on a timer of about a second. The first call (or the first after a
+    /// pause of a few seconds) measures on the spot.
+    resource-usage: func() -> usage-sample;
+    /// End a process under the app (not the app itself; needs the "process"
+    /// capability): SIGTERM, or SIGKILL with `force`. Ending a thread's
+    /// Claude session stops its turn, as if it had crashed.
+    end-process: func(pid: u32, force: bool) -> result<_, string>;
+
+    // ---- Reading files (needs the "read-files" capability) ----------------------
+    // Files are read from disk as they're needed, never loaded whole, so
+    // they can be any size. Opening one indexes its line breaks on a
+    // background thread; watch progress with `file`. Handles belong to
+    // your plugin id (they survive hot reloads); close them when done. They're
+    // closed when your plugin is disabled or the capability is declined.
+
+    /// List one folder (needs the "read-files" capability): folders first,
+    /// then files, each by name. Entries git ignores are included, marked.
+    /// At most 5,000 entries (which ones, of a bigger folder, is arbitrary).
+    read-folder: func(path: string) -> result<list<folder-entry>, string>;
+
+    /// Open a file for reading. The first time, the user is asked to allow
+    /// it; until they answer this fails (`capability` says `waiting`) and
+    /// every plugin gets `plugins-changed` when they do.
+    file-open: func(path: string) -> result<u32, string>;
+    file: func(handle: u32) -> option<file-info>;
+    /// Up to `count` lines from line `start` (0-based) without their line
+    /// breaks, as UTF-8 (invalid bytes replaced). A line longer than
+    /// `max-line-bytes` is cut there and ends with "…". Only lines indexed so
+    /// far are returned.
+    file-lines: func(handle: u32, start: u64, count: u32, max-line-bytes: u32) -> list<string>;
+    /// Scroll every `file-view` of this file so `line` (0-based) is near the
+    /// top, and put the cursor on it.
+    file-view-scroll: func(handle: u32, line: u64);
+    /// Where your view of file `handle` is and what's selected; none until
+    /// it's drawn.
+    file-view-state: func(handle: u32) -> option<file-view-info>;
+    /// What keys do in your `file-view`s, replacing the defaults: (keystroke,
+    /// action) pairs, keystrokes written like "shift-down" or "cmd-c" (as
+    /// `keys-for` gives them). Actions: cursor-up, cursor-down, page-up,
+    /// page-down, top, bottom, select-up, select-down, select-page-up,
+    /// select-page-down, select-top, select-bottom, select-all, copy,
+    /// clear-selection, scroll-left, scroll-right. Other keys pass on to
+    /// keybindings. Declare them with `key-info` so the user can rebind
+    /// them, and send them again on `keybindings-changed`. For every file
+    /// view of your plugin; forgotten when it reloads.
+    file-view-keys: func(keys: list<tuple<string, string>>);
+    /// Search file `handle` for `query` on a background thread, replacing
+    /// its last search; an empty query stops it. Matches are highlighted in
+    /// the file's views. Without `case-sensitive`, ASCII letters match
+    /// either case. Ask how it's going with `file-find-state`.
+    file-find: func(handle: u32, query: string, case-sensitive: bool);
+    /// The language your view of file `handle` is highlighted as (a name
+    /// from `languages`); none for plain text, or before it's drawn.
+    file-view-language: func(handle: u32) -> option<string>;
+    /// Highlight your view of file `handle` as `language`: a name from
+    /// `languages` or a file extension ("rs"). "Plain Text" (or anything
+    /// unknown) turns highlighting off; none goes back to guessing from the
+    /// file's name and first line, which is what views start with.
+    set-file-view-language: func(handle: u32, language: option<string>);
+    /// Soft-wrap your view of file `handle`: long lines break into rows as
+    /// wide as the view (after a space where there's one), instead of
+    /// scrolling sideways. Views start unwrapped.
+    set-file-view-wrap: func(handle: u32, wrap: bool);
+    /// Every language the host can highlight, by name, sorted.
+    languages: func() -> list<string>;
+    /// File `handle`'s search as it stands, and which match your view's
+    /// cursor is on; none without a search.
+    file-find-state: func(handle: u32) -> option<file-find-info>;
+    /// Put the cursor of the file's views on the next matching line after
+    /// it (`forward`) or before it, wrapping around, and scroll there.
+    /// Returns that line (0-based), or none when there's no match yet.
+    file-find-next: func(handle: u32, forward: bool) -> option<u64>;
+    /// Scroll your `scroll-y`/`scroll-x` box with node id `id` the least it
+    /// takes to show its `child`-th child (0-based), when it next draws. For
+    /// lists navigated with the keyboard: call it when the highlight moves.
+    /// Also takes a `list` (by its `list-spec.id`): `child` is then a row.
+    /// A row past the last one goes to the list's end, and a `follow-tail`
+    /// list follows it again (after the user sends a message, say).
+    scroll-to-child: func(id: string, child: u32);
+    /// Scroll the `list` row or `scroll-y` box your node `id` is in the
+    /// least it takes to show that node, when it next draws (its top, if
+    /// it's taller than the box). For a highlight moving inside one tall row
+    /// of a list, which `scroll-to-child` can only show as a whole.
+    scroll-to-node: func(id: string);
+    /// Blur what the window shows behind your node `id` (a box with that id),
+    /// like frosted glass, whenever it's on screen; `none` stops. Anything
+    /// drawn inside the node is blurred too, except the `cutout`. The glass
+    /// takes no clicks: they go to what's under it.
+    backdrop-blur: func(id: string, spec: option<backdrop-spec>);
+    /// How strongly glass blurs, in points (0 = no blur): what shows through
+    /// a see-through window (a theme with a translucent `app-bg`), and
+    /// `backdrop-blur` glass. For everyone; the Themes panel sets it.
+    set-blur: func(radius: f32);
+    /// Which of the app's own motion is on: `windows`, a window (⌘K,
+    /// Settings, the mini-agent…) fading and settling in as it opens and
+    /// out as it closes; `panes`, nodes named with `glide-nodes` gliding to
+    /// where a drag moves them. Until a plugin says otherwise, windows move
+    /// and panes don't; neither moves while macOS's Reduce motion is on. For everyone;
+    /// the Themes panel sets it (Settings → Appearance → Motion).
+    set-motion: func(windows: bool, panes: bool);
+    /// The font families text is drawn in: `ui` for everything but code,
+    /// `mono` for code, diffs, file views and terminals. "" keeps the
+    /// app's own (the system font, Menlo). Any installed family works; the
+    /// app also bundles Inter, Geist, Geist Mono, JetBrains Mono, CommitMono,
+    /// IBM Plex Sans and IBM Plex Mono, and loads ".SF NS Mono" (SF Mono).
+    /// For everyone; the Themes panel sets it (Settings → Appearance → Fonts).
+    set-fonts: func(ui: string, mono: string);
+    /// How big text is, in px, each from 9 to 24. `ui`: the size of the
+    /// app's usual 13 px text; every text size (yours included) scales by
+    /// `ui` / 13. `mono`: code's, against its usual 12.5 px; code blocks, file
+    /// views, and text you size in a `mono` node, scale by `mono` / 12.5.
+    /// Spacing, icons and terminals (which have their own size) stay as they
+    /// are. For everyone; the Themes panel sets it (Settings → Appearance →
+    /// Fonts).
+    set-text-size: func(ui: f32, mono: f32);
+    /// Close a file you're done with. Until then the host keeps watching
+    /// it for growth (a thread per open file), so close what isn't shown.
+    file-close: func(handle: u32);
+
+    // ---- Small files: reading needs "read-files", writing "write-files" ---------
+
+    /// A whole file's bytes, up to 16 MB (use `file-open` for bigger ones).
+    read-file: func(path: string) -> result<list<u8>, string>;
+    /// Get `path-changed` when `path` (a file, or anything under a folder)
+    /// changes; `on: false` stops. Watches belong to your plugin id.
+    watch: func(path: string, on: bool) -> result<_, string>;
+    /// Replace a file's contents atomically (written beside it, then renamed
+    /// over it), creating missing folders.
+    write-file: func(path: string, data: list<u8>) -> result<_, string>;
+    /// Copy a file (also needs "read-files"), creating missing folders.
+    copy-file: func(src: string, dst: string) -> result<_, string>;
+    /// Delete a file, or an empty folder.
+    remove-file: func(path: string) -> result<_, string>;
+    /// Save the app window as a PNG at `path`, scaled to at most `max-width`
+    /// pixels wide (0: full size). Needs "write-files". The file is written
+    /// just after this call returns, once the window has drawn; `watch` it
+    /// to know when.
+    screenshot: func(path: string, max-width: u32) -> result<_, string>;
+
+    // ---- Starting work (needs "threads") ----------------------------------------
+
+    /// Start a thread in `cwd`'s project in the background (the window stays
+    /// where it is), send it `prompt` unless it's empty, and return its id.
+    /// Show it with `open(thread:<id>)`. Returns "" if "threads" isn't
+    /// allowed (`start-thread-with` says why).
+    start-thread: func(cwd: string, prompt: string) -> string;
+    /// `start-thread`, set up with `options` before `prompt` is sent. A
+    /// `cwd` inside a git worktree of a project the app knows joins that
+    /// project. Errors if "threads" isn't allowed, `cwd` isn't a folder, or
+    /// `options.parent` isn't a thread.
+    start-thread-with: func(cwd: string, prompt: string, options: thread-options) -> result<string, string>;
+
+    // ---- Web pages (needs "web") --------------------------------------------------
+
+    /// A page you opened with `webview-open` (see `webview-state`).
+    record webview-info {
+        /// Where the page is now (after redirects and in-page navigation).
+        url: string,
+        /// Its title; empty until it has one.
+        title: string,
+        loading: bool,
+        /// How far the load has got, 0 to 1.
+        progress: f32,
+        can-go-back: bool,
+        can-go-forward: bool,
+        /// Why the last load failed (no such host, refused…), until the
+        /// next one starts.
+        error: option<string>,
+        /// The page has the keyboard.
+        focused: bool,
+        /// Page zoom (1 = 100%).
+        zoom: f32,
+    }
+
+    /// Open a web page in the system's WebKit and get a handle to it. It
+    /// shows nowhere until you put it over one of your nodes with
+    /// `webview-show`. Pages share one profile (cookies, storage) per app
+    /// data folder. Whenever something about the page changes (where it is,
+    /// its title, loading), you get `ui-event::action(on-change)` (with no
+    /// view): read `webview-state`. A link that opens a new window (or
+    /// `window.open`) opens its address in a new tab (`open-in-tab`).
+    webview-open: func(url: string, on-change: string) -> result<u32, string>;
+    /// Show page `handle` over your node `id` (a box with that id), sized and
+    /// clipped to it, whenever the node is drawn; `none` stops. The page is a
+    /// native view above the window's drawing: nothing of yours draws over
+    /// it, and while a window (⌘K, Settings…) is open over the app it's
+    /// hidden, unless the window's own panel shows it. A page shows in one
+    /// place at a time.
+    webview-show: func(id: string, handle: option<u32>);
+    /// Load `url` in the page (an address, or a search: see the browser
+    /// plugin for turning typed text into one).
+    webview-navigate: func(handle: u32, url: string);
+    webview-back: func(handle: u32);
+    webview-forward: func(handle: u32);
+    webview-reload: func(handle: u32);
+    webview-stop: func(handle: u32);
+    /// The page now; `none` if there's no such page (closed, or the app
+    /// restarted since: open it again).
+    webview-state: func(handle: u32) -> option<webview-info>;
+    /// Give the page the keyboard (it takes it itself when clicked).
+    webview-focus: func(handle: u32);
+    /// Zoom the page (1 = 100%).
+    webview-set-zoom: func(handle: u32, zoom: f32);
+    /// Give your input `id` the keyboard with all of its text selected, so
+    /// typing replaces it (an address bar).
+    select-input: func(id: string);
+    /// Find `query` in the page and select the next match (or the previous
+    /// one); an empty query clears it.
+    webview-find: func(handle: u32, query: string, forward: bool);
+    /// Close the page.
+    webview-close: func(handle: u32);
+
+    /// A JavaScript dialog a page is waiting on (see `webview-dialog`).
+    record webview-dialog-info {
+        /// "alert" (OK only), "confirm" (OK or Cancel) or "prompt" (a line
+        /// of text, or Cancel).
+        kind: string,
+        message: string,
+        /// A prompt's suggested answer; empty for the others.
+        default-text: string,
+        /// Who's asking: the host (and port) of the frame that opened it,
+        /// e.g. "localhost:3000"; empty for a page with none (a file).
+        origin: string,
+    }
+
+    /// The dialog page `handle` is waiting on (`alert()`, `confirm()`,
+    /// `prompt()`), if any. The page's scripts wait until it's answered.
+    /// When one opens or goes you get the page's `on-change`, and the page
+    /// gives up the keyboard (it can't take keys meanwhile). Nothing can draw
+    /// over a page, so show it beside it. It goes unanswered (as Cancel) if
+    /// the page navigates or closes.
+    webview-dialog: func(handle: u32) -> option<webview-dialog-info>;
+    /// Answer page `handle`'s dialog: `ok` is OK (false: Cancel), and `text`
+    /// is a prompt's answer. Does nothing if it has none.
+    webview-answer-dialog: func(handle: u32, ok: bool, text: string);
+
+    /// A file one of your pages is downloading or downloaded (see
+    /// `webview-downloads`).
+    record webview-download {
+        id: u32,
+        /// The page that started it (it may have closed since; the download
+        /// carries on).
+        page: u32,
+        /// Where it comes from.
+        url: string,
+        /// The file's name in the Downloads folder; empty until it's known.
+        name: string,
+        /// Bytes received so far, and in all (0 if the server didn't say).
+        received: u64,
+        total: u64,
+        /// "downloading", "done", "failed" or "cancelled".
+        state: string,
+        /// Why it failed.
+        error: option<string>,
+    }
+
+    /// Your pages' downloads, oldest first. A link the page can't show (a
+    /// file sent as an attachment, a type WebKit doesn't display, a link
+    /// with `download`) is saved to the Downloads folder under a name no
+    /// file there has. You get the page's `on-change` when one starts, a few
+    /// times a second while it runs, and when it ends; once that page is
+    /// closed, another of your pages' (with none open, nothing: read the list
+    /// when you next open one). They're kept until you forget them (or the
+    /// app quits).
+    webview-downloads: func() -> list<webview-download>;
+    /// Stop download `id`; what it had saved is deleted.
+    webview-download-cancel: func(id: u32);
+    /// Show download `id`'s file in Finder.
+    webview-download-reveal: func(id: u32);
+    /// Take download `id` off the list (cancelling it if it's running).
+    webview-download-forget: func(id: u32);
+
+    // ---- HTTP to local servers (needs "local-network") --------------------------
+    // Requests to servers on this Mac or the local network: loopback,
+    // private (10/8, 172.16/12, 192.168/16, fc00::/7) and link-local
+    // (169.254/16, fe80::/10) addresses. A host is one of those addresses,
+    // `localhost` (or `*.localhost`), or a name whose lookup stays on the
+    // local network: a single label (`nas`), `*.local`, `*.lan`,
+    // `*.home.arpa` or `*.internal`, resolving to such an address (only
+    // those are connected to). Any other name is refused without being
+    // looked up, as a lookup could reach the internet; redirects are checked
+    // the same way. Refusals are an error saying so. The servers themselves
+    // may reach further (a proxy, a relay). HTTPS trusts what macOS trusts
+    // (its keychain, company CAs). Requests belong to your plugin id: they
+    // carry on across hot reloads and crashes, but not across the app
+    // restarting (their handles then read `none`).
+
+    /// A request for `http-request`.
+    record http-spec {
+        /// "GET", "POST", … (upper case; empty means "GET").
+        method: string,
+        /// An `http://` or `https://` URL.
+        url: string,
+        /// Request headers, e.g. ("content-type", "application/json").
+        headers: list<tuple<string, string>>,
+        /// The request body; empty for none.
+        body: list<u8>,
+        /// Give up after this many milliseconds in all, connecting and
+        /// reading included. None: no limit (a stream can run as long as it
+        /// likes; it still fails if nothing answers the connect within 10 s).
+        /// Looking a name up isn't cut short: a `*.local` name nobody has
+        /// can take about 5 s to fail.
+        timeout-ms: option<u32>,
+    }
+
+    /// Where a request stands (`http-state`).
+    record http-info {
+        /// The response's status code, once its head has arrived.
+        status: option<u16>,
+        /// The response's headers, once its head has arrived (names in
+        /// lower case).
+        headers: list<tuple<string, string>>,
+        /// Body bytes received so far: the end offset for `http-read`.
+        received: u64,
+        /// It's over: the body ended, it failed or it was cancelled.
+        done: bool,
+        /// Why it failed, for people: not a local server, no such host,
+        /// connection refused (nothing listening), TLS, timed out,
+        /// cancelled… An error status (404, 500) is not an error here:
+        /// read `status`, and the body for the server's explanation.
+        error: option<string>,
+    }
+
+    /// Body bytes from `http-read`.
+    record http-chunk {
+        data: list<u8>,
+        /// Offset of `data[0]`: larger than asked for if older bytes were
+        /// dropped from the host's buffer (it keeps the last 4 MB of each
+        /// body).
+        start: u64,
+        /// Pass this as `offset` next time.
+        end: u64,
+    }
+
+    /// Start a request and get its handle. It runs off the main thread;
+    /// whenever something arrives (the response's head, more of its body,
+    /// its end, an error) you get `ui-event::action(on-change)` with no
+    /// view, at most about once a frame per request: read `http-state` and
+    /// `http-read`. Fails without starting if the URL is malformed or not
+    /// http(s), the capability isn't granted, or you have 8 requests
+    /// running already. Whether the server is local is found out once it's
+    /// running, and reported as its `error`.
+    http-request: func(request: http-spec, on-change: string) -> result<u32, string>;
+    /// Request `handle` now; `none` if there's no such request (forgotten,
+    /// or the app restarted since). A finished request stays until you
+    /// `http-forget` it; past 32 finished ones, the oldest go first.
+    http-state: func(handle: u32) -> option<http-info>;
+    /// Up to `max-bytes` of the body from absolute offset `offset` (0 =
+    /// everything still buffered); `none` if there's no such request.
+    http-read: func(handle: u32, offset: u64, max-bytes: u32) -> option<http-chunk>;
+    /// Stop a running request: it ends with the error "cancelled", and you
+    /// get its `on-change`. Does nothing to a finished one.
+    http-cancel: func(handle: u32);
+    /// Drop a request and its body (cancelling it if it's running).
+    http-forget: func(handle: u32);
+
+    /// A line of a log (see `log-lines`).
+    record log-line {
+        /// Grows by one per line, across every log: ask for what came after
+        /// the last one you have.
+        seq: u64,
+        /// When, in Unix milliseconds.
+        at-ms: u64,
+        /// The app said it (in a plugin's log: about that plugin), rather
+        /// than the plugin printing it.
+        host: bool,
+        /// Can hold several lines (a compiler error).
+        text: string,
+    }
+
+    /// A log's last `limit` lines after line `after` (0: from the start),
+    /// oldest first. `plugin` none: the app's log, what it said about builds,
+    /// loads, crashes and errors. A plugin's id: what that plugin printed
+    /// (stdout, stderr, `log`) and the app's lines about it. Logs are kept in
+    /// memory while the app runs (the last 2000 lines of the app's, 1000 of
+    /// each plugin's); `hal log` prints the same.
+    log-lines: func(plugin: option<string>, after: u64, limit: u32) -> list<log-line>;
+    /// Until when every log is also being written to `log-file` (Unix ms),
+    /// if it is.
+    log-to-disk: func() -> option<u64>;
+    /// Where the logs are written while `log-to-disk` is on.
+    log-file: func() -> string;
+    /// Write every log to `log-file` for the next `minutes` (at most 480),
+    /// or stop now (0). It turns itself off when the time is up. Built-in
+    /// plugins only, for a switch the user flipped; others get an error.
+    set-log-to-disk: func(minutes: u32) -> result<_, string>;
+
+    // ---- The menu bar ----------------------------------------------------------
+
+    /// A command in a menu (see `menu-item`).
+    record menu-command {
+        /// Qualified: "<plugin-id>/<name>".
+        id: string,
+        /// What the menu says. None: what the command says now (its
+        /// `command-state` title, else its manifest's).
+        title: option<string>,
+    }
+
+    /// One line of a menu (see `set-menus`).
+    variant menu-item {
+        /// Runs the command, as ⌘K would. The menu shows the key it's bound
+        /// to and a tick while it's on (`command-state.on`). Left out while
+        /// no loaded plugin has it.
+        command(menu-command),
+        separator,
+        /// One the system provides: "hide", "hide-others", "show-all",
+        /// "services", "quit", "undo", "redo", "cut", "copy", "paste",
+        /// "select-all", "minimize", "zoom" or "fullscreen". The edit ones
+        /// act on the field (or web page) that has the keyboard. Names this
+        /// build doesn't know are left out, and logged.
+        system(string),
+    }
+
+    /// A menu in the app's menu bar.
+    record menu {
+        /// Its name in the bar. The first menu is the app's own; macOS names
+        /// it after the app whatever it says here.
+        title: string,
+        items: list<menu-item>,
+    }
+
+    /// Put `menus` in the app's menu bar, replacing the ones you put there
+    /// before (none: take them out). Several plugins can add menus: ones
+    /// with the same title are joined, with a separator between, in the
+    /// order the plugins loaded; a menu titled "Help" stays last. While no
+    /// plugin has set any, the app shows a bare menu bar of its own.
+    set-menus: func(menus: list<menu>);
+
+    // ---- About the app ---------------------------------------------------------
+
+    /// Which build of the app this is (see `app-info`).
+    record app-details {
+        /// The app's version, e.g. "0.1.0".
+        version: string,
+        /// The git commit it was built from, abbreviated, with "-dirty" when
+        /// it was built with uncommitted changes; "unknown" outside git.
+        commit: string,
+        /// When it was built, e.g. "2026-11-24 06:16 UTC".
+        built: string,
+        /// The `.app` bundle it runs from (or the binary, outside one).
+        app-path: string,
+        /// Where it keeps its data (threads, settings, plugins).
+        data-dir: string,
+        /// The app's icon as a PNG, for `image`, if it has one.
+        icon: option<string>,
+        /// The source tree it was built from and builds its built-in
+        /// plugins from, if any.
+        source-tree: option<string>,
+        /// How many of the app's own files (not plugins) changed in
+        /// `source-tree` since this build: a rebuild and restart would pick
+        /// them up. None while it isn't known: git is asked in the
+        /// background, and your views are drawn again when it answers.
+        host-changes: option<u32>,
+    }
+
+    /// Which build of the app this is, for an About card.
+    app-info: func() -> app-details;
+
+    /// The app's name as the user sees it: "Halicarnassus" for a release,
+    /// "Halicarnassium" for a copy built from source. They're installed
+    /// side by side, so say which one in menus and headings.
+    app-name: func() -> string;
+
+    /// The app icon the user picked: "original" (warm light, a release's own),
+    /// "pale-blue" (Halicarnassium's own) or "blueprint". More may come. It's
+    /// the Dock's and ⌘Tab's icon and `icon("halicarnassus")`; draw one in
+    /// particular with `icon("halicarnassus-<name>")`, as a picker does.
+    app-icon: func() -> string;
+    /// Pick the app icon (see `app-icon`). Built-ins only.
+    set-app-icon: func(name: string) -> result<_, string>;
+
+    /// Which data folder this copy uses (see `set-data-folder`).
+    record data-folder-info {
+        /// "own", "other" (the other copy's), or "custom" (`HAL_DATA_DIR`
+        /// sets it, as for a test instance; then it can't switch).
+        current: string,
+        /// This copy's own folder, and the other copy's.
+        own-folder: string,
+        other-folder: string,
+        /// The other copy: "Halicarnassus" (a release) or "Halicarnassium"
+        /// (built from source).
+        other-name: string,
+    }
+
+    data-folders: func() -> data-folder-info;
+    /// Use `choice`'s folder ("own" or "other") from now on, which relaunches
+    /// the app for real: turns in progress and terminals stop; threads resume
+    /// when messaged. Fails, changing nothing, while another copy runs on that
+    /// folder. Choosing the folder in use does nothing. Built-ins only.
+    set-data-folder: func(choice: string) -> result<_, string>;
+    /// Ask the user, in a native dialog, to erase the active profile and relaunch.
+    /// Built-ins only. The host owns the final confirmation.
+    request-profile-reset: func() -> result<_, string>;
+
+    // ---- Interests: what you care about ----------------------------------------
+
+    /// A kind of change to the app's state. Each function that reads app
+    /// state belongs to one (`commands` to two), listed below; the rest
+    /// (your own storage, processes, files, web pages, the time) change only
+    /// when you act or hear about them yourself.
+    enum topic {
+        /// Projects and threads, all but what's said in them: the thread
+        /// list, each thread's title, status, model, cost, context, outbox,
+        /// background tasks and where it works, which thread is active.
+        /// Reads: `projects`, `threads`, `active-thread`, `thread`,
+        /// `thread-location`, `thread-tasks`, `thread-finished-unseen`,
+        /// `task-report`, `archived-threads`, `thread-provider`,
+        /// `outgoing-sender`. Events: `active-thread-changed`,
+        /// `turn-started`, `turn-finished`, `thread-created`,
+        /// `thread-deleted`, `thread-input`, `thread-status-changed`.
+        threads,
+        /// What's said in threads. Reads: `thread-items`, `thread-item`,
+        /// `item-sender`, `item-meta`, `item-time`. Event:
+        /// `thread-items-changed`.
+        thread-items,
+        /// What's on screen and where the focus is. Reads: `views`,
+        /// `focused-view`, `offscreen`, `current-workspace`,
+        /// `current-drag`, `hovered-reference`. Events: `views-changed`,
+        /// `focus-changed`.
+        views,
+        /// Reads: `catalog`, `recent`. Event: `catalog-changed`. The
+        /// catalog lists threads by title and status, so a `threads` change
+        /// counts as a `catalog` change too.
+        catalog,
+        /// Reads: `notifications`. Event: `notifications-changed`.
+        notifications,
+        /// Reads: `keybindings`, `keys-for`, `commands`. Event:
+        /// `keybindings-changed`.
+        keybindings,
+        /// Plugins and what they add. Reads: `plugins`, `plugin-sources`,
+        /// `capability`, `surfaces`, `current-layout`, `settings-sections`,
+        /// `extensions`, `commands`, `scoped-commands`, `importable`. Event:
+        /// `plugins-changed`, which counts as a `keybindings`, `catalog` and
+        /// `mentionables` change too (plugins bring commands, panels and
+        /// things to mention).
+        plugins,
+        /// Reads: `mentionables`. Event: `mentionables-changed`.
+        mentionables,
+        /// Reads: `models`, `providers`, `cli-version`. A thread's
+        /// `model-label` and `effort-levels` come from these too, so a
+        /// change here counts as a `threads` change as well.
+        models,
+        /// A project's files, as the host indexes them. Reads:
+        /// `search-files`. Event: `files-changed`.
+        files,
+        /// App-wide settings and status. Reads: `claude-config`,
+        /// `prompt-cache-1h`, `idle-session-minutes`, `new-thread-defaults`,
+        /// `toolchain`, `log-to-disk`, `app-info`, `update-status`.
+        settings,
+    }
+
+    /// A topic you care about (`subscribe`).
+    record interest {
+        topic: topic,
+        /// For `threads` and `thread-items`: only changes to these threads
+        /// (ids), and to the thread list as a whole (another thread made
+        /// active, projects reordered). None: every thread's.
+        threads: option<list<string>>,
+    }
+
+    /// Say what you care about, replacing what you said before.
+    ///
+    /// Until you first call it, you count as caring about everything: your
+    /// views render again on every change to the app's state, and you hear
+    /// every host event. From then on your views render again only when
+    /// something you listed changed, or after you handled something
+    /// yourself (an event, a timer, a `call`, a host event); and you hear
+    /// only the host events of the topics you listed (and, always, about
+    /// your own processes and the paths you `watch`). Call it in `init`,
+    /// and again whenever what you show changes (a view now shows another
+    /// thread). The more you leave out, the less work each change costs.
+    ///
+    /// Leave out a topic your `render` reads and your views go stale. In a
+    /// debug build of the app, your log says when a render reads a topic
+    /// (or a thread) you didn't list.
+    subscribe: func(interests: list<interest>);
+
+    /// Say what one of your views cares about (`view-info.id`), replacing
+    /// what you said for it before.
+    ///
+    /// That view then renders again only when something listed here
+    /// changed, or after you handled something yourself; what you
+    /// `subscribe`d to for the whole plugin no longer counts for it. So
+    /// list everything its `render` reads, not just the thread it shows:
+    /// a conversation lists its own thread's items, not every thread on
+    /// screen, and stops rendering while another one streams. Views you
+    /// never declared for go by `subscribe`, as before.
+    ///
+    /// You hear the host events of what you `subscribe`d to and of what
+    /// any of your views listed. Call it from that view's `render`: cheap
+    /// when it's the same as last time. What a view declared goes when it
+    /// does.
+    subscribe-view: func(view: u64, interests: list<interest>);
+
+    // ---- Updates ---------------------------------------------------------------
+
+    /// A release of the app on GitHub (see `app-updates`).
+    record app-release {
+        /// Its version, e.g. "0.2.0".
+        version: string,
+        /// Its release notes (Markdown), and their page.
+        notes: string,
+        notes-url: string,
+        /// When it was published, e.g. "2026-11-24T10:00:00Z".
+        published: string,
+    }
+
+    /// Whether this copy updates itself, and how far it got.
+    record app-updates {
+        /// Only release builds update themselves. A copy built from a source
+        /// tree is updated by rebuilding it (`source-tree` in `app-info`).
+        supported: bool,
+        /// Which releases it follows: "production" (the latest release) or
+        /// "off" (it doesn't look). More may come.
+        channel: string,
+        /// "idle", "checking", "downloading", or "installed" (the newer
+        /// release is in place; it runs once the app restarts, which it does
+        /// by itself). More may come.
+        phase: string,
+        /// The latest release, when it's newer than this copy.
+        newer: option<app-release>,
+        /// When it last asked (unix milliseconds).
+        checked: option<u64>,
+        /// Why the last check or install failed.
+        error: option<string>,
+    }
+
+    /// The updater's state. Your views are drawn again when it changes.
+    update-status: func() -> app-updates;
+    /// Look for a newer release now. Built-ins only.
+    check-for-updates: func() -> result<_, string>;
+    /// Download the newer release, put it in place of this copy and restart
+    /// in place (conversations keep running); once it's in place, restart.
+    /// Built-ins only.
+    install-update: func() -> result<_, string>;
+    /// Follow `channel` ("production" or "off"). Built-ins only.
+    set-update-channel: func(channel: string) -> result<_, string>;
+}
+
+world plugin {
+    use types.{manifest, node, view-info, ui-event, host-event, caller};
+    import host;
+
+    export manifest: func() -> manifest;
+    /// Called once after loading. `previous` is what `save-state` returned
+    /// before a hot reload, so a rebuilt plugin picks up where it left off.
+    export init: func(previous: option<string>);
+    export render: func(view: view-info) -> list<node>;
+    /// Render one row of a `list` node.
+    export render-item: func(view: view-info, %list: string, key: string) -> list<node>;
+    export handle: func(view: option<view-info>, event: ui-event);
+    export on-host-event: func(event: host-event);
+    export save-state: func() -> option<string>;
+    /// `hal call <your-id> <method> [args…]`: usually Claude, taught by your
+    /// skill. `Ok` text is printed for the caller; `Err` text too, and `hal`
+    /// exits non-zero. Layouts: the host also calls `open-choosing` and
+    /// `open-in-tab` here (see `host.open-choosing`, `host.open-in-tab`).
+    export call: func(method: string, args: list<string>, caller: caller) -> result<string, string>;
+    /// In a worker (see `host.worker-post`): a message for the worker `name`.
+    /// Never called on your plugin itself.
+    export worker: func(name: string, message: string);
+}
