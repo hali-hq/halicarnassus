@@ -336,38 +336,83 @@ pub(super) fn load(id: &str) -> Result<Option<ThreadSnapshot>> {
     })
 }
 
+/// Metadata keys that feed [`reconcile_input`].
+const TURNS_META_KEYS: [&str; 4] = ["provider", "forked_from_item", "tokens", "turns"];
+
+/// Metadata keys exposed directly by `turn_usage` via `thread_stats`
+/// (outside the `turns` table itself).
+const THREAD_STATS_META_KEYS: [&str; 2] = ["title", "cwd"];
+
+fn any_meta_key_changed(previous: &Value, current: &Value, keys: &[&str]) -> bool {
+    keys.iter().any(|&key| previous[key] != current[key])
+}
+
+async fn has_turns(c: &Connection, thread_id: &str) -> Result<bool> {
+    let mut rows = c.query("SELECT 1 FROM turns WHERE thread_id=? LIMIT 1", [thread_id]).await?;
+    Ok(rows.next().await?.is_some())
+}
+
+async fn put_metadata(c: &Connection, id: &str, doc: &Value) -> Result<bool> {
+    // A quit/restart collects even unchanged threads. Avoid rewriting
+    // their metadata pages, and never recreate a missing transcript.
+    let row = c
+        .query("SELECT metadata FROM threads WHERE id=?", [id])
+        .await?
+        .next()
+        .await?
+        .with_context(|| format!("missing thread {id}"))?;
+    let previous: Value = serde_json::from_str(&row.get::<String>(0)?)?;
+    if previous == *doc {
+        return Ok(false);
+    }
+    c.execute("UPDATE threads SET metadata=? WHERE id=?", (doc.to_string(), id)).await?;
+    // Only `TURNS_META_KEYS` feed `reconcile_input`. A rename does
+    // not require opening every payload, even if one is unreadable.
+    let mut changed = false;
+    if any_meta_key_changed(&previous, doc, &TURNS_META_KEYS) {
+        let stored = read_items(c, id).await?;
+        changed = sync_turns(c, id, doc, &stored).await?;
+    }
+    if !changed
+        && any_meta_key_changed(&previous, doc, &THREAD_STATS_META_KEYS)
+        && has_turns(c, id).await?
+    {
+        changed = true;
+    }
+    Ok(changed)
+}
+
+async fn replaced_suffix_affects_turns(c: &Connection, id: &str, from: usize) -> Result<bool> {
+    // Overwriting or truncating an existing User/Tool/TurnEnd item also
+    // requires re-reconciling turns even when the new suffix doesn't.
+    let mut rows = c
+        .query(
+            "SELECT payload FROM items WHERE thread_id=? AND position>=?",
+            (id, i64::try_from(from)?),
+        )
+        .await?;
+    while let Some(row) = rows.next().await? {
+        let raw = row.get::<String>(0)?;
+        let affected = serde_json::from_str::<Value>(&raw)
+            .map_or(true, |payload| item_affects_turns(&payload));
+        if affected {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 // The prefix before 'from' was already committed. Each write includes any
 // unacknowledged earlier changes, so a newer batch may safely overtake it.
-async fn put(c: &Connection, w: &ThreadWrite) -> Result<()> {
+// Returns `true` when rows visible to `turn_usage` actually changed.
+async fn put(c: &Connection, w: &ThreadWrite) -> Result<bool> {
     let mut doc: Value = serde_json::from_slice(&w.bytes)?;
     ensure!(doc["id"].as_str() == Some(&w.id), "thread ID mismatch");
     let Value::Array(items) = doc["items"].take() else { bail!("missing transcript") };
     doc["items"] = Value::Array(Vec::new());
     let Some(from) = w.from else {
         ensure!(items.is_empty(), "metadata write contains items");
-        // A quit/restart collects even unchanged threads. Avoid rewriting
-        // their metadata pages, and never recreate a missing transcript.
-        let row = c
-            .query("SELECT metadata FROM threads WHERE id=?", [w.id.as_str()])
-            .await?
-            .next()
-            .await?
-            .with_context(|| format!("missing thread {}", w.id))?;
-        let previous: Value = serde_json::from_str(&row.get::<String>(0)?)?;
-        if previous != doc {
-            c.execute("UPDATE threads SET metadata=? WHERE id=?", (doc.to_string(), w.id.as_str()))
-                .await?;
-            // Only these metadata fields feed reconcile_input. A rename does
-            // not require opening every payload, even if one is unreadable.
-            if ["provider", "forked_from_item", "tokens", "turns"]
-                .iter()
-                .any(|&key| previous[key] != doc[key])
-            {
-                let stored = read_items(c, &w.id).await?;
-                sync_turns(c, &w.id, &doc, &stored).await?;
-            }
-        }
-        return Ok(());
+        return put_metadata(c, &w.id, &doc).await;
     };
     if from > 0 {
         let prefix = c
@@ -380,13 +425,35 @@ async fn put(c: &Connection, w: &ThreadWrite) -> Result<()> {
             .await?;
         ensure!(prefix.is_some(), "missing transcript prefix for thread {}", w.id);
     }
-    let meta_changed = c
-        .execute(
-            "INSERT INTO threads(id,metadata) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET metadata=excluded.metadata WHERE metadata<>excluded.metadata",
-            (w.id.as_str(), doc.to_string()),
-        )
-        .await?;
-    let suffix_affects_turns = items.iter().any(item_affects_turns);
+    let previous: Option<Value> = {
+        let mut rows = c.query("SELECT metadata FROM threads WHERE id=?", [w.id.as_str()]).await?;
+        rows.next()
+            .await?
+            .map(|row| -> Result<Value> { Ok(serde_json::from_str(&row.get::<String>(0)?)?) })
+            .transpose()?
+    };
+    match &previous {
+        None => {
+            c.execute(
+                "INSERT INTO threads(id,metadata) VALUES (?,?)",
+                (w.id.as_str(), doc.to_string()),
+            )
+            .await?;
+        }
+        Some(prev) if prev != &doc => {
+            c.execute("UPDATE threads SET metadata=? WHERE id=?", (doc.to_string(), w.id.as_str()))
+                .await?;
+        }
+        Some(_) => {}
+    }
+    let turns_meta_dirty =
+        previous.as_ref().is_none_or(|p| any_meta_key_changed(p, &doc, &TURNS_META_KEYS));
+    let stats_meta_dirty =
+        previous.as_ref().is_some_and(|p| any_meta_key_changed(p, &doc, &THREAD_STATS_META_KEYS));
+    let resync_turns = from > 0
+        && (turns_meta_dirty
+            || items.iter().any(item_affects_turns)
+            || replaced_suffix_affects_turns(c, &w.id, from).await?);
     {
         c.execute(
             "DELETE FROM items WHERE thread_id=? AND position>=?",
@@ -405,20 +472,18 @@ async fn put(c: &Connection, w: &ThreadWrite) -> Result<()> {
                 .await?;
         }
     }
-    if from == 0 {
-        sync_turns(c, &w.id, &doc, &items).await?;
-    } else if meta_changed > 0 || suffix_affects_turns {
-        let mut all_items = Vec::new();
-        let mut rows = c
-            .query("SELECT payload FROM items WHERE thread_id=? ORDER BY position", [w.id.as_str()])
-            .await?;
-        while let Some(row) = rows.next().await? {
-            all_items.push(serde_json::from_str(&row.get::<String>(0)?)?);
-        }
-        drop(rows);
-        sync_turns(c, &w.id, &doc, &all_items).await?;
+    let mut changed = if from == 0 {
+        sync_turns(c, &w.id, &doc, &items).await?
+    } else if resync_turns {
+        let all_items = read_items(c, &w.id).await?;
+        sync_turns(c, &w.id, &doc, &all_items).await?
+    } else {
+        false
+    };
+    if !changed && stats_meta_dirty && has_turns(c, &w.id).await? {
+        changed = true;
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn item_affects_turns(item: &Value) -> bool {
@@ -428,26 +493,33 @@ fn item_affects_turns(item: &Value) -> bool {
     kind.contains_key("User") || kind.contains_key("Tool") || kind.contains_key("TurnEnd")
 }
 
+async fn read_turns_rows(c: &Connection, thread_id: &str) -> Result<Vec<Vec<turso::Value>>> {
+    let mut existing = Vec::new();
+    let mut rows =
+        c.query("SELECT * FROM turns WHERE thread_id=? ORDER BY turn_index", [thread_id]).await?;
+    let cols = rows.column_count();
+    while let Some(row) = rows.next().await? {
+        let mut vals = Vec::with_capacity(cols);
+        for i in 0..cols {
+            vals.push(row.get_value(i)?);
+        }
+        existing.push(vals);
+    }
+    Ok(existing)
+}
+
 /// Reconcile a thread's turns via the shared [`crate::turn_usage::reconcile`]
-/// logic and replace its rows in `turns` inside the caller's transaction.
+/// logic and replace its rows in `turns` inside the caller's transaction only
+/// when the resulting rows actually differ. Returns `true` if `turns` changed.
 pub(super) async fn sync_turns(
     c: &Connection,
     thread_id: &str,
     metadata: &Value,
     items: &[Value],
-) -> Result<()> {
+) -> Result<bool> {
     let input = reconcile_input(thread_id, metadata, items);
     let reconciled = crate::turn_usage::reconcile(&input);
-    c.execute("DELETE FROM turns WHERE thread_id=?", [thread_id]).await?;
-    if reconciled.turns.is_empty() {
-        return Ok(());
-    }
-    let mut insert = c
-        .prepare(
-            "INSERT INTO turns VALUES (\
-             ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        )
-        .await?;
+    let mut next_rows = Vec::with_capacity(reconciled.turns.len());
     for turn in &reconciled.turns {
         let total = turn.total_tokens();
         let tok = |n: u64| turn.has_observed_tokens.then_some(n);
@@ -499,9 +571,25 @@ pub(super) async fn sync_turns(
             turso::Value::Integer(i64::try_from(turn.sub_request_count())?),
             turso::Value::Integer(i64::try_from(turn.tool_call_count)?),
         ];
-        insert.execute(params).await?;
+        next_rows.push(params);
     }
-    Ok(())
+    let existing_rows = read_turns_rows(c, thread_id).await?;
+    if existing_rows == next_rows {
+        return Ok(false);
+    }
+    c.execute("DELETE FROM turns WHERE thread_id=?", [thread_id]).await?;
+    if !next_rows.is_empty() {
+        let mut insert = c
+            .prepare(
+                "INSERT INTO turns VALUES (\
+                 ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            )
+            .await?;
+        for params in next_rows {
+            insert.execute(params).await?;
+        }
+    }
+    Ok(true)
 }
 
 fn val_opt_u64(v: Option<u64>) -> Result<turso::Value> {
@@ -800,6 +888,7 @@ pub(super) async fn backfill_pricing_in(db: &Database, fingerprint: &str) -> Res
         ids.push(row.get::<String>(0)?);
     }
     drop(rows);
+    let mut updated = 0;
     for id in &ids {
         let doc = read_document(&tx, id).await?;
         if let Some(mut doc) = doc {
@@ -807,7 +896,9 @@ pub(super) async fn backfill_pricing_in(db: &Database, fingerprint: &str) -> Res
                 Value::Array(items) => items,
                 _ => Vec::new(),
             };
-            sync_turns(&tx, id, &doc, &items).await?;
+            if sync_turns(&tx, id, &doc, &items).await? {
+                updated += 1;
+            }
         }
     }
     tx.execute(
@@ -817,10 +908,127 @@ pub(super) async fn backfill_pricing_in(db: &Database, fingerprint: &str) -> Res
     )
     .await?;
     tx.commit().await?;
-    if !ids.is_empty() {
+    if updated > 0 {
         bump_turns_revision();
     }
-    Ok(ids.len())
+    Ok(updated)
+}
+
+/// Extract sorted `(thread_id, project, archived)` rows read by `thread_stats`
+/// from an `index` JSON string. Returns `None` if unparseable or non-object so
+/// callers conservatively treat it as changed.
+fn index_membership(json: &str) -> Option<Vec<(String, Option<String>, bool)>> {
+    let val: Value = serde_json::from_str(json).ok()?;
+    if !val.is_object() {
+        return None;
+    }
+    let mut rows = Vec::new();
+    if let Some(projects) = val.get("projects").and_then(Value::as_array) {
+        for project in projects {
+            let path = project.get("path").and_then(Value::as_str).map(str::to_owned);
+            if let Some(threads) = project.get("threads").and_then(Value::as_array) {
+                for tid in threads {
+                    if let Some(id) = tid.as_str() {
+                        rows.push((id.to_owned(), path.clone(), false));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(archived) = val.get("archived").and_then(Value::as_array) {
+        for entry in archived {
+            if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                let project = entry.get("project").and_then(Value::as_str).map(str::to_owned);
+                rows.push((id.to_owned(), project, true));
+            }
+        }
+    }
+    rows.sort_unstable();
+    Some(rows)
+}
+
+/// Thread IDs whose `(thread_id, project, archived)` membership differs
+/// between two sorted [`index_membership`] slices.
+fn changed_membership_threads<'a>(
+    old: &'a [(String, Option<String>, bool)],
+    new: &'a [(String, Option<String>, bool)],
+) -> Vec<&'a str> {
+    let mut ids = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() && j < new.len() {
+        match old[i].cmp(&new[j]) {
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => {
+                ids.push(old[i].0.as_str());
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                ids.push(new[j].0.as_str());
+                j += 1;
+            }
+        }
+    }
+    ids.extend(old[i..].iter().map(|r| r.0.as_str()));
+    ids.extend(new[j..].iter().map(|r| r.0.as_str()));
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+async fn commit_inner(
+    db: &Database,
+    writes: &[&ThreadWrite],
+    deleted: &[&str],
+    index: Option<&[u8]>,
+) -> Result<bool> {
+    let mut c = writer(db).await?;
+    let tx = c.transaction().await?;
+    let mut usage_changed = false;
+    for w in writes {
+        if put(&tx, w).await? {
+            usage_changed = true;
+        }
+    }
+    for id in deleted {
+        if !usage_changed && has_turns(&tx, id).await? {
+            usage_changed = true;
+        }
+        tx.execute("DELETE FROM threads WHERE id=?", [*id]).await?;
+    }
+    if let Some(bytes) = index {
+        let next = std::str::from_utf8(bytes)?;
+        let prev = if !usage_changed {
+            tx.query("SELECT value FROM settings WHERE key='index'", ())
+                .await?
+                .next()
+                .await?
+                .map(|row| row.get::<String>(0))
+                .transpose()?
+        } else {
+            None
+        };
+        let rows_affected = tx
+            .execute("UPDATE settings SET value=?1 WHERE key='index' AND value<>?1", [next])
+            .await?;
+        if !usage_changed && rows_affected > 0 {
+            match (prev.as_deref().and_then(index_membership), index_membership(next)) {
+                (Some(old), Some(new)) => {
+                    for id in changed_membership_threads(&old, &new) {
+                        if has_turns(&tx, id).await? {
+                            usage_changed = true;
+                            break;
+                        }
+                    }
+                }
+                _ => usage_changed = true,
+            }
+        }
+    }
+    tx.commit().await?;
+    Ok(usage_changed)
 }
 
 pub(super) async fn commit(
@@ -829,23 +1037,7 @@ pub(super) async fn commit(
     deleted: &[&str],
     index: Option<&[u8]>,
 ) -> Result<()> {
-    let mut c = writer(db).await?;
-    let tx = c.transaction().await?;
-    for w in writes {
-        put(&tx, w).await?;
-    }
-    for id in deleted {
-        tx.execute("DELETE FROM threads WHERE id=?", [*id]).await?;
-    }
-    if let Some(bytes) = index {
-        tx.execute(
-            "UPDATE settings SET value=?1 WHERE key='index' AND value<>?1",
-            [std::str::from_utf8(bytes)?],
-        )
-        .await?;
-    }
-    tx.commit().await?;
-    if !writes.is_empty() || !deleted.is_empty() || index.is_some() {
+    if commit_inner(db, writes, deleted, index).await? {
         bump_turns_revision();
     }
     Ok(())
@@ -1216,9 +1408,11 @@ mod tests {
             .unwrap();
             drop(c);
 
-            // First backfill re-reconciles `tc` using bundled pricing.json.
+            // First backfill re-reconciles `tc` using bundled pricing.json and bumps revision.
+            let rev_before = turns_revision();
             let updated = backfill_pricing_in(&db, "fp-1").await.unwrap();
             assert_eq!(updated, 1);
+            assert!(turns_revision() > rev_before);
 
             let c = db.connect().unwrap();
             let row = c
@@ -1240,9 +1434,263 @@ mod tests {
             drop(c);
 
             // Second call with the same fingerprint is a no-op.
-            let second = backfill_pricing_in(&db, "fp-1").await.unwrap();
+            assert_eq!(backfill_pricing_in(&db, "fp-1").await.unwrap(), 0);
+            // Advancing the fingerprint when `tc` still reconciles identically reports 0 updated.
+            assert_eq!(backfill_pricing_in(&db, "fp-2").await.unwrap(), 0);
             drop(db);
-            assert_eq!(second, 0);
+        });
+    }
+
+    #[test]
+    fn commit_skips_usage_bump_on_streaming_and_non_usage_edits() {
+        block_on(async {
+            let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            let (db, _, _) = open(&dir).await.unwrap();
+
+            let mut t1 = json!({
+                "id": "t1", "title": "First", "cwd": "/p", "provider": "hal.claude", "mode": "Auto",
+                "total_cost": 0.0, "created_at": 1000, "updated_at": 1005,
+                "tokens": {
+                    "requests": [{"at_ms": 1_001_000u64, "model": "claude-sonnet-4-6", "in": 100, "out": 50, "read": 0}],
+                    "turns": []
+                },
+                "items": [
+                    {"id": 1, "at": 1000, "kind": {"User": {"text": "hi"}}},
+                    {"id": 2, "at": 1005, "kind": {"Tool": {"name": "Read", "output": "a"}}}
+                ]
+            });
+            let w_t1 = ThreadWrite::new("t1".into(), serde_json::to_vec(&t1).unwrap());
+            let rev_before = turns_revision();
+            commit(&db, &[&w_t1], &[], None).await.unwrap();
+            assert!(turns_revision() > rev_before);
+
+            // Streaming assistant text + updated_at/context metadata bump does NOT flag usage changed.
+            t1["updated_at"] = json!(1006);
+            t1["context"] = json!({"used": 150, "window": 200_000});
+            let mut stream = t1.clone();
+            stream["items"] = json!([
+                {"id": 3, "at": 1006, "kind": {"Assistant": {"text": "hel", "streaming": true}}}
+            ]);
+            let mut w_stream = ThreadWrite::new("t1".into(), serde_json::to_vec(&stream).unwrap());
+            w_stream.from = Some(2);
+            assert!(!commit_inner(&db, &[&w_stream], &[], None).await.unwrap());
+
+            t1["updated_at"] = json!(1007);
+            stream = t1.clone();
+            stream["items"] = json!([
+                {"id": 3, "at": 1007, "kind": {"Assistant": {"text": "hello world", "streaming": true}}}
+            ]);
+            let mut w_stream2 = ThreadWrite::new("t1".into(), serde_json::to_vec(&stream).unwrap());
+            w_stream2.from = Some(2);
+            assert!(!commit_inner(&db, &[&w_stream2], &[], None).await.unwrap());
+
+            // Updating an existing Tool item's output in place does NOT flag usage changed.
+            let mut tool_out = t1.clone();
+            tool_out["items"] = json!([
+                {"id": 2, "at": 1005, "kind": {"Tool": {"name": "Read", "output": "longer output"}}},
+                {"id": 3, "at": 1007, "kind": {"Assistant": {"text": "hello world", "streaming": false}}}
+            ]);
+            let mut w_tool = ThreadWrite::new("t1".into(), serde_json::to_vec(&tool_out).unwrap());
+            w_tool.from = Some(1);
+            assert!(!commit_inner(&db, &[&w_tool], &[], None).await.unwrap());
+
+            // Truncating an existing Tool item via `from > 0` DOES re-reconcile and flag usage changed.
+            let mut trunc = t1.clone();
+            trunc["items"] = json!([]);
+            let mut w_trunc = ThreadWrite::new("t1".into(), serde_json::to_vec(&trunc).unwrap());
+            w_trunc.from = Some(1);
+            assert!(commit_inner(&db, &[&w_trunc], &[], None).await.unwrap());
+
+            // Adding a new token request DOES flag usage changed.
+            t1["tokens"]["requests"] = json!([
+                {"at_ms": 1_001_000u64, "model": "claude-sonnet-4-6", "in": 100, "out": 50, "read": 0},
+                {"at_ms": 1_008_000u64, "model": "claude-sonnet-4-6", "in": 200, "out": 80, "read": 100}
+            ]);
+            let mut meta = t1.clone();
+            meta["items"] = json!([]);
+            let meta_write = |m: &Value| ThreadWrite {
+                id: "t1".into(),
+                bytes: serde_json::to_vec(m).unwrap(),
+                from: None,
+                seq: None,
+            };
+            assert!(commit_inner(&db, &[&meta_write(&meta)], &[], None).await.unwrap());
+
+            // Non-usage metadata edits do NOT flag usage changed; renaming DOES.
+            meta["mode"] = json!("Ask");
+            meta["updated_at"] = json!(1010);
+            assert!(!commit_inner(&db, &[&meta_write(&meta)], &[], None).await.unwrap());
+            meta["title"] = json!("Renamed");
+            assert!(commit_inner(&db, &[&meta_write(&meta)], &[], None).await.unwrap());
+
+            drop(db);
+            fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    #[test]
+    fn commit_flags_usage_bump_on_index_membership_and_delete_for_threads_with_turns() {
+        block_on(async {
+            let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            let (db, _, _) = open(&dir).await.unwrap();
+
+            // Creating, renaming, and indexing an empty thread (0 turns) does NOT flag usage changed.
+            let mut empty = json!({
+                "id": "empty", "cwd": "/p", "provider": "hal.claude", "mode": "Auto",
+                "total_cost": 0.0, "created_at": 1000, "updated_at": 1000, "items": []
+            });
+            let w_empty = ThreadWrite::new("empty".into(), serde_json::to_vec(&empty).unwrap());
+            let idx1 = json!({
+                "projects": [{"path": "/p", "threads": ["empty"]}],
+                "active_thread": "empty",
+                "archived": []
+            });
+            let idx_commit = |idx: &Value| serde_json::to_vec(idx).unwrap();
+            assert!(!commit_inner(&db, &[&w_empty], &[], Some(&idx_commit(&idx1))).await.unwrap());
+
+            empty["title"] = json!("Still empty");
+            let w_empty_rename = ThreadWrite {
+                id: "empty".into(),
+                bytes: serde_json::to_vec(&empty).unwrap(),
+                from: None,
+                seq: None,
+            };
+            assert!(!commit_inner(&db, &[&w_empty_rename], &[], None).await.unwrap());
+
+            // Seed a thread with a turn.
+            let t1 = json!({
+                "id": "t1", "title": "First", "cwd": "/p", "provider": "hal.claude", "mode": "Auto",
+                "total_cost": 0.0, "created_at": 1000, "updated_at": 1005,
+                "tokens": {
+                    "requests": [{"at_ms": 1_001_000u64, "model": "claude-sonnet-4-6", "in": 100, "out": 50, "read": 0}],
+                    "turns": []
+                },
+                "items": [{"id": 1, "at": 1000, "kind": {"User": {"text": "hi"}}}]
+            });
+            let w_t1 = ThreadWrite::new("t1".into(), serde_json::to_vec(&t1).unwrap());
+            assert!(commit_inner(&db, &[&w_t1], &[], None).await.unwrap());
+
+            // Adding `t1` to project `/p` flags usage changed; switching active_thread/last_mode/order
+            // does NOT; archiving `t1` DOES.
+            let idx2 = json!({
+                "projects": [{"path": "/p", "threads": ["empty", "t1"]}],
+                "active_thread": "t1",
+                "last_mode": "Auto",
+                "archived": []
+            });
+            assert!(commit_inner(&db, &[], &[], Some(&idx_commit(&idx2))).await.unwrap());
+
+            let idx_switch = json!({
+                "projects": [{"path": "/p", "threads": ["t1", "empty"]}],
+                "active_thread": "empty",
+                "last_mode": "Ask",
+                "archived": []
+            });
+            assert!(!commit_inner(&db, &[], &[], Some(&idx_commit(&idx_switch))).await.unwrap());
+
+            let idx_archive = json!({
+                "projects": [{"path": "/p", "threads": ["empty"]}],
+                "active_thread": "empty",
+                "last_mode": "Ask",
+                "archived": [{"id": "t1", "project": "/p", "updated_at": 1010, "archived_at": 1011}]
+            });
+            assert!(commit_inner(&db, &[], &[], Some(&idx_commit(&idx_archive))).await.unwrap());
+
+            // Deleting an empty thread does NOT flag usage changed; moving/unarchiving/malformed
+            // index and deleting `t1` DO.
+            let idx_unarchive = json!({
+                "projects": [{"path": "/q", "threads": ["t1"]}, {"path": "/p", "threads": ["empty"]}],
+                "active_thread": "empty",
+                "archived": []
+            });
+            assert!(commit_inner(&db, &[], &[], Some(&idx_commit(&idx_unarchive))).await.unwrap());
+
+            let idx_move = json!({
+                "projects": [{"path": "/r", "threads": ["t1"]}, {"path": "/p", "threads": ["empty"]}],
+                "active_thread": "empty",
+                "archived": []
+            });
+            assert!(commit_inner(&db, &[], &[], Some(&idx_commit(&idx_move))).await.unwrap());
+            assert!(commit_inner(&db, &[], &[], Some(b"[]")).await.unwrap());
+
+            assert!(!commit_inner(&db, &[], &["empty"], None).await.unwrap());
+            assert!(commit_inner(&db, &[], &["t1"], None).await.unwrap());
+
+            drop(db);
+            fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    #[test]
+    fn commit_suffix_writes_detect_title_cwd_overwritten_tool_and_corrupt_suffix() {
+        block_on(async {
+            let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            let (db, _, _) = open(&dir).await.unwrap();
+
+            let mut t1 = json!({
+                "id": "t1", "title": "Init", "cwd": "/p", "provider": "hal.claude", "mode": "Auto",
+                "total_cost": 0.0, "created_at": 1000, "updated_at": 1005,
+                "tokens": {
+                    "requests": [{"at_ms": 1_001_000u64, "model": "claude-sonnet-4-6", "in": 100, "out": 50, "read": 0}],
+                    "turns": []
+                },
+                "items": [
+                    {"id": 1, "at": 1000, "kind": {"User": {"text": "hi"}}},
+                    {"id": 2, "at": 1005, "kind": {"Tool": {"name": "Read", "output": "a"}}}
+                ]
+            });
+            let w_init = ThreadWrite::new("t1".into(), serde_json::to_vec(&t1).unwrap());
+            assert!(commit_inner(&db, &[&w_init], &[], None).await.unwrap());
+
+            // Overwriting an existing Tool item with an Assistant item triggers resync & changes turns.
+            let mut replace_tool = t1.clone();
+            replace_tool["items"] = json!([
+                {"id": 3, "at": 1006, "kind": {"Assistant": {"text": "replaced", "streaming": false}}}
+            ]);
+            let mut w_replace =
+                ThreadWrite::new("t1".into(), serde_json::to_vec(&replace_tool).unwrap());
+            w_replace.from = Some(1);
+            assert!(commit_inner(&db, &[&w_replace], &[], None).await.unwrap());
+
+            // Changing title or cwd during a `from > 0` suffix write flags usage changed.
+            t1["title"] = json!("Retitled");
+            let mut retitle = t1.clone();
+            retitle["items"] = json!([
+                {"id": 3, "at": 1007, "kind": {"Assistant": {"text": "replaced", "streaming": false}}}
+            ]);
+            let mut w_retitle =
+                ThreadWrite::new("t1".into(), serde_json::to_vec(&retitle).unwrap());
+            w_retitle.from = Some(1);
+            assert!(commit_inner(&db, &[&w_retitle], &[], None).await.unwrap());
+
+            t1["cwd"] = json!("/p2");
+            let mut recwd = t1.clone();
+            recwd["items"] = json!([
+                {"id": 3, "at": 1008, "kind": {"Assistant": {"text": "replaced", "streaming": false}}}
+            ]);
+            let mut w_recwd = ThreadWrite::new("t1".into(), serde_json::to_vec(&recwd).unwrap());
+            w_recwd.from = Some(1);
+            assert!(commit_inner(&db, &[&w_recwd], &[], None).await.unwrap());
+
+            // Overwriting a corrupt suffix payload heals cleanly and conservatively re-reconciles.
+            let c = db.connect().unwrap();
+            c.execute(
+                "UPDATE items SET payload='not-json' WHERE thread_id='t1' AND position=1",
+                (),
+            )
+            .await
+            .unwrap();
+            drop(c);
+            let mut heal = t1.clone();
+            heal["items"] = json!([
+                {"id": 4, "at": 1009, "kind": {"Assistant": {"text": "healed", "streaming": false}}}
+            ]);
+            let mut w_heal = ThreadWrite::new("t1".into(), serde_json::to_vec(&heal).unwrap());
+            w_heal.from = Some(1);
+            assert!(!commit_inner(&db, &[&w_heal], &[], None).await.unwrap());
+
+            drop(db);
+            fs::remove_dir_all(dir).unwrap();
         });
     }
 }
