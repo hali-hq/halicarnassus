@@ -244,6 +244,47 @@ impl Host for HostState {
         t::ThreadTokenUsage { requests, turns }
     }
 
+    fn thread_turns(&mut self, thread: String) -> t::ThreadTurnLog {
+        self.reads("thread-turns", &[Topic::ThreadItems], Read::Thread(&thread));
+        let cx = self.app();
+        let Some(entity) = app_state::get(cx).read(cx).thread(&thread, cx) else {
+            return t::ThreadTurnLog {
+                turns: Vec::new(),
+                request_turns: Vec::new(),
+                turn_summary_turns: Vec::new(),
+                forked_from_item: None,
+            };
+        };
+        let thread = entity.read(cx);
+        let turns = thread
+            .turns
+            .iter()
+            .map(|turn| t::TurnMeta {
+                id: turn.id.clone(),
+                user_item: turn.user_item,
+                end_item: turn.end_item,
+                provider: turn.provider.clone(),
+                requested_model: turn.requested_model.clone(),
+                resolved_model: turn.resolved_model.clone(),
+                effort: turn.effort.clone(),
+                submitted_at_ms: turn.submitted_at_ms,
+                dispatched_at_ms: turn.dispatched_at_ms,
+                first_response_at_ms: turn.first_response_at_ms,
+                ended_at_ms: turn.ended_at_ms,
+                status: turn.status.as_str().to_owned(),
+                turn_usage_reported: turn.turn_usage_reported,
+            })
+            .collect();
+        let request_turns = thread.tokens.requests.iter().map(|r| r.turn_id.clone()).collect();
+        let turn_summary_turns = thread.tokens.turns.iter().map(|t| t.turn_id.clone()).collect();
+        t::ThreadTurnLog {
+            turns,
+            request_turns,
+            turn_summary_turns,
+            forked_from_item: thread.forked_from_item,
+        }
+    }
+
     fn item_forkable(&mut self, thread: String, item: u64) -> bool {
         self.reads("item-forkable", &[Topic::ThreadItems], Read::Thread(&thread));
         let cx = self.app();

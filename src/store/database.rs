@@ -11,6 +11,58 @@ use super::{Index, ThreadSnapshot, ThreadWrite};
 
 static DATABASE: OnceLock<Database> = OnceLock::new();
 pub const NAME: &str = "conversations.sqlite";
+const HANDBACK: &str = "[Subagent hand-back]";
+
+pub(super) const TURNS_SCHEMA: &str = "CREATE TABLE turns(
+  thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  turn_index INTEGER NOT NULL,
+  turn_id TEXT NOT NULL,
+  user_item_id INTEGER,
+  end_item_id INTEGER,
+  provider TEXT NOT NULL,
+  requested_model TEXT,
+  resolved_model TEXT,
+  models TEXT,
+  effort TEXT,
+  status TEXT NOT NULL,
+  submitted_at_ms INTEGER,
+  dispatched_at_ms INTEGER,
+  first_response_at_ms INTEGER,
+  ended_at_ms INTEGER,
+  activity_at INTEGER,
+  token_coverage TEXT NOT NULL,
+  tokens_measured INTEGER NOT NULL,
+  usd_coverage TEXT NOT NULL,
+  usd_measured INTEGER NOT NULL,
+  input_tokens INTEGER,
+  output_tokens INTEGER,
+  cache_read_tokens INTEGER,
+  cache_written_5m_tokens INTEGER,
+  cache_written_1h_tokens INTEGER,
+  total_tokens INTEGER,
+  main_input_tokens INTEGER,
+  main_output_tokens INTEGER,
+  main_cache_read_tokens INTEGER,
+  main_cache_written_5m_tokens INTEGER,
+  main_cache_written_1h_tokens INTEGER,
+  sub_input_tokens INTEGER,
+  sub_output_tokens INTEGER,
+  sub_cache_read_tokens INTEGER,
+  sub_cache_written_5m_tokens INTEGER,
+  sub_cache_written_1h_tokens INTEGER,
+  cost_usd REAL,
+  main_cost_usd REAL,
+  sub_cost_usd REAL,
+  saved_usd REAL,
+  request_count INTEGER NOT NULL,
+  main_request_count INTEGER NOT NULL,
+  sub_request_count INTEGER NOT NULL,
+  tool_call_count INTEGER NOT NULL,
+  PRIMARY KEY(thread_id,turn_index),
+  UNIQUE(thread_id,turn_id)
+);
+CREATE INDEX turns_activity_provider ON turns(activity_at,provider);
+CREATE INDEX turns_turn_id ON turns(turn_id);";
 
 pub fn initialize(dir: &Path) -> Result<Index> {
     let (db, index, fresh) = block_on(open(dir))?;
@@ -39,7 +91,32 @@ async fn open(dir: &Path) -> Result<(Database, Index, bool)> {
     let version: i64 = rows.next().await?.context("missing schema version")?.get(0)?;
     drop(rows);
     let fresh = match version {
-        1 => false,
+        2 => false,
+        1 => {
+            let tx = conn.transaction().await?;
+            tx.execute_batch(TURNS_SCHEMA).await?;
+            let mut ids = Vec::new();
+            let mut rows = tx.query("SELECT id FROM threads", ()).await?;
+            loop {
+                let next = rows.next().await?;
+                let Some(row) = next else { break };
+                ids.push(row.get::<String>(0)?);
+            }
+            drop(rows);
+            for id in &ids {
+                let doc = read_document(&tx, id).await?;
+                if let Some(mut doc) = doc {
+                    let items = match doc["items"].take() {
+                        Value::Array(items) => items,
+                        _ => Vec::new(),
+                    };
+                    sync_turns(&tx, id, &doc, &items).await?;
+                }
+            }
+            tx.execute("PRAGMA user_version=2", ()).await?;
+            tx.commit().await?;
+            false
+        }
         0 => {
             let tx = conn.transaction().await?;
             let mut existing =
@@ -54,8 +131,9 @@ async fn open(dir: &Path) -> Result<(Database, Index, bool)> {
                   PRIMARY KEY(thread_id,position), UNIQUE(thread_id,item_id));",
             )
             .await?;
+            tx.execute_batch(TURNS_SCHEMA).await?;
             let fresh = import(&tx, dir).await?;
-            tx.execute("PRAGMA user_version=1", ()).await?;
+            tx.execute("PRAGMA user_version=2", ()).await?;
             if !fresh {
                 tx.execute("INSERT INTO settings VALUES ('import_backup_pending','1')", ()).await?;
             }
@@ -196,8 +274,13 @@ async fn put(c: &Connection, w: &ThreadWrite) -> Result<()> {
         ensure!(prefix.is_some(), "missing transcript prefix for thread {}", w.id);
     }
     doc["items"] = Value::Array(Vec::new());
-    c.execute("INSERT INTO threads(id,metadata) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET metadata=excluded.metadata WHERE metadata<>excluded.metadata",
-        (w.id.as_str(),doc.to_string())).await?;
+    let meta_changed = c
+        .execute(
+            "INSERT INTO threads(id,metadata) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET metadata=excluded.metadata WHERE metadata<>excluded.metadata",
+            (w.id.as_str(), doc.to_string()),
+        )
+        .await?;
+    let suffix_affects_turns = items.iter().any(item_affects_turns);
     {
         c.execute(
             "DELETE FROM items WHERE thread_id=? AND position>=?",
@@ -205,7 +288,7 @@ async fn put(c: &Connection, w: &ThreadWrite) -> Result<()> {
         )
         .await?;
         let mut insert = c.prepare("INSERT INTO items VALUES (?,?,?,?)").await?;
-        for (n, item) in items.into_iter().enumerate() {
+        for (n, item) in items.iter().enumerate() {
             insert
                 .execute((
                     w.id.as_str(),
@@ -216,7 +299,307 @@ async fn put(c: &Connection, w: &ThreadWrite) -> Result<()> {
                 .await?;
         }
     }
+    if w.from == 0 {
+        sync_turns(c, &w.id, &doc, &items).await?;
+    } else if meta_changed > 0 || suffix_affects_turns {
+        let mut all_items = Vec::new();
+        let mut rows = c
+            .query("SELECT payload FROM items WHERE thread_id=? ORDER BY position", [w.id.as_str()])
+            .await?;
+        while let Some(row) = rows.next().await? {
+            all_items.push(serde_json::from_str(&row.get::<String>(0)?)?);
+        }
+        drop(rows);
+        sync_turns(c, &w.id, &doc, &all_items).await?;
+    }
     Ok(())
+}
+
+fn item_affects_turns(item: &Value) -> bool {
+    let Some(kind) = item.get("kind").and_then(Value::as_object) else {
+        return false;
+    };
+    kind.contains_key("User") || kind.contains_key("Tool") || kind.contains_key("TurnEnd")
+}
+
+/// Reconcile a thread's turns via the shared [`crate::turn_usage::reconcile`]
+/// logic and replace its rows in `turns` inside the caller's transaction.
+pub(super) async fn sync_turns(
+    c: &Connection,
+    thread_id: &str,
+    metadata: &Value,
+    items: &[Value],
+) -> Result<()> {
+    let input = reconcile_input(thread_id, metadata, items);
+    let reconciled = crate::turn_usage::reconcile(&input);
+    c.execute("DELETE FROM turns WHERE thread_id=?", [thread_id]).await?;
+    if reconciled.turns.is_empty() {
+        return Ok(());
+    }
+    let mut insert = c
+        .prepare(
+            "INSERT INTO turns VALUES (\
+             ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .await?;
+    for turn in &reconciled.turns {
+        let total = turn.total_tokens();
+        let tok = |n: u64| turn.has_observed_tokens.then_some(n);
+        let models_json =
+            (!turn.models.is_empty()).then(|| serde_json::to_string(&turn.models)).transpose()?;
+        let params = vec![
+            turso::Value::Text(thread_id.to_owned()),
+            turso::Value::Integer(i64::try_from(turn.turn_index)?),
+            turso::Value::Text(turn.turn_id.clone()),
+            val_opt_u64(turn.user_item)?,
+            val_opt_u64(turn.end_item)?,
+            turso::Value::Text(turn.provider.clone()),
+            val_opt_str(turn.requested_model.as_deref()),
+            val_opt_str(turn.resolved_model.as_deref()),
+            val_opt_str(models_json.as_deref()),
+            val_opt_str(turn.effort.as_deref()),
+            turso::Value::Text(turn.status.as_str().to_owned()),
+            val_opt_u64(turn.submitted_at_ms)?,
+            val_opt_u64(turn.dispatched_at_ms)?,
+            val_opt_u64(turn.first_response_at_ms)?,
+            val_opt_u64(turn.ended_at_ms)?,
+            val_opt_u64(turn.activity_at)?,
+            turso::Value::Text(turn.token_coverage.as_str().to_owned()),
+            turso::Value::Integer(i64::from(turn.token_coverage.is_measured())),
+            turso::Value::Text(turn.usd_coverage.as_str().to_owned()),
+            turso::Value::Integer(i64::from(turn.usd_coverage.is_measured())),
+            val_opt_u64(tok(total.input))?,
+            val_opt_u64(tok(total.output))?,
+            val_opt_u64(tok(total.read))?,
+            val_opt_u64(tok(total.w5m))?,
+            val_opt_u64(tok(total.w1h))?,
+            val_opt_u64(tok(total.total()))?,
+            val_opt_u64(tok(turn.main.tokens.input))?,
+            val_opt_u64(tok(turn.main.tokens.output))?,
+            val_opt_u64(tok(turn.main.tokens.read))?,
+            val_opt_u64(tok(turn.main.tokens.w5m))?,
+            val_opt_u64(tok(turn.main.tokens.w1h))?,
+            val_opt_u64(tok(turn.sub.tokens.input))?,
+            val_opt_u64(tok(turn.sub.tokens.output))?,
+            val_opt_u64(tok(turn.sub.tokens.read))?,
+            val_opt_u64(tok(turn.sub.tokens.w5m))?,
+            val_opt_u64(tok(turn.sub.tokens.w1h))?,
+            val_opt_f64(turn.cost()),
+            val_opt_f64(turn.main.cost),
+            val_opt_f64(turn.sub.cost),
+            val_opt_f64(turn.saved()),
+            turso::Value::Integer(i64::try_from(turn.requests.len())?),
+            turso::Value::Integer(i64::try_from(turn.main_request_count())?),
+            turso::Value::Integer(i64::try_from(turn.sub_request_count())?),
+            turso::Value::Integer(i64::try_from(turn.tool_call_count)?),
+        ];
+        insert.execute(params).await?;
+    }
+    Ok(())
+}
+
+fn val_opt_u64(v: Option<u64>) -> Result<turso::Value> {
+    Ok(match v {
+        Some(n) => turso::Value::Integer(i64::try_from(n)?),
+        None => turso::Value::Null,
+    })
+}
+
+fn val_opt_str(v: Option<&str>) -> turso::Value {
+    match v {
+        Some(s) => turso::Value::Text(s.to_owned()),
+        None => turso::Value::Null,
+    }
+}
+
+fn val_opt_f64(v: Option<f64>) -> turso::Value {
+    match v.filter(|f| f.is_finite()) {
+        Some(f) => turso::Value::Real(f),
+        None => turso::Value::Null,
+    }
+}
+
+pub(super) fn reconcile_input(
+    thread_id: &str,
+    metadata: &Value,
+    items: &[Value],
+) -> crate::turn_usage::ReconcileInput {
+    let default_provider = metadata
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("hal.claude")
+        .to_owned();
+    let forked_from_item = metadata.get("forked_from_item").and_then(Value::as_u64);
+    let (users, tool_calls, turn_ends) = parse_items(items, forked_from_item);
+    crate::turn_usage::ReconcileInput {
+        thread_id: thread_id.to_owned(),
+        default_provider,
+        thread_running: false,
+        requests: parse_requests(metadata),
+        summaries: parse_summaries(metadata),
+        turn_ends,
+        turn_meta: parse_turn_meta(metadata),
+        users,
+        tool_calls,
+    }
+}
+
+fn parse_tokens(v: &Value) -> crate::turn_usage::Tokens {
+    crate::turn_usage::Tokens {
+        input: v.get("in").and_then(Value::as_u64).unwrap_or(0),
+        output: v.get("out").and_then(Value::as_u64).unwrap_or(0),
+        read: v.get("read").and_then(Value::as_u64).unwrap_or(0),
+        w5m: v.get("w5m").and_then(Value::as_u64).unwrap_or(0),
+        w1h: v.get("w1h").and_then(Value::as_u64).unwrap_or(0),
+    }
+}
+
+fn parse_requests(metadata: &Value) -> Vec<crate::turn_usage::RequestInput> {
+    metadata
+        .get("tokens")
+        .and_then(|t| t.get("requests"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|r| crate::turn_usage::RequestInput {
+                    turn_id: r.get("turn").and_then(Value::as_str).map(str::to_owned),
+                    item: r.get("item").and_then(Value::as_u64),
+                    at_ms: r.get("at_ms").and_then(Value::as_u64).unwrap_or(0),
+                    model: r.get("model").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    subagent: r.get("sub").and_then(Value::as_str).map(str::to_owned),
+                    tokens: parse_tokens(r),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_summaries(metadata: &Value) -> Vec<crate::turn_usage::TurnSummaryInput> {
+    metadata
+        .get("tokens")
+        .and_then(|t| t.get("turns"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    let item = t.get("item").and_then(Value::as_u64)?;
+                    let at_ms = t.get("at_ms").and_then(Value::as_u64).unwrap_or(0);
+                    let turn_id = t.get("turn").and_then(Value::as_str).map(str::to_owned);
+                    let models = t
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .map(|ms| {
+                            ms.iter()
+                                .map(|m| crate::turn_usage::ModelInput {
+                                    model: m
+                                        .get("model")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    tokens: parse_tokens(m),
+                                    cost: m.get("cost").and_then(Value::as_f64),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(crate::turn_usage::TurnSummaryInput { turn_id, item, at_ms, models })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_turn_meta(metadata: &Value) -> Vec<crate::turn_usage::TurnMetaInput> {
+    metadata
+        .get("turns")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|m| crate::turn_usage::TurnMetaInput {
+                    id: m.get("id").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    user_item: m.get("user_item").and_then(Value::as_u64),
+                    end_item: m.get("end_item").and_then(Value::as_u64),
+                    provider: m.get("provider").and_then(Value::as_str).map(str::to_owned),
+                    requested_model: m
+                        .get("requested_model")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    resolved_model: m
+                        .get("resolved_model")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    effort: m.get("effort").and_then(Value::as_str).map(str::to_owned),
+                    submitted_at_ms: m.get("submitted_at_ms").and_then(Value::as_u64),
+                    dispatched_at_ms: m.get("dispatched_at_ms").and_then(Value::as_u64),
+                    first_response_at_ms: m.get("first_response_at_ms").and_then(Value::as_u64),
+                    ended_at_ms: m.get("ended_at_ms").and_then(Value::as_u64),
+                    status: m
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(crate::turn_usage::TurnStatus::parse)
+                        .unwrap_or(crate::turn_usage::TurnStatus::Completed),
+                    turn_usage_reported: m
+                        .get("turn_usage_reported")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_items(
+    items: &[Value],
+    forked_from_item: Option<u64>,
+) -> (
+    Vec<crate::turn_usage::UserInput>,
+    Vec<crate::turn_usage::ToolCallInput>,
+    Vec<crate::turn_usage::TurnEndInput>,
+) {
+    let mut users = Vec::new();
+    let mut tool_calls = Vec::new();
+    let mut turn_ends = Vec::new();
+    for item in items {
+        let Some(id) = item.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        if forked_from_item.is_some_and(|boundary| id <= boundary) {
+            continue;
+        }
+        let at_ms = item.get("at").and_then(Value::as_u64).map(|s| s.saturating_mul(1000));
+        let turn_id = item.get("turn_id").and_then(Value::as_str).map(str::to_owned);
+        let Some(kind) = item.get("kind").and_then(Value::as_object) else {
+            continue;
+        };
+        if let Some(user) = kind.get("User") {
+            let text = user.get("text").and_then(Value::as_str).unwrap_or_default();
+            if !text.starts_with(HANDBACK) {
+                users.push(crate::turn_usage::UserInput { turn_id, item: id, at_ms });
+            }
+        } else if kind.contains_key("Tool") {
+            tool_calls.push(crate::turn_usage::ToolCallInput { turn_id, item: id });
+        } else if let Some(end) = kind.get("TurnEnd") {
+            let result = end.get("result");
+            turn_ends.push(crate::turn_usage::TurnEndInput {
+                turn_id,
+                item: id,
+                at_ms,
+                cost: end.get("turn_cost").and_then(Value::as_f64),
+                output_tokens: result.and_then(|r| r.get("output_tokens")).and_then(Value::as_u64),
+                is_error: result
+                    .and_then(|r| r.get("is_error"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                subtype: result
+                    .and_then(|r| r.get("subtype"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            });
+        }
+    }
+    (users, tool_calls, turn_ends)
 }
 
 pub(super) async fn commit(
@@ -324,6 +707,110 @@ mod tests {
             let (db, _, _) = open(&dir).await.unwrap();
             assert!(read_document(&db.connect().unwrap(), "b").await.unwrap().is_none());
             assert_eq!(fs::read_to_string(legacy.join("b.json")).unwrap(), doc.to_string());
+            drop(db);
+            fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    #[test]
+    fn migrates_v1_database_to_v2_and_syncs_turns_on_incremental_writes() {
+        block_on(async {
+            let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(NAME);
+            // Seed a v1 database (without the turns table).
+            let v1 = Builder::new_local(path.to_str().unwrap()).build().await.unwrap();
+            let c = v1.connect().unwrap();
+            c.execute_batch(
+                "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE threads(id TEXT PRIMARY KEY, metadata TEXT NOT NULL);
+                 CREATE TABLE items(thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                   position INTEGER NOT NULL, item_id INTEGER NOT NULL, payload TEXT NOT NULL,
+                   PRIMARY KEY(thread_id,position), UNIQUE(thread_id,item_id));
+                 PRAGMA user_version=1;",
+            )
+            .await
+            .unwrap();
+            c.execute(
+                "INSERT INTO settings VALUES ('index', ?)",
+                [json!({"projects":[{"path":"/p","threads":["t1"]}],"archived":[]}).to_string()],
+            )
+            .await
+            .unwrap();
+            let meta = json!({
+                "id": "t1", "cwd": "/p", "provider": "hal.codex", "mode": "Auto",
+                "total_cost": 0.0, "created_at": 1000, "updated_at": 1010,
+                "tokens": {"requests": [{"at_ms": 1005000, "model": "gpt-6", "in": 50, "out": 20, "read": 400}], "turns": []},
+                "items": []
+            });
+            c.execute("INSERT INTO threads VALUES ('t1', ?)", [meta.to_string()]).await.unwrap();
+            let end = json!({"id": 2, "at": 1010, "kind": {"TurnEnd": {"result": {"is_error": false, "subtype": "success"}, "turn_cost": null}}});
+            c.execute("INSERT INTO items VALUES ('t1', 0, 2, ?)", [end.to_string()]).await.unwrap();
+            drop(c);
+            drop(v1);
+
+            // Opening migrates v1 -> v2 and backfills turns.
+            let (db, _, fresh) = open(&dir).await.unwrap();
+            assert!(!fresh);
+            let c = db.connect().unwrap();
+            let ver: i64 = c
+                .query("PRAGMA user_version", ())
+                .await
+                .unwrap()
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get(0)
+                .unwrap();
+            assert_eq!(ver, 2);
+            let mut rows = c
+                .query("SELECT provider, token_coverage, usd_coverage, total_tokens FROM turns WHERE thread_id='t1'", ())
+                .await
+                .unwrap();
+            let row = rows.next().await.unwrap().unwrap();
+            assert_eq!(row.get::<String>(0).unwrap(), "hal.codex");
+            assert_eq!(row.get::<String>(1).unwrap(), "derived");
+            assert_eq!(row.get::<String>(2).unwrap(), "missing_price");
+            assert_eq!(row.get::<i64>(3).unwrap(), 470);
+            drop(rows);
+
+            // Incremental streaming write (assistant delta only) keeps turns intact, then TurnEnd adds turn 2.
+            let mut patch = meta.clone();
+            patch["items"] = json!([{"id": 3, "at": 1020, "kind": {"Assistant": {"text": "stream", "streaming": true}}}]);
+            let mut w1 = ThreadWrite::new("t1".into(), serde_json::to_vec(&patch).unwrap());
+            w1.from = 1;
+            commit(&db, &[&w1], &[], None).await.unwrap();
+            let count: i64 = c
+                .query("SELECT count(*) FROM turns WHERE thread_id='t1'", ())
+                .await
+                .unwrap()
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get(0)
+                .unwrap();
+            assert_eq!(count, 1);
+
+            let mut patch2 = meta.clone();
+            patch2["items"] = json!([{"id": 4, "at": 1030, "kind": {"TurnEnd": {"result": {"is_error": false, "subtype": "success"}, "turn_cost": null}}}]);
+            let mut w2 = ThreadWrite::new("t1".into(), serde_json::to_vec(&patch2).unwrap());
+            w2.from = 2;
+            commit(&db, &[&w2], &[], None).await.unwrap();
+            let count2: i64 = c
+                .query("SELECT count(*) FROM turns WHERE thread_id='t1'", ())
+                .await
+                .unwrap()
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get(0)
+                .unwrap();
+            assert_eq!(count2, 2);
+
+            drop(c);
             drop(db);
             fs::remove_dir_all(dir).unwrap();
         });

@@ -29,7 +29,7 @@ use crate::{
     import::ImportOrigin,
     project,
     store::{self, ThreadSnapshot, ThreadSnapshotRef},
-    tokens::TokenLog,
+    tokens::{TokenLog, TurnRecord, TurnStatus},
 };
 
 pub fn model_label(value: Option<&str>) -> SharedString {
@@ -158,6 +158,9 @@ pub struct Item {
     /// turn left it. Read just after the turn ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<git::Snapshot>,
+    /// Stable turn id this item belongs to, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
 }
 
 /// A message in an agent's session transcript.
@@ -187,6 +190,9 @@ pub struct Outgoing {
     #[serde(default)]
     pub attachments: Vec<Attachment>,
     pub state: OutgoingState,
+    /// When the user/caller originally submitted this message (unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_at_ms: Option<u64>,
     #[serde(flatten)]
     pub envelope: Envelope,
 }
@@ -487,6 +493,12 @@ pub struct Thread {
     pub imported: Option<ImportOrigin>,
     /// Tokens per API request and per turn (`token-usage`).
     pub tokens: TokenLog,
+    /// Per-turn attribution and timing metadata going forward.
+    pub turns: Vec<TurnRecord>,
+    /// Highest transcript item id inherited from a parent thread on fork.
+    pub forked_from_item: Option<u64>,
+    /// Stable id of the turn currently in flight, if any.
+    active_turn: Option<String>,
     /// Token usage changed since plugins last heard (see
     /// [`Thread::take_tokens_changed`]).
     tokens_changed: bool,
@@ -609,6 +621,9 @@ pub struct ThreadHandoff {
     /// See `Thread::turn_usage`.
     #[serde(default)]
     turn_usage: Option<Vec<ModelUsage>>,
+    /// See `Thread::active_turn`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_turn: Option<String>,
 }
 
 /// The main agent's latest message (see `Thread::open_message`).
@@ -730,6 +745,9 @@ impl Thread {
             took_in_message: false,
             imported: None,
             tokens: TokenLog::default(),
+            turns: Vec::new(),
+            forked_from_item: None,
+            active_turn: None,
             tokens_changed: false,
             tokens_revision: crate::tokens::next_revision(),
             open_message: OpenMessage::default(),
@@ -879,6 +897,8 @@ impl Thread {
         thread.checkpoint = snapshot.checkpoint;
         thread.imported = snapshot.imported;
         thread.tokens = snapshot.tokens;
+        thread.turns = snapshot.turns;
+        thread.forked_from_item = snapshot.forked_from_item;
         if let Some(path) = moved_to {
             let waiting =
                 if thread.outbox.is_empty() { "" } else { " Your message is still queued." };
@@ -910,6 +930,16 @@ impl Thread {
     fn settle_interrupted(&mut self) {
         // The app quit, and the session's processes with it.
         self.tasks.session_ended();
+        self.active_turn = None;
+        for turn in &mut self.turns {
+            if turn.status == TurnStatus::Running {
+                turn.status = TurnStatus::Interrupted;
+                if turn.end_item.is_none() {
+                    turn.turn_usage_reported = false;
+                }
+                self.persist_dirty = true;
+            }
+        }
         // The process that would have read a steered message is gone: send it
         // again after the next turn instead.
         for outgoing in &mut self.outbox {
@@ -975,6 +1005,8 @@ impl Thread {
             tasks: &self.tasks,
             finished_unseen: self.finished_unseen,
             tokens: &self.tokens,
+            turns: &self.turns,
+            forked_from_item: self.forked_from_item,
             items: &self.items,
         }
     }
@@ -1193,6 +1225,10 @@ impl Thread {
             ItemKind::User { .. } | ItemKind::TurnEnd { .. } => self.checkpoint.clone(),
             _ => None,
         };
+        let turn_id = match &kind {
+            ItemKind::Notice { .. } => None,
+            _ => self.active_turn.clone(),
+        };
         self.items.push(Item {
             id: self.next_item_id,
             kind,
@@ -1200,10 +1236,76 @@ impl Thread {
             fork_from,
             message: None,
             git: None,
+            turn_id,
         });
         self.next_item_id += 1;
         self.mark_dirty(ix);
         ix
+    }
+
+    /// Start tracking a new turn and return its stable turn id.
+    fn begin_turn(
+        &mut self,
+        submitted_at_ms: Option<u64>,
+        dispatched_at_ms: Option<u64>,
+        user_item: Option<u64>,
+    ) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.turns.push(TurnRecord {
+            id: id.clone(),
+            user_item,
+            end_item: None,
+            provider: self.provider.clone(),
+            requested_model: self.model.clone(),
+            resolved_model: self.resolved_model.clone(),
+            effort: self.effort.clone(),
+            submitted_at_ms,
+            dispatched_at_ms,
+            first_response_at_ms: None,
+            ended_at_ms: None,
+            status: TurnStatus::Running,
+            interrupted: false,
+            turn_usage_reported: false,
+        });
+        self.active_turn = Some(id.clone());
+        self.persist_dirty = true;
+        id
+    }
+
+    fn active_turn_mut(&mut self) -> Option<&mut TurnRecord> {
+        let active = self.active_turn.as_deref()?;
+        self.turns.iter_mut().rev().find(|t| t.id == active)
+    }
+
+    /// Return the active turn id, opening a new record if the provider started
+    /// emitting turn events without going through `send_with`.
+    fn ensure_active_turn(&mut self) -> String {
+        if let Some(id) = self.active_turn.clone() {
+            return id;
+        }
+        self.begin_turn(None, None, None)
+    }
+
+    /// Record the first visible assistant output timestamp for the running turn.
+    fn note_first_response(&mut self) {
+        if let Some(turn) = self.active_turn_mut()
+            && turn.first_response_at_ms.is_none()
+        {
+            turn.first_response_at_ms = Some(store::now_unix_ms());
+            self.persist_dirty = true;
+        }
+    }
+
+    fn finish_active_turn(&mut self, end_item: Option<u64>, ended_at_ms: u64, status: TurnStatus) {
+        if let Some(turn) = self.active_turn_mut() {
+            if let Some(item) = end_item {
+                turn.end_item = Some(item);
+            }
+            turn.ended_at_ms = Some(ended_at_ms);
+            turn.status = status;
+        }
+        self.active_turn = None;
+        self.persist_dirty = true;
     }
 
     /// The agent kept a message under `id`: note it on its item, the first
@@ -1364,22 +1466,33 @@ impl Thread {
         envelope: Envelope,
         cx: &mut Context<Self>,
     ) {
+        self.dispatch_with(text, attachments, envelope, Some(store::now_unix_ms()), cx);
+    }
+
+    fn dispatch_with(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        envelope: Envelope,
+        submitted_at_ms: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         let text = text.trim().to_owned();
         if text.is_empty() && attachments.is_empty() {
             return;
         }
         if self.worktree_pending.is_some() || self.resume_pending.is_some() {
-            self.hold(text, attachments, envelope, cx);
+            self.hold(text, attachments, envelope, submitted_at_ms, cx);
             return;
         }
         if self.is_running() {
-            self.steer(text, attachments, envelope, cx);
+            self.steer(text, attachments, envelope, submitted_at_ms, cx);
             return;
         }
         if self.session.is_none()
             && let Some(session_id) = self.resume_to_prepare()
         {
-            let id = self.hold(text, attachments, envelope, cx);
+            let id = self.hold(text, attachments, envelope, submitted_at_ms, cx);
             return self.prepare_resume(session_id, id, cx);
         }
         if self.title.is_none() {
@@ -1403,12 +1516,13 @@ impl Thread {
                 return;
             }
         };
-        self.push(ItemKind::User {
+        let user_ix = self.push(ItemKind::User {
             text,
             attachments,
             sender: envelope.sender,
             meta: envelope.meta,
         });
+        let user_item_id = self.items[user_ix].id;
 
         if self.session.is_none()
             && let Err(err) = self.start_session(cx)
@@ -1423,6 +1537,14 @@ impl Thread {
             self.session.as_ref().map(|s| s.send(AgentCommand::Send { content })).unwrap_or(Ok(()));
         match result {
             Ok(()) => {
+                let turn_id = self.begin_turn(
+                    submitted_at_ms,
+                    Some(store::now_unix_ms()),
+                    Some(user_item_id),
+                );
+                self.items[user_ix].turn_id = Some(turn_id);
+                self.mark_dirty(user_ix);
+                self.tokens_touched();
                 self.written.push_back(Written { id: None, text: Some(wire) });
                 self.set_running(true, cx);
             }
@@ -1442,10 +1564,11 @@ impl Thread {
         text: String,
         attachments: Vec<Attachment>,
         envelope: Envelope,
+        submitted_at_ms: Option<u64>,
         cx: &mut Context<Self>,
     ) {
         let Some(session) = &self.session else {
-            return self.queue_with(text, attachments, envelope, cx);
+            return self.queue_with_submitted(text, attachments, envelope, submitted_at_ms, cx);
         };
         let wire = wire_text(&text, &envelope);
         let written = message_content(&wire, &attachments).and_then(|content| {
@@ -1464,6 +1587,7 @@ impl Thread {
             text,
             attachments,
             state: OutgoingState::Steering,
+            submitted_at_ms,
             envelope,
         });
         self.written.push_back(Written { id: Some(id), text: Some(wire) });
@@ -1492,14 +1616,25 @@ impl Thread {
         envelope: Envelope,
         cx: &mut Context<Self>,
     ) {
+        self.queue_with_submitted(text, attachments, envelope, Some(store::now_unix_ms()), cx);
+    }
+
+    fn queue_with_submitted(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        envelope: Envelope,
+        submitted_at_ms: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         let text = text.trim().to_owned();
         if text.is_empty() && attachments.is_empty() {
             return;
         }
         if !self.is_running() && self.worktree_pending.is_none() {
-            return self.send_with(text, attachments, envelope, cx);
+            return self.dispatch_with(text, attachments, envelope, submitted_at_ms, cx);
         }
-        self.hold(text, attachments, envelope, cx);
+        self.hold(text, attachments, envelope, submitted_at_ms, cx);
     }
 
     /// Put a message in the outbox as queued, to go out later. Its outbox id.
@@ -1508,6 +1643,7 @@ impl Thread {
         text: String,
         attachments: Vec<Attachment>,
         envelope: Envelope,
+        submitted_at_ms: Option<u64>,
         cx: &mut Context<Self>,
     ) -> u64 {
         let id = self.next_outgoing_id;
@@ -1517,6 +1653,7 @@ impl Thread {
             text,
             attachments,
             state: OutgoingState::Queued,
+            submitted_at_ms,
             envelope,
         });
         self.persist_dirty = true;
@@ -1589,7 +1726,13 @@ impl Thread {
         {
             let next = self.outbox.remove(ix);
             self.persist_dirty = true;
-            self.send_with(next.text, next.attachments, next.envelope, cx);
+            self.dispatch_with(
+                next.text,
+                next.attachments,
+                next.envelope,
+                next.submitted_at_ms,
+                cx,
+            );
         }
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
@@ -1783,7 +1926,13 @@ impl Thread {
         if let Some(ix) = self.outbox.iter().position(|o| o.state == OutgoingState::Queued) {
             let next = self.outbox.remove(ix);
             self.persist_dirty = true;
-            self.send_with(next.text, next.attachments, next.envelope, cx);
+            self.dispatch_with(
+                next.text,
+                next.attachments,
+                next.envelope,
+                next.submitted_at_ms,
+                cx,
+            );
         }
     }
 
@@ -1823,7 +1972,13 @@ impl Thread {
         };
         let outgoing = self.outbox.remove(ix);
         self.persist_dirty = true;
-        self.send_with(outgoing.text, outgoing.attachments, outgoing.envelope, cx);
+        self.dispatch_with(
+            outgoing.text,
+            outgoing.attachments,
+            outgoing.envelope,
+            outgoing.submitted_at_ms,
+            cx,
+        );
     }
 
     /// Take back a queued message (steered ones are already with Claude).
@@ -1848,10 +2003,26 @@ impl Thread {
         if echoed.is_empty() {
             log!("[thread {}] an echo of nothing it wrote", self.id);
         }
+        let mut first_delivered: Option<(usize, Option<u64>)> = None;
         for id in echoed.into_iter().filter_map(|w| w.id) {
-            self.deliver(id);
+            if let Some(delivered) = self.deliver(id) {
+                first_delivered.get_or_insert(delivered);
+            }
         }
         if !self.is_running() {
+            if self.active_turn.is_none() {
+                let (user_ix, submitted) = match first_delivered {
+                    Some((ix, submitted)) => (Some(ix), submitted),
+                    None => (None, None),
+                };
+                let user_item = user_ix.map(|ix| self.items[ix].id);
+                let tid = self.begin_turn(submitted, Some(store::now_unix_ms()), user_item);
+                if let Some(ix) = user_ix {
+                    self.items[ix].turn_id = Some(tid);
+                    self.mark_dirty(ix);
+                }
+                self.tokens_touched();
+            }
             self.set_running(true, cx);
         }
     }
@@ -1862,7 +2033,7 @@ impl Thread {
     fn peer_message(&mut self, peer: &protocol::PeerMessage, cx: &mut Context<Self>) {
         let sender = Self::peer_sender(peer, cx);
         let text = Sender::strip_header(&peer.body).trim().to_owned();
-        self.push(ItemKind::User {
+        let user_ix = self.push(ItemKind::User {
             text,
             attachments: Vec::new(),
             sender: Some(sender),
@@ -1874,6 +2045,13 @@ impl Thread {
         self.updated_at = store::now_unix();
         self.persist_dirty = true;
         if !self.is_running() {
+            if self.active_turn.is_none() {
+                let user_item = self.items[user_ix].id;
+                let tid = self.begin_turn(None, Some(store::now_unix_ms()), Some(user_item));
+                self.items[user_ix].turn_id = Some(tid);
+                self.mark_dirty(user_ix);
+                self.tokens_touched();
+            }
             self.set_running(true, cx);
         }
         cx.emit(ThreadEvent::MetadataChanged);
@@ -1913,16 +2091,16 @@ impl Thread {
     }
 
     /// Move a steered message from the outbox into the transcript.
-    fn deliver(&mut self, id: u64) {
-        if let Some(ix) = self.outbox.iter().position(|o| o.id == id) {
-            let outgoing = self.outbox.remove(ix);
-            self.push(ItemKind::User {
-                text: outgoing.text,
-                attachments: outgoing.attachments,
-                sender: outgoing.envelope.sender,
-                meta: outgoing.envelope.meta,
-            });
-        }
+    fn deliver(&mut self, id: u64) -> Option<(usize, Option<u64>)> {
+        let ix = self.outbox.iter().position(|o| o.id == id)?;
+        let outgoing = self.outbox.remove(ix);
+        let item_ix = self.push(ItemKind::User {
+            text: outgoing.text,
+            attachments: outgoing.attachments,
+            sender: outgoing.envelope.sender,
+            meta: outgoing.envelope.meta,
+        });
+        Some((item_ix, outgoing.submitted_at_ms))
     }
 
     /// The process is gone with messages it may not have read: send them again
@@ -1937,6 +2115,10 @@ impl Thread {
     pub fn interrupt(&mut self, cx: &mut Context<Self>) {
         if !self.is_running() {
             return;
+        }
+        if let Some(turn) = self.active_turn_mut() {
+            turn.interrupted = true;
+            self.persist_dirty = true;
         }
         // Withdraw any prompt the user hasn't answered; the CLI cancels it too.
         self.resolve_pending_permissions(false);
@@ -1986,6 +2168,7 @@ impl Thread {
             self.provider = provider;
         }
         self.model = model;
+        self.resolved_model = None;
         self.persist_dirty = true;
         if let Some(session) = &self.session {
             let value = self.model.as_deref().unwrap_or("default");
@@ -2350,6 +2533,7 @@ impl Thread {
             scheduled: self.scheduled.clone(),
             open_message: self.open_message.clone(),
             turn_usage: self.turn_usage.clone(),
+            active_turn: self.active_turn.clone(),
         };
         Some(handoff)
     }
@@ -2377,6 +2561,7 @@ impl Thread {
         self.open_message = handoff.open_message;
         self.pending_title = handoff.pending_title;
         self.turn_usage = handoff.turn_usage;
+        self.active_turn = handoff.active_turn;
         self.block_items = handoff.block_items.into_iter().collect();
         self.streamed = handoff.streamed.into_iter().collect();
         drop_missing_items(self.items.len(), &mut self.block_items, &mut self.streamed);
@@ -2529,7 +2714,13 @@ impl Thread {
                     self.set_work_dir(PathBuf::from(cwd), cx);
                 }
                 self.session_id = Some(session_id);
-                self.resolved_model = model;
+                self.resolved_model = model.clone();
+                if let Some(model) = model.filter(|m| !m.is_empty())
+                    && let Some(turn) = self.active_turn_mut()
+                {
+                    turn.resolved_model = Some(model);
+                    self.persist_dirty = true;
+                }
                 // The agent is the source of truth (e.g. it leaves plan mode itself).
                 if let Some(mode) = permission_mode
                     && mode != self.mode
@@ -2539,6 +2730,7 @@ impl Thread {
                 }
             }
             AgentEvent::MessageStart { message_id } => {
+                self.ensure_active_turn();
                 self.open_message = OpenMessage::new(&message_id, self.next_item_id);
                 self.current_message = message_id;
                 self.block_items.clear();
@@ -2665,7 +2857,18 @@ impl Thread {
                 }
             }
             AgentEvent::Usage(usage) => self.request_usage(&usage),
-            AgentEvent::TurnUsage { models } => self.turn_usage = Some(models),
+            AgentEvent::TurnUsage { models } => {
+                self.ensure_active_turn();
+                if let Some(turn) = self.active_turn_mut()
+                    && turn.resolved_model.is_none()
+                    && let Some(model) =
+                        models.first().map(|m| m.model.clone()).filter(|m| !m.is_empty())
+                {
+                    turn.resolved_model = Some(model);
+                    self.persist_dirty = true;
+                }
+                self.turn_usage = Some(models);
+            }
             AgentEvent::Result(result) => {
                 if let Some(PendingTitle { model, excerpt, placeholder }) =
                     self.pending_title.take()
@@ -2682,6 +2885,7 @@ impl Thread {
                 }
                 self.finish_streaming();
                 let result_failed = result.is_error;
+                let result_subtype = result.subtype.clone();
                 let turn_cost = self.turn_cost(result.cost_usd);
                 if result.is_error
                     && let Some(text) = result.result.clone().filter(|t| !t.is_empty())
@@ -2692,15 +2896,27 @@ impl Thread {
                     self.updated_at = store::now_unix();
                 }
                 self.refresh_location(cx);
+                let turn_id = self.ensure_active_turn();
                 let end = self.push(ItemKind::TurnEnd { result, turn_cost });
+                let end_item_id = self.items[end].id;
+                let now_ms = store::now_unix_ms();
                 // Whatever is still waiting for its message's id won't get it.
                 self.unnamed_from = self.next_item_id;
-                self.record_git(self.items[end].id, cx);
+                self.record_git(end_item_id, cx);
                 if let Some(models) = self.turn_usage.take() {
-                    self.tokens.turn(models, self.items[end].id, store::now_unix_ms());
-                    self.tokens_touched();
+                    self.tokens.turn(models, end_item_id, now_ms, Some(turn_id));
+                    if let Some(turn) = self.active_turn_mut() {
+                        turn.turn_usage_reported = true;
+                    }
                 }
+                let turn_status = if self.active_turn_mut().is_some_and(|t| t.interrupted) {
+                    TurnStatus::Interrupted
+                } else {
+                    TurnStatus::from_turn_end(result_failed, &result_subtype)
+                };
+                self.finish_active_turn(Some(end_item_id), now_ms, turn_status);
                 self.tokens.turn_ended();
+                self.tokens_touched();
                 self.resolve_pending_permissions(false);
                 let succeeded = !result_failed;
                 self.set_running(false, cx);
@@ -2725,7 +2941,13 @@ impl Thread {
                 {
                     let next = self.outbox.remove(ix);
                     self.persist_dirty = true;
-                    self.send_with(next.text, next.attachments, next.envelope, cx);
+                    self.dispatch_with(
+                        next.text,
+                        next.attachments,
+                        next.envelope,
+                        next.submitted_at_ms,
+                        cx,
+                    );
                 }
             }
             AgentEvent::Task(event) => {
@@ -2753,6 +2975,14 @@ impl Thread {
                 self.turn_usage = None;
                 self._events = None;
                 self.scheduled = Scheduled::default();
+                if let Some(turn) = self.active_turn_mut() {
+                    // Pending TurnUsage was dropped before Result, so nothing was saved.
+                    turn.turn_usage_reported = false;
+                }
+                if self.active_turn.is_some() {
+                    self.finish_active_turn(None, store::now_unix_ms(), TurnStatus::Interrupted);
+                    self.tokens_touched();
+                }
                 if self.tasks.session_ended() {
                     self.persist_dirty = true;
                     cx.emit(ThreadEvent::MetadataChanged);
@@ -2784,6 +3014,7 @@ impl Thread {
     }
 
     fn block_start(&mut self, index: usize, kind: BlockKind) {
+        self.ensure_active_turn();
         let msg = self.current_message.clone();
         let ix = match kind {
             BlockKind::Text => {
@@ -2800,10 +3031,15 @@ impl Thread {
                 self.streamed.entry(msg).or_default().push((StreamedKind::Thinking, ix, false));
                 ix
             }
-            BlockKind::ToolUse { id, name } => match self.find_tool(&id) {
-                Some(ix) => ix,
-                None => self.push(ItemKind::Tool(Box::new(ToolCall::new(id, name, Value::Null)))),
-            },
+            BlockKind::ToolUse { id, name } => {
+                self.note_first_response();
+                match self.find_tool(&id) {
+                    Some(ix) => ix,
+                    None => {
+                        self.push(ItemKind::Tool(Box::new(ToolCall::new(id, name, Value::Null))))
+                    }
+                }
+            }
             BlockKind::Other => return,
         };
         self.block_items.insert(index, ix);
@@ -2816,11 +3052,21 @@ impl Thread {
         let Some(item) = self.items.get_mut(ix) else {
             return;
         };
-        match (&mut item.kind, delta) {
-            (ItemKind::Assistant { text, .. }, Delta::Text(chunk)) => text.push_str(&chunk),
-            (ItemKind::Thinking { text, .. }, Delta::Thinking(chunk)) => text.push_str(&chunk),
-            (ItemKind::Tool(tool), Delta::InputJson(chunk)) => tool.partial_input.push_str(&chunk),
+        let visible = match (&mut item.kind, delta) {
+            (ItemKind::Assistant { text, .. }, Delta::Text(chunk))
+            | (ItemKind::Thinking { text, .. }, Delta::Thinking(chunk)) => {
+                let non_empty = !chunk.is_empty();
+                text.push_str(&chunk);
+                non_empty
+            }
+            (ItemKind::Tool(tool), Delta::InputJson(chunk)) => {
+                tool.partial_input.push_str(&chunk);
+                false
+            }
             _ => return,
+        };
+        if visible {
+            self.note_first_response();
         }
         self.mark_dirty(ix);
     }
@@ -2880,8 +3126,8 @@ impl Thread {
             id => id,
         };
         let message_id = match usage.message_id.as_str() {
-            "" if own => latest,
-            id => id,
+            "" if own => latest.to_owned(),
+            id => id.to_owned(),
         };
         // Its first reply item (a user message or notice may come between).
         let open = own && self.open_message.id == message_id;
@@ -2905,8 +3151,29 @@ impl Thread {
             })
             .flatten();
         let hint = self.open_message.request.filter(|_| open);
-        let (ix, changed) =
-            self.tokens.request(usage, message_id, hint, item, store::now_unix_ms());
+        let turn_id = if let Some(parent) = usage.parent_tool_use_id.as_deref() {
+            self.find_tool(parent)
+                .and_then(|ix| self.items[ix].turn_id.clone())
+                .or_else(|| self.active_turn.clone())
+        } else {
+            Some(self.ensure_active_turn())
+        };
+        if own
+            && let Some(model) = usage.model.as_deref().filter(|m| !m.is_empty())
+            && let Some(turn) = self.active_turn_mut()
+            && turn.resolved_model.is_none()
+        {
+            turn.resolved_model = Some(model.to_owned());
+            self.persist_dirty = true;
+        }
+        let (ix, changed) = self.tokens.request(
+            usage,
+            &message_id,
+            hint,
+            item,
+            turn_id.as_deref(),
+            store::now_unix_ms(),
+        );
         if open {
             self.open_message.request = Some(ix);
         }
@@ -2930,6 +3197,16 @@ impl Thread {
 
     /// Reconcile a complete assistant message with what was streamed.
     fn assistant_message(&mut self, message_id: &str, blocks: Vec<ContentBlock>) {
+        self.ensure_active_turn();
+        let has_visible = blocks.iter().any(|b| match b {
+            ContentBlock::ToolUse { .. } => true,
+            ContentBlock::Text { text } | ContentBlock::Thinking { text } => {
+                !text.trim().is_empty()
+            }
+        });
+        if has_visible {
+            self.note_first_response();
+        }
         for block in blocks {
             match block {
                 ContentBlock::ToolUse { id, name, input } => match self.find_tool(&id) {
@@ -3054,6 +3331,8 @@ impl Thread {
     }
 
     fn permission_request(&mut self, request: PermissionRequest) {
+        self.ensure_active_turn();
+        self.note_first_response();
         let ix =
             request.tool_use_id.as_deref().and_then(|id| self.find_tool(id)).unwrap_or_else(|| {
                 let id = request.tool_use_id.clone().unwrap_or_default();
@@ -3515,6 +3794,7 @@ mod tests {
             text: "Later".into(),
             attachments: Vec::new(),
             state: OutgoingState::Queued,
+            submitted_at_ms: None,
             envelope: Envelope::default(),
         });
         assert!(!thread.is_idle(0));
@@ -3571,6 +3851,7 @@ mod tests {
             text: "Carry on".into(),
             attachments: Vec::new(),
             state: OutgoingState::Queued,
+            submitted_at_ms: None,
             envelope: Envelope::default(),
         });
         let bytes = store::encode_thread(&thread.snapshot()).unwrap();
@@ -3616,6 +3897,7 @@ mod tests {
             text: "Fix it".into(),
             attachments: Vec::new(),
             state: OutgoingState::Queued,
+            submitted_at_ms: None,
             envelope: Envelope::default(),
         });
         let bytes = store::encode_thread(&thread.snapshot()).unwrap();
@@ -3939,6 +4221,103 @@ mod tests {
                 assert!(t.turn_usage.is_some());
                 t.handle_event(0, AgentEvent::Exited { code: Some(0) }, cx);
                 assert!(t.turn_usage.is_none());
+            });
+        });
+    }
+
+    #[test]
+    fn captures_stable_turn_ids_attribution_timestamps_and_late_subagent_usage() {
+        use protocol::{RequestUsage, TokenCounts};
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some("opus".into()),
+                    Some("high".into()),
+                    PermissionMode::Auto,
+                    Some("hal.claude".into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                // Start turn 1 with observable submitted & dispatched timestamps.
+                let user_ix = t.push(ItemKind::User {
+                    text: "investigate".into(),
+                    attachments: Vec::new(),
+                    sender: None,
+                    meta: Meta::new(),
+                });
+                let user_id = t.items[user_ix].id;
+                let tid1 = t.begin_turn(Some(10_000), Some(10_250), Some(user_id));
+                t.items[user_ix].turn_id = Some(tid1.clone());
+
+                let main_tok =
+                    TokenCounts { input: 100, output: 40, cache_read: 500, ..Default::default() };
+                for ev in [
+                    AgentEvent::SessionInfo {
+                        session_id: "s1".into(),
+                        cwd: None,
+                        model: Some("claude-opus-4-6".into()),
+                        permission_mode: None,
+                        skills: Vec::new(),
+                    },
+                    AgentEvent::MessageStart { message_id: "m1".into() },
+                    AgentEvent::BlockStart {
+                        index: 0,
+                        kind: BlockKind::ToolUse { id: "toolu_bg".into(), name: "Agent".into() },
+                    },
+                    AgentEvent::Usage(RequestUsage {
+                        message_id: "m1".into(),
+                        parent_tool_use_id: None,
+                        model: Some("claude-opus-4-6".into()),
+                        tokens: main_tok,
+                        writes_unsplit: false,
+                    }),
+                    AgentEvent::TurnUsage {
+                        models: vec![protocol::ModelUsage {
+                            model: "claude-opus-4-6".into(),
+                            tokens: main_tok,
+                            cost_usd: Some(0.12),
+                        }],
+                    },
+                    AgentEvent::Result(TurnResult {
+                        subtype: "success".into(),
+                        cost_usd: Some(0.12),
+                        output_tokens: Some(40),
+                        ..Default::default()
+                    }),
+                    // Late background subagent request arriving after turn 1 ended still links to tid1!
+                    AgentEvent::Usage(RequestUsage {
+                        message_id: "sub1".into(),
+                        parent_tool_use_id: Some("toolu_bg".into()),
+                        model: Some("claude-haiku".into()),
+                        tokens: TokenCounts { input: 50, output: 10, ..Default::default() },
+                        writes_unsplit: false,
+                    }),
+                ] {
+                    t.handle_event(0, ev, cx);
+                }
+
+                assert_eq!(t.turns.len(), 1);
+                let rec = &t.turns[0];
+                assert_eq!(rec.id, tid1);
+                assert_eq!(rec.provider.as_deref(), Some("hal.claude"));
+                assert_eq!(rec.requested_model.as_deref(), Some("hal.claude:opus"));
+                assert_eq!(rec.resolved_model.as_deref(), Some("claude-opus-4-6"));
+                assert_eq!(rec.effort.as_deref(), Some("high"));
+                assert_eq!(rec.submitted_at_ms, Some(10_000));
+                assert_eq!(rec.dispatched_at_ms, Some(10_250));
+                assert!(rec.first_response_at_ms.is_some());
+                assert!(rec.ended_at_ms.is_some());
+                assert_eq!(rec.status, TurnStatus::Completed);
+                assert!(rec.turn_usage_reported);
+                // Tool item, TurnEnd item, both requests (including late subagent), and turn summary share tid1.
+                assert!(t.items.iter().all(|i| i.turn_id.as_deref() == Some(tid1.as_str())));
+                assert_eq!(t.tokens.requests.len(), 2);
+                assert_eq!(t.tokens.requests[0].turn_id.as_deref(), Some(tid1.as_str()));
+                assert_eq!(t.tokens.requests[1].turn_id.as_deref(), Some(tid1.as_str()));
+                assert_eq!(t.tokens.turns[0].turn_id.as_deref(), Some(tid1.as_str()));
+                assert!(t.active_turn.is_none());
             });
         });
     }

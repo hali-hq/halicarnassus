@@ -189,7 +189,13 @@ mod tests {
     fn the_fixture_has_everything_the_pane_draws() {
         let (usage, users) = build(1_000_000);
         let ends = Vec::new();
-        let input = input_from(&usage, &ends, users);
+        let turn_log = hal_sdk::ThreadTurnLog {
+            turns: Vec::new(),
+            request_turns: Vec::new(),
+            turn_summary_turns: Vec::new(),
+            forked_from_item: None,
+        };
+        let input = input_from("fixture", "hal.claude", false, &usage, &turn_log, &ends, users);
         let built = model::build(&input);
         assert_eq!(built.turns.len(), 6);
         assert_eq!(built.gaps.len(), 1);

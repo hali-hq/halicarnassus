@@ -23,7 +23,7 @@ use crate::{
     background::Tasks,
     import::ImportOrigin,
     thread::{CacheState, Item, Outgoing, PermissionRules, ResumePoint, ThreadParent},
-    tokens::TokenLog,
+    tokens::{TokenLog, TurnRecord},
 };
 
 pub fn data_dir() -> PathBuf {
@@ -164,6 +164,14 @@ pub struct ThreadSnapshot {
     /// they were recorded.
     #[serde(default)]
     pub tokens: TokenLog,
+    /// Per-turn attribution and timing metadata. Empty for threads saved
+    /// before turns were recorded.
+    #[serde(default)]
+    pub turns: Vec<TurnRecord>,
+    /// Highest transcript item id copied from the parent thread when forked;
+    /// items at or below this id belong to the original thread's usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from_item: Option<u64>,
     pub items: Vec<Item>,
 }
 
@@ -216,6 +224,10 @@ pub struct ThreadSnapshotRef<'a> {
     pub finished_unseen: bool,
     #[serde(skip_serializing_if = "TokenLog::is_empty")]
     pub tokens: &'a TokenLog,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub turns: &'a [TurnRecord],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forked_from_item: Option<u64>,
     pub items: &'a [Item],
 }
 

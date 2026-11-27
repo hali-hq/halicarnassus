@@ -1519,6 +1519,49 @@ interface types {
         turns: list<turn-tokens>,
     }
 
+    /// Per-turn attribution and timing metadata recorded going forward (`thread-turns`).
+    record turn-meta {
+        /// Stable turn id.
+        id: string,
+        /// The `user` item that initiated the turn, if any.
+        user-item: option<u64>,
+        /// The `turn-end` item that closed the turn, if any.
+        end-item: option<u64>,
+        /// Provider plugin id running this turn.
+        provider: option<string>,
+        /// Model selected when the turn started.
+        requested-model: option<string>,
+        /// Concrete model reported by the provider for this turn.
+        resolved-model: option<string>,
+        /// Effort selected when the turn started.
+        effort: option<string>,
+        /// Unix milliseconds when the message was submitted.
+        submitted-at-ms: option<u64>,
+        /// Unix milliseconds when the message was dispatched to the provider.
+        dispatched-at-ms: option<u64>,
+        /// Unix milliseconds when the first visible assistant output arrived.
+        first-response-at-ms: option<u64>,
+        /// Unix milliseconds when the turn ended.
+        ended-at-ms: option<u64>,
+        /// Turn outcome: "running", "completed", "interrupted", or "error".
+        status: string,
+        /// Whether the provider emitted a turn-level usage summary (even if empty).
+        turn-usage-reported: bool,
+    }
+
+    /// Additive companion to `thread-token-usage` carrying per-turn metadata and
+    /// stable turn-id links aligned with `token-usage`'s `requests` and `turns`.
+    record thread-turn-log {
+        turns: list<turn-meta>,
+        /// Stable turn id for each entry in `token-usage.requests` (same order).
+        request-turns: list<option<string>>,
+        /// Stable turn id for each entry in `token-usage.turns` (same order).
+        turn-summary-turns: list<option<string>>,
+        /// Highest transcript item id inherited from a parent thread when forked;
+        /// items at or below this id belong to the parent thread's usage, not this fork.
+        forked-from-item: option<u64>,
+    }
+
     variant item {
         user(tuple<string, list<attachment>>),
         /// (text, still streaming)
@@ -1979,7 +2022,7 @@ interface host {
         input-span, input-chip, message-sender, work-location, mention-source, send-options,
         background-task, extension, extension-ref, axis, drag-state, drag-card, reference-hover,
         notification-spec, notification,
-        thread-token-usage, color, vector-scene, text-measure, vector-zoom-op,
+        thread-token-usage, thread-turn-log, color, vector-scene, text-measure, vector-zoom-op,
     };
 
     /// A line in your log, as if printed (see `log-lines`).
@@ -2030,6 +2073,9 @@ interface host {
     /// added or updated); cheap to call. Call `token-usage` only when this
     /// changes. 0 for a thread that isn't there.
     token-usage-revision: func(thread: string) -> u64;
+    /// Per-turn metadata and stable turn-id links aligned with `token-usage`.
+    /// Call only when `token-usage-revision` or transcript items change.
+    thread-turns: func(thread: string) -> thread-turn-log;
     /// Models offered by enabled providers, qualified as `<provider>:<model>`. Picking one for a new
     /// thread makes it run on that provider; a thread that has started keeps
     /// its provider.

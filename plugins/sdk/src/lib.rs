@@ -119,6 +119,7 @@ mod reference;
 pub mod session;
 pub mod setup;
 pub mod subagent;
+pub mod usage;
 pub mod util;
 pub mod utility;
 mod vector;

@@ -14,6 +14,11 @@
 //! The turn's per-model figures include its subagents. The main agent's
 //! share is the sum of its own requests; the subagents' is the rest.
 
+pub use hal_sdk::usage::{
+    Coverage, ModelInput as ModelIn, ReconciledSplit as Split, Tokens, TurnMetaInput, TurnStatus,
+    add_opt,
+};
+
 /// Gaps between events longer than this (ms) are squeezed on the axis.
 pub const SQUEEZE_MS: u64 = 5 * 60 * 1000;
 /// The cache's lifetimes (ms).
@@ -23,94 +28,12 @@ pub const TTL_1H: u64 = 60 * 60 * 1000;
 /// counts as a compaction when nothing else says so.
 const COMPACTION_DROP: f64 = 0.6;
 
-/// Token counts, as the provider reports them: `input` is the uncached part.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Tokens {
-    pub input: u64,
-    pub output: u64,
-    pub read: u64,
-    pub w5m: u64,
-    pub w1h: u64,
-}
-
-impl Tokens {
-    pub fn written(&self) -> u64 {
-        self.w5m + self.w1h
-    }
-
-    /// The prompt as sent: uncached, read and written.
-    pub fn context(&self) -> u64 {
-        self.input + self.read + self.written()
-    }
-
-    /// What it costs, in input-token units.
-    pub fn weight(&self) -> f64 {
-        self.input as f64
-            + 0.1 * self.read as f64
-            + 1.25 * self.w5m as f64
-            + 2. * self.w1h as f64
-            + 5. * self.output as f64
-    }
-
-    /// What the cache saved against sending it all uncached, in input-token
-    /// units (negative when writing cost more than reading saved).
-    pub fn saved_weight(&self) -> f64 {
-        0.9 * self.read as f64 - 0.25 * self.w5m as f64 - 1.0 * self.w1h as f64
-    }
-
-    /// The cost of its parts at `p` a token: (read, written, input, output).
-    pub fn parts_cost(&self, p: f64) -> [f64; 4] {
-        [
-            p * 0.1 * self.read as f64,
-            p * (1.25 * self.w5m as f64 + 2. * self.w1h as f64),
-            p * self.input as f64,
-            p * 5. * self.output as f64,
-        ]
-    }
-
-    /// Its parts' counts: (read, written, input, output).
-    pub fn parts(&self) -> [f64; 4] {
-        [self.read as f64, self.written() as f64, self.input as f64, self.output as f64]
-    }
-
-    pub fn add(&mut self, other: &Tokens) {
-        self.input += other.input;
-        self.output += other.output;
-        self.read += other.read;
-        self.w5m += other.w5m;
-        self.w1h += other.w1h;
-    }
-
-    pub fn minus(&self, other: &Tokens) -> Tokens {
-        Tokens {
-            input: self.input.saturating_sub(other.input),
-            output: self.output.saturating_sub(other.output),
-            read: self.read.saturating_sub(other.read),
-            w5m: self.w5m.saturating_sub(other.w5m),
-            w1h: self.w1h.saturating_sub(other.w1h),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        *self == Tokens::default()
-    }
-
-    pub fn uses_cache(&self) -> bool {
-        self.read > 0 || self.written() > 0
-    }
-
-    /// The share of the prompt read from the cache.
-    pub fn hit_rate(&self) -> Option<f64> {
-        let prompt = self.context();
-        (prompt > 0).then(|| self.read as f64 / prompt as f64)
-    }
-}
-
 // ---- What goes in -----------------------------------------------------------------
 
 /// One API request, as recorded.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RequestIn {
+    pub turn_id: Option<String>,
     pub item: Option<u64>,
     pub at_ms: u64,
     pub model: String,
@@ -118,21 +41,19 @@ pub struct RequestIn {
     pub tokens: Tokens,
 }
 
-/// One model's share of a turn.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ModelIn {
-    pub model: String,
-    pub tokens: Tokens,
-    pub cost: Option<f64>,
-}
-
 /// A turn's end: its item, when (none for turns from before times were
 /// recorded), the cost the `turn-end` item says, and the usage recorded.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TurnIn {
+    pub turn_id: Option<String>,
     pub item: u64,
     pub at_ms: Option<u64>,
     pub cost: Option<f64>,
+    pub output_tokens: Option<u64>,
+    pub is_error: bool,
+    pub subtype: String,
+    /// Whether the provider emitted a `TurnUsage` summary (even if `models` is empty).
+    pub has_summary: bool,
     pub models: Vec<ModelIn>,
 }
 
@@ -149,8 +70,12 @@ pub struct UserIn {
 /// Everything the model is built from.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Input {
+    pub thread_id: String,
+    pub default_provider: String,
+    pub thread_running: bool,
     pub requests: Vec<RequestIn>,
     pub turns: Vec<TurnIn>,
+    pub turn_meta: Vec<TurnMetaInput>,
     pub users: Vec<UserIn>,
 }
 
@@ -189,29 +114,6 @@ impl Request {
     }
 }
 
-/// Main agent and subagents, kept apart.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Split {
-    pub tokens: Tokens,
-    pub cost: Option<f64>,
-    pub saved: Option<f64>,
-}
-
-impl Split {
-    fn add(&mut self, other: &Split) {
-        self.tokens.add(&other.tokens);
-        self.cost = add_opt(self.cost, other.cost);
-        self.saved = add_opt(self.saved, other.saved);
-    }
-}
-
-fn add_opt(a: Option<f64>, b: Option<f64>) -> Option<f64> {
-    match (a, b) {
-        (None, None) => None,
-        (a, b) => Some(a.unwrap_or(0.) + b.unwrap_or(0.)),
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Turn {
     /// Its `turn-end` item; none for the turn still running.
@@ -230,6 +132,10 @@ pub struct Turn {
     pub recorded: bool,
     /// What its `turn-end` item says it cost.
     pub reported: Option<f64>,
+    /// Token coverage classification from the shared reconciler.
+    pub token_coverage: Coverage,
+    /// USD coverage classification from the shared reconciler.
+    pub usd_coverage: Coverage,
 }
 
 impl Turn {
@@ -338,74 +244,114 @@ impl Usage {
 
 // ---- Working it out ---------------------------------------------------------------
 
-/// Build the model. Turns are grouped by item order, which the transcript
-/// keeps exactly: a main request belongs to the first turn-end after its
-/// item, a user message starts the turn it comes before. Times only place
-/// things on the axis (users' and older turn-ends' are whole seconds).
-/// Subagent requests have no item, so they go by time: the first turn that
-/// ended at or after them (allowing a turn-end's second to round down).
-/// Requests after the last turn-end make a running turn.
-pub fn build(input: &Input) -> Usage {
-    // By item: the main agent's requests with one. By time: subagents',
-    // and any without an item.
-    let by_item = |r: &&RequestIn| r.subagent.is_none() && r.item.is_some();
-    let mut main: Vec<&RequestIn> = input.requests.iter().filter(by_item).collect();
-    main.sort_by_key(|r| (r.item, r.at_ms));
-    let mut subs: Vec<&RequestIn> = input.requests.iter().filter(|r| !by_item(r)).collect();
-    subs.sort_by_key(|r| r.at_ms);
-    let mut users: Vec<&UserIn> = input.users.iter().collect();
-    users.sort_by_key(|u| u.item);
-    let mut ends: Vec<&TurnIn> = input.turns.iter().collect();
-    ends.sort_by_key(|t| t.item);
+fn to_reconcile_input(input: &Input) -> hal_sdk::usage::ReconcileInput {
+    use hal_sdk::usage::{ReconcileInput, RequestInput, TurnEndInput, TurnSummaryInput, UserInput};
 
-    let mut usage = Usage::default();
-    let (mut mi, mut si, mut ui) = (0, 0, 0);
-    for end in &ends {
-        let from_main = mi;
-        while mi < main.len() && main[mi].item.is_some_and(|i| i < end.item) {
-            mi += 1;
+    let requests = input
+        .requests
+        .iter()
+        .map(|r| RequestInput {
+            turn_id: r.turn_id.clone(),
+            item: r.item,
+            at_ms: r.at_ms,
+            model: r.model.clone(),
+            subagent: r.subagent.clone(),
+            tokens: r.tokens,
+        })
+        .collect();
+    let mut summaries = Vec::new();
+    let mut turn_ends = Vec::new();
+    for t in &input.turns {
+        if t.has_summary || !t.models.is_empty() {
+            summaries.push(TurnSummaryInput {
+                turn_id: t.turn_id.clone(),
+                item: t.item,
+                at_ms: t.at_ms.unwrap_or(0),
+                models: t.models.clone(),
+            });
         }
-        let from_sub = si;
-        if let Some(end_ms) = end.at_ms {
-            while si < subs.len() && subs[si].at_ms <= end_ms.saturating_add(999) {
-                si += 1;
+        turn_ends.push(TurnEndInput {
+            turn_id: t.turn_id.clone(),
+            item: t.item,
+            at_ms: t.at_ms,
+            cost: t.cost,
+            output_tokens: t.output_tokens,
+            is_error: t.is_error,
+            subtype: t.subtype.clone(),
+        });
+    }
+    let users = input
+        .users
+        .iter()
+        .map(|u| UserInput { turn_id: None, item: u.item, at_ms: Some(u.at_ms) })
+        .collect();
+    ReconcileInput {
+        thread_id: input.thread_id.clone(),
+        default_provider: input.default_provider.clone(),
+        thread_running: input.thread_running,
+        requests,
+        summaries,
+        turn_ends,
+        turn_meta: input.turn_meta.clone(),
+        users,
+        tool_calls: Vec::new(),
+    }
+}
+
+/// Build the model using the shared [`hal_sdk::usage::reconcile`] engine so
+/// the Usage panel and SQL `turn_usage` aggregates agree identically.
+pub fn build(input: &Input) -> Usage {
+    let reconciled = hal_sdk::usage::reconcile(&to_reconcile_input(input));
+
+    let mut usage = Usage { main: reconciled.main, sub: reconciled.sub, ..Usage::default() };
+    for rt in reconciled.turns {
+        let Some(end_ms) = rt.ended_at_ms else {
+            // Timeless turn: counted in `usage.main` / `usage.sub`, not on the axis.
+            if rt.end_item.is_some() {
+                usage.timeless += 1;
+                if !rt.recorded {
+                    usage.unrecorded += 1;
+                }
             }
-        }
-        // The last user message before the turn's first request (else its end).
-        let until = main[from_main..mi].first().and_then(|r| r.item).unwrap_or(end.item);
-        let mut user = None;
-        while ui < users.len() && users[ui].item < end.item {
-            if users[ui].item < until {
-                user = Some(users[ui]);
-            }
-            ui += 1;
-        }
-        let reqs = merge(&main[from_main..mi], &subs[from_sub..si]);
-        let last = reqs.iter().map(|r| r.at_ms).max();
-        let Some(end_ms) = end.at_ms.or(last) else {
-            usage.timeless += 1;
-            usage.unrecorded += 1;
-            // Counted in the totals, but not on the axis.
-            usage.main.cost = add_opt(usage.main.cost, end.cost);
             continue;
         };
-        let end_ms = end_ms.max(last.unwrap_or(0));
-        usage.turns.push(make_turn(Some(end), &reqs, end_ms, user));
-    }
-    if mi < main.len() || si < subs.len() {
-        let reqs = merge(&main[mi..], &subs[si..]);
-        let last = reqs.iter().map(|r| r.at_ms).max().unwrap_or(0);
-        let until = main[mi..].first().and_then(|r| r.item).unwrap_or(u64::MAX);
-        let user = users[ui..].iter().rev().find(|u| u.item < until).copied();
-        usage.turns.push(make_turn(None, &reqs, last, user));
-    }
-    for turn in &usage.turns {
-        if !turn.recorded {
+        // A trailing unended user prompt with no requests or cost has no bar yet.
+        if rt.end_item.is_none() && rt.requests.is_empty() && rt.cost().is_none() {
+            continue;
+        }
+        let start_ms = rt.start_ms.unwrap_or(end_ms);
+        if !rt.recorded {
             usage.unrecorded += 1;
         }
-        usage.main.add(&turn.main);
-        usage.sub.add(&turn.sub);
+        let requests = rt
+            .requests
+            .into_iter()
+            .map(|r| Request {
+                item: r.item,
+                at_ms: r.at_ms,
+                model: r.model,
+                subagent: r.subagent,
+                tokens: r.tokens,
+                p: r.p,
+                after_expiry: false,
+            })
+            .collect();
+        usage.turns.push(Turn {
+            item: rt.end_item,
+            user: rt.user_item,
+            start_ms,
+            end_ms,
+            requests,
+            main: rt.main,
+            sub: rt.sub,
+            models: rt.models,
+            recorded: rt.recorded,
+            reported: rt.reported_cost,
+            token_coverage: rt.token_coverage,
+            usd_coverage: rt.usd_coverage,
+        });
     }
+
     usage.has_cache = usage.turns.iter().any(|t| {
         t.requests.iter().any(|r| r.tokens.uses_cache())
             || t.main.tokens.uses_cache()
@@ -414,18 +360,11 @@ pub fn build(input: &Input) -> Usage {
     if usage.has_cache {
         usage.spells = mark_expiries(&mut usage.turns);
     }
-    let mut by_time = users;
+    let mut by_time: Vec<&UserIn> = input.users.iter().collect();
     by_time.sort_by_key(|u| u.at_ms);
     usage.gaps = gaps(&usage, &by_time);
     usage.markers = markers(&usage.turns, &by_time);
     usage
-}
-
-/// Main and subagent requests, by time.
-fn merge<'a>(main: &[&'a RequestIn], subs: &[&'a RequestIn]) -> Vec<&'a RequestIn> {
-    let mut all: Vec<&RequestIn> = main.iter().chain(subs).copied().collect();
-    all.sort_by_key(|r| r.at_ms);
-    all
 }
 
 /// The cache's lifetime after a request: an hour if the last write was a
@@ -473,151 +412,6 @@ fn mark_expiries(turns: &mut [Turn]) -> Vec<Spell> {
         push(prev, prev + ttl(long), true);
     }
     spells
-}
-
-fn make_turn(
-    end: Option<&TurnIn>,
-    reqs: &[&RequestIn],
-    end_ms: u64,
-    user: Option<&UserIn>,
-) -> Turn {
-    let models: Vec<ModelIn> = end.map(|e| e.models.clone()).unwrap_or_default();
-    let model_cost: Option<f64> = models.iter().filter_map(|m| m.cost).reduce(|a, b| a + b);
-    // The turn's cost: what its models say (everything billed is in them),
-    // else what its `turn-end` says. Not the turn-end when there are
-    // models: older ones that resumed a session counted the session's
-    // earlier cost again.
-    let cost = model_cost.or_else(|| end.and_then(|e| e.cost));
-    // Price per token: per model where it has a cost, else the turn's average.
-    let req_weight: f64 = reqs.iter().map(|r| r.tokens.weight()).sum();
-    let priced_weight: f64 =
-        models.iter().filter(|m| m.cost.is_some()).map(|m| m.tokens.weight()).sum();
-    let avg_p = cost.and_then(|c| {
-        let w = if models.is_empty() { req_weight } else { priced_weight };
-        (w > 0.).then(|| c / w)
-    });
-    // A model's own price; one that says no cost (a local model) has none.
-    // A request whose model the turn doesn't list gets the turn's average.
-    let price = |model: &str| -> Option<f64> {
-        match models.iter().find(|m| m.model == model) {
-            Some(m) => {
-                let w = m.tokens.weight();
-                m.cost.filter(|_| w > 0.).map(|c| c / w)
-            }
-            None => avg_p,
-        }
-    };
-    let requests: Vec<Request> = reqs
-        .iter()
-        .map(|r| Request {
-            item: r.item,
-            at_ms: r.at_ms,
-            model: r.model.clone(),
-            subagent: r.subagent.clone(),
-            tokens: r.tokens,
-            p: price(&r.model),
-            after_expiry: false,
-        })
-        .collect();
-
-    let recorded = !requests.is_empty() || !models.is_empty();
-    let (main, sub) = split(&requests, &models, cost, &price);
-    let sub = Split {
-        cost: sub.cost.filter(|c| *c > 1e-9 || !sub.tokens.is_empty()),
-        saved: sub.saved.filter(|_| !sub.tokens.is_empty()),
-        ..sub
-    };
-
-    // Where it starts: its message, else its first request, else just
-    // before it ended.
-    let first = requests.first().map(|r| r.at_ms);
-    let start_ms = match (user, first) {
-        (Some(u), Some(f)) => u.at_ms.min(f),
-        (Some(u), None) => u.at_ms,
-        (None, Some(f)) => f,
-        (None, None) => end_ms.saturating_sub(1000),
-    }
-    .min(end_ms);
-    let mut names: Vec<String> = models.iter().map(|m| m.model.clone()).collect();
-    if names.is_empty() {
-        for r in &requests {
-            if !names.contains(&r.model) {
-                names.push(r.model.clone());
-            }
-        }
-    }
-    Turn {
-        item: end.map(|e| e.item),
-        user: user.map(|u| u.item),
-        start_ms,
-        end_ms: end_ms.max(start_ms),
-        requests,
-        main,
-        sub,
-        models: names,
-        recorded,
-        reported: end.and_then(|e| e.cost),
-    }
-}
-
-/// A turn's cost and tokens, main agent and subagents apart: each
-/// request priced, then what the per-model figures add beyond the main
-/// requests given to the subagents (when the turn had any) or else the
-/// main agent.
-fn split(
-    requests: &[Request],
-    models: &[ModelIn],
-    cost: Option<f64>,
-    price: &dyn Fn(&str) -> Option<f64>,
-) -> (Split, Split) {
-    let model_tokens = models.iter().fold(Tokens::default(), |mut t, m| {
-        t.add(&m.tokens);
-        t
-    });
-    let mut main = Split::default();
-    let mut sub_reqs = Split::default();
-    for r in requests {
-        let split = if r.is_main() { &mut main } else { &mut sub_reqs };
-        split.tokens.add(&r.tokens);
-        split.cost = add_opt(split.cost, r.cost());
-        split.saved = add_opt(split.saved, r.saved());
-    }
-    let has_sub = requests.iter().any(|r| !r.is_main());
-    let mut sub = if has_sub { sub_reqs } else { Split::default() };
-    if !models.is_empty() {
-        let saved_total: Option<f64> = models
-            .iter()
-            .map(|m| price(&m.model).map(|p| p * m.tokens.saved_weight()))
-            .reduce(|a, b| match (a, b) {
-                (Some(a), Some(b)) => Some(a + b),
-                _ => None,
-            })
-            .flatten();
-        // The models' figures include subagents and work no request was
-        // recorded for (a compaction): what the main requests don't account for.
-        let rest = Split {
-            tokens: model_tokens.minus(&main.tokens),
-            cost: cost.map(|c| (c - main.cost.unwrap_or(0.)).max(0.)),
-            saved: saved_total.map(|s| s - main.saved.unwrap_or(0.)),
-        };
-        if has_sub {
-            sub = rest;
-        } else {
-            main.add(&rest);
-        }
-    } else if requests.is_empty() {
-        // Only a `turn-end` cost: all of it is the turn's, no split known.
-        main.cost = cost;
-    }
-    // Requests heavier than the models' totals (the log and the bill
-    // disagree): the main agent's share can't be more than the turn cost.
-    if let (Some(total), Some(m)) = (cost, main.cost)
-        && m > total
-    {
-        main.cost = Some(total);
-        sub.cost = None;
-    }
-    (main, sub)
 }
 
 /// Long stretches with nothing happening, within the turns' span (a user
@@ -866,7 +660,14 @@ mod tests {
     }
 
     fn req(at_ms: u64, t: Tokens) -> RequestIn {
-        RequestIn { item: Some(at_ms * 10), at_ms, model: "opus".into(), subagent: None, tokens: t }
+        RequestIn {
+            turn_id: None,
+            item: Some(at_ms * 10),
+            at_ms,
+            model: "opus".into(),
+            subagent: None,
+            tokens: t,
+        }
     }
 
     /// A turn-end's item, after the requests made up to `at_ms` (whose
@@ -876,7 +677,14 @@ mod tests {
     }
 
     fn turn(at_ms: u64, cost: Option<f64>, models: Vec<ModelIn>) -> TurnIn {
-        TurnIn { item: end_item(at_ms), at_ms: Some(at_ms), cost, models }
+        TurnIn {
+            item: end_item(at_ms),
+            at_ms: Some(at_ms),
+            cost,
+            has_summary: !models.is_empty(),
+            models,
+            ..TurnIn::default()
+        }
     }
 
     fn model(name: &str, tokens: Tokens, cost: Option<f64>) -> ModelIn {
@@ -899,8 +707,10 @@ mod tests {
                 at_ms: Some(2000),
                 cost: Some(cost),
                 models: vec![ModelIn { model: "opus".into(), tokens: t, cost: Some(cost) }],
+                ..TurnIn::default()
             }],
             users: vec![],
+            ..Input::default()
         };
         let usage = build(&input);
         let turn = &usage.turns[0];
@@ -931,8 +741,10 @@ mod tests {
                 at_ms: Some(2000),
                 cost: None,
                 models: vec![ModelIn { model: "opus".into(), tokens: total, cost: Some(0.8) }],
+                ..TurnIn::default()
             }],
             users: vec![],
+            ..Input::default()
         };
         let usage = build(&input);
         let turn = &usage.turns[0];
@@ -959,6 +771,7 @@ mod tests {
                     at_ms: Some(2000),
                     cost: Some(2.0),
                     models: vec![ModelIn { model: "opus".into(), tokens: both, cost: Some(1.6) }],
+                    ..TurnIn::default()
                 },
                 // A `/compact`: no requests at all.
                 TurnIn {
@@ -970,9 +783,11 @@ mod tests {
                         tokens: compact,
                         cost: Some(0.5),
                     }],
+                    ..TurnIn::default()
                 },
             ],
             users: vec![],
+            ..Input::default()
         };
         let usage = build(&input);
         assert!(close(usage.turns[0].main.cost.unwrap(), 1.6));
@@ -990,6 +805,7 @@ mod tests {
             requests: vec![],
             turns: vec![turn(1000, None, vec![model("opus", t, Some(0.8))])],
             users: vec![],
+            ..Input::default()
         });
         assert!(close(usage.turns[0].main.cost.unwrap(), 0.8));
         assert_eq!(usage.turns[0].sub.cost, None);
@@ -1008,6 +824,7 @@ mod tests {
                 UserIn { item: 1, at_ms: 0, text: "first".into(), compact: None },
                 UserIn { item: 2, at_ms: 20 * MIN, text: "again".into(), compact: None },
             ],
+            ..Input::default()
         });
         assert_eq!(usage.turns[0].user, Some(2));
         assert!(usage.gaps.is_empty());
@@ -1024,6 +841,7 @@ mod tests {
         let usage = build(&Input {
             requests: vec![
                 RequestIn {
+                    turn_id: None,
                     item: Some(20),
                     at_ms: 10_700,
                     model: "opus".into(),
@@ -1031,6 +849,7 @@ mod tests {
                     tokens: t,
                 },
                 RequestIn {
+                    turn_id: None,
                     item: Some(30),
                     at_ms: 15_000,
                     model: "opus".into(),
@@ -1039,13 +858,14 @@ mod tests {
                 },
             ],
             turns: vec![
-                TurnIn { item: 25, at_ms: Some(10_000), cost: Some(0.1), models: vec![] },
-                TurnIn { item: 35, at_ms: Some(16_000), cost: Some(0.1), models: vec![] },
+                TurnIn { item: 25, at_ms: Some(10_000), cost: Some(0.1), ..TurnIn::default() },
+                TurnIn { item: 35, at_ms: Some(16_000), cost: Some(0.1), ..TurnIn::default() },
             ],
             users: vec![
                 UserIn { item: 10, at_ms: 9_000, text: "one".into(), compact: None },
                 UserIn { item: 26, at_ms: 10_000, text: "two".into(), compact: None },
             ],
+            ..Input::default()
         });
         assert_eq!(usage.turns.len(), 2);
         assert_eq!(usage.turns[0].requests[0].item, Some(20));
@@ -1062,6 +882,7 @@ mod tests {
             requests: vec![req(100, t), req(300, t), req(400, t)],
             turns: vec![turn(200, Some(0.1), vec![])],
             users: vec![UserIn { item: 2501, at_ms: 250, text: "go on".into(), compact: None }],
+            ..Input::default()
         });
         assert_eq!(usage.turns.len(), 2);
         let running = &usage.turns[1];
@@ -1085,6 +906,7 @@ mod tests {
                 vec![model("opus", a, Some(0.5)), model("local", a, None)],
             )],
             users: vec![],
+            ..Input::default()
         });
         let turn = &usage.turns[0];
         assert!(close(turn.requests[0].cost().unwrap(), 0.5));
@@ -1100,6 +922,7 @@ mod tests {
             requests: vec![req(100, big)],
             turns: vec![turn(200, None, vec![model("opus", small, Some(0.1))])],
             users: vec![],
+            ..Input::default()
         });
         let turn = &usage.turns[0];
         assert!(close(turn.cost().unwrap(), 0.1));
@@ -1112,12 +935,23 @@ mod tests {
         let input = Input {
             requests: vec![req(100, t), req(200, t), req(300, t), req(500, t), req(900, t)],
             turns: vec![
-                TurnIn { item: end_item(300), at_ms: Some(300), cost: Some(0.3), models: vec![] },
-                TurnIn { item: end_item(600), at_ms: Some(600), cost: Some(0.1), models: vec![] },
+                TurnIn {
+                    item: end_item(300),
+                    at_ms: Some(300),
+                    cost: Some(0.3),
+                    ..TurnIn::default()
+                },
+                TurnIn {
+                    item: end_item(600),
+                    at_ms: Some(600),
+                    cost: Some(0.1),
+                    ..TurnIn::default()
+                },
                 // Before times were recorded.
-                TurnIn { item: 0, at_ms: None, cost: Some(1.0), models: vec![] },
+                TurnIn { item: 0, at_ms: None, cost: Some(1.0), ..TurnIn::default() },
             ],
             users: vec![UserIn { item: 4001, at_ms: 400, text: "hi".into(), compact: None }],
+            ..Input::default()
         };
         let usage = build(&input);
         assert_eq!(usage.turns.len(), 3);
@@ -1146,16 +980,17 @@ mod tests {
                     item: end_item(3 * MIN),
                     at_ms: Some(3 * MIN),
                     cost: Some(0.1),
-                    models: vec![],
+                    ..TurnIn::default()
                 },
                 TurnIn {
                     item: end_item(2 * h + 4 * MIN),
                     at_ms: Some(2 * h + 4 * MIN),
                     cost: Some(0.1),
-                    models: vec![],
+                    ..TurnIn::default()
                 },
             ],
             users: vec![],
+            ..Input::default()
         };
         let usage = build(&input);
         assert_eq!(usage.gaps.len(), 1);
@@ -1207,9 +1042,10 @@ mod tests {
                 item: end_item(4 * MIN),
                 at_ms: Some(4 * MIN),
                 cost: Some(0.1),
-                models: vec![],
+                ..TurnIn::default()
             }],
             users: vec![],
+            ..Input::default()
         };
         let usage = build(&input);
         assert!(usage.gaps.is_empty());
@@ -1227,9 +1063,10 @@ mod tests {
                 item: end_item(30 * MIN),
                 at_ms: Some(30 * MIN),
                 cost: Some(0.1),
-                models: vec![],
+                ..TurnIn::default()
             }],
             users: vec![],
+            ..Input::default()
         };
         let usage = build(&input);
         assert_eq!(usage.gaps.len(), 1);
@@ -1245,10 +1082,21 @@ mod tests {
         let input = Input {
             requests: vec![req(100, t), sub, req(200, t), req(400, t)],
             turns: vec![
-                TurnIn { item: end_item(300), at_ms: Some(300), cost: Some(0.3), models: vec![] },
-                TurnIn { item: end_item(500), at_ms: Some(500), cost: Some(0.1), models: vec![] },
+                TurnIn {
+                    item: end_item(300),
+                    at_ms: Some(300),
+                    cost: Some(0.3),
+                    ..TurnIn::default()
+                },
+                TurnIn {
+                    item: end_item(500),
+                    at_ms: Some(500),
+                    cost: Some(0.1),
+                    ..TurnIn::default()
+                },
             ],
             users: vec![],
+            ..Input::default()
         };
         let usage = build(&input);
         assert_eq!(bars(&usage, &|_| false).len(), 2);
@@ -1272,9 +1120,10 @@ mod tests {
                 item: end_item(400),
                 at_ms: Some(400),
                 cost: Some(0.3),
-                models: vec![],
+                ..TurnIn::default()
             }],
             users: vec![UserIn { item: 501, at_ms: 50, text: "go".into(), compact: None }],
+            ..Input::default()
         };
         let usage = build(&input);
         let kinds: Vec<&MarkerKind> = usage.markers.iter().map(|m| &m.kind).collect();
@@ -1294,9 +1143,10 @@ mod tests {
                 item: end_item(200),
                 at_ms: Some(200),
                 cost: None,
-                models: vec![],
+                ..TurnIn::default()
             }],
             users: vec![],
+            ..Input::default()
         };
         let usage = build(&input);
         assert!(!usage.has_cache);
@@ -1310,5 +1160,93 @@ mod tests {
         assert_eq!(duration(120 * MIN), "2h");
         assert_eq!(duration(130 * MIN), "2h 10m");
         assert_eq!(duration(3 * 1440 * MIN), "3d");
+    }
+
+    #[test]
+    fn panel_model_agrees_with_shared_reconciler_on_turn_ids_coverage_and_zero_turns() {
+        let main = tokens(100, 1000, 200, 0, 50);
+        let sub_req = RequestIn {
+            turn_id: Some("t1".into()),
+            item: None,
+            at_ms: 9_000, // arrives after turn 2, still belongs to t1 via turn_id!
+            model: "opus".into(),
+            subagent: Some("toolu_bg".into()),
+            tokens: tokens(200, 500, 0, 100, 10),
+        };
+        let input = Input {
+            thread_id: "thr".into(),
+            default_provider: "hal.claude".into(),
+            thread_running: false,
+            requests: vec![
+                RequestIn {
+                    turn_id: Some("t1".into()),
+                    item: Some(2),
+                    at_ms: 1_000,
+                    model: "opus".into(),
+                    subagent: None,
+                    tokens: main,
+                },
+                sub_req,
+            ],
+            turns: vec![
+                TurnIn {
+                    turn_id: Some("t1".into()),
+                    item: 4,
+                    at_ms: Some(2_000),
+                    cost: Some(0.75),
+                    output_tokens: Some(350),
+                    is_error: false,
+                    subtype: "success".into(),
+                    has_summary: true,
+                    models: vec![model("opus", tokens(300, 1500, 200, 100, 350), Some(0.75))],
+                },
+                TurnIn {
+                    turn_id: Some("t2".into()),
+                    item: 6,
+                    at_ms: Some(5_000),
+                    cost: Some(0.0),
+                    output_tokens: Some(0),
+                    is_error: false,
+                    subtype: "success".into(),
+                    has_summary: true,
+                    models: vec![],
+                },
+            ],
+            turn_meta: vec![
+                TurnMetaInput {
+                    id: "t1".into(),
+                    user_item: Some(1),
+                    end_item: Some(4),
+                    provider: Some("hal.claude".into()),
+                    status: TurnStatus::Completed,
+                    turn_usage_reported: true,
+                    ..Default::default()
+                },
+                TurnMetaInput {
+                    id: "t2".into(),
+                    user_item: Some(5),
+                    end_item: Some(6),
+                    provider: Some("hal.claude".into()),
+                    status: TurnStatus::Completed,
+                    turn_usage_reported: true,
+                    ..Default::default()
+                },
+            ],
+            users: vec![
+                UserIn { item: 1, at_ms: 900, text: "first".into(), compact: None },
+                UserIn { item: 5, at_ms: 4_900, text: "/status".into(), compact: None },
+            ],
+        };
+        let usage = build(&input);
+        assert_eq!(usage.turns.len(), 2);
+        assert_eq!(usage.unrecorded, 0);
+        assert_eq!(usage.turns[0].end_ms, 2_000, "late subagent must not overlap turn 2");
+        assert_eq!(usage.turns[0].token_coverage, Coverage::ProviderReported);
+        assert_eq!(usage.turns[0].usd_coverage, Coverage::ProviderReported);
+        assert_eq!(usage.turns[0].requests.len(), 2);
+        assert_eq!(usage.turns[0].sub.tokens, tokens(200, 500, 0, 100, 300));
+        assert_eq!(usage.turns[1].token_coverage, Coverage::ReportedZero);
+        assert_eq!(usage.turns[1].usd_coverage, Coverage::ReportedZero);
+        assert!(close(usage.cost().unwrap(), 0.75));
     }
 }

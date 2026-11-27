@@ -244,9 +244,11 @@ sending, through the tool and the CLI alike; `hal(call tasks done)` covers one p
 - For graphs over conversation history, use `hal query [--format json|csv] <SQL>`.
   The default JSON has `columns` and positional `rows`. `hal query --help` lists the schema.
   For starts per local day and provider, group `thread_stats` by
-  `date(created_at,'unixepoch','localtime')` and `provider`. To count active threads,
-  group timestamped `items` by day and count distinct `thread_id`. Use the chart primitives
-  to display the returned rows.
+  `date(created_at,'unixepoch','localtime')` and `provider`. For token, cost, coverage, and
+  latency analytics per turn, query the shared `turn_usage` view (group by
+  `date(activity_at,'unixepoch','localtime')` and `provider`, reporting `sum(tokens_measured)`
+  and `sum(usd_measured)` out of `count(*)` eligible turns alongside `token_coverage` and
+  `usd_coverage`). Use the chart primitives to display the returned rows.
 - `hal status` lists every plugin: id, state, source folder, unpublished changes, errors,
   pending updates. `hal status <id>` shows one in full.
 - `hal panels` lists layouts, panels, and which kinds of reference plugins show.

@@ -226,10 +226,21 @@ hal: drive the running Halicarnassus app.
   hal query [--format json|csv] <SQL>  run one read-only SELECT on saved conversation data (WITH is supported).
                                     JSON returns column names and positional rows. CSV includes a header.
                                     thread_stats: id, title, provider, cwd, project, archived, created_at, updated_at.
-                                    Times are Unix seconds. items: thread_id, position, item_id, payload (JSON).
-                                    Use json_extract(payload,'$.at') for an item timestamp; older items can lack it.
+                                    turn_usage: per-turn reconciled usage & coverage (thread_id, thread_title, cwd,
+                                    project, archived, turn_index, turn_id, user_item_id, end_item_id, provider,
+                                    requested_model, resolved_model, models, effort, status, submitted_at_ms,
+                                    dispatched_at_ms, first_response_at_ms, ended_at_ms, activity_at, queue_ms,
+                                    response_latency_ms, token_coverage, tokens_measured, usd_coverage, usd_measured,
+                                    input_tokens, output_tokens, cache_read_tokens, cache_written_5m_tokens,
+                                    cache_written_1h_tokens, total_tokens, main_*_tokens, sub_*_tokens, cost_usd,
+                                    main_cost_usd, sub_cost_usd, saved_usd, request_count, main_request_count,
+                                    sub_request_count, tool_call_count).
+                                    Coverage values: provider_reported, reported_zero, derived, incomplete,
+                                    missing_price, unreported, unknown_historical.
+                                    Times are Unix seconds (activity_at, created_at, updated_at) or ms (*_at_ms).
+                                    items: thread_id, position, item_id, payload (JSON).
                                     Up to 10,000 rows or 4 MiB. Aggregate or LIMIT larger results.
-                                    Example: SELECT provider, count(*) AS threads FROM thread_stats GROUP BY provider
+                                    Example: SELECT date(activity_at,'unixepoch','localtime') AS day, provider, count(*) AS turns, sum(tokens_measured) AS measured_turns, sum(total_tokens) AS tokens, sum(cost_usd) AS usd FROM turn_usage WHERE activity_at IS NOT NULL GROUP BY day, provider
   hal whoami                        this instance: version, build, app path, data dir, and whether
                                     its host is behind its source (host changes need a rebuild and
                                     restart; plugin changes only `hal build`)

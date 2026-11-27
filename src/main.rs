@@ -32,6 +32,9 @@ mod store;
 mod textfiles;
 mod thread;
 mod tokens;
+#[allow(dead_code, reason = "shared with plugins/usage, which uses the chart helpers")]
+#[path = "../plugins/sdk/src/usage.rs"]
+mod turn_usage;
 mod ui;
 mod updater;
 mod usage;

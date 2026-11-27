@@ -37,7 +37,9 @@ mod fixture;
 mod model;
 mod pane;
 
-use model::{Axis, Input, ModelIn, RequestIn, Tokens, TurnIn, Usage, UserIn};
+use model::{
+    Axis, Input, ModelIn, RequestIn, Tokens, TurnIn, TurnMetaInput, TurnStatus, Usage, UserIn,
+};
 use pane::{PaneView, Source};
 
 const ID: &str = "hal.usage";
@@ -120,12 +122,21 @@ struct Stamp {
     fixture: bool,
 }
 
+/// A `turn-end` item's fields relevant to usage reconciliation.
+#[derive(Clone)]
+struct SeenEnd {
+    at_ms: Option<u64>,
+    cost: Option<f64>,
+    output_tokens: Option<u64>,
+    is_error: bool,
+    subtype: String,
+}
+
 /// An item, as far as usage goes.
 #[derive(Clone)]
 enum Seen {
     User(UserIn),
-    /// (when, cost) of a `turn-end`.
-    End(Option<u64>, Option<f64>),
+    End(SeenEnd),
     Other,
 }
 
@@ -362,15 +373,19 @@ impl UsagePlugin {
                     }
                     None => Seen::Other,
                 },
-                Some(Item::TurnEnd(end)) => {
-                    Seen::End(host::item_time(thread, key.id).map(|s| s * 1000), end.cost)
-                }
+                Some(Item::TurnEnd(end)) => Seen::End(SeenEnd {
+                    at_ms: host::item_time(thread, key.id).map(|s| s * 1000),
+                    cost: end.cost,
+                    output_tokens: end.output_tokens,
+                    is_error: end.is_error,
+                    subtype: end.subtype,
+                }),
                 _ => Seen::Other,
             };
             data.seen.insert(key.id, seen);
         }
         let mut users: Vec<UserIn> = Vec::new();
-        let mut ends: Vec<(u64, Option<u64>, Option<f64>)> = Vec::new();
+        let mut ends: Vec<(u64, SeenEnd)> = Vec::new();
         for key in &keys {
             match data.seen.get(&key.id) {
                 Some(Seen::User(user)) => {
@@ -385,11 +400,13 @@ impl UsagePlugin {
                     }
                     users.push(user);
                 }
-                Some(Seen::End(at, cost)) => ends.push((key.id, *at, *cost)),
+                Some(Seen::End(end)) => ends.push((key.id, end.clone())),
                 _ => {}
             }
         }
         let mut recorded = host::token_usage(thread);
+        let mut turn_log = host::thread_turns(thread);
+        let provider = host::thread_provider(thread).unwrap_or_else(|| "hal.claude".into());
         data.fake = fixture_on && recorded.requests.is_empty() && recorded.turns.is_empty();
         if data.fake {
             let t0 = *data
@@ -397,10 +414,16 @@ impl UsagePlugin {
                 .get_or_insert_with(|| host::now().saturating_sub(3 * 3600).saturating_mul(1000));
             let (fake, fake_users) = fixture::build(t0);
             recorded = fake;
+            turn_log = ThreadTurnLog {
+                turns: Vec::new(),
+                request_turns: Vec::new(),
+                turn_summary_turns: Vec::new(),
+                forked_from_item: None,
+            };
             users = fake_users;
             ends.clear();
         }
-        let input = input_from(&recorded, &ends, users);
+        let input = input_from(thread, &provider, running, &recorded, &turn_log, &ends, users);
         data.usage = model::build(&input);
         STATS.builds.fetch_add(1, Relaxed);
         data.version = next_version();
@@ -696,16 +719,38 @@ fn compact_meta(thread: &str, item: u64) -> (Option<u64>, Option<u64>) {
 }
 
 /// The model's input from what the host recorded and the transcript:
-/// `ends` are the `turn-end` items (id, when, cost).
+/// `ends` are the `turn-end` items.
 fn input_from(
+    thread_id: &str,
+    default_provider: &str,
+    thread_running: bool,
     recorded: &ThreadTokenUsage,
-    ends: &[(u64, Option<u64>, Option<f64>)],
+    turn_log: &ThreadTurnLog,
+    ends: &[(u64, SeenEnd)],
     users: Vec<UserIn>,
 ) -> Input {
-    let requests = recorded
-        .requests
+    let boundary = turn_log.forked_from_item;
+    let ends: Vec<(u64, SeenEnd)> =
+        ends.iter().filter(|(id, _)| boundary.is_none_or(|b| *id > b)).cloned().collect();
+    let users: Vec<UserIn> =
+        users.into_iter().filter(|u| boundary.is_none_or(|b| u.item > b)).collect();
+    Input {
+        thread_id: thread_id.to_owned(),
+        default_provider: default_provider.to_owned(),
+        thread_running,
+        requests: convert_requests(&recorded.requests, &turn_log.request_turns),
+        turns: convert_turns(&recorded.turns, &turn_log.turn_summary_turns, &ends),
+        turn_meta: convert_turn_meta(&turn_log.turns),
+        users,
+    }
+}
+
+fn convert_requests(requests: &[RequestTokens], turn_ids: &[Option<String>]) -> Vec<RequestIn> {
+    requests
         .iter()
-        .map(|r| RequestIn {
+        .enumerate()
+        .map(|(ix, r)| RequestIn {
+            turn_id: turn_ids.get(ix).cloned().flatten(),
             item: r.item,
             at_ms: r.at_ms,
             model: r.model.clone(),
@@ -718,49 +763,105 @@ fn input_from(
                 w1h: r.cache_written_1h,
             },
         })
+        .collect()
+}
+
+fn convert_models(turn: &TurnTokens) -> Vec<ModelIn> {
+    turn.models
+        .iter()
+        .map(|m| ModelIn {
+            model: m.model.clone(),
+            tokens: Tokens {
+                input: m.input,
+                output: m.output,
+                read: m.cache_read,
+                w5m: m.cache_written_5m,
+                w1h: m.cache_written_1h,
+            },
+            cost: m.cost,
+        })
+        .collect()
+}
+
+fn convert_turns(
+    recorded: &[TurnTokens],
+    turn_ids: &[Option<String>],
+    ends: &[(u64, SeenEnd)],
+) -> Vec<TurnIn> {
+    let by_item: HashMap<u64, (&TurnTokens, Option<String>)> = recorded
+        .iter()
+        .enumerate()
+        .map(|(ix, t)| (t.item, (t, turn_ids.get(ix).cloned().flatten())))
         .collect();
-    let models = |turn: &TurnTokens| -> Vec<ModelIn> {
-        turn.models
-            .iter()
-            .map(|m| ModelIn {
-                model: m.model.clone(),
-                tokens: Tokens {
-                    input: m.input,
-                    output: m.output,
-                    read: m.cache_read,
-                    w5m: m.cache_written_5m,
-                    w1h: m.cache_written_1h,
-                },
-                cost: m.cost,
-            })
-            .collect()
-    };
-    let by_item: HashMap<u64, &TurnTokens> = recorded.turns.iter().map(|t| (t.item, t)).collect();
-    let end_items: HashSet<u64> = ends.iter().map(|(item, ..)| *item).collect();
+    let end_items: HashSet<u64> = ends.iter().map(|(item, _)| *item).collect();
     let mut turns: Vec<TurnIn> = ends
         .iter()
-        .map(|&(item, at_ms, cost)| match by_item.get(&item) {
-            Some(turn) => TurnIn { item, at_ms: Some(turn.at_ms), cost, models: models(turn) },
-            None => TurnIn { item, at_ms, cost, models: Vec::new() },
+        .map(|(item, end)| match by_item.get(item) {
+            Some((turn, tid)) => TurnIn {
+                turn_id: tid.clone(),
+                item: *item,
+                at_ms: Some(turn.at_ms),
+                cost: end.cost,
+                output_tokens: end.output_tokens,
+                is_error: end.is_error,
+                subtype: end.subtype.clone(),
+                has_summary: true,
+                models: convert_models(turn),
+            },
+            None => TurnIn {
+                turn_id: None,
+                item: *item,
+                at_ms: end.at_ms,
+                cost: end.cost,
+                output_tokens: end.output_tokens,
+                is_error: end.is_error,
+                subtype: end.subtype.clone(),
+                has_summary: false,
+                models: Vec::new(),
+            },
         })
         .collect();
-    // Recorded turns whose item isn't among the ends (the fixture's).
-    for turn in &recorded.turns {
+    for (ix, turn) in recorded.iter().enumerate() {
         if !end_items.contains(&turn.item) {
             turns.push(TurnIn {
+                turn_id: turn_ids.get(ix).cloned().flatten(),
                 item: turn.item,
                 at_ms: Some(turn.at_ms),
                 cost: None,
-                models: models(turn),
+                output_tokens: None,
+                is_error: false,
+                subtype: "success".into(),
+                has_summary: true,
+                models: convert_models(turn),
             });
         }
     }
-    Input { requests, turns, users }
+    turns
+}
+
+fn convert_turn_meta(meta: &[TurnMeta]) -> Vec<TurnMetaInput> {
+    meta.iter()
+        .map(|m| TurnMetaInput {
+            id: m.id.clone(),
+            user_item: m.user_item,
+            end_item: m.end_item,
+            provider: m.provider.clone(),
+            requested_model: m.requested_model.clone(),
+            resolved_model: m.resolved_model.clone(),
+            effort: m.effort.clone(),
+            submitted_at_ms: m.submitted_at_ms,
+            dispatched_at_ms: m.dispatched_at_ms,
+            first_response_at_ms: m.first_response_at_ms,
+            ended_at_ms: m.ended_at_ms,
+            status: TurnStatus::parse(&m.status),
+            turn_usage_reported: m.turn_usage_reported,
+        })
+        .collect()
 }
 
 /// The tokens a subagent used, all told.
 fn sub_tokens(t: &Tokens) -> u64 {
-    t.context() + t.output
+    t.total()
 }
 
 /// "$0.12", or "−$0.03" for what cost more than it saved.

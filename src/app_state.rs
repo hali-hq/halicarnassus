@@ -1870,6 +1870,11 @@ fn as_fork(snapshot: &mut store::ThreadSnapshot, title: &str, now: u64) {
     snapshot.updated_at = now;
     snapshot.total_cost = 0.;
     snapshot.tokens = crate::tokens::TokenLog::default();
+    snapshot.turns.clear();
+    snapshot.forked_from_item = snapshot.items.last().map(|i| i.id);
+    for item in &mut snapshot.items {
+        item.turn_id = None;
+    }
     snapshot.outbox.clear();
     snapshot.fork_pending = true;
     // The original stands for the import; a fork is a thread of its own.
@@ -1892,6 +1897,7 @@ fn cut_at(snapshot: &mut store::ThreadSnapshot, item: u64) -> Result<(), String>
         _ => return Err("There's no forking from there.".into()),
     };
     snapshot.items.truncate(keep);
+    snapshot.forked_from_item = snapshot.items.last().map(|i| i.id);
     match point {
         ResumePoint::Start => {
             snapshot.session_id = None;
@@ -1928,15 +1934,35 @@ mod tests {
 
     #[test]
     fn a_fork_starts_without_the_originals_cost_and_tokens() {
+        use crate::thread::Item;
         let mut original = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
         original.total_cost = 1.5;
-        original.tokens.turn(Vec::new(), 3, 10);
+        original.tokens.turn(Vec::new(), 3, 10, None);
+        original.turns.push(crate::tokens::TurnRecord {
+            id: "turn-1".into(),
+            user_item: Some(1),
+            end_item: Some(3),
+            provider: Some("hal.claude".into()),
+            ..Default::default()
+        });
+        original.items.push(Item {
+            id: 3,
+            kind: ItemKind::TurnEnd { result: Default::default(), turn_cost: Some(1.5) },
+            at: None,
+            fork_from: None,
+            message: None,
+            git: None,
+            turn_id: Some("turn-1".into()),
+        });
         let bytes = store::encode_thread(&original.snapshot()).unwrap();
         let mut fork: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
         as_fork(&mut fork, "T", 20);
         assert_ne!(fork.id, original.id);
         assert_eq!((fork.title.as_deref(), fork.total_cost), (Some("T (fork)"), 0.));
         assert!(fork.tokens.is_empty());
+        assert!(fork.turns.is_empty());
+        assert_eq!(fork.forked_from_item, Some(3));
+        assert!(fork.items.iter().all(|i| i.turn_id.is_none()));
         assert!(fork.fork_pending);
         assert_eq!(fork.parent, Some(ThreadParent::Thread(original.id)));
     }
@@ -1963,7 +1989,15 @@ mod tests {
             (end(), at("a2")),
         ];
         for (id, (kind, fork_from)) in (0..).zip(items) {
-            original.items.push(Item { id, kind, at: None, fork_from, message: None, git: None });
+            original.items.push(Item {
+                id,
+                kind,
+                at: None,
+                fork_from,
+                message: None,
+                git: None,
+                turn_id: None,
+            });
         }
         let fork = |item: u64| {
             let bytes = store::encode_thread(&original.snapshot()).unwrap();
@@ -1974,19 +2008,23 @@ mod tests {
         // Through the first turn, from the session the point is in.
         let through = fork(1).unwrap();
         assert_eq!(through.items.len(), 2);
+        assert_eq!(through.forked_from_item, Some(1));
         assert_eq!(through.session_id.as_deref(), Some("s1"));
         assert_eq!((through.fork_pending, through.resume_at.as_deref()), (true, Some("a1")));
         assert_eq!(through.checkpoint, at("a1"));
         // Before the second message: the same place, without it.
         let before = fork(2).unwrap();
         assert_eq!((before.items.len(), before.resume_at.as_deref()), (2, Some("a1")));
+        assert_eq!(before.forked_from_item, Some(1));
         // Before the first: a new conversation.
         let fresh = fork(0).unwrap();
         assert!(fresh.items.is_empty());
+        assert_eq!(fresh.forked_from_item, None);
         assert_eq!((fresh.session_id, fresh.fork_pending, fresh.checkpoint), (None, false, None));
         // Through a reply, in the middle of its turn.
         let reply = fork(4).unwrap();
         assert_eq!((reply.items.len(), reply.resume_at.as_deref()), (5, Some("r2")));
+        assert_eq!(reply.forked_from_item, Some(4));
         // Not from just anywhere.
         assert!(fork(3).is_err());
         assert!(fork(9).is_err());
