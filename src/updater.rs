@@ -130,7 +130,7 @@ struct Updates {
     checked: Option<u64>,
     error: Option<String>,
     /// The version the toast was last sent for: once a run is enough.
-    told: Option<String>,
+    told: Option<(String, Offer)>,
     /// The user asked to install: restart as soon as the download is in,
     /// not when the app is idle.
     restart_now: bool,
@@ -243,18 +243,29 @@ pub fn check(cx: &mut App) -> Task<()> {
                 download(newer, cx);
                 return;
             }
-            offer(&newer, cx);
+            offer(&newer, Offer::Out, cx);
         })
     })
 }
 
 /// The toast offering `release`, once a run.
-fn offer(release: &Release, cx: &mut App) {
+fn offer(release: &Release, offer: Offer, cx: &mut App) {
     let state = cx.default_global::<Updates>();
-    if state.told.as_ref() != Some(&release.version) {
-        state.told = Some(release.version.clone());
-        tell(release, cx);
+    let told = (release.version.clone(), offer);
+    if state.told.as_ref() != Some(&told) {
+        state.told = Some(told);
+        tell(release, offer, cx);
     }
+}
+
+/// What the update toast says (one at a time: they share [`KEY`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Offer {
+    /// A newer release is out; Install downloads it (`UpdateInstall::Ask`).
+    Out,
+    /// It's downloaded and goes in by itself when the app is idle; Install
+    /// now doesn't wait (`UpdateInstall::Automatic`).
+    Ready,
 }
 
 /// Install the newer release now: download it unless that's done, put it in
@@ -354,6 +365,8 @@ fn apply(cx: &mut App) {
     let Ok(app) = bundle_path() else { return };
     state.restart_now = false;
     change(cx, |u| u.phase = Phase::Applying);
+    // Its "ready" toast: what it offered is happening.
+    notifications::withdraw(notifications::HAL, KEY, cx);
     let version = release.version.clone();
     cx.spawn(async move |cx| {
         let done = cx.background_spawn(async move { swap(&version, &app) }).await;
@@ -375,10 +388,16 @@ fn apply(cx: &mut App) {
 }
 
 /// With a release staged (or in place, when restarting didn't happen), apply
-/// it at the first quiet moment. A bounded retry, while an update waits: it
-/// ends once the update is in, or when the user turns automatic installs or
-/// updates off.
+/// it at the first quiet moment, and say so in a toast that can do it now. A
+/// bounded retry, while an update waits: it ends once the update is in, or
+/// when the user turns automatic installs or updates off.
 fn wait_until_idle(cx: &mut App) {
+    if install_mode() == UpdateInstall::Automatic
+        && channel() == UpdateChannel::Production
+        && let Some(newer) = cx.default_global::<Updates>().newer.clone()
+    {
+        offer(&newer, Offer::Ready, cx);
+    }
     let state = cx.default_global::<Updates>();
     if state.waiting {
         return;
@@ -405,7 +424,7 @@ fn wait_step(cx: &mut App) -> bool {
     if install_mode() == UpdateInstall::Ask {
         // Downloaded, but the user says when now.
         if let Some(newer) = cx.default_global::<Updates>().newer.clone() {
-            offer(&newer, cx);
+            offer(&newer, Offer::Out, cx);
         }
         return false;
     }
@@ -617,19 +636,40 @@ fn redraw(cx: &mut App) {
     cx.refresh_windows();
 }
 
-fn tell(release: &Release, cx: &mut App) {
+/// The update toast's title and body.
+fn offer_text(version: &str, offer: Offer) -> (String, String) {
+    match offer {
+        Offer::Out => (
+            format!("Halicarnassus {version} is out"),
+            format!(
+                "You have {VERSION}. Installing it restarts the app in place: conversations \
+                 keep running."
+            ),
+        ),
+        Offer::Ready => (
+            format!("Halicarnassus {version} is ready"),
+            format!(
+                "It installs by itself once you've been away for {} minutes ({} with the app \
+                 in the background), restarting in place: conversations keep running.",
+                IDLE_IN_FRONT.as_secs() / 60,
+                IDLE_BEHIND.as_secs() / 60
+            ),
+        ),
+    }
+}
+
+fn tell(release: &Release, offer: Offer, cx: &mut App) {
     let action =
         |id: &str, label: &str| t::NotificationAction { id: id.into(), label: label.into() };
+    let (title, body) = offer_text(&release.version, offer);
     let spec = t::NotificationSpec {
         key: KEY.into(),
         kind: "app.update".into(),
         level: t::NotificationLevel::Info,
-        title: format!("Halicarnassus {} is out", release.version),
-        body: Some(format!(
-            "You have {VERSION}. Installing it restarts the app in place: conversations keep running."
-        )),
+        title,
+        body: Some(body),
         open: Some(release.notes_url.clone()),
-        actions: vec![action("install", "Install"), action("notes", "Release notes")],
+        actions: vec![action("install", "Install now"), action("notes", "Release notes")],
         sticky: true,
     };
     notifications::notify(
@@ -1297,6 +1337,16 @@ mod tests {
         let app = Path::new("/Applications/Halicarnassus.app");
         assert_eq!(sibling(app, "new"), Path::new("/Applications/.Halicarnassus.app.new"));
         assert_eq!(sibling(app, "old"), Path::new("/Applications/.Halicarnassus.app.old"));
+    }
+
+    #[test]
+    fn the_toast_says_when_the_update_goes_in() {
+        let (title, body) = offer_text("0.2.0", Offer::Ready);
+        assert_eq!(title, "Halicarnassus 0.2.0 is ready");
+        assert!(body.contains("away for 10 minutes (2 with the app in the background)"), "{body}");
+        let (title, body) = offer_text("0.2.0", Offer::Out);
+        assert_eq!(title, "Halicarnassus 0.2.0 is out");
+        assert!(body.starts_with(&format!("You have {VERSION}.")), "{body}");
     }
 
     #[test]
