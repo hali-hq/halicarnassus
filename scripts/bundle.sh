@@ -60,6 +60,10 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <dict>
     <key>NSAllowsArbitraryLoadsInWebContent</key><true/>
   </dict>
+  <!-- Asked when a page in the browser pane wants them (and the user allowed that site);
+       without these macOS ends the app instead. -->
+  <key>NSCameraUsageDescription</key><string>A web page you allowed wants to use the camera.</string>
+  <key>NSMicrophoneUsageDescription</key><string>A web page you allowed wants to use the microphone.</string>
 </dict>
 </plist>
 PLIST

@@ -28,7 +28,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     ptr::NonNull,
     sync::Arc,
 };
@@ -57,10 +57,11 @@ use objc2_foundation::{
     NSSize, NSString, NSURL, NSURLRequest, NSUUID,
 };
 use objc2_web_kit::{
-    WKDownload, WKFindConfiguration, WKFindResult, WKFrameInfo, WKNavigation, WKNavigationAction,
-    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
-    WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters, WKSnapshotConfiguration,
-    WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
+    WKDownload, WKFindConfiguration, WKFindResult, WKFrameInfo, WKMediaCaptureType, WKNavigation,
+    WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
+    WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters, WKPermissionDecision,
+    WKSecurityOrigin, WKSnapshotConfiguration, WKUIDelegate, WKWebView, WKWebViewConfiguration,
+    WKWebsiteDataStore, WKWindowFeatures,
 };
 
 pub mod downloads;
@@ -150,6 +151,9 @@ enum DialogBlock {
     Alert(RcBlock<dyn Fn()>),
     Confirm(RcBlock<dyn Fn(Bool)>),
     Prompt(RcBlock<dyn Fn(*mut NSString)>),
+    /// A question for the user rather than the page's script (see [`ask`]):
+    /// told whether they allowed it.
+    Permission(Box<dyn FnOnce(bool)>),
 }
 
 impl DialogReply {
@@ -164,6 +168,7 @@ impl DialogReply {
                 done.call((Retained::as_ptr(&text).cast_mut(),));
             }
             Some(DialogBlock::Prompt(done)) => done.call((std::ptr::null_mut(),)),
+            Some(DialogBlock::Permission(done)) => done(ok),
         }
     }
 }
@@ -332,6 +337,41 @@ define_class!(
         ) {
             self.dialog("prompt", prompt, default_text, frame, DialogBlock::Prompt(done.copy()));
         }
+
+        #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
+        fn request_media_capture(
+            &self,
+            _web_view: &WKWebView,
+            _origin: &WKSecurityOrigin,
+            frame: &WKFrameInfo,
+            kind: WKMediaCaptureType,
+            decision: &block2::DynBlock<dyn Fn(WKPermissionDecision)>,
+        ) {
+            let kind = match kind {
+                WKMediaCaptureType::Camera => "camera",
+                WKMediaCaptureType::Microphone => "microphone",
+                WKMediaCaptureType::CameraAndMicrophone => "camera-microphone",
+                // Something newer: nobody's been asked about it.
+                _ => {
+                    decision.call((WKPermissionDecision::Deny,));
+                    return;
+                }
+            };
+            let decision = decision.copy();
+            ask(
+                self.ivars().handle,
+                kind,
+                "",
+                frame_origin(frame),
+                Box::new(move |ok| {
+                    decision.call((if ok {
+                        WKPermissionDecision::Grant
+                    } else {
+                        WKPermissionDecision::Deny
+                    },));
+                }),
+            );
+        }
     }
 
     impl Delegate {
@@ -393,38 +433,13 @@ impl Delegate {
         frame: &WKFrameInfo,
         block: DialogBlock,
     ) {
-        let handle = self.ivars().handle;
-        // SAFETY: a getter with no arguments on the live frame WebKit passed,
-        // on the main thread (where WebKit calls its delegates).
-        let origin = unsafe { frame.securityOrigin() };
-        // SAFETY: as above, on the origin it returned (retained).
-        let host = unsafe { origin.host() }.to_string();
-        // SAFETY: as above.
-        let origin = match unsafe { origin.port() } {
-            port if port > 0 && !host.is_empty() => format!("{host}:{port}"),
-            _ => host,
+        let info = WebviewDialogInfo {
+            kind: kind.to_owned(),
+            message: message.to_string(),
+            default_text: default_text.map(|t| t.to_string()).unwrap_or_default(),
+            origin: frame_origin(frame),
         };
-        let dialog = Dialog {
-            info: WebviewDialogInfo {
-                kind: kind.to_owned(),
-                message: message.to_string(),
-                default_text: default_text.map(|t| t.to_string()).unwrap_or_default(),
-                origin,
-            },
-            reply: DialogReply(Some(block)),
-        };
-        // One at a time: a page's scripts wait for each. Anything left over
-        // (an earlier one, or this one with no page to keep it) is answered
-        // as it drops, outside the borrow.
-        let left_over = PAGES.with(|pages| match pages.try_borrow_mut() {
-            Ok(mut pages) => match pages.get_mut(&handle) {
-                Some(page) => page.dialog.replace(dialog),
-                None => Some(dialog),
-            },
-            Err(_) => Some(dialog),
-        });
-        drop(left_over);
-        send(Event::Dialog(handle));
+        put_dialog(self.ivars().handle, Dialog { info, reply: DialogReply(Some(block)) });
     }
 
     fn failed(&self, error: &NSError) {
@@ -528,6 +543,10 @@ struct Placed {
 }
 
 struct Page {
+    /// Its number in `hal browser` (1, 2, 3…): the lowest no open page had
+    /// when it opened, kept until it closes, so a number from
+    /// `hal browser list` never comes to mean another page while it's open.
+    number: u32,
     plugin: String,
     on_change: String,
     web: Retained<HalWebView>,
@@ -558,15 +577,29 @@ struct Page {
     /// `webview-focus` was called while the page wasn't mounted or was covered;
     /// hand it the keyboard once it's shown and its view has GPUI focus.
     want_focus: bool,
-    /// The JavaScript dialog it's waiting on.
-    dialog: Option<Dialog>,
+    /// What it waits on the user for, oldest first: a JavaScript dialog, or
+    /// questions (see [`ask`]; a script can start several downloads at once).
+    /// Its plugin sees and answers the first.
+    dialogs: VecDeque<Dialog>,
+    /// It had the keyboard when a dialog came, and gave it to GPUI for the
+    /// plugin's bar: it gets it back once its last dialog is answered (the
+    /// plugin may answer a question itself, from what the user said before).
+    lent_keyboard: bool,
+}
+
+impl Page {
+    /// Whether its scripts (and so its pictures) wait on a JavaScript
+    /// dialog. A question for the user (see [`ask`]) doesn't stop the page.
+    fn script_waits(&self) -> bool {
+        self.dialogs.iter().any(|d| !matches!(d.reply.0, Some(DialogBlock::Permission(_))))
+    }
 }
 
 impl Drop for Page {
     fn drop(&mut self) {
-        // A dialog it waits on goes unanswered (Cancel) while the web view
-        // is still alive: fields drop after this, `web` before `dialog`.
-        if let Some(mut dialog) = self.dialog.take() {
+        // The dialogs it waits on go unanswered (Cancel) while the web view
+        // is still alive: fields drop after this, `web` before `dialogs`.
+        for mut dialog in std::mem::take(&mut self.dialogs) {
             dialog.reply.answer(false, "");
         }
         // SAFETY: we added these observers in `open`, with this observer.
@@ -670,8 +703,13 @@ fn handle_events(batch: Vec<Event>, cx: &mut App) {
                 // A page waiting on a dialog can't take keys: they go to
                 // GPUI, for the plugin's dialog.
                 let web = PAGES.with_borrow(|pages| pages.get(&handle).map(|p| p.web.clone()));
-                if let Some(web) = web {
+                if let Some(web) = web.filter(|web| has_keyboard(web)) {
                     release_keyboard(&web);
+                    PAGES.with_borrow_mut(|pages| {
+                        if let Some(page) = pages.get_mut(&handle) {
+                            page.lent_keyboard = true;
+                        }
+                    });
                 }
                 changed.push(handle);
             }
@@ -927,6 +965,7 @@ pub fn open(plugin: &str, url: &str, on_change: &str) -> Result<u32, String> {
     };
     apply_appearance(&web);
     let page = Page {
+        number: 0,
         plugin: plugin.to_owned(),
         on_change: on_change.to_owned(),
         web,
@@ -942,12 +981,17 @@ pub fn open(plugin: &str, url: &str, on_change: &str) -> Result<u32, String> {
         covered: false,
         regain_keyboard: false,
         want_focus: false,
-        dialog: None,
+        dialogs: VecDeque::new(),
+        lent_keyboard: false,
     };
     // Listed first, so an address it can't load is reported for it; loaded
     // outside the borrow, since WebKit may call back.
     let web = page.web.clone();
-    PAGES.with_borrow_mut(|pages| pages.insert(handle, page));
+    PAGES.with_borrow_mut(|pages| {
+        let mut page = page;
+        page.number = lowest_free(pages.values().map(|p| p.number));
+        pages.insert(handle, page)
+    });
     load(&web, url);
     Ok(handle)
 }
@@ -1113,39 +1157,116 @@ fn release_keyboard(web: &HalWebView) {
     }
 }
 
+/// Who a frame belongs to, as a dialog names it: its host, and port if it
+/// has one ("localhost:3000"); empty for a page with none (a file).
+pub(super) fn frame_origin(frame: &WKFrameInfo) -> String {
+    // SAFETY: a getter with no arguments on a live frame, on the main thread
+    // (where WebKit calls its delegates).
+    let origin = unsafe { frame.securityOrigin() };
+    // SAFETY: as above, on the origin it returned (retained).
+    let host = unsafe { origin.host() }.to_string();
+    // SAFETY: as above.
+    match unsafe { origin.port() } {
+        port if port > 0 && !host.is_empty() => format!("{host}:{port}"),
+        _ => host,
+    }
+}
+
+/// Keep `dialog` on page `handle`, after any it already waits on, until its
+/// plugin answers it. With no page to keep it, it's answered as Cancel as
+/// it drops, outside the borrow.
+fn put_dialog(handle: u32, dialog: Dialog) {
+    let left_over = PAGES.with(|pages| match pages.try_borrow_mut() {
+        Ok(mut pages) => match pages.get_mut(&handle) {
+            Some(page) => {
+                page.dialogs.push_back(dialog);
+                None
+            }
+            None => Some(dialog),
+        },
+        Err(_) => Some(dialog),
+    });
+    drop(left_over);
+    send(Event::Dialog(handle));
+}
+
+/// Ask the user, through page `handle`'s plugin, whether `origin` may do
+/// something: a dialog of `kind` ("download", "camera", "microphone",
+/// "camera-microphone"). `answered` hears whether they allowed it; a
+/// question that goes unanswered (the page navigated or closed, or another
+/// dialog took its place) is a no. The plugin decides whether to show it
+/// or answer from what the user told it before.
+pub(super) fn ask(
+    handle: u32,
+    kind: &str,
+    message: &str,
+    origin: String,
+    answered: Box<dyn FnOnce(bool)>,
+) {
+    let info = WebviewDialogInfo {
+        kind: kind.to_owned(),
+        message: message.to_owned(),
+        default_text: String::new(),
+        origin,
+    };
+    put_dialog(
+        handle,
+        Dialog { info, reply: DialogReply(Some(DialogBlock::Permission(answered))) },
+    );
+}
+
 /// `webview-dialog`.
 pub fn dialog(plugin: &str, handle: u32) -> Option<WebviewDialogInfo> {
     PAGES.with_borrow(|pages| {
         pages
             .get(&handle)
             .filter(|p| p.plugin == plugin)
-            .and_then(|p| p.dialog.as_ref())
+            .and_then(|p| p.dialogs.front())
             .map(|d| d.info.clone())
     })
 }
 
 /// `webview-answer-dialog`.
 pub fn answer_dialog(plugin: &str, handle: u32, ok: bool, text: &str) {
-    let dialog = PAGES.with_borrow_mut(|pages| {
-        pages.get_mut(&handle).filter(|p| p.plugin == plugin).and_then(|p| p.dialog.take())
+    let (dialog, give_back) = PAGES.with_borrow_mut(|pages| {
+        let Some(page) = pages.get_mut(&handle).filter(|p| p.plugin == plugin) else {
+            return (None, None);
+        };
+        let dialog = page.dialogs.pop_front();
+        let done = page.dialogs.is_empty() && std::mem::take(&mut page.lent_keyboard);
+        (dialog, done.then(|| page.web.clone()))
     });
     // Answered outside the borrow: WebKit may call back meanwhile.
     if let Some(mut dialog) = dialog {
         dialog.reply.answer(ok, text);
         send(Event::Changed(handle));
     }
+    if let Some(web) = give_back
+        && let Some(window) = web.window()
+    {
+        window.makeFirstResponder(Some(&web));
+    }
 }
 
-/// Page `handle` navigated away from its dialog, or is about to: it goes
+/// Page `handle` navigated away from its dialogs, or is about to: they go
 /// unanswered (Cancel).
 fn dismiss_dialog(handle: u32) {
     // Called from WebKit's callbacks too, which may come while the pages
     // are borrowed (a page being set up has no dialog).
-    let dialog = PAGES.with(|pages| {
-        pages.try_borrow_mut().ok().and_then(|mut pages| pages.get_mut(&handle)?.dialog.take())
+    let dialogs = PAGES.with(|pages| {
+        pages
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut pages| {
+                let page = pages.get_mut(&handle)?;
+                // Gone with them: the page it was lent from is leaving.
+                page.lent_keyboard = false;
+                Some(std::mem::take(&mut page.dialogs))
+            })
+            .unwrap_or_default()
     });
-    if dialog.is_some() {
-        drop(dialog);
+    if !dialogs.is_empty() {
+        drop(dialogs);
         send(Event::Changed(handle));
     }
 }
@@ -1717,9 +1838,16 @@ fn png_bytes(image: &NSImage) -> Option<Vec<u8>> {
 
 // ---- For `hal browser` -----------------------------------------------------------------
 
+/// The lowest number from 1 up that `taken` doesn't have.
+fn lowest_free(taken: impl Iterator<Item = u32>) -> u32 {
+    let taken: std::collections::BTreeSet<u32> = taken.collect();
+    (1..).find(|n| !taken.contains(n)).unwrap_or(1)
+}
+
 /// A page, as `hal browser` lists it.
 pub struct Listed {
-    pub handle: u32,
+    /// Its `hal browser` number (see `Page::number`).
+    pub number: u32,
     pub plugin: String,
     pub url: String,
     pub title: String,
@@ -1727,16 +1855,18 @@ pub struct Listed {
     pub focused: bool,
 }
 
+/// The open pages, by number.
 pub fn list() -> Vec<Listed> {
-    let pages: Vec<(u32, String, Retained<HalWebView>, bool)> = PAGES.with_borrow(|pages| {
+    let mut pages: Vec<(u32, String, Retained<HalWebView>, bool)> = PAGES.with_borrow(|pages| {
         pages
-            .iter()
-            .map(|(h, p)| (*h, p.plugin.clone(), p.web.clone(), p.shown.is_some()))
+            .values()
+            .map(|p| (p.number, p.plugin.clone(), p.web.clone(), p.shown.is_some()))
             .collect()
     });
+    pages.sort_unstable_by_key(|p| p.0);
     pages
         .into_iter()
-        .map(|(handle, plugin, web, shown)| {
+        .map(|(number, plugin, web, shown)| {
             // SAFETY: plain getters on a live web view, on the main thread.
             let (url, title) = unsafe {
                 (
@@ -1747,42 +1877,46 @@ pub fn list() -> Vec<Listed> {
                     web.title().map(|s| s.to_string()).unwrap_or_default(),
                 )
             };
-            Listed { handle, plugin, url, title, shown, focused: has_keyboard(&web) }
+            Listed { number, plugin, url, title, shown, focused: has_keyboard(&web) }
         })
         .collect()
 }
 
-/// The page `hal browser` means without `--page`: the one with the keyboard,
-/// else one on screen, else the newest.
+/// The number of the page `hal browser` means without `--page`: the one with
+/// the keyboard, else one on screen, else the newest.
 pub fn default_page() -> Option<u32> {
-    let pages = list();
+    // By handle, which is the order they opened in.
+    let pages: Vec<(u32, Retained<HalWebView>, bool)> = PAGES.with_borrow(|pages| {
+        pages.values().map(|p| (p.number, p.web.clone(), p.shown.is_some())).collect()
+    });
     pages
         .iter()
-        .find(|p| p.focused)
-        .or_else(|| pages.iter().rev().find(|p| p.shown))
+        .find(|(_, web, _)| has_keyboard(web))
+        .or_else(|| pages.iter().rev().find(|(_, _, shown)| *shown))
         .or(pages.last())
-        .map(|p| p.handle)
+        .map(|(number, _, _)| *number)
 }
 
-/// Page `handle` (any plugin's), for `hal browser`. Not while it waits on a
+/// Page `number` (any plugin's), for `hal browser`. Not while it waits on a
 /// JavaScript dialog: its scripts and pictures wait too, so nothing would
-/// come back until someone answered it.
-fn web_for_hal(handle: u32) -> Result<Retained<HalWebView>, String> {
-    PAGES.with_borrow(|pages| match pages.get(&handle) {
-        None => Err(format!("There's no page {handle}. `hal browser` lists them.")),
-        Some(page) if page.dialog.is_some() => Err(format!(
-            "Page {handle} is waiting on a JavaScript dialog (alert, confirm or prompt): \
-             answer it in its pane first."
+/// come back until someone answered it. (A permission question doesn't
+/// stop the page.)
+fn web_for_hal(number: u32) -> Result<Retained<HalWebView>, String> {
+    PAGES.with_borrow(|pages| match pages.values().find(|p| p.number == number) {
+        None => Err(format!("There's no page {number}. `hal browser` lists them.")),
+        Some(page) if page.script_waits() => Err(format!(
+            "Page {number} is waiting on a JavaScript dialog (alert, confirm or prompt): \
+                 answer it in its pane first."
         )),
         Some(page) => Ok(page.web.clone()),
     })
 }
 
-/// Run `js` in page `handle` (any plugin's) and get its result as text:
+/// Run `js` in page `number` (any plugin's) and get its result as text:
 /// strings as they are, other values as JSON.
-pub fn eval(handle: u32, js: &str) -> oneshot::Receiver<Result<String, String>> {
+pub fn eval(number: u32, js: &str) -> oneshot::Receiver<Result<String, String>> {
     let (tx, rx) = oneshot::channel();
-    let web = match web_for_hal(handle) {
+    let web = match web_for_hal(number) {
         Ok(web) => web,
         Err(err) => {
             let _ = tx.send(Err(err));
@@ -1848,10 +1982,10 @@ fn js_value(value: &AnyObject) -> String {
     }
 }
 
-/// Save a picture of page `handle` (what's visible of it) as a PNG.
-pub fn screenshot(handle: u32, path: std::path::PathBuf) -> oneshot::Receiver<Result<(), String>> {
+/// Save a picture of page `number` (what's visible of it) as a PNG.
+pub fn screenshot(number: u32, path: std::path::PathBuf) -> oneshot::Receiver<Result<(), String>> {
     let (tx, rx) = oneshot::channel();
-    let web = match web_for_hal(handle) {
+    let web = match web_for_hal(number) {
         Ok(web) => web,
         Err(err) => {
             let _ = tx.send(Err(err));
@@ -1895,7 +2029,7 @@ pub fn capture_pages()
     let shown: Vec<(Placed, Retained<HalWebView>)> = PAGES.with_borrow(|pages| {
         pages
             .values()
-            .filter(|p| p.dialog.is_none())
+            .filter(|p| !p.script_waits())
             .filter_map(|p| Some((p.shown?.0, p.web.clone())))
             .collect()
     });
@@ -2017,5 +2151,13 @@ mod tests {
         assert_eq!(a.len(), 36);
         assert_eq!(&a[14..15], "8", "version 8");
         assert!(matches!(&a[19..20], "8" | "9" | "a" | "b"), "RFC 4122 variant");
+    }
+
+    #[test]
+    fn page_numbers_fill_the_lowest_gap() {
+        assert_eq!(lowest_free([].into_iter()), 1);
+        assert_eq!(lowest_free([1, 2, 3].into_iter()), 4);
+        // Page 2 closed: the next page takes 2; 3 keeps its number.
+        assert_eq!(lowest_free([3, 1].into_iter()), 2);
     }
 }

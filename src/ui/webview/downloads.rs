@@ -5,6 +5,11 @@
 //! forgets them; while any runs, its page's plugin hears about it a few times
 //! a second.
 //!
+//! A download the page started without a click (a redirect to a file, a
+//! script clicking a link) waits until the user allows it: its page's plugin
+//! is asked (a "download" dialog, see `super::ask`), and may answer from
+//! what the user said before about the site. Turned down, it's dropped.
+//!
 //! A finished download is quarantined as a web download, from its address
 //! and the page's, so Gatekeeper checks an app or script in it before it
 //! first opens (as it would one Safari downloaded).
@@ -55,6 +60,12 @@ struct Download {
     url: String,
     /// The address of the page (frame) it was started from.
     origin: String,
+    /// Who started it, as a dialog names them ("example.com").
+    site: String,
+    /// It came from a click (WebKit's `isUserInitiated`).
+    clicked: bool,
+    /// Waiting for the user to allow it: not listed yet.
+    asking: bool,
     /// Where it's saved, once WebKit asked.
     path: Option<PathBuf>,
     state: State,
@@ -93,15 +104,31 @@ define_class!(
             suggested: &NSString,
             done: &block2::DynBlock<dyn Fn(*mut NSURL)>,
         ) {
-            match destination(self.ivars().id, &suggested.to_string()) {
-                Some(path) => {
-                    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
-                    // WebKit keeps what it needs of the URL during the call.
-                    done.call((Retained::as_ptr(&url).cast_mut(),));
-                }
-                // No destination: WebKit cancels the download.
-                None => done.call((std::ptr::null_mut(),)),
-            }
+            let id = self.ivars().id;
+            let suggested = suggested.to_string();
+            let Some((page, site)) = to_ask(id) else {
+                answer_destination(done, destination(id, &suggested));
+                return;
+            };
+            // WebKit waits for `done` meanwhile.
+            let done = done.copy();
+            let message = safe_name(&suggested);
+            super::ask(
+                page,
+                "download",
+                &message,
+                site,
+                Box::new(move |allowed| {
+                    let path = if allowed {
+                        allow(id);
+                        destination(id, &suggested)
+                    } else {
+                        drop_turned_down(id);
+                        None
+                    };
+                    answer_destination(&done, path);
+                }),
+            );
         }
 
         #[unsafe(method(downloadDidFinish:))]
@@ -124,6 +151,48 @@ define_class!(
         }
     }
 );
+
+/// Tell WebKit where a download goes; `None` cancels it.
+fn answer_destination(done: &block2::DynBlock<dyn Fn(*mut NSURL)>, path: Option<PathBuf>) {
+    match path {
+        Some(path) => {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+            // WebKit keeps what it needs of the URL during the call.
+            done.call((Retained::as_ptr(&url).cast_mut(),));
+        }
+        None => done.call((std::ptr::null_mut(),)),
+    }
+}
+
+/// Download `id`'s page and site, if the user must allow it first (it
+/// didn't come from a click): marked as waiting.
+fn to_ask(id: u32) -> Option<(u32, String)> {
+    DOWNLOADS.with_borrow_mut(|downloads| {
+        let d = downloads.get_mut(&id).filter(|d| !d.clicked && d.state == State::Downloading)?;
+        d.asking = true;
+        Some((d.page, d.site.clone()))
+    })
+}
+
+/// The user allowed download `id`: it's listed, and ticks, from now on.
+fn allow(id: u32) {
+    let page = DOWNLOADS.with_borrow_mut(|downloads| {
+        let d = downloads.get_mut(&id)?;
+        d.asking = false;
+        Some(d.page)
+    });
+    if let Some(page) = page {
+        send(Event::Download(page));
+    }
+}
+
+/// The user turned download `id` down (or never answered): forget it. WebKit
+/// cancels it once it hears there's nowhere to save it.
+fn drop_turned_down(id: u32) {
+    let removed = DOWNLOADS.with_borrow_mut(|downloads| downloads.remove(&id));
+    // Dropped outside the borrow, with its delegate.
+    drop(removed);
+}
 
 impl DownloadDelegate {
     fn new(mtm: MainThreadMarker, id: u32) -> Retained<Self> {
@@ -192,6 +261,12 @@ pub(super) fn start(mtm: MainThreadMarker, page: u32, download: &WKDownload) {
         .and_then(|u| u.absoluteString())
         .map(|s| s.to_string())
         .unwrap_or_default();
+    let site = super::frame_origin(&frame);
+    // SAFETY: a getter with no arguments on the live download, on the main
+    // thread. (macOS 15.2 and later; before, every download counts as clicked,
+    // as all were saved without asking.)
+    let clicked = !download.respondsToSelector(objc2::sel!(isUserInitiated))
+        || unsafe { download.isUserInitiated() };
     DOWNLOADS.with_borrow_mut(|downloads| {
         downloads.insert(
             id,
@@ -200,6 +275,9 @@ pub(super) fn start(mtm: MainThreadMarker, page: u32, download: &WKDownload) {
                 page,
                 url,
                 origin,
+                site,
+                clicked,
+                asking: false,
                 path: None,
                 state: State::Downloading,
                 download: download.retain(),
@@ -386,7 +464,8 @@ pub(super) fn tick(cx: &mut App) {
             let running: Vec<u32> = DOWNLOADS.with_borrow(|downloads| {
                 downloads
                     .values()
-                    .filter(|d| d.state == State::Downloading)
+                    // Not one waiting for the user: nothing moves meanwhile.
+                    .filter(|d| d.state == State::Downloading && !d.asking)
                     .map(|d| d.page)
                     .collect()
             });
@@ -409,7 +488,7 @@ pub fn list(plugin: &str) -> Vec<WebviewDownload> {
     let ours: Vec<(WebviewDownload, Retained<WKDownload>)> = DOWNLOADS.with_borrow(|downloads| {
         downloads
             .iter()
-            .filter(|(_, d)| d.plugin == plugin)
+            .filter(|(_, d)| d.plugin == plugin && !d.asking)
             .map(|(id, d)| (d.info(*id), d.download.clone()))
             .collect()
     });

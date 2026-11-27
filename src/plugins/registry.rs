@@ -1215,6 +1215,15 @@ pub fn claimed_link(reference: &str, cx: &App) -> Option<String> {
         .filter(|r| resolve_reference(r, cx).is_ok())
 }
 
+/// Whether a plain click on a web link should open the default browser
+/// rather than the app's (the browser plugin's Settings → Browser choice).
+/// No browser plugin, or one that doesn't say: the app's.
+pub fn web_links_external(cx: &mut App) -> bool {
+    instance("hal.browser", cx).is_some()
+        && call_method("hal.browser", "link-target", &[], &host_caller(), cx).as_deref()
+            == Ok("external")
+}
+
 /// Open a document picture with the other pictures in reading order.
 pub fn open_image_gallery(paths: &[String], index: usize, cx: &mut App) {
     let args = std::iter::once(index.to_string()).chain(paths.iter().cloned()).collect::<Vec<_>>();

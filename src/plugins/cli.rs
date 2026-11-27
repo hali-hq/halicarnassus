@@ -1536,7 +1536,7 @@ fn browser_list() -> String {
                 " "
             };
             let title = if p.title.is_empty() { String::new() } else { format!("  {}", p.title) };
-            format!("{mark} {}  {}{title}  ({})", p.handle, p.url, p.plugin)
+            format!("{mark} {}  {}{title}  ({})", p.number, p.url, p.plugin)
         })
         .collect::<Vec<_>>()
         .join("\n")

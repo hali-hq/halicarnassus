@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "Added Settings -> Browser in plugins/browser/src/lib.rs with Default page and Search engine (DuckDuckGo, Google, Kagi, Perplexity, Ecosia) settings on branch expand-in-built-browser-capabilities. Remaining: option to flip where conversation links open by default.",
       "thread": "Expand In-Built Browser Capabilities"
+    },
+    {
+      "at": 1795803722,
+      "by": "Paulius Imbrasas",
+      "text": "Settings → Browser gets \"Open links in\": Halicarnassus (default) or Default browser; ⌘/⌥-click opens the other. Links another plugin claims (GitHub PRs…) still open in the app. Browser plugin `link-target` method; host asks it in markdown::follow_link_from via registry::web_links_external.",
+      "thread": "Browser issues (T-pg3g, T-4hwk, T-zy0k, T-eids)"
     }
   ],
   "created": 1795393767,
@@ -15,7 +21,7 @@
   ],
   "priority": 0,
   "size": "s",
-  "status": "backlog",
+  "status": "done",
   "title": "Browser: settings (search engine, where conversation links open)",
-  "updated": 1795800594
+  "updated": 1795803722
 }

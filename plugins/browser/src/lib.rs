@@ -26,6 +26,7 @@
 //! gone, until dismissed: progress, then Show in Finder.
 
 mod history;
+mod permissions;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,6 +38,7 @@ use hal_sdk::{
 };
 
 use history::{History, HistoryEntry, display_url, recordable};
+use permissions::Permissions;
 
 const ID: &str = "hal.browser";
 const SETTINGS: &str = "settings";
@@ -48,6 +50,11 @@ const NEXT_KEY: &str = "next-blank";
 const HISTORY_KEY: &str = "history";
 const DEFAULT_PAGE_KEY: &str = "default-page";
 const SEARCH_ENGINE_KEY: &str = "search-engine";
+/// Where web links from conversations open: "external" (the default browser)
+/// or missing (here). The host asks with the `link-target` method.
+const LINKS_KEY: &str = "links";
+/// What sites may do, as the user answered (see [`Permissions`]).
+const PERMISSIONS_KEY: &str = "permissions";
 /// Settings input id for the custom default page URL.
 const SETTINGS_DEFAULT_PAGE_INPUT: &str = "settings:default-page";
 /// `webview-open`'s change action, for every page.
@@ -207,6 +214,11 @@ struct Browser {
     default_page: String,
     /// Selected search engine id (see [`SEARCH_ENGINES`]).
     search_engine: String,
+    /// Web links clicked in conversations open in the default browser
+    /// (⌘- or ⌥-click: here) instead of here.
+    links_external: bool,
+    /// What sites may do: start downloads, use the camera or microphone.
+    permissions: Permissions,
     /// Whether the Settings → Browser default-page input has been synced.
     settings_synced: bool,
     /// Freshly created start-page references that should focus the address bar
@@ -257,6 +269,8 @@ impl Plugin for Browser {
             .settings(SETTINGS, "Browser", "globe")
             .setting("default-page", "Default page", "homepage home new page start page browser")
             .setting("search-engine", "Search engine", "search duckduckgo google kagi perplexity browser")
+            .setting("permissions", "Site permissions", "permissions camera microphone downloads allow block site")
+            .setting("links", "Open links in", "links open conversation default browser safari chrome external")
             .command("new-page", "New web page", None)
             .capability("web")
             .skill(
@@ -279,6 +293,8 @@ impl Plugin for Browser {
         self.search_engine = host::kv_get(SEARCH_ENGINE_KEY)
             .filter(|id| SEARCH_ENGINES.iter().any(|(k, ..)| k == id))
             .unwrap_or_else(|| SEARCH_ENGINES[0].0.to_owned());
+        self.links_external = host::kv_get(LINKS_KEY).as_deref() == Some("external");
+        self.permissions = Permissions::restore(host::kv_get(PERMISSIONS_KEY));
         host::scope_commands(
             &SCOPED_COMMANDS.iter().map(|(name, ..)| (*name).to_owned()).collect::<Vec<_>>(),
         );
@@ -455,6 +471,15 @@ impl Plugin for Browser {
             .child(hints)
     }
 
+    /// `link-target`: where a plain click on a web link in a conversation
+    /// should open it, "app" or "external" (Settings → Browser).
+    fn call(&mut self, method: &str, _args: Vec<String>, _: &Caller) -> Result<String, String> {
+        match method {
+            "link-target" => Ok(if self.links_external { "external" } else { "app" }.to_owned()),
+            _ => Err(format!("Unknown method {method}")),
+        }
+    }
+
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         self.handle_event(view, event);
         self.publish();
@@ -607,6 +632,17 @@ impl Browser {
             if SEARCH_ENGINES.iter().any(|(id, ..)| *id == engine) {
                 self.search_engine = engine.to_owned();
                 host::kv_set(SEARCH_ENGINE_KEY, Some(engine));
+            }
+            return;
+        }
+        if let Some(target) = action.strip_prefix("settings-links:") {
+            self.links_external = target == "external";
+            host::kv_set(LINKS_KEY, self.links_external.then_some("external"));
+            return;
+        }
+        if let Some(site) = action.strip_prefix("permission-forget:") {
+            if self.permissions.forget(site) {
+                self.save_permissions();
             }
             return;
         }
@@ -951,8 +987,13 @@ impl Browser {
         let Some(handle) = self.handle_of(id) else {
             return;
         };
-        if self.dialogs.remove(&handle).is_none() {
+        let Some(dialog) = self.dialogs.remove(&handle) else {
             return;
+        };
+        if permissions::is_question(&dialog.kind)
+            && self.permissions.remember(&dialog.origin, &dialog.kind, ok)
+        {
+            self.save_permissions();
         }
         host::webview_answer_dialog(handle, ok, text);
         if let Some(pane) = self.panes.get_mut(id) {
@@ -1066,8 +1107,20 @@ impl Browser {
                     }
                 }
             }
-            if let Some(dialog) = host::webview_dialog(page.handle) {
-                dialogs.insert(page.handle, dialog);
+            // Questions the user answered before are answered for them (a
+            // script may have started several downloads); the first one left
+            // is shown.
+            while let Some(dialog) = host::webview_dialog(page.handle) {
+                let saved = permissions::is_question(&dialog.kind)
+                    .then(|| self.permissions.saved(&dialog.origin, &dialog.kind))
+                    .flatten();
+                match saved {
+                    Some(allowed) => host::webview_answer_dialog(page.handle, allowed, ""),
+                    None => {
+                        dialogs.insert(page.handle, dialog);
+                        break;
+                    }
+                }
             }
         }
         if dirty {
@@ -1298,6 +1351,10 @@ impl Browser {
         }
     }
 
+    fn save_permissions(&self) {
+        host::kv_set(PERMISSIONS_KEY, self.permissions.save().as_deref());
+    }
+
     fn save_history(&mut self) {
         self.history_rev = self.history_rev.wrapping_add(1);
         if let Some(raw) = util::save(&self.history) {
@@ -1374,6 +1431,59 @@ impl Browser {
                     .text_color("text-muted"),
             )
             .child(div().flex_row().flex_wrap().gap(6.).children(engines))
+            .child(div().h(6.))
+            .child(ui::section_heading_highlighted("Open links in", hl == Some("links")))
+            .child(
+                text(
+                    "Where a web link you click in a conversation opens. ⌘- or ⌥-click opens it \
+                     in the other one.",
+                )
+                .text_xs()
+                .text_color("text-muted"),
+            )
+            .child(
+                div()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(6.)
+                    .child(
+                        ui::chip("Halicarnassus")
+                            .selected(!self.links_external)
+                            .on_click("settings-links:app"),
+                    )
+                    .child(
+                        ui::chip("Default browser")
+                            .selected(self.links_external)
+                            .on_click("settings-links:external"),
+                    ),
+            )
+            .child(div().h(6.))
+            .child(ui::section_heading_highlighted("Site permissions", hl == Some("permissions")))
+            .child(
+                text(if self.permissions.is_empty() {
+                    "Sites ask before a download they start without a click, and before \
+                     using the camera or microphone. Your answers show here."
+                } else {
+                    "What you've allowed or blocked. Forget a site to be asked again."
+                })
+                .text_xs()
+                .text_color("text-muted"),
+            )
+            .children(self.permissions.listed().map(|(site, line)| {
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(10.)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_col()
+                            .child(text(site.to_owned()).text_sm().nowrap().truncate())
+                            .child(text(line).text_xs().text_color("text-faint")),
+                    )
+                    .child(ghost_button("Forget").on_click(format!("permission-forget:{site}")))
+            }))
             .child(div().h(6.))
             .child(ui::section_heading("Browsing history"))
             .child(
@@ -1950,6 +2060,9 @@ fn dialog_bar(view: u64, key: &str, dialog: &WebviewDialogInfo) -> El {
     } else {
         format!("{} says", dialog.origin)
     };
+    if permissions::is_question(&dialog.kind) {
+        return question_bar(view, dialog);
+    }
     let prompt = dialog.kind == "prompt";
     let alert = dialog.kind == "alert";
     let keys = if alert { "⏎ OK" } else { "⏎ OK  ·  esc Cancel" };
@@ -1992,6 +2105,49 @@ fn dialog_bar(view: u64, key: &str, dialog: &WebviewDialogInfo) -> El {
                 })
                 .child(primary_button("OK").on_click(format!("dialog-ok:{view}"))),
         )
+}
+
+/// A site asking the user for something: a download it started without a
+/// click (named in the message), the camera or microphone. Allow (Enter) or
+/// Don't Allow (Escape); the answer is remembered for the site.
+fn question_bar(view: u64, dialog: &WebviewDialogInfo) -> El {
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .px(10.)
+        .py(8.)
+        .border_b(1.)
+        .border_color("border")
+        .bg("surface")
+        .text_sm()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex_col()
+                .gap(2.)
+                .child(text(permissions::question(&dialog.kind, &dialog.origin)))
+                .when(!dialog.message.is_empty(), |d| {
+                    d.child(
+                        text(dialog.message.clone())
+                            .text_xs()
+                            .text_color("text-muted")
+                            .nowrap()
+                            .truncate(),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_xs()
+                .text_color("text-faint")
+                .child(text("⏎ Allow  ·  esc Don't Allow")),
+        )
+        .child(ghost_button("Don't Allow").on_click(format!("dialog-cancel:{view}")))
+        .child(primary_button("Allow").on_click(format!("dialog-ok:{view}")))
 }
 
 fn error_bar(view: u64, error: &str) -> El {

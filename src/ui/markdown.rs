@@ -897,7 +897,9 @@ pub fn opens_itself(url: &str) -> bool {
 
 /// Open a link someone clicked: an app reference in the app, a web page in
 /// the app's browser if a plugin shows them (⌘- or ⌥-click: the default
-/// browser), anything else with `on_link`, or outside the app without one.
+/// browser; the other way round if Settings → Browser says so, except for
+/// links another plugin claims), anything else with `on_link`, or outside
+/// the app without one.
 pub fn follow_link(url: &str, on_link: Option<&LinkHandler>, window: &mut Window, cx: &mut App) {
     follow_link_from(url, on_link, None, window, cx)
 }
@@ -919,12 +921,16 @@ fn follow_link_from(
             Some(on_link) => on_link(url, window, cx),
             None => cx.open_url(url),
         }
-    } else if is_web(url)
-        && plain
-        && (crate::plugins::registry::claimed_link(url, cx).is_some()
-            || crate::plugins::registry::resolve_reference(url, cx).is_ok())
-    {
-        crate::plugins::registry::open_link(url, cx)
+    } else if is_web(url) {
+        let claimed = crate::plugins::registry::claimed_link(url, cx).is_some();
+        let flipped = !claimed && crate::plugins::registry::web_links_external(cx);
+        if plain != flipped
+            && (claimed || crate::plugins::registry::resolve_reference(url, cx).is_ok())
+        {
+            crate::plugins::registry::open_link(url, cx)
+        } else {
+            cx.open_url(url)
+        }
     } else {
         cx.open_url(url)
     }
