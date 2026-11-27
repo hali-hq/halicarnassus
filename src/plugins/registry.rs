@@ -1749,6 +1749,8 @@ pub fn update_active_cwd(cx: &mut App) -> bool {
 pub fn apply_theme(cx: &mut App) {
     let overrides = cx.global::<PluginRegistry>().theme(cx.global::<UiConfig>());
     crate::ui::theme::set_overrides(overrides);
+    #[cfg(target_os = "macos")]
+    crate::ui::webview::sync_appearance();
 }
 
 /// Manifests of the loaded plugins, each with its project if it's a scoped

@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795800593,
+      "by": "Paulius Imbrasas",
+      "text": "Done on branch expand-in-built-browser-capabilities: migrated hal.browser shortcuts to host::scope_commands in plugins/browser/src/lib.rs (keeping set-view-keys only for Enter/Escape during active JS dialogs) and extended src/plugins/keys.rs::keys_for to resolve manifest commands for live footer hints.",
+      "thread": "Expand In-Built Browser Capabilities"
+    }
+  ],
   "created": 1795393767,
   "description": "The browser claims its keys with `set-view-keys` (written before `scope-commands` landed on main). Scoped commands would show them in Settings → Keybindings as 'in Browser panes' and in ⌘K, like the viewer's. Check they still reach the plugin while the page (not GPUI) has the keyboard: AppKit offers ⌘-keys to GPUI's view first, so they should.",
   "id": "T-z2iv",
@@ -8,7 +15,7 @@
   ],
   "priority": 0,
   "size": "s",
-  "status": "backlog",
+  "status": "done",
   "title": "Browser: use scoped commands for its keys",
-  "updated": 1795393767
+  "updated": 1795800593
 }

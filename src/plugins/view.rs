@@ -1908,11 +1908,27 @@ impl PluginView {
             )
             .priority(super::root::MODAL_PRIORITY)
         });
+        #[cfg(target_os = "macos")]
+        let floating = {
+            let view_id = self.view_id;
+            div().relative().child(content).child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), _, _| crate::ui::webview::obstruct(Some(view_id), bounds),
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+        };
+        #[cfg(not(target_os = "macos"))]
+        let floating = content;
         anchor_box
             .children(backdrop)
             .child(
                 deferred(
-                    anchored().anchor(corner).snap_to_window_with_margin(px(8.)).child(content),
+                    anchored().anchor(corner).snap_to_window_with_margin(px(8.)).child(floating),
                 )
                 // After the backdrop, which shares it: ties draw in order.
                 .priority(super::root::MODAL_PRIORITY),

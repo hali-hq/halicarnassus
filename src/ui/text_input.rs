@@ -230,8 +230,12 @@ pub struct TextInput {
     max_lines: u32,
     /// How far the text is scrolled up inside the field.
     scroll_top: Pixels,
-    /// How far it can scroll (as of the last paint).
+    /// How far it can scroll vertically (as of the last paint).
     max_scroll: Pixels,
+    /// How far a single-line field is scrolled horizontally.
+    scroll_left: Pixels,
+    /// How far a single-line field can scroll horizontally (as of the last paint).
+    max_scroll_x: Pixels,
     /// The selection and text length the field last scrolled to show: when
     /// either changes (typing, ⌘V, moving the caret), the caret is brought
     /// into view again; scrolling by wheel changes neither, so it stays put.
@@ -407,6 +411,8 @@ impl TextInput {
             max_lines: 0,
             scroll_top: px(0.),
             max_scroll: px(0.),
+            scroll_left: px(0.),
+            max_scroll_x: px(0.),
             revealed: None,
             is_selecting: false,
             preferred_x: None,
@@ -500,8 +506,6 @@ impl TextInput {
         max_lines: u32,
         cx: &mut Context<Self>,
     ) {
-        // At least one line, as `max-lines` always was.
-        let max_lines = max_lines.max(1);
         let mut changed = false;
         if self.max_lines != max_lines {
             self.max_lines = max_lines;
@@ -568,9 +572,16 @@ impl TextInput {
         self.selection_reversed = false;
         self.marked_range = None;
         self.preferred_x = None;
+        self.scroll_top = px(0.);
+        self.scroll_left = px(0.);
+        self.revealed = None;
         window.notify_text_input_changed(&self.focus_handle);
         cx.emit(TextInputEvent::Changed);
         cx.notify();
+    }
+
+    fn single_line(&self) -> bool {
+        self.max_lines == 1
     }
 
     // ---- Actions ----------------------------------------------------------
@@ -758,6 +769,9 @@ impl TextInput {
     }
 
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+        if self.single_line() {
+            return;
+        }
         self.replace_text_in_range(None, "\n", window, cx);
     }
 
@@ -784,7 +798,7 @@ impl TextInput {
             }
         }
         if let Some(text) = item.text() {
-            let text = text.replace("\r\n", "\n");
+            let text = sanitize_paste(&text, self.single_line());
             self.replace_text_in_range(None, &text, window, cx);
         }
     }
@@ -1015,6 +1029,11 @@ impl TextInput {
         };
         if self.content.is_empty() {
             return 0;
+        }
+        if self.single_line() {
+            return self.clamp_offset(
+                layout.offset_for_position(point(position.x - bounds.origin.x, px(0.))),
+            );
         }
         if position.y < bounds.top() {
             return 0;
@@ -1581,6 +1600,9 @@ impl Element for InputElement {
                     _ => None,
                 });
                 let input = input.read(cx);
+                if input.single_line() {
+                    return size(width.unwrap_or_default(), metrics.line_height);
+                }
                 let (text, map) = if input.content.is_empty() {
                     (input.placeholder.to_string(), DisplayMap::default())
                 } else {
@@ -1643,7 +1665,14 @@ impl Element for InputElement {
         let spans = if is_placeholder { Vec::new() } else { input.spans.clone() };
         let shows = (input.selected_range.clone(), input.content.len());
         let follow_caret = input.revealed.as_ref() != Some(&shows);
+        let single_line = input.single_line();
+        let focused = input.focus_handle.is_focused(window);
+        let all_selected = !is_placeholder
+            && !input.is_selecting
+            && selected.start == 0
+            && selected.end == input.content.len();
         let scroll_top = input.scroll_top;
+        let scroll_left = input.scroll_left;
         // Where each chip is in the drawn text.
         let shown: Vec<Range<usize>> = spans
             .iter()
@@ -1654,28 +1683,48 @@ impl Element for InputElement {
             &text,
             map,
             |r| runs_for_range(r, &base, marked.as_ref(), &shown),
-            Some(bounds.size.width),
+            (!single_line).then_some(bounds.size.width),
             TextMetrics::new(&style, window),
             window,
         );
         let lh = layout.line_height;
         let caret = layout.position_for_offset(cursor_offset);
-        // Taller than `max_lines`, the text scrolls: an edit or a caret move
-        // brings the caret into view.
-        let max_scroll = (layout.height() - bounds.size.height).max(px(0.));
-        let scroll_top = if follow_caret {
-            reveal(scroll_top, caret.y, lh, bounds.size.height)
+        let (scroll_top, max_scroll, scroll_left, max_scroll_x, content_width) = if single_line {
+            let text_width = layout.lines.first().map_or(px(0.), |l| l.wrapped.width());
+            let caret_pad = px(2.);
+            let max_x = (text_width + caret_pad - bounds.size.width).max(px(0.));
+            // Unfocused (or whole-text selected, e.g. ⌘L on a URL): show the
+            // start of the text rather than stranding the user at the end.
+            let left = if !focused || all_selected {
+                px(0.)
+            } else if follow_caret {
+                reveal(scroll_left, caret.x, caret_pad, bounds.size.width)
+            } else {
+                scroll_left
+            }
+            .clamp(px(0.), max_x);
+            (px(0.), px(0.), left, max_x, text_width.max(bounds.size.width))
         } else {
-            scroll_top
-        }
-        .clamp(px(0.), max_scroll);
+            // Taller than `max_lines`, the text scrolls vertically: an edit or
+            // a caret move brings the caret into view.
+            let max_y = (layout.height() - bounds.size.height).max(px(0.));
+            let top = if follow_caret {
+                reveal(scroll_top, caret.y, lh, bounds.size.height)
+            } else {
+                scroll_top
+            }
+            .clamp(px(0.), max_y);
+            (top, max_y, px(0.), px(0.), bounds.size.width)
+        };
         self.input.update(cx, |input, _| {
             input.scroll_top = scroll_top;
             input.max_scroll = max_scroll;
+            input.scroll_left = scroll_left;
+            input.max_scroll_x = max_scroll_x;
             input.revealed = Some(shows);
         });
-        let origin = bounds.origin - point(px(0.), scroll_top);
-        let content = Bounds::new(origin, size(bounds.size.width, layout.height()));
+        let origin = bounds.origin - point(scroll_left, scroll_top);
+        let content = Bounds::new(origin, size(content_width, layout.height()));
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
         let mut chip_hitboxes = Vec::new();
@@ -1772,19 +1821,28 @@ impl Element for InputElement {
                 window.paint_quad(cursor);
             }
         });
-        // The wheel scrolls a field taller than its `max_lines`.
+        // The wheel scrolls a field taller than its `max_lines`, or wider than
+        // its box when single-line.
         let input = self.input.clone();
         let hitbox = state.hitbox;
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
                 return;
             }
-            let dy = event.delta.pixel_delta(lh).y;
+            let delta = event.delta.pixel_delta(lh);
             input.update(cx, |input, cx| {
-                let top = (input.scroll_top - dy).clamp(px(0.), input.max_scroll);
-                if top != input.scroll_top {
-                    input.scroll_top = top;
-                    cx.notify();
+                if input.single_line() {
+                    let left = (input.scroll_left - delta.x).clamp(px(0.), input.max_scroll_x);
+                    if left != input.scroll_left {
+                        input.scroll_left = left;
+                        cx.notify();
+                    }
+                } else {
+                    let top = (input.scroll_top - delta.y).clamp(px(0.), input.max_scroll);
+                    if top != input.scroll_top {
+                        input.scroll_top = top;
+                        cx.notify();
+                    }
                 }
             });
         });
@@ -1795,9 +1853,18 @@ impl Element for InputElement {
     }
 }
 
-/// How far to scroll a field `viewport` tall, now scrolled by `scroll_top`,
-/// to show the line of height `line_height` whose top is at `caret_top`:
-/// the least move that does it.
+/// Normalize pasted text: `\r\n` → `\n` for multi-line inputs, and strip
+/// surrounding newlines / flatten internal line breaks for single-line ones.
+fn sanitize_paste(text: &str, single_line: bool) -> String {
+    if single_line {
+        text.trim_matches(['\r', '\n']).replace("\r\n", " ").replace(['\r', '\n'], " ")
+    } else {
+        text.replace("\r\n", "\n")
+    }
+}
+
+/// How far to scroll a field `viewport` tall (or wide), now scrolled by `scroll`,
+/// to show the span of size `span` starting at `caret`: the least move that does it.
 fn reveal(scroll_top: Pixels, caret_top: Pixels, line_height: Pixels, viewport: Pixels) -> Pixels {
     if caret_top < scroll_top {
         caret_top
@@ -1975,5 +2042,12 @@ mod tests {
         // Without labels, nothing moves.
         let (plain, map) = display_text(content, &[span(4..18)]);
         assert_eq!((plain.as_str(), map), (content, DisplayMap::default()));
+    }
+
+    #[test]
+    fn single_line_paste_strips_and_flattens_newlines() {
+        assert_eq!(sanitize_paste("https://example.com\n", true), "https://example.com");
+        assert_eq!(sanitize_paste("line 1\r\nline 2\n", true), "line 1 line 2");
+        assert_eq!(sanitize_paste("line 1\r\nline 2\n", false), "line 1\nline 2\n");
     }
 }

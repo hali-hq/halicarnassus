@@ -238,7 +238,7 @@ pub fn show(window: &Window, key: &str, glass: Glass) {
     });
 }
 
-fn appearance(dark: bool) -> Option<Retained<NSAppearance>> {
+pub(crate) fn appearance(dark: bool) -> Option<Retained<NSAppearance>> {
     // SAFETY: AppKit's appearance name constants, always initialized.
     NSAppearance::appearanceNamed(unsafe {
         if dark { NSAppearanceNameDarkAqua } else { NSAppearanceNameAqua }
@@ -269,7 +269,7 @@ fn place_card(on: &NSView, card: &NSStackView) {
     on.addSubview(card);
 }
 
-fn ns_color(color: Hsla) -> Retained<NSColor> {
+pub(crate) fn ns_color(color: Hsla) -> Retained<NSColor> {
     let c = gpui::Rgba::from(color);
     NSColor::colorWithSRGBRed_green_blue_alpha(c.r as f64, c.g as f64, c.b as f64, c.a as f64)
 }

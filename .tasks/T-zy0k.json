@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795800594,
+      "by": "Paulius Imbrasas",
+      "text": "Added Settings -> Browser in plugins/browser/src/lib.rs with Default page and Search engine (DuckDuckGo, Google, Kagi, Perplexity, Ecosia) settings on branch expand-in-built-browser-capabilities. Remaining: option to flip where conversation links open by default.",
+      "thread": "Expand In-Built Browser Capabilities"
+    }
+  ],
   "created": 1795393767,
   "description": "Typed text that isn't an address searches DuckDuckGo (hard-coded `SEARCH` in `plugins/browser/src/lib.rs`). Links in conversations open in the app's browser; ⌥-click opens the default browser. A Settings → Browser section could pick the search engine and flip the link default.",
   "id": "T-zy0k",
@@ -10,5 +17,5 @@
   "size": "s",
   "status": "backlog",
   "title": "Browser: settings (search engine, where conversation links open)",
-  "updated": 1795393767
+  "updated": 1795800594
 }

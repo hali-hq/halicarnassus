@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795800593,
+      "by": "Paulius Imbrasas",
+      "text": "Done on branch expand-in-built-browser-capabilities: build_overlay in src/plugins/view.rs now reports overlay bounds to webview::obstruct tagged by view_id, and src/ui/webview.rs carries obstructions forward across cached/reused views (LAST_OBSTRUCTIONS) so plugin menus, dropdowns, and the browser's URL autocomplete draw above WKWebView panes.",
+      "thread": "Expand In-Built Browser Capabilities"
+    }
+  ],
   "created": 1795393767,
   "description": "Pages are native views above GPUI's drawing. Modals, approval cards, ⌘P's glass, the modifier hint and drags count as covering (pages swap for snapshots), but overlays inside the layout (a pane's menu, a tooltip, a dropdown) that overlap a neighbouring page are drawn under it. Options: report overlay bounds from `view.rs` and cut pages around them, or snapshot any page an overlay touches.",
   "id": "T-1p6v",
@@ -8,7 +15,7 @@
   ],
   "priority": 0,
   "size": "m",
-  "status": "backlog",
+  "status": "done",
   "title": "Browser: menus and popups from other plugins hide under pages",
-  "updated": 1795393767
+  "updated": 1795800593
 }

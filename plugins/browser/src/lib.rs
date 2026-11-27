@@ -1,24 +1,21 @@
 //! Browser: web pages in panes, drawn by the system's WebKit.
 //!
-//! It shows `http:` and `https:` references, so whatever opens one gets a
-//! page here: a link clicked in a conversation, `hal open https://…`, ⌘K's
-//! "New web page" (an `about:blank#<n>` reference). The page itself is
-//! the host's (`webview-open`), a native view the host keeps over this
-//! plugin's page node (`webview-show`); this plugin draws the toolbar, the
-//! find bar and the keys around it.
+//! It shows `http:`, `https:` and `about:` references, so whatever opens one
+//! gets a page here: a link clicked in a conversation, `hal open https://…`,
+//! ⌘K's "New web page" (`about:new`). The page itself is the host's
+//! (`webview-open`), a native view the host keeps over this plugin's page node
+//! (`webview-show`); this plugin draws the toolbar, address bar autocomplete,
+//! themed start page, find bar, settings and keys around it.
 //!
-//! One page per reference, opened when a view first shows it and closed once
-//! nothing shows it, in this workspace or another. A pane's reference is the
-//! address it was opened with; where the page has got to since is kept per
-//! reference in session state, so a page comes back where it was after a hot
-//! reload or a restart (a restart loses the pages themselves: they're opened
-//! again).
+//! Blank pages (`about:blank#<n>`) stay on a native, themed Start Page showing
+//! recently visited websites (no white WebKit surface) until navigated, unless
+//! a custom default page is set in Settings → Browser.
 //!
-//! Keys (rebindable in Settings) are claimed for the view with
-//! `set-view-keys`, so they work while the page has the keyboard too: the
-//! host gives this view the keyboard whenever its page takes it. ⌘[ and ⌘]
-//! go back and forward in the page, and in the pane's own history when the
-//! page has nowhere to go.
+//! Commands are scoped to Browser panes (`scope-commands`), so they work while
+//! the page, address bar, find bar or start page has focus, win over global
+//! pane shortcuts (`⌘[`, `⌘]`, `⌘L`), and appear in Settings → Keybindings and
+//! ⌘K. `⌘[` / `⌘]` (and Mouse 4 / Mouse 5) navigate in the page first, return
+//! to the Start Page when opened from one, and fall back to pane history.
 //!
 //! A page's JavaScript dialogs (`alert()`, `confirm()`, `prompt()`) show as a
 //! bar under the toolbar, since nothing can draw over the page: Enter answers
@@ -28,54 +25,86 @@
 //! toolbar of the page that started them, or every pane's once that page is
 //! gone, until dismissed: progress, then Show in Finder.
 
+mod history;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use hal_sdk::{
     host::{WebviewDialogInfo, WebviewDownload, WebviewInfo},
     interests::{self, Interest, Topic},
     panes::Panes,
-    *,
+    ui, *,
 };
 
+use history::{History, HistoryEntry, display_url, recordable};
+
 const ID: &str = "hal.browser";
+const SETTINGS: &str = "settings";
 /// Session-state key for the pages: reference → [`Page`].
 const PAGES_KEY: &str = "pages";
 /// Session-state key for the next blank page's number.
 const NEXT_KEY: &str = "next-blank";
+/// Persistent KV keys (`host::kv_*`).
+const HISTORY_KEY: &str = "history";
+const DEFAULT_PAGE_KEY: &str = "default-page";
+const SEARCH_ENGINE_KEY: &str = "search-engine";
+/// Settings input id for the custom default page URL.
+const SETTINGS_DEFAULT_PAGE_INPUT: &str = "settings:default-page";
 /// `webview-open`'s change action, for every page.
 const CHANGED: &str = "changed";
-/// A pane's address input is `addr:<view id>`, its find input `find:<view id>`.
+/// A pane's address input is `addr:<pane key>`, its find input `find:<pane key>`.
 const ADDR: &str = "addr:";
 const FIND: &str = "find:";
-/// A pane's dialog input (a prompt's answer) is `dialog:<view id>`.
+/// A pane's dialog input (a prompt's answer) is `dialog:<pane key>`.
 const DIALOG: &str = "dialog:";
 /// Blank pages' references: `about:blank#<n>`.
 const BLANK: &str = "about:blank";
+/// Custom default pages' references: `about:page#<n>` (unique per pane so two
+/// new pages on the same default URL never collide).
+const CUSTOM_PAGE: &str = "about:page";
 /// The launcher in a new pane's picker and ⌘K ("New web page"): a pane asked to
-/// show it shows a new blank page instead (the layout keeps no history of it).
+/// show it shows the configured default page or a new start page instead.
 const NEW: &str = "about:new";
-/// Where typed text that isn't an address goes.
-const SEARCH: &str = "https://duckduckgo.com/?q=";
 const ZOOMS: [f32; 11] = [0.5, 0.67, 0.75, 0.8, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2.];
 
 /// Downloads listed in a pane, at most (the newest).
 const MAX_DOWNLOADS: usize = 4;
+/// Suggestions shown in the address bar autocomplete dropdown.
+const MAX_SUGGESTIONS: usize = 8;
+/// Recent sites shown on the Start Page.
+const MAX_START_RECENT: usize = 25;
 
-/// The view's keys, as (name, title, defaults).
-const KEYS: [(&str, &str, &[&str]); 13] = [
-    ("address", "Browser: Edit the address", &["cmd-l"]),
-    ("reload", "Browser: Reload", &["cmd-r"]),
-    ("stop", "Browser: Stop loading", &["cmd-."]),
-    ("back", "Browser: Back", &["cmd-["]),
-    ("forward", "Browser: Forward", &["cmd-]"]),
-    ("find", "Browser: Find in the page", &["cmd-f"]),
-    ("find-next", "Browser: Next match", &["cmd-g"]),
-    ("find-previous", "Browser: Previous match", &["cmd-shift-g"]),
-    ("zoom-in", "Browser: Zoom in", &["cmd-="]),
-    ("zoom-out", "Browser: Zoom out", &["cmd--"]),
-    ("zoom-reset", "Browser: Actual size", &["cmd-0"]),
-    ("show-download", "Browser: Show the latest download in Finder", &["cmd-alt-l"]),
-    ("dismiss-downloads", "Browser: Dismiss downloads (cancelling running ones)", &["cmd-alt-k"]),
+/// Built-in search engines: (id, display name, search URL prefix).
+const SEARCH_ENGINES: [(&str, &str, &str); 5] = [
+    ("duckduckgo", "DuckDuckGo", "https://duckduckgo.com/?q="),
+    ("google", "Google", "https://www.google.com/search?q="),
+    ("kagi", "Kagi", "https://kagi.com/search?q="),
+    ("perplexity", "Perplexity", "https://www.perplexity.ai/search?q="),
+    ("ecosia", "Ecosia", "https://www.ecosia.org/search?q="),
+];
+
+/// Pane-scoped commands, as (name, title, default key).
+const SCOPED_COMMANDS: [(&str, &str, Option<&str>); 16] = [
+    ("address", "Browser: Edit the address", Some("cmd-l")),
+    ("reload", "Browser: Reload", Some("cmd-r")),
+    ("stop", "Browser: Stop loading", Some("cmd-.")),
+    ("back", "Browser: Back", Some("cmd-[")),
+    ("forward", "Browser: Forward", Some("cmd-]")),
+    ("find", "Browser: Find in the page", Some("cmd-f")),
+    ("find-next", "Browser: Next match", Some("cmd-g")),
+    ("find-previous", "Browser: Previous match", Some("cmd-shift-g")),
+    ("zoom-in", "Browser: Zoom in", Some("cmd-=")),
+    ("zoom-out", "Browser: Zoom out", Some("cmd--")),
+    ("zoom-reset", "Browser: Actual size", Some("cmd-0")),
+    ("show-download", "Browser: Show the latest download in Finder", Some("cmd-alt-l")),
+    (
+        "dismiss-downloads",
+        "Browser: Dismiss downloads (cancelling running ones)",
+        Some("cmd-alt-k"),
+    ),
+    ("open-external", "Browser: Open the page in the default browser", None),
+    ("copy-address", "Browser: Copy the page's address", None),
+    ("focus-page", "Browser: Give the page the keyboard", None),
 ];
 
 const SKILL: &str = r#"The app has a browser: web pages open in panes, next to conversations, using the
@@ -98,17 +127,49 @@ To check a change to a web app: open the dev server's address, then `hal browser
 
 #[derive(Default, Clone)]
 struct Page {
-    /// The host's handle; stale after a restart (`webview-state` says none).
+    /// The host's handle; 0 when on the Start Page, stale after a restart.
     handle: u32,
-    /// Where it is now.
+    /// Where it is now (empty when on the Start Page).
     url: String,
     zoom: f32,
+    /// URL to return to on Forward after backing out to the Start Page.
+    forward_from_start: Option<String>,
+    /// Last URL recorded as a visit in history (avoids double-counting when
+    /// title updates arrive after navigation).
+    last_recorded: String,
 }
-persist!(Page { handle, url, zoom });
+persist!(Page { handle, url, zoom, forward_from_start, last_recorded });
+
+/// Address-bar autocomplete state and memoized fuzzy matches for one pane.
+#[derive(Default)]
+struct Autocomplete {
+    /// Whether the dropdown is open (opened by typing or pressing ↓).
+    open: bool,
+    /// Whether the user has edited the address text since focusing it.
+    dirty: bool,
+    /// Highlighted row (`None` = submit typed text).
+    selected: Option<usize>,
+    /// Cached matches for `cache_key`.
+    entries: Vec<HistoryEntry>,
+    /// `(dirty, query, current_url, history_rev)` that produced `entries`.
+    cache_key: Option<(bool, String, String, u64)>,
+}
+
+impl Autocomplete {
+    fn reset(&mut self) {
+        self.open = false;
+        self.dirty = false;
+        self.selected = None;
+    }
+
+    fn urls(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|e| e.url.as_str())
+    }
+}
 
 /// Per-pane UI state (keyed by layout slot via [`Panes`]), so two browser panes
-/// keep independent address/find/dialog bars and workspace switches don't reset
-/// an open find bar.
+/// keep independent address/find/dialog/autocomplete bars and workspace
+/// switches don't reset an open find bar.
 #[derive(Default)]
 struct PaneUi {
     /// Reference shown last; switching a pane to a different page resets its
@@ -116,6 +177,10 @@ struct PaneUi {
     reference: String,
     /// Address input has the keyboard (the user is typing).
     editing: bool,
+    /// Latest text in the address input while editing.
+    addr_text: String,
+    /// Address bar autocomplete state.
+    ac: Autocomplete,
     /// The input id and URL last pushed to this pane's address bar.
     addr_synced: Option<(String, String)>,
     /// Address input should get the keyboard once drawn.
@@ -134,13 +199,26 @@ struct PaneUi {
 struct Browser {
     /// Open pages by reference.
     pages: BTreeMap<String, Page>,
+    /// Persistent browsing history.
+    history: History,
+    /// Bumped whenever `history` changes, for autocomplete caching.
+    history_rev: u64,
+    /// Custom default page URL for new pages (empty = themed Start Page).
+    default_page: String,
+    /// Selected search engine id (see [`SEARCH_ENGINES`]).
+    search_engine: String,
+    /// Whether the Settings → Browser default-page input has been synced.
+    settings_synced: bool,
+    /// Freshly created start-page references that should focus the address bar
+    /// once on their first render (never re-triggered on blur or pane switch).
+    auto_focus_refs: BTreeSet<String>,
     /// What each live view shows, as of its last render.
     views: BTreeMap<u64, String>,
     /// The view rendered last, for commands when none of ours has focus.
     last_view: Option<u64>,
     /// Which page each page node shows, as last told to the host.
     shown: BTreeMap<String, u32>,
-    /// Views showing the launcher (`about:new`): the blank page each became.
+    /// Views showing the launcher (`about:new`): the reference each became.
     launched: BTreeMap<u64, String>,
     /// Per-pane UI state, keyed by layout slot.
     panes: Panes<PaneUi>,
@@ -156,11 +234,11 @@ struct Browser {
     /// Why one reference's page couldn't be opened: that pane says so, the
     /// others still open theirs. Retried on `plugins-changed` too.
     failed: BTreeMap<String, String>,
-    /// The keys, as bound now (read on the first render).
+    /// Cached keybindings for hints, invalidated on `KeybindingsChanged`.
     keys: Option<Vec<(&'static str, Vec<String>)>>,
     /// What we last put in the catalog.
     /// `None` until the first publish, which must happen even with no pages:
-    /// the catalog always has the "Browser" launcher.
+    /// the catalog always has the "New web page" launcher.
     published: Option<Vec<(String, String, bool)>>,
     /// A view of ours has rendered since this instance started. Until then
     /// the pages saved before a restart are kept, even though no view shows
@@ -176,10 +254,10 @@ impl Plugin for Browser {
             .viewer("https", "page")
             .viewer("http", "page")
             .viewer("about", "page")
+            .settings(SETTINGS, "Browser", "globe")
+            .setting("default-page", "Default page", "homepage home new page start page browser")
+            .setting("search-engine", "Search engine", "search duckduckgo google kagi perplexity browser")
             .command("new-page", "New web page", None)
-            .command("open-external", "Browser: Open the page in the default browser", None)
-            .command("copy-address", "Browser: Copy the page's address", None)
-            .command("focus-page", "Browser: Give the page the keyboard", None)
             .capability("web")
             .skill(
                 "browser",
@@ -188,57 +266,79 @@ impl Plugin for Browser {
                  screenshot of it with `hal browser`.",
                 SKILL,
             );
-        KEYS.iter()
-            .fold(manifest, |m, (name, title, defaults)| m.key(name, title, defaults))
+        SCOPED_COMMANDS
+            .iter()
+            .fold(manifest, |m, (name, title, default)| m.command(name, title, *default))
             .build()
     }
 
     fn init(&mut self, _previous: Option<String>) {
         self.pages = session::load(PAGES_KEY).unwrap_or_default();
+        self.history = util::restore(host::kv_get(HISTORY_KEY)).unwrap_or_default();
+        self.default_page = host::kv_get(DEFAULT_PAGE_KEY).unwrap_or_default();
+        self.search_engine = host::kv_get(SEARCH_ENGINE_KEY)
+            .filter(|id| SEARCH_ENGINES.iter().any(|(k, ..)| k == id))
+            .unwrap_or_else(|| SEARCH_ENGINES[0].0.to_owned());
+        host::scope_commands(
+            &SCOPED_COMMANDS.iter().map(|(name, ..)| (*name).to_owned()).collect::<Vec<_>>(),
+        );
         // What a page does comes to us as its `changed` action, whatever we list.
         interests::subscribe(&[
             // Panes closed (`ViewsChanged`): their pages are closed too.
             Interest::all(Topic::Views),
             // The user answering the "web" question (`PluginsChanged`).
             Interest::all(Topic::Plugins),
-            // Rebound keys (`KeybindingsChanged`): the keys taken and the hints.
+            // Rebound keys (`KeybindingsChanged`): the footer hints.
             Interest::all(Topic::Keybindings),
         ]);
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
+        if view.surface == SETTINGS {
+            return self.render_settings(highlighted_setting(view).as_deref());
+        }
         self.sync_keys();
         self.panes.learn(view.id);
         self.rendered = true;
         let mut reference = view.reference.clone();
         if reference == NEW {
-            // The pane gets a page of its own instead (asked once per view;
-            // a layout that can't swap it leaves that page showing here).
+            // The pane gets a page of its own instead (configured default page,
+            // else a fresh start page).
             reference = match self.launched.get(&view.id) {
-                Some(blank) => blank.clone(),
+                Some(target) => target.clone(),
                 None => {
-                    let blank = self.take_blank();
+                    let target = self.new_page_reference();
                     host::call_plugin(
                         "hal.layouts",
                         "show-instead",
-                        &[NEW.to_owned(), blank.clone()],
+                        &[NEW.to_owned(), target.clone()],
                     );
-                    self.launched.insert(view.id, blank.clone());
-                    blank
+                    self.launched.insert(view.id, target.clone());
+                    target
                 }
             };
         }
         self.views.insert(view.id, reference.clone());
         self.last_view = Some(view.id);
         let key = self.panes.key(view.id);
+        let has_slot = self.panes.slot(view.id).is_some();
         {
             let pane = self.panes.get_or_default(view.id);
             if pane.reference != reference {
                 *pane = PaneUi { reference: reference.clone(), ..PaneUi::default() };
                 host::set_input_text(&input_id(FIND, &key), "");
             }
+            // Only auto-focus a freshly created blank start page once, and only
+            // when no other pane currently holds focus.
+            if has_slot && self.auto_focus_refs.remove(&reference) {
+                let focused = host::focused_view();
+                if focused.is_none() || focused == Some(view.id) {
+                    pane.addr_focus = true;
+                }
+            }
         }
-        let handle = self.page(&reference);
+        let on_start = self.is_on_start_page(&reference);
+        let handle = if on_start { None } else { self.page(&reference) };
         let info = handle.and_then(host::webview_state);
         let node = page_node(view.id);
         if self.shown.get(&node) != handle.as_ref() {
@@ -248,9 +348,14 @@ impl Plugin for Browser {
             };
             host::webview_show(&node, handle);
         }
-        self.sync_address(view.id, &key, info.as_ref(), &reference);
+        self.sync_address(view.id, &key, info.as_ref(), &reference, on_start);
         let dialog = handle.and_then(|h| self.dialogs.get(&h)).cloned();
-        let find = {
+        let current_url = info
+            .as_ref()
+            .map(|i| i.url.as_str())
+            .filter(|u| !u.is_empty() && !u.starts_with(BLANK))
+            .unwrap_or("");
+        let (editing, suggestions, ac_selected, find) = {
             let pane = self.panes.get_or_default(view.id);
             if std::mem::take(&mut pane.addr_focus) {
                 host::select_input(&input_id(ADDR, &key));
@@ -268,17 +373,64 @@ impl Plugin for Browser {
                     pane.dialog_text = dialog.default_text.clone();
                     host::select_input(&input);
                 } else {
-                    // For Enter and Escape (see `claim_keys`).
+                    // For Enter and Escape (see `claim_dialog_keys`).
                     host::focus_view_itself(view.id);
                 }
             }
-            find
+            let suggestions = if pane.editing && pane.ac.open {
+                let cache_key = (
+                    pane.ac.dirty,
+                    pane.addr_text.clone(),
+                    current_url.to_owned(),
+                    self.history_rev,
+                );
+                if pane.ac.cache_key.as_ref() != Some(&cache_key) {
+                    pane.ac.entries = autocomplete_matches(
+                        &self.history,
+                        pane.ac.dirty,
+                        &pane.addr_text,
+                        current_url,
+                    );
+                    pane.ac.cache_key = Some(cache_key);
+                }
+                if let Some(sel) = pane.ac.selected
+                    && sel >= pane.ac.entries.len()
+                {
+                    pane.ac.selected = None;
+                }
+                pane.ac.entries.clone()
+            } else {
+                Vec::new()
+            };
+            (pane.editing, suggestions, pane.ac.selected, find)
         };
+        let nav = NavState {
+            back: info.as_ref().is_some_and(|i| i.can_go_back)
+                || (!on_start && reference.starts_with(BLANK)),
+            forward: info.as_ref().is_some_and(|i| i.can_go_forward)
+                || (on_start
+                    && self.pages.get(&reference).is_some_and(|p| p.forward_from_start.is_some())),
+        };
+        let dropdown_width = (view.width - 130.).clamp(260., 620.);
+        let now = if on_start || !suggestions.is_empty() { host::now() } else { 0 };
         let hints = self.hints();
+        let addr_key_hint = self.keys_of("address");
         div()
             .size_full()
             .flex_col()
-            .child(toolbar(view.id, &key, info.as_ref()))
+            .bg("app-bg")
+            .child(toolbar(&ToolbarProps {
+                view: view.id,
+                key: &key,
+                info: info.as_ref(),
+                nav,
+                on_start,
+                editing,
+                suggestions: &suggestions,
+                ac_selected,
+                dropdown_width,
+                now,
+            }))
             .child(progress(info.as_ref()))
             .when_some(dialog, |d, dialog| d.child(dialog_bar(view.id, &key, &dialog)))
             .when_some(self.downloads_bar(view.id), |d, bar| d.child(bar))
@@ -286,11 +438,19 @@ impl Plugin for Browser {
             .when_some(info.as_ref().and_then(|i| i.error.clone()), |d, err| {
                 d.child(error_bar(view.id, &err))
             })
-            .child(match (handle, self.error.as_ref().or_else(|| self.failed.get(&reference))) {
-                (Some(_), _) => div().id(node).flex_1().min_h_0().w_full().bg("app-bg"),
-                (None, Some(err)) => notice(err),
-                (None, None) if self.waiting => notice("Waiting for you to allow web pages…"),
-                (None, None) => notice("No page to show."),
+            .child(if on_start {
+                start_page(view.id, &self.history, now, &addr_key_hint)
+            } else {
+                match (handle, self.error.as_ref().or_else(|| self.failed.get(&reference))) {
+                    (Some(_), _) => div().id(node).flex_1().min_h_0().w_full().bg("app-bg"),
+                    (None, Some(err)) => ui::empty_state(err).icon("alert").selectable().into_el(),
+                    (None, None) if self.waiting => {
+                        ui::empty_state("Waiting for you to allow web pages…")
+                            .icon("globe")
+                            .into_el()
+                    }
+                    (None, None) => ui::empty_state("No page to show.").icon("globe").into_el(),
+                }
             })
             .child(hints)
     }
@@ -324,16 +484,7 @@ impl Browser {
         }
         match event {
             UiEvent::Action(action) if action == CHANGED => self.changed(),
-            UiEvent::Action(action) => {
-                let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
-                if let Some(op) = name.strip_prefix("download-") {
-                    if let Ok(id) = arg.parse::<u32>() {
-                        self.download_op(op, id);
-                    }
-                } else if let Ok(id) = arg.parse::<u64>() {
-                    self.run(name, id);
-                }
-            }
+            UiEvent::Action(action) => self.handle_action(&action),
             UiEvent::Command(name) => {
                 if name == "new-page" {
                     self.new_page();
@@ -342,20 +493,17 @@ impl Browser {
                 }
             }
             UiEvent::InputKey((state, key)) => {
+                if state.id == SETTINGS_DEFAULT_PAGE_INPUT {
+                    if key == "enter" {
+                        self.set_default_page(&state.text);
+                    }
+                    return;
+                }
                 if let Some(pane_key) = parse_key(&state.id, ADDR) {
                     if let Some(id) =
                         view.map(|v| v.id).or_else(|| self.panes.view_for_key(pane_key))
                     {
-                        match key.as_str() {
-                            "enter" => self.go(id, &state.text),
-                            "escape" => {
-                                if let Some(pane) = self.panes.get_mut(id) {
-                                    pane.addr_synced = None;
-                                }
-                                self.run("focus-page", id);
-                            }
-                            _ => {}
-                        }
+                        self.handle_addr_key(id, pane_key, &state.text, &key);
                     }
                 } else if let Some(pane_key) = parse_key(&state.id, DIALOG) {
                     if let Some(id) =
@@ -379,22 +527,33 @@ impl Browser {
                         }
                     }
                 } else if state.id.is_empty() {
-                    // One of our keys, while the view (or its page) has the keyboard.
+                    // Enter / Escape while a JS dialog is active.
                     let id = view.map(|v| v.id).or_else(|| self.target_view());
-                    let dialog = id.filter(|id| self.dialog_of(*id).is_some());
-                    match (key.as_str(), dialog) {
-                        ("enter", Some(id)) => self.run("dialog-ok", id),
-                        ("escape", Some(id)) => self.run("dialog-cancel", id),
-                        _ => {
-                            if let (Some(name), Some(id)) = (self.key_name(&key), id) {
-                                self.run(name, id);
-                            }
+                    if let Some(id) = id.filter(|id| self.dialog_of(*id).is_some()) {
+                        match key.as_str() {
+                            "enter" => self.run("dialog-ok", id),
+                            "escape" => self.run("dialog-cancel", id),
+                            _ => {}
                         }
                     }
                 }
             }
             UiEvent::InputChanged(state) => {
-                if let Some(pane_key) = parse_key(&state.id, DIALOG) {
+                if state.id == SETTINGS_DEFAULT_PAGE_INPUT {
+                    self.set_default_page(&state.text);
+                    return;
+                }
+                if let Some(pane_key) = parse_key(&state.id, ADDR) {
+                    if let Some(pane) = self.panes.by_key_mut(pane_key)
+                        && pane.editing
+                        && state.text != pane.addr_text
+                    {
+                        pane.addr_text = state.text;
+                        pane.ac.dirty = true;
+                        pane.ac.open = !pane.addr_text.trim().is_empty();
+                        pane.ac.selected = None;
+                    }
+                } else if let Some(pane_key) = parse_key(&state.id, DIALOG) {
                     if let Some(pane) = self.panes.by_key_mut(pane_key) {
                         pane.dialog_text = state.text;
                     }
@@ -413,10 +572,169 @@ impl Browser {
                     && let Some(pane) = self.panes.by_key_mut(pane_key)
                 {
                     pane.editing = focused;
-                    if !focused {
-                        // Show where the page is again.
+                    if focused {
+                        pane.ac.reset();
+                        pane.addr_text = pane
+                            .addr_synced
+                            .as_ref()
+                            .map(|(_, text)| text.clone())
+                            .unwrap_or_default();
+                    } else {
+                        pane.ac.reset();
+                        pane.addr_text.clear();
+                        // Restore the displayed URL if the user typed partial text and left.
                         pane.addr_synced = None;
                     }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_action(&mut self, action: &str) {
+        if action == "history-clear" {
+            if self.history.clear() {
+                self.save_history();
+            }
+            return;
+        }
+        if action == "settings-clear-default" {
+            self.set_default_page("");
+            host::set_input_text(SETTINGS_DEFAULT_PAGE_INPUT, "");
+            return;
+        }
+        if let Some(engine) = action.strip_prefix("settings-engine:") {
+            if SEARCH_ENGINES.iter().any(|(id, ..)| *id == engine) {
+                self.search_engine = engine.to_owned();
+                host::kv_set(SEARCH_ENGINE_KEY, Some(engine));
+            }
+            return;
+        }
+        if let Some(url) = action.strip_prefix("history-remove:") {
+            if self.history.remove(url) {
+                self.save_history();
+            }
+            return;
+        }
+        if let Some(rest) = action.strip_prefix("start-open:") {
+            if let Some((view_str, url)) = rest.split_once(':')
+                && let Ok(view_id) = view_str.parse::<u64>()
+                && !url.is_empty()
+            {
+                self.navigate_pane(view_id, url);
+            }
+            return;
+        }
+        if let Some(rest) = action.strip_prefix("ac-pick:") {
+            if let Some((view_str, idx_str)) = rest.split_once(':')
+                && let (Ok(view_id), Ok(idx)) = (view_str.parse::<u64>(), idx_str.parse::<usize>())
+                && let Some(url) = self
+                    .panes
+                    .get(view_id)
+                    .and_then(|p| p.ac.entries.get(idx))
+                    .map(|e| e.url.clone())
+            {
+                self.navigate_pane(view_id, &url);
+            }
+            return;
+        }
+        let (name, arg) = action.split_once(':').unwrap_or((action, ""));
+        if let Some(op) = name.strip_prefix("download-") {
+            if let Ok(id) = arg.parse::<u32>() {
+                self.download_op(op, id);
+            }
+        } else if let Ok(id) = arg.parse::<u64>() {
+            self.run(name, id);
+        }
+    }
+
+    fn handle_addr_key(&mut self, id: u64, pane_key: &str, text: &str, key: &str) {
+        match key {
+            "down" => {
+                let was_open = self.panes.get(id).is_some_and(|p| p.ac.open);
+                if !was_open {
+                    let current = self
+                        .handle_of(id)
+                        .and_then(host::webview_state)
+                        .map(|i| i.url)
+                        .filter(|u| !u.is_empty() && !u.starts_with(BLANK))
+                        .unwrap_or_default();
+                    let (dirty, addr_text) = self
+                        .panes
+                        .get(id)
+                        .map(|p| (p.ac.dirty, p.addr_text.clone()))
+                        .unwrap_or_default();
+                    let entries = autocomplete_matches(&self.history, dirty, &addr_text, &current);
+                    if let Some(pane) = self.panes.get_mut(id)
+                        && !entries.is_empty()
+                    {
+                        pane.ac.open = true;
+                        pane.ac.entries = entries;
+                        pane.ac.cache_key = Some((dirty, addr_text, current, self.history_rev));
+                        pane.ac.selected = Some(0);
+                    }
+                    return;
+                }
+                if let Some(pane) = self.panes.get_mut(id)
+                    && !pane.ac.entries.is_empty()
+                {
+                    let len = pane.ac.entries.len();
+                    pane.ac.selected = match pane.ac.selected {
+                        None => Some(0),
+                        Some(i) if i + 1 < len => Some(i + 1),
+                        Some(_) => None,
+                    };
+                }
+            }
+            "up" => {
+                if let Some(pane) = self.panes.get_mut(id)
+                    && pane.ac.open
+                    && !pane.ac.entries.is_empty()
+                {
+                    let len = pane.ac.entries.len();
+                    pane.ac.selected = match pane.ac.selected {
+                        None => Some(len - 1),
+                        Some(0) => None,
+                        Some(i) => Some(i - 1),
+                    };
+                }
+            }
+            "tab" => {
+                let picked = self.panes.get(id).filter(|p| p.ac.open).and_then(|p| {
+                    let idx = p.ac.selected.unwrap_or(0);
+                    p.ac.urls().nth(idx).map(str::to_owned)
+                });
+                if let Some(url) = picked {
+                    if let Some(pane) = self.panes.get_mut(id) {
+                        pane.addr_text = url.clone();
+                        pane.ac.dirty = true;
+                        pane.ac.selected = None;
+                    }
+                    host::set_input_text(&input_id(ADDR, pane_key), &url);
+                }
+            }
+            "enter" => {
+                let picked = self.panes.get(id).filter(|p| p.ac.open).and_then(|p| {
+                    p.ac.selected.and_then(|i| p.ac.urls().nth(i)).map(str::to_owned)
+                });
+                if let Some(url) = picked {
+                    self.navigate_pane(id, &url);
+                } else {
+                    self.go(id, text);
+                }
+            }
+            "escape" => {
+                if let Some(pane) = self.panes.get_mut(id) {
+                    pane.editing = false;
+                    pane.ac.reset();
+                    pane.addr_text.clear();
+                    pane.addr_synced = None;
+                }
+                // Blur the address input immediately, then hand focus back to the
+                // page (deferred in `webview::focus` if the dropdown just covered it).
+                host::focus_view_itself(id);
+                if self.handle_of(id).is_some() {
+                    self.run("focus-page", id);
                 }
             }
             _ => {}
@@ -436,9 +754,35 @@ impl Browser {
             ("back", Some(h)) if info.as_ref().is_some_and(|i| i.can_go_back) => {
                 host::webview_back(h)
             }
-            ("back", _) => host::run_command("hal.layouts/back"),
+            ("back", Some(h)) => {
+                let reference = self.views.get(&id).cloned().unwrap_or_default();
+                if reference.starts_with(BLANK) {
+                    let current = info
+                        .as_ref()
+                        .map(|i| i.url.clone())
+                        .filter(|u| !u.is_empty() && !u.starts_with(BLANK))
+                        .or_else(|| self.pages.get(&reference).map(|p| p.url.clone()))
+                        .filter(|u| !u.is_empty() && !u.starts_with(BLANK));
+                    self.return_to_start_page(id, &reference, h, current);
+                } else {
+                    host::run_command("hal.layouts/back");
+                }
+            }
+            ("back", None) => host::run_command("hal.layouts/back"),
             ("forward", Some(h)) if info.as_ref().is_some_and(|i| i.can_go_forward) => {
                 host::webview_forward(h)
+            }
+            ("forward", None) => {
+                let forward_url = self
+                    .views
+                    .get(&id)
+                    .and_then(|r| self.pages.get_mut(r))
+                    .and_then(|p| p.forward_from_start.take());
+                if let Some(url) = forward_url {
+                    self.navigate_pane(id, &url);
+                } else {
+                    host::run_command("hal.layouts/forward");
+                }
             }
             ("forward", _) => host::run_command("hal.layouts/forward"),
             ("reload", Some(h)) => host::webview_reload(h),
@@ -447,7 +791,7 @@ impl Browser {
                 host::webview_stop(h)
             }
             ("reload-or-stop", Some(h)) => host::webview_reload(h),
-            ("find", _) => {
+            ("find", Some(_)) => {
                 let pane = self.panes.get_or_default(id);
                 if pane.find_open.is_none() {
                     pane.find_open = Some(String::new());
@@ -522,16 +866,83 @@ impl Browser {
         }
     }
 
-    /// The address bar's Enter: go to what's typed, an address or a search.
-    fn go(&mut self, id: u64, typed: &str) {
-        let Some(url) = to_url(typed) else { return };
-        if let Some(handle) = self.handle_of(id) {
-            host::webview_navigate(handle, &url);
-            host::webview_focus(handle);
+    /// Close the webview on a pane that started from a Start Page and show the
+    /// Start Page again, remembering `forward_url` so Forward returns to it.
+    fn return_to_start_page(
+        &mut self,
+        view_id: u64,
+        reference: &str,
+        handle: u32,
+        forward_url: Option<String>,
+    ) {
+        let node = page_node(view_id);
+        if self.shown.remove(&node).is_some() {
+            host::webview_show(&node, None);
         }
+        host::webview_close(handle);
+        self.dialogs.remove(&handle);
+        self.claim_dialog_keys();
+        if let Some(page) = self.pages.get_mut(reference) {
+            page.handle = 0;
+            page.url.clear();
+            page.forward_from_start = forward_url;
+            page.last_recorded.clear();
+            session::save(PAGES_KEY, &self.pages);
+        }
+        if let Some(pane) = self.panes.get_mut(view_id) {
+            pane.addr_synced = None;
+            pane.find_open = None;
+        }
+        host::focus_view_itself(view_id);
+    }
+
+    /// Navigate view `id` to `url` (opening a WebView if it was on the Start Page).
+    fn navigate_pane(&mut self, id: u64, url: &str) {
         if let Some(pane) = self.panes.get_mut(id) {
+            pane.editing = false;
+            pane.ac.reset();
+            pane.addr_text.clear();
             pane.addr_synced = None;
         }
+        // Always move GPUI focus off the address bar so a covered or newly
+        // created WebView can take the keyboard cleanly on the next frame.
+        host::focus_view_itself(id);
+        let Some(reference) = self.views.get(&id).cloned() else {
+            return;
+        };
+        if let Some(handle) = self.handle_of(id) {
+            if let Some(page) = self.pages.get_mut(&reference) {
+                page.url = url.to_owned();
+                page.forward_from_start = None;
+                session::save(PAGES_KEY, &self.pages);
+            }
+            host::webview_navigate(handle, url);
+            host::webview_focus(handle);
+            return;
+        }
+        // Transitioning from Start Page → real WebView.
+        let zoom = self.pages.get(&reference).map_or(1., |p| if p.zoom > 0. { p.zoom } else { 1. });
+        self.pages.insert(
+            reference.clone(),
+            Page {
+                handle: 0,
+                url: url.to_owned(),
+                zoom,
+                forward_from_start: None,
+                last_recorded: String::new(),
+            },
+        );
+        self.failed.remove(&reference);
+        session::save(PAGES_KEY, &self.pages);
+        if let Some(handle) = self.page(&reference) {
+            host::webview_focus(handle);
+        }
+    }
+
+    /// The address bar's Enter: go to what's typed, an address or a search.
+    fn go(&mut self, id: u64, typed: &str) {
+        let Some(url) = to_url(typed, self.search_prefix()) else { return };
+        self.navigate_pane(id, &url);
     }
 
     /// Answer the dialog view `id`'s page is waiting on; the page gets the
@@ -547,7 +958,7 @@ impl Browser {
         if let Some(pane) = self.panes.get_mut(id) {
             pane.dialog_text.clear();
         }
-        self.claim_keys();
+        self.claim_dialog_keys();
         host::webview_focus(handle);
     }
 
@@ -566,7 +977,8 @@ impl Browser {
     /// gone.
     fn downloads_of(&self, view: u64) -> Vec<&WebviewDownload> {
         let handle = self.handle_of(view);
-        let open: BTreeSet<u32> = self.pages.values().map(|p| p.handle).collect();
+        let open: BTreeSet<u32> =
+            self.pages.values().filter(|p| p.handle != 0).map(|p| p.handle).collect();
         self.downloads
             .iter()
             .filter(|d| Some(d.page) == handle || !open.contains(&d.page))
@@ -631,14 +1043,28 @@ impl Browser {
     fn changed(&mut self) {
         self.downloads = host::webview_downloads();
         let mut dirty = false;
+        let mut history_dirty = false;
+        let now = host::now();
         let mut dialogs = BTreeMap::new();
         for page in self.pages.values_mut() {
-            if let Some(info) = host::webview_state(page.handle)
-                && !info.url.is_empty()
-                && info.url != page.url
-            {
-                page.url = info.url;
-                dirty = true;
+            if page.handle == 0 {
+                continue;
+            }
+            if let Some(info) = host::webview_state(page.handle) {
+                if !info.url.is_empty() && info.url != page.url {
+                    page.url = info.url.clone();
+                    dirty = true;
+                }
+                if recordable(&info.url) {
+                    let is_new_visit = info.url != page.last_recorded;
+                    if self.history.record(&info.url, &info.title, now, is_new_visit) {
+                        history_dirty = true;
+                    }
+                    if is_new_visit {
+                        page.last_recorded = info.url;
+                        dirty = true;
+                    }
+                }
             }
             if let Some(dialog) = host::webview_dialog(page.handle) {
                 dialogs.insert(page.handle, dialog);
@@ -646,6 +1072,9 @@ impl Browser {
         }
         if dirty {
             session::save(PAGES_KEY, &self.pages);
+        }
+        if history_dirty {
+            self.save_history();
         }
         let is_new = |h: &u32, d: &WebviewDialogInfo| {
             self.dialogs.get(h).is_none_or(|old| !same_dialog(old, d))
@@ -668,7 +1097,15 @@ impl Browser {
                 pane.dialog_text.clear();
             }
             self.dialogs = dialogs;
-            self.claim_keys();
+            self.claim_dialog_keys();
+        }
+    }
+
+    /// Whether `reference` is currently showing the themed Start Page (no WebView).
+    fn is_on_start_page(&self, reference: &str) -> bool {
+        match self.pages.get(reference) {
+            Some(page) => page.url.is_empty() || page.url.starts_with(BLANK),
+            None => reference.starts_with(BLANK),
         }
     }
 
@@ -676,6 +1113,7 @@ impl Browser {
     /// last, if it was open before a restart).
     fn page(&mut self, reference: &str) -> Option<u32> {
         if let Some(page) = self.pages.get(reference)
+            && page.handle != 0
             && host::webview_state(page.handle).is_some()
         {
             return Some(page.handle);
@@ -689,13 +1127,21 @@ impl Browser {
             .map(|p| p.url.clone())
             .filter(|u| !u.is_empty())
             .unwrap_or_else(|| start_url(reference));
+        if url.is_empty() || url.starts_with(BLANK) {
+            return None;
+        }
         match host::webview_open(&url, CHANGED) {
             Ok(handle) => {
-                let zoom = saved.map_or(1., |p| if p.zoom > 0. { p.zoom } else { 1. });
+                let zoom = saved.as_ref().map_or(1., |p| if p.zoom > 0. { p.zoom } else { 1. });
                 if (zoom - 1.).abs() > 0.01 {
                     host::webview_set_zoom(handle, zoom);
                 }
-                self.pages.insert(reference.to_owned(), Page { handle, url, zoom });
+                let last_recorded =
+                    saved.as_ref().map(|p| p.last_recorded.clone()).unwrap_or_default();
+                self.pages.insert(
+                    reference.to_owned(),
+                    Page { handle, url, zoom, forward_from_start: None, last_recorded },
+                );
                 session::save(PAGES_KEY, &self.pages);
                 Some(handle)
             }
@@ -714,7 +1160,7 @@ impl Browser {
     }
 
     fn handle_of(&self, view: u64) -> Option<u32> {
-        self.views.get(&view).and_then(|r| self.pages.get(r)).map(|p| p.handle)
+        self.views.get(&view).and_then(|r| self.pages.get(r)).map(|p| p.handle).filter(|&h| h != 0)
     }
 
     /// The view a command is for: ours with the keyboard, else the one drawn last.
@@ -722,83 +1168,105 @@ impl Browser {
         host::focused_view().filter(|v| self.views.contains_key(v)).or(self.last_view)
     }
 
-    fn new_page(&mut self) {
-        let blank = self.take_blank();
-        host::open(&blank, Placement::Beside);
+    /// Reference for a brand-new page: a unique `about:page#<n>` pre-seeded
+    /// with the custom default page URL if configured, else a fresh
+    /// `about:blank#<n>` queued for one-time address focus.
+    fn new_page_reference(&mut self) -> String {
+        let custom = self.default_page.trim();
+        if !custom.is_empty()
+            && let Some(url) = to_url(custom, self.search_prefix())
+            && !url.starts_with(BLANK)
+        {
+            let reference = self.take_unique_ref(CUSTOM_PAGE);
+            self.pages.insert(
+                reference.clone(),
+                Page {
+                    handle: 0,
+                    url,
+                    zoom: 1.,
+                    forward_from_start: None,
+                    last_recorded: String::new(),
+                },
+            );
+            session::save(PAGES_KEY, &self.pages);
+            return reference;
+        }
+        let blank = self.take_unique_ref(BLANK);
+        self.auto_focus_refs.insert(blank.clone());
+        blank
     }
 
-    /// A blank page's reference no page has had yet (`about:blank#<n>`).
-    fn take_blank(&mut self) -> String {
+    fn new_page(&mut self) {
+        let target = self.new_page_reference();
+        host::open(&target, Placement::Beside);
+    }
+
+    /// A reference (`<prefix>#<n>`) no page has had yet.
+    fn take_unique_ref(&mut self, prefix: &str) -> String {
         let mut n: u64 = session::load(NEXT_KEY).unwrap_or(1);
-        while self.pages.contains_key(&format!("{BLANK}#{n}")) {
+        while self.pages.contains_key(&format!("{prefix}#{n}")) {
             n += 1;
         }
         session::save(NEXT_KEY, &(n + 1));
-        format!("{BLANK}#{n}")
+        format!("{prefix}#{n}")
     }
 
     /// Keep the address input showing where the page is, unless the user is
-    /// typing in it. A blank page's input gets the keyboard.
-    fn sync_address(&mut self, view: u64, key: &str, info: Option<&WebviewInfo>, reference: &str) {
-        let has_slot = self.panes.slot(view).is_some();
+    /// typing in it. Never steals focus on blur or pane switch.
+    fn sync_address(
+        &mut self,
+        view: u64,
+        key: &str,
+        info: Option<&WebviewInfo>,
+        reference: &str,
+        on_start: bool,
+    ) {
         let pane = self.panes.get_or_default(view);
-        if pane.editing {
+        if pane.editing && (pane.ac.dirty || pane.addr_synced.is_some()) {
             return;
         }
-        let url = info
-            .map(|i| i.url.clone())
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| start_url(reference));
-        let shown = if url.starts_with(BLANK) { String::new() } else { url };
+        let shown = if on_start {
+            String::new()
+        } else {
+            let url = info
+                .map(|i| i.url.clone())
+                .filter(|u| !u.is_empty())
+                .or_else(|| {
+                    self.pages.get(reference).map(|p| p.url.clone()).filter(|u| !u.is_empty())
+                })
+                .unwrap_or_else(|| start_url(reference));
+            if url.starts_with(BLANK) { String::new() } else { url }
+        };
         let input = input_id(ADDR, key);
         if pane.addr_synced.as_ref().is_none_or(|(id, text)| id != &input || text != &shown) {
-            // Only auto-focus a blank page once its slot is known so returning
-            // from another workspace doesn't steal focus on Frame 1.
-            if has_slot
-                && shown.is_empty()
-                && pane.addr_synced.as_ref().is_none_or(|(id, _)| id != &input)
-            {
-                pane.addr_focus = true;
+            if pane.editing {
+                pane.addr_text = shown.clone();
             }
             host::set_input_text(&input, &shown);
             pane.addr_synced = Some((input, shown));
         }
     }
 
-    /// Read the keys once, and claim them while a view of ours has the keyboard.
+    /// Cache our commands' bound keys once for footer hints.
     fn sync_keys(&mut self) {
         if self.keys.is_some() {
             return;
         }
-        let keys: Vec<_> = KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-        // Before the first render `keys-for` has nothing: try again then.
+        let keys: Vec<_> =
+            SCOPED_COMMANDS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
         if keys.iter().all(|(_, k)| k.is_empty()) {
             return;
         }
         self.keys = Some(keys);
-        self.claim_keys();
     }
 
-    /// Claim our keys for our views, and Enter and Escape too while a page
-    /// waits on a dialog (they answer it).
-    fn claim_keys(&self) {
-        let Some(keys) = &self.keys else { return };
-        let dialog = (!self.dialogs.is_empty()).then_some(["enter", "escape"].map(String::from));
-        host::set_view_keys(
-            &keys
-                .iter()
-                .flat_map(|(_, k)| k.iter().cloned())
-                .chain(dialog.into_iter().flatten())
-                .collect::<Vec<_>>(),
-        );
-    }
-
-    fn key_name(&self, key: &str) -> Option<&'static str> {
-        self.keys
-            .as_ref()?
-            .iter()
-            .find(|(_, keys)| keys.iter().any(|k| k == key))
-            .map(|(name, _)| *name)
+    /// Claim Enter and Escape on our views only while a page waits on a JS dialog.
+    fn claim_dialog_keys(&self) {
+        if self.dialogs.is_empty() {
+            host::set_view_keys(&[]);
+        } else {
+            host::set_view_keys(&["enter".to_owned(), "escape".to_owned()]);
+        }
     }
 
     fn keys_of(&self, name: &str) -> String {
@@ -808,6 +1276,116 @@ impl Browser {
             .and_then(|(_, k)| k.first())
             .map(|k| util::pretty_keys(k))
             .unwrap_or_default()
+    }
+
+    fn search_prefix(&self) -> &'static str {
+        SEARCH_ENGINES
+            .iter()
+            .find(|(id, ..)| *id == self.search_engine)
+            .map_or(SEARCH_ENGINES[0].2, |(.., url)| *url)
+    }
+
+    fn set_default_page(&mut self, value: &str) {
+        let trimmed = value.trim();
+        if self.default_page == trimmed {
+            return;
+        }
+        self.default_page = trimmed.to_owned();
+        if trimmed.is_empty() {
+            host::kv_set(DEFAULT_PAGE_KEY, None);
+        } else {
+            host::kv_set(DEFAULT_PAGE_KEY, Some(trimmed));
+        }
+    }
+
+    fn save_history(&mut self) {
+        self.history_rev = self.history_rev.wrapping_add(1);
+        if let Some(raw) = util::save(&self.history) {
+            host::kv_set(HISTORY_KEY, Some(&raw));
+        }
+    }
+
+    /// Settings → Browser.
+    fn render_settings(&mut self, hl: Option<&str>) -> El {
+        if !self.settings_synced {
+            host::set_input_text(SETTINGS_DEFAULT_PAGE_INPUT, &self.default_page);
+            self.settings_synced = true;
+        }
+        let engines = SEARCH_ENGINES.iter().map(|&(id, name, _)| {
+            ui::chip(name)
+                .selected(self.search_engine == id)
+                .on_click(format!("settings-engine:{id}"))
+        });
+        let history_count = self.history.entries.len();
+        let history_label = match history_count {
+            0 => "No visited pages saved yet.".to_owned(),
+            1 => "1 visited page saved.".to_owned(),
+            n => format!("{n} visited pages saved."),
+        };
+        div()
+            .size_full()
+            .scroll_y()
+            .p(18.)
+            .flex_col()
+            .gap(10.)
+            .child(ui::section_heading_highlighted("Default page", hl == Some("default-page")))
+            .child(
+                text(
+                    "Opened when you create a new browser page. Leave empty to show the themed \
+                     start page with recently visited websites.",
+                )
+                .text_xs()
+                .text_color("text-muted"),
+            )
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px(10.)
+                            .py(8.)
+                            .rounded(8.)
+                            .bg("surface")
+                            .border_1()
+                            .border_color("border-strong")
+                            .text_sm()
+                            .child(
+                                text_input(
+                                    SETTINGS_DEFAULT_PAGE_INPUT,
+                                    "Start page (recently visited), or e.g. https://docs.rs",
+                                )
+                                .max_lines(1)
+                                .intercept(&["enter"]),
+                            ),
+                    )
+                    .when(!self.default_page.is_empty(), |d| {
+                        d.child(ghost_button("Use start page").on_click("settings-clear-default"))
+                    }),
+            )
+            .child(div().h(6.))
+            .child(ui::section_heading_highlighted("Search engine", hl == Some("search-engine")))
+            .child(
+                text("Used when you type a search query instead of an address in the URL bar.")
+                    .text_xs()
+                    .text_color("text-muted"),
+            )
+            .child(div().flex_row().flex_wrap().gap(6.).children(engines))
+            .child(div().h(6.))
+            .child(ui::section_heading("Browsing history"))
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(10.)
+                    .child(text(history_label).text_xs().text_color("text-muted"))
+                    .when(history_count > 0, |d| {
+                        d.child(ghost_button("Clear history").on_click("history-clear"))
+                    }),
+            )
     }
 
     /// A faint line of the main keys.
@@ -836,19 +1414,26 @@ impl Browser {
     /// and forget views that are gone.
     fn close_unshown(&mut self) {
         let views = host::views();
-        self.panes.sync_views(&views, ID);
+        let settings_open = views.iter().any(|v| v.plugin == ID && v.surface == SETTINGS);
+        if !settings_open {
+            self.settings_synced = false;
+        }
+        let is_page = |v: &ViewEntry| v.plugin == ID && v.surface != SETTINGS;
+        self.panes.sync_views_matching(&views, is_page);
         let on_screen: BTreeSet<&str> = views
             .iter()
-            .filter(|v| v.plugin == ID && !v.slot.is_empty())
+            .filter(|v| is_page(v) && !v.slot.is_empty())
             .map(|v| v.slot.as_str())
             .collect();
         for (slot, pane) in self.panes.iter_slots_mut() {
             if pane.editing && !on_screen.contains(slot) {
                 pane.editing = false;
+                pane.ac.reset();
+                pane.addr_text.clear();
                 pane.addr_synced = None;
             }
         }
-        let ours: BTreeSet<u64> = views.iter().filter(|v| v.plugin == ID).map(|v| v.id).collect();
+        let ours: BTreeSet<u64> = views.iter().filter(|v| is_page(v)).map(|v| v.id).collect();
         self.views.retain(|id, _| ours.contains(id));
         self.launched.retain(|id, _| ours.contains(id));
         if self.last_view.is_some_and(|v| !ours.contains(&v)) {
@@ -866,14 +1451,14 @@ impl Browser {
         }
         let shown: BTreeSet<String> = views
             .into_iter()
-            .filter(|v| v.plugin == ID)
+            .filter(is_page)
             .map(|v| v.reference)
             .chain(host::offscreen())
             .collect();
         let before = self.pages.len();
         let rendered = self.rendered;
         self.pages.retain(|reference, page| {
-            let live = host::webview_state(page.handle).is_some();
+            let live = page.handle != 0 && host::webview_state(page.handle).is_some();
             let keep = shown.contains(reference) || (!rendered && !live);
             if !keep && live {
                 host::webview_close(page.handle);
@@ -885,18 +1470,26 @@ impl Browser {
         }
     }
 
-    /// Every open page in the catalog (⌘K, a new pane's picker), by title.
+    /// Every open page in the catalog (⌘K, a new pane's picker, pane headers), by title.
     fn publish(&mut self) {
-        let now: Vec<(String, String, bool)> = self
-            .pages
-            .iter()
-            .map(|(reference, page)| {
-                let info = host::webview_state(page.handle);
+        let mut refs: BTreeSet<String> = self.pages.keys().cloned().collect();
+        refs.extend(self.views.values().cloned());
+        let now: Vec<(String, String, bool)> = refs
+            .into_iter()
+            .filter(|r| r != NEW)
+            .map(|reference| {
+                let page = self.pages.get(&reference);
+                let info =
+                    page.filter(|p| p.handle != 0).and_then(|p| host::webview_state(p.handle));
                 let title = info.as_ref().map(|i| i.title.clone()).filter(|t| !t.is_empty());
-                let url = info.as_ref().map(|i| i.url.clone()).unwrap_or_else(|| page.url.clone());
+                let url = info
+                    .as_ref()
+                    .map(|i| i.url.clone())
+                    .or_else(|| page.map(|p| p.url.clone()))
+                    .unwrap_or_default();
                 let title =
-                    title.unwrap_or_else(|| host_of(&url).unwrap_or_else(|| "New page".into()));
-                (reference.clone(), title, info.is_some_and(|i| i.loading))
+                    title.unwrap_or_else(|| host_of(&url).unwrap_or_else(|| "Start page".into()));
+                (reference, title, info.is_some_and(|i| i.loading))
             })
             .collect();
         if self.published.as_ref() == Some(&now) {
@@ -919,7 +1512,7 @@ impl Browser {
                         .pages
                         .get(reference)
                         .map(|p| p.url.clone())
-                        .filter(|u| !u.starts_with(BLANK)),
+                        .filter(|u| !u.is_empty() && !u.starts_with(BLANK)),
                     status: loading.then(|| EntryStatus {
                         kind: StatusKind::Working,
                         label: "Loading".into(),
@@ -951,12 +1544,47 @@ fn parse_view(id: &str, prefix: &str) -> Option<u64> {
     id.strip_prefix(prefix)?.parse().ok()
 }
 
-/// Back, forward, reload, the address, zoom and "open in the default browser".
-fn toolbar(view: u64, key: &str, info: Option<&WebviewInfo>) -> El {
-    let back = info.is_some_and(|i| i.can_go_back);
-    let forward = info.is_some_and(|i| i.can_go_forward);
-    let loading = info.is_some_and(|i| i.loading);
-    let zoom = info.map_or(1., |i| i.zoom);
+/// Fuzzy-match history entries for the address bar dropdown.
+/// Used by both `render` and `handle_addr_key("down")` so their lists stay identical.
+fn autocomplete_matches(
+    history: &History,
+    dirty: bool,
+    addr_text: &str,
+    current_url: &str,
+) -> Vec<HistoryEntry> {
+    let query = if dirty { addr_text } else { "" };
+    history
+        .search(query, MAX_SUGGESTIONS + 1)
+        .into_iter()
+        .filter(|e| dirty || e.url != current_url)
+        .take(MAX_SUGGESTIONS)
+        .cloned()
+        .collect()
+}
+
+struct NavState {
+    back: bool,
+    forward: bool,
+}
+
+struct ToolbarProps<'a> {
+    view: u64,
+    key: &'a str,
+    info: Option<&'a WebviewInfo>,
+    nav: NavState,
+    on_start: bool,
+    editing: bool,
+    suggestions: &'a [HistoryEntry],
+    ac_selected: Option<usize>,
+    dropdown_width: f32,
+    now: u64,
+}
+
+/// Back, forward, reload, address bar with autocomplete, zoom and open-external.
+fn toolbar(p: &ToolbarProps<'_>) -> El {
+    let view = p.view;
+    let loading = p.info.is_some_and(|i| i.loading);
+    let zoom = p.info.map_or(1., |i| i.zoom);
     let nav = |name: &str, glyph: &str, enabled: bool, tip: &str| {
         div()
             .flex_row()
@@ -971,6 +1599,7 @@ fn toolbar(view: u64, key: &str, info: Option<&WebviewInfo>) -> El {
             .tooltip(tip)
             .on_click(format!("{name}:{view}"))
     };
+    let show_dropdown = p.editing && !p.suggestions.is_empty();
     div()
         .flex_none()
         .flex_row()
@@ -980,8 +1609,8 @@ fn toolbar(view: u64, key: &str, info: Option<&WebviewInfo>) -> El {
         .py(4.)
         .border_b(1.)
         .border_color("border")
-        .child(nav("back", "‹", back, "Back"))
-        .child(nav("forward", "›", forward, "Forward"))
+        .child(nav("back", "‹", p.nav.back, "Back"))
+        .child(nav("forward", "›", p.nav.forward, "Forward"))
         .child(
             icon_button(if loading { "x" } else { "refresh" })
                 .tooltip(if loading { "Stop" } else { "Reload" })
@@ -991,6 +1620,7 @@ fn toolbar(view: u64, key: &str, info: Option<&WebviewInfo>) -> El {
             div()
                 .flex_1()
                 .min_w(0.)
+                .relative()
                 .flex_row()
                 .items_center()
                 .gap(6.)
@@ -999,35 +1629,189 @@ fn toolbar(view: u64, key: &str, info: Option<&WebviewInfo>) -> El {
                 .rounded(6.)
                 .bg("app-bg")
                 .border_1()
-                .border_color("border")
-                .child(icon("globe").size(12.).text_color("text-faint"))
+                .border_color(if p.editing { "accent" } else { "border" })
+                .child(icon("globe").size(12.).flex_none().text_color(if p.editing {
+                    "accent"
+                } else {
+                    "text-faint"
+                }))
                 .child(
                     div().flex_1().min_w(0.).child(
-                        text_input(input_id(ADDR, key), "Search or type an address")
+                        text_input(input_id(ADDR, p.key), "Search or type an address")
                             .max_lines(1)
-                            .intercept(&["enter", "escape"]),
+                            .intercept(&["enter", "escape", "up", "down", "tab"]),
                     ),
-                ),
+                )
+                .when(show_dropdown, |d| {
+                    d.child(autocomplete_dropdown(
+                        view,
+                        p.suggestions,
+                        p.ac_selected,
+                        p.dropdown_width,
+                        p.now,
+                    ))
+                }),
         )
         .when((zoom - 1.).abs() > 0.01, |d| {
             d.child(
-                div()
-                    .px(6.)
-                    .py(1.)
-                    .rounded(4.)
-                    .text_xs()
-                    .text_color("text-muted")
-                    .bg("surface-raised")
-                    .hover(|s| s.bg("surface-hover"))
-                    .child(text(format!("{}%", (zoom * 100.).round())))
+                ui::badge(format!("{}%", (zoom * 100.).round()))
                     .tooltip("Actual size")
                     .on_click(format!("zoom-reset:{view}")),
             )
         })
+        .when(!p.on_start, |d| {
+            d.child(
+                icon_button("external-link")
+                    .tooltip("Open in the default browser")
+                    .on_click(format!("open-external:{view}")),
+            )
+        })
+}
+
+/// Floating fuzzy-match history dropdown anchored below the address bar.
+/// Uses `overlay(BelowLeft)` without a click-outside backdrop so clicks inside
+/// the address bar keep working while typing; blur (`InputFocus(false)`) and
+/// `Escape` close it cleanly.
+fn autocomplete_dropdown(
+    view: u64,
+    suggestions: &[HistoryEntry],
+    selected: Option<usize>,
+    width: f32,
+    now: u64,
+) -> El {
+    let rows = suggestions.iter().enumerate().map(|(idx, entry)| {
+        let display = display_url(&entry.url);
+        let label = if entry.title.is_empty() { display.to_owned() } else { entry.title.clone() };
+        let detail = if entry.title.is_empty() { String::new() } else { display.to_owned() };
+        let age = if entry.last_visited > 0 && now >= entry.last_visited {
+            util::ago(entry.last_visited, now)
+        } else {
+            String::new()
+        };
+        ui::menu_item(label)
+            .icon("globe")
+            .detail(detail)
+            .hint(age)
+            .highlighted(selected == Some(idx))
+            .on_click(format!("ac-pick:{view}:{idx}"))
+    });
+    overlay(OverlayAnchor::BelowLeft)
+        .mt(4.)
+        .w(width)
+        .max_h(320.)
+        .scroll_y()
+        .flex_col()
+        .p(4.)
+        .rounded(ui::MENU_RADIUS)
+        .bg("surface-raised")
+        .border_1()
+        .border_color("border-strong")
+        .shadow()
+        .text_sm()
+        .child(ui::menu_heading_with_hint("History", "↑↓ select  ·  ⏎ open"))
+        .children(rows)
+}
+
+/// Themed Start Page shown for blank pages when no custom default page is set.
+fn start_page(view: u64, history: &History, now: u64, addr_key: &str) -> El {
+    let recent = history.recent(MAX_START_RECENT);
+    if recent.is_empty() {
+        let desc = if addr_key.is_empty() {
+            "Type an address or search in the bar above. Pages you visit will show up here."
+                .to_owned()
+        } else {
+            format!(
+                "Press {addr_key} to type an address or search. Pages you visit will show up here."
+            )
+        };
+        return div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex_col()
+            .bg("app-bg")
+            .child(ui::empty_state("New page").icon("globe").description(desc));
+    }
+    let rows = recent.into_iter().map(|entry| {
+        let display = display_url(&entry.url);
+        let title = if entry.title.is_empty() { display.to_owned() } else { entry.title.clone() };
+        let subtitle = if entry.title.is_empty() { String::new() } else { display.to_owned() };
+        let age = if entry.last_visited > 0 && now >= entry.last_visited {
+            util::ago(entry.last_visited, now)
+        } else {
+            String::new()
+        };
+        let url = &entry.url;
+        div()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(10.)
+            .px(10.)
+            .py(8.)
+            .rounded(ui::MENU_ITEM_RADIUS)
+            .hover(|s| s.bg("surface-hover"))
+            .on_click(format!("start-open:{view}:{url}"))
+            .child(icon("globe").size(14.).flex_none().text_color("text-faint"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_col()
+                    .gap(1.)
+                    .child(text(title).text_sm().text_color("text").nowrap().truncate())
+                    .when(!subtitle.is_empty(), |d| {
+                        d.child(
+                            text(subtitle).text_xs().text_color("text-faint").nowrap().truncate(),
+                        )
+                    }),
+            )
+            .when(!age.is_empty(), |d| {
+                d.child(text(age).text_xs().text_color("text-faint").nowrap().flex_none())
+            })
+            .child(
+                icon_button("x")
+                    .tooltip("Remove from history")
+                    .on_click(format!("history-remove:{url}")),
+            )
+    });
+    div()
+        .id(format!("start-{view}"))
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .scroll_y()
+        .bg("app-bg")
+        .px(24.)
+        .py(28.)
+        .flex_col()
+        .items_center()
         .child(
-            icon_button("panel-right")
-                .tooltip("Open in the default browser")
-                .on_click(format!("open-external:{view}")),
+            div()
+                .w_full()
+                .max_w(640.)
+                .flex_col()
+                .gap(10.)
+                .child(
+                    div()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(4.)
+                        .child(ui::section_heading("Recently visited"))
+                        .child(ghost_button("Clear history").on_click("history-clear")),
+                )
+                .child(
+                    div()
+                        .flex_col()
+                        .p(4.)
+                        .gap(2.)
+                        .rounded(10.)
+                        .bg("surface")
+                        .border_1()
+                        .border_color("border")
+                        .children(rows),
+                ),
         )
 }
 
@@ -1227,17 +2011,6 @@ fn error_bar(view: u64, error: &str) -> El {
         .child(button("Try again").on_click(format!("reload:{view}")))
 }
 
-fn notice(message: &str) -> El {
-    div()
-        .flex_1()
-        .flex_col()
-        .items_center()
-        .pt(32.)
-        .px(16.)
-        .text_color("text-faint")
-        .child(sel_text(message.to_owned()).text_center())
-}
-
 /// The address a reference starts at.
 fn start_url(reference: &str) -> String {
     reference.to_owned()
@@ -1253,7 +2026,7 @@ fn host_of(url: &str) -> Option<String> {
 /// What's typed in the address bar, as an address: as it is with a scheme,
 /// `http://` for local hosts, `https://` for anything else that looks like a
 /// host, and a search for the rest.
-fn to_url(typed: &str) -> Option<String> {
+fn to_url(typed: &str, search_prefix: &str) -> Option<String> {
     let typed = typed.trim();
     if typed.is_empty() {
         return None;
@@ -1266,7 +2039,7 @@ fn to_url(typed: &str) -> Option<String> {
         return Some(typed.to_owned());
     }
     if typed.contains(char::is_whitespace) {
-        return Some(format!("{SEARCH}{}", encode(typed)));
+        return Some(format!("{search_prefix}{}", encode(typed)));
     }
     let host = typed.split(['/', '?', '#']).next().unwrap_or(typed);
     let name = host
@@ -1286,7 +2059,7 @@ fn to_url(typed: &str) -> Option<String> {
     if name.contains('.') && !name.starts_with('.') && !name.ends_with('.') {
         return Some(format!("https://{typed}"));
     }
-    Some(format!("{SEARCH}{}", encode(typed)))
+    Some(format!("{search_prefix}{}", encode(typed)))
 }
 
 /// Percent-encode for a query string.
@@ -1312,17 +2085,21 @@ mod tests {
 
     #[test]
     fn typed_text_becomes_an_address_or_a_search() {
-        assert_eq!(to_url("https://x.dev/a").as_deref(), Some("https://x.dev/a"));
-        assert_eq!(to_url("example.com").as_deref(), Some("https://example.com"));
-        assert_eq!(to_url("localhost:3000/app").as_deref(), Some("http://localhost:3000/app"));
-        assert_eq!(to_url("127.0.0.1:8080").as_deref(), Some("http://127.0.0.1:8080"));
+        let ddg = SEARCH_ENGINES[0].2;
+        assert_eq!(to_url("https://x.dev/a", ddg).as_deref(), Some("https://x.dev/a"));
+        assert_eq!(to_url("example.com", ddg).as_deref(), Some("https://example.com"));
+        assert_eq!(to_url("localhost:3000/app", ddg).as_deref(), Some("http://localhost:3000/app"));
+        assert_eq!(to_url("127.0.0.1:8080", ddg).as_deref(), Some("http://127.0.0.1:8080"));
         assert_eq!(
-            to_url("rust iterators").as_deref(),
+            to_url("rust iterators", ddg).as_deref(),
             Some("https://duckduckgo.com/?q=rust+iterators")
         );
-        assert_eq!(to_url("gpui").as_deref(), Some("https://duckduckgo.com/?q=gpui"));
-        assert_eq!(to_url("about:blank").as_deref(), Some("about:blank"));
-        assert_eq!(to_url("  "), None);
+        assert_eq!(
+            to_url("gpui", SEARCH_ENGINES[1].2).as_deref(),
+            Some("https://www.google.com/search?q=gpui")
+        );
+        assert_eq!(to_url("about:blank", ddg).as_deref(), Some("about:blank"));
+        assert_eq!(to_url("  ", ddg), None);
     }
 
     #[test]

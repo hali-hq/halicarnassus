@@ -211,17 +211,21 @@ pub fn set(id: &str, keys: Option<Vec<String>>, cx: &mut App) -> Result<(), Stri
     Ok(())
 }
 
-/// What a plugin's declared key `name` is bound to now.
+/// What a plugin's declared key or command `name` is bound to now.
 pub fn keys_for(plugin: &str, name: &str, cx: &App) -> Vec<String> {
     let config = cx.global::<UiConfig>();
     let registry = cx.global::<PluginRegistry>();
     let Some(manifest) = registry.manifests(config).into_iter().find(|m| m.id == plugin) else {
         return Vec::new();
     };
-    let Some(key) = manifest.keys.iter().find(|k| k.name == name) else {
+    let defaults: &[String] = if let Some(key) = manifest.keys.iter().find(|k| k.name == name) {
+        key.defaults.as_slice()
+    } else if let Some(cmd) = manifest.commands.iter().find(|c| c.name == name) {
+        cmd.keys.as_slice()
+    } else {
         return Vec::new();
     };
-    effective(&format!("{plugin}/{name}"), &key.defaults, config)
+    effective(&format!("{plugin}/{name}"), defaults, config)
 }
 
 // ---- Capturing --------------------------------------------------------------------

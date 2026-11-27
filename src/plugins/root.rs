@@ -143,6 +143,31 @@ pub fn modal_open(cx: &App) -> bool {
     cx.try_global::<Modal>().is_some_and(|m| m.0.is_some())
 }
 
+/// Mouse 4 (Back) and Mouse 5 (Forward): run the focused view's scoped
+/// `back`/`forward` command when it has one (e.g. a browser pane), else the
+/// active layout's pane history command.
+pub fn navigate_history(forward: bool, cx: &mut App) {
+    if modal_open(cx) || !cx.global::<PendingApprovals>().0.is_empty() {
+        return;
+    }
+    let cmd = if forward { "forward" } else { "back" };
+    let focused_plugin = cx.try_global::<super::screen::Screen>().and_then(|s| {
+        let id = s.focused?;
+        s.views.iter().find(|v| v.id == id).map(|v| v.plugin.to_string())
+    });
+    if let Some(plugin) = focused_plugin {
+        let scoped_id = format!("{plugin}/{cmd}");
+        if cx.global::<PluginRegistry>().scoped_commands().contains(&scoped_id) {
+            registry::run_command(&scoped_id, cx);
+            return;
+        }
+    }
+    let layout_plugin = registry::current_layout(cx)
+        .and_then(|l| registry::split_qualified(&l).map(|(p, _)| p.to_owned()))
+        .unwrap_or_else(|| "hal.layouts".into());
+    registry::run_command(&format!("{layout_plugin}/{cmd}"), cx);
+}
+
 pub struct Root {
     layout: Option<(String, Entity<PluginView>)>,
     modal: Option<(Opened, Entity<PluginView>)>,
@@ -1107,6 +1132,14 @@ impl Render for Root {
                 crate::ui::webview::window_pressed(window);
                 let _ = window;
             })
+            .on_mouse_down(
+                gpui::MouseButton::Navigate(gpui::NavigationDirection::Back),
+                |_, _, cx| cx.defer(|cx| navigate_history(false, cx)),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Navigate(gpui::NavigationDirection::Forward),
+                |_, _, cx| cx.defer(|cx| navigate_history(true, cx)),
+            )
             // The keyboard's fallback holder (see `keep_keyboard`): inside the
             // root, so key events reach its listeners, and without size, so
             // a click is never taken as a request to focus it.
@@ -1188,7 +1221,7 @@ fn webview_sweep(over_all: bool, modal: Option<u64>, cx: &App) -> AnyElement {
 fn toasts_over_pages() -> AnyElement {
     #[cfg(target_os = "macos")]
     {
-        gpui::canvas(|_, _, _| (), |bounds, (), _, _| crate::ui::webview::obstruct(bounds))
+        gpui::canvas(|_, _, _| (), |bounds, (), _, _| crate::ui::webview::obstruct(None, bounds))
             .absolute()
             .size_full()
             .into_any_element()
