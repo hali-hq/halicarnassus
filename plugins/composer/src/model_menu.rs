@@ -64,6 +64,7 @@ impl Composer {
         self.menu = Some((thread.to_owned(), Menu::Model));
         // The field outlives the menu: clear what was typed last time.
         host::set_input_text(&filter_id(thread), "");
+        host::scroll_to_child(LIST_ID, u32::try_from(self.model_picked).unwrap_or(0));
         host::set_timer(50, &format!("model-focus:{thread}"));
     }
 
@@ -118,6 +119,7 @@ impl Composer {
         if text != self.model_query {
             self.model_query = text;
             self.model_picked = 0;
+            host::scroll_to_child(LIST_ID, 0);
         }
     }
 

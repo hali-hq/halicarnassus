@@ -14,6 +14,9 @@ pub(crate) fn filter_id(thread: &str) -> String {
     format!("composer-project:{thread}")
 }
 
+/// The scrolling box holding the project rows (for `scroll_to_child`).
+const LIST_ID: &str = "project-menu-list";
+
 /// One row of the menu.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Row<'a> {
@@ -75,6 +78,7 @@ impl Composer {
         self.menu = Some((thread.to_owned(), Menu::Project));
         // The field outlives the menu: clear what was typed last time.
         host::set_input_text(&filter_id(thread), "");
+        host::scroll_to_child(LIST_ID, u32::try_from(self.project_picked).unwrap_or(0));
         host::set_timer(50, &format!("project-focus:{thread}"));
     }
 
@@ -102,6 +106,9 @@ impl Composer {
             "escape" => self.close_project_menu(thread),
             _ => {}
         }
+        if matches!(key, "up" | "down") {
+            host::scroll_to_child(LIST_ID, u32::try_from(self.project_picked).unwrap_or(0));
+        }
     }
 
     /// The filter's text changed: the best match is highlighted. (Not
@@ -110,6 +117,7 @@ impl Composer {
         if text != self.project_query {
             self.project_query = text;
             self.project_picked = 0;
+            host::scroll_to_child(LIST_ID, 0);
         }
     }
 
@@ -141,7 +149,7 @@ impl Composer {
     pub(crate) fn project_menu(&self, thread: &str) -> El {
         let projects = host::projects();
         let here = current(&projects, thread).map(|p| p.path.as_str());
-        let mut list = div().flex_col();
+        let mut list = div().id(LIST_ID).flex_col().max_h(360.).scroll_y();
         for (ix, row) in rows(&projects, &self.project_query).into_iter().enumerate() {
             let picked = ix == self.project_picked;
             let (glyph, label, detail, selected) = match row {
@@ -180,7 +188,8 @@ impl Composer {
                     }),
             );
         }
-        menu_panel("project-menu")
+        menu_frame("project-menu")
+            .w(360.)
             .child(
                 div().px(8.).py(6.).text_sm().child(
                     text_input(filter_id(thread), "Find a project…")
