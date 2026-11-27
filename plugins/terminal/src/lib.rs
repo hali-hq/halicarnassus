@@ -198,6 +198,42 @@ impl Plugin for Terminal {
         self.host_event(event);
         self.publish();
     }
+
+    fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
+        if method != "run" {
+            return Err(format!("Unknown method {method}"));
+        }
+        // Only built-in login flows may launch a specific command; threads and
+        // `hal`-driven UI actions cannot bypass Bash permission rules via Terminal.
+        if caller.thread.is_some()
+            || caller.plugin.as_deref() != Some("hal.antigravity")
+            || host::refuse_hal_input("run a command in a terminal")
+        {
+            return Err("Only interactive provider sign-in may run commands in Terminal.".into());
+        }
+        let Some((title, cmd)) = args.split_first() else {
+            return Err("Expected title and command.".into());
+        };
+        if cmd.is_empty() {
+            return Err("Expected a command to run.".into());
+        }
+        self.attach();
+        let cwd = default_cwd();
+        let Some(id) = self.spawn_command(&cwd, cmd.to_vec()) else {
+            if self.pending.is_some() || self.declined {
+                host::open(PANEL, Placement::Beside);
+            }
+            return Err(self.error.clone().unwrap_or_else(|| "Couldn't open a terminal.".into()));
+        };
+        let title = (!title.trim().is_empty()).then(|| title.clone());
+        self.tabs.push(Tab { id: id.clone(), title, cwd, exited: None });
+        self.active = Some(id.clone());
+        self.focus_next = Some((id.clone(), true));
+        self.save_session();
+        self.publish();
+        host::open(&Ref::terminal(id.clone()).as_string(), Placement::Beside);
+        Ok(id)
+    }
 }
 
 impl Terminal {
@@ -568,11 +604,17 @@ impl Terminal {
     }
 
     fn spawn(&mut self, cwd: &str) -> Option<String> {
+        let command = self.shell.split_whitespace().map(str::to_owned).collect();
+        self.spawn_command(cwd, command)
+    }
+
+    fn spawn_command(&mut self, cwd: &str, command: Vec<String>) -> Option<String> {
         let id = format!("term-{}", self.next);
         self.next += 1;
+        let custom = !command.is_empty();
         let opts = SpawnOptions {
             // The shell from Settings, else the user's login shell (empty).
-            command: self.shell.split_whitespace().map(str::to_owned).collect(),
+            command,
             cwd: cwd.to_owned(),
             env: vec![
                 ("TERM".into(), "xterm-256color".into()),
@@ -602,7 +644,8 @@ impl Terminal {
                         self.declined = true;
                     }
                     CapabilityState::Allowed | CapabilityState::Unavailable => {
-                        self.error = Some(format!("Couldn't start a shell: {err}"));
+                        let what = if custom { "command" } else { "a shell" };
+                        self.error = Some(format!("Couldn't start {what}: {err}"));
                     }
                 }
                 None

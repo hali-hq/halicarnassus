@@ -48,6 +48,43 @@ pub fn write(cx: &App) {
         }
     }
     write_plugin_skills(&dir, cx);
+    ensure_agents_skills_link(&dir);
+}
+
+/// Expose `<dir>/skills` at `<dir>/.agents/skills` so agents that discover
+/// skills under `.agents/skills/<name>/SKILL.md` (such as `agy acp`) load
+/// Halicarnassus's built-in and plugin skills when given `--add-dir <dir>`.
+fn ensure_agents_skills_link(dir: &Path) {
+    let agents_dir = dir.join(".agents");
+    let link = agents_dir.join("skills");
+    #[cfg(unix)]
+    {
+        if std::fs::read_link(&link).is_ok_and(|target| target == Path::new("../skills")) {
+            return;
+        }
+        if let Err(err) = std::fs::create_dir_all(&agents_dir) {
+            log!("[skill] couldn't create {}: {err}", agents_dir.display());
+            return;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&link) {
+            let removed = if meta.is_dir() && !meta.file_type().is_symlink() {
+                std::fs::remove_dir_all(&link)
+            } else {
+                std::fs::remove_file(&link)
+            };
+            if let Err(err) = removed {
+                log!("[skill] couldn't replace {}: {err}", link.display());
+                return;
+            }
+        }
+        if let Err(err) = std::os::unix::fs::symlink("../skills", &link) {
+            log!("[skill] couldn't link {}: {err}", link.display());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (agents_dir, link);
+    }
 }
 
 /// Marks a skill folder as written from a plugin's manifest, so it's removed
@@ -794,5 +831,39 @@ mod tests {
         assert_eq!(server.args, ["mcp"]);
         assert_eq!(server.env["HAL_THREAD"], "t-1");
         assert!(server.command.ends_with("/hal"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exposes_skills_under_dot_agents_symlink() {
+        let dir = std::env::temp_dir().join(format!("hal-skill-link-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(dir.join("skills/ui-plugins")).unwrap();
+        std::fs::write(dir.join("skills/ui-plugins/SKILL.md"), "hi").unwrap();
+
+        super::ensure_agents_skills_link(&dir);
+        let link = dir.join(".agents/skills");
+        assert_eq!(std::fs::read_link(&link).unwrap(), std::path::Path::new("../skills"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".agents/skills/ui-plugins/SKILL.md")).unwrap(),
+            "hi"
+        );
+        // Idempotent on second call.
+        super::ensure_agents_skills_link(&dir);
+        assert_eq!(std::fs::read_link(&link).unwrap(), std::path::Path::new("../skills"));
+
+        // Replaces a wrong-target or broken symlink.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("../nonexistent", &link).unwrap();
+        super::ensure_agents_skills_link(&dir);
+        assert_eq!(std::fs::read_link(&link).unwrap(), std::path::Path::new("../skills"));
+
+        // Replaces a stray regular directory.
+        std::fs::remove_file(&link).unwrap();
+        std::fs::create_dir_all(&link).unwrap();
+        super::ensure_agents_skills_link(&dir);
+        assert_eq!(std::fs::read_link(&link).unwrap(), std::path::Path::new("../skills"));
+
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

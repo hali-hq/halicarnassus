@@ -853,7 +853,9 @@ impl Thread {
         let mut thread =
             Self::with_provider(setup.cwd, setup.model, setup.effort, setup.mode, provider);
         thread.title = setup.title.map(Into::into);
-        thread.fork_pending = setup.session.is_some();
+        // Antigravity ACP has no session/fork: imported sessions resume in place.
+        thread.fork_pending =
+            setup.session.is_some() && thread.provider.as_deref() != Some("hal.antigravity");
         thread.session_id = setup.session;
         thread.claude_config_dir = setup.claude_config_dir;
         thread.created_at = setup.created_at;
@@ -2809,7 +2811,11 @@ impl Thread {
                     self.set_work_dir(PathBuf::from(cwd), cx);
                 }
                 self.session_id = Some(session_id);
-                self.resolved_model = model.clone();
+                let mut meta_changed = false;
+                if self.resolved_model != model {
+                    self.resolved_model = model.clone();
+                    meta_changed = true;
+                }
                 if let Some(model) = model.filter(|m| !m.is_empty())
                     && let Some(turn) = self.active_turn_mut()
                 {
@@ -2821,6 +2827,9 @@ impl Thread {
                     && mode != self.mode
                 {
                     self.mode = mode;
+                    meta_changed = true;
+                }
+                if meta_changed {
                     cx.emit(ThreadEvent::MetadataChanged);
                 }
             }

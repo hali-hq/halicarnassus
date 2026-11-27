@@ -113,35 +113,9 @@ pub fn failure(output: &str, code: Option<i32>) -> String {
     }
 }
 
-/// `2026-12-02T22:55:29Z` (or with fractional seconds) as Unix seconds.
+/// `2026-12-02T22:55:29Z` (or with fractional seconds / offset) as Unix seconds.
 pub fn parse_time(s: &str) -> Option<u64> {
-    if !s.ends_with('Z')
-        || s.get(4..5) != Some("-")
-        || s.get(7..8) != Some("-")
-        || s.get(10..11) != Some("T")
-        || s.get(13..14) != Some(":")
-        || s.get(16..17) != Some(":")
-    {
-        return None;
-    }
-    let num = |range: std::ops::Range<usize>| s.get(range)?.parse::<i64>().ok();
-    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
-    let (h, mi, sec) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    if !(1..=12).contains(&mo)
-        || !(1..=31).contains(&d)
-        || !(0..=23).contains(&h)
-        || !(0..=59).contains(&mi)
-        || !(0..=60).contains(&sec)
-    {
-        return None;
-    }
-    // Days since 1970-01-01 (Howard Hinnant's days_from_civil).
-    let y = if mo <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * ((mo + 9) % 12) + 2) / 5 + d - 1;
-    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
-    u64::try_from(days * 86_400 + h * 3600 + mi * 60 + sec).ok()
+    crate::acp::parse_iso_secs(s)
 }
 
 /// When a bucket refills, from `now`: "Refills in 6 d 20 h", "Refills in 2 h",
@@ -214,7 +188,8 @@ mod tests {
         assert_eq!(parse_time("garbage"), None);
         assert_eq!(parse_time("2026-13-01T00:00:00Z"), None);
         assert_eq!(parse_time("2026-11-26T25:00:00Z"), None);
-        assert_eq!(parse_time("2026-11-26T03:55:29+02:00"), None);
+        assert_eq!(parse_time("2026-11-26T03:55:29+02:00"), Some(1_795_665_329 - 7200));
+        assert_eq!(parse_time("2026-11-26T03:55:29+99:00"), None);
         let now = 1_000_000;
         assert_eq!(refills(now - 5, now), "Refilled");
         assert_eq!(refills(now + 30, now), "Refills in 30 s");

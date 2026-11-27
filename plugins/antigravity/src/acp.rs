@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 use hal_sdk::{
     PermissionMode,
     agent::{
-        ContentBlock, ContextCategory, ContextKind, ContextUsage, McpServer, Model, ModelUsage,
-        PermissionRequest, TokenCounts, ToolResult, TurnResult,
+        CommandInfo, ContentBlock, ContextCategory, ContextKind, ContextUsage, McpServer, Model,
+        ModelUsage, PermissionRequest, TokenCounts, ToolResult, TurnResult,
     },
     json::Value,
 };
@@ -22,6 +22,27 @@ use hal_sdk::{
 /// Effort levels as Antigravity names them, least first: its model ids end
 /// in one (`gemini-3.8-flash-low`), and its `thought_level` option takes them.
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+/// Default ACP authentication method: the user's personal Google login.
+pub const DEFAULT_AUTH_METHOD: &str = "oauth-personal";
+
+/// Built-in slash commands that are not skills (used to separate `/` commands
+/// from `$` skills in `available_commands_update`).
+const BUILTIN_COMMANDS: &[&str] = &[
+    "goal", "compact", "schedule", "browser", "plan", "grill-me", "teamwork", "learn", "boost",
+    "help", "clear", "usage", "model", "mode",
+];
+
+/// An authentication method advertised by `agy acp` in `initialize`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthMethod {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// Terminal-auth method (`type: "terminal"`), launched via `agy acp <args>`.
+    pub terminal: bool,
+    pub args: Vec<String>,
+}
 
 pub fn str_field(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_owned)
@@ -74,19 +95,91 @@ pub fn error_response(id: Value, message: &str) -> Value {
     ])
 }
 
-/// `initialize`: we offer form elicitation (for `ask_question`) and no file
-/// system or terminal of ours, so the agent uses its own.
+/// `initialize`: identify Halicarnassus and advertise form elicitation (for
+/// `ask_question`) and terminal auth (`agy acp --login`), with no client file
+/// system or terminal delegation so the agent uses its own.
 pub fn initialize() -> Value {
     object([
         ("protocolVersion", Value::Number(1.)),
-        ("clientCapabilities", object([("elicitation", object([("form", object([]))]))])),
+        (
+            "clientInfo",
+            object([
+                ("name", string("Halicarnassus")),
+                ("version", string(env!("CARGO_PKG_VERSION"))),
+            ]),
+        ),
+        (
+            "clientCapabilities",
+            object([
+                ("elicitation", object([("form", object([]))])),
+                ("auth", object([("terminal", Value::Bool(true))])),
+            ]),
+        ),
     ])
 }
 
-/// `authenticate` with the Google login `agy` keeps: without it, a session
-/// is refused even when the CLI is logged in.
-pub fn authenticate() -> Value {
-    object([("methodId", string("oauth-personal"))])
+/// `authenticate` with the chosen auth method (`oauth-personal`,
+/// `oauth-business`, `gemini-api-key`, `agent-platform`, …): without it, a
+/// session is refused even when the CLI is logged in.
+pub fn authenticate(method_id: &str) -> Value {
+    let method = if method_id.is_empty() { DEFAULT_AUTH_METHOD } else { method_id };
+    object([("methodId", string(method))])
+}
+
+/// Authentication methods advertised by `initialize`'s result.
+pub fn auth_methods(result: &Value) -> Vec<AuthMethod> {
+    result
+        .get("authMethods")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|m| {
+                    let id = str_field(m, "id").filter(|s| !s.is_empty())?;
+                    let name = str_field(m, "name").unwrap_or_else(|| id.clone());
+                    let description = str_field(m, "description").unwrap_or_default();
+                    let terminal = str_field(m, "type").as_deref() == Some("terminal");
+                    let args = m
+                        .get("args")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                        .unwrap_or_default();
+                    Some(AuthMethod { id, name, description, terminal, args })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Fallback auth methods when `initialize` hasn't answered yet.
+pub fn default_auth_methods() -> Vec<AuthMethod> {
+    [
+        ("oauth-personal", "Log in with Google", "Log in with your Google account"),
+        (
+            "oauth-business",
+            "Log in with Gemini Enterprise",
+            "Log in with your Gemini Enterprise account",
+        ),
+        ("gemini-api-key", "Gemini API key", "Use an API key with Gemini Developer API"),
+        (
+            "agent-platform",
+            "Gemini Enterprise Agent Platform",
+            "Use Gemini Enterprise Agent Platform with Application Default Credentials",
+        ),
+    ]
+    .into_iter()
+    .map(|(id, name, description)| AuthMethod {
+        id: id.into(),
+        name: name.into(),
+        description: description.into(),
+        terminal: false,
+        args: Vec::new(),
+    })
+    .collect()
+}
+
+/// The ACP server's version from `initialize`'s `agentInfo.version`.
+pub fn agent_version(result: &Value) -> Option<String> {
+    result.get("agentInfo").and_then(|info| str_field(info, "version")).filter(|v| !v.is_empty())
 }
 
 /// An MCP server as `session/new` takes it (its environment as a list).
@@ -113,6 +206,154 @@ pub fn mode_id(mode: PermissionMode) -> &'static str {
         PermissionMode::Auto | PermissionMode::FullAccess => "auto",
         PermissionMode::Plan => "plan",
     }
+}
+
+/// Halicarnassus's permission mode for an Antigravity mode id.
+pub fn permission_mode(mode: &str) -> Option<PermissionMode> {
+    match mode {
+        "default" => Some(PermissionMode::Ask),
+        "accept-edits" => Some(PermissionMode::AcceptEdits),
+        "auto" => Some(PermissionMode::Auto),
+        "plan" => Some(PermissionMode::Plan),
+        _ => None,
+    }
+}
+
+/// Apply an incoming Antigravity mode id without downgrading `FullAccess` when
+/// Antigravity echoes `"auto"` (since `FullAccess` runs Antigravity in `"auto"`).
+pub fn merged_mode(current: Option<PermissionMode>, mode: &str) -> Option<PermissionMode> {
+    let incoming = permission_mode(mode)?;
+    if current == Some(PermissionMode::FullAccess) && incoming == PermissionMode::Auto {
+        Some(PermissionMode::FullAccess)
+    } else {
+        Some(incoming)
+    }
+}
+
+/// Slash commands and discovered skills from an `available_commands_update`.
+pub fn available_commands(update: &Value) -> Vec<CommandInfo> {
+    update
+        .get("availableCommands")
+        .and_then(Value::as_array)
+        .map(|cmds| {
+            cmds.iter()
+                .filter_map(|cmd| {
+                    let name = str_field(cmd, "name")
+                        .map(|n| n.trim_start_matches('/').to_owned())
+                        .filter(|n| !n.is_empty())?;
+                    let description = str_field(cmd, "description").unwrap_or_default();
+                    let argument_hint = cmd
+                        .get("input")
+                        .and_then(|input| str_field(input, "hint"))
+                        .unwrap_or_default();
+                    Some(CommandInfo { name, description, argument_hint })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The skill names inside `commands` (everything except built-in slash commands),
+/// for `$` completion in the composer.
+pub fn skill_names(commands: &[CommandInfo]) -> Vec<String> {
+    commands
+        .iter()
+        .filter(|c| !BUILTIN_COMMANDS.contains(&c.name.as_str()))
+        .map(|c| c.name.clone())
+        .collect()
+}
+
+/// Split a child subagent tool call id (`<childConversationId>:<toolCallId>`)
+/// into `(child_id, inner_id)`. Parent tool call ids have no `:` separator.
+pub fn split_child_tool_id(tool_call_id: &str) -> Option<(&str, &str)> {
+    let (child, inner) = tool_call_id.split_once(':')?;
+    (!child.is_empty() && !inner.is_empty()).then_some((child, inner))
+}
+
+/// Short label for an `invoke_subagent` call (its `Role`, else first line of
+/// `Prompt`, else `"Subagent"`).
+pub fn subagent_description(call: &Value) -> String {
+    let args = call.get("rawInput").or_else(|| call.get("args"));
+    let field = |key: &str| args.and_then(|a| str_field(a, key)).filter(|s| !s.trim().is_empty());
+    field("Role")
+        .or_else(|| {
+            field("Prompt").and_then(|p| p.lines().next().map(str::trim).map(str::to_owned))
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Subagent".into())
+}
+
+/// Unix seconds from an RFC 3339 timestamp (`2026-11-27T15:00:37Z`,
+/// `2026-11-27T15:00:37.123Z`, or `2026-11-27T09:00:37-06:00`).
+pub fn parse_iso_secs(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let b = text.as_bytes();
+    if b.len() < 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let num = |from: usize, to: usize| -> Option<i64> {
+        let slice = text.get(from..to)?;
+        if !slice.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        slice.parse::<i64>().ok()
+    };
+    let (year, month, day) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (hour, minute, second) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    let mut rest = text.get(19..)?;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 {
+            return None;
+        }
+        rest = after_dot.get(frac_len..)?;
+    }
+    let offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
+        0
+    } else {
+        let (sign, tz) = if let Some(tz) = rest.strip_prefix('+') {
+            (1, tz)
+        } else {
+            (-1, rest.strip_prefix('-')?)
+        };
+        let (tz_h, tz_m) = match tz.as_bytes() {
+            [_, _, b':', _, _] if tz.len() == 5 => (tz.get(0..2)?, tz.get(3..5)?),
+            [_, _, _, _] if tz.len() == 4 => (tz.get(0..2)?, tz.get(2..4)?),
+            _ => return None,
+        };
+        if !tz_h.bytes().all(|c| c.is_ascii_digit()) || !tz_m.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let oh: i64 = tz_h.parse().ok()?;
+        let om: i64 = tz_m.parse().ok()?;
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        sign * (oh * 3600 + om * 60)
+    };
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let local_secs = days * 86_400 + hour * 3600 + minute * 60 + second;
+    u64::try_from(local_secs - offset_secs).ok()
 }
 
 /// `session/set_config_option` params: `model`, `thought_level` or `mode`.
@@ -213,6 +454,7 @@ pub fn option_value(result: &Value, option: &str) -> Option<String> {
         .iter()
         .find(|o| str_field(o, "id").as_deref() == Some(option))
         .and_then(|o| str_field(o, "currentValue"))
+        .filter(|v| !v.is_empty())
 }
 
 /// The account's subscription tier ("Google AI Pro"), from `session/new`'s
@@ -242,9 +484,68 @@ pub fn tool(call: &Value, servers: &[String]) -> (String, Value) {
             .or_else(|| arg(&["Path", "AbsolutePath", "TargetFile", "File", "path"]))
             .unwrap_or_default()
     };
-    let mcp = servers.iter().find_map(|s| Some((s, name.strip_prefix(&format!("mcp_{s}_"))?)));
+    let mcp = servers
+        .iter()
+        .filter(|s| !s.is_empty())
+        .find_map(|s| Some((s, name.strip_prefix(&format!("mcp_{s}_"))?)));
     if let Some((server, tool)) = mcp {
         return (format!("mcp__{server}__{tool}"), without_summary(args));
+    }
+    match name.as_str() {
+        "grep_search" => {
+            let pattern = arg(&["Query", "Pattern", "pattern", "query"]).unwrap_or(title);
+            let mut input = vec![("pattern", string(&pattern))];
+            if let Some(dir) = arg(&["SearchPath", "Directory", "Path", "path"]) {
+                input.push(("path", string(&dir)));
+            }
+            return ("Grep".to_owned(), Value::Object(owned(input)));
+        }
+        "find_by_name" => {
+            let pattern = arg(&["Pattern", "Glob", "pattern", "glob"]).unwrap_or(title);
+            let mut input = vec![("pattern", string(&pattern))];
+            if let Some(dir) = arg(&["SearchDirectory", "Directory", "Path", "path"]) {
+                input.push(("path", string(&dir)));
+            }
+            return ("Glob".to_owned(), Value::Object(owned(input)));
+        }
+        "list_dir" => {
+            let dir = arg(&["DirectoryPath", "Path", "Directory", "path"])
+                .or_else(|| {
+                    let p = path();
+                    (!p.is_empty()).then_some(p)
+                })
+                .unwrap_or(title);
+            return ("LS".to_owned(), object([("path", string(&dir))]));
+        }
+        "update_steps" => {
+            return ("TodoWrite".to_owned(), steps_to_todos(&args));
+        }
+        "invoke_subagent" => {
+            let description = subagent_description(call);
+            let mut input = vec![
+                ("description", string(&description)),
+                ("run_in_background", Value::Bool(true)),
+            ];
+            if let Some(prompt) = arg(&["Prompt", "prompt"]) {
+                input.push(("prompt", string(&prompt)));
+            }
+            if let Some(kind) = arg(&["TypeName", "type_name", "subagent_type"]) {
+                input.push(("subagent_type", string(&kind)));
+            }
+            if let Some(model) = arg(&["Model", "model"]).filter(|m| m != "inherit") {
+                input.push(("model", string(&model)));
+            }
+            return ("Agent".to_owned(), Value::Object(owned(input)));
+        }
+        "search_web" => {
+            let query = arg(&["query", "Query"]).unwrap_or(title);
+            return ("WebSearch".to_owned(), object([("query", string(&query))]));
+        }
+        "read_url_content" => {
+            let url = arg(&["Url", "url"]).unwrap_or(title);
+            return ("WebFetch".to_owned(), object([("url", string(&url))]));
+        }
+        _ => {}
     }
     match kind.as_str() {
         "execute" => {
@@ -256,6 +557,24 @@ pub fn tool(call: &Value, servers: &[String]) -> (String, Value) {
             ("Bash".to_owned(), Value::Object(owned(input)))
         }
         "read" => ("Read".to_owned(), object([("file_path", string(&path()))])),
+        "search" => {
+            if let Some(pattern) = arg(&["Query", "query"]) {
+                let mut input = vec![("pattern", string(&pattern))];
+                if let Some(dir) = arg(&["SearchPath", "Directory", "Path", "path"]) {
+                    input.push(("path", string(&dir)));
+                }
+                ("Grep".to_owned(), Value::Object(owned(input)))
+            } else {
+                let pattern = arg(&["Pattern", "pattern", "Glob", "glob"]).unwrap_or(title);
+                let mut input = vec![("pattern", string(&pattern))];
+                if let Some(dir) =
+                    arg(&["SearchDirectory", "SearchPath", "Directory", "Path", "path"])
+                {
+                    input.push(("path", string(&dir)));
+                }
+                ("Glob".to_owned(), Value::Object(owned(input)))
+            }
+        }
         "edit" => {
             let diff = diff(call);
             match diff {
@@ -298,9 +617,44 @@ pub fn tool(call: &Value, servers: &[String]) -> (String, Value) {
                 object([("query", string(&arg(&["Query", "query"]).unwrap_or(title)))]),
             ),
         },
+        _ if matches!(name.as_str(), "read_file" | "view_file") => {
+            ("Read".to_owned(), object([("file_path", string(&path()))]))
+        }
         _ if name.is_empty() => (title, without_summary(args)),
         _ => (name, without_summary(args)),
     }
+}
+
+/// Convert `update_steps`'s `steps` array (`{title, status}`) into Halicarnassus's
+/// `TodoWrite` input (`todos: [{content, activeForm, status}]`), normalizing
+/// Antigravity's `"done"` status to `"completed"`.
+fn steps_to_todos(args: &Value) -> Value {
+    let todos = args
+        .get("steps")
+        .and_then(Value::as_array)
+        .map(|steps| {
+            steps
+                .iter()
+                .filter_map(|step| {
+                    let content =
+                        str_field(step, "title").or_else(|| str_field(step, "content"))?;
+                    let raw_status = str_field(step, "status");
+                    let status = match raw_status.as_deref() {
+                        Some("done" | "completed") => "completed",
+                        Some("in_progress") => "in_progress",
+                        Some(other) => other,
+                        None => "pending",
+                    };
+                    Some(object([
+                        ("activeForm", string(&content)),
+                        ("content", string(&content)),
+                        ("status", string(status)),
+                    ]))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    object([("todos", Value::Array(todos))])
 }
 
 fn owned(fields: Vec<(&str, Value)>) -> BTreeMap<String, Value> {
@@ -316,6 +670,61 @@ fn without_summary(args: Value) -> Value {
         }
         other => other,
     }
+}
+
+/// Whether a tool call update carries a file diff in `content`.
+pub fn has_diff(call: &Value) -> bool {
+    diff(call).is_some()
+}
+
+/// Convert an `ask_question` tool call's `rawInput` into `AskUserQuestion`
+/// input (`{"questions": [...]}`) for imported transcript replay.
+pub fn ask_question_input(call: &Value) -> Option<Value> {
+    let args = call.get("rawInput").or_else(|| call.get("args"))?;
+    let raw_qs = args.get("questions")?.as_array()?;
+    if raw_qs.is_empty() {
+        return None;
+    }
+    let questions: Vec<Value> = raw_qs
+        .iter()
+        .filter_map(|q| {
+            let question = str_field(q, "question")?;
+            let multi = q
+                .get("is_multi_select")
+                .or_else(|| q.get("multiSelect"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let options = q
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|opts| {
+                    opts.iter()
+                        .filter_map(|o| match o {
+                            Value::String(label) => Some(object([
+                                ("label", string(label)),
+                                ("description", string("")),
+                            ])),
+                            Value::Object(_) => Some(object([
+                                ("label", string(&str_field(o, "label")?)),
+                                (
+                                    "description",
+                                    string(&str_field(o, "description").unwrap_or_default()),
+                                ),
+                            ])),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(object([
+                ("question", string(&question)),
+                ("header", string(&str_field(q, "header").unwrap_or_default())),
+                ("multiSelect", Value::Bool(multi)),
+                ("options", Value::Array(options)),
+            ]))
+        })
+        .collect();
+    (!questions.is_empty()).then(|| object([("questions", Value::Array(questions))]))
 }
 
 /// A file change's diff, if the call carries one: (old text, new text);
@@ -1035,10 +1444,126 @@ mod tests {
     }
 
     #[test]
-    fn initialize_advertises_form_elicitation() {
+    fn initialize_advertises_client_info_elicitation_and_terminal_auth() {
+        let init = initialize();
+        assert_eq!(init.get("protocolVersion"), Some(&Value::Number(1.)));
         assert_eq!(
-            initialize(),
-            parse(r#"{"protocolVersion":1,"clientCapabilities":{"elicitation":{"form":{}}}}"#)
+            init.get("clientInfo").and_then(|c| str_field(c, "name")).as_deref(),
+            Some("Halicarnassus")
+        );
+        assert_eq!(
+            init.get("clientInfo").and_then(|c| str_field(c, "version")).as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(
+            init.get("clientCapabilities"),
+            Some(&parse(r#"{"elicitation":{"form":{}},"auth":{"terminal":true}}"#))
+        );
+        assert_eq!(authenticate("oauth-business"), parse(r#"{"methodId":"oauth-business"}"#));
+        assert_eq!(authenticate(""), parse(r#"{"methodId":"oauth-personal"}"#));
+    }
+
+    #[test]
+    fn parses_auth_methods_version_commands_modes_and_child_ids() {
+        let init_res = parse(
+            r#"{"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.18"},"authMethods":[{"id":"oauth-personal","name":"Log in with Google","description":"Personal"},{"id":"terminal-login","name":"Terminal","description":"SSH","type":"terminal","args":["--login"]}]}"#,
+        );
+        assert_eq!(agent_version(&init_res).as_deref(), Some("1.5.18"));
+        let methods = auth_methods(&init_res);
+        assert_eq!(methods.len(), 2);
+        assert!(!methods[0].terminal);
+        assert!(methods[1].terminal);
+        assert_eq!(methods[1].args, ["--login"]);
+
+        let cmds_upd = parse(
+            r#"{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"plan","description":"Plan carefully"},{"name":"/ui-plugins","description":"Change Halicarnassus","input":{"hint":"<topic>"}}]}"#,
+        );
+        let cmds = available_commands(&cmds_upd);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0].name, "plan");
+        assert_eq!(cmds[1].name, "ui-plugins");
+        assert_eq!(cmds[1].argument_hint, "<topic>");
+        assert_eq!(skill_names(&cmds), ["ui-plugins"]);
+
+        assert_eq!(permission_mode("default"), Some(PermissionMode::Ask));
+        assert_eq!(permission_mode("accept-edits"), Some(PermissionMode::AcceptEdits));
+        assert_eq!(permission_mode("auto"), Some(PermissionMode::Auto));
+        assert_eq!(permission_mode("plan"), Some(PermissionMode::Plan));
+        assert_eq!(
+            merged_mode(Some(PermissionMode::FullAccess), "auto"),
+            Some(PermissionMode::FullAccess)
+        );
+        assert_eq!(
+            merged_mode(Some(PermissionMode::FullAccess), "plan"),
+            Some(PermissionMode::Plan)
+        );
+
+        assert_eq!(split_child_tool_id("conv-1:call_9"), Some(("conv-1", "call_9")));
+        assert_eq!(split_child_tool_id("call_9"), None);
+        assert_eq!(split_child_tool_id(":call_9"), None);
+        assert_eq!(parse_iso_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_iso_secs("2026-11-27T15:00:37Z"), Some(1_795_791_637));
+        assert_eq!(parse_iso_secs("2026-11-27T09:00:37-06:00"), Some(1_795_791_637));
+        assert_eq!(parse_iso_secs("2026-11-27T20:30:37.500+05:30"), Some(1_795_791_637));
+        assert_eq!(parse_iso_secs("2026-11-27T25:00:00Z"), None);
+        assert_eq!(parse_iso_secs("2026-11-27T12:60:00Z"), None);
+        assert_eq!(parse_iso_secs("2026-11-27T-1:00:00Z"), None);
+        assert_eq!(parse_iso_secs("2026-11-27T15:00:37+99:00"), None);
+        // Empty option values are ignored.
+        assert_eq!(
+            option_value(
+                &parse(r#"{"configOptions":[{"id":"model","currentValue":""}]}"#),
+                "model"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn maps_search_list_steps_and_subagent_tools_natively() {
+        let grep = parse(
+            r#"{"toolCallId":"c1","name":"grep_search","kind":"search","rawInput":{"Query":"elicitation","SearchPath":"/repo/src"}}"#,
+        );
+        assert_eq!(
+            tool(&grep, &hal()),
+            ("Grep".into(), parse(r#"{"pattern":"elicitation","path":"/repo/src"}"#))
+        );
+
+        let glob = parse(
+            r#"{"toolCallId":"c2","name":"find_by_name","kind":"search","rawInput":{"Pattern":"*.rs","SearchDirectory":"/repo/plugins"}}"#,
+        );
+        assert_eq!(
+            tool(&glob, &hal()),
+            ("Glob".into(), parse(r#"{"pattern":"*.rs","path":"/repo/plugins"}"#))
+        );
+
+        let ls = parse(
+            r#"{"toolCallId":"c3","name":"list_dir","kind":"other","rawInput":{"DirectoryPath":"/repo/src"}}"#,
+        );
+        assert_eq!(tool(&ls, &hal()), ("LS".into(), parse(r#"{"path":"/repo/src"}"#)));
+
+        let steps = parse(
+            r#"{"toolCallId":"c4","name":"update_steps","kind":"other","rawInput":{"steps":[{"title":"Step 1","status":"done"},{"title":"Step 2","status":"in_progress"},{"title":"Step 3","status":"pending"}]}}"#,
+        );
+        let (name, input) = tool(&steps, &hal());
+        assert_eq!(name, "TodoWrite");
+        let todos = input.get("todos").and_then(Value::as_array).unwrap();
+        assert_eq!(todos.len(), 3);
+        assert_eq!(str_field(&todos[0], "status").as_deref(), Some("completed"));
+        assert_eq!(str_field(&todos[0], "content").as_deref(), Some("Step 1"));
+        assert_eq!(str_field(&todos[1], "status").as_deref(), Some("in_progress"));
+
+        let sub = parse(
+            r#"{"toolCallId":"c5","name":"invoke_subagent","kind":"other","rawInput":{"TypeName":"research","Role":"Cargo Reader","Prompt":"Read Cargo.toml","Model":"inherit"}}"#,
+        );
+        assert_eq!(
+            tool(&sub, &hal()),
+            (
+                "Agent".into(),
+                parse(
+                    r#"{"description":"Cargo Reader","prompt":"Read Cargo.toml","subagent_type":"research","run_in_background":true}"#
+                )
+            )
         );
     }
 

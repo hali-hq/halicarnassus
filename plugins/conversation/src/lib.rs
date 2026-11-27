@@ -2861,7 +2861,7 @@ fn tool_input(name: &str, input: &Value) -> Option<El> {
             .border_color("border")
             .text_color("text")
             .child(markdown(s("plan"))),
-        "Read" | "Glob" | "Grep" | "WebFetch" | "WebSearch" | "Task" | "Agent"
+        "Read" | "LS" | "Glob" | "Grep" | "WebFetch" | "WebSearch" | "Task" | "Agent"
         | "AskUserQuestion" => {
             return None;
         }
@@ -3255,6 +3255,7 @@ fn tool_icon(name: &str) -> &'static str {
     match name {
         "Bash" | "BashOutput" | "KillShell" => "terminal",
         "Read" | "NotebookRead" => "file",
+        "LS" => "folder",
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => "pencil",
         "Glob" | "Grep" | "ToolSearch" => "search",
         "WebFetch" | "WebSearch" => "globe",

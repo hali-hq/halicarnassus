@@ -33,16 +33,20 @@
 //! crash, reload or restart in place) carries on.
 
 mod acp;
+mod children;
+mod import;
 mod quota;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use acp::{object, str_field, string};
 use hal_sdk::{
     PermissionMode,
     agent::{
-        self, BlockKind, Command, ContentBlock, Delta, Event, ProviderInfo, Request, StartRequest,
+        self, BlockKind, Command, CommandInfo, ContentBlock, Delta, Event, ProviderInfo, Request,
+        StartRequest,
     },
+    import as hal_import,
     json::Value,
     process::{self, Lines, Output, Spawn},
     *,
@@ -51,8 +55,16 @@ use hal_sdk::{
 const ID: &str = "hal.antigravity";
 const NAME: &str = "Antigravity";
 const SESSIONS: &str = "sessions";
+/// Session storage key for cached import offers and in-flight load recovery.
+const IMPORT_STATE: &str = "import";
 /// The short-lived `agy acp` that lists models.
 const PROBE: &str = "probe";
+/// Short-lived `agy acp` probes that fetch per-project slash commands & skills.
+const PROJECT_PROBE: &str = "project-probe-";
+/// Short-lived `agy acp` that lists importable sessions (`session/list`).
+const IMPORT_LIST: &str = "import-list";
+/// Short-lived `agy acp` that replays one session for import (`session/load`).
+const IMPORT_LOAD: &str = "import-load";
 /// `agy --version`, run while Antigravity is off to tell whether it's installed.
 const DETECT: &str = "detect";
 /// `agy --output-format json -p /usage`, run when Settings › Antigravity opens
@@ -60,10 +72,20 @@ const DETECT: &str = "detect";
 const QUOTA: &str = "quota";
 /// Re-check the usage allowance when Settings opens again after this many seconds.
 const QUOTA_STALE_SECS: u64 = 60;
+/// Timeout for per-project slash-command probes, in milliseconds.
+const PROJECT_PROBE_TIMEOUT_MS: u32 = 20_000;
+/// Timeout for `import.list` (`session/list`), in milliseconds.
+const IMPORT_LIST_TIMEOUT_MS: u32 = 20_000;
+/// Timeout for `import.load` (`session/load`), in milliseconds.
+const IMPORT_LOAD_TIMEOUT_MS: u32 = 30_000;
+/// Maximum `session/list` pages followed during one `import.list`.
+const MAX_LIST_PAGES: usize = 50;
 /// Our Settings section, a tab in Settings › Providers.
 const SETTINGS: &str = "settings";
 /// `host::kv_*`: `on` once the user turned Antigravity on. Unset: off.
 const ENABLED_KEY: &str = "enabled";
+/// `host::kv_*`: selected ACP auth method id (default: `oauth-personal`).
+const AUTH_METHOD_KEY: &str = "auth-method";
 /// The command that turns Antigravity on or off.
 const TOGGLE: &str = "toggle";
 const INSTALL_URL: &str = "https://antigravity.google";
@@ -71,6 +93,8 @@ const INSTALL_URL: &str = "https://antigravity.google";
 pub(crate) const LOG_IN: &str = "Antigravity isn't logged in: run `agy` in a terminal and log in.";
 /// The composer: its `models` panel lists our models to tick or untick.
 const COMPOSER: &str = "hal.composer";
+/// The integrated terminal plugin, used for `agy acp --login`.
+const TERMINAL: &str = "hal.terminal";
 /// The probe's requests: the one whose answer lists the models.
 const PROBE_SESSION: u64 = 3;
 
@@ -152,6 +176,12 @@ struct Sess {
     denied: Vec<String>,
     /// Tool calls shown this turn: id → whether it has finished.
     tools: BTreeMap<String, bool>,
+    /// Active and completed subagents + child tool calls for this session.
+    children: children::Children,
+    /// Last slash commands emitted via `available_commands_update`.
+    commands: Vec<CommandInfo>,
+    /// Last skill names extracted from `available_commands_update`.
+    skills: Vec<String>,
     /// The message streaming now.
     open: Option<Open>,
     /// Messages streamed so far, for their ids.
@@ -183,6 +213,8 @@ persist!(Sess {
     deferred_questions,
     denied,
     tools,
+    children,
+    skills,
     open,
     messages,
     hal,
@@ -237,14 +269,15 @@ impl Sess {
         ]
     }
 
-    /// The turn is over, however it ended: what streamed is complete, and
-    /// whatever it still asked about is withdrawn.
-    fn end_turn(&mut self) -> Vec<Event> {
+    /// The turn is over, however it ended: what streamed is complete, active
+    /// subagent tasks close, and whatever it still asked about is withdrawn.
+    fn end_turn(&mut self, child_status: &str) -> Vec<Event> {
         self.prompting = false;
         self.tools.clear();
         self.deferred_questions.clear();
         self.denied.clear();
         let mut events = self.close();
+        events.extend(self.children.end_turn(child_status));
         for ours in std::mem::take(&mut self.approvals).into_keys() {
             events.push(Event::PermissionWithdrawn { request_id: ours });
         }
@@ -293,7 +326,21 @@ impl Sess {
         let Some(id) = str_field(update, "toolCallId") else {
             return Vec::new();
         };
+        if let Some((child_id, _)) = acp::split_child_tool_id(&id) {
+            let mut events = self.close();
+            let denied = self.denied.contains(&id);
+            events.extend(self.children.child_tool_call(
+                &id,
+                child_id,
+                update,
+                &self.servers(),
+                denied,
+                self.prompting,
+            ));
+            return events;
+        }
         let is_ask = str_field(update, "name").as_deref() == Some("ask_question");
+        let is_subagent = str_field(update, "name").as_deref() == Some("invoke_subagent");
         let deferred = if !self.tools.contains_key(&id)
             && (is_ask || self.deferred_questions.contains_key(&id))
         {
@@ -308,7 +355,8 @@ impl Sess {
         };
         let mut events = self.close();
         if !self.tools.contains_key(&id) {
-            let (name, input) = acp::tool(deferred.as_ref().unwrap_or(update), &self.servers());
+            let source = deferred.as_ref().unwrap_or(update);
+            let (name, input) = acp::tool(source, &self.servers());
             events.push(Event::Assistant {
                 message_id: id.clone(),
                 parent_tool_use_id: None,
@@ -316,15 +364,41 @@ impl Sess {
                 cache: None,
             });
             self.tools.insert(id.clone(), false);
+            if is_subagent {
+                events.extend(self.children.launched(&id, acp::subagent_description(source)));
+            }
         }
         if acp::finished(update) && self.tools.get(&id) == Some(&false) {
             self.tools.insert(id.clone(), true);
             let denied = self.denied.contains(&id);
-            if let Some(result) = acp::tool_result(update, denied) {
+            let is_subagent = is_subagent || self.children.is_subagent_call(&id);
+            if is_subagent {
+                self.children.bind_from_output(&id, update);
+            }
+            if let Some(mut result) = acp::tool_result(update, denied) {
+                if is_subagent {
+                    if !result.is_error && result.content.is_empty() {
+                        result.content = "Agent launched".into();
+                    }
+                    let summary = result.is_error.then(|| result.content.clone());
+                    events.extend(self.children.launch_finished(&id, result.is_error, summary));
+                }
                 events.push(Event::ToolResults { parent_tool_use_id: None, results: vec![result] });
             }
         }
         events
+    }
+
+    /// Build a `SessionInfo` event reflecting this session's current state.
+    fn session_info(&self) -> Option<Event> {
+        let session_id = self.session.clone()?;
+        Some(Event::SessionInfo {
+            session_id,
+            cwd: Some(self.cwd.clone()),
+            model: self.current_model.clone().or_else(|| self.model.clone()),
+            permission_mode: self.mode,
+            skills: self.skills.clone(),
+        })
     }
 
     /// Turn an ACP `elicitation/create` request into an `AskUserQuestion` card.
@@ -432,14 +506,69 @@ fn error_text(error: &Value) -> String {
     if message.contains("Authentication required") { LOG_IN.to_owned() } else { message }
 }
 
+struct ProjectProbe {
+    cwd: String,
+    lines: Lines,
+    commands: Option<Vec<CommandInfo>>,
+    timer: String,
+}
+
+struct ImportList {
+    lines: Lines,
+    said: Vec<String>,
+    offers: Vec<hal_import::Offer>,
+    next_id: u64,
+    list_id: u64,
+    pages: usize,
+    seen_cursors: BTreeSet<String>,
+    timer: String,
+}
+
+struct ImportLoad {
+    offer: hal_import::Offer,
+    lines: Lines,
+    said: Vec<String>,
+    replay: import::Replay,
+    timer: String,
+}
+
+/// Persisted across hot reloads so cached offers stay importable and any
+/// interrupted `import.list`/`import.load` promise is cleanly settled on `init`.
+#[derive(Clone, Debug, Default)]
+struct ImportRecovery {
+    offers: BTreeMap<String, hal_import::Offer>,
+    loading: Vec<String>,
+    list_in_flight: bool,
+}
+persist!(ImportRecovery { offers, loading, list_in_flight });
+
 #[derive(Default)]
 struct Antigravity {
     sessions: BTreeMap<String, Sess>,
     lines: BTreeMap<String, Lines>,
     /// The model probe's output so far, and anything it said that isn't JSON.
     probe: Option<(Lines, Vec<String>)>,
+    /// Per-project slash-command probes (`provider.probe-project`).
+    project_probes: BTreeMap<String, ProjectProbe>,
+    next_project_probe: u64,
+    /// Active `import.list` (`session/list`) process.
+    import_list: Option<ImportList>,
+    /// Cached offers from the last `import.list`, keyed by session id.
+    import_offers: BTreeMap<String, hal_import::Offer>,
+    /// Queued offer ids waiting for `import.load`.
+    import_load_queue: Vec<String>,
+    /// Active `import.load` (`session/load`) process.
+    import_load: Option<ImportLoad>,
     /// The models the probe found, for which effort levels each takes.
     models: Vec<agent::Model>,
+    /// The ACP server's version from `initialize`'s `agentInfo.version`.
+    version: Option<String>,
+    /// Selected ACP auth method id (persisted in `host::kv`).
+    auth_method: String,
+    /// Auth methods advertised by `initialize` (including terminal login).
+    auth_methods: Vec<acp::AuthMethod>,
+    /// True when the last probe failed due to missing authentication.
+    needs_login: bool,
     /// The user's subscription tier ("Google AI Pro"), from the probe.
     tier: Option<String>,
     /// The usage-allowance check running now: its output reader and buffered text.
@@ -468,11 +597,14 @@ fn emit(session: &str, events: &[Event]) {
     }
 }
 
-/// `agy acp`, with the thread's environment.
-fn command(env: &BTreeMap<String, String>) -> Vec<String> {
+/// `agy acp`, with the thread's environment and Halicarnassus's skills dir.
+fn command(config: &StartRequest) -> Vec<String> {
     let mut cmd = vec!["/usr/bin/env".to_owned()];
-    cmd.extend(env.iter().map(|(k, v)| format!("{k}={v}")));
+    cmd.extend(config.env.iter().map(|(k, v)| format!("{k}={v}")));
     cmd.extend(["agy".to_owned(), "acp".to_owned()]);
+    if let Some(dir) = config.hal.skills_dir.as_deref().filter(|d| !d.is_empty()) {
+        cmd.extend(["--add-dir".to_owned(), dir.to_owned()]);
+    }
     cmd
 }
 
@@ -521,7 +653,7 @@ impl Antigravity {
         if config.fork_session {
             return Err("Antigravity can't fork a conversation: start a new thread instead.".into());
         }
-        Spawn::new(command(&config.env)).cwd(&config.cwd).start(id)?;
+        Spawn::new(command(config)).cwd(&config.cwd).start(id)?;
         self.lines.remove(id);
         self.sessions.insert(
             id.to_owned(),
@@ -556,6 +688,9 @@ impl Antigravity {
             ("cwd".to_owned(), string(&config.cwd)),
             ("mcpServers".to_owned(), Value::Array(vec![acp::mcp_server(&config.hal.mcp)])),
         ]);
+        if let Some(dir) = config.hal.skills_dir.as_deref().filter(|d| !d.is_empty()) {
+            params.insert("additionalDirectories".into(), Value::Array(vec![string(dir)]));
+        }
         let method = match &config.resume {
             Some(session) => {
                 params.insert("sessionId".into(), string(session));
@@ -570,12 +705,13 @@ impl Antigravity {
                 "session/new"
             }
         };
+        let auth = acp::authenticate(&self.auth_method);
         if let Some(sess) = self.sessions.get_mut(id) {
             sess.open_steps = vec![
                 RpcStep {
                     purpose: "authenticate".into(),
                     method: "authenticate".into(),
-                    params: acp::authenticate(),
+                    params: auth,
                 },
                 RpcStep {
                     purpose: "session".into(),
@@ -916,7 +1052,7 @@ impl Antigravity {
                     events
                 }
                 "prompt" => {
-                    let mut events = sess.end_turn();
+                    let mut events = sess.end_turn("failed");
                     events.extend(failed_turn("send", error));
                     events.extend(self.flush(id));
                     events
@@ -936,7 +1072,13 @@ impl Antigravity {
             };
         }
         match purpose.as_str() {
-            "initialize" | "authenticate" => self.advance_open(id),
+            "initialize" => {
+                if let Some(version) = acp::agent_version(&result) {
+                    self.version = Some(version);
+                }
+                self.advance_open(id)
+            }
+            "authenticate" => self.advance_open(id),
             "session" => {
                 let session = str_field(&result, "sessionId").or_else(|| sess.resume.take());
                 sess.session = session.clone();
@@ -951,13 +1093,18 @@ impl Antigravity {
                 let need_mode = sess.mode.is_some_and(|m| {
                     acp::option_value(&result, "mode").as_deref() != Some(acp::mode_id(m))
                 });
+                let reported_model = if need_model {
+                    sess.model.clone()
+                } else {
+                    sess.current_model.clone().or_else(|| sess.model.clone())
+                };
                 let mut events: Vec<Event> = session
                     .map(|session_id| Event::SessionInfo {
                         session_id,
                         cwd: Some(sess.cwd.clone()),
-                        model: sess.model.clone(),
+                        model: reported_model,
                         permission_mode: sess.mode,
-                        skills: Vec::new(),
+                        skills: sess.skills.clone(),
                     })
                     .into_iter()
                     .collect();
@@ -966,20 +1113,37 @@ impl Antigravity {
                 events
             }
             "config" => {
-                if let Some(model) = acp::option_value(&result, "model") {
+                let mut changed = false;
+                if let Some(model) = acp::option_value(&result, "model")
+                    && sess.current_model.as_deref() != Some(model.as_str())
+                {
                     sess.current_model = Some(model);
+                    changed = true;
                 }
-                let mut events = self.pump_config(id);
+                let mut events = Vec::new();
+                let still_configuring = sess.configuring();
+                if (!still_configuring || changed)
+                    && let Some(info) = sess.session_info()
+                {
+                    events.push(info);
+                }
+                events.extend(self.pump_config(id));
                 events.extend(self.flush(id));
                 events
             }
             "prompt" => {
-                let mut events = sess.end_turn();
+                let turn_result = acp::turn_result(&result);
+                let child_status = match turn_result.subtype.as_str() {
+                    "success" => "completed",
+                    "error_during_execution" => "stopped",
+                    _ => "failed",
+                };
+                let mut events = sess.end_turn(child_status);
                 let model = sess.current_model.clone().unwrap_or_else(|| NAME.to_owned());
                 if let Some(usage) = acp::turn_usage(&result, &model) {
                     events.push(Event::TurnUsage { models: vec![usage] });
                 }
-                events.push(Event::Result(acp::turn_result(&result)));
+                events.push(Event::Result(turn_result));
                 // Messages that waited for the turn to end start the next.
                 events.extend(self.flush(id));
                 events
@@ -1033,6 +1197,11 @@ impl Antigravity {
         let mut events = params.get("toolCall").map(|c| sess.tool_call(c)).unwrap_or_default();
         match acp::permission_request(&ours, params, &sess.servers()) {
             Some(request) => {
+                if let Some(tool_id) = request.tool_use_id.as_deref()
+                    && acp::split_child_tool_id(tool_id).is_some()
+                {
+                    sess.children.mark_prompted(tool_id);
+                }
                 sess.approvals.insert(ours, (rpc_id, params.clone()));
                 events.push(Event::PermissionRequest(request));
             }
@@ -1041,8 +1210,10 @@ impl Antigravity {
         events
     }
 
-    /// A `session/update`: the turn streaming.
+    /// A `session/update`: the turn streaming, plus commands and live config sync.
     fn update(&mut self, id: &str, params: &Value) -> Vec<Event> {
+        let models = self.models.clone();
+        let version = self.version.clone();
         let Some(sess) = self.sessions.get_mut(id) else {
             return Vec::new();
         };
@@ -1062,6 +1233,63 @@ impl Antigravity {
             Some("usage_update") => {
                 sess.usage = acp::context_usage(update);
                 sess.usage.clone().map(Event::ContextUsage).into_iter().collect()
+            }
+            Some("available_commands_update") => {
+                let commands = acp::available_commands(update);
+                if commands.is_empty() || commands == sess.commands {
+                    return Vec::new();
+                }
+                let skills = acp::skill_names(&commands);
+                let skills_changed = skills != sess.skills;
+                sess.commands = commands.clone();
+                sess.skills = skills;
+                let mut events = vec![Event::Initialized { models, commands, version }];
+                if skills_changed && let Some(info) = sess.session_info() {
+                    events.push(info);
+                }
+                events
+            }
+            Some("current_mode_update") => {
+                if sess.configuring() {
+                    return Vec::new();
+                }
+                let Some(mode_id) = str_field(update, "currentModeId") else {
+                    return Vec::new();
+                };
+                let Some(next) = acp::merged_mode(sess.mode, &mode_id) else {
+                    return Vec::new();
+                };
+                if sess.mode == Some(next) {
+                    return Vec::new();
+                }
+                sess.mode = Some(next);
+                sess.session_info().into_iter().collect()
+            }
+            Some("config_option_update") => {
+                if sess.configuring() {
+                    return Vec::new();
+                }
+                let mut changed = false;
+                if let Some(model) = acp::option_value(update, "model")
+                    && sess.current_model.as_deref() != Some(model.as_str())
+                {
+                    sess.current_model = Some(model.clone());
+                    sess.model = Some(model);
+                    changed = true;
+                }
+                if let Some(effort) = acp::option_value(update, "thought_level")
+                    && sess.effort.as_deref() != Some(effort.as_str())
+                {
+                    sess.effort = Some(effort);
+                }
+                if let Some(mode_id) = acp::option_value(update, "mode")
+                    && let Some(next) = acp::merged_mode(sess.mode, &mode_id)
+                    && sess.mode != Some(next)
+                {
+                    sess.mode = Some(next);
+                    changed = true;
+                }
+                if changed { sess.session_info().into_iter().collect() } else { Vec::new() }
             }
             _ => Vec::new(),
         }
@@ -1121,7 +1349,10 @@ impl Antigravity {
             self.enabled = false;
             host::kv_set(ENABLED_KEY, None);
             self.stop_probe();
+            self.stop_project_probes();
+            self.stop_import(true);
             self.stop_quota();
+            self.needs_login = false;
             self.tier = None;
             self.quota = None;
             self.quota_error = None;
@@ -1166,6 +1397,7 @@ impl Antigravity {
     /// Look for Antigravity and its models (again).
     fn look(&mut self) {
         self.stop_probe();
+        self.needs_login = false;
         self.report(Status::Looking, Vec::new());
         self.probe();
     }
@@ -1194,11 +1426,14 @@ impl Antigravity {
     }
 
     fn probe_output(&mut self) {
+        let auth_method = self.auth_method.clone();
         let Some((lines, said)) = &mut self.probe else {
             return;
         };
         let mut next_writes = Vec::new();
         let mut done = None;
+        let mut init_methods = None;
+        let mut init_version = None;
         for line in lines.read() {
             let Some(message) = Value::parse(&line) else {
                 said.push(line);
@@ -1209,7 +1444,20 @@ impl Antigravity {
             }
             match message.get("id").and_then(Value::as_f64) {
                 Some(1.) => {
-                    next_writes.push(acp::request(2, "authenticate", acp::authenticate()));
+                    if let Some(result) = message.get("result") {
+                        let methods = acp::auth_methods(result);
+                        if !methods.is_empty() {
+                            init_methods = Some(methods);
+                        }
+                        if let Some(version) = acp::agent_version(result) {
+                            init_version = Some(version);
+                        }
+                    }
+                    next_writes.push(acp::request(
+                        2,
+                        "authenticate",
+                        acp::authenticate(&auth_method),
+                    ));
                 }
                 Some(2.) => {
                     let session =
@@ -1223,6 +1471,12 @@ impl Antigravity {
                 _ => {}
             }
         }
+        if let Some(methods) = init_methods {
+            self.auth_methods = methods;
+        }
+        if let Some(version) = init_version {
+            self.version = Some(version);
+        }
         for message in next_writes {
             if let Err(err) = Self::write(PROBE, &message) {
                 host::log(&format!("[antigravity] probe: {err}"));
@@ -1233,6 +1487,7 @@ impl Antigravity {
         };
         match (message.get("result"), message.get("error")) {
             (Some(result), _) => {
+                self.needs_login = false;
                 let models = acp::models(result);
                 self.tier = acp::tier(result);
                 self.report(Status::Ready(models.len()), models);
@@ -1243,7 +1498,9 @@ impl Antigravity {
                 }
             }
             (None, error) => {
-                let why = match error.map(error_text) {
+                let err_text = error.map(error_text);
+                self.needs_login = err_text.as_deref() == Some(LOG_IN);
+                let why = match err_text {
                     Some(e) if e == LOG_IN => e,
                     e => format!("{NAME} couldn't list its models: {}", e.unwrap_or_default()),
                 };
@@ -1266,6 +1523,538 @@ impl Antigravity {
             self.report(Status::Unavailable(why), Vec::new());
         }
         process::forget(PROBE);
+    }
+
+    // ---- Per-project slash commands & skills probe --------------------------------
+
+    fn stop_project_probes(&mut self) {
+        for id in std::mem::take(&mut self.project_probes).into_keys() {
+            process::kill(&id);
+            process::forget(&id);
+        }
+    }
+
+    fn start_project_probe(&mut self, cwd: String) -> Result<(), String> {
+        if !self.enabled || self.project_probes.values().any(|p| p.cwd == cwd) {
+            return Ok(());
+        }
+        let id = format!("{PROJECT_PROBE}{}", self.next_project_probe);
+        self.next_project_probe += 1;
+        Spawn::new(["/usr/bin/env", "agy", "acp"]).cwd(&cwd).start(&id)?;
+        let timer = timer_token(&id);
+        self.project_probes.insert(
+            id.clone(),
+            ProjectProbe {
+                cwd,
+                lines: Lines::from_offset(&id, 0),
+                commands: None,
+                timer: timer.clone(),
+            },
+        );
+        host::set_timer(PROJECT_PROBE_TIMEOUT_MS, &timer);
+        if let Err(err) = Self::write(&id, &acp::request(1, "initialize", acp::initialize())) {
+            host::log(&format!("[antigravity] project probe {id}: {err}"));
+            self.finish_project_probe(&id);
+        }
+        Ok(())
+    }
+
+    fn project_probe_output(&mut self, id: &str) {
+        let auth_method = self.auth_method.clone();
+        let Some(probe) = self.project_probes.get_mut(id) else {
+            return;
+        };
+        let cwd = probe.cwd.clone();
+        let mut next_writes = Vec::new();
+        let mut done = false;
+        for line in probe.lines.read() {
+            let Some(message) = Value::parse(&line) else {
+                continue;
+            };
+            if message.get("method").and_then(Value::as_str) == Some("session/update") {
+                if let Some(update) = message.get("params").and_then(|p| p.get("update"))
+                    && str_field(update, "sessionUpdate").as_deref()
+                        == Some("available_commands_update")
+                {
+                    let commands = acp::available_commands(update);
+                    if !commands.is_empty() {
+                        probe.commands = Some(commands);
+                        done = true;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if message.get("method").is_some() {
+                continue;
+            }
+            if message.get("error").is_some()
+                && message.get("id").and_then(Value::as_f64) == Some(3.)
+            {
+                done = true;
+                break;
+            }
+            match message.get("id").and_then(Value::as_f64) {
+                Some(1.) => {
+                    next_writes.push(acp::request(
+                        2,
+                        "authenticate",
+                        acp::authenticate(&auth_method),
+                    ));
+                }
+                Some(2.) => {
+                    let session =
+                        object([("cwd", string(&cwd)), ("mcpServers", Value::Array(Vec::new()))]);
+                    next_writes.push(acp::request(3, "session/new", session));
+                }
+                _ => {}
+            }
+        }
+        for message in next_writes {
+            if let Err(err) = Self::write(id, &message) {
+                host::log(&format!("[antigravity] project probe {id}: {err}"));
+                done = true;
+                break;
+            }
+        }
+        if done {
+            self.finish_project_probe(id);
+        }
+    }
+
+    fn finish_project_probe(&mut self, id: &str) {
+        let Some(probe) = self.project_probes.remove(id) else {
+            return;
+        };
+        process::kill(id);
+        if let Some(commands) = probe.commands {
+            let skills = acp::skill_names(&commands);
+            let slash: Vec<SlashCommand> = commands
+                .into_iter()
+                .map(|c| SlashCommand {
+                    name: c.name,
+                    description: c.description,
+                    argument_hint: c.argument_hint,
+                })
+                .collect();
+            if let Err(err) = host::agent_project_commands(&probe.cwd, &slash, &skills) {
+                host::log(&format!("[antigravity] project commands: {err}"));
+            }
+        }
+    }
+
+    // ---- Importing Antigravity CLI conversations (`session/list` + `session/load`) ---
+
+    fn offer_import(offers: &[hal_import::Offer], complete: bool) {
+        if let Err(err) = hal_import::offer(offers, complete) {
+            host::log(&format!("[antigravity] import offer: {err}"));
+        }
+    }
+
+    fn deliver_import(id: &str, result: Result<&hal_import::Conversation, String>) {
+        if let Err(err) = hal_import::deliver(id, result) {
+            host::log(&format!("[antigravity] import deliver {id}: {err}"));
+        }
+    }
+
+    fn save_import_state(&self) {
+        let mut loading = Vec::new();
+        if let Some(active) = &self.import_load {
+            loading.push(active.offer.id.clone());
+        }
+        loading.extend(self.import_load_queue.iter().cloned());
+        session::save(
+            IMPORT_STATE,
+            &ImportRecovery {
+                offers: self.import_offers.clone(),
+                loading,
+                list_in_flight: self.import_list.is_some(),
+            },
+        );
+    }
+
+    fn recover_import_state(&mut self) {
+        let saved: ImportRecovery = session::load(IMPORT_STATE).unwrap_or_default();
+        if self.enabled {
+            self.import_offers = saved.offers;
+        } else {
+            self.import_offers.clear();
+        }
+        let had_list_proc = process::is_running(IMPORT_LIST);
+        process::kill(IMPORT_LIST);
+        process::forget(IMPORT_LIST);
+        process::kill(IMPORT_LOAD);
+        process::forget(IMPORT_LOAD);
+        for id in saved.loading {
+            Self::deliver_import(
+                &id,
+                Err("Antigravity reloaded before the import finished. Try again.".into()),
+            );
+        }
+        if !self.enabled {
+            if saved.list_in_flight || had_list_proc {
+                Self::offer_import(&[], true);
+            }
+        } else if saved.list_in_flight || had_list_proc {
+            let cached: Vec<hal_import::Offer> = self.import_offers.values().cloned().collect();
+            Self::offer_import(&cached, true);
+        }
+        self.save_import_state();
+    }
+
+    fn stop_import(&mut self, clear_offers: bool) {
+        let was_listing = self.import_list.take().is_some();
+        process::kill(IMPORT_LIST);
+        process::forget(IMPORT_LIST);
+        if let Some(load) = self.import_load.take() {
+            Self::deliver_import(&load.offer.id, Err("Antigravity was turned off.".into()));
+        }
+        for id in std::mem::take(&mut self.import_load_queue) {
+            Self::deliver_import(&id, Err("Antigravity was turned off.".into()));
+        }
+        process::kill(IMPORT_LOAD);
+        process::forget(IMPORT_LOAD);
+        if clear_offers {
+            self.import_offers.clear();
+            Self::offer_import(&[], true);
+        } else if was_listing {
+            let cached: Vec<hal_import::Offer> = self.import_offers.values().cloned().collect();
+            Self::offer_import(&cached, true);
+        }
+        self.save_import_state();
+    }
+
+    fn start_import_list(&mut self) -> Result<(), String> {
+        if !self.enabled {
+            Self::offer_import(&[], true);
+            return Ok(());
+        }
+        self.import_list = None;
+        process::kill(IMPORT_LIST);
+        process::forget(IMPORT_LIST);
+        Spawn::new(["/usr/bin/env", "agy", "acp"]).cwd("/tmp").start(IMPORT_LIST)?;
+        let timer = timer_token(IMPORT_LIST);
+        self.import_list = Some(ImportList {
+            lines: Lines::from_offset(IMPORT_LIST, 0),
+            said: Vec::new(),
+            offers: Vec::new(),
+            next_id: 2,
+            list_id: 0,
+            pages: 0,
+            seen_cursors: BTreeSet::new(),
+            timer: timer.clone(),
+        });
+        host::set_timer(IMPORT_LIST_TIMEOUT_MS, &timer);
+        if let Err(err) =
+            Self::write(IMPORT_LIST, &acp::request(1, "initialize", acp::initialize()))
+        {
+            self.import_list = None;
+            process::kill(IMPORT_LIST);
+            self.save_import_state();
+            return Err(err);
+        }
+        self.save_import_state();
+        Ok(())
+    }
+
+    fn import_list_output(&mut self) {
+        let auth_method = self.auth_method.clone();
+        let Some(state) = &mut self.import_list else {
+            return;
+        };
+        let mut next_writes = Vec::new();
+        let mut finished = false;
+        for line in state.lines.read() {
+            let Some(message) = Value::parse(&line) else {
+                state.said.push(line);
+                continue;
+            };
+            if message.get("method").is_some() {
+                continue;
+            }
+            let Some(id) = message.get("id").and_then(Value::as_f64) else {
+                continue;
+            };
+            if let Some(err) = message.get("error") {
+                host::log(&format!("[antigravity] import list: {}", error_text(err)));
+                finished = true;
+                break;
+            }
+            if id == 1. {
+                next_writes.push(acp::request(2, "authenticate", acp::authenticate(&auth_method)));
+                state.next_id = 3;
+            } else if id == 2. {
+                let req_id = state.next_id;
+                state.next_id += 1;
+                state.list_id = req_id;
+                state.pages = 1;
+                next_writes.push(acp::request(req_id, "session/list", object([])));
+            } else if state.list_id != 0 && id == state.list_id as f64 {
+                if let Some(result) = message.get("result") {
+                    let (page, cursor) = import::list_page(result);
+                    state.offers.extend(page);
+                    if let Some(cursor) = cursor
+                        && state.pages < MAX_LIST_PAGES
+                        && state.seen_cursors.insert(cursor.clone())
+                    {
+                        let req_id = state.next_id;
+                        state.next_id += 1;
+                        state.list_id = req_id;
+                        state.pages += 1;
+                        next_writes.push(acp::request(
+                            req_id,
+                            "session/list",
+                            object([("cursor", string(&cursor))]),
+                        ));
+                    } else {
+                        finished = true;
+                        break;
+                    }
+                } else {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        for message in next_writes {
+            if let Err(err) = Self::write(IMPORT_LIST, &message) {
+                host::log(&format!("[antigravity] import list: {err}"));
+                finished = true;
+                break;
+            }
+        }
+        if finished {
+            self.finish_import_list(false);
+        }
+    }
+
+    fn finish_import_list(&mut self, timed_out: bool) {
+        if let Some(state) = self.import_list.take() {
+            if timed_out {
+                host::log("[antigravity] import list timed out");
+            }
+            self.import_offers = state.offers.iter().map(|o| (o.id.clone(), o.clone())).collect();
+            Self::offer_import(&state.offers, true);
+            process::kill(IMPORT_LIST);
+            self.save_import_state();
+        }
+    }
+
+    fn import_list_exited(&mut self) {
+        if let Some(state) = self.import_list.take() {
+            if let Some(last) = state.said.last() {
+                host::log(&format!("[antigravity] import list exited early: {last}"));
+            }
+            self.import_offers = state.offers.iter().map(|o| (o.id.clone(), o.clone())).collect();
+            Self::offer_import(&state.offers, true);
+            self.save_import_state();
+        }
+        process::forget(IMPORT_LIST);
+    }
+
+    fn queue_import_load(&mut self, id: String) -> Result<(), String> {
+        if !self.enabled {
+            return Err("Antigravity is off.".into());
+        }
+        if !self.import_offers.contains_key(&id) {
+            return Err(format!("No Antigravity session {id} was found."));
+        }
+        if self.import_load.as_ref().is_some_and(|l| l.offer.id == id)
+            || self.import_load_queue.contains(&id)
+        {
+            return Ok(());
+        }
+        self.import_load_queue.push(id);
+        self.pump_import_load();
+        Ok(())
+    }
+
+    fn pump_import_load(&mut self) {
+        while self.import_load.is_none() && !self.import_load_queue.is_empty() {
+            let id = self.import_load_queue.remove(0);
+            let Some(offer) = self.import_offers.get(&id).cloned() else {
+                Self::deliver_import(&id, Err("That Antigravity session wasn't found.".into()));
+                continue;
+            };
+            process::kill(IMPORT_LOAD);
+            process::forget(IMPORT_LOAD);
+            // Always spawn in `/tmp` so sessions from deleted worktrees can still
+            // replay via `session/load`; `app_state::import_thread` falls back cleanly.
+            if let Err(err) =
+                Spawn::new(["/usr/bin/env", "agy", "acp"]).cwd("/tmp").start(IMPORT_LOAD)
+            {
+                Self::deliver_import(&id, Err(format!("Couldn't start Antigravity: {err}")));
+                continue;
+            }
+            if let Err(err) =
+                Self::write(IMPORT_LOAD, &acp::request(1, "initialize", acp::initialize()))
+            {
+                process::kill(IMPORT_LOAD);
+                Self::deliver_import(&id, Err(err));
+                continue;
+            }
+            let timer = timer_token(IMPORT_LOAD);
+            host::set_timer(IMPORT_LOAD_TIMEOUT_MS, &timer);
+            self.import_load = Some(ImportLoad {
+                offer,
+                lines: Lines::from_offset(IMPORT_LOAD, 0),
+                said: Vec::new(),
+                replay: import::Replay::default(),
+                timer,
+            });
+        }
+        self.save_import_state();
+    }
+
+    fn import_load_output(&mut self) {
+        let auth_method = self.auth_method.clone();
+        let Some(state) = &mut self.import_load else {
+            return;
+        };
+        let mut next_writes = Vec::new();
+        let mut done: Option<Result<Value, String>> = None;
+        for line in state.lines.read() {
+            let Some(message) = Value::parse(&line) else {
+                state.said.push(line);
+                continue;
+            };
+            if message.get("method").and_then(Value::as_str) == Some("session/update") {
+                if let Some(update) = message.get("params").and_then(|p| p.get("update")) {
+                    state.replay.push(update);
+                }
+                continue;
+            }
+            if message.get("method").is_some() {
+                continue;
+            }
+            let Some(id) = message.get("id").and_then(Value::as_f64) else {
+                continue;
+            };
+            if let Some(err) = message.get("error") {
+                done = Some(Err(error_text(err)));
+                break;
+            }
+            match id {
+                1. => {
+                    next_writes.push(acp::request(
+                        2,
+                        "authenticate",
+                        acp::authenticate(&auth_method),
+                    ));
+                }
+                2. => {
+                    let params = object([
+                        ("sessionId", string(&state.offer.id)),
+                        ("cwd", string(&state.offer.cwd)),
+                        ("mcpServers", Value::Array(Vec::new())),
+                    ]);
+                    next_writes.push(acp::request(3, "session/load", params));
+                }
+                3. => {
+                    done = Some(
+                        message
+                            .get("result")
+                            .cloned()
+                            .ok_or_else(|| "Antigravity returned an empty load response.".into()),
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+        for message in next_writes {
+            if let Err(err) = Self::write(IMPORT_LOAD, &message) {
+                done = Some(Err(err));
+                break;
+            }
+        }
+        let Some(done) = done else {
+            return;
+        };
+        if let Some(state) = self.import_load.take() {
+            let delivered = done.and_then(|res| state.replay.finish(&state.offer, &res, ID));
+            Self::deliver_import(&state.offer.id, delivered.as_ref().map_err(Clone::clone));
+            process::kill(IMPORT_LOAD);
+        }
+        self.pump_import_load();
+    }
+
+    fn import_load_timed_out(&mut self) {
+        if let Some(state) = self.import_load.take() {
+            Self::deliver_import(
+                &state.offer.id,
+                Err("Timed out while loading the Antigravity session.".into()),
+            );
+            process::kill(IMPORT_LOAD);
+        }
+        self.pump_import_load();
+    }
+
+    fn import_load_exited(&mut self) {
+        if let Some(state) = self.import_load.take() {
+            let reason = state
+                .said
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "Antigravity exited before loading the session.".into());
+            Self::deliver_import(&state.offer.id, Err(reason));
+        }
+        process::forget(IMPORT_LOAD);
+        self.pump_import_load();
+    }
+
+    // ---- Auth method & terminal login ---------------------------------------------
+
+    fn set_auth_method(&mut self, method: &str) {
+        let method = if method.is_empty() { acp::DEFAULT_AUTH_METHOD } else { method };
+        if self.auth_method == method {
+            return;
+        }
+        self.auth_method = method.to_owned();
+        let store = (method != acp::DEFAULT_AUTH_METHOD).then_some(method);
+        host::kv_set(AUTH_METHOD_KEY, store);
+        if self.enabled {
+            self.look();
+        }
+    }
+
+    /// Auth methods shown in Settings (non-terminal), falling back to defaults.
+    fn selectable_auth_methods(&self) -> Vec<acp::AuthMethod> {
+        let methods: Vec<acp::AuthMethod> =
+            self.auth_methods.iter().filter(|m| !m.terminal).cloned().collect();
+        if methods.is_empty() { acp::default_auth_methods() } else { methods }
+    }
+
+    /// Command arguments for `agy acp <args>` terminal login, if advertised.
+    fn terminal_login_args(&self) -> Option<Vec<String>> {
+        if let Some(method) = self.auth_methods.iter().find(|m| m.terminal) {
+            let args = if method.args.is_empty() {
+                vec!["--login".to_owned()]
+            } else {
+                method.args.clone()
+            };
+            return Some(args);
+        }
+        // Before `initialize` answers, still offer `--login` if login is needed.
+        self.auth_methods.is_empty().then(|| vec!["--login".to_owned()])
+    }
+
+    fn open_terminal_login(&mut self) {
+        if host::refuse_hal_input("open an Antigravity login terminal") {
+            return;
+        }
+        let Some(login_args) = self.terminal_login_args() else {
+            return;
+        };
+        let mut args = vec![
+            "Antigravity login".to_owned(),
+            "/usr/bin/env".to_owned(),
+            "agy".to_owned(),
+            "acp".to_owned(),
+        ];
+        args.extend(login_args);
+        host::close_modal();
+        host::call_plugin(TERMINAL, "run", &args);
     }
 
     // ---- Usage allowance ----------------------------------------------------------
@@ -1328,6 +2117,7 @@ impl Plugin for Antigravity {
         manifest(ID, NAME)
             .description("Runs threads on Google's Antigravity")
             .capability("agent-provider")
+            .capability("importer")
             .capability("process")
             // Its section is a tab in Settings › Providers (see `init`).
             .settings(SETTINGS, NAME, models::provider_icon(ID))
@@ -1335,6 +2125,11 @@ impl Plugin for Antigravity {
                 "enabled",
                 "Use Antigravity",
                 "antigravity agy google gemini provider enable disable turn on off models",
+            )
+            .setting(
+                "auth",
+                "Authentication",
+                "antigravity auth login google enterprise api key vertex credentials account",
             )
             .setting(
                 "usage",
@@ -1363,7 +2158,12 @@ impl Plugin for Antigravity {
             3,
         )]);
         self.stop_quota();
+        self.stop_project_probes();
+        self.auth_method = host::kv_get(AUTH_METHOD_KEY)
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| acp::DEFAULT_AUTH_METHOD.to_owned());
         self.enabled = host::kv_get(ENABLED_KEY).is_some_and(|v| v == "on");
+        self.recover_import_state();
         if self.enabled {
             self.look();
         } else {
@@ -1372,7 +2172,19 @@ impl Plugin for Antigravity {
         }
         // What happened while no instance was running (a crash, a reload).
         for info in process::list() {
-            if info.id == PROBE || info.id == DETECT || info.id == QUOTA {
+            if info.id == PROBE
+                || info.id == DETECT
+                || info.id == QUOTA
+                || info.id == IMPORT_LIST
+                || info.id == IMPORT_LOAD
+            {
+                continue;
+            }
+            if let Some(n) = info.id.strip_prefix(PROJECT_PROBE).and_then(|n| n.parse::<u64>().ok())
+            {
+                self.next_project_probe = self.next_project_probe.max(n + 1);
+                process::kill(&info.id);
+                process::forget(&info.id);
                 continue;
             }
             if !self.sessions.contains_key(&info.id) {
@@ -1393,7 +2205,11 @@ impl Plugin for Antigravity {
             SETTINGS => {
                 if self.settings_view != Some(view.id) {
                     self.settings_view = Some(view.id);
-                    if self.enabled && matches!(self.status, Status::Ready(_)) && self.quota_stale()
+                    if self.enabled && self.needs_login && self.status != Status::Looking {
+                        self.look();
+                    } else if self.enabled
+                        && matches!(self.status, Status::Ready(_))
+                        && self.quota_stale()
                     {
                         self.fetch_quota();
                     }
@@ -1406,13 +2222,29 @@ impl Plugin for Antigravity {
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         match event {
+            UiEvent::Timer(token) => {
+                if let Some(probe_id) = self
+                    .project_probes
+                    .iter()
+                    .find(|(_, p)| p.timer == token)
+                    .map(|(id, _)| id.clone())
+                {
+                    self.finish_project_probe(&probe_id);
+                } else if self.import_list.as_ref().is_some_and(|l| l.timer == token) {
+                    self.finish_import_list(true);
+                } else if self.import_load.as_ref().is_some_and(|l| l.timer == token) {
+                    self.import_load_timed_out();
+                }
+            }
             // A refusal (the last provider on) shows in Settings.
             UiEvent::Command(c) if c == TOGGLE => drop(self.set_enabled(!self.enabled)),
             UiEvent::Action(a) => match a.as_str() {
                 "enabled:on" => drop(self.set_enabled(true)),
                 "enabled:off" => drop(self.set_enabled(false)),
                 "look-again" => self.look(),
+                "login" => self.open_terminal_login(),
                 "refresh-quota" if self.enabled => self.fetch_quota(),
+                _ if let Some(method) = a.strip_prefix("auth:") => self.set_auth_method(method),
                 _ => {}
             },
             _ => {}
@@ -1426,6 +2258,24 @@ impl Plugin for Antigravity {
             }
             HostEvent::ProcessOutput((id, _)) if id == PROBE => self.probe_output(),
             HostEvent::ProcessExited((id, _)) if id == PROBE => self.probe_exited(),
+            HostEvent::ProcessOutput((id, _)) if id.starts_with(PROJECT_PROBE) => {
+                self.project_probe_output(&id);
+            }
+            HostEvent::ProcessExited((id, _)) if id.starts_with(PROJECT_PROBE) => {
+                self.project_probe_output(&id);
+                self.finish_project_probe(&id);
+                process::forget(&id);
+            }
+            HostEvent::ProcessOutput((id, _)) if id == IMPORT_LIST => self.import_list_output(),
+            HostEvent::ProcessExited((id, _)) if id == IMPORT_LIST => {
+                self.import_list_output();
+                self.import_list_exited();
+            }
+            HostEvent::ProcessOutput((id, _)) if id == IMPORT_LOAD => self.import_load_output(),
+            HostEvent::ProcessExited((id, _)) if id == IMPORT_LOAD => {
+                self.import_load_output();
+                self.import_load_exited();
+            }
             HostEvent::ProcessOutput((id, _)) if id == QUOTA => self.quota_output(),
             HostEvent::ProcessExited((id, code)) if id == QUOTA => self.quota_exited(code),
             HostEvent::ProcessExited((id, code)) if id == DETECT => self.detected(code),
@@ -1446,6 +2296,21 @@ impl Plugin for Antigravity {
         args: Vec<String>,
         _caller: &Caller,
     ) -> Result<String, String> {
+        if method == hal_sdk::subagent::CANCEL {
+            return Ok(String::new());
+        }
+        if method == hal_sdk::subagent::DETAILS {
+            let request = hal_sdk::subagent::Request::parse(ID, &args)?;
+            request.publish(&hal_sdk::subagent::Details { can_stop: false, ..Default::default() });
+            return Ok(String::new());
+        }
+        if let Some(req) = hal_import::Request::parse(method, &args) {
+            match req? {
+                hal_import::Request::List => self.start_import_list()?,
+                hal_import::Request::Load { id } => self.queue_import_load(id)?,
+            }
+            return Ok(String::new());
+        }
         if method == "agent.utility" {
             let request = hal_sdk::utility::Request::parse(&args)?;
             if !self.enabled {
@@ -1487,6 +2352,10 @@ impl Plugin for Antigravity {
                 Some("off") => self.set_enabled(false)?,
                 _ => return Err("Say `on` or `off`.".into()),
             },
+            None if method == "provider.probe-project" => {
+                let cwd = args.first().ok_or("Missing cwd")?.clone();
+                self.start_project_probe(cwd)?;
+            }
             // `hal call antigravity refresh`: look for it and its models again.
             None if method == "refresh" => {
                 if !self.enabled {
@@ -1538,6 +2407,9 @@ impl Antigravity {
                 d.child(text(why).text_xs().text_color("warning"))
             })
             .when(self.enabled, |d| d.child(div().h(6.)).child(self.status_row()))
+            .when(self.enabled, |d| {
+                d.child(div().h(6.)).child(self.auth_section(hl == Some("auth")))
+            })
             .when(self.enabled && matches!(self.status, Status::Ready(_)), |d| {
                 d.child(div().h(6.)).child(self.quota_section(hl == Some("usage")))
             })
@@ -1550,7 +2422,7 @@ impl Antigravity {
             })
     }
 
-    /// What the probe found, with a button to look again.
+    /// What the probe found, with Log in (when unauthenticated) and Look again.
     fn status_row(&self) -> El {
         let ready = |n: usize| {
             let models = if n == 1 { "1 model".to_owned() } else { format!("{n} models") };
@@ -1565,15 +2437,45 @@ impl Antigravity {
             Status::Ready(n) => ("check", "success", ready(*n)),
             Status::Unavailable(why) => ("alert", "danger", why.clone()),
         };
+        let show_login = self.needs_login && self.terminal_login_args().is_some();
         div()
             .flex_row()
             .items_center()
             .gap(8.)
             .child(icon(glyph).size(14.).text_color(color))
             .child(text(said).flex_1().min_w_0().text_sm())
+            .when(show_login && self.status != Status::Looking, |d| {
+                d.child(primary_button("Log in").on_click("login"))
+            })
             .when(self.status != Status::Looking, |d| {
                 d.child(button("Look again").on_click("look-again"))
             })
+    }
+
+    /// Authentication method picker (`oauth-personal`, `oauth-business`,
+    /// `gemini-api-key`, `agent-platform`).
+    fn auth_section(&self, highlighted: bool) -> El {
+        let methods = self.selectable_auth_methods();
+        let rows = methods.into_iter().map(|m| {
+            let selected = self.auth_method == m.id;
+            choice(selected, action("auth", &m.id)).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_col()
+                    .gap(2.)
+                    .child(text(m.name).text_sm().text_color("text"))
+                    .when(!m.description.is_empty(), |d| {
+                        d.child(text(m.description).text_xs().text_color("text-muted"))
+                    }),
+            )
+        });
+        div()
+            .flex_col()
+            .gap(6.)
+            .child(settings_heading("Authentication", highlighted))
+            .child(note("Choose how Antigravity authenticates new sessions."))
+            .children(rows)
     }
 
     /// Each model group's weekly and 5-hour allowance, with a Refresh button.
@@ -1799,7 +2701,7 @@ mod tests {
         s.denied.push("c1".into());
         s.approvals.insert("a1".into(), (Value::String("1".into()), Value::Null));
         s.elicitations.insert("e2".into(), (Value::String("2".into()), Value::Null));
-        let events = s.end_turn();
+        let events = s.end_turn("completed");
         assert!(matches!(events[0], Event::BlockStop { .. }));
         assert!(matches!(events[1], Event::Assistant { .. }));
         assert_eq!(events[2], Event::PermissionWithdrawn { request_id: "a1".into() });
@@ -1969,7 +2871,7 @@ mod tests {
         s.open_steps.push(RpcStep {
             purpose: "authenticate".into(),
             method: "authenticate".into(),
-            params: acp::authenticate(),
+            params: acp::authenticate(acp::DEFAULT_AUTH_METHOD),
         });
         s.queue_config("mode", "auto".into());
         s.queued.push(vec![parse(r#"{"type":"text","text":"hi"}"#)]);
@@ -1977,6 +2879,8 @@ mod tests {
         s.elicitations
             .insert("e2".into(), (Value::String("2".into()), parse(r#"{"mode":"form"}"#)));
         s.deferred_questions.insert("call_q".into(), parse(r#"{"name":"ask_question"}"#));
+        s.children.launched("call_sub", "Helper".into());
+        s.skills = vec!["ui-plugins".into()];
         s.chunk("p", false, "x".into());
         let back = <Sess as json::Persist>::from_json(&json::Persist::to_json(&s)).unwrap();
         assert_eq!(back.open_steps, s.open_steps);
@@ -1985,15 +2889,19 @@ mod tests {
         assert_eq!(back.approvals, s.approvals);
         assert_eq!(back.elicitations, s.elicitations);
         assert_eq!(back.deferred_questions, s.deferred_questions);
+        assert_eq!(back.children, s.children);
+        assert_eq!(back.skills, s.skills);
         assert_eq!(back.open, s.open);
 
-        // Older persisted state without `open_steps`, `config_queue`, or elicitations still loads.
-        let legacy = parse(r#"{"cwd":"/repo","mode":"auto"}"#);
+        // Older persisted state without `open_steps`, `config_queue`, elicitations, or children still loads.
+        let legacy = parse(r#"{"cwd":"/repo","mode":"Auto"}"#);
         let restored = <Sess as json::Persist>::from_json(&legacy).unwrap();
+        assert_eq!(restored.mode, Some(PermissionMode::Auto));
         assert!(restored.open_steps.is_empty());
         assert!(restored.config_queue.is_empty());
         assert!(restored.elicitations.is_empty());
         assert!(restored.deferred_questions.is_empty());
+        assert!(restored.skills.is_empty());
     }
 
     #[test]
@@ -2003,5 +2911,151 @@ mod tests {
             LOG_IN
         );
         assert_eq!(error_text(&parse(r#"{"message":"boom"}"#)), "boom");
+    }
+
+    #[test]
+    fn command_passes_skills_dir_as_add_dir() {
+        let mut config = StartRequest::default();
+        assert_eq!(command(&config), ["/usr/bin/env", "agy", "acp"]);
+        config.hal.skills_dir = Some("/data/agent-skills".into());
+        assert_eq!(
+            command(&config),
+            ["/usr/bin/env", "agy", "acp", "--add-dir", "/data/agent-skills"]
+        );
+    }
+
+    #[test]
+    fn available_commands_mode_and_config_updates_sync_session() {
+        let mut plugin = Antigravity { version: Some("1.5.18".into()), ..Antigravity::default() };
+        let mut s = sess();
+        s.session = Some("acp-1".into());
+        s.cwd = "/repo".into();
+        s.mode = Some(PermissionMode::Auto);
+        s.current_model = Some("gemini-4-neon".into());
+        plugin.sessions.insert("s1".into(), s);
+
+        let cmds = parse(
+            r#"{"update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"plan","description":"Plan"},{"name":"ui-plugins","description":"Change Halicarnassus"}]}}"#,
+        );
+        let events = plugin.update("s1", &cmds);
+        assert!(matches!(
+            &events[0],
+            Event::Initialized { commands, version, .. }
+                if commands.len() == 2 && version.as_deref() == Some("1.5.18")
+        ));
+        assert!(matches!(
+            &events[1],
+            Event::SessionInfo { skills, .. } if skills == &["ui-plugins".to_owned()]
+        ));
+        // Duplicate command update is ignored.
+        assert!(plugin.update("s1", &cmds).is_empty());
+
+        // Mode change from Antigravity updates session mode and emits SessionInfo.
+        let plan_mode =
+            parse(r#"{"update":{"sessionUpdate":"current_mode_update","currentModeId":"plan"}}"#);
+        let events = plugin.update("s1", &plan_mode);
+        assert!(matches!(
+            &events[..],
+            [Event::SessionInfo { permission_mode: Some(PermissionMode::Plan), .. }]
+        ));
+
+        // FullAccess isn't downgraded when Antigravity echoes "auto".
+        plugin.sessions.get_mut("s1").unwrap().mode = Some(PermissionMode::FullAccess);
+        let auto_mode =
+            parse(r#"{"update":{"sessionUpdate":"current_mode_update","currentModeId":"auto"}}"#);
+        assert!(plugin.update("s1", &auto_mode).is_empty());
+        assert_eq!(plugin.sessions["s1"].mode, Some(PermissionMode::FullAccess));
+
+        // Config option update syncs model, effort, and mode (only when not configuring).
+        let cfg = parse(
+            r#"{"update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","currentValue":"gemini-4-carbon"},{"id":"thought_level","currentValue":"low"},{"id":"mode","currentValue":"accept-edits"}]}}"#,
+        );
+        plugin.sessions.get_mut("s1").unwrap().queue_config("mode", "auto".into());
+        assert!(plugin.update("s1", &cfg).is_empty());
+        plugin.sessions.get_mut("s1").unwrap().config_queue.clear();
+        let events = plugin.update("s1", &cfg);
+        assert!(matches!(
+            &events[..],
+            [Event::SessionInfo {
+                model: Some(m),
+                permission_mode: Some(PermissionMode::AcceptEdits),
+                ..
+            }] if m == "gemini-4-carbon"
+        ));
+        assert_eq!(plugin.sessions["s1"].effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn subagent_tool_call_and_child_updates_wire_into_parent_card() {
+        let mut s = sess();
+        s.prompting = true;
+        let launch = parse(
+            r#"{"sessionUpdate":"tool_call","toolCallId":"call_sub","name":"invoke_subagent","status":"in_progress","kind":"other","rawInput":{"Role":"Inspector","TypeName":"research","Prompt":"Check Cargo.toml"}}"#,
+        );
+        let events = s.tool_call(&launch);
+        assert!(matches!(
+            &events[0],
+            Event::Assistant { blocks, .. }
+                if matches!(&blocks[0], ContentBlock::ToolUse { id, name, .. } if id == "call_sub" && name == "Agent")
+        ));
+        assert!(matches!(
+            &events[1],
+            Event::Task(agent::TaskEvent::Started { id, kind, background: true, .. })
+                if id == "call_sub" && kind == "local_agent"
+        ));
+
+        let launch_done = parse(
+            r#"{"sessionUpdate":"tool_call_update","toolCallId":"call_sub","name":"invoke_subagent","status":"completed","kind":"other"}"#,
+        );
+        let done_events = s.tool_call(&launch_done);
+        assert!(matches!(
+            &done_events[..],
+            [Event::ToolResults { parent_tool_use_id: None, results }]
+                if results[0].content == "Agent launched"
+        ));
+
+        let child = parse(
+            r#"{"sessionUpdate":"tool_call","toolCallId":"child-uuid:call_r","name":"read_file","status":"in_progress","kind":"read","locations":[{"path":"/repo/Cargo.toml"}]}"#,
+        );
+        let child_events = s.tool_call(&child);
+        assert!(matches!(
+            &child_events[0],
+            Event::Assistant { parent_tool_use_id: Some(parent), .. } if parent == "call_sub"
+        ));
+        assert!(matches!(
+            &child_events[1],
+            Event::Task(agent::TaskEvent::Progress { id, tool_uses: Some(1), .. })
+                if id == "call_sub"
+        ));
+
+        let end = s.end_turn("completed");
+        assert!(matches!(
+            &end[..],
+            [Event::Task(agent::TaskEvent::Ended { id, status, .. })]
+                if id == "call_sub" && status == "completed"
+        ));
+    }
+
+    #[test]
+    fn config_response_emits_updated_session_info_for_resolved_model() {
+        let mut plugin = Antigravity::default();
+        let mut s = sess();
+        s.session = Some("acp-1".into());
+        s.cwd = "/repo".into();
+        s.mode = Some(PermissionMode::Auto);
+        s.current_model = Some("gemini-4-neon".into());
+        s.pending.insert("5".into(), "config".into());
+        plugin.sessions.insert("s1".into(), s);
+
+        let reply = parse(
+            r#"{"jsonrpc":"2.0","id":5,"result":{"configOptions":[{"id":"model","currentValue":"gemini-4-carbon"}]}}"#,
+        );
+        let events = plugin.response("s1", &Value::Number(5.), &reply);
+        assert!(matches!(
+            &events[..],
+            [Event::SessionInfo { session_id, model: Some(m), .. }]
+                if session_id == "acp-1" && m == "gemini-4-carbon"
+        ));
+        assert_eq!(plugin.sessions["s1"].current_model.as_deref(), Some("gemini-4-carbon"));
     }
 }

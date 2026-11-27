@@ -73,6 +73,7 @@ pub fn tool_summary(name: &str, input: &Value, cwd: &Path) -> String {
     let summary = match name {
         "Bash" => s("command").map(|c| c.lines().next().unwrap_or("").to_owned()),
         "Read" | "Write" | "Edit" | "MultiEdit" => path("file_path"),
+        "LS" => path("path"),
         "NotebookEdit" => path("notebook_path"),
         "Glob" | "Grep" => s("pattern").map(|p| match path("path") {
             Some(dir) => format!("{p}  in {dir}"),
@@ -134,6 +135,7 @@ mod tests {
         let cwd = Path::new("/repo");
         assert_eq!(tool_summary("Bash", &json!({"command": "ls -la\necho"}), cwd), "ls -la");
         assert_eq!(tool_summary("Read", &json!({"file_path": "/repo/src/a.rs"}), cwd), "src/a.rs");
+        assert_eq!(tool_summary("LS", &json!({"path": "/repo/src"}), cwd), "src");
         assert_eq!(
             tool_summary("Grep", &json!({"pattern": "foo", "path": "/repo/src"}), cwd),
             "foo  in src"
