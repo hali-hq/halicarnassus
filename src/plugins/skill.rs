@@ -248,7 +248,7 @@ sending, through the tool and the CLI alike; `hal(call tasks done)` covers one p
   latency analytics per turn, query the shared `turn_usage` view (group by
   `date(activity_at,'unixepoch','localtime')` and `provider`, reporting `sum(tokens_measured)`
   and `sum(usd_measured)` out of `count(*)` eligible turns alongside `token_coverage` and
-  `usd_coverage`). Use the chart primitives to display the returned rows.
+  `usd_coverage`, where `estimated` marks API-equivalent catalog/snapshot USD). Use the chart primitives to display the returned rows.
 - `hal status` lists every plugin: id, state, source folder, unpublished changes, errors,
   pending updates. `hal status <id>` shows one in full.
 - `hal panels` lists layouts, panels, and which kinds of reference plugins show.

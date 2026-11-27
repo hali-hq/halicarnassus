@@ -15,8 +15,8 @@
 //! share is the sum of its own requests; the subagents' is the rest.
 
 pub use hal_sdk::usage::{
-    Coverage, ModelInput as ModelIn, ReconciledSplit as Split, Tokens, TurnMetaInput, TurnStatus,
-    add_opt,
+    Coverage, ModelInput as ModelIn, ModelPriceEntry, ModelRate, ReconciledSplit as Split, Tokens,
+    TurnMetaInput, TurnStatus, add_opt,
 };
 
 /// Gaps between events longer than this (ms) are squeezed on the axis.
@@ -77,6 +77,7 @@ pub struct Input {
     pub turns: Vec<TurnIn>,
     pub turn_meta: Vec<TurnMetaInput>,
     pub users: Vec<UserIn>,
+    pub prices: Vec<ModelPriceEntry>,
 }
 
 // ---- What comes out ---------------------------------------------------------------
@@ -90,23 +91,45 @@ pub struct Request {
     pub tokens: Tokens,
     /// Its price per input token (see the module docs); none without a cost.
     pub p: Option<f64>,
+    /// Explicit per-million-token catalog/snapshot rate, when used.
+    pub rate: Option<ModelRate>,
     /// The first main request after the cache expired.
     pub after_expiry: bool,
 }
 
 impl Request {
     pub fn cost(&self) -> Option<f64> {
-        self.p.map(|p| p * self.tokens.weight())
+        if let Some(rate) = self.rate {
+            Some(rate.cost(&self.tokens))
+        } else {
+            self.p.map(|p| p * self.tokens.weight())
+        }
     }
 
     pub fn saved(&self) -> Option<f64> {
-        self.p.map(|p| p * self.tokens.saved_weight())
+        if let Some(rate) = self.rate {
+            Some(rate.saved(&self.tokens))
+        } else {
+            self.p.map(|p| p * self.tokens.saved_weight())
+        }
     }
 
     /// What writing the cache cost, for a request that rewrote it.
     pub fn write_cost(&self) -> Option<f64> {
-        let p = self.p?;
-        Some(p * (1.25 * self.tokens.w5m as f64 + 2. * self.tokens.w1h as f64))
+        if let Some(rate) = self.rate {
+            Some(rate.write_cost(&self.tokens))
+        } else {
+            let p = self.p?;
+            Some(p * (1.25 * self.tokens.w5m as f64 + 2. * self.tokens.w1h as f64))
+        }
+    }
+
+    pub fn parts_cost(&self) -> Option<[f64; 4]> {
+        if let Some(rate) = self.rate {
+            Some(rate.parts_cost(&self.tokens))
+        } else {
+            self.p.map(|p| self.tokens.parts_cost(p))
+        }
     }
 
     pub fn is_main(&self) -> bool {
@@ -136,11 +159,19 @@ pub struct Turn {
     pub token_coverage: Coverage,
     /// USD coverage classification from the shared reconciler.
     pub usd_coverage: Coverage,
+    /// Exact `(read, written, input, output)` USD breakdown for main bar when estimated.
+    pub main_parts_cost: Option<[f64; 4]>,
+    /// Whether any part of this turn's USD came from catalog/snapshot estimates.
+    pub estimated_usd: bool,
 }
 
 impl Turn {
     pub fn cost(&self) -> Option<f64> {
         add_opt(self.main.cost, self.sub.cost)
+    }
+
+    pub fn is_estimated_usd(&self) -> bool {
+        self.estimated_usd
     }
 
     pub fn main_requests(&self) -> impl Iterator<Item = (usize, &Request)> {
@@ -240,6 +271,11 @@ impl Usage {
     pub fn none_recorded(&self) -> bool {
         !self.turns.iter().any(|t| t.recorded)
     }
+
+    /// Whether any turn with a USD cost uses catalog/snapshot estimates.
+    pub fn has_estimated_usd(&self) -> bool {
+        self.turns.iter().any(|t| t.cost().is_some() && t.is_estimated_usd())
+    }
 }
 
 // ---- Working it out ---------------------------------------------------------------
@@ -295,6 +331,7 @@ fn to_reconcile_input(input: &Input) -> hal_sdk::usage::ReconcileInput {
         turn_meta: input.turn_meta.clone(),
         users,
         tool_calls: Vec::new(),
+        prices: input.prices.clone(),
     }
 }
 
@@ -333,6 +370,7 @@ pub fn build(input: &Input) -> Usage {
                 subagent: r.subagent,
                 tokens: r.tokens,
                 p: r.p,
+                rate: r.rate,
                 after_expiry: false,
             })
             .collect();
@@ -349,6 +387,8 @@ pub fn build(input: &Input) -> Usage {
             reported: rt.reported_cost,
             token_coverage: rt.token_coverage,
             usd_coverage: rt.usd_coverage,
+            main_parts_cost: rt.main_parts_cost,
+            estimated_usd: rt.estimated_usd,
         });
     }
 
@@ -637,7 +677,7 @@ pub fn bars(usage: &Usage, expanded: &dyn Fn(usize) -> bool) -> Vec<Bar> {
     out
 }
 
-/// What a bar stands for: (tokens, price per token if known), main agent only.
+/// What a bar stands for: (tokens, cost, saved), main agent only.
 pub fn bar_tokens(usage: &Usage, id: BarId) -> Option<(Tokens, Option<f64>, Option<f64>)> {
     let turn = usage.turns.get(id.turn)?;
     match id.request {
@@ -646,6 +686,15 @@ pub fn bar_tokens(usage: &Usage, id: BarId) -> Option<(Tokens, Option<f64>, Opti
             Some((r.tokens, r.cost(), r.saved()))
         }
         None => Some((turn.main.tokens, turn.main.cost, turn.main.saved)),
+    }
+}
+
+/// Exact `(read, written, input, output)` USD breakdown for a bar priced by [`ModelRate`].
+pub fn bar_parts_cost(usage: &Usage, id: BarId) -> Option<[f64; 4]> {
+    let turn = usage.turns.get(id.turn)?;
+    match id.request {
+        Some(ri) => turn.requests.get(ri)?.parts_cost(),
+        None => turn.main_parts_cost,
     }
 }
 
@@ -1236,6 +1285,7 @@ mod tests {
                 UserIn { item: 1, at_ms: 900, text: "first".into(), compact: None },
                 UserIn { item: 5, at_ms: 4_900, text: "/status".into(), compact: None },
             ],
+            prices: Vec::new(),
         };
         let usage = build(&input);
         assert_eq!(usage.turns.len(), 2);
@@ -1248,5 +1298,58 @@ mod tests {
         assert_eq!(usage.turns[1].token_coverage, Coverage::ReportedZero);
         assert_eq!(usage.turns[1].usd_coverage, Coverage::ReportedZero);
         assert!(close(usage.cost().unwrap(), 0.75));
+        assert!(!usage.has_estimated_usd());
+    }
+
+    #[test]
+    fn estimated_codex_turns_populate_cost_savings_and_exact_bar_parts() {
+        let rate = ModelRate {
+            input_per_m: 1.75,
+            output_per_m: 14.0,
+            cache_read_per_m: Some(0.175),
+            cache_write_5m_per_m: Some(1.75),
+            cache_write_1h_per_m: None,
+        };
+        let input = Input {
+            thread_id: "codex-1".into(),
+            default_provider: "hal.codex".into(),
+            requests: vec![RequestIn {
+                turn_id: Some("tx1".into()),
+                item: None,
+                at_ms: 10_000,
+                model: "gpt-5.3-codex".into(),
+                subagent: None,
+                tokens: tokens(1_000_000, 2_000_000, 0, 0, 500_000),
+            }],
+            turns: vec![TurnIn {
+                turn_id: Some("tx1".into()),
+                item: 2,
+                at_ms: Some(12_000),
+                cost: None,
+                output_tokens: None,
+                is_error: false,
+                subtype: "success".into(),
+                has_summary: false,
+                models: Vec::new(),
+            }],
+            prices: vec![ModelPriceEntry {
+                turn_id: None,
+                model: "gpt-5.3-codex".into(),
+                effective_from: None,
+                rate,
+            }],
+            ..Default::default()
+        };
+        let usage = build(&input);
+        assert!(usage.has_estimated_usd());
+        assert_eq!(usage.turns[0].usd_coverage, Coverage::Estimated);
+        // 1M*1.75 + 2M*0.175 + 0.5M*14.0 = 1.75 + 0.35 + 7.0 = 9.10 USD
+        assert!(close(usage.cost().unwrap(), 9.10));
+        // Saved: 2M*(1.75 - 0.175) = 3.15 USD
+        assert!(close(usage.saved().unwrap(), 3.15));
+        let parts = bar_parts_cost(&usage, BarId { turn: 0, request: None }).unwrap();
+        assert!(close(parts[0], 0.35));
+        assert!(close(parts[2], 1.75));
+        assert!(close(parts[3], 7.00));
     }
 }

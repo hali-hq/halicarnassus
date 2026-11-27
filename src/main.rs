@@ -23,6 +23,7 @@ mod instance;
 mod live;
 mod locations;
 mod plugins;
+mod pricing;
 mod processes;
 mod project;
 mod project_icon;
@@ -106,6 +107,7 @@ fn main() {
             show_alert("Could not open the app profile", &message);
             std::process::exit(1);
         });
+    pricing::init(&dir);
     let index = match store::database::initialize(&store::data_dir()) {
         Ok(index) => index,
         Err(error) => {
@@ -204,6 +206,7 @@ fn main() {
         }
         frames::start(window.into(), cx);
         dev::install(window, cx);
+        pricing::start(cx);
         updater::start(cx);
     });
 }

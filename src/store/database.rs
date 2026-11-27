@@ -432,17 +432,71 @@ pub(super) fn reconcile_input(
         .to_owned();
     let forked_from_item = metadata.get("forked_from_item").and_then(Value::as_u64);
     let (users, tool_calls, turn_ends) = parse_items(items, forked_from_item);
+    let requests = parse_requests(metadata);
+    let summaries = parse_summaries(metadata);
+    let turn_meta = parse_turn_meta(metadata);
+    let prices = parse_and_resolve_prices(metadata, &default_provider, &requests, &summaries);
     crate::turn_usage::ReconcileInput {
         thread_id: thread_id.to_owned(),
         default_provider,
         thread_running: false,
-        requests: parse_requests(metadata),
-        summaries: parse_summaries(metadata),
+        requests,
+        summaries,
         turn_ends,
-        turn_meta: parse_turn_meta(metadata),
+        turn_meta,
         users,
         tool_calls,
+        prices,
     }
+}
+
+fn parse_and_resolve_prices(
+    metadata: &Value,
+    default_provider: &str,
+    requests: &[crate::turn_usage::RequestInput],
+    summaries: &[crate::turn_usage::TurnSummaryInput],
+) -> Vec<crate::turn_usage::ModelPriceEntry> {
+    let mut prices = Vec::new();
+    if let Some(turns) = metadata.get("turns").and_then(Value::as_array) {
+        for turn in turns {
+            let Some(turn_id) = turn.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(map) = turn.get("model_prices").and_then(Value::as_object) else {
+                continue;
+            };
+            for (model, val) in map {
+                let Some(input_per_m) = val.get("in").and_then(Value::as_f64) else {
+                    continue;
+                };
+                let Some(output_per_m) = val.get("out").and_then(Value::as_f64) else {
+                    continue;
+                };
+                let rate = crate::turn_usage::ModelRate {
+                    input_per_m,
+                    output_per_m,
+                    cache_read_per_m: val.get("read").and_then(Value::as_f64),
+                    cache_write_5m_per_m: val.get("w5m").and_then(Value::as_f64),
+                    cache_write_1h_per_m: val.get("w1h").and_then(Value::as_f64),
+                };
+                if rate.is_valid() {
+                    prices.push(crate::turn_usage::ModelPriceEntry {
+                        turn_id: Some(turn_id.to_owned()),
+                        model: model.clone(),
+                        effective_from: None,
+                        rate,
+                    });
+                }
+            }
+        }
+    }
+    let models = requests
+        .iter()
+        .map(|r| r.model.as_str())
+        .chain(summaries.iter().flat_map(|s| s.models.iter().map(|m| m.model.as_str())));
+    prices.extend(crate::pricing::catalog_entries_for(default_provider, models));
+    prices
 }
 
 fn parse_tokens(v: &Value) -> crate::turn_usage::Tokens {
@@ -600,6 +654,64 @@ fn parse_items(
         }
     }
     (users, tool_calls, turn_ends)
+}
+
+/// Re-reconcile threads with `missing_price` or `estimated` turns whenever the
+/// active pricing catalog fingerprint advances. Runs off the UI thread.
+pub fn backfill_pricing() -> Result<usize> {
+    let db = database()?;
+    let fp = crate::pricing::fingerprint();
+    block_on(backfill_pricing_in(db, &fp))
+}
+
+pub(super) async fn backfill_pricing_in(db: &Database, fingerprint: &str) -> Result<usize> {
+    let mut c = writer(db).await?;
+    let stored: Option<String> = {
+        let mut rows =
+            c.query("SELECT value FROM settings WHERE key='pricing_fingerprint'", ()).await?;
+        let next = rows.next().await?;
+        match next {
+            Some(row) => Some(row.get::<String>(0)?),
+            None => None,
+        }
+    };
+    if stored.as_deref() == Some(fingerprint) {
+        return Ok(0);
+    }
+    let tx = c.transaction().await?;
+    let mut ids = Vec::new();
+    let mut rows = tx
+        .query(
+            "SELECT DISTINCT thread_id FROM turns \
+             WHERE usd_coverage IN ('missing_price', 'estimated', 'incomplete') \
+                OR (tokens_measured = 1 AND cost_usd IS NULL)",
+            (),
+        )
+        .await?;
+    loop {
+        let next = rows.next().await?;
+        let Some(row) = next else { break };
+        ids.push(row.get::<String>(0)?);
+    }
+    drop(rows);
+    for id in &ids {
+        let doc = read_document(&tx, id).await?;
+        if let Some(mut doc) = doc {
+            let items = match doc["items"].take() {
+                Value::Array(items) => items,
+                _ => Vec::new(),
+            };
+            sync_turns(&tx, id, &doc, &items).await?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO settings(key,value) VALUES ('pricing_fingerprint',?1) \
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [fingerprint],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(ids.len())
 }
 
 pub(super) async fn commit(
@@ -813,6 +925,80 @@ mod tests {
             drop(c);
             drop(db);
             fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    #[test]
+    fn backfill_pricing_updates_missing_price_turns_and_skips_when_fingerprint_matches() {
+        block_on(async {
+            let db = Builder::new_local(":memory:").build().await.unwrap();
+            let c = db.connect().unwrap();
+            c.execute_batch(
+                "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE threads(id TEXT PRIMARY KEY, metadata TEXT NOT NULL);
+                 CREATE TABLE items(thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                   position INTEGER NOT NULL, item_id INTEGER NOT NULL, payload TEXT NOT NULL,
+                   PRIMARY KEY(thread_id,position), UNIQUE(thread_id,item_id));",
+            )
+            .await
+            .unwrap();
+            c.execute_batch(TURNS_SCHEMA).await.unwrap();
+            c.execute(
+                "INSERT INTO settings VALUES ('index', ?)",
+                [json!({"projects":[{"path":"/p","threads":["tc"]}],"archived":[]}).to_string()],
+            )
+            .await
+            .unwrap();
+            // Seed a Codex turn using a model in the bundled catalog (gpt-5.3-codex),
+            // initially stored with missing_price in `turns` (as before pricing existed).
+            let doc = json!({
+                "id": "tc", "cwd": "/p", "provider": "hal.codex", "mode": "Auto",
+                "total_cost": 0.0, "created_at": 1_780_000_000u64, "updated_at": 1_780_000_010u64,
+                "tokens": {
+                    "requests": [{"at_ms": 1_780_000_005_000u64, "model": "gpt-5.3-codex", "in": 1_000_000, "out": 500_000, "read": 1_000_000}],
+                    "turns": []
+                },
+                "items": []
+            });
+            c.execute("INSERT INTO threads VALUES ('tc', ?)", [doc.to_string()]).await.unwrap();
+            let end = json!({"id": 2, "at": 1_780_000_010u64, "kind": {"TurnEnd": {"result": {"is_error": false, "subtype": "success"}, "turn_cost": null}}});
+            c.execute("INSERT INTO items VALUES ('tc', 0, 2, ?)", [end.to_string()]).await.unwrap();
+            c.execute(
+                "INSERT INTO turns(thread_id, turn_index, turn_id, provider, status, token_coverage, tokens_measured, usd_coverage, usd_measured, request_count, main_request_count, sub_request_count, tool_call_count) \
+                 VALUES ('tc', 0, 'legacy:tc:item:2', 'hal.codex', 'completed', 'derived', 1, 'missing_price', 0, 1, 1, 0, 0)",
+                (),
+            )
+            .await
+            .unwrap();
+            drop(c);
+
+            // First backfill re-reconciles `tc` using bundled pricing.json.
+            let updated = backfill_pricing_in(&db, "fp-1").await.unwrap();
+            assert_eq!(updated, 1);
+
+            let c = db.connect().unwrap();
+            let row = c
+                .query(
+                    "SELECT usd_coverage, usd_measured, cost_usd, saved_usd FROM turns WHERE thread_id='tc'",
+                    (),
+                )
+                .await
+                .unwrap()
+                .next()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.get::<String>(0).unwrap(), "estimated");
+            assert_eq!(row.get::<i64>(1).unwrap(), 1);
+            // 1M*1.75 + 1M*0.175 + 0.5M*14.0 = 8.925 USD; saved = 1M*(1.75 - 0.175) = 1.575 USD
+            assert!((row.get::<f64>(2).unwrap() - 8.925).abs() < 1e-9);
+            assert!((row.get::<f64>(3).unwrap() - 1.575).abs() < 1e-9);
+            drop(c);
+
+            // Second call with the same fingerprint is a no-op.
+            let second = backfill_pricing_in(&db, "fp-1").await.unwrap();
+            drop(db);
+            assert_eq!(second, 0);
         });
     }
 }

@@ -235,8 +235,8 @@ hal: drive the running Halicarnassus app.
                                     cache_written_1h_tokens, total_tokens, main_*_tokens, sub_*_tokens, cost_usd,
                                     main_cost_usd, sub_cost_usd, saved_usd, request_count, main_request_count,
                                     sub_request_count, tool_call_count).
-                                    Coverage values: provider_reported, reported_zero, derived, incomplete,
-                                    missing_price, unreported, unknown_historical.
+                                    Coverage values: provider_reported, reported_zero, derived, estimated,
+                                    incomplete, missing_price, unreported, unknown_historical.
                                     Times are Unix seconds (activity_at, created_at, updated_at) or ms (*_at_ms).
                                     items: thread_id, position, item_id, payload (JSON).
                                     Up to 10,000 rows or 4 MiB. Aggregate or LIMIT larger results.

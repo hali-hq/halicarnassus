@@ -178,6 +178,8 @@ pub enum Coverage {
     ReportedZero,
     /// Derived from request-level fallback (tokens) or cumulative session deltas (USD).
     Derived,
+    /// API-equivalent USD estimated from the model pricing catalog or a turn-end rate snapshot.
+    Estimated,
     /// Turn is still running, interrupted, or abandoned before completion.
     Incomplete,
     /// Tokens were measured, but USD pricing was missing for at least one model.
@@ -196,6 +198,7 @@ impl Coverage {
             Self::ProviderReported => "provider_reported",
             Self::ReportedZero => "reported_zero",
             Self::Derived => "derived",
+            Self::Estimated => "estimated",
             Self::Incomplete => "incomplete",
             Self::MissingPrice => "missing_price",
             Self::Unreported => "unreported",
@@ -206,8 +209,96 @@ impl Coverage {
     /// Whether this turn counts as measured in coverage ratios
     /// (`measured turns / eligible turns`).
     pub fn is_measured(self) -> bool {
-        matches!(self, Self::ProviderReported | Self::ReportedZero | Self::Derived)
+        matches!(
+            self,
+            Self::ProviderReported | Self::ReportedZero | Self::Derived | Self::Estimated
+        )
     }
+}
+
+/// Per-million-token USD pricing for a model.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ModelRate {
+    /// Standard uncached input USD per million tokens.
+    pub input_per_m: f64,
+    /// Output USD per million tokens.
+    pub output_per_m: f64,
+    /// Prompt-cache read USD per million tokens (`None` falls back to `input_per_m`).
+    pub cache_read_per_m: Option<f64>,
+    /// 5-minute prompt-cache write USD per million tokens (`None` falls back to `input_per_m`).
+    pub cache_write_5m_per_m: Option<f64>,
+    /// 1-hour prompt-cache write USD per million tokens (`None` falls back to 5m write or `input_per_m`).
+    pub cache_write_1h_per_m: Option<f64>,
+}
+
+impl ModelRate {
+    /// Whether every present rate is finite and non-negative.
+    pub fn is_valid(&self) -> bool {
+        let ok = |v: f64| v.is_finite() && v >= 0.0;
+        ok(self.input_per_m)
+            && ok(self.output_per_m)
+            && self.cache_read_per_m.is_none_or(ok)
+            && self.cache_write_5m_per_m.is_none_or(ok)
+            && self.cache_write_1h_per_m.is_none_or(ok)
+    }
+
+    fn read_rate(&self) -> f64 {
+        self.cache_read_per_m.unwrap_or(self.input_per_m)
+    }
+
+    fn write_5m_rate(&self) -> f64 {
+        self.cache_write_5m_per_m.unwrap_or(self.input_per_m)
+    }
+
+    fn write_1h_rate(&self) -> f64 {
+        self.cache_write_1h_per_m.unwrap_or_else(|| self.write_5m_rate())
+    }
+
+    /// Exact USD cost of `tokens` at this rate.
+    pub fn cost(&self, tokens: &Tokens) -> f64 {
+        let [read, written, input, output] = self.parts_cost(tokens);
+        read + written + input + output
+    }
+
+    /// Exact USD saved by prompt caching versus sending the full prompt uncached.
+    pub fn saved(&self, tokens: &Tokens) -> f64 {
+        let read_saving = (self.input_per_m - self.read_rate()) * tokens.read as f64;
+        let w5m_extra = (self.write_5m_rate() - self.input_per_m) * tokens.w5m as f64;
+        let w1h_extra = (self.write_1h_rate() - self.input_per_m) * tokens.w1h as f64;
+        (read_saving - w5m_extra - w1h_extra) / 1_000_000.0
+    }
+
+    /// Cost breakdown in USD: `(read, written, input, output)`.
+    pub fn parts_cost(&self, tokens: &Tokens) -> [f64; 4] {
+        [
+            self.read_rate() * tokens.read as f64 / 1_000_000.0,
+            (self.write_5m_rate() * tokens.w5m as f64 + self.write_1h_rate() * tokens.w1h as f64)
+                / 1_000_000.0,
+            self.input_per_m * tokens.input as f64 / 1_000_000.0,
+            self.output_per_m * tokens.output as f64 / 1_000_000.0,
+        ]
+    }
+
+    /// Cost of writing cache tokens on a rewrite turn.
+    pub fn write_cost(&self, tokens: &Tokens) -> f64 {
+        (self.write_5m_rate() * tokens.w5m as f64 + self.write_1h_rate() * tokens.w1h as f64)
+            / 1_000_000.0
+    }
+}
+
+/// A model pricing entry supplied to [`reconcile`]: either snapshotted on a
+/// specific turn (`turn_id: Some(..)`) or resolved from the pricing catalog
+/// (`turn_id: None`, optionally scoped by `effective_from`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelPriceEntry {
+    /// When `Some`, applies only to that turn ID (snapshotted rate).
+    pub turn_id: Option<String>,
+    /// Concrete model name (matched case-insensitively).
+    pub model: String,
+    /// Optional effective-from Unix seconds (UTC midnight); `None` means undated.
+    pub effective_from: Option<u64>,
+    /// Per-million-token USD rate.
+    pub rate: ModelRate,
 }
 
 /// One recorded API request.
@@ -342,9 +433,13 @@ pub struct ReconcileInput {
     pub users: Vec<UserInput>,
     /// Transcript `Tool` items.
     pub tool_calls: Vec<ToolCallInput>,
+    /// Optional model pricing entries (turn-snapshotted rates and/or catalog rates)
+    /// used to estimate API-equivalent USD when a provider does not report USD.
+    pub prices: Vec<ModelPriceEntry>,
 }
 
-/// Reconciled per-request usage with derived input-token price `p`.
+/// Reconciled per-request usage with derived input-token price `p` or an
+/// explicit per-token [`ModelRate`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReconciledRequest {
     /// First transcript item of the reply, if any.
@@ -357,25 +452,48 @@ pub struct ReconciledRequest {
     pub subagent: Option<String>,
     /// Token counts for this request.
     pub tokens: Tokens,
-    /// Implied USD price per input token, when known.
+    /// Implied USD price per input token (from provider-reported totals), when known.
     pub p: Option<f64>,
+    /// Explicit per-million-token pricing rate (from catalog or snapshot), when used.
+    pub rate: Option<ModelRate>,
 }
 
 impl ReconciledRequest {
-    /// Estimated USD cost of this request from `p` and weighted tokens.
+    /// Estimated USD cost of this request from `rate` (when present) or `p`.
     pub fn cost(&self) -> Option<f64> {
-        self.p.map(|p| p * self.tokens.weight())
+        if let Some(rate) = self.rate {
+            Some(rate.cost(&self.tokens))
+        } else {
+            self.p.map(|p| p * self.tokens.weight())
+        }
     }
 
     /// Estimated USD saved by the prompt cache for this request.
     pub fn saved(&self) -> Option<f64> {
-        self.p.map(|p| p * self.tokens.saved_weight())
+        if let Some(rate) = self.rate {
+            Some(rate.saved(&self.tokens))
+        } else {
+            self.p.map(|p| p * self.tokens.saved_weight())
+        }
     }
 
     /// Estimated USD spent writing the cache on this request.
     pub fn write_cost(&self) -> Option<f64> {
-        let p = self.p?;
-        Some(p * (1.25 * self.tokens.w5m as f64 + 2. * self.tokens.w1h as f64))
+        if let Some(rate) = self.rate {
+            Some(rate.write_cost(&self.tokens))
+        } else {
+            let p = self.p?;
+            Some(p * (1.25 * self.tokens.w5m as f64 + 2. * self.tokens.w1h as f64))
+        }
+    }
+
+    /// Cost breakdown in USD: `(read, written, input, output)`.
+    pub fn parts_cost(&self) -> Option<[f64; 4]> {
+        if let Some(rate) = self.rate {
+            Some(rate.parts_cost(&self.tokens))
+        } else {
+            self.p.map(|p| self.tokens.parts_cost(p))
+        }
     }
 
     /// Whether this request was made by the main agent (not a subagent).
@@ -466,6 +584,11 @@ pub struct ReconciledTurn {
     pub tool_call_count: u64,
     /// Whether any token usage (requests, turn summary, or reported zero) was recorded.
     pub recorded: bool,
+    /// Exact `(read, written, input, output)` USD breakdown for the main-agent bar
+    /// when priced via explicit [`ModelRate`] entries.
+    pub main_parts_cost: Option<[f64; 4]>,
+    /// Whether any part of this turn's USD cost came from catalog/snapshot estimates.
+    pub estimated_usd: bool,
 }
 
 impl ReconciledTurn {
@@ -484,6 +607,11 @@ impl ReconciledTurn {
     /// Combined main + subagent cache savings in USD, if known.
     pub fn saved(&self) -> Option<f64> {
         add_opt(self.main.saved, self.sub.saved)
+    }
+
+    /// Whether this turn's USD cost was estimated from a pricing catalog/snapshot.
+    pub fn is_estimated_usd(&self) -> bool {
+        self.estimated_usd
     }
 
     /// Count of main-agent requests in this turn.
@@ -517,6 +645,11 @@ impl ReconciledThread {
     /// Combined thread cache savings in USD, if known.
     pub fn saved(&self) -> Option<f64> {
         add_opt(self.main.saved, self.sub.saved)
+    }
+
+    /// Whether any turn with a USD cost in this thread uses catalog/snapshot estimates.
+    pub fn has_estimated_usd(&self) -> bool {
+        self.turns.iter().any(|t| t.cost().is_some() && t.is_estimated_usd())
     }
 }
 
@@ -576,13 +709,7 @@ pub fn reconcile(input: &ReconcileInput) -> ReconciledThread {
     let mut seen_ids: HashSet<String> = HashSet::with_capacity(slots.len());
     for (turn_index, mut slot) in slots.into_iter().enumerate() {
         slot.requests.sort_by_key(|r| r.at_ms);
-        let mut turn = reconcile_slot(
-            turn_index,
-            &slot,
-            &input.thread_id,
-            default_provider,
-            input.thread_running,
-        );
+        let mut turn = reconcile_slot(turn_index, &slot, input, default_provider);
         turn.turn_id = unique_turn_id(turn.turn_id, turn_index, &mut seen_ids);
         thread.main.add(&turn.main);
         thread.sub.add(&turn.sub);
@@ -893,10 +1020,79 @@ fn resolve_status(slot: &TurnSlot<'_>, end_item: Option<u64>, thread_running: bo
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PricingMode {
+    None,
+    AllNative,
+    Estimated,
+    MissingPrice,
+}
+
+struct PricingOutcome {
+    mode: PricingMode,
+    used_estimate: bool,
+    native_model_cost: Option<f64>,
+    total_cost: Option<f64>,
+    main_parts_cost: Option<[f64; 4]>,
+}
+
+fn lookup_price(
+    prices: &[ModelPriceEntry],
+    turn_id: &str,
+    model: &str,
+    activity_at: Option<u64>,
+) -> Option<ModelRate> {
+    if model.is_empty() || prices.is_empty() {
+        return None;
+    }
+    if let Some(entry) = prices.iter().find(|e| {
+        e.turn_id.as_deref() == Some(turn_id)
+            && e.model.eq_ignore_ascii_case(model)
+            && e.rate.is_valid()
+    }) {
+        return Some(entry.rate);
+    }
+    let mut best_le: Option<(u64, ModelRate)> = None;
+    let mut undated: Option<ModelRate> = None;
+    let mut earliest: Option<(u64, ModelRate)> = None;
+    let mut latest: Option<(u64, ModelRate)> = None;
+    for e in prices {
+        if e.turn_id.is_some() || !e.model.eq_ignore_ascii_case(model) || !e.rate.is_valid() {
+            continue;
+        }
+        match e.effective_from {
+            None => {
+                if undated.is_none() {
+                    undated = Some(e.rate);
+                }
+            }
+            Some(from) => {
+                if earliest.is_none_or(|(cur, _)| from < cur) {
+                    earliest = Some((from, e.rate));
+                }
+                if latest.is_none_or(|(cur, _)| from >= cur) {
+                    latest = Some((from, e.rate));
+                }
+                if let Some(ts) = activity_at
+                    && from <= ts
+                    && best_le.is_none_or(|(cur, _)| from >= cur)
+                {
+                    best_le = Some((from, e.rate));
+                }
+            }
+        }
+    }
+    if activity_at.is_some() {
+        best_le.map(|(_, r)| r).or(undated).or_else(|| earliest.map(|(_, r)| r))
+    } else {
+        latest.map(|(_, r)| r).or(undated)
+    }
+}
+
 fn classify_coverage(
     slot: &TurnSlot<'_>,
     status: TurnStatus,
-    model_cost: Option<f64>,
+    pricing: &PricingOutcome,
     requests: &[ReconciledRequest],
     total_tokens: Tokens,
 ) -> (Coverage, Coverage, bool) {
@@ -931,23 +1127,25 @@ fn classify_coverage(
         (Coverage::UnknownHistorical, false)
     };
 
-    let any_unpriced_model =
-        models.iter().any(|m| sanitize_cost(m.cost).is_none() && !m.tokens.is_empty());
-    let all_models_priced =
-        !models.is_empty() && models.iter().all(|m| sanitize_cost(m.cost).is_some());
-
     let usd_coverage = if is_incomplete {
         Coverage::Incomplete
-    } else if all_models_priced {
-        if model_cost.unwrap_or(0.0) == 0.0 {
+    } else if pricing.mode == PricingMode::AllNative {
+        if pricing.native_model_cost.unwrap_or(0.0) == 0.0 {
             Coverage::ReportedZero
         } else {
             Coverage::ProviderReported
         }
-    } else if any_unpriced_model {
-        if model_cost.is_some() {
-            Coverage::MissingPrice
-        } else if let Some(c) = end_cost {
+    } else if pricing.mode == PricingMode::Estimated {
+        if total_tokens.is_empty() && pricing.total_cost.unwrap_or(0.0) == 0.0 {
+            Coverage::ReportedZero
+        } else {
+            Coverage::Estimated
+        }
+    } else if pricing.mode == PricingMode::MissingPrice {
+        if pricing.native_model_cost.is_none()
+            && !pricing.used_estimate
+            && let Some(c) = end_cost
+        {
             if c == 0.0 { Coverage::ReportedZero } else { Coverage::Derived }
         } else {
             Coverage::MissingPrice
@@ -965,16 +1163,14 @@ fn classify_coverage(
     (token_coverage, usd_coverage, has_observed_tokens)
 }
 
-fn compute_timestamps(
-    slot: &TurnSlot<'_>,
-    requests: &[ReconciledRequest],
-) -> (Option<u64>, Option<u64>, Option<u64>) {
+fn compute_timestamps(slot: &TurnSlot<'_>) -> (Option<u64>, Option<u64>, Option<u64>) {
     let submitted_at_ms = slot.meta.and_then(|m| m.submitted_at_ms);
     let dispatched_at_ms = slot.meta.and_then(|m| m.dispatched_at_ms);
     let first_response_at_ms = slot.meta.and_then(|m| m.first_response_at_ms);
-    let first_req_ms = requests.first().map(|r| r.at_ms);
-    let last_req_ms = requests.iter().map(|r| r.at_ms).max();
-    let last_main_req_ms = requests.iter().filter(|r| r.is_main()).map(|r| r.at_ms).max();
+    let first_req_ms = slot.requests.first().map(|r| r.at_ms);
+    let last_req_ms = slot.requests.iter().map(|r| r.at_ms).max();
+    let last_main_req_ms =
+        slot.requests.iter().filter(|r| r.subagent.is_none()).map(|r| r.at_ms).max();
     let user_ms = slot.user.and_then(|u| u.at_ms);
 
     // Clamp a completed turn's end only against main requests (preserving
@@ -1009,29 +1205,103 @@ fn compute_timestamps(
     (start_ms, ended_at_ms, activity_at)
 }
 
+fn add_parts(acc: &mut Option<[f64; 4]>, next: [f64; 4]) {
+    match acc {
+        Some(cur) => {
+            for (c, n) in cur.iter_mut().zip(next) {
+                *c += n;
+            }
+        }
+        None => *acc = Some(next),
+    }
+}
+
+fn resolve_summary_pricing(
+    models: &[ModelInput],
+    end_cost: Option<f64>,
+    turn_id: &str,
+    activity_at: Option<u64>,
+    prices: &[ModelPriceEntry],
+) -> (PricingOutcome, Vec<Option<ModelRate>>) {
+    let native_model_cost =
+        models.iter().filter_map(|m| sanitize_cost(m.cost)).reduce(|a, b| a + b);
+    let all_models_native =
+        !models.is_empty() && models.iter().all(|m| sanitize_cost(m.cost).is_some());
+    let has_native_model_cost = native_model_cost.is_some();
+    let prefer_end_cost = !has_native_model_cost && end_cost.is_some();
+
+    let mut rates = Vec::with_capacity(models.len());
+    let mut used_estimate = false;
+    let mut any_unpriced = false;
+    let mut total_cost = native_model_cost;
+
+    for m in models {
+        if sanitize_cost(m.cost).is_some() || m.tokens.is_empty() {
+            rates.push(None);
+        } else if !prefer_end_cost
+            && let Some(rate) = lookup_price(prices, turn_id, &m.model, activity_at)
+        {
+            used_estimate = true;
+            total_cost = add_opt(total_cost, Some(rate.cost(&m.tokens)));
+            rates.push(Some(rate));
+        } else {
+            any_unpriced = true;
+            rates.push(None);
+        }
+    }
+    if prefer_end_cost {
+        total_cost = end_cost;
+    }
+    let mode = if all_models_native {
+        PricingMode::AllNative
+    } else if any_unpriced {
+        PricingMode::MissingPrice
+    } else if used_estimate {
+        PricingMode::Estimated
+    } else {
+        PricingMode::None
+    };
+
+    let outcome = PricingOutcome {
+        mode,
+        used_estimate,
+        native_model_cost,
+        total_cost,
+        main_parts_cost: None,
+    };
+    (outcome, rates)
+}
+
 fn build_requests_and_split(
     slot: &TurnSlot<'_>,
-    models: &[ModelInput],
-    model_cost: Option<f64>,
-    cost: Option<f64>,
-) -> (Vec<ReconciledRequest>, ReconciledSplit, ReconciledSplit) {
+    turn_id: &str,
+    activity_at: Option<u64>,
+    prices: &[ModelPriceEntry],
+) -> (Vec<ReconciledRequest>, ReconciledSplit, ReconciledSplit, PricingOutcome) {
+    let models: &[ModelInput] = slot.summary.map(|s| s.models.as_slice()).unwrap_or(&[]);
+    let end_cost = sanitize_cost(slot.end.and_then(|e| e.cost));
+    let (mut pricing, model_rates) =
+        resolve_summary_pricing(models, end_cost, turn_id, activity_at, prices);
+    let prefer_end_cost = models.is_empty() && end_cost.is_some();
+
     let req_weight: f64 = slot.requests.iter().map(|r| r.tokens.weight()).sum();
     let priced_weight: f64 =
         models.iter().filter(|m| sanitize_cost(m.cost).is_some()).map(|m| m.tokens.weight()).sum();
     let total_model_weight: f64 = models.iter().map(|m| m.tokens.weight()).sum();
-    let avg_p = cost.and_then(|c| {
-        let w = if models.is_empty() {
-            req_weight
-        } else if model_cost.is_some() {
-            priced_weight
-        } else {
-            total_model_weight
-        };
-        (w > 0.).then(|| c / w)
-    });
-    let price = |model: &str| -> Option<f64> {
+    let avg_p = if !models.is_empty() && pricing.native_model_cost.is_some() {
+        pricing.native_model_cost.and_then(|c| (priced_weight > 0.).then(|| c / priced_weight))
+    } else if !pricing.used_estimate {
+        pricing.total_cost.and_then(|c| {
+            let w = if models.is_empty() { req_weight } else { total_model_weight };
+            (w > 0.).then(|| c / w)
+        })
+    } else {
+        None
+    };
+
+    let native_price = |model: &str| -> Option<f64> {
         match models.iter().find(|m| m.model == model) {
-            Some(m) if model_cost.is_some() => {
+            Some(m) if pricing.native_model_cost.is_some() => {
                 let w = m.tokens.weight();
                 sanitize_cost(m.cost).filter(|_| w > 0.).map(|c| c / w)
             }
@@ -1039,59 +1309,79 @@ fn build_requests_and_split(
         }
     };
 
-    let requests: Vec<ReconciledRequest> = slot
-        .requests
-        .iter()
-        .map(|r| ReconciledRequest {
+    let mut requests = Vec::with_capacity(slot.requests.len());
+    for r in &slot.requests {
+        let model_has_native =
+            models.iter().any(|m| m.model == r.model && sanitize_cost(m.cost).is_some());
+        let rate = if !model_has_native && !prefer_end_cost {
+            lookup_price(prices, turn_id, &r.model, activity_at)
+        } else {
+            None
+        };
+        if models.is_empty() && !prefer_end_cost && !r.tokens.is_empty() {
+            if rate.is_some() {
+                pricing.used_estimate = true;
+                if pricing.mode == PricingMode::None {
+                    pricing.mode = PricingMode::Estimated;
+                }
+            } else {
+                pricing.mode = PricingMode::MissingPrice;
+            }
+        }
+        let p = if rate.is_some() { None } else { native_price(&r.model) };
+        requests.push(ReconciledRequest {
             item: r.item,
             at_ms: r.at_ms,
             model: r.model.clone(),
             subagent: r.subagent.clone(),
             tokens: r.tokens,
-            p: price(&r.model),
-        })
-        .collect();
+            p,
+            rate,
+        });
+    }
 
-    let (main, sub) = split(&requests, models, cost, &price);
+    let (main, sub, main_parts) =
+        split(&requests, models, &model_rates, pricing.total_cost, &native_price);
     let sub = ReconciledSplit {
         cost: sub.cost.filter(|c| *c > 1e-9 || !sub.tokens.is_empty()),
         saved: sub.saved.filter(|_| !sub.tokens.is_empty()),
         ..sub
     };
-    (requests, main, sub)
+    if models.is_empty() {
+        pricing.total_cost = add_opt(main.cost, sub.cost);
+    }
+    pricing.main_parts_cost = main_parts;
+    (requests, main, sub, pricing)
 }
 
 fn reconcile_slot(
     turn_index: usize,
     slot: &TurnSlot<'_>,
-    thread_id: &str,
+    input: &ReconcileInput,
     default_provider: &str,
-    thread_running: bool,
 ) -> ReconciledTurn {
     let end_item = slot.end_item();
     let user_item = slot.user.map(|u| u.item).or_else(|| slot.meta.and_then(|m| m.user_item));
     let turn_id = slot.turn_id.clone().unwrap_or_else(|| match end_item {
-        Some(item) => format!("legacy:{thread_id}:item:{item}"),
+        Some(item) => format!("legacy:{}:item:{item}", input.thread_id),
         None => match user_item {
-            Some(u) => format!("legacy:{thread_id}:open:user:{u}"),
-            None => format!("legacy:{thread_id}:open:{turn_index}"),
+            Some(u) => format!("legacy:{}:open:user:{u}", input.thread_id),
+            None => format!("legacy:{}:open:{turn_index}", input.thread_id),
         },
     });
-    let status = resolve_status(slot, end_item, thread_running);
+    let status = resolve_status(slot, end_item, input.thread_running);
+    let (start_ms, ended_at_ms, activity_at) = compute_timestamps(slot);
 
-    let models: &[ModelInput] = slot.summary.map(|s| s.models.as_slice()).unwrap_or(&[]);
-    let model_cost = models.iter().filter_map(|m| sanitize_cost(m.cost)).reduce(|a, b| a + b);
-    let end_cost = sanitize_cost(slot.end.and_then(|e| e.cost));
-    let cost = model_cost.or(end_cost);
-
-    let (requests, main, sub) = build_requests_and_split(slot, models, model_cost, cost);
+    let (requests, main, sub, pricing) =
+        build_requests_and_split(slot, &turn_id, activity_at, &input.prices);
     let mut total_tokens = main.tokens;
     total_tokens.add(&sub.tokens);
 
     let (token_coverage, usd_coverage, has_observed_tokens) =
-        classify_coverage(slot, status, model_cost, &requests, total_tokens);
-    let (start_ms, ended_at_ms, activity_at) = compute_timestamps(slot, &requests);
+        classify_coverage(slot, status, &pricing, &requests, total_tokens);
 
+    let models: &[ModelInput] = slot.summary.map(|s| s.models.as_slice()).unwrap_or(&[]);
+    let end_cost = sanitize_cost(slot.end.and_then(|e| e.cost));
     let mut model_names: Vec<String> =
         models.iter().map(|m| m.model.clone()).filter(|m| !m.is_empty()).collect();
     if model_names.is_empty() {
@@ -1148,33 +1438,52 @@ fn reconcile_slot(
         reported_cost: end_cost,
         tool_call_count: slot.tool_call_count,
         recorded,
+        main_parts_cost: pricing.main_parts_cost,
+        estimated_usd: pricing.used_estimate,
     }
 }
 
 fn split(
     requests: &[ReconciledRequest],
     models: &[ModelInput],
+    model_rates: &[Option<ModelRate>],
     cost: Option<f64>,
     price: &dyn Fn(&str) -> Option<f64>,
-) -> (ReconciledSplit, ReconciledSplit) {
+) -> (ReconciledSplit, ReconciledSplit, Option<[f64; 4]>) {
     let model_tokens = models.iter().fold(Tokens::default(), |mut t, m| {
         t.add(&m.tokens);
         t
     });
     let mut main = ReconciledSplit::default();
     let mut sub_reqs = ReconciledSplit::default();
+    let mut req_main_parts: Option<[f64; 4]> = None;
+    let mut all_main_reqs_have_rate = false;
     for r in requests {
         let target = if r.is_main() { &mut main } else { &mut sub_reqs };
         target.tokens.add(&r.tokens);
         target.cost = add_opt(target.cost, r.cost());
         target.saved = add_opt(target.saved, r.saved());
+        if r.is_main()
+            && let Some(rate) = r.rate
+        {
+            add_parts(&mut req_main_parts, rate.parts_cost(&r.tokens));
+            all_main_reqs_have_rate = true;
+        }
+    }
+    if requests.iter().any(|r| r.is_main() && r.rate.is_none() && !r.tokens.is_empty()) {
+        all_main_reqs_have_rate = false;
     }
     let has_sub = requests.iter().any(|r| !r.is_main());
     let mut sub = if has_sub { sub_reqs } else { ReconciledSplit::default() };
+    let mut main_parts = if all_main_reqs_have_rate { req_main_parts } else { None };
     if !models.is_empty() {
         let saved_total: Option<f64> = models
             .iter()
-            .map(|m| price(&m.model).map(|p| p * m.tokens.saved_weight()))
+            .zip(model_rates.iter())
+            .map(|(m, rate)| match rate {
+                Some(r) => Some(r.saved(&m.tokens)),
+                None => price(&m.model).map(|p| p * m.tokens.saved_weight()),
+            })
             .reduce(|a, b| match (a, b) {
                 (Some(a), Some(b)) => Some(a + b),
                 _ => None,
@@ -1191,6 +1500,20 @@ fn split(
             sub = rest;
         } else {
             main.add(&rest);
+            if model_rates.iter().any(Option::is_some)
+                && models
+                    .iter()
+                    .zip(model_rates.iter())
+                    .all(|(m, r)| r.is_some() || m.tokens.is_empty())
+            {
+                let mut sum_parts = None;
+                for (m, rate) in models.iter().zip(model_rates.iter()) {
+                    if let Some(r) = rate {
+                        add_parts(&mut sum_parts, r.parts_cost(&m.tokens));
+                    }
+                }
+                main_parts = sum_parts;
+            }
         }
     } else if main.cost.is_none() && sub.cost.is_none() {
         // Only a turn-end cost (or zero-weight requests): no split known.
@@ -1203,7 +1526,7 @@ fn split(
         main.cost = Some(total);
         sub.cost = None;
     }
-    (main, sub)
+    (main, sub, main_parts)
 }
 
 #[cfg(test)]
@@ -1278,6 +1601,7 @@ mod tests {
             users: vec![UserInput { turn_id: Some("turn-1".into()), item: 1, at_ms: Some(700) }],
             tool_calls: vec![ToolCallInput { turn_id: Some("turn-1".into()), item: 3 }],
             thread_running: false,
+            prices: Vec::new(),
         };
         let out = reconcile(&input);
         assert_eq!(out.turns.len(), 1);
@@ -1409,6 +1733,7 @@ mod tests {
             ],
             users: vec![],
             tool_calls: vec![],
+            prices: vec![],
         }
     }
 
@@ -1652,5 +1977,100 @@ mod tests {
         assert_eq!(out.turns[2].turn_id, "t-crashed");
         assert_eq!(out.turns[2].requests.len(), 0);
         assert_eq!(out.turns[3].total_tokens().input, 30);
+    }
+
+    #[test]
+    fn estimates_usd_with_effective_dates_snapshots_and_exact_cache_savings() {
+        let mk_rate = |i, o, r| ModelRate {
+            input_per_m: i,
+            output_per_m: o,
+            cache_read_per_m: Some(r),
+            cache_write_5m_per_m: Some(i),
+            cache_write_1h_per_m: None,
+        };
+        let mk_end = |tid: &str, item, at_ms| TurnEndInput {
+            turn_id: Some(tid.into()),
+            item,
+            at_ms: Some(at_ms),
+            subtype: "success".into(),
+            ..Default::default()
+        };
+        let input = ReconcileInput {
+            thread_id: "est".into(),
+            default_provider: "hal.codex".into(),
+            requests: vec![
+                RequestInput {
+                    turn_id: Some("t1".into()),
+                    at_ms: 100_000,
+                    model: "gpt-5.3-codex".into(),
+                    tokens: tok(1_000_000, 1_000_000, 0, 0, 500_000),
+                    ..Default::default()
+                },
+                RequestInput {
+                    turn_id: Some("t2".into()),
+                    at_ms: 500_000,
+                    model: "gpt-5.3-codex".into(),
+                    tokens: tok(1_000_000, 0, 0, 0, 1_000_000),
+                    ..Default::default()
+                },
+            ],
+            summaries: vec![TurnSummaryInput {
+                turn_id: Some("t3".into()),
+                item: 30,
+                at_ms: 500_000,
+                models: vec![ModelInput {
+                    model: "gpt-5.3-codex".into(),
+                    tokens: tok(500_000, 1_000_000, 0, 0, 250_000),
+                    cost: None,
+                }],
+            }],
+            turn_ends: vec![
+                mk_end("t1", 10, 100_000),
+                mk_end("t2", 20, 500_000),
+                mk_end("t3", 30, 500_000),
+            ],
+            prices: vec![
+                ModelPriceEntry {
+                    turn_id: None,
+                    model: "gpt-5.3-codex".into(),
+                    effective_from: Some(50),
+                    rate: mk_rate(4.0, 16.0, 0.4),
+                },
+                ModelPriceEntry {
+                    turn_id: None,
+                    model: "gpt-5.3-codex".into(),
+                    effective_from: Some(300),
+                    rate: mk_rate(2.0, 8.0, 0.2),
+                },
+                ModelPriceEntry {
+                    turn_id: Some("t2".into()),
+                    model: "gpt-5.3-codex".into(),
+                    effective_from: None,
+                    rate: mk_rate(1.0, 5.0, 0.1),
+                },
+            ],
+            ..Default::default()
+        };
+        let out = reconcile(&input);
+        assert_eq!(out.turns.len(), 3);
+        assert!(out.has_estimated_usd());
+
+        // Turn 1: 1M*4 + 1M*0.4 + 0.5M*16 = 12.4 USD; saved = 1M*(4 - 0.4) = 3.6 USD.
+        assert_eq!(out.turns[0].usd_coverage, Coverage::Estimated);
+        assert!(out.turns[0].usd_coverage.is_measured());
+        assert!((out.turns[0].cost().unwrap() - 12.4).abs() < 1e-9);
+        assert!((out.turns[0].saved().unwrap() - 3.6).abs() < 1e-9);
+
+        // Turn 2: snapshot rate wins (1M*1 + 1M*5 = 6.0 USD, not rate_new's 10.0).
+        assert_eq!(out.turns[1].usd_coverage, Coverage::Estimated);
+        assert!((out.turns[1].cost().unwrap() - 6.0).abs() < 1e-9);
+
+        // Turn 3: summary-only uses rate_new (0.5M*2 + 1M*0.2 + 0.25M*8 = 3.2 USD) and sets main_parts_cost.
+        assert_eq!(out.turns[2].usd_coverage, Coverage::Estimated);
+        assert!((out.turns[2].cost().unwrap() - 3.2).abs() < 1e-9);
+        let parts = out.turns[2].main_parts_cost.unwrap();
+        assert!((parts[0] - 0.2).abs() < 1e-9);
+        assert!((parts[2] - 1.0).abs() < 1e-9);
+        assert!((parts[3] - 2.0).abs() < 1e-9);
     }
 }

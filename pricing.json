@@ -1,0 +1,176 @@
+{
+  "version": 1,
+  "updated": "2026-11-26",
+  "models": [
+    {
+      "provider": "hal.codex",
+      "model": "gpt-5.3-codex",
+      "aliases": ["gpt-5.3-codex-*"],
+      "effective_from": "2026-01-01",
+      "input_per_m": 1.75,
+      "output_per_m": 14.0,
+      "cache_read_per_m": 0.175,
+      "cache_write_5m_per_m": 1.75
+    },
+    {
+      "provider": "hal.codex",
+      "model": "gpt-5.2-codex",
+      "aliases": ["gpt-5.2-codex-*"],
+      "effective_from": "2025-12-01",
+      "input_per_m": 1.75,
+      "output_per_m": 14.0,
+      "cache_read_per_m": 0.175,
+      "cache_write_5m_per_m": 1.75
+    },
+    {
+      "provider": "hal.codex",
+      "model": "gpt-5.2",
+      "aliases": ["gpt-5.2-*"],
+      "effective_from": "2025-12-01",
+      "input_per_m": 1.75,
+      "output_per_m": 14.0,
+      "cache_read_per_m": 0.175,
+      "cache_write_5m_per_m": 1.75
+    },
+    {
+      "provider": "hal.codex",
+      "model": "gpt-5.1-codex",
+      "aliases": ["gpt-5.1-codex-*", "gpt-5.1", "gpt-5.1-*"],
+      "effective_from": "2025-11-01",
+      "input_per_m": 1.25,
+      "output_per_m": 10.0,
+      "cache_read_per_m": 0.125,
+      "cache_write_5m_per_m": 1.25
+    },
+    {
+      "provider": "hal.codex",
+      "model": "gpt-5-codex",
+      "aliases": ["gpt-5-codex-*", "gpt-5", "gpt-5-*"],
+      "effective_from": "2025-08-01",
+      "input_per_m": 1.25,
+      "output_per_m": 10.0,
+      "cache_read_per_m": 0.125,
+      "cache_write_5m_per_m": 1.25
+    },
+    {
+      "provider": "hal.codex",
+      "model": "gpt-5-mini",
+      "aliases": ["gpt-5-mini-*"],
+      "effective_from": "2025-08-01",
+      "input_per_m": 0.25,
+      "output_per_m": 2.0,
+      "cache_read_per_m": 0.025,
+      "cache_write_5m_per_m": 0.25
+    },
+    {
+      "provider": "hal.codex",
+      "model": "gpt-4.1",
+      "aliases": ["gpt-4.1-*"],
+      "effective_from": "2025-04-01",
+      "input_per_m": 2.0,
+      "output_per_m": 8.0,
+      "cache_read_per_m": 0.5,
+      "cache_write_5m_per_m": 2.0
+    },
+    {
+      "provider": "hal.codex",
+      "model": "gpt-4.1-mini",
+      "aliases": ["gpt-4.1-mini-*"],
+      "effective_from": "2025-04-01",
+      "input_per_m": 0.4,
+      "output_per_m": 1.6,
+      "cache_read_per_m": 0.1,
+      "cache_write_5m_per_m": 0.4
+    },
+    {
+      "provider": "hal.codex",
+      "model": "o3",
+      "aliases": ["o3-*"],
+      "effective_from": "2025-04-01",
+      "input_per_m": 2.0,
+      "output_per_m": 8.0,
+      "cache_read_per_m": 0.5,
+      "cache_write_5m_per_m": 2.0
+    },
+    {
+      "provider": "hal.codex",
+      "model": "o4-mini",
+      "aliases": ["o4-mini-*"],
+      "effective_from": "2025-04-01",
+      "input_per_m": 1.1,
+      "output_per_m": 4.4,
+      "cache_read_per_m": 0.275,
+      "cache_write_5m_per_m": 1.1
+    },
+    {
+      "provider": "hal.antigravity",
+      "model": "gemini-2.5-pro",
+      "aliases": ["gemini-2.5-pro-*"],
+      "effective_from": "2025-03-01",
+      "input_per_m": 1.25,
+      "output_per_m": 10.0,
+      "cache_read_per_m": 0.125,
+      "cache_write_5m_per_m": 1.25
+    },
+    {
+      "provider": "hal.antigravity",
+      "model": "gemini-2.5-flash",
+      "aliases": ["gemini-2.5-flash-*"],
+      "effective_from": "2025-04-01",
+      "input_per_m": 0.3,
+      "output_per_m": 2.5,
+      "cache_read_per_m": 0.03,
+      "cache_write_5m_per_m": 0.3
+    },
+    {
+      "model": "claude-opus-4-6",
+      "aliases": ["claude-opus-4-6-*"],
+      "effective_from": "2026-01-01",
+      "input_per_m": 5.0,
+      "output_per_m": 25.0,
+      "cache_read_per_m": 0.5,
+      "cache_write_5m_per_m": 6.25,
+      "cache_write_1h_per_m": 10.0
+    },
+    {
+      "model": "claude-sonnet-4-6",
+      "aliases": ["claude-sonnet-4-6-*"],
+      "effective_from": "2026-01-01",
+      "input_per_m": 3.0,
+      "output_per_m": 15.0,
+      "cache_read_per_m": 0.3,
+      "cache_write_5m_per_m": 3.75,
+      "cache_write_1h_per_m": 6.0
+    },
+    {
+      "model": "claude-opus-4-5",
+      "aliases": ["claude-opus-4-5-*"],
+      "effective_from": "2025-11-01",
+      "input_per_m": 5.0,
+      "output_per_m": 25.0,
+      "cache_read_per_m": 0.5,
+      "cache_write_5m_per_m": 6.25,
+      "cache_write_1h_per_m": 10.0
+    },
+    {
+      "model": "claude-sonnet-4-5",
+      "aliases": ["claude-sonnet-4-5-*"],
+      "effective_from": "2025-09-01",
+      "input_per_m": 3.0,
+      "output_per_m": 15.0,
+      "cache_read_per_m": 0.3,
+      "cache_write_5m_per_m": 3.75,
+      "cache_write_1h_per_m": 6.0
+    },
+    {
+      "model": "claude-haiku-4-5",
+      "aliases": ["claude-haiku-4-5-*"],
+      "effective_from": "2025-10-01",
+      "input_per_m": 1.0,
+      "output_per_m": 5.0,
+      "cache_read_per_m": 0.1,
+      "cache_write_5m_per_m": 1.25,
+      "cache_write_1h_per_m": 2.0
+    }
+  ]
+}

@@ -1319,6 +1319,7 @@ impl Thread {
             status: TurnStatus::Running,
             interrupted: false,
             turn_usage_reported: false,
+            model_prices: std::collections::BTreeMap::new(),
         });
         self.active_turn = Some(id.clone());
         self.persist_dirty = true;
@@ -1350,14 +1351,55 @@ impl Thread {
     }
 
     fn finish_active_turn(&mut self, end_item: Option<u64>, ended_at_ms: u64, status: TurnStatus) {
-        if let Some(turn) = self.active_turn_mut() {
+        let Some(turn_id) = self.active_turn.take() else {
+            return;
+        };
+        let end_has_native_cost = end_item.and_then(|id| self.item_index(id)).is_some_and(|ix| {
+            matches!(self.items[ix].kind, ItemKind::TurnEnd { turn_cost: Some(_), .. })
+        });
+        let mut native_models: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut unpriced_models: Vec<String> = Vec::new();
+        for summary in self.tokens.turns.iter().filter(|t| t.turn_id.as_deref() == Some(&turn_id)) {
+            for m in &summary.models {
+                if m.model.is_empty() {
+                    continue;
+                }
+                if m.cost.is_some_and(|c| c.is_finite() && c >= 0.0) {
+                    native_models.insert(m.model.clone());
+                } else if !end_has_native_cost && !unpriced_models.contains(&m.model) {
+                    unpriced_models.push(m.model.clone());
+                }
+            }
+        }
+        if !end_has_native_cost {
+            for req in
+                self.tokens.requests.iter().filter(|r| r.turn_id.as_deref() == Some(&turn_id))
+            {
+                if !req.model.is_empty()
+                    && !native_models.contains(&req.model)
+                    && !unpriced_models.contains(&req.model)
+                {
+                    unpriced_models.push(req.model.clone());
+                }
+            }
+        }
+        let default_provider = self.provider.as_deref().unwrap_or("hal.claude").to_owned();
+        if let Some(turn) = self.turns.iter_mut().rev().find(|t| t.id == turn_id) {
             if let Some(item) = end_item {
                 turn.end_item = Some(item);
             }
             turn.ended_at_ms = Some(ended_at_ms);
             turn.status = status;
+            let provider = turn.provider.as_deref().unwrap_or(&default_provider);
+            let at_secs = Some(ended_at_ms / 1000);
+            for model in unpriced_models {
+                if !turn.model_prices.contains_key(&model)
+                    && let Some(rate) = crate::pricing::lookup(provider, &model, at_secs)
+                {
+                    turn.model_prices.insert(model, rate.into());
+                }
+            }
         }
-        self.active_turn = None;
         self.persist_dirty = true;
     }
 
@@ -4370,7 +4412,60 @@ mod tests {
                 assert_eq!(t.tokens.requests[0].turn_id.as_deref(), Some(tid1.as_str()));
                 assert_eq!(t.tokens.requests[1].turn_id.as_deref(), Some(tid1.as_str()));
                 assert_eq!(t.tokens.turns[0].turn_id.as_deref(), Some(tid1.as_str()));
+                assert!(
+                    rec.model_prices.is_empty(),
+                    "natively priced Claude turn needs no rate snapshot"
+                );
                 assert!(t.active_turn.is_none());
+            });
+        });
+    }
+
+    #[test]
+    fn snapshots_catalog_rate_on_unpriced_codex_turn_completion() {
+        use protocol::{RequestUsage, TokenCounts};
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some("gpt-5.3-codex".into()),
+                    Some("medium".into()),
+                    PermissionMode::Auto,
+                    Some("hal.codex".into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                t.begin_turn(Some(10_000), Some(10_100), None);
+                t.handle_event(
+                    0,
+                    AgentEvent::Usage(RequestUsage {
+                        message_id: "c1".into(),
+                        parent_tool_use_id: None,
+                        model: Some("gpt-5.3-codex".into()),
+                        tokens: TokenCounts { input: 500, output: 100, ..Default::default() },
+                        writes_unsplit: false,
+                    }),
+                    cx,
+                );
+                t.handle_event(
+                    0,
+                    AgentEvent::Result(TurnResult {
+                        subtype: "success".into(),
+                        cost_usd: None,
+                        output_tokens: Some(100),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                assert_eq!(t.turns.len(), 1);
+                let snap = t.turns[0]
+                    .model_prices
+                    .get("gpt-5.3-codex")
+                    .expect("bundled catalog rate snapshotted onto Codex turn");
+                assert!((snap.input_per_m - 1.75).abs() < 1e-9);
+                assert!((snap.output_per_m - 14.0).abs() < 1e-9);
+                assert_eq!(snap.cache_read_per_m, Some(0.175));
             });
         });
     }

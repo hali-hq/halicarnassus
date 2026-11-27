@@ -38,7 +38,8 @@ mod model;
 mod pane;
 
 use model::{
-    Axis, Input, ModelIn, RequestIn, Tokens, TurnIn, TurnMetaInput, TurnStatus, Usage, UserIn,
+    Axis, Input, ModelIn, ModelPriceEntry, ModelRate, RequestIn, Tokens, TurnIn, TurnMetaInput,
+    TurnStatus, Usage, UserIn,
 };
 use pane::{PaneView, Source};
 
@@ -119,6 +120,7 @@ struct Stamp {
     last_item: u64,
     running: bool,
     revision: u64,
+    pricing_revision: u64,
     fixture: bool,
 }
 
@@ -314,6 +316,7 @@ impl UsagePlugin {
             Interest::all(Topic::Views),
             Interest::all(Topic::Keybindings),
             Interest::all(Topic::Threads),
+            Interest::all(Topic::Models),
             Interest::threads(Topic::ThreadItems, shown),
         ]);
     }
@@ -353,6 +356,7 @@ impl UsagePlugin {
             last_item: keys.last().map_or(0, |k| k.id),
             running,
             revision: host::token_usage_revision(thread),
+            pricing_revision: host::pricing_revision(),
             fixture: fixture_on,
         };
         let data = self.threads.entry(thread.to_owned()).or_default();
@@ -423,7 +427,10 @@ impl UsagePlugin {
             users = fake_users;
             ends.clear();
         }
-        let input = input_from(thread, &provider, running, &recorded, &turn_log, &ends, users);
+        let mut input = input_from(thread, &provider, running, &recorded, &turn_log, &ends, users);
+        if !data.fake {
+            input.prices = convert_prices(&host::thread_model_prices(thread));
+        }
         data.usage = model::build(&input);
         STATS.builds.fetch_add(1, Relaxed);
         data.version = next_version();
@@ -480,6 +487,7 @@ impl UsagePlugin {
                 .child(div().w(56.).flex_none().text_color("text-faint").child(label.to_owned()))
                 .child(div().flex_1().min_w_0().text_color("text").child(value))
         };
+        let est = usage.has_estimated_usd();
         let mut cost = div().flex_col().gap(2.);
         if codex && !fake {
             cost = cost.child(mount(
@@ -487,6 +495,13 @@ impl UsagePlugin {
                 "provider-cost",
                 props(&[("thread", thread)]),
             ));
+            if let Some(c) = usage.cost()
+                && est
+            {
+                cost = cost.child(
+                    sel_text(format!("~{} (est.)", format_cost(c))).text_color("text-muted"),
+                );
+            }
             let tokens = sub_tokens(&usage.main.tokens);
             if tokens > 0 {
                 cost = cost.child(
@@ -494,6 +509,8 @@ impl UsagePlugin {
                         .text_color("text-muted"),
                 );
             }
+        } else if est && let Some(c) = usage.cost() {
+            cost = cost.child(sel_text(format!("~{} (est.)", format_cost(c))));
         } else {
             cost = cost.child(sel_text(format_cost(total)));
         }
@@ -501,7 +518,7 @@ impl UsagePlugin {
         if usage.has_cache {
             // Subagents' included, as in the pane.
             if let Some(saved) = usage.saved() {
-                cache.push(format!("saved {} by cache", signed_cost(saved)));
+                cache.push(format!("saved {} by cache", display_signed_cost(saved, est)));
             }
             if let Some(rate) = usage.main.tokens.hit_rate() {
                 cache.push(format!("{:.0}% hit rate", rate * 100.));
@@ -514,12 +531,12 @@ impl UsagePlugin {
             (!usage.sub.tokens.is_empty() || usage.sub.cost.is_some_and(|c| c > 0.)).then(|| {
                 let mut parts = Vec::new();
                 if let Some(c) = usage.sub.cost {
-                    parts.push(format_cost(c));
+                    parts.push(display_cost(c, est));
                 }
                 if usage.has_cache
                     && let Some(s) = usage.sub.saved
                 {
-                    parts.push(format!("saved {}", signed_cost(s)));
+                    parts.push(format!("saved {}", display_signed_cost(s, est)));
                 }
                 parts
                     .push(format!("{} tokens", util::format_tokens(sub_tokens(&usage.sub.tokens))));
@@ -742,7 +759,26 @@ fn input_from(
         turns: convert_turns(&recorded.turns, &turn_log.turn_summary_turns, &ends),
         turn_meta: convert_turn_meta(&turn_log.turns),
         users,
+        prices: Vec::new(),
     }
+}
+
+fn convert_prices(prices: &[ThreadModelPrice]) -> Vec<ModelPriceEntry> {
+    prices
+        .iter()
+        .map(|p| ModelPriceEntry {
+            turn_id: p.turn_id.clone(),
+            model: p.model.clone(),
+            effective_from: p.effective_from,
+            rate: ModelRate {
+                input_per_m: p.rate.input_per_m,
+                output_per_m: p.rate.output_per_m,
+                cache_read_per_m: p.rate.cache_read_per_m,
+                cache_write_5m_per_m: p.rate.cache_write_5m_per_m,
+                cache_write_1h_per_m: p.rate.cache_write_1h_per_m,
+            },
+        })
+        .collect()
 }
 
 fn convert_requests(requests: &[RequestTokens], turn_ids: &[Option<String>]) -> Vec<RequestIn> {
@@ -867,6 +903,16 @@ fn sub_tokens(t: &Tokens) -> u64 {
 /// "$0.12", or "−$0.03" for what cost more than it saved.
 fn signed_cost(usd: f64) -> String {
     if usd < 0. { format!("−{}", format_cost(-usd)) } else { format_cost(usd) }
+}
+
+/// Format a USD amount, prefixed with `~` when estimated from pricing catalog.
+fn display_cost(usd: f64, estimated: bool) -> String {
+    if estimated { format!("~{}", format_cost(usd)) } else { format_cost(usd) }
+}
+
+/// Format a signed USD amount, prefixed with `~` when estimated.
+fn display_signed_cost(usd: f64, estimated: bool) -> String {
+    if estimated { format!("~{}", signed_cost(usd)) } else { signed_cost(usd) }
 }
 
 /// What one of our commands is bound to, as macOS shows it (`keys-for`

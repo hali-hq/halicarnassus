@@ -285,6 +285,58 @@ impl Host for HostState {
         }
     }
 
+    fn pricing_revision(&mut self) -> u64 {
+        self.reads("pricing-revision", &[Topic::Models], Read::List);
+        crate::pricing::revision()
+    }
+
+    fn thread_model_prices(&mut self, thread: String) -> Vec<t::ThreadModelPrice> {
+        self.reads(
+            "thread-model-prices",
+            &[Topic::Models, Topic::ThreadItems],
+            Read::Thread(&thread),
+        );
+        let cx = self.app();
+        let Some(entity) = app_state::get(cx).read(cx).thread(&thread, cx) else {
+            return Vec::new();
+        };
+        let thread = entity.read(cx);
+        let to_wit_rate = |r: crate::turn_usage::ModelRate| t::ModelRate {
+            input_per_m: r.input_per_m,
+            output_per_m: r.output_per_m,
+            cache_read_per_m: r.cache_read_per_m,
+            cache_write_5m_per_m: r.cache_write_5m_per_m,
+            cache_write_1h_per_m: r.cache_write_1h_per_m,
+        };
+        let mut out = Vec::new();
+        for turn in &thread.turns {
+            for (model, snap) in &turn.model_prices {
+                let rate: crate::turn_usage::ModelRate = (*snap).into();
+                if rate.is_valid() {
+                    out.push(t::ThreadModelPrice {
+                        turn_id: Some(turn.id.clone()),
+                        model: model.clone(),
+                        effective_from: None,
+                        rate: to_wit_rate(rate),
+                    });
+                }
+            }
+        }
+        let models = thread.tokens.requests.iter().map(|r| r.model.as_str()).chain(
+            thread.tokens.turns.iter().flat_map(|t| t.models.iter().map(|m| m.model.as_str())),
+        );
+        let provider = thread.provider.as_deref().unwrap_or("hal.claude");
+        for entry in crate::pricing::catalog_entries_for(provider, models) {
+            out.push(t::ThreadModelPrice {
+                turn_id: entry.turn_id,
+                model: entry.model,
+                effective_from: entry.effective_from,
+                rate: to_wit_rate(entry.rate),
+            });
+        }
+        out
+    }
+
     fn item_forkable(&mut self, thread: String, item: u64) -> bool {
         self.reads("item-forkable", &[Topic::ThreadItems], Read::Thread(&thread));
         let cx = self.app();

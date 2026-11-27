@@ -23,9 +23,9 @@ use hal_sdk::{
 };
 
 use crate::{
-    KIND, LAYOUTS, PANE_TITLE, UsagePlugin, key_label,
+    KIND, LAYOUTS, PANE_TITLE, UsagePlugin, display_cost, display_signed_cost, key_label,
     model::{self, Axis, Bar, BarId, MarkerKind, Scale, Tokens, Usage},
-    signed_cost, sub_tokens,
+    sub_tokens,
 };
 
 const LAUNCHER: &str = "new";
@@ -877,6 +877,7 @@ fn token_line(t: &Tokens, cache: bool) -> String {
 /// Main agent, then subagents: cost, saved, hit rate, tokens.
 fn totals(usage: &Usage) -> El {
     let cache = usage.has_cache;
+    let est = usage.has_estimated_usd();
     let figure = |label: &str, value: String, color: &str| {
         div()
             .flex_col()
@@ -884,12 +885,15 @@ fn totals(usage: &Usage) -> El {
             .child(text(label.to_owned()).text_color("text-faint"))
             .child(text(value).text_base().medium().text_color(color.to_owned()))
     };
-    let total = usage.cost().map_or_else(|| "—".to_owned(), format_cost);
+    let total = usage.cost().map_or_else(
+        || "—".to_owned(),
+        |c| if est { format!("~{} (est.)", format_cost(c)) } else { format_cost(c) },
+    );
     let mut top = div().flex_row().flex_wrap().gap(20.).child(figure("Cost", total, "text"));
     if cache {
         if let Some(saved) = usage.saved() {
             let color = if saved < 0. { "danger" } else { "success" };
-            top = top.child(figure("Saved by cache", signed_cost(saved), color));
+            top = top.child(figure("Saved by cache", display_signed_cost(saved, est), color));
         }
         if let Some(rate) = usage.main.tokens.hit_rate() {
             top = top.child(figure("Cache hits", format!("{:.0}%", rate * 100.), "text"));
@@ -898,10 +902,10 @@ fn totals(usage: &Usage) -> El {
     let line = |label: &str, split: &model::Split| {
         let mut parts = Vec::new();
         if let Some(c) = split.cost {
-            parts.push(format_cost(c));
+            parts.push(display_cost(c, est));
         }
         if cache && let Some(s) = split.saved {
-            parts.push(format!("saved {}", signed_cost(s)));
+            parts.push(format!("saved {}", display_signed_cost(s, est)));
         }
         if !split.tokens.is_empty() {
             parts.push(token_line(&split.tokens, cache));
@@ -921,30 +925,37 @@ fn totals(usage: &Usage) -> El {
         .when(has_sub, |d| d.child(line("Subagents", &usage.sub)))
 }
 
-/// What's missing, if anything.
+/// What's missing or estimated, if anything.
 fn note(usage: &Usage) -> Option<String> {
     if usage.is_empty() && usage.timeless == 0 {
         return None;
     }
+    let mut notes = Vec::new();
     // Before the app recorded usage (24 Nov), or a provider that doesn't
-    // report it (Codex).
+    // report it.
     if usage.none_recorded() {
-        return Some(
+        notes.push(
             "No usage recorded (turns from before 24 Nov, or a provider that doesn't report \
              it): the bars show each turn's cost from the transcript, where a turn that \
              resumed a session may count that session's earlier cost again."
-                .into(),
+                .to_owned(),
         );
-    }
-    (usage.unrecorded > 0).then(|| {
-        format!(
+    } else if usage.unrecorded > 0 {
+        notes.push(format!(
             "{} turn{} {} only a cost (from before 24 Nov, or no usage reported). \
              A turn that resumed a session may count that session's earlier cost again.",
             usage.unrecorded,
             if usage.unrecorded == 1 { "" } else { "s" },
             if usage.unrecorded == 1 { "has" } else { "have" }
-        )
-    })
+        ));
+    }
+    if usage.has_estimated_usd() {
+        notes.push(
+            "Estimated from model pricing catalog (API-equivalent rates, not billed USD)."
+                .to_owned(),
+        );
+    }
+    (!notes.is_empty()).then(|| notes.join(" "))
 }
 
 /// A bar's stacked parts (read, written, input, output, cost alone) in
@@ -954,6 +965,9 @@ fn parts(usage: &Usage, id: BarId, tokens: bool) -> [f64; 5] {
     let w = t.weight();
     // A thread with no tokens recorded at all shows its costs either way.
     let tokens = tokens && !usage.none_recorded();
+    if !tokens && let Some([a, b, c, d]) = model::bar_parts_cost(usage, id) {
+        return [a, b, c, d, 0.];
+    }
     let [a, b, c, d] = match (tokens, cost) {
         (true, _) => t.parts(),
         (false, Some(cost)) if w > 0. => t.parts_cost(cost / w),
@@ -1072,7 +1086,10 @@ impl Window<'_> {
             if !self.visible(x, x + 60.) {
                 return None;
             }
-            let cost = turn.rewrite().map(format_cost).unwrap_or_default();
+            let cost = turn
+                .rewrite()
+                .map(|c| display_cost(c, turn.is_estimated_usd()))
+                .unwrap_or_default();
             Some(
                 div()
                     .absolute()
@@ -1407,9 +1424,10 @@ fn clock(ms: u64, utc_offset: i32) -> String {
 }
 
 fn req_tip(r: &model::Request) -> String {
+    let est = r.rate.is_some();
     let mut parts = vec![r.model.clone(), token_line(&r.tokens, true)];
     if let Some(c) = r.cost() {
-        parts.push(format_cost(c));
+        parts.push(display_cost(c, est));
     }
     parts.join(" · ")
 }
@@ -1417,6 +1435,10 @@ fn req_tip(r: &model::Request) -> String {
 /// A bar's tooltip: what it cost and used.
 fn bar_tip(usage: &Usage, id: BarId) -> String {
     let Some((t, cost, saved)) = model::bar_tokens(usage, id) else { return String::new() };
+    let est = usage.turns.get(id.turn).is_some_and(|turn| match id.request {
+        Some(ri) => turn.requests.get(ri).is_some_and(|r| r.rate.is_some()),
+        None => turn.is_estimated_usd(),
+    });
     let mut lines = Vec::new();
     lines.push(match id.request {
         Some(ri) => format!("Turn {}, request {}", id.turn + 1, ri + 1),
@@ -1424,8 +1446,8 @@ fn bar_tip(usage: &Usage, id: BarId) -> String {
     });
     if let Some(c) = cost {
         lines.push(match saved.filter(|_| usage.has_cache) {
-            Some(s) => format!("{} · saved {}", format_cost(c), signed_cost(s)),
-            None => format_cost(c),
+            Some(s) => format!("{} · saved {}", display_cost(c, est), display_signed_cost(s, est)),
+            None => display_cost(c, est),
         });
     }
     if !t.is_empty() {
@@ -1475,6 +1497,7 @@ fn details(usage: &Usage, pane: &PaneView, labels: &Labels) -> El {
     let mut parts: Vec<String> = Vec::new();
     match sel.request.and_then(|ri| Some((ri, turn.requests.get(ri)?))) {
         Some((ri, r)) => {
+            let est = r.rate.is_some();
             let n = turn.main_requests().count();
             let k = turn.main_requests().position(|(i, _)| i == ri).map_or(0, |k| k + 1);
             parts.push(clock(r.at_ms, offset));
@@ -1482,15 +1505,16 @@ fn details(usage: &Usage, pane: &PaneView, labels: &Labels) -> El {
             parts.push(r.model.clone());
             parts.push(token_line(&r.tokens, usage.has_cache));
             if let Some(c) = r.cost() {
-                parts.push(format_cost(c));
+                parts.push(display_cost(c, est));
             }
             if usage.has_cache
                 && let Some(s) = r.saved()
             {
-                parts.push(format!("saved {}", signed_cost(s)));
+                parts.push(format!("saved {}", display_signed_cost(s, est)));
             }
         }
         None => {
+            let est = turn.is_estimated_usd();
             parts.push(format!("{}–{}", clock(turn.start_ms, offset), clock(turn.end_ms, offset)));
             let n = turn.main_requests().count();
             parts.push(if turn.item.is_none() {
@@ -1508,18 +1532,18 @@ fn details(usage: &Usage, pane: &PaneView, labels: &Labels) -> El {
                 parts.push(token_line(&turn.main.tokens, usage.has_cache));
             }
             if let Some(c) = turn.main.cost {
-                parts.push(format_cost(c));
+                parts.push(display_cost(c, est));
             }
             if usage.has_cache
                 && let Some(s) = turn.main.saved
             {
-                parts.push(format!("saved {}", signed_cost(s)));
+                parts.push(format!("saved {}", display_signed_cost(s, est)));
             }
             if let Some(c) = turn.sub.cost.filter(|c| *c > 0.) {
-                parts.push(format!("subagents {}", format_cost(c)));
+                parts.push(format!("subagents {}", display_cost(c, est)));
             }
             if let Some(r) = turn.rewrite() {
-                parts.push(format!("cache rewritten: {}", format_cost(r)));
+                parts.push(format!("cache rewritten: {}", display_cost(r, est)));
             }
         }
     }

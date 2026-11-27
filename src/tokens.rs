@@ -2,9 +2,12 @@
 //! `token-usage` host call (the Usage pane). Kept with the thread and saved
 //! with it: compactly, as a long thread makes thousands of requests.
 
-use std::sync::{
-    OnceLock,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    collections::BTreeMap,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use serde::{Deserialize, Serialize};
@@ -157,8 +160,49 @@ impl TurnStatus {
     }
 }
 
+/// Per-million-token USD pricing snapshotted onto a completed turn when the
+/// provider did not report native USD.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelRateSnapshot {
+    #[serde(rename = "in")]
+    pub input_per_m: f64,
+    #[serde(rename = "out")]
+    pub output_per_m: f64,
+    #[serde(rename = "read", skip_serializing_if = "Option::is_none")]
+    pub cache_read_per_m: Option<f64>,
+    #[serde(rename = "w5m", skip_serializing_if = "Option::is_none")]
+    pub cache_write_5m_per_m: Option<f64>,
+    #[serde(rename = "w1h", skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_per_m: Option<f64>,
+}
+
+impl From<crate::turn_usage::ModelRate> for ModelRateSnapshot {
+    fn from(r: crate::turn_usage::ModelRate) -> Self {
+        Self {
+            input_per_m: r.input_per_m,
+            output_per_m: r.output_per_m,
+            cache_read_per_m: r.cache_read_per_m,
+            cache_write_5m_per_m: r.cache_write_5m_per_m,
+            cache_write_1h_per_m: r.cache_write_1h_per_m,
+        }
+    }
+}
+
+impl From<ModelRateSnapshot> for crate::turn_usage::ModelRate {
+    fn from(r: ModelRateSnapshot) -> Self {
+        Self {
+            input_per_m: r.input_per_m,
+            output_per_m: r.output_per_m,
+            cache_read_per_m: r.cache_read_per_m,
+            cache_write_5m_per_m: r.cache_write_5m_per_m,
+            cache_write_1h_per_m: r.cache_write_1h_per_m,
+        }
+    }
+}
+
 /// Per-turn attribution and timing metadata captured going forward.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TurnRecord {
     pub id: String,
@@ -188,6 +232,9 @@ pub struct TurnRecord {
     pub interrupted: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub turn_usage_reported: bool,
+    /// Matched catalog rates frozen onto the turn when it ended without native USD.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_prices: BTreeMap<String, ModelRateSnapshot>,
 }
 
 fn lenient_turn_status<'de, D>(deserializer: D) -> Result<TurnStatus, D::Error>

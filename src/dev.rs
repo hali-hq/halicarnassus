@@ -61,6 +61,9 @@
 //! - `HAL_UPDATE_FEED=http://127.0.0.1:8000`  turn the updater on in any build and ask
 //!   `<feed>/releases/latest` (GitHub's JSON, no token) 3 seconds after start, so
 //!   checking and installing an update can be tried against a local server (`updater`)
+//! - `HAL_PRICING_BASE_URL=http://127.0.0.1:8000/api.json` / `HAL_PRICING_OVERLAY_URL=...`
+//!   override the remote `models.dev` / curated `pricing.json` endpoints; `HAL_PRICING_REFRESH=0`
+//!   disables background pricing fetches (`pricing`)
 //! - `HAL_DATA_DIR=/tmp/x`             keep data somewhere other than the real store
 //! - `HAL_SUPPORT_DIR=/tmp/x`          look for both copies' data folders (and the data
 //!   folder choice) in /tmp/x instead of ~/Library/Application Support, to try the

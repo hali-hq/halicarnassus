@@ -1568,6 +1568,27 @@ interface types {
         forked-from-item: option<u64>,
     }
 
+    /// Per-million-token USD pricing for a model (from the active pricing catalog
+    /// or snapshotted on a completed turn).
+    record model-rate {
+        input-per-m: f64,
+        output-per-m: f64,
+        cache-read-per-m: option<f64>,
+        cache-write-5m-per-m: option<f64>,
+        cache-write-1h-per-m: option<f64>,
+    }
+
+    /// A pricing schedule entry for a model referenced in a thread.
+    record thread-model-price {
+        /// When set, scopes a snapshotted rate to that turn ID; `none` applies
+        /// as a catalog fallback matched by `effective-from`.
+        turn-id: option<string>,
+        model: string,
+        /// Optional UTC midnight Unix seconds when this schedule took effect.
+        effective-from: option<u64>,
+        rate: model-rate,
+    }
+
     variant item {
         user(tuple<string, list<attachment>>),
         /// (text, still streaming)
@@ -2074,7 +2095,7 @@ interface host {
         input-span, input-chip, message-sender, work-location, mention-source, send-options,
         background-task, extension, extension-ref, axis, drag-state, drag-card, reference-hover,
         notification-spec, notification,
-        thread-token-usage, thread-turn-log, color, vector-scene, text-measure, vector-zoom-op,
+        thread-token-usage, thread-turn-log, thread-model-price, color, vector-scene, text-measure, vector-zoom-op,
     };
 
     /// A line in your log, as if printed (see `log-lines`).
@@ -2128,6 +2149,12 @@ interface host {
     /// Per-turn metadata and stable turn-id links aligned with `token-usage`.
     /// Call only when `token-usage-revision` or transcript items change.
     thread-turns: func(thread: string) -> thread-turn-log;
+    /// Monotonic pricing catalog revision; changes when remote catalogs or
+    /// local overrides update. Cheap to call.
+    pricing-revision: func() -> u64;
+    /// Effective per-million-token rates for every model referenced by `thread`
+    /// (snapshotted turn rates plus active catalog schedules).
+    thread-model-prices: func(thread: string) -> list<thread-model-price>;
     /// Models offered by enabled providers, qualified as `<provider>:<model>`. Picking one for a new
     /// thread makes it run on that provider; a thread that has started keeps
     /// its provider.
