@@ -4,3 +4,4 @@
 /plugins/sdk/gen/target
 /.claude/worktrees
 /.hal/worktrees
+__pycache__/
