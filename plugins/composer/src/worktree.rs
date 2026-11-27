@@ -15,6 +15,9 @@ const WORKTREE_DEFAULT_KEY: &str = "worktree-default";
 /// Process id prefix for background `git worktree list --porcelain` calls.
 pub(crate) const JOB_PREFIX: &str = "wt-list-";
 
+/// The scrolling box holding the worktree rows (for `scroll_to_child`).
+const LIST_ID: &str = "worktree-menu-list";
+
 /// Worktree selector state owned by [`Composer`].
 #[derive(Default)]
 pub(crate) struct State {
@@ -298,6 +301,7 @@ impl Composer {
         self.worktree.picked = self.current_worktree_row(&initial_rows, &loc).unwrap_or(0);
         self.menu = Some((thread.to_owned(), Menu::Worktree));
         host::set_input_text(&filter_id(thread), "");
+        host::scroll_to_child(LIST_ID, u32::try_from(self.worktree.picked).unwrap_or(0));
         host::set_timer(50, &format!("worktree-focus:{thread}"));
         self.refresh_worktrees(thread, &info.cwd, &loc);
     }
@@ -349,6 +353,7 @@ impl Composer {
                 self.worktree.picked =
                     self.worktree.picked.min(current_rows.len().saturating_sub(1));
             }
+            host::scroll_to_child(LIST_ID, u32::try_from(self.worktree.picked).unwrap_or(0));
         }
         host::request_render();
     }
@@ -387,6 +392,9 @@ impl Composer {
             "escape" => self.close_worktree_menu(thread),
             _ => {}
         }
+        if matches!(key, "up" | "down") {
+            host::scroll_to_child(LIST_ID, u32::try_from(self.worktree.picked).unwrap_or(0));
+        }
     }
 
     /// The filter's text changed: the best match is highlighted.
@@ -395,6 +403,7 @@ impl Composer {
             self.worktree.query = text;
             self.worktree.picked = 0;
             self.worktree.moved = true;
+            host::scroll_to_child(LIST_ID, 0);
         }
     }
 
@@ -453,17 +462,7 @@ impl Composer {
         let loading = self.worktree.job.as_ref().is_some_and(|(_, t, _)| t == thread)
             && !worktrees.iter().any(|w| !w.main);
 
-        let mut list = div().flex_col();
-        if current_rows.is_empty() {
-            list = list.child(
-                div()
-                    .px(8.)
-                    .py(6.)
-                    .text_xs()
-                    .text_color("text-muted")
-                    .child("No matching worktrees"),
-            );
-        }
+        let mut list = div().id(LIST_ID).flex_col().max_h(360.).scroll_y();
         for (ix, row) in current_rows.iter().enumerate() {
             let picked = ix == self.worktree.picked;
             let selected = self.is_worktree_row_selected(row, &loc);
@@ -519,17 +518,8 @@ impl Composer {
                     }),
             );
         }
-        if loading {
-            list = list.child(
-                div()
-                    .px(8.)
-                    .py(4.)
-                    .text_xs()
-                    .text_color("text-faint")
-                    .child("Checking existing worktrees…"),
-            );
-        }
-        menu_panel("worktree-menu")
+        menu_frame("worktree-menu")
+            .w(360.)
             .child(
                 div().px(8.).py(6.).text_sm().child(
                     text_input(filter_id(thread), "Find a worktree…")
@@ -537,7 +527,27 @@ impl Composer {
                         .intercept(&["up", "down", "enter", "escape"]),
                 ),
             )
+            .when(current_rows.is_empty(), |d| {
+                d.child(
+                    div()
+                        .px(8.)
+                        .py(6.)
+                        .text_xs()
+                        .text_color("text-muted")
+                        .child("No matching worktrees"),
+                )
+            })
             .child(list)
+            .when(loading, |d| {
+                d.child(
+                    div()
+                        .px(8.)
+                        .py(4.)
+                        .text_xs()
+                        .text_color("text-faint")
+                        .child("Checking existing worktrees…"),
+                )
+            })
     }
 }
 
