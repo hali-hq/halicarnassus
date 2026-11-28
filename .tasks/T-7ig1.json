@@ -1,0 +1,16 @@
+{
+  "comments": [],
+  "created": 1795897352,
+  "description": "The groundwork for showing plugin UI on the phones (Android and iOS). First step of the plan below.\n\n## Decided (2026-11-28, with the user)\n\n- **Plugins keep running on the Mac.** The phone never runs WASM: it mounts a view on the Mac, gets the plugin's `render` output (a node tree) and its vector scenes over the remote channel, and draws them natively. Handler actions go back to the Mac's plugin. Rejected: WASM on the phone (iOS has no JIT, App Store guideline 2.5.2 forbids downloaded code, and nearly every host import reads Mac state), streaming pixels (not native text or scrolling, costs bandwidth and battery), native per-plugin mobile views (doesn't scale, against \"everything is a plugin\").\n- **Custom plugins come free.** User (`user.*`) and project (`<repo>/.halicarnassus/plugins`) plugins run on the Mac like built-ins, so they show on the phone with nothing extra; `hal build` redraws them there too.\n- **Plugins draw a phone layout on purpose**: `view-info` carries a form factor beside `width`.\n- **Conversations first** (code-block renderers), then panels.\n- **iOS now**, alongside Android: T-rbdz. The tree-handling logic lives in `mobile/core` so both apps stay thin.\n\n## This issue\n\n- `remote-proto`: mount/unmount a plugin view, send it events, receive tree patches and vector scenes. Its own versioned node schema with `Unknown` arms, converted from the WIT types (not WIT serialized as is).\n- Mac host: views mounted for a phone with no GPUI window, re-rendered on `request-render`, sent as patches.\n- `view-info`: form factor.\n- Security: a phone fetches only images a tree it was sent names (per-view tokens); actions reach only views it mounted.\n- `mobile/core`: apply patches, resolve theme tokens, px to points, unknown kinds dropped, list rows prefetched; one model exposed to Kotlin and Swift.\n\nDesign: `docs/design/phone-plugin-views.md` (to be written in this issue's first step).",
+  "id": "T-7ig1",
+  "labels": [
+    "mobile",
+    "remote",
+    "plugins"
+  ],
+  "priority": 2,
+  "size": "l",
+  "status": "todo",
+  "title": "Phone plugin views: protocol, shared core model and windowless views on the Mac",
+  "updated": 1795897352
+}

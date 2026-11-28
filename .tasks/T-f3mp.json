@@ -1,0 +1,18 @@
+{
+  "blocked-by": [
+    "T-7ig1"
+  ],
+  "comments": [],
+  "created": 1795897357,
+  "description": "Fenced blocks a plugin claims (`manifest.fences`: `hal.diagrams` for mermaid and vega-lite, and any user or project plugin's own) draw on the phone as on the Mac, through the plugin views of T-7ig1, instead of as code. The first thing the user wants from plugins on the phone (2026-11-28).\n\n- Compose and SwiftUI interpreters for the node kinds and styles fences use, plus vector scenes drawn on a Canvas.\n- Fence views get the phone form factor; `hal.diagrams` gets a phone layout.\n- `hal call` rows that show plugin output inline, where they mount a view, use the same path.\n- A fence whose plugin crashed, or a node kind the phone doesn't know, falls back to code / an \"update the app\" placeholder.\n\nThe iOS side needs T-rbdz far enough along to show a transcript.",
+  "id": "T-f3mp",
+  "labels": [
+    "mobile",
+    "plugins"
+  ],
+  "priority": 2,
+  "size": "l",
+  "status": "todo",
+  "title": "Phone: plugin code-block renderers in conversations (Android and iOS)",
+  "updated": 1795897357
+}

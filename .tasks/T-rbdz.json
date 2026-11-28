@@ -2,7 +2,14 @@
   "blocked-by": [
     "T-b9ts"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795897370,
+      "by": "Paulius Imbrasas",
+      "text": "The user wants iOS done now, alongside Android, not after it (2026-11-28). Plugin views on the phone (T-7ig1, T-f3mp) target both apps from the start, with the tree logic in mobile/core.",
+      "thread": "Plugin Support in Mobile App"
+    }
+  ],
   "created": 1795800927,
   "description": "Same scope as the Android app, in SwiftUI in `mobile/ios`, on the mobile core's Swift bindings. Background notifications on iOS need APNs (an app can't hold a socket in the background), so they need a relay and an Apple developer account: decide when this starts. The user wants Android first (2026-11-27).",
   "id": "T-rbdz",
@@ -10,9 +17,9 @@
     "remote",
     "mobile"
   ],
-  "priority": 4,
+  "priority": 2,
   "size": "l",
-  "status": "backlog",
+  "status": "todo",
   "title": "iOS app (SwiftUI) on the shared mobile core",
-  "updated": 1795800927
+  "updated": 1795897370
 }

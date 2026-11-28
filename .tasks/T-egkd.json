@@ -1,0 +1,18 @@
+{
+  "blocked-by": [
+    "T-ex6p"
+  ],
+  "comments": [],
+  "created": 1795897365,
+  "description": "Make plugin panels on the phone fully usable, not only readable.\n\n- Text inputs, overlays (menus, popovers), lists with lazy rows, `split` as tabs or a stack. `terminal` and `file-view` read-only at first.\n- Hover is dropped, tooltips become long-press; a panel's commands (⌘K) appear in an action menu.\n- Taps show a pressed state at once, before the Mac's new tree arrives (Tailscale round trips are 100 ms or more).\n- A capability prompt caused by a phone action goes to the phone, as tool permission prompts do, or is refused with a message: nobody may be at the Mac to answer it.",
+  "id": "T-egkd",
+  "labels": [
+    "mobile",
+    "plugins"
+  ],
+  "priority": 3,
+  "size": "l",
+  "status": "todo",
+  "title": "Phone: interactive plugin panels and plugin permission prompts",
+  "updated": 1795897365
+}

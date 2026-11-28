@@ -1,0 +1,18 @@
+{
+  "blocked-by": [
+    "T-7ig1"
+  ],
+  "comments": [],
+  "created": 1795897361,
+  "description": "Let the phone browse plugin panels, built-in, user and project ones alike (they all run on the Mac).\n\n- The Mac sends a catalog: each plugin's panels, viewers, fences and commands, and the project a project plugin belongs to (today `Event::Plugins` carries names only). Project plugins show in their project's screen, user and built-in ones everywhere.\n- A panel opts in to the phone in its manifest (e.g. `form-factors`), since panels draw a phone layout on purpose. Others are listed as \"Open on Mac\" or hidden: decide when starting.\n- Theme: the Mac sends its resolved theme tokens, so the phone follows the user's theme plugin.\n- Proof: the Tasks project plugin (`.halicarnassus/plugins/tasks`) gets a phone layout and is usable read-only on both phones.",
+  "id": "T-ex6p",
+  "labels": [
+    "mobile",
+    "plugins"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Phone: plugin panel catalog and per-panel phone opt-in (Tasks first)",
+  "updated": 1795897361
+}
