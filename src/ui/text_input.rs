@@ -8,11 +8,11 @@ use std::ops::Range;
 
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase,
-    ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, GlobalElementId, Hitbox, HitboxBehavior, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent,
-    SharedString, Style, TextAlign, TextRun, TextStyle, UTF16Selection, UnderlineStyle, Window,
-    WrappedLine, actions, div, fill, point, prelude::*, px, relative, size,
+    ElementId, ElementInputHandler, Entity, EntityId, EntityInputHandler, EventEmitter,
+    FocusHandle, Focusable, Font, GlobalElementId, Hitbox, HitboxBehavior, KeyBinding, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    ScrollEvent, SharedString, Style, TextAlign, TextRun, TextStyle, UTF16Selection,
+    UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -254,6 +254,13 @@ pub struct TextInput {
     pressed_span: Option<Range<usize>>,
     /// The user's edits, for ⌘Z and ⌘⇧Z.
     history: EditHistory,
+    /// Bumped whenever `content`, `spans` or `placeholder` changes, so
+    /// `InputElement`'s keyed measured layout invalidates Taffy's cached size.
+    text_version: u64,
+    #[cfg(test)]
+    measure_calls: std::cell::Cell<usize>,
+    #[cfg(test)]
+    last_box_height: Pixels,
 }
 
 /// The last painted layout: one wrapped line per `\n`-separated paragraph
@@ -421,7 +428,16 @@ impl TextInput {
             spans: Vec::new(),
             pressed_span: None,
             history: EditHistory::default(),
+            text_version: 0,
+            #[cfg(test)]
+            measure_calls: std::cell::Cell::new(0),
+            #[cfg(test)]
+            last_box_height: px(0.),
         }
+    }
+
+    fn bump_text_version(&mut self) {
+        self.text_version = self.text_version.wrapping_add(1);
     }
 
     pub fn spans(&self) -> &[Span] {
@@ -434,6 +450,7 @@ impl TextInput {
         let valid = valid_spans(&self.content, spans);
         if valid != self.spans {
             self.spans = valid;
+            self.bump_text_version();
             cx.notify();
         }
     }
@@ -482,6 +499,7 @@ impl TextInput {
         self.selection_reversed = false;
         self.spans.clear();
         self.history = EditHistory::default();
+        self.bump_text_version();
     }
 
     /// If `key` is intercepted, report it to the owner instead of handling it.
@@ -513,6 +531,7 @@ impl TextInput {
         }
         if self.placeholder.as_ref() != placeholder {
             self.placeholder = placeholder.to_owned().into();
+            self.bump_text_version();
             changed = true;
         }
         if self.intercept != intercept {
@@ -536,6 +555,7 @@ impl TextInput {
         self.will_edit(&range, text);
         self.content.replace_range(range.clone(), text);
         self.adjust_spans(&range, text.len());
+        self.bump_text_version();
         let cursor = range.start + text.len();
         self.selected_range = cursor..cursor;
         self.selection_reversed = false;
@@ -566,6 +586,7 @@ impl TextInput {
     ) {
         self.content = text.into();
         self.spans.clear();
+        self.bump_text_version();
         self.history = EditHistory::default();
         let end = self.content.len();
         self.selected_range = end..end;
@@ -881,6 +902,7 @@ impl TextInput {
         self.content = snapshot.content;
         self.selected_range = snapshot.selected_range;
         self.spans = snapshot.spans;
+        self.bump_text_version();
         self.selection_reversed = false;
         self.marked_range = None;
         self.preferred_x = None;
@@ -1292,6 +1314,7 @@ impl EntityInputHandler for TextInput {
         }
         self.content.replace_range(range.clone(), new_text);
         self.adjust_spans(&range, new_text.len());
+        self.bump_text_version();
         let cursor = range.start + new_text.len();
         self.selected_range = cursor..cursor;
         self.selection_reversed = false;
@@ -1323,6 +1346,7 @@ impl EntityInputHandler for TextInput {
         }
         self.content.replace_range(range.clone(), new_text);
         self.adjust_spans(&range, new_text.len());
+        self.bump_text_version();
         self.marked_range =
             (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
         let insertion_start_utf16 = self.offset_to_utf16(range.start);
@@ -1451,7 +1475,7 @@ struct PrepaintState {
 /// Measuring runs later, during layout, when the window's text style stack no
 /// longer holds the input's styles (a parent's `line_height(1.5)`, say), so
 /// both phases take these from the style captured while building the element.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct TextMetrics {
     font_size: Pixels,
     line_height: Pixels,
@@ -1569,6 +1593,24 @@ pub(crate) const CHIP_PAD_X: Pixels = px(3.);
 /// The corner radius of a chip's pill.
 pub(crate) const CHIP_RADIUS: Pixels = px(4.);
 
+/// Everything `InputElement`'s measured size depends on besides the known
+/// dimensions and available space Taffy passes in. While this equals the
+/// previous frame's key, GPUI keeps Taffy's cached size instead of re-measuring
+/// and dirtying every ancestor.
+#[derive(Debug, PartialEq)]
+enum InputMeasureKey {
+    /// A single-line input is always one line tall regardless of its text.
+    SingleLine { line_height: Pixels },
+    MultiLine {
+        entity_id: EntityId,
+        text_version: u64,
+        max_lines: u32,
+        font: Font,
+        metrics: TextMetrics,
+        scale_factor: f32,
+    },
+}
+
 impl Element for InputElement {
     type RequestLayoutState = ();
     type PrepaintState = Option<PrepaintState>;
@@ -1586,20 +1628,39 @@ impl Element for InputElement {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&gpui::InspectorElementId>,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         let input = self.input.clone();
         let text_style = window.text_style();
         let metrics = TextMetrics::new(&text_style, window);
-        let layout_id =
-            window.request_measured_layout(style, move |known, available, window, cx| {
+        let key = {
+            let state = input.read(cx);
+            if state.single_line() {
+                InputMeasureKey::SingleLine { line_height: metrics.line_height }
+            } else {
+                InputMeasureKey::MultiLine {
+                    entity_id: input.entity_id(),
+                    text_version: state.text_version,
+                    max_lines: state.max_lines,
+                    font: text_style.font(),
+                    metrics,
+                    scale_factor: window.scale_factor(),
+                }
+            }
+        };
+        let layout_id = window.request_keyed_measured_layout(
+            style,
+            key,
+            move |known, available, window, cx| {
                 let width = known.width.or(match available.width {
                     AvailableSpace::Definite(w) => Some(w),
                     _ => None,
                 });
                 let input = input.read(cx);
+                #[cfg(test)]
+                input.measure_calls.set(input.measure_calls.get() + 1);
                 if input.single_line() {
                     return size(width.unwrap_or_default(), metrics.line_height);
                 }
@@ -1629,7 +1690,8 @@ impl Element for InputElement {
                     n => layout.height().min(layout.line_height * n as f32),
                 };
                 size(width.unwrap_or_default(), height)
-            });
+            },
+        );
         (layout_id, ())
     }
 
@@ -1849,6 +1911,10 @@ impl Element for InputElement {
         self.input.update(cx, |input, _| {
             input.layout = Some(state.layout);
             input.last_bounds = Some(content);
+            #[cfg(test)]
+            {
+                input.last_box_height = bounds.size.height;
+            }
         });
     }
 }
@@ -2049,5 +2115,172 @@ mod tests {
         assert_eq!(sanitize_paste("https://example.com\n", true), "https://example.com");
         assert_eq!(sanitize_paste("line 1\r\nline 2\n", true), "line 1 line 2");
         assert_eq!(sanitize_paste("line 1\r\nline 2\n", false), "line 1\nline 2\n");
+    }
+
+    fn draw_input(
+        cx: &mut gpui::VisualTestContext,
+        input: &Entity<TextInput>,
+        width: Pixels,
+        font_size: Pixels,
+    ) -> Pixels {
+        let space = size(AvailableSpace::Definite(width), AvailableSpace::Definite(px(600.)));
+        let view = input.clone();
+        cx.draw(point(px(0.), px(0.)), space, move |_, _| {
+            div().w_full().text_size(font_size).line_height(font_size * 1.5).child(view)
+        });
+        cx.update(|_, cx| input.read(cx).last_box_height)
+    }
+
+    #[test]
+    fn keyed_measure_reuses_size_until_an_input_changes() {
+        let mut app = gpui::TestAppContext::single();
+        let cx = app.add_empty_window();
+        let input = cx.update(|_, cx| cx.new(|cx| TextInput::new("short", cx)));
+
+        let calls = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| input.read(cx).measure_calls.get())
+        };
+
+        // First frame measures; a repeat frame with nothing changed reuses Taffy's cache.
+        let h1 = draw_input(cx, &input, px(240.), px(14.));
+        let after_first = calls(cx);
+        assert!(after_first > 0);
+        assert_eq!(draw_input(cx, &input, px(240.), px(14.)), h1);
+        assert_eq!(calls(cx), after_first, "unchanged frame should not re-measure");
+
+        // Changing placeholder while empty invalidates and re-measures.
+        cx.update(|_, cx| {
+            input.update(cx, |i, cx| {
+                i.configure("line one\nline two\nline three", &[], 0, cx);
+            });
+        });
+        let h_placeholder = draw_input(cx, &input, px(240.), px(14.));
+        assert!(h_placeholder > h1);
+        let c = calls(cx);
+        assert!(c > after_first);
+        // Steady state again: no re-measure.
+        assert_eq!(draw_input(cx, &input, px(240.), px(14.)), h_placeholder);
+        assert_eq!(calls(cx), c);
+
+        // Typing / setting text invalidates.
+        cx.update(|window, cx| {
+            input.update(cx, |i, cx| i.set_text("hello", window, cx));
+        });
+        let h_one_line = draw_input(cx, &input, px(240.), px(14.));
+        assert!(h_one_line < h_placeholder);
+        let c = calls(cx);
+
+        // Moving the cursor alone does not invalidate layout.
+        cx.update(|_, cx| {
+            input.update(cx, |i, cx| {
+                i.selected_range = 2..2;
+                cx.notify();
+            });
+        });
+        assert_eq!(draw_input(cx, &input, px(240.), px(14.)), h_one_line);
+        assert_eq!(calls(cx), c, "cursor move should not re-measure");
+
+        // Multi-line text via insert, then undo/redo.
+        cx.update(|window, cx| {
+            input.update(cx, |i, cx| i.insert("\nsecond\nthird\nfourth", window, cx));
+        });
+        let h_four = draw_input(cx, &input, px(240.), px(14.));
+        assert!(h_four > h_one_line * 3.);
+        let c_four = calls(cx);
+        assert!(c_four > c);
+
+        // max_lines caps height and re-measures.
+        cx.update(|_, cx| {
+            input.update(cx, |i, cx| i.configure("short", &[], 2, cx));
+        });
+        let h_capped = draw_input(cx, &input, px(240.), px(14.));
+        assert!(h_capped < h_four);
+        assert!(calls(cx) > c_four);
+
+        // Uncap and verify undo shrinks back.
+        cx.update(|_, cx| {
+            input.update(cx, |i, cx| i.configure("short", &[], 0, cx));
+        });
+        let _ = draw_input(cx, &input, px(240.), px(14.));
+        let c_before_undo = calls(cx);
+        cx.update(|window, cx| {
+            input.update(cx, |i, cx| i.undo(&Undo, window, cx));
+        });
+        let h_undone = draw_input(cx, &input, px(240.), px(14.));
+        assert_eq!(h_undone, h_one_line);
+        assert!(calls(cx) > c_before_undo);
+
+        // Labelled span expands display text and re-measures.
+        let c_before_span = calls(cx);
+        cx.update(|_, cx| {
+            input.update(cx, |i, cx| {
+                i.set_spans(
+                    vec![labelled(0..5, "a very long chip label that wraps across lines")],
+                    cx,
+                );
+            });
+        });
+        let _ = draw_input(cx, &input, px(80.), px(14.));
+        assert!(calls(cx) > c_before_span);
+
+        // Resizing width wraps text and re-measures without any text change.
+        cx.update(|window, cx| {
+            input.update(cx, |i, cx| {
+                i.set_text("one two three four five six seven eight nine ten", window, cx);
+            });
+        });
+        let h_wide = draw_input(cx, &input, px(600.), px(14.));
+        let c_wide = calls(cx);
+        let h_narrow = draw_input(cx, &input, px(80.), px(14.));
+        assert!(h_narrow > h_wide);
+        assert!(calls(cx) > c_wide);
+
+        // Font size change re-measures and changes height.
+        let c_before_font = calls(cx);
+        let h_big = draw_input(cx, &input, px(600.), px(28.));
+        assert!(h_big > h_wide);
+        assert!(calls(cx) > c_before_font);
+
+        // restore() invalidates too.
+        let c_before_restore = calls(cx);
+        cx.update(|_, cx| {
+            input.update(cx, |i, _| i.restore("a\nb\nc".into(), 0));
+        });
+        let h_restored = draw_input(cx, &input, px(600.), px(14.));
+        assert!(h_restored > h_wide);
+        assert!(calls(cx) > c_before_restore);
+    }
+
+    #[test]
+    fn single_line_keyed_measure_skips_remeasure_when_text_changes() {
+        let mut app = gpui::TestAppContext::single();
+        let cx = app.add_empty_window();
+        let input = cx.update(|_, cx| {
+            cx.new(|cx| {
+                let mut i = TextInput::new("Search…", cx);
+                i.configure("Search…", &[], 1, cx);
+                i
+            })
+        });
+
+        let calls = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| input.read(cx).measure_calls.get())
+        };
+
+        let h1 = draw_input(cx, &input, px(240.), px(14.));
+        let c1 = calls(cx);
+        assert!(c1 > 0);
+
+        // Typing in a single-line input never changes its height, so Taffy keeps its size.
+        cx.update(|window, cx| {
+            input.update(cx, |i, cx| i.set_text("hello world, lots of text here", window, cx));
+        });
+        assert_eq!(draw_input(cx, &input, px(240.), px(14.)), h1);
+        assert_eq!(calls(cx), c1, "single-line text edits should not re-measure");
+
+        // Changing font size / line height invalidates.
+        let h2 = draw_input(cx, &input, px(240.), px(24.));
+        assert!(h2 > h1);
+        assert!(calls(cx) > c1);
     }
 }
