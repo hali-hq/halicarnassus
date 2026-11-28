@@ -64,6 +64,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -115,7 +116,13 @@ class ThreadViewModel(private val hub: Hub, val thread: String) : ViewModel(), T
     val transcript = hub.openThread(thread)
     val draft = TextFieldState()
     var queue by mutableStateOf(false)
+    /** User fold overrides keyed by each tool group's first item id. */
+    val foldedGroups = mutableStateMapOf<Long, Boolean>()
     private val _errors = Channel<String>(Channel.BUFFERED)
+
+    fun toggleGroup(firstItemId: Long, currentlyFolded: Boolean) {
+        foldedGroups[firstItemId] = !currentlyFolded
+    }
     val errors = _errors.receiveAsFlow()
     val attachments = Attachments(hub, viewModelScope) { _errors.trySend(it) }
 
@@ -338,7 +345,12 @@ fun ThreadScreen(hub: Hub, threadId: String, onBack: () -> Unit) {
                         }
                         empty -> EmptyState(stringResource(R.string.thread_empty))
                         else -> {
-                            val lastTurnEnd = items.indexOfLast { it.body is ItemBody.TurnEnd }
+                            val lastTurnEnd by remember(transcript) {
+                                derivedStateOf { transcript.items.indexOfLast { it.body is ItemBody.TurnEnd } }
+                            }
+                            val rows by remember(transcript, vm) {
+                                derivedStateOf { transcriptRows(transcript.items, vm.foldedGroups) }
+                            }
                             LazyColumn(
                                 state = listState,
                                 reverseLayout = true,
@@ -351,16 +363,38 @@ fun ThreadScreen(hub: Hub, threadId: String, onBack: () -> Unit) {
                                     if (running) Working()
                                 }
                                 items(
-                                    count = items.size,
-                                    key = { items[items.size - 1 - it].id },
-                                    contentType = { contentType(items[items.size - 1 - it]) },
+                                    count = rows.size,
+                                    key = { offset ->
+                                        when (val row = rows[rows.size - 1 - offset]) {
+                                            is TranscriptRow.Item -> items[row.index].id
+                                            is TranscriptRow.Header -> "group:${items[row.group.items.first].id}"
+                                        }
+                                    },
+                                    contentType = { offset ->
+                                        when (val row = rows[rows.size - 1 - offset]) {
+                                            is TranscriptRow.Item -> contentType(items[row.index])
+                                            is TranscriptRow.Header -> CONTENT_TYPE_GROUP_HEADER
+                                        }
+                                    },
                                 ) { offset ->
-                                    val ix = items.size - 1 - offset
-                                    TranscriptItem(
-                                        item = items[ix],
-                                        actions = vm,
-                                        inRunningTurn = running && ix > lastTurnEnd,
-                                    )
+                                    when (val row = rows[rows.size - 1 - offset]) {
+                                        is TranscriptRow.Item -> TranscriptItem(
+                                            item = items[row.index],
+                                            actions = vm,
+                                            inRunningTurn = running && row.index > lastTurnEnd,
+                                        )
+                                        is TranscriptRow.Header -> {
+                                            val firstId = items[row.group.items.first].id
+                                            val lastTool = (items[row.group.lastCall].body as? ItemBody.Tool)?.tool
+                                            ToolGroupHeader(
+                                                group = row.group,
+                                                lastTool = lastTool,
+                                                folded = row.folded,
+                                                inRunningTurn = running && row.group.items.first > lastTurnEnd,
+                                                onToggle = { vm.toggleGroup(firstId, row.folded) },
+                                            )
+                                        }
+                                    }
                                 }
                                 if (transcript.earlier > 0) {
                                     item(key = "earlier", contentType = "earlier") {

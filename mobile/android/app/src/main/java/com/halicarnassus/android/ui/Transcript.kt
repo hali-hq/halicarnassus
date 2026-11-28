@@ -72,6 +72,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -102,6 +103,8 @@ interface TranscriptActions {
     fun answerQuestion(item: Long, answers: List<AnswerInfo>)
 }
 
+const val CONTENT_TYPE_GROUP_HEADER = 7
+
 /** Lazy list content types, so rows of a kind reuse each other's layout. */
 fun contentType(item: ItemView): Int = when (item.body) {
     is ItemBody.User -> 0
@@ -111,6 +114,136 @@ fun contentType(item: ItemView): Int = when (item.body) {
     is ItemBody.TurnEnd -> 4
     is ItemBody.Notice -> 5
     ItemBody.Unknown -> 6
+}
+
+/**
+ * Collapsible header for a run of back-to-back tool calls, matching desktop
+ * `plugins/conversation`'s `tool_group`:
+ * - Folded: chevron, call count, latest call icon/label, aggregate status.
+ * - Unfolded: chevron and call count above the individual calls.
+ */
+@Composable
+fun ToolGroupHeader(
+    group: ToolGroup,
+    lastTool: ToolView?,
+    folded: Boolean,
+    inRunningTurn: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    val countLabel = pluralStringResource(R.plurals.tool_group_calls, group.count, group.count)
+    Row(
+        modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(
+                onClickLabel = stringResource(
+                    if (folded) R.string.action_expand_calls else R.string.action_collapse_calls,
+                ),
+            ) {
+                HalHaptics.click(view)
+                onToggle()
+            }
+            .heightIn(min = 42.dp)
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            if (folded) Icons.AutoMirrored.Outlined.KeyboardArrowRight else Icons.Outlined.KeyboardArrowDown,
+            contentDescription = null,
+            modifier = Modifier.size(16.dp),
+            tint = colors.textFaint,
+        )
+        Text(
+            countLabel,
+            style = MaterialTheme.typography.labelLarge,
+            color = colors.textMuted,
+            maxLines = 1,
+        )
+        if (folded && lastTool != null) {
+            Text("·", style = MaterialTheme.typography.labelLarge, color = colors.textFaint)
+            val labelStyle = MaterialTheme.typography.labelLarge
+            val summaryStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = CodeFont, fontSize = 12.sp)
+            val halCall = lastTool.halCall
+            if (halCall != null) {
+                Icon(
+                    painterResource(R.drawable.ic_hal_tool),
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp),
+                    tint = Color.Unspecified,
+                )
+                Text(
+                    buildAnnotatedString {
+                        withStyle(labelStyle.toSpanStyle().copy(color = colors.textMuted)) {
+                            append(halCall.title)
+                        }
+                        if (halCall.detail.isNotEmpty()) {
+                            append("  ")
+                            withStyle(summaryStyle.toSpanStyle().copy(color = colors.textFaint)) {
+                                append(halCall.detail)
+                            }
+                        }
+                    },
+                    style = labelStyle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                Icon(
+                    toolIcon(lastTool.name),
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp),
+                    tint = colors.textFaint,
+                )
+                Text(
+                    buildAnnotatedString {
+                        withStyle(labelStyle.toSpanStyle().copy(color = colors.textMuted)) {
+                            append(lastTool.name)
+                        }
+                        if (lastTool.summary.isNotEmpty()) {
+                            append("  ")
+                            withStyle(summaryStyle.toSpanStyle().copy(color = colors.textFaint)) {
+                                append(lastTool.summary)
+                            }
+                        }
+                    },
+                    style = labelStyle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            when (group.status) {
+                ToolCallStatus.Pending -> HalPill(
+                    text = stringResource(R.string.tool_group_needs_approval),
+                    fg = colors.warning,
+                    bg = colors.warningSoft,
+                )
+                ToolCallStatus.Failed -> Icon(
+                    Icons.Outlined.Close,
+                    contentDescription = stringResource(R.string.cd_tool_failed),
+                    modifier = Modifier.size(15.dp),
+                    tint = colors.danger,
+                )
+                ToolCallStatus.Running -> if (inRunningTurn) {
+                    PulsingDot(color = colors.accent, size = 7.dp)
+                }
+                ToolCallStatus.Ok -> Icon(
+                    Icons.Outlined.Check,
+                    contentDescription = stringResource(R.string.cd_tool_succeeded),
+                    modifier = Modifier.size(15.dp),
+                    tint = colors.success,
+                )
+            }
+            // Align status icon with unfolded ToolRow's status icon (to the left of its chevron).
+            Spacer(Modifier.width(16.dp))
+        }
+    }
 }
 
 @Composable

@@ -70,6 +70,8 @@
     <string name="code_plain">text</string>
     <string name="action_expand">Show details</string>
     <string name="action_collapse">Hide details</string>
+    <string name="action_expand_calls">Show calls</string>
+    <string name="action_collapse_calls">Hide calls</string>
     <string name="action_scroll_to_end">Jump to the latest</string>
 
     <!-- Content descriptions -->
@@ -133,6 +135,11 @@
     <string name="tool_output">Output</string>
     <string name="tool_error">Error</string>
     <string name="tool_truncated">Cut short: the rest is on the Mac</string>
+    <plurals name="tool_group_calls">
+        <item quantity="one">%d call</item>
+        <item quantity="other">%d calls</item>
+    </plurals>
+    <string name="tool_group_needs_approval">Needs approval</string>
     <string name="permission_ask">Allow %1$s?</string>
     <string name="permission_allow">Allow</string>
     <string name="permission_always">Always allow</string>
