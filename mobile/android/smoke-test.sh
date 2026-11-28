@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # An end-to-end smoke test of the Android app on an emulator, against the
-# fake host (mobile/core/fake-host): pair, open the new-thread form, send,
-# send while the Mac is unreachable, and stop. Each step checks what the
+# fake host (mobile/core/fake-host): fend off fake Macs that break the rules,
+# pair, open the new-thread form, send, send while the Mac is unreachable,
+# and stop. Each step checks what the
 # screen shows and that the app is still running, so a crash on any screen
 # fails it.
 #
@@ -36,13 +37,17 @@ rm -f "$OUT/failure.png" "$OUT/crash.txt"
 
 emulator_pid=""
 host_pid=""
+bad_pid=""
 cleanup() {
+  if [ -n "$bad_pid" ]; then
+    kill "$bad_pid" 2>/dev/null || true
+  fi
   if [ -n "$host_pid" ]; then
     kill -CONT "$host_pid" 2>/dev/null || true
     kill "$host_pid" 2>/dev/null || true
   fi
   adb shell rm -f /sdcard/ui.xml >/dev/null 2>&1 || true
-  rm -f "$OUT/fake-host.log" "$OUT/emulator.log"
+  rm -f "$OUT/fake-host.log" "$OUT/bad-host.log" "$OUT/emulator.log"
   if [ -n "$emulator_pid" ]; then
     adb emu kill >/dev/null 2>&1 || true
     for _ in $(seq 1 20); do kill -0 "$emulator_pid" 2>/dev/null || break; sleep 1; done
@@ -160,6 +165,53 @@ for _ in $(seq 1 20); do
 done
 [ -n "$pairing" ] || fail "the fake host printed no pairing text"
 
+# Pair with a fake host started with `--misbehave $1` on a port of its own,
+# as something on the local network pretending to be the Mac might: the app
+# must stay up, show its own words matching $2 (never the host's), and go
+# back to the pair screen.
+misbehaving() {
+  local how=$1 expect=$2 bad_port=$((PORT + 1)) link=""
+  "$CORE/target/debug/fake-host" --port "$bad_port" --lan "10.0.2.2:$bad_port" --misbehave "$how" \
+    > "$OUT/bad-host.log" 2>&1 &
+  bad_pid=$!
+  for _ in $(seq 1 20); do
+    link=$(sed -n 's/^pairing link: //p' "$OUT/bad-host.log")
+    [ -n "$link" ] && break
+    sleep 0.5
+  done
+  [ -n "$link" ] || fail "the $how host printed no pairing text"
+  wait_for "Or paste the pairing code"
+  tap "Or paste the pairing code"
+  type_text "$link"
+  adb shell input keyevent KEYCODE_ENTER
+  wait_for "$expect" 30
+  grep -q "misbehaved" "$OUT/bad-host.log" || fail "the $how host never got to misbehave"
+  views | grep -qi "evil.example" && fail "the app showed a refusal's own words"
+  alive
+  if [ "$how" = pings ]; then
+    for _ in $(seq 1 15); do grep -q "the app hung up" "$OUT/bad-host.log" && break; sleep 1; done
+    grep -o "[0-9]* pings; the app hung up" "$OUT/bad-host.log" | head -1 \
+      || fail "the app kept taking pings"
+  fi
+  if [ "$how" = huge ]; then
+    # It hung up on the header, rather than reading the gigabyte after it.
+    for _ in $(seq 1 15); do grep -q "hung up after" "$OUT/bad-host.log" && break; sleep 1; done
+    grep -o "hung up after [0-9]* KiB" "$OUT/bad-host.log" || fail "the app kept reading a 1 GiB frame"
+  fi
+  tap "Cancel|Scan a new code"
+  kill "$bad_pid" 2>/dev/null || true
+  wait "$bad_pid" 2>/dev/null || true
+  bad_pid=""
+}
+
+echo "== fake Macs"
+adb shell am start -n "$APP/.MainActivity" >/dev/null
+misbehaving huge "The Mac sent more than this app accepts"
+misbehaving deflate "The Mac offered compression.*"
+misbehaving redirect "The Mac answered with HTTP 302.*"
+misbehaving refusal "The Mac has no pairing code on offer.*"
+misbehaving pings "What answered keeps pinging.*"
+
 echo "== pair"
 adb shell am start -n "$APP/.MainActivity" >/dev/null
 wait_for "Or paste the pairing code"
@@ -201,7 +253,7 @@ wait_for "Message" 60                  # the turn ended
 
 echo "== send while the Mac is unreachable"
 kill -STOP "$host_pid"
-wait_for "Can't reach.*" 60
+wait_for "Can't reach.*" 90   # 40-60 s to notice
 tap "Message"
 type_text "smoke offline"
 tap "Send"
@@ -239,7 +291,7 @@ kill -STOP "$host_pid"
 tap "Message"
 type_text "smoke sent"
 tap "Send"
-wait_for "Can't reach.*" 60
+wait_for "Can't reach.*" 90   # 40-60 s to notice
 wait_for "Waiting to send.*" 5
 tap "Cancel"
 wait_for "Already sent" 5
@@ -278,7 +330,7 @@ wait_for "Or paste the pairing code" 10
 tap "Or paste the pairing code"
 type_text "$pairing"
 adb shell input keyevent KEYCODE_ENTER
-wait_for "Pairing was interrupted.*" 20
+wait_for "The Mac has no pairing code on offer.*" 20
 
 alive
 echo "PASS"

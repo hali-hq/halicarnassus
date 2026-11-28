@@ -3,15 +3,17 @@
 
 use std::sync::Mutex;
 
-use hal_remote_proto::secure::{Channel, HostOpening};
+use hal_remote_proto::secure::{self, Channel, HostOpening};
 use hal_remote_proto::{ClientMessage, ReplyResult, Response, ServerMessage};
+use tungstenite::Message;
 
 use super::*;
+use crate::wire::tests::Server;
 
 /// What the fake platform was asked to do.
 #[derive(Debug, PartialEq)]
 enum Call {
-    Open(u64, String),
+    Open(u64, String, u16),
     Send(u64, Vec<u8>),
     Close(u64),
     Timer(u64, u64),
@@ -23,6 +25,8 @@ enum Call {
 #[derive(Default)]
 struct Fake {
     calls: Mutex<Vec<Call>>,
+    /// Bytes handed over and not yet reported written.
+    unwritten: std::sync::atomic::AtomicU64,
 }
 
 impl Fake {
@@ -33,14 +37,21 @@ impl Fake {
     fn push(&self, call: Call) {
         self.calls.lock().unwrap().push(call);
     }
+
+    /// Report everything handed over so far as written (a fast network).
+    fn write_all(&self, client: &HalClient) {
+        let bytes = self.unwritten.swap(0, std::sync::atomic::Ordering::Relaxed);
+        client.on_written(1, bytes);
+    }
 }
 
 impl Platform for Fake {
-    fn open_socket(&self, conn: u64, url: String) {
-        self.push(Call::Open(conn, url));
+    fn open_socket(&self, conn: u64, host: String, port: u16) {
+        self.push(Call::Open(conn, host, port));
     }
-    fn send_frame(&self, conn: u64, frame: Vec<u8>) {
-        self.push(Call::Send(conn, frame));
+    fn send_bytes(&self, conn: u64, bytes: Vec<u8>) {
+        self.unwritten.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.push(Call::Send(conn, bytes));
     }
     fn close_socket(&self, conn: u64) {
         self.push(Call::Close(conn));
@@ -59,32 +70,58 @@ impl Platform for Fake {
     }
 }
 
-fn sent(calls: &[Call]) -> Vec<&[u8]> {
+/// The bytes written on connection 1, joined.
+fn sent(calls: &[Call]) -> Vec<u8> {
     calls
         .iter()
         .filter_map(|c| match c {
-            Call::Send(1, frame) => Some(frame.as_slice()),
+            Call::Send(1, bytes) => Some(bytes.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect()
+}
+
+/// The binary messages in `calls`, as `server` hears them.
+fn messages(server: &mut Server, calls: &[Call]) -> Vec<Vec<u8>> {
+    server
+        .hear(&sent(calls))
+        .into_iter()
+        .filter_map(|m| match m {
+            Message::Binary(bytes) => Some(bytes.to_vec()),
             _ => None,
         })
         .collect()
 }
 
+/// Connection 1 comes up and upgrades: returns the server's side, and the
+/// app's opening (the first message of the handshake).
+fn upgrade(fake: &Fake, client: &HalClient) -> (Server, Vec<u8>) {
+    client.on_connected(1);
+    let request = sent(&fake.take());
+    client.on_data(1, Server::upgrade(&request, ""));
+    let mut server = Server::new();
+    let opening = messages(&mut server, &fake.take()).remove(0);
+    (server, opening)
+}
+
 /// The Mac's side: unseal what the app sent, seal what it says back.
-struct Mac(Channel);
+struct Mac(Server, Channel);
 
 impl Mac {
     fn last(&mut self, calls: &[Call]) -> ClientMessage {
-        sent(calls)
-            .into_iter()
-            .filter_map(|frame| self.0.open_json::<ClientMessage>(frame).unwrap())
+        messages(&mut self.0, calls)
+            .iter()
+            .filter_map(|frame| self.1.open_json::<ClientMessage>(frame).unwrap())
             .last()
             .expect("a request")
     }
 
     fn reply(&mut self, client: &HalClient, id: u64, response: Response) {
         let message = ServerMessage::Reply { id, result: ReplyResult::Ok(response) };
-        for frame in self.0.seal_json(&message).unwrap() {
-            client.on_binary(1, frame);
+        for frame in self.1.seal_json(&message).unwrap() {
+            client.on_data(1, self.0.say(Message::binary(frame)));
         }
     }
 }
@@ -110,19 +147,14 @@ fn pairs_then_answers_requests() {
     client.set_server(link.paths.clone(), Credentials::PairingCode { code: link.code });
     assert_eq!(
         fake.take(),
-        [
-            Call::Open(1, "ws://mac.tail.ts.net:7841/v1/ws".into()),
-            Call::Timer(1, 15_000),
-            Call::Wake
-        ]
+        [Call::Open(1, "mac.tail.ts.net".into(), 7841), Call::Timer(1, 15_000), Call::Wake]
     );
     assert_eq!(client.take_changes().connection, Some(ConnectionState::Connecting { attempt: 0 }));
 
-    client.on_open(1);
-    let calls = fake.take();
-    let (reply, channel) = HostOpening::read(sent(&calls)[0]).unwrap().accept(CODE).unwrap();
-    let mut mac = Mac(channel);
-    client.on_binary(1, reply);
+    let (mut server, opening) = upgrade(&fake, &client);
+    let (reply, channel) = HostOpening::read(&opening).unwrap().accept(CODE).unwrap();
+    client.on_data(1, server.say(Message::binary(reply)));
+    let mut mac = Mac(server, channel);
     let hello = mac.last(&fake.take());
     assert!(matches!(hello.request, Request::Hello { device_name: Some(_), .. }));
     let welcome = proto::Welcome {
@@ -188,8 +220,8 @@ fn pairs_then_answers_requests() {
         id: request.id,
         result: ReplyResult::Error("This thread runs on Claude Code.".into()),
     };
-    for frame in mac.0.seal_json(&refused).unwrap() {
-        client.on_binary(1, frame);
+    for frame in mac.1.seal_json(&refused).unwrap() {
+        client.on_data(1, mac.0.say(Message::binary(frame)));
     }
     let error = futures_executor::block_on(set_mode).unwrap_err();
     assert_eq!(error.to_string(), "This thread runs on Claude Code.");
@@ -212,14 +244,14 @@ fn reentrant_calls_queue_behind_the_drain() {
         log: Mutex<Vec<String>>,
     }
     impl Platform for Reenter {
-        fn open_socket(&self, conn: u64, _url: String) {
+        fn open_socket(&self, conn: u64, _host: String, _port: u16) {
             self.log.lock().unwrap().push(format!("open {conn}"));
             let client = self.client.lock().unwrap().clone().unwrap();
-            client.on_open(conn);
+            client.on_connected(conn);
         }
-        fn send_frame(&self, _conn: u64, frame: Vec<u8>) {
-            let opening = HostOpening::read(&frame).is_ok();
-            self.log.lock().unwrap().push(format!("send opening={opening}"));
+        fn send_bytes(&self, _conn: u64, bytes: Vec<u8>) {
+            let upgrade = bytes.starts_with(b"GET /v1/ws ");
+            self.log.lock().unwrap().push(format!("send upgrade={upgrade}"));
         }
         fn close_socket(&self, _conn: u64) {}
         fn set_timer(&self, _timer: u64, _delay_ms: u64) {}
@@ -236,7 +268,7 @@ fn reentrant_calls_queue_behind_the_drain() {
     let paths =
         MacPaths { mac_id: MAC_ID.into(), tailnet: Some("m.tail.ts.net:1".into()), lan: None };
     client.set_server(paths, Credentials::PairingCode { code });
-    assert_eq!(*platform.log.lock().unwrap(), ["open 1", "wake", "send opening=true"]);
+    assert_eq!(*platform.log.lock().unwrap(), ["open 1", "wake", "send upgrade=true"]);
     *platform.client.lock().unwrap() = None;
 }
 
@@ -256,4 +288,183 @@ fn pairing_text_is_read_by_the_protocols_rules() {
     assert!(parse_pairing_link(local, true).is_some());
     let v2 = format!("HAL-PAIR-2 mac.tail.ts.net:7841 {CODE}");
     assert_eq!(parse_pairing_link(v2, true), None);
+}
+
+/// A paired client dialling the Mac by its local address then Tailscale.
+fn dialling(fake: &Arc<Fake>) -> Arc<HalClient> {
+    let client = HalClient::new(fake.clone(), "Pixel".into(), false, false);
+    let paths = MacPaths {
+        mac_id: MAC_ID.into(),
+        tailnet: Some("mac.tail.ts.net:7841".into()),
+        lan: Some("192.168.1.5:7842".into()),
+    };
+    let token = Secret::new("tok".into());
+    client.set_server(paths, Credentials::Device { device_id: "dev".into(), token });
+    assert!(fake.take().contains(&Call::Open(1, "192.168.1.5".into(), 7842)));
+    client
+}
+
+/// The connection was closed, and the next path dialled.
+fn moved_on(fake: &Fake) {
+    let calls = fake.take();
+    assert!(calls.contains(&Call::Close(1)), "{calls:?}");
+    assert!(calls.contains(&Call::Open(2, "mac.tail.ts.net".into(), 7841)), "{calls:?}");
+}
+
+#[test]
+fn a_fake_endpoint_cant_make_the_app_keep_a_big_message() {
+    // Before the handshake: a header announcing a gigabyte is the end of
+    // it, with nothing of it kept; the app tries Tailscale.
+    let fake = Arc::new(Fake::default());
+    let client = dialling(&fake);
+    upgrade(&fake, &client);
+    let mut header = vec![0x82, 127];
+    header.extend_from_slice(&(1u64 << 30).to_be_bytes());
+    client.on_data(1, header);
+    moved_on(&fake);
+    // A big refusal is no different.
+    let fake = Arc::new(Fake::default());
+    let client = dialling(&fake);
+    let (mut server, _) = upgrade(&fake, &client);
+    let text = format!(r#"{{"reason":"other","message":"{}"}}"#, "x".repeat(2000));
+    client.on_data(1, server.say(Message::text(text)));
+    moved_on(&fake);
+    // Nor is a redirect to somewhere the checks would never dial.
+    let fake = Arc::new(Fake::default());
+    let client = dialling(&fake);
+    client.on_connected(1);
+    fake.take();
+    client.on_data(1, b"HTTP/1.1 302 Found\r\nLocation: ws://203.0.113.9/v1/ws\r\n\r\n".to_vec());
+    moved_on(&fake);
+    assert!(!format!("{:?}", fake.take()).contains("203.0.113.9"));
+    // Nor an offer of compression.
+    let fake = Arc::new(Fake::default());
+    let client = dialling(&fake);
+    client.on_connected(1);
+    let request = sent(&fake.take());
+    let reply = Server::upgrade(&request, "Sec-WebSocket-Extensions: permessage-deflate\r\n");
+    client.on_data(1, reply);
+    moved_on(&fake);
+}
+
+#[test]
+fn the_wire_takes_sealed_frames_once_the_mac_proved_itself() {
+    let fake = Arc::new(Fake::default());
+    let client = dialling(&fake);
+    let (mut server, opening) = upgrade(&fake, &client);
+    let (reply, channel) = HostOpening::read(&opening).unwrap().accept("tok").unwrap();
+    // The reply and the next frame in one chunk: the limit rises between them.
+    let mut mac = Mac(server, channel);
+    let mut bytes = mac.0.say(Message::binary(reply));
+    let hello_id = 1;
+    let welcome = proto::Welcome {
+        protocol: proto::PROTOCOL,
+        host_name: "Studio".into(),
+        host_version: "1".into(),
+        device_id: "dev".into(),
+        token: None,
+        mac_id: MAC_ID.into(),
+        tailnet: None,
+        lan_port: None,
+        plugins: (0..3000)
+            .map(|i| proto::PluginName { id: format!("p{i}"), name: format!("Plugin {i}") })
+            .collect(),
+    };
+    let message =
+        ServerMessage::Reply { id: hello_id, result: ReplyResult::Ok(Response::Welcome(welcome)) };
+    let frames = mac.1.seal_json(&message).unwrap();
+    assert!(frames.len() > 1 && frames[0].len() > secure::MAX_OPENING);
+    for frame in frames {
+        bytes.extend(mac.0.say(Message::binary(frame)));
+    }
+    client.on_data(1, bytes);
+    assert!(!fake.take().contains(&Call::Close(1)));
+    assert!(matches!(client.connection(), ConnectionState::Connected { .. }));
+    server = mac.0;
+    // Pinged when quiet, answered: still connected; then silence (a whole
+    // idle period after the ping was written) ends it.
+    fake.write_all(&client);
+    client.on_idle(1);
+    let heard = server.hear(&sent(&fake.take()));
+    assert!(matches!(heard[..], [Message::Ping(_)]), "{heard:?}");
+    fake.write_all(&client);
+    client.on_data(1, server.say(Message::Pong(Default::default())));
+    client.on_idle(1);
+    fake.take();
+    fake.write_all(&client);
+    client.on_idle(1);
+    assert!(!fake.take().contains(&Call::Close(1)));
+    client.on_idle(1);
+    assert!(fake.take().contains(&Call::Close(1)));
+    assert!(matches!(
+        client.connection(),
+        ConnectionState::Connecting { .. } | ConnectionState::Waiting { .. }
+    ));
+}
+
+#[test]
+fn a_big_upload_over_a_slow_network_goes_out_as_writes_finish() {
+    let fake = Arc::new(Fake::default());
+    let client = dialling(&fake);
+    let (server, opening) = upgrade(&fake, &client);
+    let (reply, channel) = HostOpening::read(&opening).unwrap().accept("tok").unwrap();
+    let mut mac = Mac(server, channel);
+    client.on_data(1, mac.0.say(Message::binary(reply)));
+    let hello = mac.last(&fake.take());
+    let welcome = proto::Welcome {
+        protocol: proto::PROTOCOL,
+        host_name: "Studio".into(),
+        host_version: "1".into(),
+        device_id: "dev".into(),
+        token: None,
+        mac_id: MAC_ID.into(),
+        tailnet: None,
+        lan_port: None,
+        plugins: Vec::new(),
+    };
+    mac.reply(&client, hello.id, Response::Welcome(welcome));
+    fake.take();
+    fake.write_all(&client);
+    fake.unwritten.store(0, std::sync::atomic::Ordering::Relaxed);
+    // 20 MiB of photo: base64 makes it 27, in sealed frames, all at once.
+    let photo: Vec<u8> = (0..20 * 1024 * 1024).map(|i: u32| (i % 251) as u8).collect();
+    let upload = start(client.upload("photo.jpg".into(), "image/jpeg".into(), photo.clone()));
+    // A slow writer, 256 KiB at a time, and nothing read meanwhile (so the
+    // app idles, and pings): never more than a window out with it, the
+    // ping answered once the Mac gets it, and the upload arrives whole.
+    let mut out: Vec<u8> = Vec::new();
+    let mut frames = Vec::new();
+    let mut pings = 0;
+    loop {
+        out.extend(sent(&fake.take()));
+        assert!(out.len() < 1024 * 1024 + secure::MAX_FRAME + 16, "{}", out.len());
+        if out.is_empty() {
+            break;
+        }
+        client.on_idle(1);
+        let step = out.len().min(256 * 1024);
+        let written: Vec<u8> = out.drain(..step).collect();
+        for message in mac.0.hear(&written) {
+            match message {
+                Message::Binary(frame) => frames.push(frame.to_vec()),
+                Message::Ping(_) => {
+                    pings += 1;
+                    client.on_data(1, mac.0.say(Message::Pong(Default::default())));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        client.on_written(1, step as u64);
+    }
+    assert!(pings >= 1);
+    assert!(matches!(client.connection(), ConnectionState::Connected { .. }));
+    let request = frames
+        .iter()
+        .filter_map(|frame| mac.1.open_json::<ClientMessage>(frame).unwrap())
+        .last()
+        .expect("the upload");
+    let Request::Upload { data_base64, .. } = &request.request else { panic!() };
+    assert_eq!(BASE64.decode(data_base64).unwrap(), photo);
+    mac.reply(&client, request.id, Response::Uploaded { upload: proto::Upload("up1".into()) });
+    assert_eq!(futures_executor::block_on(upload).unwrap(), "up1");
 }

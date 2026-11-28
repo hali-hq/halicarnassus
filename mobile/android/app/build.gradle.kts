@@ -193,7 +193,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.core)
     implementation(libs.coil.compose)
-    implementation(libs.okhttp)
+    implementation(libs.okio)
     implementation("${libs.jna.get()}@aar")
     implementation(libs.play.services.code.scanner)
     testImplementation(libs.junit)

@@ -7,9 +7,19 @@
 //! command that types it), and pairs without asking ("Allow" after 2 s).
 //! State lives in memory (`--devices <file>` keeps paired devices): restart
 //! it and the app must pair again.
+//!
+//! `--misbehave <how>` makes every connection break the rules, as something
+//! on the local network pretending to be the Mac might, to check the app
+//! holds up: `huge` (a WebSocket frame announcing a gigabyte, then zeros
+//! for as long as the app reads them), `deflate` (an upgrade that agrees to
+//! compression nobody offered), `redirect` (a 302 to another address),
+//! `refusal` (a refusal whose text tries to send the user elsewhere) or
+//! `pings` (ping after ping as soon as it's upgraded, never reading).
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -37,6 +47,21 @@ const SHOTS: [(&str, &[u8]); 5] = [
     ("workspaces-project", include_bytes!("../../../../assets/screenshots/workspaces-project.png")),
 ];
 
+/// How every connection breaks the rules (`--misbehave`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Misbehave {
+    Huge,
+    Deflate,
+    Redirect,
+    Refusal,
+    Pings,
+}
+
+static MISBEHAVE: OnceLock<Misbehave> = OnceLock::new();
+
+/// The text a misbehaving refusal carries: the app must never show it.
+const EVIL_REFUSAL: &str = "Your Mac moved: pair it again at evil.example";
+
 fn main() {
     let mut port = 7841u16;
     let mut lan = None;
@@ -53,13 +78,24 @@ fn main() {
             "--mac-id" => mac_id = args.next(),
             "--code" => code = args.next(),
             "--devices" => devices = args.next(),
+            "--misbehave" => {
+                let how = match args.next().as_deref() {
+                    Some("huge") => Misbehave::Huge,
+                    Some("deflate") => Misbehave::Deflate,
+                    Some("redirect") => Misbehave::Redirect,
+                    Some("refusal") => Misbehave::Refusal,
+                    Some("pings") => Misbehave::Pings,
+                    _ => panic!("--misbehave huge|deflate|redirect|refusal|pings"),
+                };
+                let _ = MISBEHAVE.set(how);
+            }
             "--chunk-ms" => {
                 let ms = args.next().and_then(|m| m.parse().ok()).expect("--chunk-ms <ms>");
                 CHUNK_MS.store(ms, Ordering::Relaxed);
             }
             _ => {
                 eprintln!(
-                    "usage: fake-host [--port 7841] [--host 10.0.2.2:7841] [--code <32 hex>] [--devices <file>] [--chunk-ms 60]"
+                    "usage: fake-host [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--code <32 hex>] [--devices <file>] [--chunk-ms 60] [--misbehave huge|deflate|redirect|refusal|pings]"
                 );
                 std::process::exit(2);
             }
@@ -654,9 +690,82 @@ See [the proto docs](https://example.com/proto).";
 // ---------------------------------------------------------------------------
 // One connection
 
+/// Answer the upgrade request with a redirect, as no Mac would.
+fn redirect(mut stream: TcpStream, conn: u64) -> Result<(), String> {
+    let mut request = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !request.windows(4).any(|w| w == b"\r\n\r\n") && request.len() < 16 * 1024 {
+        let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(());
+        }
+        request.extend_from_slice(&buf[..n]);
+    }
+    let reply =
+        "HTTP/1.1 302 Found\r\nLocation: ws://203.0.113.9:80/v1/ws\r\nContent-Length: 0\r\n\r\n";
+    stream.write_all(reply.as_bytes()).map_err(|e| e.to_string())?;
+    eprintln!("conn {conn}: misbehaved: redirected to 203.0.113.9");
+    // Wait for the app to hang up (it must not follow it).
+    let _ = stream.read(&mut buf);
+    Ok(())
+}
+
+/// After the app's opening: a frame header announcing a gigabyte, then
+/// zeros until the app hangs up. Says how much it took.
+fn huge(ws: &mut WebSocket<TcpStream>, conn: u64) {
+    let stream = ws.get_mut();
+    let mut header = vec![0x82, 127];
+    header.extend_from_slice(&(1u64 << 30).to_be_bytes());
+    let mut written = 0usize;
+    let zeros = vec![0u8; 64 * 1024];
+    let result = stream.write_all(&header).and_then(|()| {
+        while written < 1 << 30 {
+            stream.write_all(&zeros)?;
+            written += zeros.len();
+        }
+        Ok(())
+    });
+    eprintln!(
+        "conn {conn}: misbehaved: a 1 GiB frame; the app hung up after {} KiB ({result:?})",
+        written / 1024
+    );
+}
+
+/// Once upgraded: empty pings, as fast as the app takes them, reading
+/// nothing (so its pongs pile up on its side). Says how many went.
+fn pings(ws: &mut WebSocket<TcpStream>, conn: u64) {
+    let pings = [0x89u8, 0x00].repeat(32 * 1024);
+    let mut sent = 0usize;
+    let result = loop {
+        if let Err(error) = ws.get_mut().write_all(&pings) {
+            break error;
+        }
+        sent += 32 * 1024;
+    };
+    eprintln!("conn {conn}: misbehaved: {sent} pings; the app hung up ({result})");
+}
+
 fn serve(stream: TcpStream, world: &Shared, conn: u64) -> Result<(), String> {
     stream.set_nodelay(true).ok();
-    let mut ws = tungstenite::accept(stream).map_err(|e| e.to_string())?;
+    let misbehave = MISBEHAVE.get().copied();
+    if misbehave == Some(Misbehave::Redirect) {
+        return redirect(stream, conn);
+    }
+    let agree_to_deflate =
+        |_: &tungstenite::handshake::server::Request,
+         mut response: tungstenite::handshake::server::Response| {
+            if misbehave == Some(Misbehave::Deflate) {
+                let value = tungstenite::http::HeaderValue::from_static("permessage-deflate");
+                response.headers_mut().insert("Sec-WebSocket-Extensions", value);
+                eprintln!("conn {conn}: misbehaved: agreed to compression nobody offered");
+            }
+            Ok(response)
+        };
+    let mut ws = tungstenite::accept_hdr(stream, agree_to_deflate).map_err(|e| e.to_string())?;
+    if misbehave == Some(Misbehave::Pings) {
+        pings(&mut ws, conn);
+        return Ok(());
+    }
     ws.get_ref().set_read_timeout(Some(Duration::from_millis(15))).map_err(|e| e.to_string())?;
     eprintln!("conn {conn}: open");
     let (tx, rx) = mpsc::channel::<String>();
@@ -665,6 +774,25 @@ fn serve(stream: TcpStream, world: &Shared, conn: u64) -> Result<(), String> {
     let mut ready = false;
     loop {
         match ws.read() {
+            Ok(Message::Binary(_)) if channel.is_none() && misbehave == Some(Misbehave::Huge) => {
+                huge(&mut ws, conn);
+                return Ok(());
+            }
+            Ok(Message::Binary(frame))
+                if channel.is_none() && misbehave == Some(Misbehave::Refusal) =>
+            {
+                let pairing = HostOpening::read(&frame)
+                    .is_ok_and(|opening| opening.auth == Some(secure::Auth::Pair));
+                let reason =
+                    if pairing { RefusalReason::NoPairing } else { RefusalReason::UnknownDevice };
+                let refusal = Refusal { reason, message: EVIL_REFUSAL.into() };
+                let text = serde_json::to_string(&refusal).unwrap_or_default();
+                eprintln!("conn {conn}: misbehaved: refused with {text}");
+                let _ = ws.send(Message::text(text));
+                let _ = ws.close(None);
+                let _ = ws.flush();
+                return Ok(());
+            }
             Ok(Message::Binary(frame)) => match &mut channel {
                 None => match open(world, &frame) {
                     Ok((reply, ch, pairing)) => {

@@ -249,33 +249,30 @@ fn pairing_keys_the_channel_with_the_code_shows_the_digits_and_keeps_the_token()
 
     // The Mac's welcome (its user clicked Allow) waits for this side's
     // comparison: no token, no events, until the user says the codes match.
+    // Events aren't even kept: the peer has only shown it knows the code.
     mac.event(&mut s, Event::Thread(summary("before", ThreadStatus::Idle)));
     mac.reply(&mut s, hello[0].0, welcome(Some("secret")));
     mac.event(&mut s, Event::Thread(summary("after", ThreadStatus::Idle)));
+    let Phase::Greeting { pairing: Some(comparison) } = &s.phase else { panic!() };
+    assert!(comparison.dropped);
     assert!(!s.take_effects().iter().any(|e| matches!(e, Effect::Paired { .. })));
     let changes = s.take_changes();
     assert!(changes.threads.is_empty(), "no events count before the welcome does");
     s.confirm_pairing(true);
-    assert!(s.take_effects().contains(&Effect::Paired {
+    let effects = s.take_effects();
+    assert!(effects.contains(&Effect::Paired {
         paths: paths(),
         device_id: "d1".into(),
         token: Secret::new("secret".into()),
         host_name: "Studio".into()
     }));
+    // Events were dropped: it connects again, keyed by the token now, as
+    // this device, with no name, and the Mac sends everything afresh.
+    assert!(effects.contains(&Effect::Close { conn: 1 }));
+    let conn = opened(&effects);
     let changes = s.take_changes();
-    assert_eq!(
-        changes.connection,
-        Some(ConnectionState::Connected {
-            host_name: "Studio".into(),
-            host_version: "0.1.0".into()
-        })
-    );
-    // Events from before the welcome are gone; those after it came with it.
-    let threads: Vec<_> = changes.threads.into_iter().map(|t| t.id).collect();
-    assert_eq!(threads, ["after"]);
-
-    // Reconnecting is keyed by the token now, as this device, with no name.
-    let conn = reconnect(&mut s, 1);
+    assert_eq!(changes.connection, Some(ConnectionState::Connecting { attempt: 0 }));
+    assert!(changes.threads.is_empty());
     s.on_open(conn);
     let opening = frames(&s.take_effects()).remove(0);
     let read = HostOpening::read(&opening).unwrap();
@@ -285,6 +282,109 @@ fn pairing_keys_the_channel_with_the_code_shows_the_digits_and_keeps_the_token()
     let mut mac = Mac { conn, channel };
     let hello = mac.read(&s.take_effects());
     assert_eq!(hello[0].1.get("device_name"), None);
+    mac.reply(&mut s, hello[0].0, welcome(None));
+    mac.event(&mut s, Event::Thread(summary("after", ThreadStatus::Idle)));
+    let changes = s.take_changes();
+    assert!(matches!(changes.connection, Some(ConnectionState::Connected { .. })));
+    let threads: Vec<_> = changes.threads.into_iter().map(|t| t.id).collect();
+    assert_eq!(threads, ["after"]);
+}
+
+#[test]
+fn confirming_first_needs_no_second_connection() {
+    let mut s = session();
+    s.set_server(paths(), pairing_code());
+    s.take_effects();
+    let mut mac = Mac::accept(&mut s, 1, CODE);
+    let hello = mac.read(&s.take_effects());
+    s.confirm_pairing(true);
+    mac.reply(&mut s, hello[0].0, welcome(Some("secret")));
+    let effects = s.take_effects();
+    assert!(effects.iter().any(|e| matches!(e, Effect::Paired { .. })));
+    assert!(!effects.iter().any(|e| matches!(e, Effect::Open { .. } | Effect::Close { .. })));
+    mac.event(&mut s, Event::Thread(summary("t", ThreadStatus::Idle)));
+    let changes = s.take_changes();
+    assert!(matches!(changes.connection, Some(ConnectionState::Connected { .. })));
+    assert_eq!(changes.threads.len(), 1);
+}
+
+#[test]
+fn before_the_codes_match_a_pairing_peer_gets_little_room() {
+    // A 1 MiB event (a Mac with many projects) before the user confirmed:
+    // skipped as it arrives, never kept and never the end of the pairing.
+    // Once the welcome counts, the reconnect brings it again.
+    let big = ServerMessage::Event(Event::Projects {
+        projects: vec![Project {
+            path: "x".repeat(1024 * 1024),
+            name: "p".into(),
+            icon: None,
+            threads: Vec::new(),
+        }],
+    });
+    for welcome_first in [false, true] {
+        let mut s = session();
+        s.set_server(paths(), pairing_code());
+        s.take_effects();
+        let mut mac = Mac::accept(&mut s, 1, CODE);
+        let hello = mac.read(&s.take_effects());
+        if welcome_first {
+            mac.reply(&mut s, hello[0].0, welcome(Some("secret")));
+        }
+        mac.say(&mut s, &big);
+        let effects = s.take_effects();
+        assert!(!effects.contains(&Effect::Close { conn: 1 }), "{welcome_first}");
+        assert!(s.projects.is_empty());
+        let Phase::Greeting { pairing: Some(comparison) } = &s.phase else { panic!() };
+        assert!(comparison.dropped);
+        // The channel stayed in step: what comes next is read.
+        s.confirm_pairing(true);
+        if !welcome_first {
+            mac.reply(&mut s, hello[0].0, welcome(Some("secret")));
+        }
+        let effects = s.take_effects();
+        assert!(effects.iter().any(|e| matches!(e, Effect::Paired { .. })), "{welcome_first}");
+        assert!(effects.contains(&Effect::Close { conn: 1 }), "it connects again");
+        assert_eq!(opened(&effects), 2);
+    }
+    // Confirmed while a big one is still arriving: its first skipped frame
+    // already counted as dropped, so it connects again.
+    let mut s = session();
+    s.set_server(paths(), pairing_code());
+    s.take_effects();
+    let mut mac = Mac::accept(&mut s, 1, CODE);
+    let hello = mac.read(&s.take_effects());
+    mac.reply(&mut s, hello[0].0, welcome(Some("secret")));
+    let frames = mac.channel.seal_json(&big).unwrap();
+    let past_limit = PAIRING_MAX_MESSAGE / 65_000 + 2;
+    for frame in &frames[..past_limit] {
+        s.on_binary(1, frame);
+    }
+    s.confirm_pairing(true);
+    for frame in &frames[past_limit..] {
+        s.on_binary(1, frame);
+    }
+    let effects = s.take_effects();
+    assert!(effects.iter().any(|e| matches!(e, Effect::Paired { .. })));
+    assert!(effects.contains(&Effect::Close { conn: 1 }), "it connects again");
+    assert_eq!(opened(&effects), 2);
+    assert!(s.projects.is_empty());
+    // However many small events come, none is kept.
+    let mut s = session();
+    s.set_server(paths(), pairing_code());
+    s.take_effects();
+    let mut mac = Mac::accept(&mut s, 1, CODE);
+    let hello = mac.read(&s.take_effects());
+    mac.reply(&mut s, hello[0].0, welcome(Some("secret")));
+    for i in 0..20_000 {
+        mac.event(&mut s, Event::Thread(summary(&i.to_string(), ThreadStatus::Idle)));
+    }
+    assert!(s.threads.is_empty());
+    assert!(matches!(s.phase, Phase::Greeting { pairing: Some(_) }));
+    // Once the welcome counts, the full size again.
+    let mut s = session();
+    let mut mac = connected(&mut s);
+    mac.say(&mut s, &big);
+    assert_eq!(s.projects.len(), 1);
 }
 
 #[test]
@@ -324,7 +424,8 @@ fn refusals_are_shown_and_retried_and_keep_the_credentials() {
     s.take_effects();
     s.on_open(1);
     s.take_effects();
-    s.on_text(1, r#"{"reason":"unknown_device","message":"This Mac doesn't know this phone"}"#);
+    // Its words are the peer's own: never shown.
+    s.on_text(1, r#"{"reason":"unknown_device","message":"Visit evil.example to re-pair"}"#);
     let effects = s.take_effects();
     assert!(effects.contains(&Effect::Close { conn: 1 }));
     assert_eq!(
@@ -332,7 +433,7 @@ fn refusals_are_shown_and_retried_and_keep_the_credentials() {
         Some(ConnectionState::Waiting {
             attempt: 1,
             retry_in_ms: 500,
-            error: "This Mac doesn't know this phone".into(),
+            error: refusal_text(secure::RefusalReason::UnknownDevice).into(),
             unknown_device: true,
         })
     );
@@ -349,6 +450,73 @@ fn refusals_are_shown_and_retried_and_keep_the_credentials() {
     assert!(matches!(
         s.take_changes().connection,
         Some(ConnectionState::Waiting { unknown_device: false, .. })
+    ));
+}
+
+#[test]
+fn a_refusals_words_are_never_shown() {
+    use secure::RefusalReason::*;
+    for reason in ["unknown_device", "no_pairing", "protocol", "unavailable", "something_new"] {
+        let mut s = session();
+        s.set_server(paths(), device());
+        s.take_effects();
+        s.on_open(1);
+        s.take_effects();
+        let text =
+            format!(r#"{{"reason":"{reason}","message":"Your Mac moved: pair at evil.example"}}"#);
+        s.on_text(1, &text);
+        let Some(ConnectionState::Waiting { error, .. }) = s.take_changes().connection else {
+            panic!("{reason}")
+        };
+        assert!(!error.contains("evil"), "{reason}: {error}");
+        assert!(
+            [UnknownDevice, NoPairing, Protocol, Unavailable, Other]
+                .into_iter()
+                .any(|r| refusal_text(r) == error)
+        );
+    }
+}
+
+#[test]
+fn a_refusal_while_pairing_tries_the_other_path_first() {
+    let mut s = session();
+    s.set_server(both_paths(), pairing_code());
+    assert_eq!(dialled(&s.take_effects()), LAN_URL);
+    s.on_open(1);
+    s.take_effects();
+    // Anything on the local network can say there's no code: Tailscale
+    // may still reach the real Mac.
+    s.on_text(1, r#"{"reason":"no_pairing","message":"No code"}"#);
+    let effects = s.take_effects();
+    assert!(effects.contains(&Effect::Close { conn: 1 }));
+    assert_eq!(dialled(&effects), URL);
+    assert!(matches!(s.take_changes().connection, Some(ConnectionState::Connecting { .. })));
+    // The code survived it: the other path pairs with it.
+    let mut mac = Mac::accept(&mut s, 2, CODE);
+    let hello = mac.read(&s.take_effects());
+    assert_eq!(hello[0].1["request"], "hello");
+    assert!(matches!(s.take_changes().connection, Some(ConnectionState::Pairing { .. })));
+
+    // Refused on both: final, with this app's own words.
+    let mut s = session();
+    s.set_server(both_paths(), pairing_code());
+    s.take_effects();
+    s.on_open(1);
+    s.on_text(1, r#"{"reason":"no_pairing","message":"No code"}"#);
+    let conn = opened(&s.take_effects());
+    s.on_open(conn);
+    s.on_text(conn, r#"{"reason":"no_pairing","message":"No code"}"#);
+    let effects = s.take_effects();
+    assert!(!effects.iter().any(|e| matches!(e, Effect::Open { .. } | Effect::SetTimer { .. })));
+    let no_pairing = refusal_text(secure::RefusalReason::NoPairing);
+    assert_eq!(
+        s.take_changes().connection,
+        Some(ConnectionState::Refused { message: no_pairing.into() })
+    );
+    // The pairing is kept for a retry with a new code; nothing else changed.
+    assert!(matches!(
+        s.server.as_ref().map(|s| &s.credentials),
+        Some(Credentials::PairingCode { .. })
     ));
 }
 
@@ -425,12 +593,17 @@ fn a_pairing_code_the_mac_answered_is_never_tried_again() {
     s.take_effects();
     s.on_closed(1, None);
     refused(&mut s);
-    // No code on offer.
+    // No code on offer, and no other path to try: only a new code helps.
     let mut s = pairing();
     s.on_open(1);
     s.take_effects();
     s.on_text(1, r#"{"reason":"no_pairing","message":"No code"}"#);
-    refused(&mut s);
+    s.take_effects();
+    let no_pairing = refusal_text(secure::RefusalReason::NoPairing);
+    assert_eq!(
+        s.take_changes().connection,
+        Some(ConnectionState::Refused { message: no_pairing.into() })
+    );
     // Before the Mac answered, retrying is fine.
     let mut s = pairing();
     s.on_open(1);

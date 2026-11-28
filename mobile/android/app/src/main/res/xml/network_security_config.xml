@@ -1,14 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Cleartext (plain ws://) is allowed: the Mac's local-network address is a
-     private IP that changes, and a domain list can't express address ranges.
-     It's safe because (1) every frame is encrypted and authenticated end to
-     end by the Noise handshake, so the transport adds nothing, and (2) the app
-     only ever connects to addresses that passed the core's checks: one from a
-     pairing link (PairingLink::parse), a Bonjour answer (lan_addr_ok, private
-     addresses only), or the paired Mac's .ts.net name. Nothing else is
-     dialled, and the app loads no web content. -->
-<network-security-config xmlns:tools="http://schemas.android.com/tools">
-    <base-config
-        cleartextTrafficPermitted="true"
-        tools:ignore="InsecureBaseConfiguration" />
+<!-- No cleartext HTTP: the app makes no HTTP requests at all. It reaches the
+     Mac over plain TCP sockets, which this config doesn't govern, and speaks
+     WebSocket over them in the Rust core, which encrypts and authenticates
+     every frame end to end (the Noise handshake) and dials only addresses
+     that passed its checks: one from a pairing link (PairingLink::parse), a
+     Bonjour answer (lan_addr_ok, private addresses only), or the paired
+     Mac's .ts.net name. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
 </network-security-config>

@@ -6,6 +6,7 @@
     <string name="error_unknown_host">Can\'t find your Mac from this network</string>
     <string name="error_not_answering">Your Mac isn\'t answering: is it awake, with remote access on?</string>
     <string name="error_timed_out">Your Mac took too long to answer</string>
+    <string name="error_not_reading">Your Mac stopped taking what this phone sends</string>
     <string name="status_connected">Connected</string>
     <string name="status_connecting">Connecting…</string>
     <string name="status_pairing">Waiting for the Mac</string>

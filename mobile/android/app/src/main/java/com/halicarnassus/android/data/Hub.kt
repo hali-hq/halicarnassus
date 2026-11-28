@@ -39,13 +39,21 @@ import com.halicarnassus.core.Platform
 import com.halicarnassus.core.ProjectInfo
 import com.halicarnassus.core.Secret
 import com.halicarnassus.core.ThreadInfo
+import com.halicarnassus.core.socketIdleMs
+import com.halicarnassus.core.socketReadChunk
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.ConnectException
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.SocketTimeoutException
-import java.net.URI
 import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -61,17 +69,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
-import okio.ByteString
-import okio.ByteString.Companion.toByteString
 
 /**
  * The app's one connection to the Mac: the Rust core plus what it needs from
- * Android (OkHttp sockets, a timer, the network and the app's lifecycle).
+ * Android (TCP sockets, a timer, the network and the app's lifecycle).
  * Screens read its flows and call its actions.
  *
  * The core calls [wake] when something changed; one coroutine takes the
@@ -127,12 +128,7 @@ sealed interface Startup {
 
 class Hub(private val app: Application) : Platform {
     private val store = CredentialStore(app)
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        // Notice a dead connection (the Mac slept, the network changed) within a minute.
-        .pingInterval(20, TimeUnit.SECONDS)
-        .build()
-    private val sockets = ConcurrentHashMap<ULong, WebSocket>()
+    private val sockets = ConcurrentHashMap<ULong, Connection>()
     private val main = Handler(Looper.getMainLooper())
     private val timerToken = Any()
     private val connectivity = app.getSystemService(ConnectivityManager::class.java)
@@ -476,26 +472,23 @@ class Hub(private val app: Application) : Platform {
     /**
      * Only ever an address that passed the core's checks: one from a pairing
      * link (`PairingLink::parse`), a Bonjour answer (`lan_addr_ok`: private
-     * addresses only), or the paired Mac's Tailscale name. That's why the
-     * network security config can allow cleartext: the frames are encrypted
-     * end to end anyway, and nothing else is dialled.
+     * addresses only), or the paired Mac's Tailscale name. A plain TCP
+     * connection: the core speaks WebSocket over it with its own limits,
+     * and everything inside is encrypted end to end.
      */
-    override fun openSocket(conn: ULong, url: String) {
-        val request = Request.Builder().url(url).build()
-        val listener = SocketListener(conn)
-        val socket = http.newWebSocket(request, listener)
-        sockets[conn] = socket
-        // It may have failed before it was in the map: don't keep it there.
-        if (listener.done) sockets.remove(conn, socket)
+    override fun openSocket(conn: ULong, host: String, port: UShort) {
+        val connection = Connection(conn, host, port.toInt())
+        sockets[conn] = connection
+        connection.start()
     }
 
-    override fun sendFrame(conn: ULong, frame: ByteArray) {
-        sockets[conn]?.send(frame.toByteString())
+    override fun sendBytes(conn: ULong, bytes: ByteArray) {
+        sockets[conn]?.write(bytes)
     }
 
     override fun closeSocket(conn: ULong) {
         // Abandoned: no need for a closing handshake.
-        sockets.remove(conn)?.cancel()
+        sockets.remove(conn)?.close()
     }
 
     override fun setTimer(timer: ULong, delayMs: ULong) {
@@ -548,30 +541,124 @@ class Hub(private val app: Application) : Platform {
         wakes.trySend(Unit)
     }
 
-    private inner class SocketListener(private val conn: ULong) : WebSocketListener() {
+    /**
+     * One TCP connection for the core: it connects and reads on a thread of
+     * its own and writes, in order, on another. Reads go to the core a chunk
+     * at a time (it reads every message out of one before the next comes),
+     * and a read that waits [socketIdleMs] tells the core it's idle, so it
+     * can ping the Mac and notice a dead connection.
+     *
+     * Each finished write is reported to the core ([HalClient.onWritten]),
+     * which hands over more only as earlier writes finish: about a MiB at
+     * most waits here. A peer that stops reading (so a write makes no
+     * progress for [WRITE_TIMEOUT_MS]) is hung up on. Whatever goes wrong
+     * first is what the core is told.
+     */
+    private inner class Connection(private val conn: ULong, private val host: String, private val port: Int) {
+        private val socket = Socket()
+        private val writer: ExecutorService = Executors.newSingleThreadExecutor { task ->
+            Thread(task, "hal-write-$conn").apply { isDaemon = true }
+        }
+
+        /** Bytes handed to [write] and not yet written. */
+        private val pending = AtomicLong()
+
+        /** When the write under way started ([SystemClock.elapsedRealtime]); 0 when none is. */
+        private val writingSince = AtomicLong()
+
+        /** Closed by the core: nothing more is reported. */
         @Volatile
-        var done = false
+        private var closed = false
 
-        override fun onOpen(webSocket: WebSocket, response: Response) = client.onOpen(conn)
+        /** The first thing that went wrong, to report rather than what it caused. */
+        private val failure = AtomicReference<String?>()
 
-        override fun onMessage(webSocket: WebSocket, bytes: ByteString) = client.onBinary(conn, bytes.toByteArray())
-
-        override fun onMessage(webSocket: WebSocket, text: String) = client.onText(conn, text)
-
-        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-            webSocket.close(1000, null)
+        fun start() {
+            Thread(::run, "hal-read-$conn").apply { isDaemon = true }.start()
         }
 
-        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            done = true
-            sockets.remove(conn, webSocket)
-            client.onClosed(conn, reason.ifBlank { null })
+        private fun run() {
+            val error = try {
+                socket.tcpNoDelay = true
+                socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+                socket.soTimeout = socketIdleMs().toInt()
+                client.onConnected(conn)
+                val input = socket.getInputStream()
+                val buffer = ByteArray(socketReadChunk().toInt())
+                while (true) {
+                    val read = try {
+                        input.read(buffer)
+                    } catch (_: SocketTimeoutException) {
+                        checkWrites()
+                        client.onIdle(conn)
+                        continue
+                    }
+                    if (read < 0) break
+                    checkWrites()
+                    client.onData(conn, buffer.copyOf(read))
+                }
+                null
+            } catch (e: Exception) {
+                // An I/O failure, and anything else (a refused address, the
+                // core failing): never out of this thread, always reported.
+                describe(e)
+            }
+            shutDown()
+            sockets.remove(conn, this)
+            if (!closed) {
+                runCatching { client.onClosed(conn, failure.get() ?: error) }
+            }
         }
 
-        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            done = true
-            sockets.remove(conn, webSocket)
-            client.onClosed(conn, describe(t))
+        /** Hang up on a peer whose writes have stalled. */
+        private fun checkWrites() {
+            val since = writingSince.get()
+            if (since != 0L && SystemClock.elapsedRealtime() - since > WRITE_TIMEOUT_MS) {
+                fail(app.getString(R.string.error_not_reading))
+            }
+        }
+
+        fun write(bytes: ByteArray) {
+            if (pending.addAndGet(bytes.size.toLong()) > MAX_PENDING_WRITES) {
+                fail(app.getString(R.string.error_not_reading))
+                return
+            }
+            try {
+                writer.execute {
+                    try {
+                        writingSince.set(SystemClock.elapsedRealtime())
+                        socket.getOutputStream().apply {
+                            write(bytes)
+                            flush()
+                        }
+                        writingSince.set(0)
+                        pending.addAndGet(-bytes.size.toLong())
+                        client.onWritten(conn, bytes.size.toULong())
+                    } catch (e: Exception) {
+                        // The read thread wakes on the close and reports this.
+                        writingSince.set(0)
+                        fail(describe(e))
+                    }
+                }
+            } catch (_: RejectedExecutionException) {
+                // Closed already.
+            }
+        }
+
+        /** Give up on the connection for `why` (unless something else came first). */
+        private fun fail(why: String) {
+            failure.compareAndSet(null, why)
+            shutDown()
+        }
+
+        fun close() {
+            closed = true
+            shutDown()
+        }
+
+        private fun shutDown() {
+            writer.shutdownNow()
+            runCatching { socket.close() }
         }
     }
 
@@ -584,6 +671,15 @@ class Hub(private val app: Application) : Platform {
 
     private companion object {
         const val FRAME_MS = 16L
+        const val CONNECT_TIMEOUT_MS = 10_000
+        /**
+         * Bytes handed over and not yet written: the core keeps it under a
+         * MiB and a message (it waits for [HalClient.onWritten]), so past
+         * this something is wrong, and the connection is given up on.
+         */
+        const val MAX_PENDING_WRITES = 4L * 1024 * 1024
+        /** How long one write may make no progress before the Mac counts as not reading. */
+        const val WRITE_TIMEOUT_MS = 30_000L
         const val PAUSE_AFTER_MS = 60_000L
         const val MAX_PHOTO_SIDE = 2048
 

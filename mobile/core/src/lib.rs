@@ -1,9 +1,10 @@
 //! Halicarnassus's mobile core: the client side of the remote API
 //! (`hal-remote-proto`), shared by the Android and iOS apps through UniFFI.
 //!
-//! It's sans-IO. The app does the networking with the platform's own
-//! WebSocket and timers and reports what happens ([`HalClient::on_open`],
-//! [`HalClient::on_message`], …); the core keeps the state (projects,
+//! It's sans-IO. The app opens plain TCP connections and runs timers, and
+//! reports what happens ([`HalClient::on_connected`], [`HalClient::on_data`],
+//! …); the core speaks WebSocket over those bytes itself, with hard limits
+//! (`wire.rs`), keeps the state (projects,
 //! threads, open transcripts), decides reconnects, and asks the app to act
 //! through [`Platform`]. When something changes it calls [`Platform::wake`],
 //! and the app takes everything changed since with [`HalClient::take_changes`]
@@ -24,12 +25,14 @@ mod markdown;
 mod session;
 mod transcript;
 mod views;
+mod wire;
 
 pub use markdown::{MdAlign, MdBlock, MdCell, MdListItem, MdRow, MdSpan};
 pub use session::{Changes, Credentials, MacPaths};
 pub use views::*;
 
 use session::{Effect, Session};
+use wire::{Incoming, Io, Wire};
 
 /// A secret (a device token, a pairing code) passed between the app and the
 /// core. An object rather than a string, so the generated Kotlin and Swift
@@ -99,10 +102,18 @@ pub enum ClientError {
 /// returning (post to a queue or another thread instead).
 #[uniffi::export(with_foreign)]
 pub trait Platform: Send + Sync {
-    /// Open a WebSocket to `url` and report on it as connection `conn`.
-    fn open_socket(&self, conn: u64, url: String);
-    /// Send a binary frame on connection `conn` (if it's still open).
-    fn send_frame(&self, conn: u64, frame: Vec<u8>);
+    /// Open a plain TCP connection to `host` (a name or an IP address) on
+    /// `port`, and report on it as connection `conn`:
+    /// [`HalClient::on_connected`] once it's up, [`HalClient::on_data`] with
+    /// each read (in chunks of [`socket_read_chunk`] bytes at most),
+    /// [`HalClient::on_idle`] each time nothing came for [`socket_idle_ms`],
+    /// and [`HalClient::on_closed`] when it ends. The core speaks WebSocket
+    /// over it; everything inside is encrypted end to end. No proxy, no TLS.
+    fn open_socket(&self, conn: u64, host: String, port: u16);
+    /// Write `bytes` on connection `conn` after what was written before (if
+    /// it's still open), then report them written with
+    /// [`HalClient::on_written`]: more comes only as earlier writes finish.
+    fn send_bytes(&self, conn: u64, bytes: Vec<u8>);
     /// Close connection `conn`.
     fn close_socket(&self, conn: u64);
     /// Call [`HalClient::on_timer`] with `timer` after `delay_ms`, dropping
@@ -120,6 +131,29 @@ pub trait Platform: Send + Sync {
     fn wake(&self);
 }
 
+/// The most the platform reads from a connection at once
+/// ([`socket_read_chunk`]): the core reads every message out of a chunk
+/// before the next, so this bounds what waits in its buffers.
+const READ_CHUNK: u32 = 16 * 1024;
+
+/// How long a connection may read nothing before [`HalClient::on_idle`]:
+/// the core pings, and gives up once a whole idle period passes after its
+/// ping was written with nothing back (40 to 60 s on a quiet connection).
+const IDLE_MS: u32 = 20_000;
+
+/// The most the platform may read from a connection at once (16 KiB).
+#[uniffi::export]
+pub fn socket_read_chunk() -> u32 {
+    READ_CHUNK
+}
+
+/// How long a connection may read nothing before the platform calls
+/// [`HalClient::on_idle`] (20 s).
+#[uniffi::export]
+pub fn socket_idle_ms() -> u32 {
+    IDLE_MS
+}
+
 /// The client: one per Mac the app talks to.
 #[derive(uniffi::Object)]
 pub struct HalClient {
@@ -129,8 +163,10 @@ pub struct HalClient {
 
 struct State {
     session: Session,
-    /// Effects not yet carried out, oldest first.
-    outbox: VecDeque<Effect>,
+    /// The connections' WebSockets.
+    wire: Wire,
+    /// Platform calls not yet made, oldest first.
+    outbox: VecDeque<Out>,
     /// A thread is carrying effects out; others leave theirs to it.
     draining: bool,
 }
@@ -154,6 +190,7 @@ impl HalClient {
         Arc::new(HalClient {
             state: Mutex::new(State {
                 session: Session::new(device_name, mode, hosts),
+                wire: Wire::default(),
                 outbox: VecDeque::new(),
                 draining: false,
             }),
@@ -212,23 +249,44 @@ impl HalClient {
         self.run(Session::retry_now);
     }
 
-    pub fn on_open(&self, conn: u64) {
-        self.run(|s| s.on_open(conn));
+    /// Connection `conn` is up ([`Platform::open_socket`]).
+    pub fn on_connected(&self, conn: u64) {
+        self.run_state(|state| {
+            let result = state.wire.connected(conn);
+            state.after_wire(conn, result);
+        });
     }
 
-    /// A binary frame arrived (the handshake's reply, or sealed messages).
-    pub fn on_binary(&self, conn: u64, frame: Vec<u8>) {
-        self.run(|s| s.on_binary(conn, &frame));
+    /// Bytes read from connection `conn`, at most [`socket_read_chunk`].
+    pub fn on_data(&self, conn: u64, data: Vec<u8>) {
+        self.run_state(|state| state.on_data(conn, &data));
     }
 
-    /// A text frame arrived (only ever a refusal, in place of the handshake).
-    pub fn on_text(&self, conn: u64, text: String) {
-        self.run(|s| s.on_text(conn, &text));
+    /// `bytes` of what [`Platform::send_bytes`] handed over for connection
+    /// `conn` are written: more may follow. Call it as writes complete; the
+    /// core keeps at most about a MiB unwritten with the platform.
+    pub fn on_written(&self, conn: u64, bytes: u64) {
+        let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+        self.run_state(|state| {
+            state.wire.written(conn, bytes);
+            state.take_io();
+        });
     }
 
-    /// The socket closed or failed; `error` says why when it's known.
+    /// Connection `conn` read nothing for [`socket_idle_ms`].
+    pub fn on_idle(&self, conn: u64) {
+        self.run_state(|state| {
+            let result = state.wire.idle(conn);
+            state.after_wire(conn, result);
+        });
+    }
+
+    /// The connection closed or failed; `error` says why when it's known.
     pub fn on_closed(&self, conn: u64, error: Option<String>) {
-        self.run(|s| s.on_closed(conn, error));
+        self.run_state(|state| {
+            state.wire.closed(conn);
+            state.session.on_closed(conn, error);
+        });
     }
 
     pub fn on_timer(&self, timer: u64) {
@@ -389,11 +447,15 @@ impl HalClient {
 
     /// Change the session, then carry out what it asks, in order.
     fn run<R>(&self, change: impl FnOnce(&mut Session) -> R) -> R {
+        self.run_state(|state| change(&mut state.session))
+    }
+
+    /// [`HalClient::run`] for a change that involves the connections too.
+    fn run_state<R>(&self, change: impl FnOnce(&mut State) -> R) -> R {
         let result = {
             let mut state = self.lock();
-            let result = change(&mut state.session);
-            let effects = state.session.take_effects();
-            state.outbox.extend(effects);
+            let result = change(&mut state);
+            state.settle();
             result
         };
         self.drain();
@@ -425,15 +487,15 @@ impl HalClient {
             };
             let p = &self.platform;
             match effect {
-                Effect::Open { conn, url } => p.open_socket(conn, url),
-                Effect::Send { conn, frame } => p.send_frame(conn, frame),
-                Effect::Close { conn } => p.close_socket(conn),
-                Effect::SetTimer { timer, delay_ms } => p.set_timer(timer, delay_ms),
-                Effect::Paired { paths, device_id, token, host_name } => {
+                Out::Io(Io::Connect { conn, host, port }) => p.open_socket(conn, host, port),
+                Out::Io(Io::Write { conn, bytes }) => p.send_bytes(conn, bytes),
+                Out::Io(Io::Close { conn }) => p.close_socket(conn),
+                Out::SetTimer { timer, delay_ms } => p.set_timer(timer, delay_ms),
+                Out::Paired { paths, device_id, token, host_name } => {
                     p.paired(paths, device_id, token, host_name);
                 }
-                Effect::PathsChanged(paths) => p.paths_changed(paths),
-                Effect::Wake => p.wake(),
+                Out::PathsChanged(paths) => p.paths_changed(paths),
+                Out::Wake => p.wake(),
             }
         }
     }
@@ -456,6 +518,105 @@ impl HalClient {
         match self.call(request).await? {
             Response::Done => Ok(()),
             _ => Err(ClientError::Unexpected),
+        }
+    }
+}
+
+/// A platform call to make.
+enum Out {
+    Io(Io),
+    SetTimer { timer: u64, delay_ms: u64 },
+    Paired { paths: MacPaths, device_id: String, token: Arc<Secret>, host_name: String },
+    PathsChanged(MacPaths),
+    Wake,
+}
+
+impl State {
+    /// Carry the session's effects into the wire and the outbox, until it
+    /// has nothing more to say (a failed send tells it the connection
+    /// closed, which may make more).
+    fn settle(&mut self) {
+        loop {
+            let effects = self.session.take_effects();
+            if effects.is_empty() {
+                return;
+            }
+            for effect in effects {
+                let out = match effect {
+                    Effect::Open { conn, url } => {
+                        let result = self.wire.open(conn, &url);
+                        self.after_wire(conn, result);
+                        continue;
+                    }
+                    Effect::Send { conn, frame } => {
+                        let result = self.wire.send(conn, frame);
+                        self.after_wire(conn, result);
+                        continue;
+                    }
+                    Effect::Close { conn } => {
+                        self.wire.close(conn);
+                        self.take_io();
+                        continue;
+                    }
+                    Effect::SetTimer { timer, delay_ms } => Out::SetTimer { timer, delay_ms },
+                    Effect::Paired { paths, device_id, token, host_name } => {
+                        Out::Paired { paths, device_id, token, host_name }
+                    }
+                    Effect::PathsChanged(paths) => Out::PathsChanged(paths),
+                    Effect::Wake => Out::Wake,
+                };
+                self.outbox.push_back(out);
+            }
+        }
+    }
+
+    fn take_io(&mut self) {
+        let io = self.wire.take_io();
+        self.outbox.extend(io.into_iter().map(Out::Io));
+    }
+
+    /// Queue what the wire asked for; if it failed `conn`, close it and
+    /// tell the session.
+    fn after_wire(&mut self, conn: u64, result: Result<(), String>) {
+        self.take_io();
+        if let Err(error) = result {
+            self.fail(conn, error);
+        }
+    }
+
+    fn fail(&mut self, conn: u64, error: String) {
+        self.wire.close(conn);
+        self.take_io();
+        self.session.on_closed(conn, Some(error));
+    }
+
+    /// Bytes from `conn`: hand the session each message in turn, raising
+    /// the wire's limits as soon as the Mac proved itself (before the next
+    /// message is read).
+    fn on_data(&mut self, conn: u64, data: &[u8]) {
+        if !self.wire.feed(conn, data) {
+            return;
+        }
+        loop {
+            let secured = self.session.proven(conn);
+            let Some(incoming) = self.wire.next(conn, secured) else {
+                return self.take_io();
+            };
+            self.take_io();
+            match incoming {
+                Incoming::Opened => self.session.on_open(conn),
+                Incoming::Binary(message) => self.session.on_binary(conn, &message),
+                Incoming::Text(text) => self.session.on_text(conn, &text),
+                Incoming::Closed => {
+                    self.wire.close(conn);
+                    self.take_io();
+                    self.session.on_closed(conn, None);
+                }
+                Incoming::Failed(error) => self.fail(conn, error),
+            }
+            // Whatever the session did (a close, say) applies before the
+            // next message.
+            self.settle();
         }
     }
 }

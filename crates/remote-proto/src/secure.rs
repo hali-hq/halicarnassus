@@ -26,9 +26,12 @@ const NOISE: &str = "Noise_NNpsk0_25519_ChaChaPoly_SHA256";
 const PROLOGUE: &[u8] = b"hal-remote/2";
 
 /// The most an opening frame may be: its header and the first handshake
-/// message. This crate only sees frames the WebSocket layer has already put
-/// together, so **the host must cap the WebSocket's message and frame size at
-/// this** until the app's Hello is read, and raise it only then.
+/// message (and the host's reply, or its refusal). This crate only sees
+/// frames the WebSocket layer has already put together, so **both sides must
+/// cap the WebSocket's message and frame size at this** while reading them,
+/// before the other side is proven: the host until the app's Hello is read,
+/// the app until the host's reply checks out. Only then raise it, to
+/// [`MAX_FRAME`].
 pub const MAX_OPENING: usize = 1024;
 
 /// The most one message may be, once put back together from its frames
@@ -37,6 +40,11 @@ pub const MAX_MESSAGE: usize = 32 * 1024 * 1024;
 
 /// Noise's own limit on a message, tag included.
 const NOISE_MAX: usize = 65_535;
+
+/// The most one sealed frame may be: what a WebSocket message carries once
+/// the handshake is done. Either side can cap its WebSocket's message and
+/// frame size at this from then on.
+pub const MAX_FRAME: usize = NOISE_MAX;
 const TAG: usize = 16;
 /// Plaintext per frame: Noise's limit, less the tag and our flag byte.
 const CHUNK: usize = NOISE_MAX - TAG - 1;
@@ -321,6 +329,14 @@ pub struct Channel {
     /// The host's, until the app's reveal arrives.
     pending: Option<PendingReveal>,
     partial: Vec<u8>,
+    /// Whole messages bigger than this are skipped, not kept
+    /// ([`Channel::skip_messages_over`]).
+    skip_over: Option<usize>,
+    /// Inside a message being skipped: its bytes so far.
+    skipping: Option<usize>,
+    /// A message began to be skipped since [`Channel::take_skipped`] last
+    /// said so.
+    skipped: bool,
     failed: bool,
 }
 
@@ -343,7 +359,34 @@ impl Channel {
         pending: Option<PendingReveal>,
     ) -> Result<Self, Error> {
         let transport = state.into_transport_mode().map_err(|_| Error::Internal)?;
-        Ok(Channel { transport, pairing_code, pending, partial: Vec::new(), failed: false })
+        Ok(Channel {
+            transport,
+            pairing_code,
+            pending,
+            partial: Vec::new(),
+            skip_over: None,
+            skipping: None,
+            skipped: false,
+            failed: false,
+        })
+    }
+
+    /// Skip whole messages bigger than `max` from now on (`None`: keep them
+    /// all, up to [`MAX_MESSAGE`]): their frames are still opened, one at a
+    /// time, so the channel stays in step, but nothing of them is kept once
+    /// they pass `max`, and [`Channel::open`] returns no message for them.
+    /// For a peer not yet trusted with much (pairing, before the user
+    /// compared the codes). Only this side's: nothing changes on the wire.
+    pub fn skip_messages_over(&mut self, max: Option<usize>) {
+        self.skip_over = max;
+    }
+
+    /// Whether a message began to be skipped ([`Channel::skip_messages_over`])
+    /// since the last call: said on its first skipped frame, not its last,
+    /// so the caller knows at once (it may stop skipping before the rest
+    /// arrives; the message is skipped to its end regardless).
+    pub fn take_skipped(&mut self) -> bool {
+        std::mem::take(&mut self.skipped)
     }
 
     /// Six digits both ends of this connection get, formatted `"123 456"`:
@@ -424,15 +467,21 @@ impl Channel {
                 _ => Err(self.fail(Error::Authentication)),
             };
         }
-        if self.partial.len() + data.len() > MAX_MESSAGE {
+        if flag != MORE && flag != LAST {
+            return Err(self.fail(Error::Malformed));
+        }
+        let len = self.skipping.unwrap_or(self.partial.len()) + data.len();
+        if len > MAX_MESSAGE {
             return Err(self.fail(Error::TooBig));
         }
-        self.partial.extend_from_slice(data);
-        match flag {
-            MORE => Ok(None),
-            LAST => Ok(Some(std::mem::take(&mut self.partial))),
-            _ => Err(self.fail(Error::Malformed)),
+        if self.skipping.is_some() || self.skip_over.is_some_and(|max| len > max) {
+            self.skipped |= self.skipping.is_none();
+            self.partial = Vec::new();
+            self.skipping = (flag == MORE).then_some(len);
+            return Ok(None);
         }
+        self.partial.extend_from_slice(data);
+        Ok((flag == LAST).then(|| std::mem::take(&mut self.partial)))
     }
 
     /// [`Channel::seal`] for a value as JSON.
@@ -665,6 +714,38 @@ mod tests {
             }
         }
         assert!(refused);
+    }
+
+    #[test]
+    fn messages_past_a_skip_limit_are_skipped_frame_by_frame() {
+        let (mut app, mut mac) = pair(Auth::Pair, "c", "c").unwrap();
+        mac.skip_messages_over(Some(CHUNK + 10));
+        // At the limit: kept.
+        let frames = app.seal(&vec![7u8; CHUNK + 10]).unwrap();
+        assert_eq!(mac.open(&frames[0]).unwrap(), None);
+        assert_eq!(mac.open(&frames[1]).unwrap(), Some(vec![7u8; CHUNK + 10]));
+        assert!(!mac.take_skipped());
+        // Past it: every frame opened, nothing past the limit kept, and it's
+        // said once, as soon as it starts. Turning skipping off midway
+        // doesn't keep the rest of a message already skipped.
+        let frames = app.seal(&vec![7u8; 3 * CHUNK]).unwrap();
+        assert_eq!(mac.open(&frames[0]).unwrap(), None);
+        assert!(!mac.take_skipped());
+        assert_eq!(mac.open(&frames[1]).unwrap(), None);
+        assert!(mac.take_skipped());
+        mac.skip_messages_over(None);
+        for frame in &frames[2..] {
+            assert_eq!(mac.open(frame).unwrap(), None);
+            assert!(mac.partial.is_empty());
+        }
+        assert!(!mac.take_skipped());
+        mac.skip_messages_over(Some(CHUNK + 10));
+        // A short one past the limit in one frame, then the channel goes on.
+        mac.skip_messages_over(Some(4));
+        assert_eq!(mac.open(&app.seal(b"12345").unwrap()[0]).unwrap(), None);
+        assert!(mac.take_skipped());
+        mac.skip_messages_over(None);
+        assert_eq!(mac.open(&app.seal(b"12345").unwrap()[0]).unwrap(), Some(b"12345".to_vec()));
     }
 
     #[test]

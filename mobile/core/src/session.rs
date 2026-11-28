@@ -35,6 +35,38 @@ const PAIRING_INTERRUPTED: &str =
     "Pairing was interrupted. Show a new code on your Mac and scan again.";
 /// What to tell the user when whatever answered isn't their Mac.
 const IMPOSTOR: &str = "Something other than your Mac answered. Still looking for it.";
+/// What to tell the user when a text frame isn't a refusal.
+const NOT_UNDERSTOOD: &str = "The Mac sent something this app doesn't understand";
+/// The most a whole message is kept while pairing, until the Mac's welcome
+/// counts (the user said the codes match): a peer that only knows the
+/// pairing code can't make the app put together much. Bigger ones (a Mac
+/// with many projects) are skipped as they arrive, frame by frame, like
+/// the events they are, and come again after the reconnect. A welcome is a
+/// few KiB.
+const PAIRING_MAX_MESSAGE: usize = 256 * 1024;
+
+/// What to show for a refusal. Never the refusal's own text: it's
+/// unauthenticated, so anything that answers on the Mac's address could
+/// write it.
+fn refusal_text(reason: secure::RefusalReason) -> &'static str {
+    match reason {
+        secure::RefusalReason::UnknownDevice => {
+            "The Mac said it doesn't know this phone. If you removed it in the Mac's \
+             Settings → Mobile, pair it again."
+        }
+        secure::RefusalReason::NoPairing => {
+            "The Mac has no pairing code on offer (it was used, taken back or expired). \
+             Show a new code on your Mac and scan again."
+        }
+        secure::RefusalReason::Protocol => {
+            "The Mac and this app speak different versions of the protocol: update the older one."
+        }
+        secure::RefusalReason::Unavailable => {
+            "The Mac isn't taking connections right now (too many, or its remote access is off)."
+        }
+        secure::RefusalReason::Other => "The Mac turned the connection down.",
+    }
+}
 /// How long the local-network path may take to open a socket: it's a local
 /// network, and a stale address there shouldn't hold up Tailscale for long.
 const LAN_CONNECT_MS: u64 = 3_000;
@@ -201,19 +233,19 @@ enum Phase {
 /// said it matches here, and the Mac's welcome if it came first. The welcome
 /// counts only once the user confirmed: a man in the middle who knows the
 /// pairing code could otherwise send one without the Mac's Allow.
+///
+/// Events before then aren't kept, however many come: the peer has only
+/// shown it knows the code. If any were dropped, the app connects again
+/// as the newly paired device once the welcome counts, and the Mac sends
+/// them all afresh.
 #[derive(Debug, PartialEq)]
 struct Comparison {
     code: String,
     confirmed: bool,
     held: Option<proto::Welcome>,
-    /// Events that came after the held welcome (the Mac's projects and
-    /// threads): applied with it.
-    held_events: Vec<Event>,
+    /// Events came (and were dropped) before the welcome counted.
+    dropped: bool,
 }
-
-/// The most events kept behind a held welcome before the connection is
-/// given up on (a real Mac sends its projects and threads, then waits).
-const MAX_HELD_EVENTS: usize = 10_000;
 
 /// What a request's reply is for.
 #[derive(Debug)]
@@ -518,6 +550,13 @@ impl Session {
         self.lan_failed.is_some() && self.lan_failed.as_deref() == self.lan_addr()
     }
 
+    /// Whether `conn` is the connection under way and the Mac proved itself
+    /// on it (its handshake reply checked out): its WebSocket may then take
+    /// frames up to [`secure::MAX_FRAME`].
+    pub(crate) fn proven(&self, conn: u64) -> bool {
+        conn != 0 && conn == self.conn && self.channel.is_some()
+    }
+
     /// The socket opened: start the handshake.
     pub(crate) fn on_open(&mut self, conn: u64) {
         if conn != self.conn || self.phase != Phase::Opening {
@@ -599,13 +638,17 @@ impl Session {
             };
         }
         let Some(channel) = &mut self.channel else { return };
-        match channel.open_json::<proto::ServerMessage>(frame) {
+        let opened = channel.open_json::<proto::ServerMessage>(frame);
+        let skipped = channel.take_skipped();
+        match opened {
             Ok(Some(proto::ServerMessage::Reply { id, result })) => self.reply(id, result),
             // Only once welcomed: while pairing, the peer has so far shown
             // only that it knows the code. After a welcome held for the
             // user's comparison, they wait with it.
             Ok(Some(proto::ServerMessage::Event(event))) if self.ready() => self.event(event),
-            Ok(Some(proto::ServerMessage::Event(event))) => self.hold_event(event),
+            Ok(Some(proto::ServerMessage::Event(_))) => self.drop_event(),
+            // A message too big to keep before the codes match was skipped.
+            Ok(None) if skipped => self.drop_event(),
             Ok(None) => {}
             Err(error) => {
                 self.close_socket();
@@ -615,31 +658,30 @@ impl Session {
     }
 
     /// A text frame: only ever a refusal, sent instead of the handshake's
-    /// reply. Unauthenticated (anything could send one), so it's shown and
-    /// retried, and the credentials stay.
+    /// reply. Unauthenticated (anything could send one), so its reason picks
+    /// one of this app's own texts (its words are never shown), the other
+    /// path is tried, and the credentials stay.
     pub(crate) fn on_text(&mut self, conn: u64, text: &str) {
         if conn != self.conn || conn == 0 {
             return;
         }
-        let refusal = self.handshake.is_some().then(|| secure::read_refusal(text)).flatten();
+        let reason = self.handshake.is_some().then(|| secure::read_refusal(text)).flatten();
+        let reason = reason.map(|refusal| refusal.reason);
         self.close_socket();
-        match refusal {
-            // No code on offer (expired, or used): only a new one helps.
-            Some(refusal)
-                if refusal.reason == secure::RefusalReason::NoPairing && self.pairing() =>
-            {
-                self.refuse(PAIRING_INTERRUPTED.to_owned());
-            }
-            // Unauthenticated: the other path may reach the real Mac.
-            Some(refusal) => {
-                let unknown_device = refusal.reason == secure::RefusalReason::UnknownDevice;
-                self.attempt_failed(refusal.message, unknown_device);
-            }
-            None => self.attempt_failed(
-                "The Mac sent something this app doesn't understand".to_owned(),
-                false,
-            ),
+        let Some(reason) = reason else {
+            return self.attempt_failed(NOT_UNDERSTOOD.to_owned(), false);
+        };
+        let message = refusal_text(reason).to_owned();
+        // No code on offer (expired, or used): only a new one helps, once
+        // no other path is left that might reach the real Mac.
+        if reason == secure::RefusalReason::NoPairing
+            && self.pairing()
+            && self.next_path().is_none()
+        {
+            return self.refuse(message);
         }
+        let unknown_device = reason == secure::RefusalReason::UnknownDevice;
+        self.attempt_failed(message, unknown_device);
     }
 
     /// The Mac proved itself: reveal this side's nonce (so both can show the
@@ -651,8 +693,13 @@ impl Session {
             code: code.to_owned(),
             confirmed: false,
             held: None,
-            held_events: Vec::new(),
+            dropped: false,
         });
+        let mut channel = channel;
+        if pairing {
+            // Back to keeping them all once the welcome counts.
+            channel.skip_messages_over(Some(PAIRING_MAX_MESSAGE));
+        }
         self.channel = Some(channel);
         self.effects.push(Effect::Send { conn: self.conn, frame: reveal });
         let hello = Request::Hello {
@@ -967,15 +1014,22 @@ impl Session {
         }
     }
 
-    fn hold_event(&mut self, event: Event) {
-        let Phase::Greeting { pairing: Some(c) } = &mut self.phase else { return };
-        if c.held.is_none() {
-            return;
+    /// An event before the welcome counted: dropped. While pairing, noted,
+    /// so the Mac is asked for everything again once it does.
+    fn drop_event(&mut self) {
+        if let Phase::Greeting { pairing: Some(c) } = &mut self.phase {
+            c.dropped = true;
         }
-        if c.held_events.len() >= MAX_HELD_EVENTS {
-            return self.refuse(PAIRING_INTERRUPTED.to_owned());
+    }
+
+    /// Pairing's welcome counts now. If events were dropped before it,
+    /// connect again as the newly paired device: the Mac sends its
+    /// projects and threads to every new connection.
+    fn pairing_welcome(&mut self, welcome: proto::Welcome, dropped: bool) {
+        self.welcome(welcome);
+        if dropped && self.ready() {
+            self.connect();
         }
-        c.held_events.push(event);
     }
 
     /// The user compared the pairing codes. `matches`: they're the same, so
@@ -987,16 +1041,9 @@ impl Session {
             return self.refuse(PAIRING_CANCELLED.to_owned());
         }
         comparison.confirmed = true;
-        let events = std::mem::take(&mut comparison.held_events);
+        let dropped = comparison.dropped;
         match comparison.held.take() {
-            Some(welcome) => {
-                self.welcome(welcome);
-                if self.ready() {
-                    for event in events {
-                        self.event(event);
-                    }
-                }
-            }
+            Some(welcome) => self.pairing_welcome(welcome, dropped),
             None => {
                 self.dirty.connection = true;
                 self.wake();
@@ -1057,6 +1104,10 @@ impl Session {
                 match &mut self.phase {
                     // Not before the user said the codes match.
                     Phase::Greeting { pairing: Some(c) } if !c.confirmed => c.held = Some(welcome),
+                    Phase::Greeting { pairing: Some(c) } => {
+                        let dropped = c.dropped;
+                        self.pairing_welcome(welcome, dropped);
+                    }
                     _ => self.welcome(welcome),
                 }
             }
@@ -1154,6 +1205,10 @@ impl Session {
         }
         self.attempt = 0;
         self.timer += 1;
+        if let Some(channel) = &mut self.channel {
+            // A pairing's welcome counts only now: every message from here.
+            channel.skip_messages_over(None);
+        }
         // Before the threads open again below, so their rows name plugins.
         self.plugins = welcome.plugins.into();
         self.set_phase(Phase::Ready {

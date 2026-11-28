@@ -90,6 +90,11 @@ is one.
    local address it offers, and `--ts <name>:<port>` offers a Tailscale path
    too (the emulator has no Tailscale, so it never takes it). It doesn't
    advertise itself with Bonjour: the app uses the link's address.
+   `--misbehave huge|deflate|redirect|refusal|pings` makes it act like
+   something on the local network pretending to be the Mac: a 1 GiB
+   WebSocket frame, an upgrade agreeing to compression, a redirect, a refusal
+   whose text points elsewhere, or a stream of pings that never reads. The
+   app must hang up and say why in its own words.
 
 3. **Install and open the app:**
 
@@ -134,6 +139,8 @@ It builds the app and the fake host, then boots its own read-only `hal-test`
 emulator on port 5580 (or uses `ANDROID_SERIAL`, if it names a running
 emulator). It refuses anything that isn't an emulator. Then it drives the app:
 
+- fend off fake Macs (`--misbehave`, each on the next port): the app stays up,
+  shows its own text for each, and never the fake one's
 - pair, then open the new-thread form and check each folder's default model
 - send a message, then send while the Mac is unreachable (the host is paused),
   cancel it, and close the screen on another
