@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795901208,
+      "by": "Paulius Imbrasas",
+      "text": "Two more in remote::server::tests flake under the full parallel host run (each passes alone, 5/5): `the_oldest_reply_waiting_goes_first` (its 50 ms sleep and 200 ms `recv_timeout` windows) and `a_stopped_local_network_listener_lets_go_of_its_port`. Seen while testing branch phone-views-plumbing, which doesn't touch them: one failure in 4 full runs each.",
+      "thread": "Phone plugin views: plumbing (T-7ig1)"
+    }
+  ],
   "created": 1795881763,
   "description": "Fails about 1 run in 10 of `cargo test --bin halicarnassus remote::` on macOS. It panics at `src/remote/server/tests.rs:53` (`Fixture::ws`: `stream.set_read_timeout(..).unwrap()`) with `Os { code: 22, InvalidInput }`.\n\nThe likely cause: macOS's `setsockopt` returns EINVAL once the peer has already closed the socket, and this test has the server drop connections past its limit, so a refused connection can be closed before the client sets its timeout. That's a race in the test, not in the server.\n\nA possible fix: in `ws`, treat a failed `set_read_timeout` as a closed connection (return the error as a `tungstenite` error, or skip the timeout), so the test checks the refusal and doesn't panic in setup.\n\nSeen on branch mobile-composer-model-context (T-nzce), which doesn't touch `src/remote/server*`.",
   "id": "T-39jf",
@@ -11,5 +18,5 @@
   "size": "xs",
   "status": "todo",
   "title": "Flaky test: remote::server::tests::limits_connections_that_havent_proved_themselves",
-  "updated": 1795881763
+  "updated": 1795901208
 }
