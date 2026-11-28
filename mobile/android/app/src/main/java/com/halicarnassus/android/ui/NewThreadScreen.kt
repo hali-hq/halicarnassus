@@ -82,7 +82,6 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
@@ -543,20 +542,20 @@ private fun NewThreadComposer(
     val focused by interactionSource.collectIsFocusedAsState()
     Surface(
         color = colors.surfaceOpaque,
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(18.dp),
         border = BorderStroke(1.dp, if (focused) colors.borderStrong else colors.border),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(start = 18.dp, end = 10.dp, top = 14.dp, bottom = 8.dp)) {
+        Column(Modifier.padding(top = 12.dp, bottom = 6.dp)) {
             if (vm.attachments.items.isNotEmpty()) {
                 AttachmentRow(
                     vm.attachments.items,
                     vm.attachments::remove,
-                    Modifier.padding(end = 8.dp, bottom = 10.dp),
+                    Modifier.padding(start = 16.dp, end = 14.dp, bottom = 8.dp),
                 )
             }
             val placeholder = stringResource(R.string.new_thread_prompt)
-            val textStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 18.sp, lineHeight = 26.sp)
+            val textStyle = MaterialTheme.typography.bodyLarge
             BasicTextField(
                 state = vm.prompt,
                 interactionSource = interactionSource,
@@ -566,7 +565,7 @@ private fun NewThreadComposer(
                 cursorBrush = SolidColor(colors.accent),
                 decorator = { inner ->
                     Box(
-                        Modifier.fillMaxWidth().padding(end = 8.dp, bottom = 6.dp),
+                        Modifier.fillMaxWidth().padding(start = 16.dp, end = 14.dp, bottom = 4.dp),
                         contentAlignment = Alignment.TopStart,
                     ) {
                         if (vm.prompt.text.isEmpty()) {
@@ -581,15 +580,17 @@ private fun NewThreadComposer(
                     .semantics { contentDescription = placeholder },
             )
             Row(
-                Modifier.fillMaxWidth(),
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 6.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                IconButton(onClick = onAttach, modifier = Modifier.size(48.dp)) {
+                IconButton(onClick = onAttach, modifier = Modifier.size(40.dp)) {
                     Icon(
                         Icons.Outlined.AddPhotoAlternate,
                         contentDescription = stringResource(R.string.action_attach_photos),
-                        modifier = Modifier.size(26.dp),
+                        modifier = Modifier.size(20.dp),
                         tint = colors.textMuted,
                     )
                 }
@@ -605,14 +606,14 @@ private fun NewThreadComposer(
                 )
                 BoxWithConstraints(Modifier.weight(1f)) {
                     val density = LocalDensity.current
-                    val modeWidth = measurer.measure(modeLabel, style).size.width + with(density) { 50.dp.roundToPx() }
-                    val modelWidth = measurer.measure(modelLabel, style).size.width + with(density) { 32.dp.roundToPx() }
+                    val modeWidth = measurer.measure(modeLabel, style).size.width + with(density) { 48.dp.roundToPx() }
+                    val modelWidth = measurer.measure(modelLabel, style).size.width + with(density) { 30.dp.roundToPx() }
                     val compact = constraints.maxWidth - modeWidth < modelWidth
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                             if (loadingModels) {
                                 Row(
-                                    Modifier.heightIn(min = 44.dp).padding(start = 8.dp),
+                                    Modifier.heightIn(min = 40.dp).padding(start = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
@@ -650,7 +651,7 @@ private fun ModeChip(mode: PermissionMode, compact: Boolean, onClick: () -> Unit
             .clip(RoundedCornerShape(10.dp))
             .clickable(role = Role.Button, onClick = onClick)
             .semantics(mergeDescendants = true) { contentDescription = cd }
-            .heightIn(min = 44.dp)
+            .heightIn(min = 40.dp)
             .padding(start = 6.dp, end = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -660,7 +661,7 @@ private fun ModeChip(mode: PermissionMode, compact: Boolean, onClick: () -> Unit
         Icon(
             Icons.Filled.KeyboardArrowDown,
             contentDescription = null,
-            modifier = Modifier.size(18.dp),
+            modifier = Modifier.size(16.dp),
             tint = colors.textFaint,
         )
     }
@@ -673,7 +674,7 @@ private fun StartButton(enabled: Boolean, starting: Boolean, onClick: () -> Unit
     val cd = stringResource(R.string.action_start)
     Box(
         Modifier
-            .size(48.dp)
+            .size(40.dp)
             .clip(CircleShape)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = cd },
@@ -681,18 +682,18 @@ private fun StartButton(enabled: Boolean, starting: Boolean, onClick: () -> Unit
     ) {
         Box(
             Modifier
-                .size(44.dp)
+                .size(32.dp)
                 .clip(CircleShape)
                 .background(if (enabled || starting) colors.accent else colors.surfaceHover),
             contentAlignment = Alignment.Center,
         ) {
             if (starting) {
-                PulsingDot(color = colors.appBg, size = 8.dp)
+                PulsingDot(color = colors.appBg, size = 7.dp)
             } else {
                 Icon(
                     Icons.Rounded.ArrowUpward,
                     contentDescription = null,
-                    modifier = Modifier.size(24.dp),
+                    modifier = Modifier.size(18.dp),
                     tint = if (enabled) colors.appBg else colors.textFaint,
                 )
             }

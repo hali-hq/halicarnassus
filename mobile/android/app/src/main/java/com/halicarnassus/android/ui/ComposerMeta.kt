@@ -172,8 +172,8 @@ fun ModelChip(name: String?, effort: String?, onClick: () -> Unit, modifier: Mod
     val style = MaterialTheme.typography.labelLarge
     val measurer = rememberTextMeasurer()
     BoxWithConstraints(modifier) {
-        // Padding and the arrow: 8 + 2 + 2 + 18.
-        val room = constraints.maxWidth - with(LocalDensity.current) { 30.dp.roundToPx() }
+        // Padding and the arrow: 6 + 2 + 2 + 16.
+        val room = constraints.maxWidth - with(LocalDensity.current) { 26.dp.roundToPx() }
         val label = if (full == short || measurer.measure(full, style).size.width <= room) full else short
         ModelChipBody(label, cd, shape, style, colors.textMuted, colors.textFaint, onClick)
     }
@@ -194,8 +194,8 @@ private fun ModelChipBody(
             .clip(shape)
             .clickable(role = Role.Button, onClick = onClick)
             .semantics(mergeDescendants = true) { contentDescription = cd }
-            .heightIn(min = 44.dp)
-            .padding(start = 8.dp, end = 2.dp),
+            .heightIn(min = 40.dp)
+            .padding(start = 6.dp, end = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
@@ -210,7 +210,7 @@ private fun ModelChipBody(
         Icon(
             Icons.Filled.KeyboardArrowDown,
             contentDescription = null,
-            modifier = Modifier.size(18.dp),
+            modifier = Modifier.size(16.dp),
             tint = arrowColor,
         )
     }
@@ -231,14 +231,14 @@ fun ContextRing(context: ContextInfo, onClick: () -> Unit) {
     val sweep = context.fraction.coerceIn(0f, 1f) * 360f
     Box(
         Modifier
-            .size(44.dp)
+            .size(40.dp)
             .clip(CircleShape)
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { contentDescription = cd },
         contentAlignment = Alignment.Center,
     ) {
         Canvas(Modifier.size(32.dp)) {
-            val stroke = 3.dp.toPx()
+            val stroke = 2.5.dp.toPx()
             val inset = stroke / 2
             val arcSize = Size(size.width - stroke, size.height - stroke)
             val topLeft = Offset(inset, inset)
