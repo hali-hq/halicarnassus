@@ -323,7 +323,8 @@ pub struct Answer {
 pub struct Upload(pub String);
 
 /// An image the host can send ([`Request::Image`]): an attachment in a
-/// transcript or a project's icon. Opaque to the app; the host only answers
+/// transcript, a picture a tool read or a reply links to, or a project's
+/// icon. Opaque to the app; the host only answers
 /// for refs it handed out, never for arbitrary paths.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -578,6 +579,11 @@ pub enum ItemKind {
     Assistant {
         text: String,
         streaming: bool,
+        /// The pictures on the Mac its links point to (`[shot](/tmp/a.png)`,
+        /// `![](file:///…)`), in the order they appear: tap one to see it.
+        /// Empty from an older Mac.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<LinkedImage>,
     },
     Thinking {
         text: String,
@@ -603,6 +609,15 @@ pub enum ItemKind {
     Unknown,
 }
 
+/// A link in a reply to a picture on the Mac.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedImage {
+    /// The link's destination as markdown reads it (after resolving a
+    /// reference-style link), so the app can match it to the link it draws.
+    pub target: String,
+    pub image: ImageRef,
+}
+
 /// A tool call.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tool {
@@ -622,7 +637,8 @@ pub struct Tool {
     /// And the answers given, once given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<Answer>,
-    /// Images it returned (a screenshot, a file it read).
+    /// Images it returned or showed (a screenshot, a picture it read, one
+    /// it previewed with `hal call preview show`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageRef>,
 }

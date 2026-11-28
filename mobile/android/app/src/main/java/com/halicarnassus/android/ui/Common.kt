@@ -21,8 +21,6 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.rememberTransformableState
-import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -51,14 +49,12 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
@@ -72,8 +68,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.halicarnassus.android.R
@@ -470,11 +464,15 @@ fun relativeTime(seconds: Long): String = DateUtils.getRelativeTimeSpanString(
     DateUtils.FORMAT_ABBREV_RELATIVE,
 ).toString()
 
-/** An image from the Mac, tappable to view full screen. */
+/**
+ * An image from the Mac, tappable to view full screen: in a thread, among all
+ * its pictures ([LocalGallery]); elsewhere, alone.
+ */
 @Composable
 fun HalThumbnail(ref: String, size: Dp, modifier: Modifier = Modifier) {
     val colors = HalTheme.colors
     val shape = RoundedCornerShape(8.dp)
+    val gallery = LocalGallery.current
     var viewing by remember { mutableStateOf(false) }
     AsyncImage(
         model = HalImage(ref),
@@ -485,41 +483,11 @@ fun HalThumbnail(ref: String, size: Dp, modifier: Modifier = Modifier) {
             .clip(shape)
             .background(colors.codeBg.compositeOver(colors.appBg))
             .border(1.dp, colors.border, shape)
-            .clickable { viewing = true },
+            .clickable(onClickLabel = stringResource(R.string.action_view_image)) {
+                if (gallery != null) gallery.open(ref) else viewing = true
+            },
     )
-    if (viewing) ImageViewer(ref) { viewing = false }
-}
-
-/** An image full screen, pinch to zoom, tap to close. */
-@Composable
-fun ImageViewer(ref: String, onDismiss: () -> Unit) {
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        var scale by remember { mutableFloatStateOf(1f) }
-        var offset by remember { mutableStateOf(Offset.Zero) }
-        val transform = rememberTransformableState { _, zoom, pan, _ ->
-            scale = (scale * zoom).coerceIn(1f, 6f)
-            offset = if (scale == 1f) Offset.Zero else offset + pan
-        }
-        Box(
-            Modifier.fillMaxSize().background(Color.Black).clickable(onClick = onDismiss),
-            contentAlignment = Alignment.Center,
-        ) {
-            AsyncImage(
-                model = HalImage(ref),
-                contentDescription = stringResource(R.string.cd_image),
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .transformable(transform)
-                    .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                        translationX = offset.x
-                        translationY = offset.y
-                    },
-            )
-        }
-    }
+    if (viewing) ImageViewer(listOf(ref), 0, onDismiss = { viewing = false })
 }
 
 /** A centered message for an empty or failed screen. */

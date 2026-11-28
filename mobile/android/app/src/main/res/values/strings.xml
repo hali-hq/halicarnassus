@@ -79,6 +79,10 @@
     <string name="cd_working">Working</string>
     <string name="cd_unseen">Finished</string>
     <string name="cd_image">Image</string>
+    <!-- The full-screen viewer's place among a thread's pictures: "3 / 7". -->
+    <string name="image_page">%1$d / %2$d</string>
+    <string name="action_view_image">View image</string>
+    <string name="image_failed">Couldn\'t load this image.</string>
     <string name="cd_remove_photo">Remove photo</string>
     <string name="cd_tool_failed">Failed</string>
     <string name="cd_tool_succeeded">Done</string>

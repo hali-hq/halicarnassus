@@ -119,7 +119,9 @@ fun contentType(item: ItemView): Int = when (item.body) {
 /**
  * Collapsible header for a run of back-to-back tool calls, matching desktop
  * `plugins/conversation`'s `tool_group`:
- * - Folded: chevron, call count, latest call icon/label, aggregate status.
+ * - Folded: chevron, call count, latest call icon/label, aggregate status,
+ *   and the pictures its calls read or showed ([images]) below, so
+ *   screenshots show without unfolding it.
  * - Unfolded: chevron and call count above the individual calls.
  */
 @Composable
@@ -130,14 +132,30 @@ fun ToolGroupHeader(
     inRunningTurn: Boolean,
     onToggle: () -> Unit,
     modifier: Modifier = Modifier,
+    images: List<String> = emptyList(),
+) {
+    Column(modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+        ToolGroupHeaderRow(group, lastTool, folded, inRunningTurn, onToggle)
+        if (folded && images.isNotEmpty()) {
+            ThumbnailStrip(images, Modifier.padding(start = 26.dp, top = 2.dp, bottom = 6.dp))
+        }
+    }
+}
+
+@Composable
+private fun ToolGroupHeaderRow(
+    group: ToolGroup,
+    lastTool: ToolView?,
+    folded: Boolean,
+    inRunningTurn: Boolean,
+    onToggle: () -> Unit,
 ) {
     val colors = HalTheme.colors
     val view = LocalView.current
     val countLabel = pluralStringResource(R.plurals.tool_group_calls, group.count, group.count)
     Row(
-        modifier
+        Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp)
             .clip(RoundedCornerShape(6.dp))
             .clickable(
                 onClickLabel = stringResource(
@@ -256,7 +274,11 @@ fun TranscriptItem(
     val padded = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
     when (val body = item.body) {
         is ItemBody.User -> UserMessage(body, padded.padding(top = 6.dp))
-        is ItemBody.Assistant -> SelectionContainer(padded.padding(vertical = 2.dp)) { Markdown(body.blocks) }
+        is ItemBody.Assistant -> Column(padded.padding(vertical = 2.dp)) {
+            SelectionContainer { Markdown(body.blocks) }
+            // The pictures it links to, so they show without tapping each link.
+            if (body.images.isNotEmpty()) ThumbnailStrip(body.images, Modifier.padding(top = 8.dp))
+        }
         is ItemBody.Thinking -> Thinking(body, padded)
         is ItemBody.Tool -> ToolRow(item.id, body.tool, actions, inRunningTurn, padded)
         is ItemBody.TurnEnd -> TurnEnd(body, actions.stoppedByUser(item), padded.padding(vertical = 4.dp))
@@ -278,14 +300,7 @@ private fun UserMessage(body: ItemBody.User, modifier: Modifier) {
                 modifier = Modifier.padding(bottom = 4.dp, end = 4.dp),
             )
         }
-        if (body.images.isNotEmpty()) {
-            Row(
-                Modifier.horizontalScroll(rememberScrollState()).padding(bottom = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                body.images.forEach { HalThumbnail(it, 120.dp) }
-            }
-        }
+        if (body.images.isNotEmpty()) ThumbnailStrip(body.images, Modifier.padding(bottom = 6.dp))
         if (body.text.isNotBlank()) {
             Surface(
                 color = if (fromOther) colors.surface else colors.userBubble,
@@ -495,14 +510,7 @@ private fun ToolRow(
                 )
             }
             if (tool.images.isNotEmpty()) {
-                Row(
-                    Modifier
-                        .horizontalScroll(rememberScrollState())
-                        .padding(start = 22.dp, top = 4.dp, bottom = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    tool.images.forEach { HalThumbnail(it, 120.dp) }
-                }
+                ThumbnailStrip(tool.images, Modifier.padding(start = 22.dp, top = 4.dp, bottom = 6.dp))
             }
             AnimatedVisibility(open) {
                 ToolDetails(tool, Modifier.padding(start = 22.dp, top = 4.dp, bottom = 4.dp))

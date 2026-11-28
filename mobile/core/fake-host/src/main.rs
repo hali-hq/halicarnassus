@@ -28,6 +28,14 @@ use tungstenite::{Message, WebSocket};
 
 const ICON: &[u8] = include_bytes!("../../../../assets/icon.png");
 const SCREENSHOT: &[u8] = include_bytes!("../../../../assets/screenshots/focus-mode.png");
+/// Pictures the screenshots thread's tools read and its reply links to: (name, bytes).
+const SHOTS: [(&str, &[u8]); 5] = [
+    ("appearance", include_bytes!("../../../../assets/screenshots/appearance.png")),
+    ("palette-light", include_bytes!("../../../../assets/screenshots/palette-light.png")),
+    ("tiling-complex", include_bytes!("../../../../assets/screenshots/tiling-complex.png")),
+    ("workspace-dark", include_bytes!("../../../../assets/screenshots/workspace-dark.png")),
+    ("workspaces-project", include_bytes!("../../../../assets/screenshots/workspaces-project.png")),
+];
 
 fn main() {
     let mut port = 7841u16;
@@ -188,6 +196,8 @@ impl World {
             Project { path: site.into(), name: "website".into(), icon: None, threads: vec![] },
         ];
         // Oldest first, so each lands on top.
+        self.add_thread("t-shots", site, "Review the landing page screenshots", None, None);
+        self.seed_screenshots("t-shots", site);
         self.add_thread("t-site", site, "Write the landing page copy", None, None);
         self.seed_long("t-site", 6);
         self.add_thread("t-hal", hal, "Coordinate the Android workers", None, None);
@@ -282,6 +292,7 @@ impl World {
                 ItemKind::Assistant {
                     text: SAMPLE_REPLY.replace("{n}", &(turn + 1).to_string()),
                     streaming: false,
+                    images: vec![],
                 },
             );
             self.push(
@@ -298,6 +309,70 @@ impl World {
         shot.images = vec![ImageRef("screenshot".into())];
         self.push(thread, ItemKind::Tool(shot));
         self.push(thread, ItemKind::Notice { text: "Switched to Opus".into(), error: false });
+    }
+
+    /// Pictures as the Mac sends them: back-to-back `Read`s of screenshots
+    /// (which the app folds into one row), a `hal call preview show`, and a
+    /// reply linking to some of them.
+    fn seed_screenshots(&mut self, thread: &str, project: &str) {
+        self.push(
+            thread,
+            ItemKind::User {
+                text: "Look over the screenshots for the landing page and pick the best ones"
+                    .into(),
+                images: vec![],
+                sender: None,
+            },
+        );
+        let path = |name: &str| format!("{project}/shots/{name}.png");
+        for (name, _) in &SHOTS[..4] {
+            let input = format!(r#"{{"file_path":"{}"}}"#, path(name));
+            let mut read = tool("Read", &format!("shots/{name}.png"), &input, "[image]");
+            read.images = vec![ImageRef(format!("shot:{name}"))];
+            self.push(thread, ItemKind::Tool(read));
+        }
+        let args = format!(r#"{{"args":["call","preview","show","{}"]}}"#, path(SHOTS[4].0));
+        let mut show = tool(
+            HAL_TOOL,
+            "hal call preview show shots/workspaces-project.png",
+            &args,
+            "Showing workspaces-project.png.",
+        );
+        show.images = vec![ImageRef(format!("shot:{}", SHOTS[4].0))];
+        self.push(thread, ItemKind::Tool(show));
+        let text = format!(
+            "The two strongest are [the dark workspace]({dark}) and [tiling]({tiling}): \
+             both show the app doing real work.\n\n\
+             ![Projects](file://{projects})\n\n\
+             [Appearance]({appearance}) reads well too, but its window is mostly settings. \
+             The [source](https://example.com/shots.png) on the web isn't on the Mac.",
+            dark = path("workspace-dark"),
+            tiling = path("tiling-complex"),
+            projects = path("workspaces-project"),
+            appearance = path("appearance"),
+        );
+        let images = [
+            (path("workspace-dark"), "workspace-dark"),
+            (path("tiling-complex"), "tiling-complex"),
+            (format!("file://{}", path("workspaces-project")), "workspaces-project"),
+            (path("appearance"), "appearance"),
+        ]
+        .into_iter()
+        .map(|(target, name)| proto::LinkedImage {
+            target,
+            image: ImageRef(format!("shot:{name}")),
+        })
+        .collect();
+        self.push(thread, ItemKind::Assistant { text, streaming: false, images });
+        self.push(
+            thread,
+            ItemKind::TurnEnd {
+                error: false,
+                subtype: "success".into(),
+                duration_ms: Some(12_000),
+                cost_usd: Some(0.08),
+            },
+        );
     }
 
     /// Calls of the Mac's own `hal` tool, which the app draws as what they
@@ -368,6 +443,7 @@ impl World {
                 text: "Two workers are on it; the claim failed because T-zz99 doesn't exist."
                     .into(),
                 streaming: false,
+                images: vec![],
             },
         );
     }
@@ -386,6 +462,7 @@ impl World {
             ItemKind::Assistant {
                 text: "I'll add the palette, then run the suite.".into(),
                 streaming: false,
+                images: vec![],
             },
         );
         let mut bash = tool(
@@ -500,6 +577,10 @@ impl World {
         match image {
             "icon" => Some(("image/png".into(), ICON.to_vec())),
             "screenshot" => Some(("image/png".into(), SCREENSHOT.to_vec())),
+            other if other.starts_with("shot:") => SHOTS
+                .iter()
+                .find(|(name, _)| other.strip_prefix("shot:") == Some(*name))
+                .map(|(_, bytes)| ("image/png".into(), bytes.to_vec())),
             other => self.uploads.get(other).cloned(),
         }
     }
@@ -964,8 +1045,10 @@ fn stream_reply(world: Shared, thread: String, prompt: String) {
         let reply = format!(
             "You said: *{prompt}*\n\nHere's what I'd do:\n\n1. Read the code\n2. Make the change\n3. Run `cargo test`\n\n```kotlin\nfun main() = println(\"streamed\")\n```\n\nDone, and **all tests pass**."
         );
-        let id = lock(&world)
-            .push_and_tell(&thread, ItemKind::Assistant { text: String::new(), streaming: true });
+        let id = lock(&world).push_and_tell(
+            &thread,
+            ItemKind::Assistant { text: String::new(), streaming: true, images: vec![] },
+        );
         let words: Vec<&str> = reply.split_inclusive(' ').collect();
         let mut text = String::new();
         let mut stopped = false;
@@ -979,13 +1062,14 @@ fn stream_reply(world: Shared, thread: String, prompt: String) {
             let mut w = lock(&world);
             let items = w.items.get_mut(&thread).expect("thread");
             let Some(ix) = items.iter().position(|i| i.id == id) else { return };
-            items[ix].kind = ItemKind::Assistant { text: text.clone(), streaming: true };
+            items[ix].kind =
+                ItemKind::Assistant { text: text.clone(), streaming: true, images: vec![] };
             w.tell_items(&thread, &[ix]);
         }
         let mut w = lock(&world);
         let items = w.items.get_mut(&thread).expect("thread");
         if let Some(ix) = items.iter().position(|i| i.id == id) {
-            items[ix].kind = ItemKind::Assistant { text, streaming: false };
+            items[ix].kind = ItemKind::Assistant { text, streaming: false, images: vec![] };
             w.tell_items(&thread, &[ix]);
         }
         if !stopped {

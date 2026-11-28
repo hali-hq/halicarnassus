@@ -136,8 +136,9 @@ private fun RichText(spans: List<MdSpan>, style: TextStyle) {
     val codeBackground = colors.surfaceRaised.compositeOver(colors.appBg)
     val codeColor = colors.accentHover
     val link = colors.info
-    val text = remember(spans, codeBackground, codeColor, link) {
-        annotate(spans, codeBackground, codeColor, link)
+    val gallery = LocalGallery.current
+    val text = remember(spans, codeBackground, codeColor, link, gallery) {
+        annotate(spans, codeBackground, codeColor, link) { ref -> gallery?.open(ref) }
     }
     Text(text, style = style, color = LocalContentColor.current)
 }
@@ -147,6 +148,7 @@ private fun annotate(
     codeBackground: Color,
     codeColor: Color,
     linkColor: Color,
+    onImage: (String) -> Unit,
 ): AnnotatedString =
     buildAnnotatedString {
         for (span in spans) {
@@ -160,10 +162,15 @@ private fun annotate(
             )
             // The core only passes web links; check again before making one tappable.
             val url = span.link?.takeIf { it.startsWith("https://", true) || it.startsWith("http://", true) }
-            if (url != null) {
-                val linkStyle = TextLinkStyles(
-                    SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline),
-                )
+            val linkStyle = TextLinkStyles(
+                SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline),
+            )
+            val image = span.image
+            if (image != null) {
+                // A picture on the Mac: opens in the thread's viewer.
+                val open = LinkAnnotation.Clickable("image:$image", linkStyle) { onImage(image) }
+                withLink(open) { withStyle(style) { append(span.text) } }
+            } else if (url != null) {
                 withLink(LinkAnnotation.Url(url, linkStyle)) { withStyle(style) { append(span.text) } }
             } else {
                 withStyle(style) { append(span.text) }
@@ -275,6 +282,7 @@ private fun Table(table: MdBlock.Table) {
     val codeBackground = headerBg
     val codeColor = colors.accentHover
     val linkColor = colors.info
+    val gallery = LocalGallery.current
     val rows = remember(table) { listOf(table.header) + table.rows.map { it.cells } }
     val columns = rows.maxOf { it.size }
     if (columns == 0) return
@@ -301,8 +309,10 @@ private fun Table(table: MdBlock.Table) {
                             else -> TextAlign.Start
                         }
                         val style = if (r == 0) MaterialTheme.typography.labelLarge else MaterialTheme.typography.bodyMedium
-                        val text = remember(cell, codeBackground, codeColor, linkColor) {
-                            annotate(cell?.spans.orEmpty(), codeBackground, codeColor, linkColor)
+                        val text = remember(cell, codeBackground, codeColor, linkColor, gallery) {
+                            annotate(cell?.spans.orEmpty(), codeBackground, codeColor, linkColor) { ref ->
+                                gallery?.open(ref)
+                            }
                         }
                         Text(
                             text,

@@ -60,6 +60,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -118,6 +119,8 @@ class ThreadViewModel(private val hub: Hub, val thread: String) : ViewModel(), T
     var queue by mutableStateOf(false)
     /** User fold overrides keyed by each tool group's first item id. */
     val foldedGroups = mutableStateMapOf<Long, Boolean>()
+    /** Where the thread's pictures open; read when it opens, so always the transcript's latest. */
+    val gallery = GalleryState { threadImages(transcript.items) }
     private val _errors = Channel<String>(Channel.BUFFERED)
 
     fun toggleGroup(firstItemId: Long, currentlyFolded: Boolean) {
@@ -351,60 +354,66 @@ fun ThreadScreen(hub: Hub, threadId: String, onBack: () -> Unit) {
                             val rows by remember(transcript, vm) {
                                 derivedStateOf { transcriptRows(transcript.items, vm.foldedGroups) }
                             }
-                            LazyColumn(
-                                state = listState,
-                                reverseLayout = true,
-                                contentPadding = PaddingValues(vertical = 8.dp),
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .nestedScroll(dismissKeyboardOnDrag),
-                            ) {
-                                item(key = "working", contentType = "working") {
-                                    if (running) Working()
-                                }
-                                items(
-                                    count = rows.size,
-                                    key = { offset ->
+                            // Every thumbnail and image link opens the viewer among all the
+                            // thread's pictures, as on the Mac.
+                            GalleryViewer(vm.gallery)
+                            CompositionLocalProvider(LocalGallery provides vm.gallery) {
+                                LazyColumn(
+                                    state = listState,
+                                    reverseLayout = true,
+                                    contentPadding = PaddingValues(vertical = 8.dp),
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .nestedScroll(dismissKeyboardOnDrag),
+                                ) {
+                                    item(key = "working", contentType = "working") {
+                                        if (running) Working()
+                                    }
+                                    items(
+                                        count = rows.size,
+                                        key = { offset ->
+                                            when (val row = rows[rows.size - 1 - offset]) {
+                                                is TranscriptRow.Item -> items[row.index].id
+                                                is TranscriptRow.Header -> "group:${items[row.group.items.first].id}"
+                                            }
+                                        },
+                                        contentType = { offset ->
+                                            when (val row = rows[rows.size - 1 - offset]) {
+                                                is TranscriptRow.Item -> contentType(items[row.index])
+                                                is TranscriptRow.Header -> CONTENT_TYPE_GROUP_HEADER
+                                            }
+                                        },
+                                    ) { offset ->
                                         when (val row = rows[rows.size - 1 - offset]) {
-                                            is TranscriptRow.Item -> items[row.index].id
-                                            is TranscriptRow.Header -> "group:${items[row.group.items.first].id}"
-                                        }
-                                    },
-                                    contentType = { offset ->
-                                        when (val row = rows[rows.size - 1 - offset]) {
-                                            is TranscriptRow.Item -> contentType(items[row.index])
-                                            is TranscriptRow.Header -> CONTENT_TYPE_GROUP_HEADER
-                                        }
-                                    },
-                                ) { offset ->
-                                    when (val row = rows[rows.size - 1 - offset]) {
-                                        is TranscriptRow.Item -> TranscriptItem(
-                                            item = items[row.index],
-                                            actions = vm,
-                                            inRunningTurn = running && row.index > lastTurnEnd,
-                                        )
-                                        is TranscriptRow.Header -> {
-                                            val firstId = items[row.group.items.first].id
-                                            val lastTool = (items[row.group.lastCall].body as? ItemBody.Tool)?.tool
-                                            ToolGroupHeader(
-                                                group = row.group,
-                                                lastTool = lastTool,
-                                                folded = row.folded,
-                                                inRunningTurn = running && row.group.items.first > lastTurnEnd,
-                                                onToggle = { vm.toggleGroup(firstId, row.folded) },
+                                            is TranscriptRow.Item -> TranscriptItem(
+                                                item = items[row.index],
+                                                actions = vm,
+                                                inRunningTurn = running && row.index > lastTurnEnd,
                                             )
+                                            is TranscriptRow.Header -> {
+                                                val firstId = items[row.group.items.first].id
+                                                val lastTool = (items[row.group.lastCall].body as? ItemBody.Tool)?.tool
+                                                ToolGroupHeader(
+                                                    group = row.group,
+                                                    lastTool = lastTool,
+                                                    folded = row.folded,
+                                                    inRunningTurn = running && row.group.items.first > lastTurnEnd,
+                                                    onToggle = { vm.toggleGroup(firstId, row.folded) },
+                                                    images = row.images,
+                                                )
+                                            }
                                         }
                                     }
-                                }
-                                if (transcript.earlier > 0) {
-                                    item(key = "earlier", contentType = "earlier") {
-                                        // Shown means scrolled up to it: read further back.
-                                        LaunchedEffect(transcript.earlier) { vm.loadEarlier() }
-                                        Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
-                                            PulsingDot(size = 8.dp)
+                                    if (transcript.earlier > 0) {
+                                        item(key = "earlier", contentType = "earlier") {
+                                            // Shown means scrolled up to it: read further back.
+                                            LaunchedEffect(transcript.earlier) { vm.loadEarlier() }
+                                            Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                                                PulsingDot(size = 8.dp)
+                                            }
                                         }
                                     }
-                                }
+                            }
                             }
                         }
                     }

@@ -296,6 +296,9 @@ pub enum ItemBody {
     Assistant {
         blocks: Vec<MdBlock>,
         streaming: bool,
+        /// Image refs of the pictures on the Mac it links to, in order (also
+        /// on their links' spans, [`MdSpan::image`](crate::markdown::MdSpan)).
+        images: Vec<String>,
     },
     Thinking {
         text: String,
@@ -390,8 +393,20 @@ pub(crate) fn item_view(item: &proto::Item, ix: u64, plugins: &[proto::PluginNam
             images: images.iter().map(|i| i.0.clone()).collect(),
             sender: sender.clone(),
         },
-        proto::ItemKind::Assistant { text, streaming } => {
-            ItemBody::Assistant { blocks: markdown::parse(text), streaming: *streaming }
+        proto::ItemKind::Assistant { text, streaming, images } => {
+            let linked: Vec<(String, String)> =
+                images.iter().map(|i| (i.target.clone(), i.image.0.clone())).collect();
+            let mut refs: Vec<String> = Vec::new();
+            for (_, image) in &linked {
+                if !refs.contains(image) {
+                    refs.push(image.clone());
+                }
+            }
+            ItemBody::Assistant {
+                blocks: markdown::parse_linking(text, &linked),
+                streaming: *streaming,
+                images: refs,
+            }
         }
         proto::ItemKind::Thinking { text, streaming } => {
             ItemBody::Thinking { text: text.clone(), streaming: *streaming }

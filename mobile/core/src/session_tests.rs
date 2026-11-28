@@ -868,7 +868,12 @@ fn projects_and_threads_follow_events() {
 }
 
 fn assistant(id: u64, ix: u64, text: &str, streaming: bool) -> Item {
-    Item { id, ix, at: None, kind: ItemKind::Assistant { text: text.into(), streaming } }
+    Item {
+        id,
+        ix,
+        at: None,
+        kind: ItemKind::Assistant { text: text.into(), streaming, images: vec![] },
+    }
 }
 
 /// The whole life of an open thread: open, stream, scroll back, lose the
@@ -905,7 +910,7 @@ fn a_shown_thread_streams_and_survives_a_reconnect() {
     assert!(!patch.reset);
     assert_eq!(patch.items.len(), 2, "three deltas, one patch");
     follow(&mut list, patch);
-    let ItemBody::Assistant { blocks, streaming: false } = &list[1].body else { panic!() };
+    let ItemBody::Assistant { blocks, streaming: false, .. } = &list[1].body else { panic!() };
     let crate::MdBlock::Paragraph { spans } = &blocks[0] else { panic!() };
     assert!(spans[1].bold);
     assert_eq!(list.len(), 3);

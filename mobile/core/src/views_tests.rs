@@ -90,3 +90,34 @@ fn other_tools_have_no_hal_call() {
     let bash = tool_view(&tool("Bash", r#"{"args": ["build", "x"]}"#, "build x"), &plugins());
     assert_eq!(bash.hal_call, None);
 }
+
+#[test]
+fn replies_link_their_pictures_once_each() {
+    let image = |target: &str, r: &str| proto::LinkedImage {
+        target: target.into(),
+        image: proto::ImageRef(r.into()),
+    };
+    let item = proto::Item {
+        id: 1,
+        ix: 0,
+        at: None,
+        kind: proto::ItemKind::Assistant {
+            text: "[a](/a.png), [b](file:///a.png) and [c](/c.png)".into(),
+            streaming: false,
+            // Two links can name one file.
+            images: vec![
+                image("/a.png", "f:a"),
+                image("file:///a.png", "f:a"),
+                image("/c.png", "f:c"),
+            ],
+        },
+    };
+    let ItemBody::Assistant { blocks, images, .. } = item_view(&item, 0, &[]).body else {
+        panic!("an assistant item")
+    };
+    assert_eq!(images, ["f:a", "f:c"]);
+    let crate::MdBlock::Paragraph { spans } = &blocks[0] else { panic!() };
+    let tappable: Vec<_> =
+        spans.iter().filter_map(|s| Some((s.text.as_str(), s.image.as_deref()?))).collect();
+    assert_eq!(tappable, [("a", "f:a"), ("b", "f:a"), ("c", "f:c")]);
+}

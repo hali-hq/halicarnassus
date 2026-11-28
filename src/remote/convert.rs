@@ -3,8 +3,8 @@
 //! phone app built earlier.
 
 use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
+    collections::{HashMap, VecDeque},
+    path::{Component, Path, PathBuf},
 };
 
 use gpui::App;
@@ -22,13 +22,24 @@ use crate::{
 /// ([`proto::Request::Image`]). Refs are stable (an attachment's file name, a
 /// hash of an icon's path), so a phone's cache stays good across reconnects.
 #[derive(Default)]
-pub struct Images(HashMap<String, PathBuf>);
+pub struct Images {
+    paths: HashMap<String, PathBuf>,
+    /// The [`Images::file`] refs, oldest first: only the last
+    /// [`MAX_FILE_IMAGES`] are kept, so a Mac that runs for weeks doesn't
+    /// pile them up. Attachments and icons are few and stay.
+    files: VecDeque<String>,
+}
+
+/// How many [`Images::file`] refs are kept. A phone that taps one dropped
+/// since gets "No such image" (it's usually in its cache); the item that
+/// shows it hands it out again when it's sent again.
+const MAX_FILE_IMAGES: usize = 4096;
 
 impl Images {
     pub fn attachment(&mut self, attachment: &Attachment) -> proto::ImageRef {
         let name = attachment.path.file_name().map(|n| n.to_string_lossy().into_owned());
         let key = format!("a:{}", name.unwrap_or_default());
-        self.0.insert(key.clone(), attachment.path.clone());
+        self.paths.insert(key.clone(), attachment.path.clone());
         proto::ImageRef(key)
     }
 
@@ -36,13 +47,37 @@ impl Images {
     pub fn icon(&mut self, path: &Path) -> Option<proto::ImageRef> {
         attachments::media_type_for(path)?;
         let key = format!("i:{:016x}", fnv(path.as_os_str().as_encoded_bytes()));
-        self.0.insert(key.clone(), path.to_path_buf());
+        self.paths.insert(key.clone(), path.to_path_buf());
+        Some(proto::ImageRef(key))
+    }
+
+    /// A picture on the Mac a transcript shows: one a tool read or showed,
+    /// or one a reply links to. Only an absolute path, without `..`, to a
+    /// kind of picture a phone can show, written out plainly (`/a/./b.png`
+    /// and `/a//b.png` are `/a/b.png`, one ref). Nothing is read here (this
+    /// runs on the main thread): serving it checks it's a regular file and
+    /// not one of the app's secrets.
+    pub fn file(&mut self, path: &Path) -> Option<proto::ImageRef> {
+        if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+            return None;
+        }
+        attachments::media_type_for(path)?;
+        let path: PathBuf = path.components().collect();
+        let key = format!("f:{:016x}", fnv(path.as_os_str().as_encoded_bytes()));
+        if self.paths.insert(key.clone(), path).is_none() {
+            self.files.push_back(key.clone());
+            while self.files.len() > MAX_FILE_IMAGES {
+                if let Some(old) = self.files.pop_front() {
+                    self.paths.remove(&old);
+                }
+            }
+        }
         Some(proto::ImageRef(key))
     }
 
     /// Where a ref handed out points.
     pub fn get(&self, image: &proto::ImageRef) -> Option<&Path> {
-        self.0.get(&image.0).map(PathBuf::as_path)
+        self.paths.get(&image.0).map(PathBuf::as_path)
     }
 }
 
@@ -159,9 +194,16 @@ pub fn item(item: &Item, ix: usize, cwd: &Path, images: &mut Images) -> proto::I
             images: attachments.iter().map(|a| images.attachment(a)).collect(),
             sender: sender.as_ref().map(phone_label),
         },
-        ItemKind::Assistant { text, streaming } => {
-            proto::ItemKind::Assistant { text: text.clone(), streaming: *streaming }
-        }
+        ItemKind::Assistant { text, streaming } => proto::ItemKind::Assistant {
+            text: text.clone(),
+            streaming: *streaming,
+            images: linked_images(text)
+                .into_iter()
+                .filter_map(|(target, path)| {
+                    Some(proto::LinkedImage { image: images.file(&path)?, target })
+                })
+                .collect(),
+        },
         ItemKind::Thinking { text, streaming, .. } => {
             proto::ItemKind::Thinking { text: text.clone(), streaming: *streaming }
         }
@@ -204,7 +246,10 @@ pub fn item(item: &Item, ix: usize, cwd: &Path, images: &mut Images) -> proto::I
                         answer: answer.clone(),
                     })
                     .collect(),
-                images: Vec::new(),
+                images: tool_images(&tool.name, &input, tool.output.as_ref(), cwd)
+                    .iter()
+                    .filter_map(|path| images.file(path))
+                    .collect(),
             })
         }
         ItemKind::TurnEnd { result, turn_cost } => {
@@ -221,6 +266,99 @@ pub fn item(item: &Item, ix: usize, cwd: &Path, images: &mut Images) -> proto::I
         }
     };
     proto::Item { id: item.id, ix: ix as u64, at: item.at, kind }
+}
+
+/// The pictures a tool call read or showed, as the desktop's transcript
+/// shows them: a `Read` (Claude Code's, or Antigravity's `read_file` as the
+/// app names it) of a picture, or `hal call preview show`/`show-at`. Only
+/// once it succeeded. Relative paths are taken from `cwd`, as the preview
+/// takes them; [`Images::file`] decides which a phone may have.
+fn tool_images(
+    name: &str,
+    input: &Value,
+    output: Option<&crate::thread::ToolOutput>,
+    cwd: &Path,
+) -> Vec<PathBuf> {
+    if output.is_none_or(|o| o.is_error) {
+        return Vec::new();
+    }
+    let at = |path: &str| {
+        let path = path.trim();
+        (!path.is_empty()).then(|| cwd.join(path))
+    };
+    let field = |keys: &[&str]| keys.iter().find_map(|k| input.get(*k).and_then(Value::as_str));
+    match name {
+        "Read" => field(&["file_path"]).and_then(at).into_iter().collect(),
+        "read_file" | "view_file" => {
+            field(&["file_path", "Path", "AbsolutePath", "path"]).and_then(at).into_iter().collect()
+        }
+        "mcp__hal__hal" => {
+            let Some(args) = input.get("args").and_then(Value::as_array) else {
+                return Vec::new();
+            };
+            // By position: `show-at`'s index may come as a JSON number.
+            let word = Value::as_str;
+            let paths = match args.as_slice() {
+                [call, plugin, method, rest @ ..]
+                    if word(call) == Some("call") && word(plugin).is_some_and(is_preview) =>
+                {
+                    match (word(method), rest) {
+                        (Some("show"), paths) => paths,
+                        (Some("show-at"), [_index, paths @ ..]) => paths,
+                        _ => return Vec::new(),
+                    }
+                }
+                _ => return Vec::new(),
+            };
+            paths.iter().filter_map(Value::as_str).filter_map(at).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `hal call <plugin>` names the preview (`preview`, `hal.preview`).
+fn is_preview(plugin: &str) -> bool {
+    plugin == "hal.preview" || plugin == "preview"
+}
+
+/// The pictures on the Mac a reply links to, in order, each with its link's
+/// destination as markdown reads it: `[a](/abs/a.png)`, `![b](file:///b.jpg)`
+/// and reference-style links. Web links, relative paths and other files are
+/// left out. As the desktop's transcript finds them (`images.rs`), plus
+/// image syntax. Repeats are kept once.
+fn linked_images(text: &str) -> Vec<(String, PathBuf)> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    // Cheap test first: replies stream in and are converted on every change.
+    if !text.contains('/') || !(text.contains("](") || text.contains("]:") || text.contains('<')) {
+        return Vec::new();
+    }
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for event in Parser::new_ext(text, options) {
+        let (Event::Start(Tag::Link { dest_url, .. }) | Event::Start(Tag::Image { dest_url, .. })) =
+            event
+        else {
+            continue;
+        };
+        let Some(path) = local_path(&dest_url) else { continue };
+        let seen = out.iter().any(|(target, _)| target.as_str() == &*dest_url);
+        if !seen && attachments::media_type_for(&path).is_some() {
+            out.push((dest_url.into_string(), path));
+        }
+    }
+    out
+}
+
+/// The file a link points to, if it's an absolute path or a `file://` URL.
+fn local_path(dest: &str) -> Option<PathBuf> {
+    if dest.starts_with('/') && !dest.starts_with("//") {
+        return Some(PathBuf::from(dest));
+    }
+    if !dest.get(..7)?.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    url::Url::parse(dest).ok()?.to_file_path().ok()
 }
 
 /// How a turn ended, as the phone shows it: stopped (by the user, here or
@@ -599,6 +737,148 @@ mod tests {
         assert_eq!(Some(icon), images.icon(Path::new("/p/logo.png")));
         assert_eq!(images.icon(Path::new("/p/logo.svg")), None);
         assert_eq!(images.get(&proto::ImageRef("a:other.png".into())), None);
+    }
+
+    #[test]
+    fn a_picture_has_one_ref_however_its_path_is_written() {
+        let mut images = Images::default();
+        let plain = images.file(Path::new("/repo/shots/a.png")).unwrap();
+        assert_eq!(images.file(&Path::new("/repo").join("./shots/a.png")), Some(plain.clone()));
+        assert_eq!(images.file(Path::new("/repo//shots/a.png")), Some(plain.clone()));
+        assert_eq!(images.get(&plain), Some(Path::new("/repo/shots/a.png")));
+        assert_eq!(images.file(Path::new("shots/a.png")), None);
+        assert_eq!(images.file(Path::new("/repo/../a.png")), None);
+        assert_eq!(images.file(Path::new("/repo/a.pdf")), None);
+    }
+
+    #[test]
+    fn only_the_latest_file_refs_are_kept() {
+        let mut images = Images::default();
+        let icon = images.icon(Path::new("/p/logo.png")).unwrap();
+        let first = images.file(Path::new("/shots/0.png")).unwrap();
+        for n in 1..=MAX_FILE_IMAGES {
+            images.file(Path::new(&format!("/shots/{n}.png"))).unwrap();
+        }
+        assert_eq!(images.get(&first), None, "the oldest went");
+        let last = images.file(Path::new(&format!("/shots/{MAX_FILE_IMAGES}.png"))).unwrap();
+        assert!(images.get(&last).is_some());
+        assert!(images.get(&icon).is_some(), "icons stay");
+        assert_eq!(images.files.len(), MAX_FILE_IMAGES);
+    }
+
+    fn tool(name: &str, input: &Value, output: Option<(&str, bool)>) -> Item {
+        let output = output.map(|(content, is_error)| crate::thread::ToolOutput {
+            content: content.into(),
+            is_error,
+        });
+        let call = serde_json::json!({
+            "id": "c1", "name": name, "input": input, "output": output, "permission": null,
+        });
+        Item {
+            id: 1,
+            kind: ItemKind::Tool(serde_json::from_value(call).unwrap()),
+            at: None,
+            fork_from: None,
+            message: None,
+            git: None,
+            turn_id: None,
+        }
+    }
+
+    /// The files a converted tool item's images point to.
+    fn tool_images_of(stored: &Item) -> Vec<PathBuf> {
+        let mut images = Images::default();
+        let proto::ItemKind::Tool(tool) = item(stored, 0, Path::new("/repo"), &mut images).kind
+        else {
+            panic!("a tool item")
+        };
+        tool.images.iter().map(|i| images.get(i).unwrap().to_path_buf()).collect()
+    }
+
+    #[test]
+    fn tools_that_read_or_show_pictures_carry_them() {
+        let paths = |item: Item| tool_images_of(&item);
+        let read =
+            |path: &str, output| tool("Read", &serde_json::json!({"file_path": path}), output);
+        assert_eq!(
+            paths(read("/tmp/shot.png", Some(("[image]", false)))),
+            [PathBuf::from("/tmp/shot.png")]
+        );
+        // Not yet done, failed, or not a picture a phone can show.
+        assert!(paths(read("/tmp/shot.png", None)).is_empty());
+        assert!(paths(read("/tmp/shot.png", Some(("No such file", true)))).is_empty());
+        assert!(paths(read("/repo/src/main.rs", Some(("fn main", false)))).is_empty());
+        assert!(paths(read("/tmp/scan.tiff", Some(("[image]", false)))).is_empty());
+        assert!(paths(read("/tmp/../etc/x.png", Some(("[image]", false)))).is_empty());
+        // Antigravity's, as read by its own name and keys.
+        let ag = tool("read_file", &serde_json::json!({"Path": "/p/ui.JPG"}), Some(("ok", false)));
+        assert_eq!(paths(ag), [PathBuf::from("/p/ui.JPG")]);
+        // The preview, relative paths from the thread's folder.
+        let hal = |args: serde_json::Value| {
+            tool("mcp__hal__hal", &serde_json::json!({"args": args}), Some(("Showing", false)))
+        };
+        assert_eq!(
+            paths(hal(serde_json::json!(["call", "preview", "show", "a.png", "/b.gif"]))),
+            [PathBuf::from("/repo/a.png"), PathBuf::from("/b.gif")]
+        );
+        assert_eq!(
+            paths(hal(serde_json::json!([
+                "call",
+                "hal.preview",
+                "show-at",
+                "1",
+                "/a.webp",
+                "/c.pdf"
+            ]))),
+            [PathBuf::from("/a.webp")]
+        );
+        // The index as a JSON number still takes its place.
+        assert_eq!(
+            paths(hal(serde_json::json!(["call", "preview", "show-at", 0, "/a.png"]))),
+            [PathBuf::from("/a.png")]
+        );
+        assert!(paths(hal(serde_json::json!(["call", "preview", "show-at"]))).is_empty());
+        assert!(paths(hal(serde_json::json!(["call", "tasks", "show", "/a.png"]))).is_empty());
+    }
+
+    #[test]
+    fn replies_carry_the_pictures_they_link_to() {
+        let text = "See [the shot](/tmp/a.png), ![inline](file:///tmp/b%20c.jpg) and \
+            [again](/tmp/a.png). Not `[code](/tmp/x.png)`, [web](https://x.y/z.png), \
+            [src](/repo/main.rs), [rel](shots/d.png) or [net](//host/e.png).\n\n\
+            [ref]: /tmp/f.webp\n\nAnd [one by reference][ref].";
+        let found: Vec<_> = linked_images(text)
+            .into_iter()
+            .map(|(target, path)| (target, path.display().to_string()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("/tmp/a.png".to_owned(), "/tmp/a.png".to_owned()),
+                ("file:///tmp/b%20c.jpg".to_owned(), "/tmp/b c.jpg".to_owned()),
+                ("/tmp/f.webp".to_owned(), "/tmp/f.webp".to_owned()),
+            ]
+        );
+        assert!(linked_images("No links at all / here").is_empty());
+
+        let stored = Item {
+            id: 1,
+            kind: ItemKind::Assistant { text: "[a](/tmp/a.png)".into(), streaming: false },
+            at: None,
+            fork_from: None,
+            message: None,
+            git: None,
+            turn_id: None,
+        };
+        let mut images = Images::default();
+        let proto::ItemKind::Assistant { images: linked, .. } =
+            item(&stored, 0, Path::new("/repo"), &mut images).kind
+        else {
+            panic!("an assistant item")
+        };
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].target, "/tmp/a.png");
+        assert_eq!(images.get(&linked[0].image), Some(Path::new("/tmp/a.png")));
     }
 
     #[test]

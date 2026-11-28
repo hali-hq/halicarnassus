@@ -50,8 +50,15 @@ sealed interface TranscriptRow {
     /** The item at [index], drawn as itself. */
     data class Item(val index: Int) : TranscriptRow
 
-    /** A group's header, folded (its items aren't rows) or unfolded. */
-    data class Header(val group: ToolGroup, val folded: Boolean) : TranscriptRow
+    /**
+     * A group's header, folded (its items aren't rows) or unfolded. [images]:
+     * a folded group's pictures ([groupImages]), shown under it.
+     */
+    data class Header(
+        val group: ToolGroup,
+        val folded: Boolean,
+        val images: List<String> = emptyList(),
+    ) : TranscriptRow
 }
 
 /** Classifies a transcript item for [findToolGroups]. */
@@ -72,7 +79,9 @@ fun itemGroupKind(item: ItemView): GroupItemKind = when (val body = item.body) {
         }
     }
     is ItemBody.Thinking -> GroupItemKind.Quiet
-    is ItemBody.Assistant -> if (body.blocks.isEmpty()) GroupItemKind.Quiet else GroupItemKind.Other
+    // A reply that's only a picture (`![](/tmp/a.png)`) still shows.
+    is ItemBody.Assistant ->
+        if (body.blocks.isEmpty() && body.images.isEmpty()) GroupItemKind.Quiet else GroupItemKind.Other
     else -> GroupItemKind.Other
 }
 
@@ -148,7 +157,10 @@ fun transcriptRows(
 ): List<TranscriptRow> {
     if (items.isEmpty()) return emptyList()
     val groups = findToolGroups(items.map(::itemGroupKind))
-    return buildTranscriptRows(items.size, groups) { firstIndex, defaultFolded ->
+    val rows = buildTranscriptRows(items.size, groups) { firstIndex, defaultFolded ->
         foldedOverrides[items[firstIndex].id] ?: defaultFolded
+    }
+    return rows.map { row ->
+        if (row is TranscriptRow.Header && row.folded) row.copy(images = groupImages(items, row.group.items)) else row
     }
 }

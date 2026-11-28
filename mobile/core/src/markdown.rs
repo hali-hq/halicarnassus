@@ -76,6 +76,9 @@ pub struct MdSpan {
     /// Where it links to (a link, or an image drawn as its alt text):
     /// always `http://` or `https://`.
     pub link: Option<String>,
+    /// A picture on the Mac it links to: an image ref for
+    /// [`crate::HalClient::image`]. Tapping it opens the picture.
+    pub image: Option<String>,
 }
 
 impl MdSpan {
@@ -85,14 +88,23 @@ impl MdSpan {
             && self.strike == other.strike
             && self.code == other.code
             && self.link == other.link
+            && self.image == other.image
     }
 }
 
-/// Parse `text` (CommonMark with tables, strikethrough and task lists).
+/// [`parse_linking`] with no pictures.
+#[cfg(test)]
 pub fn parse(text: &str) -> Vec<MdBlock> {
+    parse_linking(text, &[])
+}
+
+/// Parse `text` (CommonMark with tables, strikethrough and task lists).
+/// Links to the pictures the Mac found for them (`images`: destination as
+/// markdown reads it, image ref) carry their refs.
+pub fn parse_linking(text: &str, images: &[(String, String)]) -> Vec<MdBlock> {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    let mut builder = Builder::default();
+    let mut builder = Builder { images, ..Builder::default() };
     for event in Parser::new_ext(text, options) {
         builder.event(event);
     }
@@ -109,7 +121,9 @@ enum Open {
 }
 
 #[derive(Default)]
-struct Builder {
+struct Builder<'i> {
+    /// The pictures links point to, by destination.
+    images: &'i [(String, String)],
     root: Vec<MdBlock>,
     open: Vec<Open>,
     /// Inline text not yet in a block.
@@ -119,8 +133,9 @@ struct Builder {
     bold: u32,
     italic: u32,
     strike: u32,
-    /// Open links' targets; `None` for one that isn't a web link.
-    links: Vec<Option<String>>,
+    /// Open links' targets (`None` for one that isn't a web link) and the
+    /// pictures on the Mac they point to.
+    links: Vec<(Option<String>, Option<String>)>,
     /// Quotes, lists and items opened past [`MAX_DEPTH`]: not nested, their
     /// content goes in the innermost one kept.
     skipped: usize,
@@ -131,7 +146,7 @@ struct Builder {
 /// and `>>>>…` costs nothing to write.
 const MAX_DEPTH: usize = 32;
 
-impl Builder {
+impl Builder<'_> {
     fn event(&mut self, event: Event<'_>) {
         match event {
             Event::Start(tag) => self.start(tag),
@@ -219,8 +234,11 @@ impl Builder {
             Tag::Strikethrough => self.strike += 1,
             Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
                 // Only web links are tappable: a transcript mustn't carry
-                // intent, pairing or file links. Others stay plain text.
-                self.links.push(web_link(&dest_url));
+                // intent, pairing or file links. Others stay plain text,
+                // unless the Mac sent the picture a link points to.
+                let image =
+                    self.images.iter().find(|(target, _)| **target == *dest_url).map(|(_, r)| r);
+                self.links.push((web_link(&dest_url), image.cloned()));
             }
             Tag::HtmlBlock
             | Tag::FootnoteDefinition(_)
@@ -331,7 +349,8 @@ impl Builder {
             italic: self.italic > 0,
             strike: self.strike > 0,
             code,
-            link: self.links.last().cloned().flatten(),
+            link: self.links.last().and_then(|(link, _)| link.clone()),
+            image: self.links.last().and_then(|(_, image)| image.clone()),
         };
         match self.spans.last_mut() {
             Some(last) if last.same_style(&span) => last.text.push_str(text),
@@ -475,6 +494,24 @@ mod tests {
         assert!(format!("{lists:?}").contains("level 199"));
         let mixed = parse(&"> - ".repeat(5_000));
         assert!(depth(&mixed) <= MAX_DEPTH + 1);
+    }
+
+    #[test]
+    fn links_to_pictures_the_mac_sent_carry_their_refs() {
+        let images = [("/tmp/a.png".to_owned(), "f:1".to_owned())];
+        let blocks = parse_linking("See [the shot](/tmp/a.png) or [other](/tmp/b.png).", &images);
+        let MdBlock::Paragraph { spans } = &blocks[0] else { panic!() };
+        let linked: Vec<_> = spans
+            .iter()
+            .map(|s| (s.text.as_str(), s.image.as_deref(), s.link.as_deref()))
+            .collect();
+        assert_eq!(
+            linked,
+            [("See ", None, None), ("the shot", Some("f:1"), None), (" or other.", None, None),]
+        );
+        // Without them, a file link is plain text, as before.
+        let MdBlock::Paragraph { spans } = &parse("[the shot](/tmp/a.png)")[0] else { panic!() };
+        assert_eq!(spans[0].image, None);
     }
 
     #[test]

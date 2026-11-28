@@ -89,7 +89,7 @@ fn items_flatten_their_kind() {
                 id: 5,
                 ix: 0,
                 at: Some(100),
-                kind: ItemKind::Assistant { text: "hi".into(), streaming: true },
+                kind: ItemKind::Assistant { text: "hi".into(), streaming: true, images: vec![] },
             },
             Item {
                 id: 6,
@@ -117,6 +117,42 @@ fn items_flatten_their_kind() {
              "permission": {"state": "pending", "can_remember": true}},
         ]})
     );
+}
+
+#[test]
+fn reply_image_links_are_optional_both_ways() {
+    // From an older Mac: no images.
+    let old: Item = serde_json::from_value(
+        json!({"id": 1, "ix": 0, "kind": "assistant", "text": "hi", "streaming": false}),
+    )
+    .unwrap();
+    assert_eq!(
+        old.kind,
+        ItemKind::Assistant { text: "hi".into(), streaming: false, images: vec![] }
+    );
+    let linked = Item {
+        id: 2,
+        ix: 1,
+        at: None,
+        kind: ItemKind::Assistant {
+            text: "[shot](/tmp/a.png)".into(),
+            streaming: false,
+            images: vec![LinkedImage {
+                target: "/tmp/a.png".into(),
+                image: ImageRef("f:1".into()),
+            }],
+        },
+    };
+    let wire = round_trip(&linked);
+    assert_eq!(wire["images"], json!([{"target": "/tmp/a.png", "image": "f:1"}]));
+    // An older app's copy of the type ignores the field it doesn't know.
+    #[derive(Deserialize)]
+    struct OldAssistant {
+        text: String,
+        streaming: bool,
+    }
+    let old: OldAssistant = serde_json::from_value(wire).unwrap();
+    assert_eq!((old.text.as_str(), old.streaming), ("[shot](/tmp/a.png)", false));
 }
 
 #[test]

@@ -3,6 +3,10 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-11-27](2026-11-27.md): End-to-end mobile remote access (Noise host, LAN + Tailscale,
+  shared mobile core, Android app restyle/icons/native feel/tool groups); plugin capability and
+  project settings panels; layered pricing catalog and Usage overview; auto-updates with
+  rollback; Antigravity ACP and Codex integrations; `hal_sdk::ui`, promontory icon variants.
 - [2026-11-26](2026-11-26.md): Conversations in embedded Turso with SQL analytics; Schedules
   plugin; pull-request pane polish; shared subagent cards; Markdown/HTML previews; pane-header
   and glass refinements; plugin prerequisite checks; WIT ABI frozen at `hal:plugin@0.1.0`.

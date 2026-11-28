@@ -860,6 +860,8 @@ fn stop(cx: &mut App) {
     remote.error = None;
     remote.pair_error = None;
     remote.pairing.off();
+    // Nothing to serve them to; the next connection hands them out again.
+    remote.images = Images::default();
     for (_, _, upload) in remote.uploads.drain(..) {
         drop_upload(upload);
     }
@@ -2000,6 +2002,11 @@ async fn answer(conn: u64, request: Request, cx: &mut AsyncApp) -> Result<Respon
                     let media_type = crate::attachments::media_type_for(&path)
                         .ok_or("That isn't an image.")?
                         .to_owned();
+                    // A path a reply or tool call named: never the phones'
+                    // tokens, whatever it's called.
+                    if is_secret(&path) {
+                        return Err("No such image.".into());
+                    }
                     let (file, meta) = crate::plugins::fs::open_regular_file(&path)
                         .map_err(|err| format!("Couldn't read it: {err}"))?;
                     if meta.len() > MAX_IMAGE {
