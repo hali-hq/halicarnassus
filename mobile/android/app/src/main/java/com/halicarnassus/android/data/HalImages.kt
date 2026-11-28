@@ -11,11 +11,14 @@ import coil3.key.Keyer
 import coil3.request.Options
 import okio.Buffer
 
-/** An image the Mac hands out by ref (an attachment, a project's icon). */
-data class HalImage(val ref: String)
+/**
+ * An image a Mac hands out by ref (an attachment, a project's icon).
+ * `hostId`: the Mac it's from; two Macs may use the same ref for different images.
+ */
+data class HalImage(val ref: String, val hostId: String)
 
 /**
- * Loads [HalImage]s through the core's `Request::Image`, keeping them in
+ * Loads [HalImage]s through their Mac's core (`Request::Image`), keeping them in
  * Coil's disk cache so a transcript's screenshots load once.
  */
 class HalImageFetcher(
@@ -34,7 +37,7 @@ class HalImageFetcher(
                 dataSource = DataSource.DISK,
             )
         }
-        val data = hub.image(image.ref)
+        val data = hub.image(image.hostId, image.ref)
         cache?.openEditor(key)?.let { editor ->
             runCatching {
                 cache.fileSystem.write(editor.data) { write(data.bytes) }
@@ -57,7 +60,8 @@ class HalImageFetcher(
         override fun key(data: HalImage, options: Options) = diskKey(data)
     }
 
-    private companion object {
-        fun diskKey(image: HalImage) = "hal-image:${image.ref}"
+    internal companion object {
+        /** Coil's memory and disk key: the Mac and the ref. */
+        fun diskKey(image: HalImage) = "hal-image:${image.hostId}:${image.ref}"
     }
 }

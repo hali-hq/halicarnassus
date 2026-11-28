@@ -369,7 +369,7 @@ fn writes_are_paced_by_what_the_platform_has_written() {
     // Only a window's worth is handed over until some is written.
     let mut io = wire.take_io();
     let mut out = handed(&io);
-    assert!(out >= WRITE_WINDOW && out < WRITE_WINDOW + secure::MAX_FRAME + 16, "{out}");
+    assert!((WRITE_WINDOW..WRITE_WINDOW + secure::MAX_FRAME + 16).contains(&out), "{out}");
     let mut heard = 0;
     // A slow writer: 100 KiB at a time.
     while !io.is_empty() || out > 0 {

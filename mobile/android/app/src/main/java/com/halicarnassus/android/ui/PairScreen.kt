@@ -27,6 +27,7 @@ import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.QrCodeScanner
@@ -82,12 +83,15 @@ import kotlinx.coroutines.launch
 fun PairScreen(
     hub: Hub,
     appIcon: HalAppIcon = HalAppIcon.ORIGINAL,
-    onOpenAppearance: () -> Unit,
+    /** The theme and icon (the first pairing, when there's no Settings yet). */
+    onOpenAppearance: (() -> Unit)? = null,
+    /** Pairing another Mac: go back to the drawer. Null for the first. */
+    onClose: (() -> Unit)? = null,
 ) {
     val colors = HalTheme.colors
     val pairingWith by hub.pairingWith.collectAsStateWithLifecycle()
-    val pairing by hub.pairing.collectAsStateWithLifecycle()
-    val connection by hub.connection.collectAsStateWithLifecycle()
+    val pairer by hub.pairer.collectAsStateWithLifecycle()
+    val connection = pairer?.connection?.collectAsStateWithLifecycle()?.value ?: ConnectionState.NotPaired
     val context = LocalContext.current
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
@@ -114,17 +118,33 @@ fun PairScreen(
             contentColor = colors.text,
         ) { padding ->
             Box(Modifier.fillMaxSize().padding(padding).imePadding()) {
-                IconButton(
-                    onClick = onOpenAppearance,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(8.dp),
-                ) {
-                    Icon(
-                        Icons.Outlined.Palette,
-                        contentDescription = stringResource(R.string.action_appearance),
-                        tint = colors.textMuted,
-                    )
+                if (onOpenAppearance != null) {
+                    IconButton(
+                        onClick = onOpenAppearance,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp),
+                    ) {
+                        Icon(
+                            Icons.Outlined.Palette,
+                            contentDescription = stringResource(R.string.action_appearance),
+                            tint = colors.textMuted,
+                        )
+                    }
+                }
+                if (onClose != null) {
+                    IconButton(
+                        onClick = onClose,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(8.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = stringResource(R.string.action_close),
+                            tint = colors.textMuted,
+                        )
+                    }
                 }
                 Column(
                     Modifier
@@ -156,13 +176,13 @@ fun PairScreen(
                         )
                     }
                     Text(
-                        stringResource(R.string.pair_title),
+                        stringResource(if (onClose != null) R.string.add_mac_title else R.string.pair_title),
                         style = MaterialTheme.typography.headlineMedium,
                         color = colors.text,
                         textAlign = TextAlign.Center,
                     )
                     Text(
-                        stringResource(R.string.pair_body),
+                        stringResource(if (onClose != null) R.string.add_mac_body else R.string.pair_body),
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.textMuted,
                         textAlign = TextAlign.Center,
@@ -296,9 +316,9 @@ fun PairScreen(
                             ),
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         ) { Text(stringResource(R.string.pair_action)) }
-                        if (pairing != null) {
-                            // Re-pairing from a link while paired: offer the way back.
-                            TextButton(onClick = hub::cancelPairing) {
+                        if (onClose != null) {
+                            // Another Mac: the way back to the drawer.
+                            TextButton(onClick = onClose) {
                                 Text(stringResource(R.string.action_cancel), color = colors.textMuted)
                             }
                         }

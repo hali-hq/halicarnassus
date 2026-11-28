@@ -25,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -54,20 +55,19 @@ import com.halicarnassus.android.data.Hub
 import com.halicarnassus.android.data.Startup
 import kotlinx.serialization.Serializable
 
+/** The drawer with the conversation over it. */
 @Serializable
-data object ProjectsKey : NavKey
+data object HomeKey : NavKey
 
 @Serializable
-data class ThreadsKey(val project: String) : NavKey
-
-@Serializable
-data class ThreadKey(val thread: String) : NavKey
-
-@Serializable
-data class NewThreadKey(val project: String) : NavKey
+data class NewThreadKey(val hostId: String, val project: String) : NavKey
 
 @Serializable
 data object SettingsKey : NavKey
+
+/** Pairing another Mac. */
+@Serializable
+data object AddMacKey : NavKey
 
 /** Material 3 emphasized decelerate curve for native screen transitions. */
 private val NavEasing = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f)
@@ -79,29 +79,34 @@ private fun slideSpec(ms: Int) = tween<IntOffset>(durationMillis = ms, easing = 
 private fun linearSlideSpec(ms: Int) = tween<IntOffset>(durationMillis = ms, easing = LinearEasing)
 
 /**
- * The ViewModels of one pairing's screens. It lives in the activity's store
- * (so it survives rotation) and is emptied when the pairing ends or changes:
- * leaving the paired UI doesn't pop its back stack, so without this its
- * screens' ViewModels (open threads, drafts) would outlive the pairing and be
- * handed back after the next one.
+ * A store of ViewModels for one thing at a time (a key), living in the
+ * enclosing store (so it survives rotation) and emptied when the key changes.
+ * The app's paired screens use one keyed on being paired at all, so nothing
+ * from before an unpair is handed back after the next pairing; the
+ * conversation pane uses one keyed on its thread, so a thread switched away
+ * from stops being followed.
  */
-class PairedScope : ViewModel(), ViewModelStoreOwner {
+class ScopedStore : ViewModel(), ViewModelStoreOwner {
     override val viewModelStore = ViewModelStore()
-    var pairing: String? = null
+    var key: String? = null
         private set
 
-    /** Empty the store if `pairing` isn't the one it holds screens for. */
-    fun use(pairing: String?) {
-        if (this.pairing != pairing) {
+    /** Empty the store if `key` isn't the one it holds ViewModels for. */
+    fun use(key: String?) {
+        if (this.key != key) {
             viewModelStore.clear()
-            this.pairing = pairing
+            this.key = key
         }
     }
 
     override fun onCleared() = viewModelStore.clear()
 }
 
-/** Pairing until paired, then projects → threads → a thread (plus settings). */
+/**
+ * Pairing until a Mac is paired, then the drawer (Macs, projects, threads)
+ * with the conversation over it, plus New thread, Settings and pairing
+ * another Mac above them.
+ */
 @Composable
 fun HalAppUi(
     hub: Hub,
@@ -111,9 +116,8 @@ fun HalAppUi(
     onChooseAppIcon: (HalAppIcon) -> Unit,
 ) {
     val startup by hub.startup.collectAsStateWithLifecycle()
-    val pairing by hub.pairing.collectAsStateWithLifecycle()
-    val pairingWith by hub.pairingWith.collectAsStateWithLifecycle()
-    val scope: PairedScope = viewModel()
+    val machines by hub.machines.collectAsStateWithLifecycle()
+    val scope: ScopedStore = viewModel()
     var showAppearance by rememberSaveable { mutableStateOf(false) }
 
     when (val s = startup) {
@@ -127,31 +131,30 @@ fun HalAppUi(
         Startup.Ready -> {}
     }
 
-    val paired = pairing?.deviceId?.takeIf { pairingWith == null }
-    scope.use(paired)
-    if (paired == null) {
-        PairScreen(hub, appIcon = appIcon, onOpenAppearance = { showAppearance = true })
-        if (showAppearance) {
-            AppearanceSheet(
-                choice = themeChoice,
-                onSelect = onChooseTheme,
-                appIcon = appIcon,
-                onSelectAppIcon = onChooseAppIcon,
-                onDismiss = { showAppearance = false },
-            )
-        }
+    val paired = machines.isNotEmpty()
+    scope.use(if (paired) "paired" else null)
+    val openAppearance = { showAppearance = true }
+    if (!paired) {
+        PairScreen(hub, appIcon = appIcon, onOpenAppearance = openAppearance)
     } else {
         CompositionLocalProvider(LocalViewModelStoreOwner provides scope) {
-            key(paired) {
-                PairedNav(
-                    hub = hub,
-                    themeChoice = themeChoice,
-                    onChooseTheme = onChooseTheme,
-                    appIcon = appIcon,
-                    onChooseAppIcon = onChooseAppIcon,
-                )
-            }
+            PairedNav(
+                hub = hub,
+                themeChoice = themeChoice,
+                onChooseTheme = onChooseTheme,
+                appIcon = appIcon,
+                onChooseAppIcon = onChooseAppIcon,
+            )
         }
+    }
+    if (showAppearance) {
+        AppearanceSheet(
+            choice = themeChoice,
+            onSelect = onChooseTheme,
+            appIcon = appIcon,
+            onSelectAppIcon = onChooseAppIcon,
+            onDismiss = { showAppearance = false },
+        )
     }
 }
 
@@ -163,8 +166,31 @@ private fun PairedNav(
     appIcon: HalAppIcon,
     onChooseAppIcon: (HalAppIcon) -> Unit,
 ) {
-    val backStack = rememberNavBackStack(ProjectsKey)
+    val machines by hub.machines.collectAsStateWithLifecycle()
+    val active by hub.active.collectAsStateWithLifecycle()
+    val backStack = rememberNavBackStack(HomeKey)
     val back: () -> Unit = { if (backStack.size > 1) backStack.removeAt(backStack.lastIndex) }
+    // The conversation on screen, and the pane it's in: no thread yet, so
+    // the drawer starts open.
+    var openHost by rememberSaveable { mutableStateOf<String?>(null) }
+    var openThread by rememberSaveable { mutableStateOf<String?>(null) }
+    val current = openHost?.let { host -> openThread?.let { OpenThread(host, it) } }
+    val pane = rememberPaneState(initiallyOpen = true)
+    val show: (OpenThread) -> Unit = {
+        openHost = it.hostId
+        openThread = it.thread
+        pane.animateTo(false)
+    }
+    // A Mac unpaired: its conversation and screens go with it.
+    LaunchedEffect(machines) {
+        val ids = machines.map { it.hostId }.toSet()
+        if (openHost != null && openHost !in ids) {
+            openHost = null
+            openThread = null
+            pane.animateTo(true)
+        }
+        backStack.removeAll { it is NewThreadKey && it.hostId !in ids }
+    }
     val modalMetadata =
         NavDisplay.transitionSpec {
             (slideInVertically(slideSpec(PUSH_MS)) { it } togetherWith ExitTransition.KeepUntilTransitionsFinished)
@@ -207,23 +233,53 @@ private fun PairedNav(
                 ).apply { targetContentZIndex = -1f }
         },
         entryProvider = entryProvider {
-            entry<ProjectsKey> {
-                ProjectsScreen(
-                    hub = hub,
-                    onOpenProject = { backStack.add(ThreadsKey(it)) },
-                    onOpenSettings = { backStack.add(SettingsKey) },
-                )
+            entry<HomeKey> {
+                // Its Mac still paired (an unpair clears it just after).
+                val shown = current?.takeIf { machines.any { m -> m.hostId == it.hostId } }
+                // The conversation's ViewModels, for its thread only.
+                val paneStore: ScopedStore = viewModel(key = "pane")
+                SlidingPane(
+                    state = pane,
+                    backOpensDrawer = shown != null,
+                    drawer = {
+                        MachinesDrawer(
+                            machines = machines,
+                            active = active,
+                            current = current,
+                            onSelectMac = hub::select,
+                            onOpenThread = show,
+                            onNewThread = { host, project -> backStack.add(NewThreadKey(host, project)) },
+                            onAddMac = { backStack.add(AddMacKey) },
+                            onOpenSettings = { backStack.add(SettingsKey) },
+                            showNotices = pane.open,
+                        )
+                    },
+                ) {
+                    val thread = shown?.let { open -> hub.machine(open.hostId)?.let { it to open.thread } }
+                    // The Machine too: a Mac paired again gets a new one, and its
+                    // conversation new ViewModels.
+                    val key = thread?.let { (machine, id) -> "${machine.hostId}:${machine.instanceId}:$id" }
+                    paneStore.use(key)
+                    if (thread != null) {
+                        val (machine, id) = thread
+                        key(key) {
+                            CompositionLocalProvider(
+                                LocalViewModelStoreOwner provides paneStore,
+                                LocalHostId provides machine.hostId,
+                            ) {
+                                ThreadScreen(
+                                    machine,
+                                    id,
+                                    onOpenDrawer = { pane.animateTo(true) },
+                                    showNotices = !pane.open,
+                                )
+                            }
+                        }
+                    } else {
+                        NoThreadPane(onOpenDrawer = { pane.animateTo(true) })
+                    }
+                }
             }
-            entry<ThreadsKey> { key ->
-                ThreadsScreen(
-                    hub,
-                    key.project,
-                    onBack = back,
-                    onOpenThread = { backStack.add(ThreadKey(it)) },
-                    onNewThread = { backStack.add(NewThreadKey(key.project)) },
-                )
-            }
-            entry<ThreadKey> { key -> ThreadScreen(hub, key.thread, onBack = back) }
             entry<SettingsKey> {
                 SettingsScreen(
                     hub = hub,
@@ -234,17 +290,41 @@ private fun PairedNav(
                     onBack = back,
                 )
             }
-            entry<NewThreadKey>(metadata = modalMetadata) { key ->
-                NewThreadScreen(
+            entry<AddMacKey> {
+                // Paired (even while rotated away): back to the drawer, showing the new Mac.
+                val startedAt = rememberSaveable { hub.pairedSeq.value }
+                val pairedSeq by hub.pairedSeq.collectAsStateWithLifecycle()
+                LaunchedEffect(pairedSeq > startedAt) {
+                    if (pairedSeq > startedAt) {
+                        if (backStack.lastOrNull() == AddMacKey) back()
+                        pane.animateTo(true)
+                    }
+                }
+                PairScreen(
                     hub,
-                    key.project,
-                    onClose = back,
-                    onStarted = { thread ->
-                        // The new thread replaces the form: back goes to the list.
-                        backStack.removeAt(backStack.lastIndex)
-                        backStack.add(ThreadKey(thread))
+                    appIcon = appIcon,
+                    onClose = {
+                        hub.cancelPairing()
+                        back()
                     },
                 )
+            }
+            entry<NewThreadKey>(metadata = modalMetadata) { key ->
+                val machine = hub.machine(key.hostId)
+                if (machine != null) {
+                    CompositionLocalProvider(LocalHostId provides key.hostId) {
+                        NewThreadScreen(
+                            machine,
+                            key.project,
+                            onClose = back,
+                            onStarted = { thread ->
+                                // The new thread shows in the pane; back goes to the drawer.
+                                back()
+                                show(OpenThread(key.hostId, thread))
+                            },
+                        )
+                    }
+                }
             }
         },
     )

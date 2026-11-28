@@ -26,7 +26,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.halicarnassus.android.R
-import com.halicarnassus.android.data.Hub
+import com.halicarnassus.android.data.Machine
 import com.halicarnassus.core.ClientException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -35,7 +35,7 @@ import kotlinx.coroutines.launch
 data class Attachment(val uri: Uri, val ref: String? = null)
 
 /** Photos picked for a message, each uploaded to the Mac as soon as it's picked. */
-class Attachments(private val hub: Hub, private val scope: CoroutineScope, private val onError: (String) -> Unit) {
+class Attachments(private val machine: Machine, private val scope: CoroutineScope, private val onError: (String) -> Unit) {
     val items = mutableStateListOf<Attachment>()
 
     val uploading: Boolean get() = items.any { it.ref == null }
@@ -47,7 +47,7 @@ class Attachments(private val hub: Hub, private val scope: CoroutineScope, priva
             items += Attachment(uri)
             scope.launch {
                 try {
-                    val ref = hub.uploadPhoto(uri)
+                    val ref = machine.uploadPhoto(uri)
                     val at = items.indexOfFirst { it.uri == uri }
                     if (at >= 0) items[at] = Attachment(uri, ref)
                 } catch (e: ClientException) {

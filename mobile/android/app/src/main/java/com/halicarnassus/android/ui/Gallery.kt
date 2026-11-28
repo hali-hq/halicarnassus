@@ -326,7 +326,7 @@ private fun ZoomablePage(ref: String, current: Boolean, onZoomed: (Boolean) -> U
             is AsyncImagePainter.State.Success -> Unit
         }
         AsyncImage(
-            model = HalImage(ref),
+            model = HalImage(ref, LocalHostId.current),
             contentDescription = stringResource(R.string.cd_image),
             contentScale = ContentScale.Fit,
             onState = { state = it },

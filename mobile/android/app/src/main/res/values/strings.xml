@@ -17,6 +17,7 @@
     <string name="status_not_paired">Not paired</string>
     <string name="banner_cant_reach">Can\'t reach %1$s</string>
     <string name="error_pairing_not_saved">Paired, but this phone couldn\'t save it (%1$s): you\'ll need to pair again after the app restarts.</string>
+    <string name="error_mac_forgotten">This Mac is no longer paired with this phone.</string>
     <string name="key_problem_title">Couldn\'t read this phone\'s key</string>
     <string name="key_problem_forget_title">Pair again?</string>
     <string name="key_problem_forget_body">This phone forgets the Mac it was paired with. Scan a new code from the Mac to use it again.</string>
@@ -60,7 +61,6 @@
     <string name="action_close">Close</string>
     <string name="action_unpair">Unpair</string>
     <string name="action_cancel">Cancel</string>
-    <string name="action_new_thread">New thread</string>
     <string name="action_start">Start</string>
     <string name="action_send">Send</string>
     <string name="action_stop">Stop</string>
@@ -108,22 +108,9 @@
 
     <!-- Projects and threads -->
     <string name="projects_empty">No projects on your Mac yet</string>
-    <plurals name="project_running">
-        <item quantity="one">%1$s · %2$d running</item>
-        <item quantity="other">%1$s · %2$d running</item>
-    </plurals>
-    <plurals name="thread_count">
-        <item quantity="one">%d thread</item>
-        <item quantity="other">%d threads</item>
-    </plurals>
-    <plurals name="need_input_badge">
-        <item quantity="one">%d waiting</item>
-        <item quantity="other">%d waiting</item>
-    </plurals>
     <string name="unpair_title">Unpair this phone?</string>
     <string name="unpair_body">It forgets %1$s. To use it again, scan a new pairing code. You can also remove this phone on the Mac, in Settings → Mobile.</string>
     <string name="threads_empty">No threads here yet</string>
-    <string name="threads_empty_body">Start one with New thread.</string>
     <string name="untitled_thread">New thread</string>
     <string name="thread_running">Working</string>
     <string name="thread_idle">Idle</string>
@@ -209,4 +196,19 @@
     <string name="mode_plan_body">Plans without changing anything</string>
     <string name="mode_full_access">Full access</string>
     <string name="mode_full_access_body">Never asks</string>
+    <!-- The drawer: Macs, their projects and threads, and the conversation over it. -->
+    <string name="action_open_drawer">Open threads</string>
+    <string name="action_close_drawer">Back to the conversation</string>
+    <string name="action_add_mac">Pair another Mac</string>
+    <string name="add_mac_title">Pair another Mac</string>
+    <string name="add_mac_body">On the other Mac, open Settings → Mobile, click Pair a phone and scan the code here. The Macs paired already stay connected.</string>
+    <string name="action_new_thread_in">New thread in %1$s</string>
+    <string name="action_collapse_project">Hide %1$s threads</string>
+    <string name="action_expand_project">Show %1$s threads</string>
+    <string name="drawer_projects">Projects</string>
+    <string name="drawer_no_thread">Pick a thread</string>
+    <string name="drawer_no_thread_body">Open the drawer to choose a thread on any of your Macs, or start a new one from a project.</string>
+    <string name="settings_macs_heading">Paired Macs</string>
+    <string name="cd_mac_needs_input">%1$s needs your input</string>
+    <string name="cd_mac_unseen">%1$s has finished threads</string>
 </resources>

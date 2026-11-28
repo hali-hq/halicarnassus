@@ -85,9 +85,9 @@ class NetworkWatch(
 }
 
 /**
- * Finds the paired Mac on the local network with Bonjour (NsdManager): it
- * browses for [serviceType], resolves each answer, and reports the one whose
- * TXT [idKey] is the Mac's id. The core checks the address
+ * Finds the paired Macs on the local network with Bonjour (NsdManager): one
+ * browse for every Mac (the Hub's), for [serviceType]; it resolves each
+ * answer and reports those whose TXT [idKey] is a wanted Mac's id. The core checks the address
  * (`lan_addr_ok`), so a forged answer can't point the app elsewhere.
  *
  * Runs only while asked to (the app on screen): browsing costs battery.
@@ -100,29 +100,43 @@ class LanDiscovery(
     private val main: Handler,
     private val serviceType: String,
     private val idKey: String,
-    private val found: (addr: String) -> Unit,
-    private val lost: () -> Unit,
+    /** A wanted Mac (by id) answered at `addr`. */
+    private val found: (macId: String, addr: String) -> Unit,
+    /** The wanted Mac's answer went away. */
+    private val lost: (macId: String) -> Unit,
 ) {
-    private var macId: String? = null
+    private var wanted: Set<String> = emptySet()
     private var listener: NsdManager.DiscoveryListener? = null
     private val queue = ArrayDeque<NsdServiceInfo>()
     private var resolving = false
-    /** The service name of the instance that was the Mac. */
-    private var matched: String? = null
 
-    /** Browse for the Mac with this id (restarting if it's another). */
-    fun start(macId: String) {
-        if (listener != null && this.macId == macId) return
-        stop()
-        this.macId = macId
+    /**
+     * Every instance resolved while browsing, by service name: the Mac id it
+     * gave and its usable address (if any), so a Mac wanted later is known at once.
+     */
+    private val seen = HashMap<String, Pair<String, String?>>()
+
+    /**
+     * Browse (when `browse`, for any of `macIds`) or stop. A Mac newly
+     * wanted that already answered is reported at once.
+     */
+    fun update(browse: Boolean, macIds: Set<String>) {
+        val added = macIds - wanted
+        wanted = macIds
+        if (!browse || macIds.isEmpty()) return stop()
+        if (listener == null) start() else added.forEach { id -> addressOf(id)?.let { found(id, it) } }
+    }
+
+    /** Where the Mac `macId` last answered, if it has while browsing. */
+    fun addressOf(macId: String): String? = seen.values.firstOrNull { it.first == macId && it.second != null }?.second
+
+    private fun start() {
         val discovery = object : NsdManager.DiscoveryListener {
             override fun onServiceFound(info: NsdServiceInfo) = main.post { enqueue(info) }.let {}
 
             override fun onServiceLost(info: NsdServiceInfo) = main.post {
-                if (info.serviceName == matched) {
-                    matched = null
-                    lost()
-                }
+                val (id, addr) = seen.remove(info.serviceName) ?: return@post
+                if (addr != null && id in wanted && addressOf(id) == null) lost(id)
             }.let {}
 
             override fun onDiscoveryStarted(serviceType: String) {}
@@ -140,11 +154,11 @@ class LanDiscovery(
             .onFailure { listener = null }
     }
 
-    fun stop() {
+    private fun stop() {
         listener?.let { runCatching { nsd.stopServiceDiscovery(it) } }
         listener = null
         queue.clear()
-        matched = null
+        seen.clear()
     }
 
     private fun enqueue(info: NsdServiceInfo) {
@@ -153,6 +167,7 @@ class LanDiscovery(
         resolveNext()
     }
 
+    /** One at a time: Android before 14 fails a second resolve while one is under way. */
     @Suppress("DEPRECATION") // resolveService: the one way that works back to API 29.
     private fun resolveNext() {
         if (resolving) return
@@ -167,8 +182,7 @@ class LanDiscovery(
             override fun onServiceResolved(resolved: NsdServiceInfo) = main.post {
                 resolving = false
                 val id = resolved.attributes[idKey]?.toString(Charsets.UTF_8)
-                if (listener != null && id != null && id == macId) {
-                    matched = resolved.serviceName
+                if (listener != null && id != null) {
                     // A service may have several addresses, link-local ones
                     // among them, which the core refuses: the first it takes,
                     // IPv4 first.
@@ -177,10 +191,11 @@ class LanDiscovery(
                     } else {
                         listOfNotNull(resolved.host)
                     }
-                    hosts.sortedBy { it is Inet6Address }
+                    val addr = hosts.sortedBy { it is Inet6Address }
                         .map { addrOf(it, resolved.port) }
                         .firstOrNull(lanAddrOk)
-                        ?.let(found)
+                    seen[resolved.serviceName] = id to addr
+                    if (addr != null && id in wanted) found(id, addr)
                 }
                 resolveNext()
             }.let {}

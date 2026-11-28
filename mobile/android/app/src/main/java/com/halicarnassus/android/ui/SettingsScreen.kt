@@ -35,6 +35,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -55,7 +56,7 @@ import com.halicarnassus.android.data.Hub
 import com.halicarnassus.android.data.PairedMac
 import com.halicarnassus.core.ConnectionState
 
-/** Dedicated Settings screen: paired Mac details, safe unpair, theme, and app icon. */
+/** Dedicated Settings screen: every paired Mac with its connection and Unpair, theme, and app icon. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -68,9 +69,9 @@ fun SettingsScreen(
 ) {
     val colors = HalTheme.colors
     val view = LocalView.current
-    val pairing by hub.pairing.collectAsStateWithLifecycle()
-    val connection by hub.connection.collectAsStateWithLifecycle()
-    var confirmUnpair by rememberSaveable { mutableStateOf(false) }
+    val machines by hub.machines.collectAsStateWithLifecycle()
+    // The Mac whose Unpair was tapped (its id), until confirmed or cancelled.
+    var confirmUnpair by rememberSaveable { mutableStateOf<String?>(null) }
     val scroll = TopAppBarDefaults.pinnedScrollBehavior()
 
     Box(Modifier.fillMaxSize().halCanvasBackground(colors)) {
@@ -110,50 +111,60 @@ fun SettingsScreen(
                     .navigationBarsPadding(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                pairing?.let { mac ->
+                if (machines.isNotEmpty()) {
                     Text(
-                        stringResource(R.string.settings_mac_heading),
+                        stringResource(if (machines.size > 1) R.string.settings_macs_heading else R.string.settings_mac_heading),
                         style = MaterialTheme.typography.labelMedium,
                         color = colors.textFaint,
                     )
-                    PairedMacCard(
-                        mac = mac,
-                        connection = connection,
-                        onUnpair = {
-                            HalHaptics.click(view)
-                            confirmUnpair = true
-                        },
-                    )
+                }
+                machines.forEach { machine ->
+                    key(machine.hostId) {
+                        val mac by machine.pairing.collectAsStateWithLifecycle()
+                        val connection by machine.connection.collectAsStateWithLifecycle()
+                        mac?.let {
+                            PairedMacCard(
+                                mac = it,
+                                connection = connection,
+                                onUnpair = {
+                                    HalHaptics.click(view)
+                                    confirmUnpair = machine.hostId
+                                },
+                            )
+                        }
+                    }
                 }
                 AppearanceContent(
                     choice = themeChoice,
                     onSelect = onChooseTheme,
                     appIcon = appIcon,
                     onSelectAppIcon = onChooseAppIcon,
-                    modifier = Modifier.padding(top = if (pairing != null) 6.dp else 0.dp),
+                    modifier = Modifier.padding(top = if (machines.isNotEmpty()) 6.dp else 0.dp),
                 )
             }
         }
     }
 
-    if (confirmUnpair) {
+    val unpairing = confirmUnpair?.let(hub::machine)
+    if (unpairing != null) {
+        val name = unpairing.pairing.collectAsStateWithLifecycle().value?.hostName.orEmpty()
         AlertDialog(
-            onDismissRequest = { confirmUnpair = false },
+            onDismissRequest = { confirmUnpair = null },
             containerColor = colors.menuBg,
             titleContentColor = colors.text,
             textContentColor = colors.textMuted,
             shape = RoundedCornerShape(12.dp),
             title = { Text(stringResource(R.string.unpair_title)) },
-            text = { Text(stringResource(R.string.unpair_body, pairing?.hostName ?: "")) },
+            text = { Text(stringResource(R.string.unpair_body, name)) },
             confirmButton = {
                 TextButton(onClick = {
                     HalHaptics.reject(view)
-                    confirmUnpair = false
-                    hub.unpair()
+                    confirmUnpair = null
+                    unpairing.unpair()
                 }) { Text(stringResource(R.string.action_unpair), color = colors.danger) }
             },
             dismissButton = {
-                TextButton(onClick = { confirmUnpair = false }) {
+                TextButton(onClick = { confirmUnpair = null }) {
                     Text(stringResource(R.string.action_cancel), color = colors.textMuted)
                 }
             },
@@ -213,7 +224,7 @@ private fun PairedMacCard(
                             Modifier
                                 .size(7.dp)
                                 .clip(CircleShape)
-                                .background(if (connected) colors.success else colors.warning),
+                                .background(connectionColor(connection)),
                         )
                         Text(
                             connectionLine(connection),

@@ -89,7 +89,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.halicarnassus.android.HalApp
 import com.halicarnassus.android.R
-import com.halicarnassus.android.data.Hub
+import com.halicarnassus.android.data.Machine
 import com.halicarnassus.android.data.newThreadDraftKey
 import com.halicarnassus.core.ClientException
 import com.halicarnassus.core.ConnectionState
@@ -105,7 +105,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** A new thread in `project`, starting with the model, effort and mode the last one used. */
 class NewThreadViewModel(
-    private val hub: Hub,
+    private val machine: Machine,
     val project: String,
     private val prefs: NewThreadPrefs,
 ) : ViewModel() {
@@ -134,7 +134,7 @@ class NewThreadViewModel(
     val started = _started.receiveAsFlow()
     private val _errors = Channel<String>(Channel.BUFFERED)
     val errors = _errors.receiveAsFlow()
-    val attachments = Attachments(hub, viewModelScope) { _errors.trySend(it) }
+    val attachments = Attachments(machine, viewModelScope) { _errors.trySend(it) }
 
     /** Why the models couldn't be read (the user can retry, or it retries on reconnect). */
     var modelsError by mutableStateOf<String?>(null)
@@ -146,7 +146,7 @@ class NewThreadViewModel(
         modelsError = null
         loading = viewModelScope.launch {
             try {
-                val list = hub.models(project)
+                val list = machine.models(project)
                 models = list
                 model = pickModel(list, prefs.model)
                 effort = pickEffort(model, wantedEffort)
@@ -176,7 +176,7 @@ class NewThreadViewModel(
     // After every property above: Kotlin runs initializers in order, and
     // loadModels sets them.
     init {
-        hub.takeDraft(newThreadDraftKey(project))?.let { prompt.setTextAndPlaceCursorAtEnd(it.text) }
+        machine.takeDraft(newThreadDraftKey(project))?.let { prompt.setTextAndPlaceCursorAtEnd(it.text) }
         loadModels()
     }
 
@@ -191,8 +191,8 @@ class NewThreadViewModel(
             try {
                 // A fast Start while the models are still coming would go without the
                 // remembered model and effort: wait for them, while connected (offline,
-                // the start waits in the Hub, listed with Cancel).
-                if (hub.connection.value is ConnectionState.Connected) {
+                // the start waits in the Machine, listed with Cancel).
+                if (machine.connection.value is ConnectionState.Connected) {
                     withTimeoutOrNull(MODELS_WAIT_MS) { loading?.join() }
                 }
                 // What this thread starts with is what the next one will.
@@ -209,13 +209,13 @@ class NewThreadViewModel(
                     mode = mode,
                     op = "",
                 )
-                // The Hub owns it: it waits for the connection, says why it failed
+                // The Machine owns it: it waits for the connection, says why it failed
                 // (notices), and is listed (with Cancel) in the project's threads if
                 // this screen is closed meanwhile.
-                _started.send(hub.newThread(options).await())
+                _started.send(machine.newThread(options).await())
             } catch (e: ClientException) {
                 // The prompt is still in the composer: no need for the returned copy.
-                hub.takeDraft(newThreadDraftKey(project))
+                machine.takeDraft(newThreadDraftKey(project))
             } finally {
                 starting = false
             }
@@ -241,17 +241,17 @@ fun branchName(prompt: String): String =
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun NewThreadScreen(hub: Hub, projectPath: String, onClose: () -> Unit, onStarted: (String) -> Unit) {
+fun NewThreadScreen(machine: Machine, projectPath: String, onClose: () -> Unit, onStarted: (String) -> Unit) {
     val colors = HalTheme.colors
     val app = LocalContext.current.applicationContext as HalApp
-    val vm = viewModel(key = "new:$projectPath") { NewThreadViewModel(hub, projectPath, app.newThreadPrefs) }
-    val projects by hub.projects.collectAsStateWithLifecycle()
+    val vm = viewModel(key = "new:${machine.hostId}:${machine.instanceId}:$projectPath") { NewThreadViewModel(machine, projectPath, app.newThreadPrefs) }
+    val projects by machine.projects.collectAsStateWithLifecycle()
     val project = projects.firstOrNull { it.path == projectPath }
     val projectName = project?.name ?: projectPath.trimEnd('/').substringAfterLast('/')
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(vm) { vm.errors.collect { snackbar.showSnackbar(it) } }
     // Why a start failed (a worktree, branch or mode the Mac refused).
-    LaunchedEffect(hub) { hub.notices.collect { snackbar.showSnackbar(it) } }
+    LaunchedEffect(machine) { machine.notices.collect { snackbar.showSnackbar(it) } }
     val onStartedNow by rememberUpdatedState(onStarted)
     LaunchedEffect(vm) { vm.started.collect { onStartedNow(it) } }
     // Keep the branch name following the prompt until it's edited.
@@ -261,7 +261,7 @@ fun NewThreadScreen(hub: Hub, projectPath: String, onClose: () -> Unit, onStarte
         }
     }
     // Read the models again once connected, if they failed before.
-    val connection by hub.connection.collectAsStateWithLifecycle()
+    val connection by machine.connection.collectAsStateWithLifecycle()
     LaunchedEffect(connection is ConnectionState.Connected) {
         if (connection is ConnectionState.Connected) vm.loadModels()
     }
@@ -364,7 +364,7 @@ fun NewThreadScreen(hub: Hub, projectPath: String, onClose: () -> Unit, onStarte
                     .fillMaxSize()
                     .padding(padding),
             ) {
-                ConnectionBanner(hub)
+                ConnectionBanner(machine)
                 // The greeting, centred in what the composer leaves (scrolling when the
                 // keyboard leaves little).
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {

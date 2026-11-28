@@ -52,6 +52,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -72,7 +73,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.halicarnassus.android.R
 import com.halicarnassus.android.data.HalImage
-import com.halicarnassus.android.data.Hub
+import com.halicarnassus.android.data.Machine
 import com.halicarnassus.core.ConnectionState
 import com.halicarnassus.core.ProjectInfo
 import com.halicarnassus.core.ThreadInfo
@@ -230,11 +231,11 @@ fun connectionLine(state: ConnectionState): String = when (state) {
  * bar. Nothing while connected.
  */
 @Composable
-fun ConnectionBanner(hub: Hub, modifier: Modifier = Modifier) {
+fun ConnectionBanner(machine: Machine, modifier: Modifier = Modifier) {
     val colors = HalTheme.colors
-    val state by hub.connection.collectAsStateWithLifecycle()
-    val tailscaleOn by hub.tailscaleOn.collectAsStateWithLifecycle()
-    val pairing by hub.pairing.collectAsStateWithLifecycle()
+    val state by machine.connection.collectAsStateWithLifecycle()
+    val tailscaleOn by machine.tailscaleOn.collectAsStateWithLifecycle()
+    val pairing by machine.pairing.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var confirmUnpair by remember { mutableStateOf(false) }
     if (confirmUnpair) {
@@ -249,7 +250,7 @@ fun ConnectionBanner(hub: Hub, modifier: Modifier = Modifier) {
             confirmButton = {
                 TextButton(onClick = {
                     confirmUnpair = false
-                    hub.unpair()
+                    machine.unpair()
                 }) { Text(stringResource(R.string.action_unpair), color = colors.danger) }
             },
             dismissButton = {
@@ -259,7 +260,7 @@ fun ConnectionBanner(hub: Hub, modifier: Modifier = Modifier) {
             },
         )
     }
-    val problemNote by hub.problem.collectAsStateWithLifecycle()
+    val problemNote by machine.problem.collectAsStateWithLifecycle()
     problemNote?.let { note ->
         Column(modifier.fillMaxWidth().background(colors.surfaceOpaque)) {
             Text(
@@ -326,7 +327,7 @@ fun ConnectionBanner(hub: Hub, modifier: Modifier = Modifier) {
                         !tailscaleOn && tailscale != null && pairing?.hasTailnet == true -> TextButton(onClick = {
                             context.startActivity(tailscale.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                         }) { Text(stringResource(R.string.action_open_tailscale), color = tone) }
-                        else -> TextButton(onClick = { hub.retry() }) {
+                        else -> TextButton(onClick = { machine.retry() }) {
                             Text(stringResource(R.string.action_retry), color = tone)
                         }
                     }
@@ -421,6 +422,12 @@ fun projectSeriesIndex(name: String): Int {
     return (hash % 7u).toInt()
 }
 
+/**
+ * The Mac whose screen this is (its id): images load from it. Set around
+ * each Mac's drawer panel, conversation and new-thread form.
+ */
+val LocalHostId = staticCompositionLocalOf { "" }
+
 /** A project's icon from the Mac, or its deterministic 2-letter series tile. */
 @Composable
 fun ProjectAvatar(project: ProjectInfo, size: Dp = 40.dp) {
@@ -429,7 +436,7 @@ fun ProjectAvatar(project: ProjectInfo, size: Dp = 40.dp) {
     val icon = project.icon
     if (icon != null) {
         AsyncImage(
-            model = HalImage(icon),
+            model = HalImage(icon, LocalHostId.current),
             contentDescription = null,
             contentScale = ContentScale.Crop,
             modifier = Modifier.size(size).clip(shape),
@@ -475,7 +482,7 @@ fun HalThumbnail(ref: String, size: Dp, modifier: Modifier = Modifier) {
     val gallery = LocalGallery.current
     var viewing by remember { mutableStateOf(false) }
     AsyncImage(
-        model = HalImage(ref),
+        model = HalImage(ref, LocalHostId.current),
         contentDescription = stringResource(R.string.cd_image),
         contentScale = ContentScale.Crop,
         modifier = modifier

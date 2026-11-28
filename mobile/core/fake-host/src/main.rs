@@ -2,7 +2,7 @@
 //! without a real host: made-up projects and threads, replies that stream in
 //! word by word, permission prompts and questions to answer, images both ways.
 //!
-//! `cargo run -p fake-host -- [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--chunk-ms 60]`
+//! `cargo run -p fake-host -- [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--chunk-ms 60]`
 //! prints the pairing text to paste into the app (and an `adb shell input text`
 //! command that types it), and pairs without asking ("Allow" after 2 s).
 //! State lives in memory (`--devices <file>` keeps paired devices): restart
@@ -69,6 +69,7 @@ fn main() {
     let mut mac_id = None;
     let mut code = None;
     let mut devices = None;
+    let mut host_name = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -78,6 +79,7 @@ fn main() {
             "--mac-id" => mac_id = args.next(),
             "--code" => code = args.next(),
             "--devices" => devices = args.next(),
+            "--name" => host_name = Some(args.next().expect("--name <host name>")),
             "--misbehave" => {
                 let how = match args.next().as_deref() {
                     Some("huge") => Misbehave::Huge,
@@ -95,7 +97,7 @@ fn main() {
             }
             _ => {
                 eprintln!(
-                    "usage: fake-host [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--code <32 hex>] [--devices <file>] [--chunk-ms 60] [--misbehave huge|deflate|redirect|refusal|pings]"
+                    "usage: fake-host [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--chunk-ms 60] [--misbehave huge|deflate|redirect|refusal|pings]"
                 );
                 std::process::exit(2);
             }
@@ -116,6 +118,9 @@ fn main() {
         lan: Some(lan),
     };
     let mut world = World::new(code);
+    if let Some(name) = host_name {
+        world.host_name = name;
+    }
     world.paths = Paths { mac_id, tailnet, lan_port };
     // Paired devices survive a restart when kept in a file (to test reconnects).
     if let Some(path) = &devices {
@@ -166,6 +171,8 @@ struct Paths {
 }
 
 struct World {
+    /// What the Mac calls itself in the Welcome (`--name`).
+    host_name: String,
     /// The code on offer; `None` once used, as the real host spends it on
     /// answering the first pairing opening made with it.
     pairing_code: Option<String>,
@@ -202,6 +209,7 @@ fn frame_text(message: &ServerMessage) -> String {
 impl World {
     fn new(pairing_code: String) -> Self {
         let mut world = World {
+            host_name: String::from("Fake Mac"),
             pairing_code: Some(pairing_code),
             paths: Paths::default(),
             devices: HashMap::new(),
@@ -946,7 +954,7 @@ fn hello(
     }
     let welcome = Welcome {
         protocol: proto::PROTOCOL,
-        host_name: "Fake Mac".into(),
+        host_name: w.host_name.clone(),
         host_version: "fake-host 0.2".into(),
         device_id,
         token,

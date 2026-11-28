@@ -40,7 +40,7 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
@@ -95,7 +95,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.halicarnassus.android.R
-import com.halicarnassus.android.data.Hub
+import com.halicarnassus.android.data.Machine
 import com.halicarnassus.android.data.PendingSend
 import com.halicarnassus.android.data.ReturnedDraft
 import com.halicarnassus.android.data.draftKey
@@ -112,10 +112,10 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 
 /** One open thread: follows its transcript for as long as the screen is on the back stack. */
-class ThreadViewModel(private val hub: Hub, val thread: String) : ViewModel(), TranscriptActions {
+class ThreadViewModel(private val machine: Machine, val thread: String) : ViewModel(), TranscriptActions {
     override var failures by mutableIntStateOf(0)
         private set
-    val transcript = hub.openThread(thread)
+    val transcript = machine.openThread(thread)
     val draft = TextFieldState()
     /** User fold overrides keyed by each tool group's first item id. */
     val foldedGroups = mutableStateMapOf<Long, Boolean>()
@@ -127,7 +127,7 @@ class ThreadViewModel(private val hub: Hub, val thread: String) : ViewModel(), T
         foldedGroups[firstItemId] = !currentlyFolded
     }
     val errors = _errors.receiveAsFlow()
-    val attachments = Attachments(hub, viewModelScope) { _errors.trySend(it) }
+    val attachments = Attachments(machine, viewModelScope) { _errors.trySend(it) }
 
     /** Where the transcript stood when the user tapped Stop: the turn end after it is theirs. */
     private var stoppedAt by mutableStateOf<Long?>(null)
@@ -138,10 +138,10 @@ class ThreadViewModel(private val hub: Hub, val thread: String) : ViewModel(), T
         val photos = attachments.take()
         draft.clearText()
         warning = null
-        // The Hub owns it from here: it waits for the connection, and comes
+        // The Machine owns it from here: it waits for the connection, and comes
         // back as this thread's draft if it doesn't go, screen open or not.
         // Mid-turn it steers: the composer has no Queue toggle.
-        hub.send(thread, text, photos.mapNotNull { it.ref }, queue = false)
+        machine.send(thread, text, photos.mapNotNull { it.ref }, queue = false)
     }
 
     /** Shown above the composer: a returned draft may have been sent after all. */
@@ -154,11 +154,11 @@ class ThreadViewModel(private val hub: Hub, val thread: String) : ViewModel(), T
     }
 
     init {
-        hub.takeDraft(draftKey(thread))?.let(::restore)
+        machine.takeDraft(draftKey(thread))?.let(::restore)
         viewModelScope.launch {
-            hub.draftReturned.collect { key ->
+            machine.draftReturned.collect { key ->
                 if (key != draftKey(thread)) return@collect
-                hub.takeDraft(key)?.let(::restore)
+                machine.takeDraft(key)?.let(::restore)
             }
         }
     }
@@ -166,7 +166,7 @@ class ThreadViewModel(private val hub: Hub, val thread: String) : ViewModel(), T
     fun stop() {
         val at = transcript.earlier + transcript.items.size
         call {
-            hub.stop(thread)
+            machine.stop(thread)
             // Only a Stop the Mac took: a failed one says nothing about the turn's end.
             stoppedAt = at
         }
@@ -187,7 +187,7 @@ class ThreadViewModel(private val hub: Hub, val thread: String) : ViewModel(), T
         }
     }
 
-    fun loadEarlier() = hub.loadEarlier(thread)
+    fun loadEarlier() = machine.loadEarlier(thread)
 
     /** Which of the composer's sheets is open. Kept here, so it survives rotation. */
     var sheet by mutableStateOf<ComposerSheet?>(null)
@@ -226,16 +226,16 @@ class ThreadViewModel(private val hub: Hub, val thread: String) : ViewModel(), T
         modelError = null
         loadingModels = viewModelScope.launch {
             try {
-                models = hub.models(cwd)
+                models = machine.models(cwd)
             } catch (e: ClientException) {
                 modelError = e.message.orEmpty()
             }
         }
     }
 
-    fun setModel(model: ModelInfo, effort: String?) = sheetCall { hub.setModel(thread, model.value, effort) }
+    fun setModel(model: ModelInfo, effort: String?) = sheetCall { machine.setModel(thread, model.value, effort) }
 
-    fun setEffort(effort: String) = sheetCall { hub.setEffort(thread, effort) }
+    fun setEffort(effort: String) = sheetCall { machine.setEffort(thread, effort) }
 
     /** Counts the sheet's changes: only the latest one's outcome shows. */
     private var sheetSeq = 0
@@ -258,10 +258,10 @@ class ThreadViewModel(private val hub: Hub, val thread: String) : ViewModel(), T
     }
 
     override fun answerPermission(item: Long, allow: Boolean, remember: Boolean) =
-        call { hub.answerPermission(thread, item, allow, remember) }
+        call { machine.answerPermission(thread, item, allow, remember) }
 
     override fun answerQuestion(item: Long, answers: List<AnswerInfo>) =
-        call { hub.answerQuestion(thread, item, answers) }
+        call { machine.answerQuestion(thread, item, answers) }
 
     private fun call(action: suspend () -> Unit) {
         viewModelScope.launch {
@@ -274,26 +274,36 @@ class ThreadViewModel(private val hub: Hub, val thread: String) : ViewModel(), T
         }
     }
 
-    override fun onCleared() = hub.closeThread(thread)
+    override fun onCleared() = machine.closeThread(thread)
 }
 
 enum class ComposerSheet { Model, Context }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ThreadScreen(hub: Hub, threadId: String, onBack: () -> Unit) {
+fun ThreadScreen(
+    machine: Machine,
+    threadId: String,
+    onOpenDrawer: () -> Unit,
+    /** The conversation is what shows (the drawer isn't over it): say here what the Mac reports. */
+    showNotices: Boolean = true,
+) {
     val colors = HalTheme.colors
-    val vm = viewModel(key = threadId) { ThreadViewModel(hub, threadId) }
-    val threads by hub.threads.collectAsStateWithLifecycle()
-    val connection by hub.connection.collectAsStateWithLifecycle()
-    val pending by hub.pending.collectAsStateWithLifecycle()
+    // One Mac's thread ids say nothing about another's, and a Mac paired
+    // again is a new Machine.
+    val vm = viewModel(key = "${machine.hostId}:${machine.instanceId}:$threadId") { ThreadViewModel(machine, threadId) }
+    val threads by machine.threads.collectAsStateWithLifecycle()
+    val connection by machine.connection.collectAsStateWithLifecycle()
+    val pending by machine.pending.collectAsStateWithLifecycle()
     val thread = threads[threadId]
     val running = thread?.running == true
     val transcript = vm.transcript
     val items = transcript.items
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(vm) { vm.errors.collect { snackbar.showSnackbar(it) } }
-    LaunchedEffect(hub) { hub.notices.collect { snackbar.showSnackbar(it) } }
+    LaunchedEffect(machine, showNotices) {
+        if (showNotices) machine.notices.collect { snackbar.showSnackbar(it) }
+    }
 
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -394,8 +404,8 @@ fun ThreadScreen(hub: Hub, threadId: String, onBack: () -> Unit) {
                             }
                         },
                         navigationIcon = {
-                            IconButton(onClick = onBack) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.action_back))
+                            IconButton(onClick = onOpenDrawer) {
+                                Icon(Icons.Filled.Menu, stringResource(R.string.action_open_drawer))
                             }
                         },
                     )
@@ -421,7 +431,7 @@ fun ThreadScreen(hub: Hub, threadId: String, onBack: () -> Unit) {
                     },
                     pending = pending.filter { it.thread == threadId },
                     offline = connection !is ConnectionState.Connected,
-                    onCancel = hub::cancel,
+                    onCancel = machine::cancel,
                     warning = vm.warning,
                     thread = thread,
                     onModel = {
@@ -438,7 +448,7 @@ fun ThreadScreen(hub: Hub, threadId: String, onBack: () -> Unit) {
         ) { padding ->
             Box(Modifier.fillMaxSize().padding(padding)) {
                 Column(Modifier.fillMaxSize()) {
-                    ConnectionBanner(hub)
+                    ConnectionBanner(machine)
                     when {
                         transcript.error != null && empty ->
                             EmptyState(stringResource(R.string.thread_cant_open), body = transcript.error)

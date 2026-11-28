@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # An end-to-end smoke test of the Android app on an emulator, against the
 # fake host (mobile/core/fake-host): fend off fake Macs that break the rules,
-# pair, open New thread, send, send while the Mac is unreachable,
-# and stop. Each step checks what the
+# pair, open New thread, send, send while the Mac is unreachable, stop,
+# swipe the conversation away to the drawer, pair a second Mac and talk to
+# it, and unpair. Each step checks what the
 # screen shows and that the app is still running, so a crash on any screen
 # fails it.
 #
@@ -38,7 +39,11 @@ rm -f "$OUT/failure.png" "$OUT/crash.txt"
 emulator_pid=""
 host_pid=""
 bad_pid=""
+second_pid=""
 cleanup() {
+  if [ -n "$second_pid" ]; then
+    kill "$second_pid" 2>/dev/null || true
+  fi
   if [ -n "$bad_pid" ]; then
     kill "$bad_pid" 2>/dev/null || true
   fi
@@ -47,7 +52,7 @@ cleanup() {
     kill "$host_pid" 2>/dev/null || true
   fi
   adb shell rm -f /sdcard/ui.xml >/dev/null 2>&1 || true
-  rm -f "$OUT/fake-host.log" "$OUT/bad-host.log" "$OUT/emulator.log"
+  rm -f "$OUT/fake-host.log" "$OUT/bad-host.log" "$OUT/second-host.log" "$OUT/emulator.log"
   if [ -n "$emulator_pid" ]; then
     adb emu kill >/dev/null 2>&1 || true
     for _ in $(seq 1 20); do kill -0 "$emulator_pid" 2>/dev/null || break; sleep 1; done
@@ -220,22 +225,19 @@ type_text "$pairing"
 adb shell input keyevent KEYCODE_ENTER
 wait_for "Codes match"
 tap "Codes match"
+# The drawer opens on the new Mac: its projects, each with its threads.
 wait_for "halicarnassus" 15
+wait_for "Fake Mac"
+wait_for "Fix the reconnect backoff"
 grep -q 'pairing code on the Mac' "$OUT/fake-host.log" || fail "the Mac never saw the pairing"
 
 echo "== new-thread screen"
-# Opens New thread in the project on screen (a thread may share the name, so the
-# button is the last one).
+# Opens New thread from project $1's row in the drawer.
 open_new_thread() {
-  wait_for "New thread"
-  local line
-  line=$(views | grep -E '^New thread\|' | tail -1)
-  read -r l t r b <<< "${line#*|}"
-  adb shell input tap $(((l + r) / 2)) $(((t + b) / 2))
+  tap "New thread in $1"
   wait_for "What should it do\?"
 }
-tap "halicarnassus"
-open_new_thread
+open_new_thread halicarnassus
 wait_for "Working in halicarnassus"     # the project it was opened from, not a picker
 wait_for "Model: Opus 5.5.*" 10         # the folder's default, nothing remembered yet
 wait_for "Permissions: Auto.*"          # Auto until another is chosen
@@ -243,10 +245,8 @@ tap "Close"
 # Another folder reads its own models, with its own default (the fake host's
 # website project defaults to Sonnet).
 wait_for "Fix the reconnect backoff"
-adb shell input keyevent KEYCODE_BACK   # to the projects
 wait_for "website"
-tap "website"
-open_new_thread
+open_new_thread website
 wait_for "Model: Sonnet 5.5.*" 10
 # Choices stick: Haiku and Plan here...
 tap "Model: .*"
@@ -260,11 +260,8 @@ tap "Plan"                              # closes the sheet
 wait_for "Permissions: Plan.*"
 tap "Close"
 wait_for "Write the landing page copy"
-adb shell input keyevent KEYCODE_BACK   # to the projects
-wait_for "halicarnassus"
-tap "halicarnassus"
 # ...are what the next new thread starts with, in any project.
-open_new_thread
+open_new_thread halicarnassus
 wait_for "Model: Haiku 5.5.*" 10
 wait_for "Permissions: Plan.*"
 tap "Close"
@@ -273,6 +270,19 @@ wait_for "Fix the reconnect backoff"
 echo "== send"
 tap "Fix the reconnect backoff"
 wait_for "Message"
+echo "== a code block scrolls before the conversation slides"
+# The last reply's code is wider than the screen: dragging inside it scrolls
+# it (left, then most of the way back right) and leaves the conversation be.
+wait_for "const BACKOFF_MS.*" 10
+line=$(views | grep -E '^const BACKOFF_MS' | head -1)
+read -r l t r b <<< "${line#*|}"
+y=$(((t + b) / 2))
+adb shell input swipe $((r - 40)) $y $((l + 40)) $y 400
+sleep 1
+adb shell input swipe $((l + 60)) $y $((l + 60 + (r - l) / 2)) $y 250
+sleep 1
+views | grep -qE '^Pair another Mac\|' && fail "dragging a code block slid the conversation away"
+wait_for "Message" 5
 tap "Message"
 type_text "smoke one"
 tap "Send"
@@ -296,9 +306,9 @@ for _ in $(seq 1 14); do adb shell input keyevent KEYCODE_DEL; done
 type_text "smoke held"
 tap "Send"
 wait_for "Waiting to send.*" 5
-# The screen closes; the message stays with the app, listed in the project.
+# The conversation slides away; the message stays with the app, listed in the drawer.
 adb shell input keyevent KEYCODE_BACK   # the keyboard
-adb shell input keyevent KEYCODE_BACK   # the thread
+adb shell input keyevent KEYCODE_BACK   # the conversation, to the drawer
 wait_for "Waiting to send" 5
 kill -CONT "$host_pid"
 for _ in $(seq 1 60); do grep -qi 'text: "smoke held"' "$OUT/fake-host.log" && break; sleep 1; done
@@ -342,23 +352,96 @@ tap "Send"
 tap_when "Stop" 15
 wait_for "Interrupted.*" 15
 
-echo "== a used pairing code is refused"
-# The host spent the code when it answered the first pairing: unpair, and the
-# same text must be turned away, asking for a new code.
+echo "== swipe right to the drawer"
+# Dragging the conversation right slides it away: the drawer shows (it's
+# hidden from the screen reader under the conversation), and the
+# conversation doesn't (only its edge, to tap back to).
+if adb shell dumpsys input_method | grep -q 'mInputShown=true'; then
+  adb shell input keyevent KEYCODE_BACK
+  sleep 1
+fi
+views | grep -qE '^Pair another Mac\|' && fail "the drawer shows under the conversation"
+size=$(adb shell wm size | sed -nE 's/.*: ([0-9]+)x([0-9]+).*/\1 \2/p' | tail -1)
+read -r width height <<< "$size"
+adb shell input swipe $((width / 8)) $((height / 2)) $((width * 7 / 8)) $((height / 2)) 250
+wait_for "Pair another Mac" 5
+views | grep -qE '^Message\|' && fail "the conversation still shows with the drawer open"
+# Its edge takes it back.
+tap "Back to the conversation"
+wait_for "Message" 5
+views | grep -qE '^Pair another Mac\|' && fail "the drawer still shows after going back"
+adb shell input keyevent KEYCODE_BACK   # Back opens the drawer too
+wait_for "Pair another Mac" 5
+
+echo "== a second Mac"
+second_port=$((PORT + 2))
+"$CORE/target/debug/fake-host" --port "$second_port" --lan "10.0.2.2:$second_port" --name "Studio Mac" \
+  > "$OUT/second-host.log" 2>&1 &
+second_pid=$!
+second=""
+for _ in $(seq 1 20); do
+  second=$(sed -n 's/^pairing link: //p' "$OUT/second-host.log")
+  [ -n "$second" ] && break
+  sleep 0.5
+done
+[ -n "$second" ] || fail "the second fake host printed no pairing text"
+tap "Pair another Mac"
+wait_for "Or paste the pairing code"
+tap "Or paste the pairing code"
+type_text "$second"
+adb shell input keyevent KEYCODE_ENTER
+wait_for "Codes match"
+tap "Codes match"
+# Back in the drawer, on the new Mac; both are in the rail.
+wait_for "Studio Mac" 15
+wait_for "Fix the reconnect backoff" 15
+[ "$(views | grep -cE '^(Fake Mac|Studio Mac)(\. .*)?\|')" -ge 3 ] || fail "the rail doesn't show both Macs"
+# A message on the second Mac goes to it, not the first.
+tap "Fix the reconnect backoff"
+wait_for "Message"
+tap "Message"
+type_text "smoke second"
+tap "Send"
+wait_for "You said: smoke second" 15
+grep -qi 'text: "smoke second"' "$OUT/second-host.log" || fail "the second Mac never got its message"
+grep -qi 'text: "smoke second"' "$OUT/fake-host.log" && fail "the first Mac got the second's message"
+wait_for "Message" 60                  # the turn ended
 adb shell input keyevent KEYCODE_BACK   # the keyboard
-adb shell input keyevent KEYCODE_BACK   # the thread
-adb shell input keyevent KEYCODE_BACK   # the project
-wait_for "Settings"
+sleep 1
+adb shell input swipe $((width / 8)) $((height / 2)) $((width * 7 / 8)) $((height / 2)) 250
+wait_for "Pair another Mac" 5
+# Switching Macs in the rail shows the first one's projects again.
+line=$(views | grep -E '^Fake Mac(\. .*)?\|' | head -1)
+read -r l t r b <<< "${line#*|}"
+adb shell input tap $(((l + r) / 2)) $(((t + b) / 2))
+wait_for "Fake Mac" 5
+wait_for "Connected.*|Fix the reconnect backoff" 10
+
+echo "== a used pairing code is refused"
+# The host spent the code when it answered the first pairing: unpair it (the
+# second Mac stays), and the same text must be turned away, asking for a new code.
 tap "Settings"
-wait_for "Unpair this phone"
-tap "Unpair this phone"
+wait_for "Paired Macs"
+wait_for "Studio Mac"
+tap "Unpair this phone"                  # the first card: the first Mac
 wait_for "Unpair this phone\?"
 tap "Unpair"
-wait_for "Or paste the pairing code" 10
+wait_for "Paired Mac" 10
+views | grep -qE '^Fake Mac\|' && fail "the unpaired Mac still shows in Settings"
+wait_for "Studio Mac"
+adb shell input keyevent KEYCODE_BACK   # Settings
+wait_for "Pair another Mac" 5
+tap "Pair another Mac"
+wait_for "Or paste the pairing code"
 tap "Or paste the pairing code"
 type_text "$pairing"
 adb shell input keyevent KEYCODE_ENTER
 wait_for "The Mac has no pairing code on offer.*" 20
+# Giving up goes back to the drawer, the second Mac still there.
+tap "Cancel|Scan a new code"
+wait_for "Close" 5
+tap "Close"
+wait_for "Studio Mac" 5
 
 alive
 echo "PASS"
