@@ -415,7 +415,7 @@ pub fn capture(
 }
 
 /// [`capture`], with the web pages on screen painted in (GPUI's render of
-/// the window can't see them: they're native views above it).
+/// the window leaves a clear hole where each one shows).
 pub async fn capture_with_pages(
     window: gpui::AnyWindowHandle,
     path: &std::path::Path,

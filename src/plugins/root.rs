@@ -475,7 +475,13 @@ impl Root {
         self.return_focus = match (self.return_focus.take(), up) {
             (None, true) => {
                 let view = cx.try_global::<super::screen::Screen>().and_then(|s| s.focused);
-                Some(ReturnFocus { handle: window.focused(cx), view, closed: false })
+                let handle = window.focused(cx);
+                // A page would see the modal's keys first: its view takes
+                // the keyboard until the page gets it back with the rest.
+                // After this render.
+                #[cfg(target_os = "macos")]
+                window.defer(cx, crate::ui::webview::lend_keyboard);
+                Some(ReturnFocus { handle, view, closed: false })
             }
             (Some(back), true) => Some(ReturnFocus { closed: false, ..back }),
             (Some(back), false) if !back.closed => {
@@ -636,7 +642,6 @@ impl Root {
                 .flex()
                 .flex_col()
                 .child(view.clone())
-                .child(toasts_over_pages())
         });
         let problems = self.render_problems(cx);
         if toasts.is_none() && problems.is_none() {
@@ -1129,7 +1134,7 @@ impl Render for Root {
                 hint::interrupted(event.modifiers, cx);
                 super::screen::note_user_input(None, cx);
                 #[cfg(target_os = "macos")]
-                crate::ui::webview::window_pressed(window);
+                crate::ui::webview::window_pressed(window, cx);
                 let _ = window;
             })
             .on_mouse_down(
@@ -1167,68 +1172,6 @@ impl Render for Root {
                     .map(|q| deferred(render_approval(q, viewport)).priority(5)),
             )
             .children(crate::handoff::restart_pill_shown().then(restart_pill))
-            .child(webview_sweep(
-                // A window fading out covers the pages under it, and its
-                // own: a page can't fade with it.
-                self.hint.is_some() || self.closing.is_some(),
-                self.modal.as_ref().map(|(_, v)| v.read(cx).id()),
-                cx,
-            ))
-    }
-}
-
-/// Painted after everything else: web pages go where their nodes were drawn
-/// this frame, or away (see `src/ui/webview.rs`). Something GPUI draws over
-/// the app covers them: a modal, an approval card, ⌘P's glass with its keys,
-/// the modifier hint or a window fading out (`over_all`), something being
-/// dragged. A page the modal's own view (`modal`) shows is over the modal,
-/// so only the rest covers it.
-fn webview_sweep(over_all: bool, modal: Option<u64>, cx: &App) -> AnyElement {
-    #[cfg(target_os = "macos")]
-    {
-        let over_all = over_all
-            || cx.has_active_drag()
-            || !cx.global::<PendingApprovals>().0.is_empty()
-            || crate::ui::backdrop::legend_shown();
-        let cover = match modal {
-            _ if over_all => crate::ui::webview::Cover::All,
-            Some(view) => crate::ui::webview::Cover::AllBut(view),
-            None => crate::ui::webview::Cover::None,
-        };
-        deferred(
-            gpui::canvas(
-                |_, _, _| (),
-                move |_, (), window, cx| {
-                    let reused = super::screen::reused_views(cx);
-                    crate::ui::webview::end_frame(window, cover, &reused, cx)
-                },
-            )
-            .absolute()
-            .size_0(),
-        )
-        .priority(100)
-        .into_any_element()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (over_all, modal, cx);
-        div().into_any_element()
-    }
-}
-
-/// Web pages are native views over the window's drawing: one under the
-/// toasts shows its snapshot while they're there, so they show.
-fn toasts_over_pages() -> AnyElement {
-    #[cfg(target_os = "macos")]
-    {
-        gpui::canvas(|_, _, _| (), |bounds, (), _, _| crate::ui::webview::obstruct(None, bounds))
-            .absolute()
-            .size_full()
-            .into_any_element()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        div().into_any_element()
     }
 }
 
@@ -1288,31 +1231,19 @@ fn quit_notice(text: String) -> AnyElement {
 /// picture fades.
 fn restart_pill() -> AnyElement {
     deferred(
-        div()
-            .absolute()
-            .inset_0()
-            .pb(px(48.))
-            .flex()
-            .items_end()
-            .justify_center()
-            .on_children_prepainted(|bounds, _, _| {
-                if let Some(pill) = bounds.first() {
-                    crate::handoff::restart_pill_laid_out(*pill);
-                }
-            })
-            .child(
-                div()
-                    .px_4()
-                    .py_2()
-                    .rounded_full()
-                    .bg(theme::surface_raised())
-                    .border_1()
-                    .border_color(theme::border_strong())
-                    .shadow_lg()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Restarting…"),
-            ),
+        div().absolute().inset_0().pb(px(48.)).flex().items_end().justify_center().child(
+            div()
+                .px_4()
+                .py_2()
+                .rounded_full()
+                .bg(theme::surface_raised())
+                .border_1()
+                .border_color(theme::border_strong())
+                .shadow_lg()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .child("Restarting…"),
+        ),
     )
     .priority(6)
     .into_any_element()

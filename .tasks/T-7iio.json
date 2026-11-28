@@ -1,5 +1,18 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795885188,
+      "by": "Paulius Imbrasas",
+      "text": "Done on branch t-7iio-nativeview-browser (bac8159e + 2932ea45), reviewed, not merged. Pages are gpui::NativeView; cover/snapshot/placement machinery removed. See docs/history/2026-11-28.md. Untested by hand: real clicks/typing into a page, reserved ⌘-keys with the page focused, Mouse 4/5, video in a preview modal, drop onto a pane showing a page.",
+      "thread": "T-7iio: Browser pages on GPUI NativeView"
+    },
+    {
+      "at": 1795889895,
+      "by": "Paulius Imbrasas",
+      "text": "Done on branch t-7iio-nativeview-browser (squash-merged to main). Each page's WKWebView is now a gpui::NativeView drawn as a child of its webview-show node, so menus, ⌘K, Settings, approval cards and toasts draw over the live page. Removed the holder views, place/end_frame, Cover/obstruct, WebKit snapshots, PENDING_FOCUS/regain_keyboard and the curtain's pill cut-out (~750 lines out, ~410 in). Keyboard goes through the view's focusable widgets; drops reach pages through an on_drop catcher; screenshots composite the page under the capture. Release: 20× ⌘K/Esc over a page 2.0 s → 1.6 s CPU. Not tried by hand before merging: real typing/clicks in a page, ⌘-keys with page focus, Mouse 4/5, video in a preview, drops onto a page.",
+      "thread": "T-gz74: Update GPUI for CADisplayLink fix (zed#67486)"
+    }
+  ],
   "created": 1795883358,
   "description": "GPUI da3a2740 (in since 2026-11-28, T-gz74) adds `NativeView` (zed-industries/zed#67311, follow-up fixes #67316): an element that places an `NSView` in the window and composites it with the scene, so GPUI content can draw both under and over it. Zed's Delta uses it for a `WKWebView` in a pane with GPUI dialogs and toolbars over the page.\n\nOur browser pane (`src/ui/webview.rs`, ~2.2k lines) predates this: each page is a `WKWebView` in a holder view above GPUI's view, placed every frame by a canvas (`place`/`end_frame`). Since nothing GPUI draws can cover a native view, it hides pages while anything GPUI draws is over them (⌘K, Settings, approval cards, `Cover::AllBut`) and shows a WebKit snapshot instead.\n\nGoal: move pages onto `NativeView` so menus, dialogs and approval cards sit over the live page, and remove as much of the hide/snapshot/cover machinery as it makes redundant.\n\nRead first: GPUI's `NativeView` (crates/gpui + crates/gpui_macos/src/window/native_views.rs at rev da3a2740) and both PR descriptions, especially focus, first-responder, key-equivalent and mouse handling.\n\nKeep working: keyboard handoff (page takes keys on click, GPUI's ⌘-shortcuts still win, focus returns to GPUI), Mouse 4/5 navigation, site-permission prompts, `hal browser` (text, JS, screenshots: check screenshots still capture the page), video in a modal preview, pages in background tabs/panes, restart in place. Measure draws and main-thread time before and after (AGENTS.md, Performance).",
   "id": "T-7iio",
@@ -9,7 +22,7 @@
   ],
   "priority": 2,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Browser pane: host pages with GPUI's NativeView so GPUI can draw over a live page",
-  "updated": 1795883358
+  "updated": 1795889895
 }

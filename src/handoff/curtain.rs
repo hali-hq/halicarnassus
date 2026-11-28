@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{App, AsyncApp, Bounds, Pixels};
+use gpui::{App, AsyncApp};
 use serde::{Deserialize, Serialize};
 
 use crate::processes::{readable, set_cloexec};
@@ -52,32 +52,16 @@ pub struct CurtainHandoff {
 /// The curtain this build was handed, until it's lifted.
 static UP: Mutex<Option<CurtainHandoff>> = Mutex::new(None);
 
-/// The "Restarting…" pill, which the window draws only into the picture.
-#[derive(Clone, Copy, Default)]
-enum Pill {
-    #[default]
-    Off,
-    /// The picture is being drawn: the window shows the pill.
-    Wanted,
-    /// ...and laid it out here, in window points.
-    At(Bounds<Pixels>),
-}
-
 thread_local! {
-    static PILL: Cell<Pill> = const { Cell::new(Pill::Off) };
+    /// The picture is being drawn: the window shows the "Restarting…" pill,
+    /// which it draws only into the picture.
+    static PILL: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether the window draws the "Restarting…" pill: only in the frame the
 /// picture is taken from.
 pub fn pill_shown() -> bool {
-    !matches!(PILL.get(), Pill::Off)
-}
-
-/// Where the window laid out the pill this frame, in window points.
-pub fn pill_laid_out(bounds: Bounds<Pixels>) {
-    if pill_shown() {
-        PILL.set(Pill::At(bounds));
-    }
+    PILL.get()
 }
 
 /// A curtain the old build has put up.
@@ -155,17 +139,9 @@ async fn show(
     window: gpui::AnyWindowHandle,
     cx: &mut AsyncApp,
 ) -> Result<isize, String> {
-    let (mut image, pill) = draw_with_pill(window, cx)?;
-    let scale = window
-        .update(cx, |_, window, _| image.width() as f32 / window.viewport_size().width.as_f32())
-        .unwrap_or(1.);
-    // Web pages are native views, painted into the picture after: keep the
-    // pill over them.
-    let pill = pill.and_then(|bounds| PillPixels::cut(&image, bounds, scale));
+    let mut image = draw_with_pill(window, cx)?;
+    // Web pages go in under what's drawn over them, the pill included.
     crate::dev::paste_pages(window, &mut image, cx).await;
-    if let Some(pill) = pill {
-        pill.put_back(&mut image);
-    }
     let path = picture_path();
     let (width, height) = image.dimensions();
     let target = path.clone();
@@ -187,64 +163,19 @@ async fn show(
     result
 }
 
-/// Draw the window with the "Restarting…" pill on it; the picture,
-/// and where the pill went.
+/// Draw the window with the "Restarting…" pill on it.
 fn draw_with_pill(
     window: gpui::AnyWindowHandle,
     cx: &mut AsyncApp,
-) -> Result<(image::RgbaImage, Option<Bounds<Pixels>>), String> {
-    PILL.set(Pill::Wanted);
+) -> Result<image::RgbaImage, String> {
+    PILL.set(true);
     let image = crate::dev::render_window(window, cx);
-    let bounds = match PILL.take() {
-        Pill::At(bounds) => Some(bounds),
-        Pill::Off | Pill::Wanted => None,
-    };
+    PILL.set(false);
     // The pill is only for the picture: the window's next frame goes without
     // it (it shows if the restart doesn't happen). A window that's gone has
     // nothing to redraw.
     let _ = window.update(cx, |_, window, _| window.refresh());
-    Ok((image?, bounds))
-}
-
-/// The pill's pixels, cut out of the window's picture before the web pages
-/// are painted in, to put back over them.
-struct PillPixels {
-    x: u32,
-    y: u32,
-    pixels: image::RgbaImage,
-}
-
-impl PillPixels {
-    /// The pill at `bounds` (window points; `scale` pixels to a point) in
-    /// `image`. `None` if it's empty or off the picture.
-    fn cut(image: &image::RgbaImage, bounds: Bounds<Pixels>, scale: f32) -> Option<Self> {
-        let to_px = |v: Pixels| (v.as_f32() * scale).round().max(0.) as u32;
-        let (x, y) = (to_px(bounds.origin.x), to_px(bounds.origin.y));
-        let width = to_px(bounds.size.width).min(image.width().saturating_sub(x));
-        let height = to_px(bounds.size.height).min(image.height().saturating_sub(y));
-        if width == 0 || height == 0 {
-            return None;
-        }
-        let pixels = image::imageops::crop_imm(image, x, y, width, height).to_image();
-        Some(Self { x, y, pixels })
-    }
-
-    /// Paint the pill back into `image`: its rounded shape, not the corners
-    /// outside it.
-    fn put_back(&self, image: &mut image::RgbaImage) {
-        let (width, height) = (self.pixels.width() as f32, self.pixels.height() as f32);
-        let radius = width.min(height) / 2.;
-        for (px, py, pixel) in self.pixels.enumerate_pixels() {
-            // The pixel's centre, against the nearest point of the rectangle
-            // the rounded ends are drawn around.
-            let (cx, cy) = (px as f32 + 0.5, py as f32 + 0.5);
-            let dx = cx - cx.clamp(radius, width - radius);
-            let dy = cy - cy.clamp(radius, height - radius);
-            if dx * dx + dy * dy <= radius * radius {
-                image.put_pixel(self.x + px, self.y + py, *pixel);
-            }
-        }
-    }
+    image
 }
 
 /// Wait for the helper to say its window is on screen; its window number.
@@ -391,47 +322,5 @@ mod tests {
     fn a_handoff_without_the_window_number_still_reads() {
         let curtain: CurtainHandoff = serde_json::from_str(r#"{"pid":12,"fd":7}"#).unwrap();
         assert_eq!((curtain.pid, curtain.fd, curtain.window), (12, 7, 0));
-    }
-
-    const PILL: image::Rgba<u8> = image::Rgba([1, 2, 3, 255]);
-    const PAGE: image::Rgba<u8> = image::Rgba([9, 9, 9, 255]);
-
-    #[test]
-    fn the_pill_goes_back_over_a_page_painted_in_after() {
-        let mut image = image::RgbaImage::from_pixel(40, 20, PILL);
-        // 10×4 points at (5, 3), 2 pixels a point: 20×8 pixels at (10, 6).
-        let bounds = Bounds::new(
-            gpui::point(gpui::px(5.), gpui::px(3.)),
-            gpui::size(gpui::px(10.), gpui::px(4.)),
-        );
-        let pill = PillPixels::cut(&image, bounds, 2.).unwrap();
-        assert_eq!((pill.x, pill.y, pill.pixels.dimensions()), (10, 6, (20, 8)));
-        image.pixels_mut().for_each(|p| *p = PAGE);
-        pill.put_back(&mut image);
-        // The middle and the ends' middles are the pill again...
-        assert_eq!(*image.get_pixel(20, 10), PILL);
-        assert_eq!(*image.get_pixel(10, 10), PILL);
-        assert_eq!(*image.get_pixel(29, 9), PILL);
-        // ...the corners outside its rounded ends, and everything around it,
-        // stay the page.
-        assert_eq!(*image.get_pixel(10, 6), PAGE);
-        assert_eq!(*image.get_pixel(29, 13), PAGE);
-        assert_eq!(*image.get_pixel(9, 10), PAGE);
-        assert_eq!(*image.get_pixel(30, 10), PAGE);
-    }
-
-    #[test]
-    fn a_pill_off_the_picture_is_cut_to_it_or_skipped() {
-        let image = image::RgbaImage::from_pixel(10, 10, PILL);
-        let at = |x: f32, w: f32| {
-            Bounds::new(
-                gpui::point(gpui::px(x), gpui::px(0.)),
-                gpui::size(gpui::px(w), gpui::px(4.)),
-            )
-        };
-        let pill = PillPixels::cut(&image, at(6., 10.), 1.).unwrap();
-        assert_eq!(pill.pixels.dimensions(), (4, 4));
-        assert!(PillPixels::cut(&image, at(12., 4.), 1.).is_none());
-        assert!(PillPixels::cut(&image, at(0., 0.), 1.).is_none());
     }
 }

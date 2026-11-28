@@ -1,27 +1,21 @@
 //! Web pages in the window (`webview-*`): the system's WebKit, no bundled engine.
 //!
-//! GPUI draws the whole window into one Metal layer, so a page can't be one of
-//! its elements. Each page is a `WKWebView` in a clipping holder view that sits
-//! in GPUI's container view, just above GPUI's own view, over the node a plugin
-//! put it on (`webview-show`). Its web content runs in WebKit's own processes,
-//! so an idle page costs the app little, and macOS keeps the engine up to date.
+//! Each page is a `WKWebView` that GPUI shows as a [`NativeView`]: the node a
+//! plugin put it on (`webview-show`) draws it as an element, GPUI composites
+//! it with the rest of the window, and whatever GPUI paints after it (a menu, a
+//! modal, an approval card, a toast) draws over the live page. A page no
+//! frame draws (a background tab) is hidden. Its web content runs in WebKit's
+//! own processes, so an idle page costs the app little, and macOS keeps the
+//! engine up to date.
 //!
-//! Every frame, the node's canvas puts the page where the node is ([`place`]),
-//! and the root's last canvas ([`end_frame`]) hides the pages no node drew, or
-//! all of them while something GPUI draws is over the app (a modal window, an
-//! approval card), since nothing GPUI draws can cover a native view. The
-//! exception is a page the modal's own panel shows (a video in a preview): it's
-//! over the modal, not under it ([`Cover::AllBut`]). A covered page shows a
-//! snapshot of itself instead, once WebKit has taken one.
-//!
-//! **The keyboard.** A page takes it when clicked (it becomes AppKit's first
-//! responder); GPUI then focuses the view that drew it, so the app knows which
-//! pane is active, and GPUI's ⌘-shortcuts still work: AppKit offers key
-//! equivalents to GPUI's view first. Plain keys go to the page. A click
-//! anywhere GPUI draws, or GPUI's focus moving to another view (⌘L, ⌘K…), hands
-//! the keyboard back to GPUI's view. A page that had it when something covered
-//! it (⌘K, Settings) gets it back once it's uncovered, if GPUI's focus went
-//! back to its view.
+//! **The keyboard** follows GPUI's focus: a page has it while its
+//! `NativeView`'s focus handle is focused, which a click on the page does.
+//! That handle is one of its view's focusable widgets (as a terminal's is), so
+//! the app moves view focus to the pane that drew it, and gives the keyboard
+//! back to it after a modal closes. The app's commands and keys
+//! (`RunPluginCommand`…) are reserved: GPUI sees them before the page. Other
+//! keys go to the page first, and come back to GPUI if it leaves them. A click
+//! anywhere GPUI draws hands the keyboard back to the page's view.
 //!
 //! WebKit calls back on the main thread, outside any GPUI context: callbacks
 //! only queue an [`Event`], which a task in the app handles (`init`).
@@ -30,12 +24,14 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     ptr::NonNull,
-    sync::Arc,
 };
 
 use block2::RcBlock;
 use futures::{StreamExt as _, channel::mpsc, channel::oneshot};
-use gpui::{App, Bounds, Pixels, RenderImage, Window};
+use gpui::{
+    AnyElement, App, Bounds, FocusHandle, Focusable as _, IntoElement as _, NativeView, Pixels,
+    Window,
+};
 use objc2::{
     AnyThread as _, DefinedClass as _, MainThreadMarker, MainThreadOnly, Message as _,
     define_class, msg_send,
@@ -45,7 +41,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAppearanceCustomization as _, NSBitmapFormat, NSBitmapImageFileType, NSBitmapImageRep,
-    NSEvent, NSEventModifierFlags, NSImage, NSResponder, NSView, NSWindowOrderingMode,
+    NSEvent, NSEventModifierFlags, NSImage, NSResponder, NSView,
 };
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorSpace, CGColorSpaceModel, CGDataProvider, CGImage, CGImageAlphaInfo,
@@ -91,8 +87,9 @@ enum Event {
     NewWindow(u32, String),
     /// Page `handle` followed a link the browser can't show (mailto:…).
     External(String),
-    /// A snapshot for a covered page arrived.
-    Snapshot(u32, Arc<RenderImage>),
+    /// Page `handle`'s last dialog was answered: it gets back the keyboard
+    /// it lent its plugin's bar.
+    Refocus(u32),
     /// A page wants files (`<input type=file>`): ask which.
     PickFiles { multiple: bool, directories: bool, reply: FilesReply },
     /// Mouse 4 (Back) or Mouse 5 (Forward) clicked on page `handle`.
@@ -474,7 +471,6 @@ define_class!(
             // SAFETY: forwarding to WKWebView's own implementation.
             let took: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
             if took {
-                PENDING_FOCUS.set(Some(self.ivars().handle));
                 send(Event::Focused(self.ivars().handle));
             }
             took
@@ -534,14 +530,6 @@ fn edit_action(event: &NSEvent) -> Option<Sel> {
     })
 }
 
-/// What a page needs from the frame that draws it.
-#[derive(Clone, Copy, PartialEq, Debug)]
-struct Placed {
-    bounds: Bounds<Pixels>,
-    /// The part of `bounds` that isn't clipped away.
-    visible: Bounds<Pixels>,
-}
-
 struct Page {
     /// Its number in `hal browser` (1, 2, 3…): the lowest no open page had
     /// when it opened, kept until it closes, so a number from
@@ -550,32 +538,18 @@ struct Page {
     plugin: String,
     on_change: String,
     web: Retained<HalWebView>,
-    /// Clips the page to what's visible of its node.
-    holder: Retained<NSView>,
     delegate: Retained<Delegate>,
-    /// Where it is in the window, if it's showing, and the container's
-    /// height then (AppKit's y counts from the bottom, so it moves with it).
-    shown: Option<(Placed, f64)>,
-    /// Drawn in the frame being painted, and where.
-    drawn: Option<Placed>,
-    /// Where it was drawn in the last frame that showed it. A frame that
-    /// reuses its view's drawing from the frame before (the view didn't
-    /// change, so GPUI didn't paint it again) leaves it there.
-    last: Option<Placed>,
-    /// The plugin view that drew it last.
+    /// The page in the window, once a view has drawn it there (see
+    /// [`element`]). GPUI hides it while no frame draws it, and takes it out
+    /// of the window when this is dropped.
+    native: Option<NativeView>,
+    /// The plugin view that drew it last. A page is shown in one place at a
+    /// time (`webview-show`); drawn by two views in a frame, it shows where it
+    /// was painted first, which may not be this one.
     view: Option<u64>,
     error: Option<String>,
-    /// Shown in place of the page while it's covered.
-    snapshot: Option<Arc<RenderImage>>,
-    snapshotting: bool,
-    /// Covered in the last frame (see `end_frame`): its snapshot is drawn
-    /// in its place.
-    covered: bool,
-    /// It had the keyboard when it was covered: it gets it back when it's
-    /// uncovered, if GPUI's focus is back on its view by then.
-    regain_keyboard: bool,
-    /// `webview-focus` was called while the page wasn't mounted or was covered;
-    /// hand it the keyboard once it's shown and its view has GPUI focus.
+    /// `webview-focus` was called before any view drew the page: it takes the
+    /// keyboard when one first does, if that view has it then.
     want_focus: bool,
     /// What it waits on the user for, oldest first: a JavaScript dialog, or
     /// questions (see [`ask`]; a script can start several downloads at once).
@@ -611,33 +585,14 @@ impl Drop for Page {
             self.web.setUIDelegate(None);
             self.web.stopLoading();
         }
-        self.holder.removeFromSuperview();
     }
 }
-
-/// Where a converted snapshot goes: (page handle, image).
-type SnapshotSender = mpsc::UnboundedSender<(u32, Arc<RenderImage>)>;
 
 thread_local! {
     static PAGES: RefCell<BTreeMap<u32, Page>> = const { RefCell::new(BTreeMap::new()) };
     static NEXT: Cell<u32> = const { Cell::new(0) };
     static EVENTS: RefCell<Option<mpsc::UnboundedSender<Event>>> = const { RefCell::new(None) };
-    /// Snapshots converted on another thread (`Event` isn't `Send`).
-    static SNAPSHOTS: RefCell<Option<SnapshotSender>> = const { RefCell::new(None) };
-    /// A page took the keyboard, and GPUI hasn't been told yet: don't hand
-    /// the keyboard back to GPUI in the meantime.
-    static PENDING_FOCUS: Cell<Option<u32>> = const { Cell::new(None) };
-    /// What GPUI drew this frame over part of the window, that pages under
-    /// it must not hide (see `obstruct`), tagged by the plugin view that drew
-    /// it (`None` for root-level overlays like toasts).
-    static OBSTRUCTIONS: RefCell<Vec<(Option<u64>, Bounds<Pixels>)>> = const { RefCell::new(Vec::new()) };
-    /// Obstructions from the previous frame, carried forward for cached views
-    /// whose paint wasn't re-run this frame (`reused`).
-    static LAST_OBSTRUCTIONS: RefCell<Vec<(Option<u64>, Bounds<Pixels>)>> =
-        const { RefCell::new(Vec::new()) };
     static DATA_STORE: RefCell<Option<Retained<WKWebsiteDataStore>>> = const { RefCell::new(None) };
-    /// GPUI's view, where the keyboard goes back to (as of the last frame).
-    static GPUI_VIEW: RefCell<Option<Retained<NSView>>> = const { RefCell::new(None) };
 }
 
 fn send(event: Event) {
@@ -680,14 +635,6 @@ pub fn init(cx: &mut App) {
         }
     })
     .detach();
-    let (tx, mut rx) = mpsc::unbounded();
-    SNAPSHOTS.set(Some(tx));
-    cx.spawn(async move |cx| {
-        while let Some((handle, image)) = rx.next().await {
-            cx.update(|cx| handle_events(vec![Event::Snapshot(handle, image)], cx));
-        }
-    })
-    .detach();
 }
 
 fn handle_events(batch: Vec<Event>, cx: &mut App) {
@@ -700,28 +647,41 @@ fn handle_events(batch: Vec<Event>, cx: &mut App) {
                 changed.push(handle);
             }
             Event::Dialog(handle) => {
-                // A page waiting on a dialog can't take keys: they go to
-                // GPUI, for the plugin's dialog.
-                let web = PAGES.with_borrow(|pages| pages.get(&handle).map(|p| p.web.clone()));
-                if let Some(web) = web.filter(|web| has_keyboard(web)) {
-                    release_keyboard(&web);
-                    PAGES.with_borrow_mut(|pages| {
-                        if let Some(page) = pages.get_mut(&handle) {
-                            page.lent_keyboard = true;
-                        }
-                    });
-                }
+                // A page waiting on a dialog can't take keys: they go to its
+                // view, for the plugin's dialog bar.
+                crate::plugins::inputs::with_window(cx, |window, cx| {
+                    if release_keyboard(handle, window, cx) {
+                        PAGES.with_borrow_mut(|pages| {
+                            if let Some(page) = pages.get_mut(&handle) {
+                                page.lent_keyboard = true;
+                            }
+                        });
+                    }
+                });
                 changed.push(handle);
             }
             Event::Focused(handle) => {
-                PENDING_FOCUS.set(None);
-                let view = PAGES.with_borrow(|pages| pages.get(&handle).and_then(|p| p.view));
-                if let Some(view) = view {
-                    crate::plugins::inputs::with_window(cx, |window, cx| {
-                        crate::plugins::screen::focus_view_itself(view, window, cx)
-                    });
+                // GPUI focused the page's handle as it took the keyboard (a
+                // click): view focus moves to the view that drew it.
+                let page = PAGES.with_borrow(|pages| {
+                    let page = pages.get(&handle)?;
+                    Some((page.native.as_ref()?.focus_handle(cx), page.view))
+                });
+                if let Some((focus, view)) = page {
+                    crate::plugins::screen::focus_widget(&focus, view, cx);
                 }
                 changed.push(handle);
+            }
+            Event::Refocus(handle) => {
+                // Not if the user has gone elsewhere since it lent it.
+                let view = PAGES.with_borrow(|pages| pages.get(&handle).and_then(|p| p.view));
+                crate::plugins::inputs::with_window(cx, |window, cx| {
+                    if view
+                        .is_some_and(|v| crate::plugins::screen::view_focused_itself(v, window, cx))
+                    {
+                        focus_page(handle, window, cx);
+                    }
+                });
             }
             Event::NewWindow(handle, url) => {
                 let plugin =
@@ -735,22 +695,11 @@ fn handle_events(batch: Vec<Event>, cx: &mut App) {
                 pick_files(multiple, directories, reply, cx)
             }
             Event::MouseNavigate { handle, forward } => {
-                let view = PAGES.with_borrow(|pages| pages.get(&handle).and_then(|p| p.view));
-                if let Some(view) = view {
-                    crate::plugins::inputs::with_window(cx, |window, cx| {
-                        crate::plugins::screen::focus_view_itself(view, window, cx)
-                    });
-                }
-                crate::plugins::root::navigate_history(forward, cx);
-            }
-            Event::Snapshot(handle, image) => {
-                PAGES.with_borrow_mut(|pages| {
-                    if let Some(page) = pages.get_mut(&handle) {
-                        page.snapshotting = false;
-                        page.snapshot = Some(image);
-                    }
+                // The pane clicked in is the one that goes back or forward.
+                crate::plugins::inputs::with_window(cx, |window, cx| {
+                    focus_page(handle, window, cx)
                 });
-                cx.refresh_windows();
+                crate::plugins::root::navigate_history(forward, cx);
             }
         }
     }
@@ -928,11 +877,10 @@ pub fn open(plugin: &str, url: &str, on_change: &str) -> Result<u32, String> {
     // SAFETY: WebKit's configuration and view setup, on the main thread, with
     // objects we own; the delegate outlives the view's weak references to it
     // (both live in the page, which unhooks them on drop).
-    let (web, holder, delegate) = unsafe {
+    let (web, delegate) = unsafe {
         let config = WKWebViewConfiguration::new(mtm);
         config.setWebsiteDataStore(&data_store(mtm));
         config.setApplicationNameForUserAgent(Some(&NSString::from_str(&safari_token())));
-        let zero = NSRect::new(NSPoint::new(0., 0.), NSSize::new(0., 0.));
         // Not zero: a local PDF or video loads before the page is first put
         // anywhere, and WebKit fits one loaded at no size to that for good
         // instead of refitting it as the page grows.
@@ -954,14 +902,7 @@ pub fn open(plugin: &str, url: &str, on_change: &str) -> Result<u32, String> {
                 std::ptr::null_mut(),
             );
         }
-        let holder = NSView::initWithFrame(NSView::alloc(mtm), zero);
-        holder.setWantsLayer(true);
-        if let Some(layer) = holder.layer() {
-            layer.setMasksToBounds(true);
-        }
-        holder.addSubview(&web);
-        holder.setHidden(true);
-        (web, holder, delegate)
+        (web, delegate)
     };
     apply_appearance(&web);
     let page = Page {
@@ -969,17 +910,10 @@ pub fn open(plugin: &str, url: &str, on_change: &str) -> Result<u32, String> {
         plugin: plugin.to_owned(),
         on_change: on_change.to_owned(),
         web,
-        holder,
         delegate,
-        shown: None,
-        drawn: None,
-        last: None,
+        native: None,
         view: None,
         error: None,
-        snapshot: None,
-        snapshotting: false,
-        covered: false,
-        regain_keyboard: false,
         want_focus: false,
         dialogs: VecDeque::new(),
         lent_keyboard: false,
@@ -1124,8 +1058,8 @@ pub fn close(plugin: &str, handle: u32) {
             None
         }
     });
-    release_keyboard_from(page.as_ref());
-    // Dropped outside the borrow: WebKit may call back while it stops.
+    // Dropped outside the borrow: WebKit may call back while it stops, and
+    // GPUI hands the keyboard back to its own view as the page leaves.
     drop(page);
 }
 
@@ -1134,26 +1068,39 @@ pub fn close_plugin(plugin: &str) {
     let pages: Vec<Page> = PAGES.with_borrow_mut(|pages| {
         pages.extract_if(.., |_, p| p.plugin == plugin).map(|(_, p)| p).collect()
     });
-    for page in &pages {
-        release_keyboard_from(Some(page));
-    }
     drop(pages);
 }
 
-/// A page that's going away gives the keyboard back to GPUI's view.
-fn release_keyboard_from(page: Option<&Page>) {
-    if let Some(page) = page {
-        release_keyboard(&page.web);
-    }
+/// If page `handle` has the keyboard, it goes to the view that drew the
+/// page. Whether it had it.
+fn release_keyboard(handle: u32, window: &mut Window, cx: &mut App) -> bool {
+    let page = PAGES.with_borrow(|pages| {
+        let page = pages.get(&handle)?;
+        Some((page.native.as_ref()?.focus_handle(cx), page.view?))
+    });
+    let Some(view) = page.and_then(|(focus, view)| focus.is_focused(window).then_some(view)) else {
+        return false;
+    };
+    crate::plugins::screen::focus_view_itself(view, window, cx);
+    true
 }
 
-/// If `web` has the keyboard, it goes back to GPUI's view.
-fn release_keyboard(web: &HalWebView) {
-    if has_keyboard(web)
-        && let Some(window) = web.window()
-        && let Some(gpui_view) = GPUI_VIEW.with_borrow(Clone::clone)
-    {
-        window.makeFirstResponder(Some(&gpui_view));
+/// Give page `handle` the keyboard, and view focus to the view that drew it.
+/// A page no view has drawn yet takes it when one does.
+fn focus_page(handle: u32, window: &mut Window, cx: &mut App) {
+    let page = PAGES.with_borrow_mut(|pages| {
+        let page = pages.get_mut(&handle)?;
+        match &page.native {
+            Some(native) => Some((native.focus_handle(cx), page.view)),
+            None => {
+                page.want_focus = true;
+                None
+            }
+        }
+    });
+    if let Some((focus, view)) = page {
+        window.focus(&focus, cx);
+        crate::plugins::screen::focus_widget(&focus, view, cx);
     }
 }
 
@@ -1230,21 +1177,20 @@ pub fn dialog(plugin: &str, handle: u32) -> Option<WebviewDialogInfo> {
 pub fn answer_dialog(plugin: &str, handle: u32, ok: bool, text: &str) {
     let (dialog, give_back) = PAGES.with_borrow_mut(|pages| {
         let Some(page) = pages.get_mut(&handle).filter(|p| p.plugin == plugin) else {
-            return (None, None);
+            return (None, false);
         };
         let dialog = page.dialogs.pop_front();
         let done = page.dialogs.is_empty() && std::mem::take(&mut page.lent_keyboard);
-        (dialog, done.then(|| page.web.clone()))
+        (dialog, done)
     });
     // Answered outside the borrow: WebKit may call back meanwhile.
     if let Some(mut dialog) = dialog {
         dialog.reply.answer(ok, text);
         send(Event::Changed(handle));
     }
-    if let Some(web) = give_back
-        && let Some(window) = web.window()
-    {
-        window.makeFirstResponder(Some(&web));
+    if give_back {
+        // With the window, once the plugin's call is over.
+        send(Event::Refocus(handle));
     }
 }
 
@@ -1303,217 +1249,111 @@ pub fn state(plugin: &str, handle: u32) -> Option<WebviewInfo> {
     }
 }
 
-/// `webview-focus`: give page `handle` the keyboard (immediately if shown, else
-/// as soon as `end_frame` shows it while its view holds GPUI focus).
-pub fn focus(plugin: &str, handle: u32) {
-    let shown_web = PAGES.with_borrow_mut(|pages| {
-        let page = pages.get_mut(&handle).filter(|p| p.plugin == plugin)?;
-        if page.shown.is_some() {
-            page.want_focus = false;
-            Some(page.web.clone())
-        } else {
-            page.want_focus = true;
-            None
-        }
-    });
-    if let Some(web) = shown_web
-        && let Some(window) = web.window()
-    {
-        window.makeFirstResponder(Some(&web));
+/// `webview-focus`: give page `handle` the keyboard (once a view draws it,
+/// if none has yet).
+pub fn focus(plugin: &str, handle: u32, cx: &mut App) {
+    if web_of(plugin, handle).is_none() {
+        return;
     }
+    crate::plugins::inputs::with_window(cx, |window, cx| focus_page(handle, window, cx));
 }
 
-/// Put page `handle` over `bounds` this frame (from the node's canvas, while
-/// painting), clipped to the frame's content mask. `view`: the plugin view
-/// drawing it. Returns the snapshot to paint instead, while it's covered.
-pub fn place(
+/// Page `handle` as an element, filling the node of view `view` it's shown
+/// over, and the handle that gives it the keyboard (one of the view's
+/// focusable widgets). `None` if there's no such page, or the window can't
+/// show it.
+pub fn element(
     handle: u32,
     view: u64,
-    bounds: Bounds<Pixels>,
-    window: &Window,
-) -> Option<Arc<RenderImage>> {
-    let visible = bounds.intersect(&window.content_mask().bounds);
-    PAGES.with_borrow_mut(|pages| {
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<(AnyElement, FocusHandle)> {
+    let (web, native, want_focus) = PAGES.with_borrow_mut(|pages| {
         let page = pages.get_mut(&handle)?;
-        page.drawn = Some(Placed { bounds, visible });
         page.view = Some(view);
-        if page.covered { page.snapshot.clone() } else { None }
-    })
-}
-
-/// GPUI drew something over `bounds` this frame (toasts, plugin menus/popups)
-/// that pages would hide: a page under it is covered (its snapshot drawn
-/// instead) until a frame draws nothing over it. `view` is the plugin view that
-/// drew the overlay (`None` for root-level layers), so cached views that aren't
-/// repainted keep their obstructions across frames. Call while painting, before
-/// `end_frame`.
-pub fn obstruct(view: Option<u64>, bounds: Bounds<Pixels>) {
-    if bounds.size.width > gpui::px(0.) && bounds.size.height > gpui::px(0.) {
-        OBSTRUCTIONS.with_borrow_mut(|o| o.push((view, bounds)));
-    }
-}
-
-/// Which pages something GPUI draws over the app covers this frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cover {
-    None,
-    All,
-    /// All but the ones the view with this id drew: the modal's own pages,
-    /// which are over the modal rather than under it.
-    AllBut(u64),
-}
-
-/// After everything else is painted: show the pages drawn this frame where
-/// they were drawn, hide the rest, or hide the ones `cover` covers. A page
-/// under something `obstruct` named is hidden too. A page of a view in
-/// `reused` (drawn this frame as it was in the frame before, without
-/// painting) stays where it was. Also hands the keyboard back to GPUI when
-/// its focus moved off a page's view, and back to a page that had it before
-/// it was covered once it's uncovered.
-pub fn end_frame(window: &Window, cover: Cover, reused: &[u64], cx: &App) {
-    let mut obstructions = OBSTRUCTIONS.take();
-    let fresh = obstructions.len();
-    LAST_OBSTRUCTIONS.with_borrow_mut(|last| {
-        for &(view, bounds) in last.iter() {
-            if let Some(id) = view
-                && reused.contains(&id)
-                && !obstructions[..fresh].iter().any(|(v, _)| *v == Some(id))
-            {
-                obstructions.push((Some(id), bounds));
-            }
-        }
-        *last = obstructions.clone();
-    });
-    let Some((container, gpui_view)) = super::backdrop::container(window) else {
-        return;
-    };
-    GPUI_VIEW.set(Some(gpui_view.clone()));
-    let mut to_snapshot = Vec::new();
-    let mut give_back = false;
-    let mut regain = None;
-    let pending = PENDING_FOCUS.get();
-    let height = container.bounds().size.height;
-    PAGES.with_borrow_mut(|pages| {
-        for (&handle, page) in pages.iter_mut() {
-            let reused_view = page.view.is_some_and(|view| reused.contains(&view));
-            let drawn = page.drawn.take().or(page.last.filter(|_| reused_view));
-            page.last = drawn;
-            let covered = match cover {
-                Cover::None => false,
-                Cover::All => true,
-                Cover::AllBut(view) => page.view != Some(view),
-            } || drawn
-                .is_some_and(|p| obstructions.iter().any(|(_, o)| o.intersects(&p.visible)));
-            let was_covered = std::mem::replace(&mut page.covered, covered);
-            let show = drawn
-                .filter(|p| {
-                    !covered
-                        && p.visible.size.width > gpui::px(0.)
-                        && p.visible.size.height > gpui::px(0.)
-                })
-                .map(|p| (p, height));
-            if covered && !was_covered && page.shown.is_some() && !page.snapshotting {
-                page.snapshotting = true;
-                to_snapshot.push((handle, page.web.clone()));
-            }
-            if !covered {
-                page.snapshot = None;
-            }
-            let view_focused = || {
-                page.view
-                    .is_some_and(|v| crate::plugins::screen::view_focused_itself(v, window, cx))
-            };
-            if has_keyboard(&page.web) && pending != Some(handle) {
-                // Covered, it loses the keyboard, and gets it back after.
-                page.regain_keyboard = covered;
-                page.want_focus = false;
-                // The keyboard stays with a shown page only while GPUI's
-                // focus is on the view that drew it.
-                if show.is_none() || !view_focused() {
-                    give_back = true;
+        Some((page.web.clone(), page.native.clone(), std::mem::take(&mut page.want_focus)))
+    })?;
+    let native = match native {
+        Some(native) => native,
+        None => {
+            let native = attach(&web, window, cx)?;
+            PAGES.with_borrow_mut(|pages| {
+                if let Some(page) = pages.get_mut(&handle) {
+                    page.native = Some(native.clone());
                 }
-            } else if !covered && (page.regain_keyboard || page.want_focus) {
-                // Uncovered or newly mounted: GPUI gives its view the keyboard
-                // back a frame or two after a modal closes (see
-                // `Root::return_keyboard`), and then so do we; not if its focus
-                // moved on to another view (⌘K opened something), or the page
-                // isn't shown.
-                if show.is_some() && view_focused() {
-                    page.regain_keyboard = false;
-                    page.want_focus = false;
-                    regain = Some(page.web.clone());
-                } else if (show.is_none() && !page.want_focus)
-                    || (!was_covered && focus_moved_off(page.view, cx))
-                {
-                    page.regain_keyboard = false;
-                    page.want_focus = false;
-                }
-            }
-            if show == page.shown {
-                continue;
-            }
-            match show {
-                Some((placed, _)) => {
-                    // SAFETY: reading the holder's superview, on the main thread.
-                    let into_container =
-                        unsafe { page.holder.superview() }.is_none_or(|s| *s != *container);
-                    if into_container {
-                        page.holder.removeFromSuperview();
-                        container.addSubview_positioned_relativeTo(
-                            &page.holder,
-                            NSWindowOrderingMode::Above,
-                            Some(&gpui_view),
-                        );
+            });
+            if want_focus {
+                // After this frame, which registers the handle as its view's.
+                window.defer(cx, move |window, cx| {
+                    if crate::plugins::screen::view_focused_itself(view, window, cx) {
+                        focus_page(handle, window, cx);
                     }
-                    let (holder, web) = frames(&container, placed);
-                    page.holder.setFrame(holder);
-                    page.web.setFrame(web);
-                    page.holder.setHidden(false);
-                }
-                None => page.holder.setHidden(true),
+                });
             }
-            page.shown = show;
+            native
         }
-    });
-    if give_back && let Some(ns_window) = gpui_view.window() {
-        ns_window.makeFirstResponder(Some(&gpui_view));
-    }
-    // After the loop, so its holder is showing again.
-    if let Some(web) = regain
-        && let Some(ns_window) = web.window()
-    {
-        ns_window.makeFirstResponder(Some(&web));
-    }
-    for (handle, web) in to_snapshot {
-        snapshot(handle, &web);
-    }
-}
-
-/// Whether GPUI's focus is on a view on screen other than `view`.
-fn focus_moved_off(view: Option<u64>, cx: &App) -> bool {
-    cx.try_global::<crate::plugins::screen::Screen>().is_some_and(|s| {
-        s.focused.is_some_and(|f| Some(f) != view && s.views.iter().any(|v| v.id == f))
-    })
-}
-
-/// A press somewhere GPUI draws: the keyboard goes back to GPUI's view, if a
-/// page had it, and a page that was covered won't get it back. (Presses on
-/// a page never reach GPUI.)
-pub fn window_pressed(window: &Window) {
-    let Some((_, gpui_view)) = super::backdrop::container(window) else {
-        return;
     };
+    // Shown where the page hasn't caught up with its node yet (a resize).
+    native.set_background(super::theme::app_bg(), cx);
+    let focus = native.focus_handle(cx);
+    Some((native.into_any_element(), focus))
+}
+
+/// Put `web` in `window`, to be drawn as an element.
+fn attach(web: &HalWebView, window: &mut Window, cx: &mut App) -> Option<NativeView> {
+    let view: &NSView = web;
+    let ptr = NonNull::from(view).cast();
+    // SAFETY: `web` is a live `NSView` (retained by its page, and by GPUI once
+    // attached) in no view hierarchy: pages are only ever attached here, once.
+    // GPUI decides its frame, visibility and order from now on; nothing here
+    // sets them. (WebKit moves a web view itself only for element fullscreen,
+    // which is off by default and never turned on here.)
+    let native = match unsafe { NativeView::new(ptr, window, cx) } {
+        Ok(native) => native,
+        Err(err) => {
+            log!("[webview] couldn't show a page: {err:#}");
+            return None;
+        }
+    };
+    // The app's own keys and its plugins' commands work whatever the page
+    // does with keys. Its editing keys (⌘C, ⌘V…) are the page's.
+    {
+        use crate::plugins as p;
+        native.reserve_action::<p::RunPluginCommand>();
+        native.reserve_action::<p::Quit>();
+        native.reserve_action::<p::ReloadPlugins>();
+        native.reserve_action::<p::RestartInPlace>();
+        native.reserve_action::<p::Hide>();
+        native.reserve_action::<p::HideOthers>();
+        native.reserve_action::<p::Minimize>();
+        native.reserve_action::<p::ToggleFullScreen>();
+    }
+    Some(native)
+}
+
+/// A press somewhere GPUI draws (presses on a page, or on what's drawn over
+/// it without blocking the mouse, never reach this): the
+/// keyboard goes from a page that has it to the view that drew the page, and
+/// a page waiting to be focused (`webview-focus`) no longer is.
+pub fn window_pressed(window: &mut Window, cx: &mut App) {
     PAGES.with_borrow_mut(|pages| {
-        // (A press in a modal over it, Settings, doesn't count.)
-        for page in pages.values_mut().filter(|p| !p.covered) {
-            page.regain_keyboard = false;
+        for page in pages.values_mut() {
             page.want_focus = false;
         }
     });
-    let page_has_it = PAGES.with_borrow(|pages| pages.values().any(|p| has_keyboard(&p.web)));
-    if page_has_it && let Some(ns_window) = gpui_view.window() {
-        PENDING_FOCUS.set(None);
-        ns_window.makeFirstResponder(Some(&gpui_view));
+    lend_keyboard(window, cx);
+}
+
+/// While something modal is up (an approval card): a page with the keyboard
+/// gives it to the view that drew it, so the modal's keys reach GPUI first.
+/// The root gives it back once the modal closes, as it does any widget's.
+pub fn lend_keyboard(window: &mut Window, cx: &mut App) {
+    let handles: Vec<u32> = PAGES.with_borrow(|pages| pages.keys().copied().collect());
+    // Only one handle is focused.
+    for handle in handles {
+        if release_keyboard(handle, window, cx) {
+            break;
+        }
     }
 }
 
@@ -1522,73 +1362,31 @@ pub fn page_has_keyboard() -> bool {
     PAGES.with_borrow(|pages| pages.values().any(|p| has_keyboard(&p.web)))
 }
 
-/// The holder's frame in the container, and the page's within the holder.
-fn frames(container: &NSView, placed: Placed) -> (NSRect, NSRect) {
-    let height = container.bounds().size.height;
-    let flipped = container.isFlipped();
-    let v = placed.visible;
-    let (x, y, w, h) = (
-        v.origin.x.as_f32() as f64,
-        v.origin.y.as_f32() as f64,
-        v.size.width.as_f32() as f64,
-        v.size.height.as_f32() as f64,
-    );
-    let holder_y = if flipped { y } else { height - (y + h) };
-    let holder = NSRect::new(NSPoint::new(x, holder_y), NSSize::new(w, h));
-    // The page in the holder: shifted by what's clipped off its left and top.
-    let b = placed.bounds;
-    let (bw, bh) = (b.size.width.as_f32() as f64, b.size.height.as_f32() as f64);
-    let dx = b.origin.x.as_f32() as f64 - x;
-    let dy_top = b.origin.y.as_f32() as f64 - y;
-    // The holder isn't flipped: y counts up from its bottom.
-    let web_y = h - (dy_top + bh);
-    let web = NSRect::new(NSPoint::new(dx, web_y), NSSize::new(bw, bh));
-    (holder, web)
-}
-
-/// Take a picture of a page to show while it's covered.
-fn snapshot(handle: u32, web: &HalWebView) {
-    let clear = move || {
-        PAGES.with(|pages| {
-            if let Ok(mut pages) = pages.try_borrow_mut()
-                && let Some(page) = pages.get_mut(&handle)
-            {
-                page.snapshotting = false;
-            }
-        });
+/// Where page `web` is on screen, in window points: its bounds, and the part
+/// of it that's visible. `None` while it's hidden.
+fn on_screen(web: &HalWebView) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+    if web.isHiddenOrHasHiddenAncestor() {
+        return None;
+    }
+    let content = web.window()?.contentView()?;
+    let height = content.bounds().size.height;
+    let flipped = content.isFlipped();
+    let to_window = |rect: NSRect| {
+        let rect = web.convertRect_toView(rect, Some(&content));
+        let y = if flipped { rect.origin.y } else { height - rect.origin.y - rect.size.height };
+        Bounds::new(
+            gpui::point(gpui::px(rect.origin.x as f32), gpui::px(y as f32)),
+            gpui::size(gpui::px(rect.size.width as f32), gpui::px(rect.size.height as f32)),
+        )
     };
-    let done = RcBlock::new(move |image: *mut NSImage, _error: *mut NSError| {
-        // SAFETY: WebKit passes a live image or null.
-        let Some(image) = (unsafe { image.as_ref() }) else {
-            clear();
-            return;
-        };
-        // Copy the bitmap here (AppKit's objects stay on the main thread);
-        // turn it into pixels on another.
-        let Some(captured) = capture(image) else {
-            clear();
-            return;
-        };
-        let Some(snapshots) = SNAPSHOTS.with_borrow(Clone::clone) else {
-            clear();
-            return;
-        };
-        let spawned =
-            std::thread::Builder::new().name("webview-snapshot".into()).spawn(move || {
-                if let Some(image) = captured.into_image() {
-                    let _ = snapshots.unbounded_send((handle, image));
-                }
-            });
-        if let Err(err) = spawned {
-            clear();
-            eprintln!("[webview] couldn't convert a snapshot: {err}");
-        }
-    });
-    // SAFETY: a live web view, on the main thread; the block is 'static.
-    unsafe { web.takeSnapshotWithConfiguration_completionHandler(None, &done) };
+    let visible = web.visibleRect();
+    if visible.size.width <= 0. || visible.size.height <= 0. {
+        return None;
+    }
+    Some((to_window(web.bounds()), to_window(visible)))
 }
 
-/// A snapshot's bitmap, taken out of AppKit on the main thread.
+/// A picture's bitmap, taken out of AppKit on the main thread.
 enum Captured {
     /// WebKit's own image, in a layout [`PixelLayout`] reads. CoreGraphics
     /// images are immutable and thread-safe: its pixels are copied out
@@ -1623,15 +1421,6 @@ impl Captured {
                     .map(|i| i.into_rgba8())
             }
         }
-    }
-
-    /// As GPUI's image (BGRA).
-    fn into_image(self) -> Option<Arc<RenderImage>> {
-        let mut bgra = self.into_rgba()?;
-        for pixel in bgra.pixels_mut() {
-            pixel.0.swap(0, 2);
-        }
-        Some(Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])))
     }
 }
 
@@ -1860,7 +1649,7 @@ pub fn list() -> Vec<Listed> {
     let mut pages: Vec<(u32, String, Retained<HalWebView>, bool)> = PAGES.with_borrow(|pages| {
         pages
             .values()
-            .map(|p| (p.number, p.plugin.clone(), p.web.clone(), p.shown.is_some()))
+            .map(|p| (p.number, p.plugin.clone(), p.web.clone(), on_screen(&p.web).is_some()))
             .collect()
     });
     pages.sort_unstable_by_key(|p| p.0);
@@ -1887,7 +1676,7 @@ pub fn list() -> Vec<Listed> {
 pub fn default_page() -> Option<u32> {
     // By handle, which is the order they opened in.
     let pages: Vec<(u32, Retained<HalWebView>, bool)> = PAGES.with_borrow(|pages| {
-        pages.values().map(|p| (p.number, p.web.clone(), p.shown.is_some())).collect()
+        pages.values().map(|p| (p.number, p.web.clone(), on_screen(&p.web).is_some())).collect()
     });
     pages
         .iter()
@@ -2019,23 +1808,28 @@ pub fn screenshot(number: u32, path: std::path::PathBuf) -> oneshot::Receiver<Re
 }
 
 /// Pictures of the pages on screen, for a window capture (GPUI's render of
-/// the window can't see them): where each is (its bounds, and the part of it
-/// that's visible, in window points) and its picture, when WebKit has it.
+/// the window leaves a hole where each one shows): where each is (its
+/// bounds, and the part of it that's visible, in window points) and its
+/// picture, when WebKit has it.
 /// A page waiting on a JavaScript dialog is left out: WebKit can't take its
 /// picture until the dialog's answered.
 #[allow(clippy::type_complexity, reason = "one use, spelled out in the doc")]
 pub fn capture_pages()
 -> Vec<(Bounds<Pixels>, Bounds<Pixels>, oneshot::Receiver<Option<image::RgbaImage>>)> {
-    let shown: Vec<(Placed, Retained<HalWebView>)> = PAGES.with_borrow(|pages| {
-        pages
-            .values()
-            .filter(|p| !p.script_waits())
-            .filter_map(|p| Some((p.shown?.0, p.web.clone())))
-            .collect()
-    });
+    let shown: Vec<(Bounds<Pixels>, Bounds<Pixels>, Retained<HalWebView>)> =
+        PAGES.with_borrow(|pages| {
+            pages
+                .values()
+                .filter(|p| !p.script_waits())
+                .filter_map(|p| {
+                    let (bounds, visible) = on_screen(&p.web)?;
+                    Some((bounds, visible, p.web.clone()))
+                })
+                .collect()
+        });
     shown
         .into_iter()
-        .map(|(placed, web)| {
+        .map(|(bounds, visible, web)| {
             let (tx, rx) = oneshot::channel();
             let tx = RefCell::new(Some(tx));
             let done = RcBlock::new(move |image: *mut NSImage, _error: *mut NSError| {
@@ -2048,13 +1842,16 @@ pub fn capture_pages()
             });
             // SAFETY: a live web view, on the main thread; the block is 'static.
             unsafe { web.takeSnapshotWithConfiguration_completionHandler(None, &done) };
-            (placed.bounds, placed.visible, rx)
+            (bounds, visible, rx)
         })
         .collect()
 }
 
 /// Paint `page` (a picture of a page at `bounds`) into `window_image`, a
-/// capture of a window `window_width` points wide, keeping to `visible`.
+/// capture of a window `window_width` points wide, keeping to `visible`. It
+/// goes under what the capture has there: GPUI leaves the page's place
+/// transparent, and draws what's over the page (a menu, a modal's dimming)
+/// on top, premultiplied.
 pub fn paste_page(
     window_image: &mut image::RgbaImage,
     window_width: f32,
@@ -2075,11 +1872,22 @@ pub fn paste_page(
     let (vx1, vy1) = (vx0 + to_px(visible.size.width), vy0 + to_px(visible.size.height));
     for y in vy0..vy1.min(window_image.height()) {
         for x in vx0..vx1.min(window_image.width()) {
-            if let Some(pixel) = page.get_pixel_checked(x.wrapping_sub(x0), y.wrapping_sub(y0)) {
-                window_image.put_pixel(x, y, *pixel);
+            if let Some(under) = page.get_pixel_checked(x.wrapping_sub(x0), y.wrapping_sub(y0)) {
+                let over = window_image.get_pixel_mut(x, y);
+                *over = composite_over(*over, *under);
             }
         }
     }
+}
+
+/// `over` (premultiplied, from GPUI) drawn over `under` (an opaque page).
+fn composite_over(over: image::Rgba<u8>, under: image::Rgba<u8>) -> image::Rgba<u8> {
+    let rest = 255 - u16::from(over.0[3]);
+    let channel = |i: usize| {
+        let under = (u16::from(under.0[i]) * rest + 127) / 255;
+        u8::try_from((u16::from(over.0[i]) + under).min(255)).unwrap_or(u8::MAX)
+    };
+    image::Rgba([channel(0), channel(1), channel(2), 255])
 }
 
 #[cfg(test)]
@@ -2087,20 +1895,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_captured_snapshot_becomes_bgra() {
+    fn a_page_shows_through_what_the_capture_leaves_clear() {
+        let page = image::Rgba([200, 100, 50, 255]);
+        // The hole GPUI leaves: the page as it is.
+        assert_eq!(composite_over(image::Rgba([0, 0, 0, 0]), page), page);
+        // Opaque GPUI content over it (a menu): GPUI's.
+        let menu = image::Rgba([10, 20, 30, 255]);
+        assert_eq!(composite_over(menu, page), menu);
+        // Half-transparent black (a modal's dimming): the page, half as bright.
+        assert_eq!(
+            composite_over(image::Rgba([0, 0, 0, 128]), page),
+            image::Rgba([100, 50, 25, 255])
+        );
+    }
+
+    #[test]
+    fn a_plain_capture_unpacks_rows() {
         // Two RGB pixels a row, rows padded to 8 bytes.
         let bytes = vec![1, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12, 0, 0];
         let captured =
             Captured::Plain { bytes, width: 2, height: 2, layout: PixelLayout::RGB, row: 8 };
-        let image = captured.into_image().expect("an image");
-        assert_eq!(
-            image.as_bytes(0),
-            Some(&[3, 2, 1, 255, 6, 5, 4, 255, 9, 8, 7, 255, 12, 11, 10, 255][..])
-        );
-        let rgba = vec![1, 2, 3, 4];
-        let layout = PixelLayout { size: 4, rgb: [0, 1, 2], alpha: Some(3), premultiplied: false };
-        let captured = Captured::Plain { bytes: rgba, width: 1, height: 1, layout, row: 4 };
-        assert_eq!(captured.into_image().expect("an image").as_bytes(0), Some(&[3, 2, 1, 4][..]));
+        let image = captured.into_rgba().expect("an image");
+        assert_eq!(image.as_raw(), &[1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! It shows `http:`, `https:` and `about:` references, so whatever opens one
 //! gets a page here: a link clicked in a conversation, `hal open https://…`,
 //! ⌘K's "New web page" (`about:new`). The page itself is the host's
-//! (`webview-open`), a native view the host keeps over this plugin's page node
+//! (`webview-open`), which the host draws at this plugin's page node
 //! (`webview-show`); this plugin draws the toolbar, address bar autocomplete,
 //! themed start page, find bar, settings and keys around it.
 //!
@@ -767,7 +767,7 @@ impl Browser {
                     pane.addr_synced = None;
                 }
                 // Blur the address input immediately, then hand focus back to the
-                // page (deferred in `webview::focus` if the dropdown just covered it).
+                // page.
                 host::focus_view_itself(id);
                 if self.handle_of(id).is_some() {
                     self.run("focus-page", id);

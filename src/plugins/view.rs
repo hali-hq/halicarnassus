@@ -699,11 +699,6 @@ impl PluginView {
         self.vectors.get(name).map(|p| &**p)
     }
 
-    /// The frame (`screen::frame`) it last rendered in.
-    pub(super) fn rendered_in(&self) -> u64 {
-        self.rendered_in
-    }
-
     /// Layout measured the root at `size`: render again if it changed.
     fn set_size(&mut self, size: (f32, f32), cx: &mut Context<Self>) {
         if self.size != size {
@@ -931,6 +926,9 @@ impl PluginView {
         }
 
         let mut el = self.base(tree, ix, Part::Whole, pos, &mut inherited, cx);
+        if let Some(id) = &node.id {
+            el = self.webview(el, id, window, cx);
+        }
         // A scrolling box scrolls what's built inside it.
         let own = node
             .id
@@ -1272,7 +1270,6 @@ impl PluginView {
         }
         if let Some(id) = &node.id {
             el = self.backdrop(el, id, cx);
-            el = self.webview(el, id, cx);
             el = self.reveal(el, node, id, cx);
         }
         for style in styles {
@@ -1643,31 +1640,33 @@ impl PluginView {
                 cx.defer(DropState::settle);
             }
         }))
-        .on_drop(cx.listener(move |this, drag: &NodeDrag, _, cx| {
-            cx.set_global(DraggedNode(None));
-            let Some(owner) = cx.update_default_global::<DropState, _>(|state, _| state.take())
-            else {
-                return;
-            };
-            let action = if drag.reference()
-                && let Some(action) = owner.action.strip_prefix(MENTION_TARGET)
-            {
-                action.to_owned()
-            } else {
-                owner.action
-            };
-            let info = t::DropInfo { action, payload: drag.payload().to_owned(), edge: owner.edge };
-            let event = if drag.reference() {
-                t::UiEvent::ReferenceDropped(info)
-            } else {
-                t::UiEvent::Dropped(info)
-            };
-            if owner.view_id == this.view_id {
-                this.fire(event, cx);
-            } else if let Some(view) = owner.view.upgrade() {
-                view.update(cx, |view, cx| view.fire(event, cx));
-            }
-        }))
+        .on_drop(cx.listener(|this, drag: &NodeDrag, _, cx| this.drop_node(drag, cx)))
+    }
+
+    /// `drag` was dropped: the target the drag picked (see `DropState`) gets it.
+    fn drop_node(&mut self, drag: &NodeDrag, cx: &mut Context<Self>) {
+        cx.set_global(DraggedNode(None));
+        let Some(owner) = cx.update_default_global::<DropState, _>(|state, _| state.take()) else {
+            return;
+        };
+        let action = if drag.reference()
+            && let Some(action) = owner.action.strip_prefix(MENTION_TARGET)
+        {
+            action.to_owned()
+        } else {
+            owner.action
+        };
+        let info = t::DropInfo { action, payload: drag.payload().to_owned(), edge: owner.edge };
+        let event = if drag.reference() {
+            t::UiEvent::ReferenceDropped(info)
+        } else {
+            t::UiEvent::Dropped(info)
+        };
+        if owner.view_id == self.view_id {
+            self.fire(event, cx);
+        } else if let Some(view) = owner.view.upgrade() {
+            view.update(cx, |view, cx| view.fire(event, cx));
+        }
     }
 
     /// Frosted glass behind node `id` if the plugin asked for it there
@@ -1761,36 +1760,50 @@ impl PluginView {
         el.child(measure.absolute().top_0().left_0().size_full())
     }
 
-    /// The page the plugin showed over node `id` (`webview-show`), put there
-    /// when the node paints; a snapshot of it while it's covered.
+    /// The page the plugin showed over node `id` (`webview-show`), filling
+    /// it. Its focus handle is one of this view's widgets.
     #[cfg(target_os = "macos")]
-    fn webview(&mut self, el: Stateful<Div>, id: &str, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn webview(
+        &mut self,
+        el: Stateful<Div>,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let Some(&handle) = cx.default_global::<Webviews>().0.get(&self.plugin, id) else {
             return el;
         };
-        let view = self.view_id;
-        let fill = canvas(
-            |_, _, _| (),
-            move |bounds, (), window, _| {
-                if let Some(image) = crate::ui::webview::place(handle, view, bounds, window)
-                    && let Err(err) = window.paint_image(
-                        bounds,
-                        bounds,
-                        gpui::Corners::default(),
-                        image,
-                        0,
-                        false,
-                    )
-                {
-                    log!("[webview] couldn't draw a page's snapshot: {err:#}");
-                }
-            },
-        );
-        el.relative().child(fill.absolute().top_0().left_0().size_full())
+        let Some((page, focus)) = crate::ui::webview::element(handle, self.view_id, window, cx)
+        else {
+            return el;
+        };
+        self.focusables.push(focus);
+        let el = el.relative().child(div().absolute().top_0().left_0().size_full().child(page));
+        // GPUI finds no drop target under a page, which takes the mouse there.
+        // While something's dragged (the window draws afresh as a drag starts
+        // and ends), this takes the drop for the target the drag picked.
+        if !cx.has_active_drag() {
+            return el;
+        }
+        el.child(
+            div()
+                .id("webview-drop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .on_drop(cx.listener(|this, drag: &NodeDrag, _, cx| this.drop_node(drag, cx))),
+        )
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn webview(&mut self, el: Stateful<Div>, _id: &str, _cx: &mut Context<Self>) -> Stateful<Div> {
+    fn webview(
+        &mut self,
+        el: Stateful<Div>,
+        _id: &str,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         el
     }
 
@@ -1937,21 +1950,6 @@ impl PluginView {
             )
             .priority(super::root::MODAL_PRIORITY)
         });
-        #[cfg(target_os = "macos")]
-        let floating = {
-            let view_id = self.view_id;
-            div().relative().child(content).child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, (), _, _| crate::ui::webview::obstruct(Some(view_id), bounds),
-                )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-            )
-        };
-        #[cfg(not(target_os = "macos"))]
         let floating = content;
         anchor_box
             .children(backdrop)

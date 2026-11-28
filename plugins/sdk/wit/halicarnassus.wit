@@ -2601,9 +2601,8 @@ interface host {
     /// Draw the toasts: your panel `panel` (unqualified) is mounted in the
     /// window's bottom-right corner, over the app, in a column 380 px wide
     /// and as tall as what you draw (draw nothing to show nothing). It's
-    /// hidden while a window (⌘K, Settings) is open. A web page under it
-    /// shows a still picture of itself meanwhile, since pages are drawn over
-    /// the app. It reads `notifications` and draws what it likes. It never
+    /// hidden while a window (⌘K, Settings) is open. It draws over a web
+    /// page under it like over anything else. It reads `notifications` and draws what it likes. It never
     /// takes the keyboard, and isn't offered to panes. One plugin at
     /// a time: the latest call wins; `none` stops yours. Set it in `init`:
     /// it's forgotten when your plugin reloads. Clicks on it act as your
@@ -3297,11 +3296,12 @@ interface host {
     /// `window.open`) opens its address in a new tab (`open-in-tab`).
     webview-open: func(url: string, on-change: string) -> result<u32, string>;
     /// Show page `handle` over your node `id` (a box with that id), sized and
-    /// clipped to it, whenever the node is drawn; `none` stops. The page is a
-    /// native view above the window's drawing: nothing of yours draws over
-    /// it, and while a window (⌘K, Settings…) is open over the app it's
-    /// hidden, unless the window's own panel shows it. A page shows in one
-    /// place at a time.
+    /// clipped to it, whenever the node is drawn; `none` stops. The page is
+    /// drawn where the node is: whatever is drawn after it (the node's
+    /// children, popups, windows such as ⌘K, toasts) draws over the live
+    /// page, and it isn't faded or transformed with the node. Where something
+    /// drawn over it takes clicks, the page doesn't get them. A page shows in
+    /// one place at a time.
     webview-show: func(id: string, handle: option<u32>);
     /// Load `url` in the page (an address, or a search: see the browser
     /// plugin for turning typed text into one).

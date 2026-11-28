@@ -2575,7 +2575,7 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::WebviewShow(id, handle) => super::view::set_webview(plugin_id, id, handle, cx),
             Effect::WebviewFocus(handle) => {
                 #[cfg(target_os = "macos")]
-                crate::ui::webview::focus(plugin_id, handle);
+                crate::ui::webview::focus(plugin_id, handle, cx);
                 let _ = handle;
             }
             Effect::ScrollToChild(id, child) => {

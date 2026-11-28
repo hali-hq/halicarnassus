@@ -192,18 +192,6 @@ pub fn drawn_views(cx: &App) -> Vec<gpui::Entity<PluginView>> {
     out
 }
 
-/// The views drawn in the frame being painted without rendering in it:
-/// GPUI reused what they drew in the frame before.
-pub fn reused_views(cx: &App) -> Vec<u64> {
-    let frame = frame(cx);
-    drawn_views(cx)
-        .iter()
-        .map(|view| view.read(cx))
-        .filter(|view| view.rendered_in() != frame)
-        .map(PluginView::id)
-        .collect()
-}
-
 /// Esc: close the topmost popup, as a click outside it would. While a modal
 /// is open only a popup inside it counts; the modal covers the rest.
 /// Whether there was one.
