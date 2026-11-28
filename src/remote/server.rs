@@ -11,14 +11,29 @@
 //! a phone that vanished is noticed. Frames the reader's side of the
 //! WebSocket protocol must send (pongs, the closing handshake) go through
 //! the writer too, so the two never interleave on the socket.
+//!
+//! A paired phone can't pile work up on the Mac: each connection has at
+//! most [`MAX_IN_FLIGHT`] requests waiting on the main thread or with
+//! replies not yet written, and [`MAX_IN_FLIGHT_BYTES`] of replies (a
+//! reply's size counts against its request's place once it's queued; an
+//! image's is reserved before the file is read, [`Permit::reserve`]). Past
+//! either, its reader stops reading (it waits for a place before reading
+//! the next request) until replies are written, so TCP slows the phone
+//! down. Nothing is dropped: a phone loading several
+//! big images over a slow link just waits. What else waits to be written
+//! (events) is capped too ([`OUTBOX_LEN`], [`OUTBOX_BYTES`]): a phone that
+//! stops reading those is dropped. So is one that reads nothing at all: a
+//! write that makes no progress for [`WRITE_TIMEOUT`] ends the connection,
+//! its reader's wait included.
 
 use std::{
+    collections::VecDeque,
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -60,11 +75,47 @@ const MAX_UNAUTHENTICATED: usize = 4;
 /// Messages queued for a connection before it counts as fallen behind and
 /// is dropped.
 const OUTBOX_LEN: usize = 1024;
+/// Bytes queued for a connection (its messages before sealing, replies
+/// aside: those count against [`MAX_IN_FLIGHT_BYTES`]) before it counts as
+/// fallen behind and is dropped. One message bigger than this still goes,
+/// alone.
+const OUTBOX_BYTES: usize = 64 << 20;
+/// Requests a connection may have under way at once (passed to the main
+/// thread and not yet answered, or answered and not yet written), and the
+/// bytes of their replies. Past either, its reader waits before reading
+/// more. An image's reply waits for room before it's made; one alone goes
+/// whatever its size.
+///
+/// What this bounds is an honest phone's backlog over a slow link, not a
+/// hostile one: a request's own size isn't counted (the reader holds one at
+/// a time, up to the protocol's message limit), and replies the main thread
+/// builds (a transcript, the archived threads) are counted once they're
+/// queued, not before. Only a paired phone gets this far, and a paired
+/// phone has the Mac's full power anyway (it can have an agent run any
+/// command), so memory it could make the Mac use isn't a boundary to
+/// defend.
+const MAX_IN_FLIGHT: usize = 16;
+const MAX_IN_FLIGHT_BYTES: usize = 32 << 20;
+/// How long a Tailscale login check stays good for letting new connections
+/// in. Older, a new connection checks again first (see [`Recheck`]).
+pub const LOGIN_FRESH: Duration = Duration::from_secs(30);
+/// How long a check that found something wrong holds before a new
+/// connection looks again: short, as right after the Mac wakes Tailscale
+/// may still be starting (or the CLI slow), and phones reconnect then.
+pub const FAILURE_FRESH: Duration = Duration::from_secs(3);
 /// How often the writer pings a quiet connection.
 #[cfg(not(test))]
 const PING_EVERY: Duration = Duration::from_secs(40);
 #[cfg(test)]
 const PING_EVERY: Duration = Duration::from_millis(200);
+/// How long a write may go without any of it going out before the
+/// connection is dropped: a phone that stopped reading (or a network that
+/// stopped carrying) would otherwise hold its writer, and its reader
+/// waiting for room, for good.
+#[cfg(not(test))]
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 /// How long a connection may stay silent (no pong either) before it's
 /// dropped: a phone that went away without closing.
 #[cfg(not(test))]
@@ -76,8 +127,11 @@ const IDLE_TIMEOUT: Duration = Duration::from_millis(700);
 pub struct Shared {
     pub devices: devices::Store,
     /// The Tailscale login connections must come from (`tailscale serve`
-    /// says whose device it is), once known. `None`: refuse them all.
-    pub login: Mutex<Option<String>>,
+    /// says whose device it is), and when that was checked.
+    pub login: Mutex<Login>,
+    /// One connection at a time checks Tailscale again ([`Recheck`]); the
+    /// others wait, then use what it found.
+    pub rechecking: Mutex<()>,
     /// The pairing code on offer, as Settings shows it (it holds the code:
     /// never logged).
     pub offer: Mutex<Option<super::Offer>>,
@@ -91,6 +145,55 @@ pub struct Shared {
     pub unauthenticated_tailnet: Arc<AtomicUsize>,
     pub unauthenticated_lan: Arc<AtomicUsize>,
 }
+
+/// The Tailscale login connections must come from, as last checked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Login {
+    /// The Mac's own login, if the last check found everything in order:
+    /// Tailscale running and signed in as a user (not tagged), and our
+    /// `serve` entry passing our port on to us, without Funnel. `None`:
+    /// refuse them all.
+    pub user: Option<String>,
+    /// When that was found. Older than [`LOGIN_FRESH`] (or never), a new
+    /// connection checks again before it's let in.
+    pub checked: Option<Instant>,
+}
+
+impl Login {
+    /// Whether the last check still holds: a good one for [`LOGIN_FRESH`],
+    /// one that found something wrong only for [`FAILURE_FRESH`].
+    fn fresh(&self) -> bool {
+        let lasts = if self.user.is_some() { LOGIN_FRESH } else { FAILURE_FRESH };
+        self.checked.is_some_and(|at| at.elapsed() < lasts)
+    }
+
+    /// Keep what a look at Tailscale that started at `started` found (the
+    /// Mac's login, or why no one may connect), unless one that started
+    /// later was kept already: a slow look mustn't undo a newer one's
+    /// verdict, either way. Why the phones connected by the Tailscale path
+    /// must go, if they must: the look failed, or found another login than
+    /// the last (which is let in from now on).
+    pub fn record(&mut self, started: Instant, found: Result<String, String>) -> Option<String> {
+        if self.checked.is_some_and(|at| at > started) {
+            return None;
+        }
+        self.checked = Some(started);
+        let before = self.user.take();
+        match found {
+            Ok(now) => {
+                let changed = before.is_some_and(|was| !was.eq_ignore_ascii_case(&now));
+                self.user = Some(now);
+                changed.then(|| "The Mac is signed in to Tailscale as another user now.".to_owned())
+            }
+            Err(why) => Some(why),
+        }
+    }
+}
+
+/// Look at Tailscale now (the CLI: slow, and on the connection's thread):
+/// the login connections must come from if everything is in order (see
+/// [`Login::user`]), else why not.
+pub type Recheck = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
 
 /// This Mac's id and the paths it offers now (`Welcome::mac_id`,
 /// `tailnet`, `lan_port`), kept up to date by the main thread.
@@ -110,54 +213,46 @@ pub enum Via {
     Lan,
 }
 
+/// How a connection came: its path, which listener took it (each start of
+/// one is a listener of its own), and on the Tailscale path the Mac's
+/// login it was let in under. The main thread takes it only while all
+/// three still hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub via: Via,
+    pub listener: u64,
+    pub login: Option<String>,
+}
+
 /// From a connection to the main thread.
 pub enum Inbound {
     /// Said a good hello as `device`; now sends requests.
-    Connected {
-        conn: u64,
-        via: Via,
-        device: String,
-        mode: Mode,
-        out: Outbox,
-    },
-    Request {
-        conn: u64,
-        id: u64,
-        request: Request,
-    },
+    Connected { conn: u64, route: Route, device: String, mode: Mode, out: Outbox },
+    /// A request. `permit` holds its place among the connection's requests
+    /// under way ([`MAX_IN_FLIGHT`]) until its reply is written: hand it to
+    /// [`Outbox::reply`].
+    Request { conn: u64, id: u64, request: Request, permit: Permit },
     /// Gone: it closed, or went quiet, or the server stopped.
-    Closed {
-        conn: u64,
-    },
+    Closed { conn: u64 },
     /// A device paired (or was seen): Settings may show it.
     DevicesChanged,
     /// A phone that knows the pairing code asks to pair as `name`: ask the
     /// user (showing `code`, which the phone shows too) and answer.
-    PairRequest {
-        conn: u64,
-        via: Via,
-        name: String,
-        code: String,
-        answer: mpsc::Sender<bool>,
-    },
+    PairRequest { conn: u64, route: Route, name: String, code: String, answer: mpsc::Sender<bool> },
     /// A pairing the user allowed didn't finish: say why in Settings.
-    PairFailed {
-        why: String,
-    },
+    PairFailed { why: String },
     /// The pairing code on offer was used up (a phone's opening answered).
     CodeUsed,
     /// Bonjour's trouble (`Some`) while re-registering, or that it's back,
     /// for the local-network path's `generation`-th start.
-    Bonjour {
-        generation: u64,
-        trouble: Option<String>,
-    },
+    Bonjour { generation: u64, trouble: Option<String> },
     /// That pairing was answered, gave up or timed out: stop asking.
     /// `allowed`: the user said yes (it may still fail to finish).
-    PairDone {
-        conn: u64,
-        allowed: bool,
-    },
+    PairDone { conn: u64, allowed: bool },
+    /// A connection checked Tailscale again ([`Recheck`]) and it's no longer
+    /// in order (`why`), or the Mac's login changed: no one gets in until
+    /// it is; hang up on the Tailscale path's phones.
+    TailnetChanged { why: String },
 }
 
 /// Where a connection listens.
@@ -176,6 +271,8 @@ pub enum Listen {
 /// The listener, accepting on its own thread until [`Server::stop`].
 pub struct Server {
     listen: Listen,
+    /// Which listener this is ([`Route::listener`]): never the same twice.
+    generation: u64,
     /// Closed to stop the accept loop.
     wake: Option<std::io::PipeWriter>,
     /// The socket file this server made (device, inode): only that one is
@@ -187,23 +284,26 @@ pub struct Server {
 }
 
 static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
+static NEXT_LISTENER: AtomicU64 = AtomicU64::new(1);
 
 impl Server {
-    /// Listen, and serve each connection on threads of its own. `check_login`:
+    /// Listen, and serve each connection on threads of its own. `recheck`:
     /// connections come through `tailscale serve`, so refuse those whose
-    /// Tailscale user isn't [`Shared::login`] (never on the LAN listener,
-    /// which has no such headers).
+    /// Tailscale user isn't [`Shared::login`]'s, checking again with it
+    /// first when that's stale (never on the LAN listener, which has no
+    /// such headers).
     pub fn start(
         listen: Listen,
-        check_login: bool,
+        recheck: Option<Recheck>,
         shared: Arc<Shared>,
         tx: UnboundedSender<Inbound>,
     ) -> Result<Server, String> {
         let mut socket = None;
         let via = if matches!(listen, Listen::Lan(_)) { Via::Lan } else { Via::Tailnet };
-        let check_login = check_login && via == Via::Tailnet;
+        let recheck = recheck.filter(|_| via == Via::Tailnet);
         let loopback = matches!(&listen, Listen::Lan(addr) if addr.ip().is_loopback());
-        let gate = Gate { check_login, via, loopback, shared };
+        let generation = NEXT_LISTENER.fetch_add(1, Ordering::Relaxed);
+        let gate = Gate { recheck, via, listener: generation, loopback, shared };
         let (wake_rx, wake_tx) =
             std::io::pipe().map_err(|err| format!("Couldn't start listening: {err}"))?;
         let thread = match &listen {
@@ -224,11 +324,16 @@ impl Server {
                 spawn("remote-lan", move || accept_loop(&listener, &wake_rx, &gate, &tx))?
             }
         };
-        Ok(Server { listen, wake: Some(wake_tx), socket, thread: Some(thread) })
+        Ok(Server { listen, generation, wake: Some(wake_tx), socket, thread: Some(thread) })
     }
 
     pub fn listen(&self) -> &Listen {
         &self.listen
+    }
+
+    /// Which listener this is ([`Route::listener`]).
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Stop accepting, and return once the listener is closed (its port free,
@@ -419,8 +524,12 @@ fn accept_loop(
 /// What a connection's handshake and hello are checked against.
 #[derive(Clone)]
 struct Gate {
-    check_login: bool,
+    /// Check the Tailscale login (`tailscale serve`'s headers), with this
+    /// to look at Tailscale again when the last look is stale.
+    recheck: Option<Recheck>,
     via: Via,
+    /// The listener's [`Server::generation`].
+    listener: u64,
     /// The LAN listener is on loopback (tests, `HAL_REMOTE_LAN_LOOPBACK`):
     /// loopback peers are let in.
     loopback: bool,
@@ -475,6 +584,8 @@ pub trait Socket: Read + Write + Send + Sync + Sized + 'static {
     fn peer_ip(&self) -> Option<std::net::IpAddr>;
     fn try_clone_socket(&self) -> io::Result<Self>;
     fn set_timeout(&self, timeout: Duration) -> io::Result<()>;
+    /// How long one write may block without progress before it fails.
+    fn set_write_timeout(&self, timeout: Duration) -> io::Result<()>;
     fn hang_up(&self);
 }
 
@@ -487,6 +598,9 @@ impl Socket for TcpStream {
     }
     fn set_timeout(&self, timeout: Duration) -> io::Result<()> {
         self.set_read_timeout(Some(timeout))
+    }
+    fn set_write_timeout(&self, timeout: Duration) -> io::Result<()> {
+        self.set_write_timeout(Some(timeout))
     }
     fn hang_up(&self) {
         let _ = self.shutdown(std::net::Shutdown::Both);
@@ -503,15 +617,19 @@ impl Socket for UnixStream {
     fn set_timeout(&self, timeout: Duration) -> io::Result<()> {
         self.set_read_timeout(Some(timeout))
     }
+    fn set_write_timeout(&self, timeout: Duration) -> io::Result<()> {
+        self.set_write_timeout(Some(timeout))
+    }
     fn hang_up(&self) {
         let _ = self.shutdown(std::net::Shutdown::Both);
     }
 }
 
 /// What the writer is asked to do.
-enum Out {
-    /// A message (JSON), sealed into binary frames.
-    Message(String),
+pub enum Out {
+    /// A message (JSON), sealed into binary frames; with a reply, the
+    /// request's place among those under way, given back once it's written.
+    Message(String, Option<Permit>),
     /// One whose sender waits to hear whether it was written.
     Acked(String, mpsc::Sender<bool>),
     /// The handshake's reply, as it is (binary).
@@ -527,32 +645,63 @@ enum Out {
     HangUp,
 }
 
+impl Out {
+    /// The bytes it holds, counted against [`OUTBOX_BYTES`]: not a reply's,
+    /// which its permit counts ([`Outbox::reply`]).
+    fn bytes(&self) -> usize {
+        match self {
+            Out::Message(text, None) | Out::Acked(text, _) | Out::Refusal(text) => text.len(),
+            Out::Binary(bytes) | Out::Raw(bytes) => bytes.len(),
+            Out::Message(_, Some(_)) | Out::Close | Out::HangUp => 0,
+        }
+    }
+}
+
 /// Sends to one connection. Cheap to clone; sending never blocks, and
 /// sending to a connection that's gone does nothing. A connection that
-/// falls [`OUTBOX_LEN`] messages behind is dropped.
+/// falls [`OUTBOX_LEN`] messages or [`OUTBOX_BYTES`] behind is dropped.
 #[derive(Clone)]
 pub struct Outbox {
     tx: mpsc::SyncSender<Out>,
+    /// The bytes queued and not yet written.
+    queued: Arc<AtomicUsize>,
     hang_up: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Outbox {
+    /// An outbox for the writer at the other end of `rx`; `hang_up` shuts
+    /// the socket.
+    fn new(hang_up: impl Fn() + Send + Sync + 'static) -> (Outbox, mpsc::Receiver<Out>) {
+        let (tx, rx) = mpsc::sync_channel(OUTBOX_LEN);
+        (Outbox { tx, queued: Arc::default(), hang_up: Arc::new(hang_up) }, rx)
+    }
+
     fn push(&self, out: Out) -> bool {
+        let bytes = out.bytes();
+        let queued = self.queued.fetch_add(bytes, Ordering::SeqCst);
+        if queued > 0 && queued + bytes > OUTBOX_BYTES {
+            self.queued.fetch_sub(bytes, Ordering::SeqCst);
+            log!("[remote] a connection fell behind ({queued} bytes waiting): dropping it");
+            (self.hang_up)();
+            return false;
+        }
         match self.tx.try_send(out) {
             Ok(()) => true,
-            Err(mpsc::TrySendError::Full(_)) => {
-                log!("[remote] a connection fell behind: dropping it");
-                (self.hang_up)();
+            Err(err) => {
+                self.queued.fetch_sub(bytes, Ordering::SeqCst);
+                if matches!(err, mpsc::TrySendError::Full(_)) {
+                    log!("[remote] a connection fell behind: dropping it");
+                    (self.hang_up)();
+                }
                 false
             }
-            Err(mpsc::TrySendError::Disconnected(_)) => false,
         }
     }
 
     pub fn send(&self, message: &ServerMessage) {
         match serde_json::to_string(message) {
             Ok(text) => {
-                self.push(Out::Message(text));
+                self.push(Out::Message(text, None));
             }
             Err(err) => log!("[remote] couldn't encode a message: {err}"),
         }
@@ -575,12 +724,26 @@ impl Outbox {
         }
     }
 
-    pub fn reply(&self, id: u64, result: Result<Response, String>) {
+    /// Answer request `id`. `permit`: its place among the connection's
+    /// requests under way ([`Inbound::Request`]), given back once the reply
+    /// is written (or dropped with the connection). The reply's size counts
+    /// against it until then, not against [`OUTBOX_BYTES`]: big replies
+    /// waiting pause the reader rather than drop the phone.
+    pub fn reply(&self, id: u64, result: Result<Response, String>, permit: Option<Permit>) {
         let result = match result {
             Ok(response) => ReplyResult::Ok(response),
             Err(err) => ReplyResult::Error(err),
         };
-        self.send(&ServerMessage::Reply { id, result });
+        match (serde_json::to_string(&ServerMessage::Reply { id, result }), permit) {
+            (Ok(text), Some(permit)) => {
+                permit.charge_reply(text.len());
+                self.push(Out::Message(text, Some(permit)));
+            }
+            (Ok(text), None) => {
+                self.push(Out::Message(text, None));
+            }
+            (Err(err), _) => log!("[remote] couldn't encode a reply: {err}"),
+        }
     }
 
     /// Close the connection (after what's queued).
@@ -597,6 +760,173 @@ impl Outbox {
     /// Hang up now, dropping whatever is still queued (a forgotten phone).
     pub fn hang_up_now(&self) {
         (self.hang_up)();
+    }
+
+    /// An outbox with no connection behind it, for tests elsewhere: what's
+    /// queued, and whether it was hung up on.
+    #[cfg(test)]
+    pub fn detached() -> (Outbox, mpsc::Receiver<Out>, Arc<std::sync::atomic::AtomicBool>) {
+        let hung_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = hung_up.clone();
+        let (outbox, rx) = Outbox::new(move || flag.store(true, Ordering::SeqCst));
+        (outbox, rx, hung_up)
+    }
+}
+
+#[cfg(test)]
+impl Out {
+    /// Whether this is a message, for tests elsewhere: none may go to a
+    /// connection turned away.
+    pub fn is_message(&self) -> bool {
+        matches!(self, Out::Message(..) | Out::Acked(..))
+    }
+}
+
+/// A connection's requests under way ([`MAX_IN_FLIGHT`],
+/// [`MAX_IN_FLIGHT_BYTES`]): its reader waits for room before passing the
+/// next one on.
+#[derive(Default)]
+struct Budget {
+    used: Mutex<Used>,
+    /// Signalled when a request's place is given back, or the connection
+    /// goes.
+    freed: Condvar,
+}
+
+/// What a connection's [`Budget`] has given out.
+#[derive(Default)]
+struct Used {
+    requests: usize,
+    /// Replies' bytes: reserved ahead of them, or queued for the writer.
+    bytes: usize,
+    /// Replies waiting for room ([`Permit::reserve`]), oldest first, by
+    /// ticket: only the oldest may take it.
+    waiting: VecDeque<u64>,
+    next_ticket: u64,
+    /// The connection is going: stop waiting.
+    closed: bool,
+}
+
+impl Budget {
+    /// Wait for room for one more request, and take its place; `None` once
+    /// the connection is going. Taken before the request is read, so what
+    /// the reader holds past the limit is one message at most: its size is
+    /// charged once it's in ([`Permit::charge`]).
+    fn acquire(self: &Arc<Self>) -> Option<Permit> {
+        let mut used = self.used();
+        loop {
+            if used.closed {
+                return None;
+            }
+            if used.requests < MAX_IN_FLIGHT && used.bytes <= MAX_IN_FLIGHT_BYTES {
+                used.requests += 1;
+                drop(used);
+                let held = Held { budget: self.clone(), bytes: Mutex::new((0, 0)) };
+                return Some(Permit(Arc::new(held)));
+            }
+            used = self.wait(used);
+        }
+    }
+
+    /// Wait to be woken: a place given back, or the connection going (both
+    /// under the lock, so no wakeup is missed).
+    fn wait<'a>(&self, used: MutexGuard<'a, Used>) -> MutexGuard<'a, Used> {
+        self.freed.wait(used).unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn used(&self) -> MutexGuard<'_, Used> {
+        self.used.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn close(&self) {
+        self.used().closed = true;
+        self.freed.notify_all();
+    }
+}
+
+/// A request's place among its connection's requests under way, given back
+/// when the last copy is dropped: once its reply is written, or with the
+/// reply when the connection is gone. Cheap to clone (a copy can reserve
+/// room for the reply off the main thread, [`Permit::reserve`]).
+#[derive(Clone)]
+pub struct Permit(Arc<Held>);
+
+struct Held {
+    budget: Arc<Budget>,
+    /// The bytes charged (the request's, its reply's), and of those the ones
+    /// reserved for the reply ahead of it.
+    bytes: Mutex<(usize, usize)>,
+}
+
+impl Permit {
+    fn bytes(&self) -> MutexGuard<'_, (usize, usize)> {
+        self.0.bytes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Count `bytes` more (its reply's) against the connection's requests
+    /// under way, until this is given back. Doesn't wait.
+    fn charge(&self, bytes: usize) {
+        self.0.budget.used().bytes += bytes;
+        self.bytes().0 += bytes;
+    }
+
+    /// Its reply of `bytes` is queued: count what wasn't reserved for it
+    /// ([`Permit::reserve`]). Doesn't wait (the main thread queues it, and
+    /// has built it by now): this bounds an honest phone's backlog, not a
+    /// hostile one (see [`MAX_IN_FLIGHT_BYTES`]).
+    fn charge_reply(&self, bytes: usize) {
+        let reserved = std::mem::take(&mut self.bytes().1);
+        self.charge(bytes.saturating_sub(reserved));
+    }
+
+    /// Wait for room for a reply of about `bytes` among the connection's
+    /// requests under way (others' replies being written make it), and
+    /// count it from now on. Blocks: off the main thread. Alone it always
+    /// gets room, however big. `Err` once the connection is going.
+    ///
+    /// Never stuck: the bytes in its way are only replies reserved ahead of
+    /// it (being made, then queued) or queued, which the writer drains (or
+    /// its deadline ends the connection). Requests' own bytes aren't
+    /// counted, and replies waiting for room hold none. Waiters go oldest
+    /// first, so a big one isn't passed for good by smaller ones.
+    pub fn reserve(&self, bytes: usize) -> Result<(), String> {
+        let budget = &self.0.budget;
+        let mut used = budget.used();
+        let ticket = used.next_ticket;
+        used.next_ticket += 1;
+        used.waiting.push_back(ticket);
+        loop {
+            if used.closed {
+                used.waiting.retain(|&t| t != ticket);
+                return Err("This connection is closing.".into());
+            }
+            let mine = self.bytes().0;
+            let others = used.bytes.saturating_sub(mine);
+            let oldest = used.waiting.front() == Some(&ticket);
+            if oldest && (others == 0 || used.bytes + bytes <= MAX_IN_FLIGHT_BYTES) {
+                used.waiting.pop_front();
+                used.bytes += bytes;
+                drop(used);
+                // The next oldest may fit too.
+                budget.freed.notify_all();
+                let mut held = self.bytes();
+                held.0 += bytes;
+                held.1 += bytes;
+                return Ok(());
+            }
+            used = budget.wait(used);
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let bytes = self.bytes.get_mut().unwrap_or_else(|e| e.into_inner()).0;
+        let mut used = self.budget.used();
+        used.requests = used.requests.saturating_sub(1);
+        used.bytes = used.bytes.saturating_sub(bytes);
+        drop(used);
+        self.budget.freed.notify_all();
     }
 }
 
@@ -667,11 +997,26 @@ fn serve<S: Socket>(
     else {
         return;
     };
-    let (out_tx, out_rx) = mpsc::sync_channel(OUTBOX_LEN);
-    let outbox = Outbox { tx: out_tx, hang_up: Arc::new(move || killer.hang_up()) };
+    let budget = Arc::new(Budget::default());
+    let closing = budget.clone();
+    let (outbox, out_rx) = Outbox::new(move || {
+        killer.hang_up();
+        closing.close();
+    });
+    // A write that makes no progress for this long fails: the writer stops,
+    // hangs up and closes the budget, so a reader waiting for room ends too.
+    if write_half.set_write_timeout(WRITE_TIMEOUT).is_err() {
+        return;
+    }
     let channel = Arc::new(OnceLock::new());
     let sealer = channel.clone();
-    if spawn("remote-write", move || write_loop(write_half, out_rx, &sealer)).is_err() {
+    let queued = outbox.queued.clone();
+    let done = budget.clone();
+    let writer = move || {
+        write_loop(write_half, out_rx, &sealer, &queued);
+        done.close();
+    };
+    if spawn("remote-write", writer).is_err() {
         return;
     }
     let read = ReadHalf {
@@ -684,37 +1029,46 @@ fn serve<S: Socket>(
     let config = WebSocketConfig::default()
         .max_message_size(Some(secure::MAX_OPENING))
         .max_frame_size(Some(secure::MAX_OPENING));
+    // The Mac's login it was let in under, on the Tailscale path.
+    let mut login = None;
     let check = |request: &HttpRequest, response: HttpResponse| {
-        check_request(request, gate).map(|()| response)
+        login = check_request(request, gate, tx)?;
+        Ok(response)
     };
     let Ok(mut ws) = tungstenite::accept_hdr_with_config(read, check, Some(config)) else {
         // The refusal (if it got that far) is queued before this.
         outbox.hang_up();
         return;
     };
+    let route = Route { via: gate.via, listener: gate.listener, login };
     let Some((device, mode)) =
-        handshake(&mut ws, conn, gate.via, &outbox, &channel, &gate.shared, tx)
+        handshake(&mut ws, conn, &route, &outbox, &channel, &gate.shared, tx)
     else {
         outbox.close();
         return;
     };
     ws.get_mut().authenticated();
     drop(unauthenticated);
-    let via = gate.via;
     if tx
-        .unbounded_send(Inbound::Connected { conn, via, device, mode, out: outbox.clone() })
+        .unbounded_send(Inbound::Connected { conn, route, device, mode, out: outbox.clone() })
         .is_err()
     {
         outbox.close();
         return;
     }
-    while let Some(message) = next_message(&mut ws, &channel) {
+    loop {
+        // Room for it first: past the limit, nothing more is read (TCP
+        // slows the phone down) until replies go out.
+        let Some(permit) = budget.acquire() else { break };
+        // Its own size isn't counted: what's bounded is what replies hold
+        // (see `MAX_IN_FLIGHT_BYTES`). One message at most is in hand here.
+        let Some(message) = next_message(&mut ws, &channel) else { break };
         let Some((id, request)) = parse(&message, &outbox) else { continue };
         if matches!(request, Request::Hello { .. }) {
-            outbox.reply(id, Err("This connection said hello already.".into()));
+            outbox.reply(id, Err("This connection said hello already.".into()), Some(permit));
             continue;
         }
-        if tx.unbounded_send(Inbound::Request { conn, id, request }).is_err() {
+        if tx.unbounded_send(Inbound::Request { conn, id, request, permit }).is_err() {
             break;
         }
     }
@@ -723,8 +1077,13 @@ fn serve<S: Socket>(
 }
 
 /// The handshake: only [`WS_PATH`], and behind `tailscale serve` only the
-/// Mac's own Tailscale user's devices.
-fn check_request(request: &HttpRequest, gate: &Gate) -> Result<(), ErrorResponse> {
+/// Mac's own Tailscale user's devices. The Mac's login it lets the
+/// connection in under, when it checks one.
+fn check_request(
+    request: &HttpRequest,
+    gate: &Gate,
+    tx: &UnboundedSender<Inbound>,
+) -> Result<Option<String>, ErrorResponse> {
     let refuse = |status: StatusCode, why: &str| {
         let mut response = ErrorResponse::new(Some(why.to_owned()));
         *response.status_mut() = status;
@@ -737,9 +1096,9 @@ fn check_request(request: &HttpRequest, gate: &Gate) -> Result<(), ErrorResponse
     if request.uri().path() != WS_PATH {
         return Err(refuse(StatusCode::NOT_FOUND, "Not found."));
     }
-    if !gate.check_login {
-        return Ok(());
-    }
+    let Some(recheck) = &gate.recheck else {
+        return Ok(None);
+    };
     let login = request
         .headers()
         .get("Tailscale-User-Login")
@@ -753,9 +1112,8 @@ fn check_request(request: &HttpRequest, gate: &Gate) -> Result<(), ErrorResponse
              user, not tagged or shared ones.",
         ));
     };
-    let ours = gate.shared.login.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    match ours {
-        Some(ours) if ours.eq_ignore_ascii_case(&login) => Ok(()),
+    match current_login(&gate.shared, recheck, tx) {
+        Some(ours) if ours.eq_ignore_ascii_case(&login) => Ok(Some(ours)),
         Some(_) => Err(refuse(
             StatusCode::FORBIDDEN,
             "This device is signed in to Tailscale as another user than the Mac.",
@@ -765,6 +1123,45 @@ fn check_request(request: &HttpRequest, gate: &Gate) -> Result<(), ErrorResponse
             "The Mac doesn't know its Tailscale user yet: is Tailscale running on it?",
         )),
     }
+}
+
+/// The Mac's Tailscale login connections must come from: as last checked if
+/// that's fresh, else checked again now (`recheck`, on this connection's
+/// thread). Fails closed: a check that fails, or finds another login than
+/// the last, lets no one in and tells the main thread
+/// ([`Inbound::TailnetChanged`]), which hangs up on the Tailscale path's
+/// phones and looks again itself.
+fn current_login(
+    shared: &Shared,
+    recheck: &Recheck,
+    tx: &UnboundedSender<Inbound>,
+) -> Option<String> {
+    let login = || shared.login.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let login = login();
+        if login.fresh() {
+            return login.user.clone();
+        }
+    }
+    let _one_at_a_time = shared.rechecking.lock().unwrap_or_else(|e| e.into_inner());
+    // Another connection may have looked meanwhile.
+    {
+        let login = login();
+        if login.fresh() {
+            return login.user.clone();
+        }
+    }
+    let started = Instant::now();
+    let found = recheck();
+    let mut login = login();
+    if let Some(why) = login.record(started, found) {
+        drop(login);
+        log!("[remote] Tailscale isn't as remote access needs it: {why}");
+        // Not this one either way: the main thread looks again itself.
+        let _ = tx.unbounded_send(Inbound::TailnetChanged { why });
+        return None;
+    }
+    login.user.clone()
 }
 
 /// A header value as `tailscale serve` writes it: as it is, or as a
@@ -810,7 +1207,7 @@ fn decode_header_word(value: &str) -> String {
 fn handshake<S: Socket>(
     ws: &mut WebSocket<ReadHalf<S>>,
     conn: u64,
-    via: Via,
+    route: &Route,
     outbox: &Outbox,
     slot: &OnceLock<Mutex<Channel>>,
     shared: &Shared,
@@ -895,16 +1292,16 @@ fn handshake<S: Socket>(
             (id, protocol, mode, device_name)
         }
         Ok(ClientMessage { id, .. }) => {
-            outbox.reply(id, Err("Say hello first.".into()));
+            outbox.reply(id, Err("Say hello first.".into()), None);
             return None;
         }
         Err(_) => {
-            outbox.reply(message_id(&message), Err("Say hello first.".into()));
+            outbox.reply(message_id(&message), Err("Say hello first.".into()), None);
             return None;
         }
     };
     if protocol != PROTOCOL {
-        outbox.reply(id, Err("This app and the Mac's speak different protocols.".into()));
+        outbox.reply(id, Err("This app and the Mac's speak different protocols.".into()), None);
         return None;
     }
     // Known to both sides once the app's first frame is in.
@@ -927,12 +1324,12 @@ fn handshake<S: Socket>(
             save = shared.devices.lock().as_mut().is_some_and(|d| d.seen(device_id.as_str(), now));
             Ok((device_id.clone(), None))
         }
-        Auth::Pair => pair(conn, via, &digits, device_name, shared, tx, ws),
+        Auth::Pair => pair(conn, route, &digits, device_name, shared, tx, ws),
     };
     let (device, token) = match welcomed {
         Ok(welcomed) => welcomed,
         Err(err) => {
-            outbox.reply(id, Err(err));
+            outbox.reply(id, Err(err), None);
             return None;
         }
     };
@@ -943,7 +1340,7 @@ fn handshake<S: Socket>(
             if let Some(devices) = shared.devices.lock().as_mut() {
                 devices.revoke(&device);
             }
-            outbox.reply(id, Err(format!("The Mac couldn't save the pairing: {err}")));
+            outbox.reply(id, Err(format!("The Mac couldn't save the pairing: {err}")), None);
             return None;
         }
     }
@@ -988,7 +1385,7 @@ fn handshake<S: Socket>(
 /// Allow make the device. Its id and token.
 fn pair<S: Socket>(
     conn: u64,
-    via: Via,
+    route: &Route,
     code: &str,
     name: Option<String>,
     shared: &Shared,
@@ -998,11 +1395,16 @@ fn pair<S: Socket>(
     if code.is_empty() {
         return Err("The pairing couldn't be checked: try again.".into());
     }
-    let name: String = name.unwrap_or_default().trim().chars().take(64).collect();
-    let name = if name.is_empty() { "Phone".to_owned() } else { name };
+    // Shown in Settings' prompt: cleaned as the device list keeps it.
+    let name = devices::clean_name(&name.unwrap_or_default());
     let (answer, allowed) = mpsc::channel();
-    let asked =
-        Inbound::PairRequest { conn, via, name: name.clone(), code: code.to_owned(), answer };
+    let asked = Inbound::PairRequest {
+        conn,
+        route: route.clone(),
+        name: name.clone(),
+        code: code.to_owned(),
+        answer,
+    };
     if tx.unbounded_send(asked).is_err() {
         return Err("The Mac is closing.".into());
     }
@@ -1066,7 +1468,9 @@ fn parse(text: &[u8], outbox: &Outbox) -> Option<(u64, Request)> {
                 .ok()
                 .and_then(|value| value["id"].as_u64());
             match id {
-                Some(id) => outbox.reply(id, Err(format!("The Mac doesn't understand: {err}"))),
+                Some(id) => {
+                    outbox.reply(id, Err(format!("The Mac doesn't understand: {err}")), None);
+                }
                 None => log!("[remote] ignored a message without an id: {err}"),
             }
             None
@@ -1126,7 +1530,12 @@ fn send_sealed<S: Socket>(
     frames.into_iter().try_for_each(|f| ws.send(Message::binary(f)).map_err(drop))
 }
 
-fn write_loop<S: Socket>(stream: S, rx: mpsc::Receiver<Out>, channel: &OnceLock<Mutex<Channel>>) {
+fn write_loop<S: Socket>(
+    stream: S,
+    rx: mpsc::Receiver<Out>,
+    channel: &OnceLock<Mutex<Channel>>,
+    queued: &AtomicUsize,
+) {
     let mut ws = WebSocket::from_raw_socket(stream, Role::Server, None);
     // Pings only once the handshake is done, every `PING_EVERY` whether or
     // not messages go meanwhile: the reader drops a connection it hears
@@ -1135,8 +1544,13 @@ fn write_loop<S: Socket>(stream: S, rx: mpsc::Receiver<Out>, channel: &OnceLock<
     let mut pinged = Instant::now();
     loop {
         let wait = PING_EVERY.saturating_sub(pinged.elapsed()).max(Duration::from_millis(1));
-        let sent = match rx.recv_timeout(wait) {
-            Ok(Out::Message(json)) => send_sealed(&mut ws, channel, &json),
+        let next = rx.recv_timeout(wait);
+        if let Ok(out) = &next {
+            queued.fetch_sub(out.bytes(), Ordering::SeqCst);
+        }
+        let sent = match next {
+            // The permit (a reply's) goes once it's written.
+            Ok(Out::Message(json, _permit)) => send_sealed(&mut ws, channel, &json),
             Ok(Out::Acked(json, written)) => {
                 let sent = send_sealed(&mut ws, channel, &json);
                 let _ = written.send(sent.is_ok());

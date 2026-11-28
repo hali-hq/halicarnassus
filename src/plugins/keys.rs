@@ -270,7 +270,8 @@ pub fn captured(keys: &str, cx: &mut App) -> bool {
     // outside the input's marked update (see `drive`), with a built-in's
     // rights. A key bound that way would run whatever it's bound to as if
     // the user pressed it.
-    if !loaded || since.elapsed() > CAPTURE_TIMEOUT || crate::processes::grants::driven_by_hal() {
+    if !loaded || since.elapsed() > CAPTURE_TIMEOUT || crate::processes::grants::builtins_withheld()
+    {
         end_capture(cx);
         return false;
     }

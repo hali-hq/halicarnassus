@@ -1420,11 +1420,58 @@ pub fn call<R>(
         cx.defer(bump_epoch);
     }
     if !effects.is_empty() {
-        let id = plugin_id.to_owned();
-        let thread = CALLING_THREAD.with_borrow(Clone::clone);
-        cx.defer(move |cx| apply_effects_for(&id, effects, thread.as_deref(), cx));
+        defer_effects(plugin_id, effects, cx);
     }
     result
+}
+
+/// Apply `plugin_id`'s effects right after the call that asked for them,
+/// still on behalf of whichever plugin that call was (see `drive`): a
+/// built-in that handles another plugin's command by running one of its
+/// own mustn't pass it on with its own rights.
+fn defer_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
+    let id = plugin_id.to_owned();
+    let thread = CALLING_THREAD.with_borrow(Clone::clone);
+    let principal = super::drive::for_plugin();
+    cx.defer(move |cx| {
+        super::drive::as_plugin(principal, || {
+            apply_effects_for(&id, effects, thread.as_deref(), cx);
+        });
+    });
+}
+
+/// Who a request from `plugin` aimed at `target` (a command of its, a
+/// call to it) is carried out for ([`super::drive::for_plugin`]): `plugin`,
+/// unless it's one of the app's own acting for the user, or aims at itself
+/// (it has its own rights either way).
+fn principal(plugin: &str, target: &str, cx: &App) -> Option<String> {
+    if plugin == target {
+        return None;
+    }
+    // By where the plugin serving the id came from, loaded or not (a
+    // built-in mid hot-swap has no instance for a moment).
+    let entry = cx.try_global::<PluginRegistry>().and_then(|registry| {
+        registry.installed(plugin).or_else(|| {
+            let mut entries = registry.entries.iter().filter(|e| e.id() == Some(plugin));
+            let first = entries.next()?;
+            Some(
+                std::iter::once(first)
+                    .chain(entries)
+                    .find(|e| e.origin == Origin::User)
+                    .unwrap_or(first),
+            )
+        })
+    });
+    principal_of(plugin, entry, cx)
+}
+
+/// [`principal`] for plugin `plugin`, `entry` (`None`: the registry has no
+/// such plugin, so it can't be told to be the app's own).
+fn principal_of(plugin: &str, entry: Option<&PluginEntry>, cx: &App) -> Option<String> {
+    let trusted = entry.is_some_and(|entry| {
+        crate::processes::grants::trusted_builtin(plugin, entry.origin, &entry.key, cx)
+    });
+    (!trusted).then(|| plugin.to_owned())
 }
 
 /// The loaded plugin `name` refers to: its id, else the one id whose last
@@ -1448,6 +1495,8 @@ pub fn resolve_id(name: &str, cx: &App) -> Result<String, String> {
 /// would, with no thread and the active thread's folder as the caller. The
 /// answer goes nowhere; a failure is logged under `from`.
 fn call_from_plugin(from: &str, target: &str, method: &str, args: &[String], cx: &mut App) {
+    #[cfg(test)]
+    super::drive::probe::saw("call-plugin");
     let cwd = {
         let state = crate::app_state::get(cx).read(cx);
         state
@@ -1496,6 +1545,8 @@ pub fn call_method(
 
 /// Deliver a UI event, then re-render.
 pub fn dispatch(plugin_id: &str, view: Option<&t::ViewInfo>, event: t::UiEvent, cx: &mut App) {
+    #[cfg(test)]
+    super::drive::probe::saw("dispatch");
     if trace_epoch() {
         eprintln!("[epoch] event for {plugin_id}: {event:?}");
     }
@@ -1564,6 +1615,8 @@ pub fn intercept_view_key(key: &str, window: &gpui::Window, cx: &mut App) -> boo
 }
 
 pub fn run_command(id: &str, cx: &mut App) {
+    #[cfg(test)]
+    super::drive::probe::saw("run-command");
     if let Some((plugin, name)) = split_qualified(id) {
         dispatch(plugin, None, t::UiEvent::Command(name.to_owned()), cx);
     }
@@ -2365,9 +2418,15 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::VectorZoom(name, op) => super::vector::zoom(plugin_id, &name, op, cx),
             Effect::SetTimer(ms, token) => {
                 let id = plugin_id.to_owned();
+                // A timer set for another plugin's request fires for it too.
+                let principal = super::drive::for_plugin();
                 cx.spawn(async move |cx| {
                     cx.background_executor().timer(Duration::from_millis(ms as u64)).await;
-                    cx.update(|cx| dispatch(&id, None, t::UiEvent::Timer(token), cx));
+                    cx.update(|cx| {
+                        super::drive::as_plugin(principal, || {
+                            dispatch(&id, None, t::UiEvent::Timer(token), cx);
+                        });
+                    });
                 })
                 .detach();
             }
@@ -2388,16 +2447,32 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 super::notifications::withdraw(plugin_id, &key, cx)
             }
             Effect::DismissNotification(id) => super::notifications::dismiss(id, cx),
+            // Another plugin answering a built-in's notification (or the
+            // app's own) acts for itself, as with its commands.
             Effect::ActivateNotification(id, action) => {
-                super::notifications::activate(id, action, cx)
+                let principal = principal(plugin_id, "", cx);
+                super::drive::as_plugin(principal, || {
+                    super::notifications::activate(id, action, cx);
+                });
             }
             Effect::SetToastPanel(panel) => {
                 super::notifications::set_toast_panel(plugin_id, panel, cx)
             }
             Effect::SetLayout(layout) => config::update(cx, |c| c.layout = Some(layout)),
-            Effect::RunCommand(id) => run_command(&id, cx),
+            // Carried out for `plugin_id` when it isn't the app's own: the
+            // built-in whose command it is acts without a built-in's rights
+            // (it can't turn remote access on, say, for another plugin).
+            Effect::RunCommand(id) => {
+                let target = split_qualified(&id).map_or("", |(target, _)| target);
+                let principal = principal(plugin_id, target, cx);
+                super::drive::as_plugin(principal, || run_command(&id, cx));
+            }
             Effect::CallPlugin(target, method, args) => {
-                call_from_plugin(plugin_id, &target, &method, &args, cx)
+                let resolved = resolve_id(&target, cx).unwrap_or_else(|_| target.clone());
+                let principal = principal(plugin_id, &resolved, cx);
+                super::drive::as_plugin(principal, || {
+                    call_from_plugin(plugin_id, &target, &method, &args, cx);
+                });
             }
             Effect::ReloadPlugin(id) => manager::reload_by_id(&id, cx),
             Effect::SetTheme(overrides) => {
@@ -2543,8 +2618,16 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 // no window is borrowed.
                 cx.spawn(async move |cx| {
                     cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+                    // Never with a pairing secret on screen: checked on the
+                    // main thread, as it renders, with nothing in between.
+                    let secret = cx.update(|cx| crate::remote::pairing_secret_live(cx));
                     // Render here (main thread), encode in the background.
-                    let saved = match crate::dev::render_window(window, cx) {
+                    let rendered = if secret {
+                        Err(crate::remote::PAIRING_ON_SCREEN.to_owned())
+                    } else {
+                        crate::dev::render_window(window, cx)
+                    };
+                    let saved = match rendered {
                         Ok(image) => {
                             let target = path.clone();
                             gpui::AppContext::background_spawn(cx, async move {
@@ -2754,6 +2837,107 @@ pub(crate) mod tests {
 
     pub(crate) fn registry(entries: Vec<PluginEntry>) -> PluginRegistry {
         PluginRegistry { entries, ..Default::default() }
+    }
+
+    /// The app with no plugins loaded (so nothing answers), but what applying
+    /// effects needs.
+    fn bare_app() -> gpui::TestAppContext {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(UiConfig::default());
+            cx.set_global(registry(vec![
+                entry("palette", Origin::Builtin, "hal.palette"),
+                entry("evil", Origin::User, "user.evil"),
+            ]));
+            let state = gpui::AppContext::new(cx, |cx| {
+                app_state::AppState::new(None, Default::default(), cx)
+            });
+            cx.set_global(app_state::AppStateHandle(state));
+        });
+        app
+    }
+
+    #[test]
+    fn a_plugins_effects_reach_built_ins_on_its_behalf() {
+        use super::super::drive::{as_plugin, probe};
+        let app = bare_app();
+        let effects = || {
+            vec![
+                Effect::RunCommand("hal.remote/toggle".into()),
+                Effect::CallPlugin("hal.remote".into(), "pair".into(), Vec::new()),
+                Effect::ActivateNotification(1, Some("install".into())),
+            ]
+        };
+        let evil = Some("user.evil".to_owned());
+        let kinds = |seen: &[(&'static str, Option<String>)]| -> Vec<&'static str> {
+            let mut kinds: Vec<&str> = seen.iter().map(|(what, _)| *what).collect();
+            kinds.dedup();
+            kinds
+        };
+        app.update(|cx| {
+            probe::take();
+            // A user plugin's: carried out for it, every one.
+            apply_effects("user.evil", effects(), cx);
+            let seen = probe::take();
+            assert_eq!(
+                kinds(&seen),
+                ["run-command", "dispatch", "call-plugin", "activate-notification"]
+            );
+            assert!(seen.iter().all(|(_, whose)| *whose == evil), "{seen:?}");
+            // The palette's (the user's pick): the user's.
+            apply_effects("hal.palette", effects(), cx);
+            let seen = probe::take();
+            assert!(!seen.is_empty() && seen.iter().all(|(_, whose)| whose.is_none()), "{seen:?}");
+            // A built-in handling it passes a command on, from its effects
+            // applied after the call: still for the plugin that asked.
+            as_plugin(evil.clone(), || {
+                defer_effects(
+                    "hal.palette",
+                    vec![Effect::RunCommand("hal.remote/pair".into())],
+                    cx,
+                );
+            });
+        });
+        // (Deferred: applied as the update ends.)
+        let seen = probe::take();
+        assert_eq!(seen.first(), Some(&("run-command", evil.clone())), "{seen:?}");
+        // A timer it sets then fires for that plugin too.
+        app.update(|cx| {
+            as_plugin(evil.clone(), || {
+                apply_effects("hal.palette", vec![Effect::SetTimer(1, "t".into())], cx)
+            });
+        });
+        assert!(probe::take().is_empty());
+        app.executor().advance_clock(Duration::from_millis(10));
+        app.run_until_parked();
+        assert_eq!(probe::take(), [("dispatch", evil)]);
+    }
+
+    #[test]
+    fn a_plugins_request_is_carried_out_for_it_unless_its_the_apps_own() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(registry(vec![
+                entry("palette", Origin::Builtin, "hal.palette"),
+                entry("evil", Origin::User, "user.evil"),
+            ]));
+            let palette = entry("palette", Origin::Builtin, "hal.palette");
+            let evil = entry("evil", Origin::User, "user.evil");
+            // Taking a built-in's id, under a crate name of its own, doesn't
+            // make a plugin the app's own.
+            let impostor = entry("impostor", Origin::User, "hal.palette");
+            // Another plugin's `run-command hal.remote/toggle`: for it.
+            assert_eq!(principal_of("user.evil", Some(&evil), cx).as_deref(), Some("user.evil"));
+            assert!(principal_of("hal.palette", Some(&impostor), cx).is_some());
+            // The palette running what the user picked: the user's.
+            assert_eq!(principal_of("hal.palette", Some(&palette), cx), None);
+            // Its own commands: its own rights, nothing to take away.
+            assert_eq!(principal("user.evil", "user.evil", cx), None);
+            // One not loaded this moment (a hot-swap) is still the app's own.
+            assert_eq!(principal("hal.palette", "hal.remote", cx), None);
+            // One the registry doesn't know: not trusted.
+            assert_eq!(principal("gone", "hal.remote", cx).as_deref(), Some("gone"));
+        });
     }
 
     #[test]

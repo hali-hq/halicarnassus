@@ -37,13 +37,19 @@ struct Mobile {
     /// The code whose expiry a timer is set for (its `expires-at`) and the
     /// timer's token, so the card goes when it does.
     expiry: Option<(u64, String)>,
+    /// The id of the pairing prompt last drawn: what A and D answer, so a
+    /// key answers the prompt the user read, never one that replaced it
+    /// since (the host refuses that).
+    shown: Option<String>,
 }
 
-/// The digits of the phone asking to pair, if one is.
-fn asking(info: &RemoteInfo) -> Option<String> {
-    match &info.pairing {
-        RemotePairingState::Asking(Some(request)) => Some(request.code.clone()),
-        _ => None,
+/// The pairing prompt's buttons' actions: "pair-allow:<id>",
+/// "pair-deny:<id>". The answer and the prompt's id, from one.
+fn pair_answer(action: &str) -> Option<(bool, &str)> {
+    if let Some(id) = action.strip_prefix("pair-allow:") {
+        Some((true, id))
+    } else {
+        action.strip_prefix("pair-deny:").map(|id| (false, id))
     }
 }
 
@@ -141,11 +147,9 @@ impl Mobile {
         self.error = host::remote(action).err();
     }
 
-    /// Allow or deny the phone showing the digits on screen.
-    fn answer(&mut self, allow: bool) {
-        if let Some(code) = asking(&host::remote_status()) {
-            self.act(&RemoteAction::AnswerPairing(RemotePairingAnswer { code, allow }));
-        }
+    /// Allow or deny the prompt drawn with id `request`.
+    fn answer(&mut self, request: String, allow: bool) {
+        self.act(&RemoteAction::AnswerPairing(RemotePairingAnswer { request, allow }));
     }
 
     /// The local-network toggle, only shown (and only changed) while remote
@@ -225,6 +229,8 @@ impl Mobile {
             RemotePairingState::Asking(request) => request.as_ref(),
             _ => None,
         };
+        // What A and D answer: this prompt, the one drawn now.
+        self.shown = request.map(|request| request.id.clone());
         let request = request.map(|request| {
             div()
                 .flex_col()
@@ -244,8 +250,14 @@ impl Mobile {
                     div()
                         .flex_row()
                         .gap(8.)
-                        .child(primary_button("Allow").on_click("pair-allow").tooltip("A"))
-                        .child(button("Deny").on_click("pair-deny").tooltip("D")),
+                        .child(
+                            primary_button("Allow")
+                                .on_click(action("pair-allow", &request.id))
+                                .tooltip("A"),
+                        )
+                        .child(
+                            button("Deny").on_click(action("pair-deny", &request.id)).tooltip("D"),
+                        ),
                 )
         });
         let offered = match &info.pairing {
@@ -367,6 +379,13 @@ impl Plugin for Mobile {
     }
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+        // The pairing prompt's Allow and Deny, with the id it was drawn with.
+        if let UiEvent::Action(a) = &event
+            && let Some((allow, request)) = pair_answer(a)
+        {
+            self.answer(request.to_owned(), allow);
+            return;
+        }
         match event {
             UiEvent::Command(c) if c == "toggle" => {
                 self.toggle();
@@ -391,9 +410,6 @@ impl Plugin for Mobile {
             // The host copies it, and clears it with the code.
             UiEvent::Action(a) if a == "copy-link" => self.act(&RemoteAction::CopyPairingLink),
             UiEvent::Action(a) if a == "setup" => self.act(&RemoteAction::SetupServe),
-            UiEvent::Action(a) if a == "pair-allow" || a == "pair-deny" => {
-                self.answer(a == "pair-allow");
-            }
             UiEvent::Action(a) if a.starts_with("revoke:") => {
                 self.act(&RemoteAction::Revoke(a.trim_start_matches("revoke:").to_owned()));
             }
@@ -402,7 +418,11 @@ impl Plugin for Mobile {
             UiEvent::InputKey((input, key)) if input.id.is_empty() => {
                 let count = host::remote_status().devices.len();
                 match key.as_str() {
-                    "a" | "d" => self.answer(key == "a"),
+                    "a" | "d" => {
+                        if let Some(request) = self.shown.clone() {
+                            self.answer(request, key == "a");
+                        }
+                    }
                     "space" => self.toggle(),
                     "l" => self.toggle_lan(),
                     // As the button: not behind a card already up.
@@ -507,6 +527,14 @@ mod tests {
         // The background, then a rect per run: 2 + 0 + 1 + 2.
         assert_eq!(scene.shapes.len(), 6);
         assert_eq!(scene.width, 12.);
+    }
+
+    #[test]
+    fn the_prompts_buttons_carry_its_id() {
+        assert_eq!(pair_answer(&action("pair-allow", "ab12")), Some((true, "ab12")));
+        assert_eq!(pair_answer(&action("pair-deny", "ab12")), Some((false, "ab12")));
+        assert_eq!(pair_answer("pair-allow"), None);
+        assert_eq!(pair_answer("revoke:ab12"), None);
     }
 
     #[test]

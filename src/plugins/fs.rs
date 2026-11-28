@@ -223,6 +223,11 @@ pub fn remove_file(host: &mut HostState, path: &str) -> Result<(), String> {
 
 pub fn screenshot(host: &mut HostState, path: &str, max_width: u32) -> Result<(), String> {
     gate_write(host)?;
+    // Checked again when it's taken (see `registry`): one may go on offer
+    // in between.
+    if crate::remote::pairing_secret_live(host.app()) {
+        return Err(crate::remote::PAIRING_ON_SCREEN.into());
+    }
     let path = absolute(path)?;
     host.effects.push(Effect::Screenshot(path, max_width));
     Ok(())

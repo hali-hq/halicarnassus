@@ -1536,13 +1536,14 @@ impl Host for HostState {
     }
 
     fn refuse_hal_input(&mut self, doing: String) -> bool {
-        if !crate::processes::grants::driven_by_hal() {
+        if !crate::processes::grants::builtins_withheld() {
             return false;
         }
         let id = &self.plugin_id;
+        let who = super::drive::who_asks();
         super::drive::refused(
             id,
-            format!("Input from `hal` can't make {id} {doing}: only the user can, in the window."),
+            format!("{who} can't make {id} {doing}: only the user can, in the window."),
         );
         true
     }
@@ -1942,8 +1943,8 @@ impl Host for HostState {
                     qr: offer.qr,
                     expires_at: offer.expires_at,
                 }),
-                PairingInfo::Asking { name, code } => {
-                    h::RemotePairingState::Asking(Some(h::RemotePairRequest { name, code }))
+                PairingInfo::Asking { id, name, code } => {
+                    h::RemotePairingState::Asking(Some(h::RemotePairRequest { id, name, code }))
                 }
                 PairingInfo::AskingHidden => h::RemotePairingState::Asking(None),
                 PairingInfo::Used => h::RemotePairingState::Used,
@@ -1987,9 +1988,9 @@ impl Host for HostState {
                 remote::cancel_pairing();
                 Action::CodeChanged { offered: false }
             }
-            A::AnswerPairing(h::RemotePairingAnswer { code, allow }) => {
-                remote::can_answer_pairing(self.app(), &code)?;
-                Action::AnswerPairing { code, allow }
+            A::AnswerPairing(h::RemotePairingAnswer { request, allow }) => {
+                remote::can_answer_pairing(self.app(), &request)?;
+                Action::AnswerPairing { request, allow }
             }
             A::CopyPairingLink => Action::CopyLink,
             // Refused at once; its connections go with the effect.
@@ -2134,9 +2135,11 @@ impl HostState {
 
     /// A built-in (or the user's copy of one), acting for the user: it sends
     /// as them and may make the calls only built-ins may. Not while `hal`
-    /// input is handled, which isn't the user's doing (see `drive`).
+    /// input is handled, nor while it carries out what another plugin asked
+    /// (a command that plugin ran, a call it made), which aren't the user's
+    /// doing (see `drive`).
     fn is_trusted_builtin(&self) -> bool {
-        !crate::processes::grants::driven_by_hal() && self.is_builtin()
+        !crate::processes::grants::builtins_withheld() && self.is_builtin()
     }
 
     /// A built-in (or the user's copy of one), by where this instance came
@@ -2647,6 +2650,52 @@ fn convert_item(kind: &ItemKind, cwd: &Path) -> t::Item {
 mod tests {
     use super::*;
     use PermissionMode::*;
+
+    /// Another plugin's `run-command hal.remote/toggle` reaches Settings →
+    /// Mobile's handler, which asks the host to turn remote access on: a
+    /// built-in's call, but not the user's doing.
+    #[test]
+    fn a_builtin_doing_another_plugins_bidding_cant_change_remote_access() {
+        use super::super::{config::UiConfig, drive, registry::Origin};
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(UiConfig::default());
+            let remote = registry::tests::entry("remote", Origin::Builtin, "hal.remote");
+            cx.set_global(registry::tests::registry(vec![remote]));
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = "hal.remote".into();
+            host.source = Some((Origin::Builtin, "remote".into()));
+            let actions = || {
+                [
+                    h::RemoteAction::Enable(true),
+                    h::RemoteAction::EnableLan(true),
+                    h::RemoteAction::Pair,
+                    h::RemoteAction::Revoke("d1".into()),
+                    h::RemoteAction::AnswerPairing(h::RemotePairingAnswer {
+                        request: "r1".into(),
+                        allow: true,
+                    }),
+                ]
+            };
+            // On the user's own input: allowed (the effect waits).
+            assert!(Host::remote(&mut host, h::RemoteAction::Enable(true)).is_ok());
+            assert_eq!(host.effects.len(), 1);
+            host.effects.clear();
+            // For another plugin: refused, saying whose request it was, and
+            // nothing left to apply.
+            for action in actions() {
+                let refused =
+                    drive::as_plugin(Some("user.evil".into()), || Host::remote(&mut host, action));
+                assert!(refused.unwrap_err().contains("user.evil"));
+            }
+            assert!(host.effects.is_empty());
+            // Nor does it send as the user then.
+            drive::as_plugin(Some("user.evil".into()), || assert!(host.sender().is_some()));
+            // Only while that request is carried out.
+            assert!(host.is_trusted_builtin());
+            assert!(host.sender().is_none());
+        });
+    }
 
     #[test]
     fn asking_more_never_loosens() {

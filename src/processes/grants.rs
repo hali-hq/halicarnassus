@@ -86,6 +86,15 @@ pub fn driven_by_hal() -> bool {
     crate::plugins::drive::synthetic() && !grant_all()
 }
 
+/// Whether built-ins act now without the rights they have for the user:
+/// while `hal` input is handled ([`driven_by_hal`]), or while what a plugin
+/// that isn't one of the app's own asked for is carried out
+/// ([`crate::plugins::drive::for_plugin`]: a command it ran, a plugin it
+/// called). `HAL_GRANT_ALL` lifts only the first.
+pub fn builtins_withheld() -> bool {
+    driven_by_hal() || crate::plugins::drive::for_plugin().is_some()
+}
+
 /// Who a grant belongs to: where the plugin was loaded from.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Grantee {
@@ -223,7 +232,7 @@ fn standing(host: &HostState, capability: &str) -> Standing {
     if !builtin_right {
         return granted(host, capability);
     }
-    if !builtin_right_withheld(capability, driven_by_hal()) {
+    if !builtin_right_withheld(capability, builtins_withheld()) {
         return Standing::Allowed;
     }
     // Only what the user allowed themselves still holds. It doesn't ask:
@@ -235,9 +244,11 @@ fn standing(host: &HostState, capability: &str) -> Standing {
 }
 
 /// Whether a built-in's own right to `capability` ([`builtins_have`]) is
-/// withheld: while `hal` drives it ([`driven_by_hal`]), a built-in acts
-/// with no more rights than any plugin, so a thread can't put another in
-/// full access or send messages as the user by driving the composer.
+/// withheld: while `hal` drives it, or it carries out another plugin's
+/// request ([`builtins_withheld`]), a built-in acts with no more rights
+/// than any plugin, so a thread can't put another in full access or send
+/// messages as the user by driving the composer, nor a plugin by running
+/// the composer's commands.
 /// Opening web pages stays: that's what `hal` drives the browser for, and
 /// it gives a thread nothing it can't do itself. So does reaching local
 /// servers (a thread can `curl` them), which a local-model provider driven

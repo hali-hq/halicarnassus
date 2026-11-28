@@ -3,10 +3,17 @@
 //!
 //! A code goes on offer ([`Pairing::new_code`]; the code itself lives in
 //! the device store). A phone that uses it ([`Pairing::code_used`]) asks to
-//! pair with six digits ([`Pairing::request`]); the user answers with the
-//! digits they saw ([`Pairing::answer`]), and the connection says how it
-//! ended ([`Pairing::done`]). Every way it ends without a new phone leaves
-//! the code used, so Settings says a new one is needed.
+//! pair with six digits ([`Pairing::request`]); the user answers the prompt
+//! they saw, by the id it was shown with ([`Pairing::answer`]), and the
+//! connection says how it ended ([`Pairing::done`]). Every way it ends
+//! without a new phone leaves the code used, so Settings says a new one is
+//! needed.
+//!
+//! Each prompt gets an id of its own, random and never reused, which
+//! Settings draws its Allow button (and its key) with. An answer carrying
+//! any other id is refused and changes nothing: a prompt that replaced the
+//! one the user read, between the drawing and the click, stays waiting.
+//! The digits alone wouldn't do: two phones can show the same six.
 
 use std::sync::mpsc;
 
@@ -18,8 +25,10 @@ pub enum Phase {
     None,
     /// A code is on offer (and not expired).
     Offered,
-    /// A phone asks to pair, showing these six digits.
+    /// A phone asks to pair, showing these six digits. `id`: what an
+    /// answer to this prompt must name.
     Asking {
+        id: String,
         name: String,
         code: String,
     },
@@ -31,6 +40,8 @@ pub enum Phase {
 pub const LEFT: &str = "The phone left before pairing finished. Pair it again.";
 
 struct Prompt {
+    /// The prompt's id: random, so one answer can't be aimed at the next.
+    id: String,
     conn: u64,
     /// The path the phone came by.
     via: Via,
@@ -51,7 +62,9 @@ pub struct Pairing {
 impl Pairing {
     pub fn phase(&self, offered: bool) -> Phase {
         match &self.prompt {
-            Some(p) => Phase::Asking { name: p.name.clone(), code: p.code.clone() },
+            Some(p) => {
+                Phase::Asking { id: p.id.clone(), name: p.name.clone(), code: p.code.clone() }
+            }
             None if offered => Phase::Offered,
             None if self.used => Phase::Used,
             None => Phase::None,
@@ -94,6 +107,7 @@ impl Pairing {
     }
 
     /// A phone asks to pair. One that was asking before is turned away.
+    /// The new prompt's id.
     pub fn request(
         &mut self,
         conn: u64,
@@ -101,10 +115,13 @@ impl Pairing {
         name: String,
         code: String,
         answer: mpsc::Sender<bool>,
-    ) {
-        if let Some(old) = self.prompt.replace(Prompt { conn, via, name, code, answer }) {
+    ) -> String {
+        let id = super::devices::random_hex(16);
+        let prompt = Prompt { id: id.clone(), conn, via, name, code, answer };
+        if let Some(old) = self.prompt.replace(prompt) {
             let _ = old.answer.send(false);
         }
+        id
     }
 
     /// The path `via` stopped: a phone asking by it is turned away, and the
@@ -116,18 +133,20 @@ impl Pairing {
         }
     }
 
-    /// Whether the user can answer the phone showing `code` now.
-    pub fn can_answer(&self, code: &str) -> Result<(), String> {
+    /// Whether the user can answer prompt `id` (the one they were shown)
+    /// now: only while it's the one asking.
+    pub fn can_answer(&self, id: &str) -> Result<(), String> {
         match &self.prompt {
-            Some(p) if p.code == code => Ok(()),
+            Some(p) if !id.is_empty() && p.id == id => Ok(()),
             Some(_) => Err("Another phone is asking now: check its digits.".into()),
             None => Err("That phone stopped waiting: pair it again.".into()),
         }
     }
 
-    /// The user's answer to the phone showing `code`.
-    pub fn answer(&mut self, code: &str, allow: bool) -> Result<(), String> {
-        self.can_answer(code)?;
+    /// The user's answer to prompt `id`. Refused, changing nothing, unless
+    /// that prompt is still the one asking.
+    pub fn answer(&mut self, id: &str, allow: bool) -> Result<(), String> {
+        self.can_answer(id)?;
         let Some(prompt) = self.prompt.take() else { return Ok(()) };
         // The connection may be gone already: `done` says so.
         let _ = prompt.answer.send(allow);
@@ -167,11 +186,12 @@ impl Pairing {
 mod tests {
     use super::*;
 
-    fn ask(p: &mut Pairing, conn: u64, code: &str) -> mpsc::Receiver<bool> {
+    /// A phone asks: (its answer, the prompt's id).
+    fn ask(p: &mut Pairing, conn: u64, code: &str) -> (mpsc::Receiver<bool>, String) {
         let (tx, rx) = mpsc::channel();
         p.code_used();
-        p.request(conn, Via::Tailnet, format!("Phone {conn}"), code.into(), tx);
-        rx
+        let id = p.request(conn, Via::Tailnet, format!("Phone {conn}"), code.into(), tx);
+        (rx, id)
     }
 
     #[test]
@@ -180,13 +200,13 @@ mod tests {
         assert_eq!(p.phase(false), Phase::None);
         p.new_code().unwrap();
         assert_eq!(p.phase(true), Phase::Offered);
-        let rx = ask(&mut p, 1, "111 111");
+        let (rx, id) = ask(&mut p, 1, "111 111");
         // The code is used up the moment it's answered: no longer offered.
         assert_eq!(
             p.phase(false),
-            Phase::Asking { name: "Phone 1".into(), code: "111 111".into() }
+            Phase::Asking { id: id.clone(), name: "Phone 1".into(), code: "111 111".into() }
         );
-        p.answer("111 111", true).unwrap();
+        p.answer(&id, true).unwrap();
         assert!(rx.recv().unwrap());
         assert_eq!(p.done(1, true), None);
         assert_eq!(p.phase(false), Phase::None);
@@ -196,54 +216,64 @@ mod tests {
     fn denied_or_gone_before_an_answer_leaves_the_code_used() {
         let mut p = Pairing::default();
         p.new_code().unwrap();
-        let rx = ask(&mut p, 1, "111 111");
-        p.answer("111 111", false).unwrap();
+        let (rx, id) = ask(&mut p, 1, "111 111");
+        p.answer(&id, false).unwrap();
         assert!(!rx.recv().unwrap());
         assert_eq!(p.done(1, false), None);
         assert_eq!(p.phase(false), Phase::Used);
 
         p.new_code().unwrap();
-        let _rx = ask(&mut p, 2, "222 222");
+        let (_rx, id) = ask(&mut p, 2, "222 222");
         // The phone left, or two minutes passed.
         assert_eq!(p.done(2, false), None);
         assert_eq!(p.phase(false), Phase::Used);
-        assert!(p.can_answer("222 222").unwrap_err().contains("stopped waiting"));
+        assert!(p.can_answer(&id).unwrap_err().contains("stopped waiting"));
     }
 
     #[test]
     fn allowed_but_gone_first_says_so() {
         let mut p = Pairing::default();
         p.new_code().unwrap();
-        let _rx = ask(&mut p, 1, "111 111");
-        p.answer("111 111", true).unwrap();
+        let (_rx, id) = ask(&mut p, 1, "111 111");
+        p.answer(&id, true).unwrap();
         assert_eq!(p.done(1, false), Some(LEFT));
         assert_eq!(p.phase(false), Phase::Used);
         // Allowed, then the Welcome couldn't go out.
         p.new_code().unwrap();
-        let _rx = ask(&mut p, 2, "222 222");
-        p.answer("222 222", true).unwrap();
+        let (_rx, id) = ask(&mut p, 2, "222 222");
+        p.answer(&id, true).unwrap();
         assert_eq!(p.done(2, true), None);
         p.failed();
         assert_eq!(p.phase(false), Phase::Used);
     }
 
     #[test]
-    fn an_answer_is_for_the_digits_shown() {
+    fn an_answer_is_for_the_prompt_shown() {
         let mut p = Pairing::default();
         p.new_code().unwrap();
-        let first = ask(&mut p, 1, "111 111");
+        let (first, first_id) = ask(&mut p, 1, "111 111");
         // No second code while one asks.
         assert!(p.new_code().is_err());
-        assert!(p.answer("999 999", true).is_err());
-        // Another phone replaced the prompt: the first is turned away, and
-        // an answer meant for it doesn't admit the second.
-        let _second = ask(&mut p, 2, "222 222");
+        // Not the digits, nor an empty or made-up id.
+        assert!(p.answer("111 111", true).is_err());
+        assert!(p.answer("", true).is_err());
+        // Another phone replaced the prompt between Settings drawing the
+        // first and the click: the first is turned away, and the Allow drawn
+        // for it doesn't admit the second, even showing the same digits.
+        let (second, second_id) = ask(&mut p, 2, "111 111");
+        assert_ne!(first_id, second_id);
         assert!(!first.recv().unwrap());
-        assert!(p.answer("111 111", true).unwrap_err().contains("Another phone"));
-        assert!(matches!(p.phase(false), Phase::Asking { code, .. } if code == "222 222"));
+        assert!(p.answer(&first_id, true).unwrap_err().contains("Another phone"));
+        // Nothing was answered: the second still waits, for its own Allow.
+        assert!(second.try_recv().is_err());
+        assert!(matches!(p.phase(false), Phase::Asking { id, .. } if id == second_id));
         // The first's connection ending changes nothing for the second.
         assert_eq!(p.done(1, false), None);
         assert!(matches!(p.phase(false), Phase::Asking { .. }));
+        p.answer(&second_id, true).unwrap();
+        assert!(second.recv().unwrap());
+        // Answered once: the same id can't answer again.
+        assert!(p.answer(&second_id, true).is_err());
     }
 
     #[test]
@@ -270,7 +300,7 @@ mod tests {
         // Expired: no longer offered, never used.
         p.new_code().unwrap();
         assert_eq!(p.phase(false), Phase::None);
-        let rx = ask(&mut p, 1, "111 111");
+        let (rx, _) = ask(&mut p, 1, "111 111");
         p.off();
         assert!(!rx.recv().unwrap());
         assert_eq!(p.phase(false), Phase::None);

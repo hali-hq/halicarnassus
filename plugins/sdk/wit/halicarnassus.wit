@@ -2592,7 +2592,11 @@ interface host {
     dismiss-notification: func(id: u64);
     /// The user clicked notification `id` (`action`: none), or one of its
     /// actions. It's removed; a click on it opens its `open` reference; and
-    /// its source hears `ui-event::notification-activated`.
+    /// its source hears `ui-event::notification-activated`. Unless you're
+    /// one of the app's own plugins, its source handles that for you, not
+    /// for the user: a built-in then has no more rights than any plugin, and
+    /// the app's own update notification won't install or restart (nothing
+    /// tells a real click from a call). The notification is still removed.
     activate-notification: func(id: u64, action: option<string>);
     /// Draw the toasts: your panel `panel` (unqualified) is mounted in the
     /// window's bottom-right corner, over the app, in a column 380 px wide
@@ -2602,7 +2606,9 @@ interface host {
     /// the app. It reads `notifications` and draws what it likes. It never
     /// takes the keyboard, and isn't offered to panes. One plugin at
     /// a time: the latest call wins; `none` stops yours. Set it in `init`:
-    /// it's forgotten when your plugin reloads.
+    /// it's forgotten when your plugin reloads. Clicks on it act as your
+    /// `activate-notification` does: the update notification's buttons do
+    /// nothing from a toast panel that isn't the app's own.
     set-toast-panel: func(panel: option<string>);
 
     // ---- What's shown --------------------------------------------------------
@@ -3241,7 +3247,10 @@ interface host {
     /// Save the app window as a PNG at `path`, scaled to at most `max-width`
     /// pixels wide (0: full size). Needs "write-files". The file is written
     /// just after this call returns, once the window has drawn; `watch` it
-    /// to know when.
+    /// to know when. Refused while Settings → Mobile may show a pairing
+    /// code or the digits to compare (as `remote-status` hides them): an
+    /// error here, or no file and a line in your log if one appears before
+    /// it's taken.
     screenshot: func(path: string, max-width: u32) -> result<_, string>;
 
     // ---- Starting work (needs "threads") ----------------------------------------
@@ -3832,7 +3841,12 @@ interface host {
 
     /// A phone asking to pair.
     record remote-pair-request {
-        /// The name it gave ("Pixel 9").
+        /// This prompt's id, random and never reused: answer with it
+        /// (`remote-pairing-answer.request`), taken from the same
+        /// `remote-info` you drew the name and digits from, so the answer
+        /// is refused if another phone's prompt replaced this one since.
+        id: string,
+        /// The name it gave ("Pixel 9"), cleaned to one printable line.
         name: string,
         /// Six digits ("123 456") the phone shows too: they match only if
         /// it's really that phone on the other end.
@@ -3855,9 +3869,10 @@ interface host {
 
     /// An answer to the phone asking to pair.
     record remote-pairing-answer {
-        /// The digits the user was shown (`remote-pair-request.code`): the
-        /// answer is refused unless that phone is the one still asking.
-        code: string,
+        /// The id of the prompt the user was shown (`remote-pair-request.id`):
+        /// the answer is refused, and nothing is answered, unless that
+        /// prompt is the one still asking.
+        request: string,
         allow: bool,
     }
 

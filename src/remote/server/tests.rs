@@ -23,6 +23,9 @@ struct Fixture {
     server: Option<Server>,
     inbound: UnboundedReceiver<Inbound>,
     tx: futures::channel::mpsc::UnboundedSender<Inbound>,
+    /// What a connection's own look at Tailscale finds ([`Recheck`]), and
+    /// how many times one looked.
+    tailscale: Arc<Mutex<(Result<String, String>, usize)>>,
 }
 
 impl Fixture {
@@ -33,7 +36,11 @@ impl Fixture {
         let socket = dir.join("sock").join("r.sock");
         let shared = Arc::new(Shared {
             devices: devices::Store::new(dir.join("devices.json")),
-            login: Mutex::new(Some("me@example.com".into())),
+            login: Mutex::new(Login {
+                user: Some("me@example.com".into()),
+                checked: Some(Instant::now()),
+            }),
+            rechecking: Mutex::new(()),
             offer: Mutex::new(None),
             paths: Mutex::new(Paths { mac_id: "0123456789abcdef".into(), ..Paths::default() }),
             plugins: Mutex::default(),
@@ -42,15 +49,18 @@ impl Fixture {
             unauthenticated_lan: Arc::default(),
         });
         let (tx, inbound) = unbounded();
+        let tailscale = Arc::new(Mutex::new((Ok("me@example.com".to_owned()), 0)));
+        let recheck = check_login.then(|| recheck(&tailscale));
         let server =
-            Server::start(Listen::Unix(socket.clone()), check_login, shared.clone(), tx.clone())
+            Server::start(Listen::Unix(socket.clone()), recheck, shared.clone(), tx.clone())
                 .unwrap();
-        Fixture { dir, socket, shared, server: Some(server), inbound, tx }
+        Fixture { dir, socket, shared, server: Some(server), inbound, tx, tailscale }
     }
 
     fn ws(&self, path: &str, headers: &[(&str, &str)]) -> tungstenite::Result<Socket> {
-        let stream = UnixStream::connect(&self.socket).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let stream = UnixStream::connect(&self.socket).map_err(tungstenite::Error::Io)?;
+        // Fails (EINVAL) if the server hung up already: a refusal too.
+        stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(tungstenite::Error::Io)?;
         upgrade(Stream::Unix(stream), path, headers)
     }
 
@@ -58,15 +68,17 @@ impl Fixture {
     /// (it, its address). Asked for the login check, which it never does.
     fn lan(&self) -> (Server, SocketAddr) {
         let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let recheck = Some(recheck(&self.tailscale));
         (
-            Server::start(Listen::Lan(addr), true, self.shared.clone(), self.tx.clone()).unwrap(),
+            Server::start(Listen::Lan(addr), recheck, self.shared.clone(), self.tx.clone())
+                .unwrap(),
             addr,
         )
     }
 
     fn ws_lan(&self, addr: SocketAddr, headers: &[(&str, &str)]) -> tungstenite::Result<Socket> {
         let stream = TcpStream::connect(addr).map_err(tungstenite::Error::Io)?;
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(tungstenite::Error::Io)?;
         upgrade(Stream::Tcp(stream), WS_PATH, headers)
     }
 
@@ -117,6 +129,16 @@ impl Fixture {
             }
         }
     }
+}
+
+/// A look at Tailscale that finds what `found` says, counting the looks.
+fn recheck(found: &Arc<Mutex<(Result<String, String>, usize)>>) -> Recheck {
+    let found = found.clone();
+    Arc::new(move || {
+        let mut found = found.lock().unwrap();
+        found.1 += 1;
+        found.0.clone()
+    })
 }
 
 impl Drop for Fixture {
@@ -404,12 +426,12 @@ fn passes_requests_on_and_answers_what_it_cant_read() {
     let (conn, _, _, out) = fixture.connected();
     client.send(5, Request::Stop { thread: "t1".into() });
     match fixture.inbound() {
-        Inbound::Request { conn: from, id: 5, request: Request::Stop { thread } } => {
+        Inbound::Request { conn: from, id: 5, request: Request::Stop { thread }, permit } => {
             assert_eq!((from, thread.as_str()), (conn, "t1"));
+            out.reply(5, Ok(Response::Done), Some(permit));
         }
         _ => panic!("expected the request"),
     }
-    out.reply(5, Ok(Response::Done));
     assert_eq!(client.reply(5).unwrap(), Response::Done);
     // One from a newer app reaches the main thread as unknown, to answer.
     client.send_raw(r#"{"id": 9, "request": "teleport"}"#);
@@ -441,7 +463,7 @@ fn only_the_api_path_no_web_pages_and_the_macs_own_tailscale_user() {
     let them = ("Tailscale-User-Login", "them@example.com");
     assert_eq!(status(fixture.ws(WS_PATH, &[them]).unwrap_err()), 403);
     assert!(fixture.ws(WS_PATH, &[("Tailscale-User-Login", "Me@Example.com")]).is_ok());
-    *fixture.shared.login.lock().unwrap() = None;
+    fixture.shared.login.lock().unwrap().user = None;
     assert_eq!(status(fixture.ws(WS_PATH, &[me]).unwrap_err()), 503);
 }
 
@@ -491,7 +513,7 @@ fn the_socket_is_in_a_private_folder_and_goes_with_the_server() {
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let (tx, _rx) = unbounded();
     let server =
-        Server::start(Listen::Unix(fixture.socket.clone()), false, fixture.shared.clone(), tx)
+        Server::start(Listen::Unix(fixture.socket.clone()), None, fixture.shared.clone(), tx)
             .unwrap();
     assert_eq!(mode(&dir) & 0o777, 0o700);
     server.stop();
@@ -684,7 +706,7 @@ fn a_stopped_local_network_listener_lets_go_of_its_port() {
     // there": a test running alongside may take the port meanwhile.)
     lan.stop();
     let (tx, _rx) = unbounded();
-    let again = Server::start(Listen::Lan(addr), false, fixture.shared.clone(), tx)
+    let again = Server::start(Listen::Lan(addr), None, fixture.shared.clone(), tx)
         .expect("the port is free right after stop");
     assert!(fixture.ws_lan(addr, &[]).is_ok());
     again.stop();
@@ -710,4 +732,368 @@ fn stopping_returns_even_with_the_wake_pipe_held_open_elsewhere() {
     // SAFETY: the copy made above, closed once.
     unsafe { libc::close(copy) };
     assert!(stopped, "stop hung on a wake pipe held open elsewhere");
+}
+
+#[test]
+fn a_stale_tailscale_check_is_redone_before_letting_anyone_in() {
+    let mut fixture = Fixture::new("recheck", true);
+    let me = ("Tailscale-User-Login", "me@example.com");
+    let status = |err: tungstenite::Error| match err {
+        tungstenite::Error::Http(response) => response.status().as_u16(),
+        other => panic!("expected an HTTP refusal, got {other}"),
+    };
+    // Fresh: no look needed.
+    assert!(fixture.ws(WS_PATH, &[me]).is_ok());
+    assert_eq!(fixture.tailscale.lock().unwrap().1, 0);
+    // Stale, and still in order: looked at once, then fresh again.
+    fixture.shared.login.lock().unwrap().checked = None;
+    assert!(fixture.ws(WS_PATH, &[me]).is_ok());
+    assert!(fixture.ws(WS_PATH, &[me]).is_ok());
+    assert_eq!(fixture.tailscale.lock().unwrap().1, 1);
+    // Stale, and Funnel went on (or the entry went, or Tailscale stopped):
+    // refused, no one gets in until a look finds it in order, and the main
+    // thread hears, to hang up on the Tailscale path's phones.
+    fixture.tailscale.lock().unwrap().0 = Err("Funnel makes it public".into());
+    fixture.shared.login.lock().unwrap().checked = None;
+    assert_eq!(status(fixture.ws(WS_PATH, &[me]).unwrap_err()), 503);
+    assert!(matches!(fixture.inbound(), Inbound::TailnetChanged { why } if why.contains("Funnel")));
+    assert_eq!(fixture.shared.login.lock().unwrap().user, None);
+    assert_eq!(status(fixture.ws(WS_PATH, &[me]).unwrap_err()), 503);
+    // A failure holds only a few seconds: after that, a new connection
+    // looks again (Tailscale may just have been starting).
+    let looks = fixture.tailscale.lock().unwrap().1;
+    fixture.tailscale.lock().unwrap().0 = Ok("me@example.com".into());
+    fixture.shared.login.lock().unwrap().checked =
+        Instant::now().checked_sub(FAILURE_FRESH + Duration::from_millis(100));
+    assert!(fixture.ws(WS_PATH, &[me]).is_ok());
+    assert_eq!(fixture.tailscale.lock().unwrap().1, looks + 1);
+    // Signed in as someone else now: the connection that found out is
+    // refused, and the main thread hears (to hang up on the phones of the
+    // last login); the new login is the Mac's from then on.
+    *fixture.shared.login.lock().unwrap() =
+        Login { user: Some("me@example.com".into()), checked: None };
+    fixture.tailscale.lock().unwrap().0 = Ok("them@example.com".into());
+    let them = ("Tailscale-User-Login", "them@example.com");
+    assert_eq!(status(fixture.ws(WS_PATH, &[them]).unwrap_err()), 503);
+    assert!(
+        matches!(fixture.inbound(), Inbound::TailnetChanged { why } if why.contains("another user"))
+    );
+}
+
+#[test]
+fn a_connection_says_which_listener_and_login_let_it_in() {
+    let mut fixture = Fixture::new("route", true);
+    let generation = fixture.server.as_ref().unwrap().generation();
+    let code = fixture.code();
+    let ws = fixture.ws(WS_PATH, &[("Tailscale-User-Login", "Me@Example.com")]).unwrap();
+    let mut client = opened(open(ws, Auth::Pair, &code));
+    client.hello(Some("Pixel"));
+    let route = loop {
+        if let Inbound::PairRequest { route, answer, .. } = fixture.inbound() {
+            answer.send(true).unwrap();
+            break route;
+        }
+    };
+    // The Mac's login as the main thread compares it, not the header's case.
+    let expected =
+        Route { via: Via::Tailnet, listener: generation, login: Some("me@example.com".into()) };
+    assert_eq!(route, expected);
+    assert!(client.reply(1).is_ok());
+    let connected = loop {
+        if let Inbound::Connected { route, .. } = fixture.inbound() {
+            break route;
+        }
+    };
+    assert_eq!(connected, expected);
+    // Each listener is a new one, on either path.
+    let (lan, _) = fixture.lan();
+    assert_ne!(lan.generation(), generation);
+    lan.stop();
+}
+
+#[test]
+fn a_phone_cant_have_more_than_so_many_requests_under_way() {
+    let mut fixture = Fixture::new("in-flight", false);
+    let (mut client, _, _) = pair(&mut fixture, "Phone");
+    let (_, _, _, out) = fixture.connected();
+    let extra = 5;
+    for id in 0..(MAX_IN_FLIGHT + extra) as u64 {
+        client.send(id, Request::Stop { thread: "t".into() });
+    }
+    // Only so many reach the main thread while none is answered: the rest
+    // wait unread (TCP slows the phone down), none dropped.
+    let mut waiting = Vec::new();
+    for _ in 0..MAX_IN_FLIGHT {
+        let Inbound::Request { id, permit, .. } = fixture.inbound() else { panic!("a request") };
+        waiting.push((id, permit));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(fixture.inbound.try_recv().is_err(), "past the limit, nothing more is read");
+    // Each reply written makes room for one more, in order.
+    let first: Vec<_> = waiting.drain(..extra).collect();
+    for (id, permit) in first {
+        out.reply(id, Ok(Response::Done), Some(permit));
+        assert_eq!(client.reply(id).unwrap(), Response::Done);
+        let Inbound::Request { id, permit, .. } = fixture.inbound() else { panic!("a request") };
+        waiting.push((id, permit));
+    }
+    let mut ids: Vec<u64> = waiting.iter().map(|(id, _)| *id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (extra as u64..(MAX_IN_FLIGHT + extra) as u64).collect::<Vec<_>>());
+    // Permits dropped without a reply (the main thread gave up on them)
+    // make room too: the next request gets through.
+    drop(waiting);
+    client.send(99, Request::Stop { thread: "t".into() });
+    assert!(matches!(fixture.inbound(), Inbound::Request { id: 99, .. }));
+}
+
+#[test]
+fn requests_under_way_are_counted_in_bytes_too() {
+    /// Whether `f` finishes within a moment, on a thread of its own: (its
+    /// answer, once it does).
+    fn waits<T: Send + 'static>(
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx
+    }
+    let budget = Arc::new(Budget::default());
+    // The place is taken before the message is read; its size counted
+    // after. One past the limit (a message read in full) is as far as it
+    // goes: the reader waits before reading another.
+    let big = budget.acquire().unwrap();
+    big.charge(MAX_IN_FLIGHT_BYTES + 1);
+    let reader = budget.clone();
+    let next = waits(move || reader.acquire().is_some());
+    assert!(next.recv_timeout(Duration::from_millis(200)).is_err(), "the reader waits");
+    drop(big);
+    assert!(next.recv_timeout(Duration::from_secs(2)).unwrap());
+    // Room for a reply is reserved before it's made: with others' bytes
+    // filling the budget, it waits for them...
+    let others = budget.acquire().unwrap();
+    others.charge(MAX_IN_FLIGHT_BYTES - 10);
+    let image = budget.acquire().unwrap();
+    let reserving = image.clone();
+    let reserved = waits(move || reserving.reserve(100));
+    assert!(reserved.recv_timeout(Duration::from_millis(200)).is_err(), "waits for room");
+    drop(others);
+    assert_eq!(reserved.recv_timeout(Duration::from_secs(2)).unwrap(), Ok(()));
+    // ...and alone it always has room, however big.
+    let alone = image.clone();
+    assert_eq!(waits(move || alone.reserve(4 * MAX_IN_FLIGHT_BYTES)).recv().unwrap(), Ok(()));
+    // The reply then counts only what wasn't reserved for it.
+    image.charge_reply(100 + 4 * MAX_IN_FLIGHT_BYTES + 7);
+    assert_eq!(*image.bytes(), (100 + 4 * MAX_IN_FLIGHT_BYTES + 7, 0));
+    // Closing stops a waiting reader (over the limit now: it waits), and a
+    // waiting reply.
+    let reader = budget.clone();
+    let next = waits(move || reader.acquire().is_some());
+    assert!(next.recv_timeout(Duration::from_millis(200)).is_err(), "the reader waits");
+    budget.close();
+    assert!(!next.recv_timeout(Duration::from_secs(2)).unwrap());
+    assert!(image.reserve(1).unwrap_err().contains("closing"));
+    assert!(budget.acquire().is_none());
+    // Everything given back once the last copy goes.
+    drop(image);
+    let used = budget.used();
+    assert_eq!((used.requests, used.bytes), (0, 0));
+}
+
+#[test]
+fn a_phone_that_stops_reading_is_dropped_past_so_many_bytes() {
+    let (out, _rx, hung_up) = Outbox::detached();
+    // One bigger than the limit goes, alone...
+    assert!(out.push(Out::Raw(vec![0; OUTBOX_BYTES + 1])));
+    assert!(!hung_up.load(Ordering::SeqCst));
+    // ...but nothing more while it waits: the connection fell behind.
+    assert!(!out.push(Out::Raw(vec![0; 1])));
+    assert!(hung_up.load(Ordering::SeqCst));
+    // What's queued is counted while it waits, and only then.
+    let (out, rx, hung_up) = Outbox::detached();
+    assert!(out.push(Out::Raw(vec![0; OUTBOX_BYTES / 2])));
+    assert!(out.push(Out::Raw(vec![0; OUTBOX_BYTES / 2])));
+    assert_eq!(out.queued.load(Ordering::SeqCst), OUTBOX_BYTES);
+    assert!(!out.push(Out::Raw(vec![0; 1])));
+    assert!(hung_up.load(Ordering::SeqCst));
+    drop(rx);
+}
+
+#[test]
+fn big_replies_waiting_pause_the_reader_rather_than_drop_the_phone() {
+    // Four big images asked for at once, over a slow link: more than the
+    // outbox's byte limit waits to be written.
+    let (out, rx, hung_up) = Outbox::detached();
+    let budget = Arc::new(Budget::default());
+    let image = "A".repeat(20 << 20);
+    // The requests (small) are all in before any reply.
+    let permits: Vec<Permit> = (0..4).map(|_| budget.acquire().unwrap()).collect();
+    for (id, permit) in (0..).zip(permits) {
+        let response =
+            Response::Image { media_type: "image/png".into(), data_base64: image.clone() };
+        out.reply(id, Ok(response), Some(permit));
+    }
+    // The phone isn't dropped: replies count against their requests' places,
+    // not the outbox's bytes...
+    assert!(!hung_up.load(Ordering::SeqCst));
+    assert_eq!(out.queued.load(Ordering::SeqCst), 0);
+    // ...so the reader takes no new request while they wait.
+    let (tx, taken) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(budget.acquire().is_some());
+    });
+    assert!(taken.recv_timeout(Duration::from_millis(200)).is_err(), "the reader waits");
+    // The writer gets through them (each permit goes with its reply).
+    for _ in 0..4 {
+        assert!(rx.recv().unwrap().is_message());
+    }
+    assert!(taken.recv_timeout(Duration::from_secs(2)).unwrap(), "room again");
+    // Events still count against the outbox's bytes.
+    assert!(out.push(Out::Raw(vec![0; OUTBOX_BYTES])));
+    assert_eq!(out.queued.load(Ordering::SeqCst), OUTBOX_BYTES);
+}
+
+#[test]
+fn a_failed_check_holds_only_a_few_seconds() {
+    let ago = |d: Duration| Instant::now().checked_sub(d);
+    let failed = |checked| Login { user: None, checked };
+    assert!(failed(Some(Instant::now())).fresh());
+    assert!(!failed(ago(FAILURE_FRESH + Duration::from_millis(10))).fresh());
+    let good = |checked| Login { user: Some("me@example.com".into()), checked };
+    assert!(good(ago(FAILURE_FRESH + Duration::from_millis(10))).fresh());
+    assert!(!good(ago(LOGIN_FRESH)).fresh());
+    assert!(!good(None).fresh());
+}
+
+#[test]
+fn a_phone_that_never_reads_is_dropped_and_frees_its_reader() {
+    let mut fixture = Fixture::new("never-reads", false);
+    let (mut client, _, _) = pair(&mut fixture, "Phone");
+    let (conn, _, _, out) = fixture.connected();
+    // It asks far more than may be under way, and never reads a reply: so
+    // the reader always has more to read, and waits for a place, not for
+    // the phone (no idle timeout can end it). On a thread of its own, as
+    // its writes block once the Mac stops reading; kept open till the end.
+    let (done, finish) = std::sync::mpsc::channel::<()>();
+    // Its own writes give up too, once the Mac stops reading for good.
+    if let Stream::Unix(socket) = client.ws.get_ref() {
+        socket.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+    }
+    let phone = std::thread::spawn(move || {
+        for id in 0..256 {
+            let Ok(frames) = client
+                .channel
+                .seal_json(&ClientMessage { id, request: Request::Stop { thread: "t".into() } })
+            else {
+                break;
+            };
+            if frames.into_iter().any(|frame| client.ws.send(Message::binary(frame)).is_err()) {
+                break;
+            }
+        }
+        let _ = finish.recv();
+    });
+    // Each request that gets through is answered with more than the socket
+    // holds, till the writer blocks for good on one.
+    let image = "A".repeat(4 << 20);
+    let started = Instant::now();
+    loop {
+        match fixture.inbound() {
+            Inbound::Request { id, permit, .. } => {
+                let response =
+                    Response::Image { media_type: "image/png".into(), data_base64: image.clone() };
+                out.reply(id, Ok(response), Some(permit));
+            }
+            // Past the write deadline the writer gives up and hangs up, and
+            // the reader stops waiting: the main thread hears it went.
+            Inbound::Closed { conn: closed } if closed == conn => break,
+            _ => {}
+        }
+    }
+    assert!(started.elapsed() >= WRITE_TIMEOUT, "not before the deadline");
+    // Its place on the Mac is given back too.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fixture.shared.open.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fixture.shared.open.load(Ordering::SeqCst), 0);
+    drop((done, out));
+    phone.join().unwrap();
+}
+
+#[test]
+fn many_big_image_replies_at_once_all_get_through() {
+    // Sixteen requests under way, as many as may be: one reply already
+    // queued, leaving little room, and fifteen big images each waiting for
+    // room before it's made. As the writer gets through them, each next
+    // one fits: none waits for good.
+    let budget = Arc::new(Budget::default());
+    let queued = budget.acquire().unwrap();
+    queued.charge_reply(MAX_IN_FLIGHT_BYTES - 1024);
+    let images: Vec<Permit> = (1..MAX_IN_FLIGHT).map(|_| budget.acquire().unwrap()).collect();
+    assert_eq!(budget.used().requests, MAX_IN_FLIGHT);
+    // The writer: a moment per reply, then it's given back.
+    let (write, to_write) = std::sync::mpsc::channel::<Permit>();
+    let writer = std::thread::spawn(move || {
+        for reply in to_write {
+            std::thread::sleep(Duration::from_millis(5));
+            drop(reply);
+        }
+    });
+    write.send(queued).unwrap();
+    let image = 20 << 20;
+    let makers: Vec<_> = images
+        .into_iter()
+        .map(|permit| {
+            let write = write.clone();
+            std::thread::spawn(move || {
+                permit.reserve(image).unwrap();
+                permit.charge_reply(image);
+                write.send(permit).unwrap();
+            })
+        })
+        .collect();
+    drop(write);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for maker in makers {
+        while !maker.is_finished() {
+            assert!(Instant::now() < deadline, "an image reply waits for good");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        maker.join().unwrap();
+    }
+    writer.join().unwrap();
+    let used = budget.used();
+    assert_eq!((used.requests, used.bytes, used.waiting.len()), (0, 0, 0));
+}
+
+#[test]
+fn the_oldest_reply_waiting_goes_first() {
+    let budget = Arc::new(Budget::default());
+    let queued = budget.acquire().unwrap();
+    queued.charge_reply(MAX_IN_FLIGHT_BYTES - 10);
+    let (tx, went) = std::sync::mpsc::channel();
+    let wait_for = |name: &'static str, bytes: usize| {
+        let permit = budget.acquire().unwrap();
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            permit.reserve(bytes).unwrap();
+            let _ = tx.send(name);
+            permit
+        })
+    };
+    // A big one waits for room...
+    let big = wait_for("big", 100);
+    std::thread::sleep(Duration::from_millis(50));
+    // ...and a small one that would fit now waits behind it.
+    let small = wait_for("small", 5);
+    assert!(went.recv_timeout(Duration::from_millis(200)).is_err(), "neither goes yet");
+    // The queued reply is written: the oldest goes first, then the next.
+    drop(queued);
+    assert_eq!(went.recv_timeout(Duration::from_secs(2)).unwrap(), "big");
+    assert_eq!(went.recv_timeout(Duration::from_secs(2)).unwrap(), "small");
+    drop((big.join().unwrap(), small.join().unwrap()));
+    assert_eq!(budget.used().bytes, 0);
 }

@@ -280,7 +280,9 @@ pub enum Mode {
     /// The app on screen: projects, threads, transcripts, notifications.
     #[default]
     Full,
-    /// Only [`Event::Notify`], for staying connected in the background.
+    /// Only [`Event::Notify`], for staying connected in the background. It
+    /// may ask nothing but [`Request::CloseThread`]: the host answers any
+    /// other request with an error reply.
     Notifications,
 }
 

@@ -157,13 +157,9 @@ impl Devices {
 
     /// A new paired device named `name`, with its token (256 random bits).
     pub fn add(&mut self, name: &str, unix_now: u64) -> Device {
-        // It goes into the agent's header line and the transcript's label:
-        // no newlines or other control characters.
-        let printable: String = name.chars().filter(|c| !c.is_control()).collect();
-        let name: String = printable.trim().chars().take(MAX_NAME).collect();
         let device = Device {
             id: random_hex(16),
-            name: if name.is_empty() { "Phone".into() } else { name },
+            name: clean_name(name),
             token: random_hex(32),
             paired_at: unix_now,
             last_seen: Some(unix_now),
@@ -294,6 +290,39 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
+/// A name a phone gave, made fit to show and keep: one trimmed line of at
+/// most [`MAX_NAME`] characters, "Phone" if nothing's left. It goes into
+/// Settings' "Pair …?" prompt, the agent's header line and the transcript's
+/// label, so no control characters, no line or paragraph separators, and no
+/// invisible formatting characters (bidirectional overrides, zero-width
+/// ones) that could make it read as something else.
+pub fn clean_name(name: &str) -> String {
+    let shown: String = name.chars().filter(|&c| !hidden_or_breaking(c)).collect();
+    let name: String = shown.trim().chars().take(MAX_NAME).collect();
+    let name = name.trim_end();
+    if name.is_empty() { "Phone".into() } else { name.to_owned() }
+}
+
+/// Whether `c` is a control character, breaks a line, or is an invisible
+/// formatting character that changes how the text around it reads.
+fn hidden_or_breaking(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            // Soft hyphen, Arabic letter mark, Mongolian vowel separator.
+            '\u{ad}' | '\u{61c}' | '\u{180e}'
+            // Zero-width spaces and joiners, LRM/RLM, line and paragraph
+            // separators, bidi embeddings and overrides.
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            // Word joiner, invisible operators, bidi isolates, deprecated
+            // format characters.
+            | '\u{2060}'..='\u{206f}'
+            // Byte order mark (zero-width no-break space), interlinear
+            // annotation marks.
+            | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
+        )
+}
+
 /// `len` random bytes from the system's generator, in hex.
 pub fn random_hex(len: usize) -> String {
     let mut bytes = vec![0; len];
@@ -345,6 +374,14 @@ mod tests {
         );
         assert_eq!(name(&mut devices, "\n\u{0}\t"), "Phone");
         assert_eq!(name(&mut devices, &"é".repeat(100)).chars().count(), MAX_NAME);
+        // Nothing that breaks the line or reads differently than it shows.
+        assert_eq!(clean_name("Pixel\u{2028}Allow\u{2029}9"), "PixelAllow9");
+        assert_eq!(clean_name("\u{202e}9 lexiP\u{202c}"), "9 lexiP");
+        assert_eq!(clean_name("Pi\u{200b}xel\u{feff}\u{2066}"), "Pixel");
+        // Cut, then trimmed again: no space left at the end.
+        let long = format!("{} x", "a".repeat(MAX_NAME - 1));
+        assert_eq!(clean_name(&long), "a".repeat(MAX_NAME - 1));
+        assert_eq!(clean_name("\u{200b}"), "Phone");
     }
 
     #[test]

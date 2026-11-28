@@ -14358,7 +14358,12 @@ pub mod hal {
             /// A phone asking to pair.
             #[derive(Clone)]
             pub struct RemotePairRequest {
-                /// The name it gave ("Pixel 9").
+                /// This prompt's id, random and never reused: answer with it
+                /// (`remote-pairing-answer.request`), taken from the same
+                /// `remote-info` you drew the name and digits from, so the answer
+                /// is refused if another phone's prompt replaced this one since.
+                pub id: _rt::String,
+                /// The name it gave ("Pixel 9"), cleaned to one printable line.
                 pub name: _rt::String,
                 /// Six digits ("123 456") the phone shows too: they match only if
                 /// it's really that phone on the other end.
@@ -14370,6 +14375,7 @@ pub mod hal {
                     f: &mut ::core::fmt::Formatter<'_>,
                 ) -> ::core::fmt::Result {
                     f.debug_struct("RemotePairRequest")
+                        .field("id", &self.id)
                         .field("name", &self.name)
                         .field("code", &self.code)
                         .finish()
@@ -14477,9 +14483,10 @@ pub mod hal {
             /// An answer to the phone asking to pair.
             #[derive(Clone)]
             pub struct RemotePairingAnswer {
-                /// The digits the user was shown (`remote-pair-request.code`): the
-                /// answer is refused unless that phone is the one still asking.
-                pub code: _rt::String,
+                /// The id of the prompt the user was shown (`remote-pair-request.id`):
+                /// the answer is refused, and nothing is answered, unless that
+                /// prompt is the one still asking.
+                pub request: _rt::String,
                 pub allow: bool,
             }
             impl ::core::fmt::Debug for RemotePairingAnswer {
@@ -14488,7 +14495,7 @@ pub mod hal {
                     f: &mut ::core::fmt::Formatter<'_>,
                 ) -> ::core::fmt::Result {
                     f.debug_struct("RemotePairingAnswer")
-                        .field("code", &self.code)
+                        .field("request", &self.request)
                         .field("allow", &self.allow)
                         .finish()
                 }
@@ -25100,7 +25107,11 @@ pub mod hal {
             #[allow(unused_unsafe, clippy::all)]
             /// The user clicked notification `id` (`action`: none), or one of its
             /// actions. It's removed; a click on it opens its `open` reference; and
-            /// its source hears `ui-event::notification-activated`.
+            /// its source hears `ui-event::notification-activated`. Unless you're
+            /// one of the app's own plugins, its source handles that for you, not
+            /// for the user: a built-in then has no more rights than any plugin, and
+            /// the app's own update notification won't install or restart (nothing
+            /// tells a real click from a call). The notification is still removed.
             #[allow(async_fn_in_trait)]
             pub fn activate_notification(
                 id: u64,
@@ -25143,7 +25154,9 @@ pub mod hal {
             /// the app. It reads `notifications` and draws what it likes. It never
             /// takes the keyboard, and isn't offered to panes. One plugin at
             /// a time: the latest call wins; `none` stops yours. Set it in `init`:
-            /// it's forgotten when your plugin reloads.
+            /// it's forgotten when your plugin reloads. Clicks on it act as your
+            /// `activate-notification` does: the update notification's buttons do
+            /// nothing from a toast panel that isn't the app's own.
             #[allow(async_fn_in_trait)]
             pub fn set_toast_panel(panel: ::core::option::Option<&str>) -> () {
                 unsafe {
@@ -34547,7 +34560,10 @@ pub mod hal {
             /// Save the app window as a PNG at `path`, scaled to at most `max-width`
             /// pixels wide (0: full size). Needs "write-files". The file is written
             /// just after this call returns, once the window has drawn; `watch` it
-            /// to know when.
+            /// to know when. Refused while Settings → Mobile may show a pairing
+            /// code or the digits to compare (as `remote-status` hides them): an
+            /// error here, or no file and a line in your log if one appears before
+            /// it's taken.
             #[allow(async_fn_in_trait)]
             pub fn screenshot(
                 path: &str,
@@ -37766,10 +37782,10 @@ pub mod hal {
                             .add(8 + 20 * ::core::mem::size_of::<*const u8>())
                             .cast::<u8>(),
                     );
-                    let v60 = match l40 {
+                    let v63 = match l40 {
                         0 => RemotePairingState::None,
                         1 => {
-                            let e60 = {
+                            let e63 = {
                                 let l41 = i32::from(
                                     *ptr0
                                         .add(16 + 20 * ::core::mem::size_of::<*const u8>())
@@ -37851,10 +37867,10 @@ pub mod hal {
                                     expires_at: l52 as u64,
                                 }
                             };
-                            RemotePairingState::Offered(e60)
+                            RemotePairingState::Offered(e63)
                         }
                         2 => {
-                            let e60 = {
+                            let e63 = {
                                 let l53 = i32::from(
                                     *ptr0
                                         .add(16 + 20 * ::core::mem::size_of::<*const u8>())
@@ -37888,9 +37904,22 @@ pub mod hal {
                                                 len59,
                                                 len59,
                                             );
+                                            let l60 = *ptr0
+                                                .add(16 + 25 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<*mut u8>();
+                                            let l61 = *ptr0
+                                                .add(16 + 26 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<usize>();
+                                            let len62 = l61;
+                                            let bytes62 = _rt::Vec::from_raw_parts(
+                                                l60.cast(),
+                                                len62,
+                                                len62,
+                                            );
                                             RemotePairRequest {
-                                                name: _rt::string_lift(bytes56),
-                                                code: _rt::string_lift(bytes59),
+                                                id: _rt::string_lift(bytes56),
+                                                name: _rt::string_lift(bytes59),
+                                                code: _rt::string_lift(bytes62),
                                             }
                                         };
                                         Some(e)
@@ -37898,14 +37927,14 @@ pub mod hal {
                                     _ => _rt::invalid_enum_discriminant(),
                                 }
                             };
-                            RemotePairingState::Asking(e60)
+                            RemotePairingState::Asking(e63)
                         }
                         n => {
                             debug_assert_eq!(n, 3, "invalid enum discriminant");
                             RemotePairingState::Used
                         }
                     };
-                    let result61 = RemoteInfo {
+                    let result64 = RemoteInfo {
                         enabled: _rt::bool_lift(l2 as u8),
                         error: match l3 {
                             0 => None,
@@ -38026,9 +38055,9 @@ pub mod hal {
                             },
                         },
                         devices: result39,
-                        pairing: v60,
+                        pairing: v63,
                     };
-                    result61
+                    result64
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
@@ -38080,8 +38109,11 @@ pub mod hal {
                             (3i32, ::core::ptr::null_mut(), 0usize, 0i32)
                         }
                         RemoteAction::AnswerPairing(e) => {
-                            let RemotePairingAnswer { code: code0, allow: allow0 } = e;
-                            let vec1 = code0;
+                            let RemotePairingAnswer {
+                                request: request0,
+                                allow: allow0,
+                            } = e;
+                            let vec1 = request0;
                             let ptr1 = vec1.as_ptr().cast::<u8>();
                             let len1 = vec1.len();
                             (
@@ -38331,9 +38363,9 @@ macro_rules! __export_plugin_impl {
         "wasm32")] #[unsafe (link_section =
         "component-type:wit-bindgen:0.63.0:hal:plugin@0.1.0:plugin:imports and exports")]
         #[doc(hidden)] #[allow(clippy::octal_escapes)] pub static
-        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 26669] = *
+        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 26676] = *
         b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xaf\xcf\x01\x01A\x02\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xb6\xcf\x01\x01A\x02\
 \x01Al\x01B\x91\x03\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\
 \x01s\0\x04rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01r\x04\x03t\
 opv\x05rightv\x06bottomv\x04leftv\x04\0\x05sides\x03\0\x05\x01k\x06\x01r\x05\x06\
@@ -38685,37 +38717,37 @@ r\x06\x09supported\x7f\x07channels\x05phases\x05newer\xb1\x01\x07checked\xb2\x01
 paired-atw\x09last-seen\xb2\x01\x09connected\x7f\x04\0\x0dremote-device\x03\0\xb5\
 \x01\x01r\x04\x05ready\x7f\x07address\x8a\x01\x04busy\x7f\x04note\x8a\x01\x04\0\x10\
 remote-tailscale\x03\0\xb7\x01\x01r\x04\x02on\x7f\x05ready\x7f\x07address\x8a\x01\
-\x05error\x8a\x01\x04\0\x0aremote-lan\x03\0\xb9\x01\x01r\x02\x04names\x04codes\x04\
-\0\x13remote-pair-request\x03\0\xbb\x01\x01r\x03\x04link\x8a\x01\x02qr\xac\x01\x0a\
-expires-atw\x04\0\x0eremote-pairing\x03\0\xbd\x01\x01k\xbc\x01\x01q\x04\x04none\0\
-\0\x07offered\x01\xbe\x01\0\x06asking\x01\xbf\x01\0\x04used\0\0\x04\0\x14remote-\
-pairing-state\x03\0\xc0\x01\x01p\xb6\x01\x01r\x06\x07enabled\x7f\x05error\x8a\x01\
-\x09tailscale\xb8\x01\x03lan\xba\x01\x07devices\xc2\x01\x07pairing\xc1\x01\x04\0\
-\x0bremote-info\x03\0\xc3\x01\x01r\x02\x04codes\x05allow\x7f\x04\0\x15remote-pai\
-ring-answer\x03\0\xc5\x01\x01q\x08\x06enable\x01\x7f\0\x0aenable-lan\x01\x7f\0\x04\
-pair\0\0\x0ecancel-pairing\0\0\x0eanswer-pairing\x01\xc6\x01\0\x11copy-pairing-l\
-ink\0\0\x06revoke\x01s\0\x0bsetup-serve\0\0\x04\0\x0dremote-action\x03\0\xc7\x01\
-\x01@\x01\x07messages\x01\0\x04\0\x03log\x01\xc9\x01\x01p\x03\x01@\0\0\xca\x01\x04\
-\0\x08projects\x01\xcb\x01\x01p\x05\x01@\0\0\xcc\x01\x04\0\x07threads\x01\xcd\x01\
-\x01@\0\0\x8a\x01\x04\0\x0dactive-thread\x01\xce\x01\x01k\x09\x01@\x01\x02ids\0\xcf\
-\x01\x04\0\x06thread\x01\xd0\x01\x01k\xd9\0\x01@\x01\x02ids\0\xd1\x01\x04\0\x0ft\
-hread-location\x01\xd2\x01\x01p\xdf\0\x01@\x01\x06threads\0\xd3\x01\x04\0\x0cthr\
-ead-tasks\x01\xd4\x01\x01@\x01\x06threads\0\x7f\x04\0\x16thread-finished-unseen\x01\
-\xd5\x01\x01@\x02\x06threads\x04tasks\0\x8a\x01\x04\0\x0btask-report\x01\xd6\x01\
-\x01p\x0b\x01@\x01\x06threads\0\xd7\x01\x04\0\x0cthread-items\x01\xd8\x01\x01k\x0d\
-\x01@\x02\x06threads\x04itemw\0\xd9\x01\x04\0\x0bthread-item\x01\xda\x01\x01k\xd7\
-\0\x01@\x02\x06threads\x04itemw\0\xdb\x01\x04\0\x0bitem-sender\x01\xdc\x01\x01@\x02\
-\x06threads\x04itemw\0\x92\x01\x04\0\x09item-meta\x01\xdd\x01\x01@\x02\x06thread\
-s\x04itemw\0\xb2\x01\x04\0\x09item-time\x01\xde\x01\x01@\x01\x06threads\0\xf1\0\x04\
-\0\x0btoken-usage\x01\xdf\x01\x01@\x01\x06threads\0w\x04\0\x14token-usage-revisi\
-on\x01\xe0\x01\x01@\x01\x06threads\0\xf3\0\x04\0\x0cthread-turns\x01\xe1\x01\x01\
-@\0\0w\x04\0\x10pricing-revision\x01\xe2\x01\x01p\xf5\0\x01@\x01\x06threads\0\xe3\
-\x01\x04\0\x13thread-model-prices\x01\xe4\x01\x01@\x01\x05query\xf7\0\0\xf9\0\x04\
-\0\x0eusage-overview\x01\xe5\x01\x01p\x0f\x01@\0\0\xe6\x01\x04\0\x06models\x01\xe7\
-\x01\x01p\x11\x01@\0\0\xe8\x01\x04\0\x09providers\x01\xe9\x01\x01@\x01\x08provid\
-ers\0\x8a\x01\x04\0\x13provider-fast-model\x01\xea\x01\x01j\0\x01s\x01@\x01\x02o\
-n\x7f\0\xeb\x01\x04\0\x12set-claude-enabled\x01\xec\x01\x01@\0\0\x7f\x04\0\x09fi\
-rst-run\x01\xed\x01\x01@\x01\x06threads\0\x8a\x01\x04\0\x0fthread-provider\x01\xee\
+\x05error\x8a\x01\x04\0\x0aremote-lan\x03\0\xb9\x01\x01r\x03\x02ids\x04names\x04\
+codes\x04\0\x13remote-pair-request\x03\0\xbb\x01\x01r\x03\x04link\x8a\x01\x02qr\xac\
+\x01\x0aexpires-atw\x04\0\x0eremote-pairing\x03\0\xbd\x01\x01k\xbc\x01\x01q\x04\x04\
+none\0\0\x07offered\x01\xbe\x01\0\x06asking\x01\xbf\x01\0\x04used\0\0\x04\0\x14r\
+emote-pairing-state\x03\0\xc0\x01\x01p\xb6\x01\x01r\x06\x07enabled\x7f\x05error\x8a\
+\x01\x09tailscale\xb8\x01\x03lan\xba\x01\x07devices\xc2\x01\x07pairing\xc1\x01\x04\
+\0\x0bremote-info\x03\0\xc3\x01\x01r\x02\x07requests\x05allow\x7f\x04\0\x15remot\
+e-pairing-answer\x03\0\xc5\x01\x01q\x08\x06enable\x01\x7f\0\x0aenable-lan\x01\x7f\
+\0\x04pair\0\0\x0ecancel-pairing\0\0\x0eanswer-pairing\x01\xc6\x01\0\x11copy-pai\
+ring-link\0\0\x06revoke\x01s\0\x0bsetup-serve\0\0\x04\0\x0dremote-action\x03\0\xc7\
+\x01\x01@\x01\x07messages\x01\0\x04\0\x03log\x01\xc9\x01\x01p\x03\x01@\0\0\xca\x01\
+\x04\0\x08projects\x01\xcb\x01\x01p\x05\x01@\0\0\xcc\x01\x04\0\x07threads\x01\xcd\
+\x01\x01@\0\0\x8a\x01\x04\0\x0dactive-thread\x01\xce\x01\x01k\x09\x01@\x01\x02id\
+s\0\xcf\x01\x04\0\x06thread\x01\xd0\x01\x01k\xd9\0\x01@\x01\x02ids\0\xd1\x01\x04\
+\0\x0fthread-location\x01\xd2\x01\x01p\xdf\0\x01@\x01\x06threads\0\xd3\x01\x04\0\
+\x0cthread-tasks\x01\xd4\x01\x01@\x01\x06threads\0\x7f\x04\0\x16thread-finished-\
+unseen\x01\xd5\x01\x01@\x02\x06threads\x04tasks\0\x8a\x01\x04\0\x0btask-report\x01\
+\xd6\x01\x01p\x0b\x01@\x01\x06threads\0\xd7\x01\x04\0\x0cthread-items\x01\xd8\x01\
+\x01k\x0d\x01@\x02\x06threads\x04itemw\0\xd9\x01\x04\0\x0bthread-item\x01\xda\x01\
+\x01k\xd7\0\x01@\x02\x06threads\x04itemw\0\xdb\x01\x04\0\x0bitem-sender\x01\xdc\x01\
+\x01@\x02\x06threads\x04itemw\0\x92\x01\x04\0\x09item-meta\x01\xdd\x01\x01@\x02\x06\
+threads\x04itemw\0\xb2\x01\x04\0\x09item-time\x01\xde\x01\x01@\x01\x06threads\0\xf1\
+\0\x04\0\x0btoken-usage\x01\xdf\x01\x01@\x01\x06threads\0w\x04\0\x14token-usage-\
+revision\x01\xe0\x01\x01@\x01\x06threads\0\xf3\0\x04\0\x0cthread-turns\x01\xe1\x01\
+\x01@\0\0w\x04\0\x10pricing-revision\x01\xe2\x01\x01p\xf5\0\x01@\x01\x06threads\0\
+\xe3\x01\x04\0\x13thread-model-prices\x01\xe4\x01\x01@\x01\x05query\xf7\0\0\xf9\0\
+\x04\0\x0eusage-overview\x01\xe5\x01\x01p\x0f\x01@\0\0\xe6\x01\x04\0\x06models\x01\
+\xe7\x01\x01p\x11\x01@\0\0\xe8\x01\x04\0\x09providers\x01\xe9\x01\x01@\x01\x08pr\
+oviders\0\x8a\x01\x04\0\x13provider-fast-model\x01\xea\x01\x01j\0\x01s\x01@\x01\x02\
+on\x7f\0\xeb\x01\x04\0\x12set-claude-enabled\x01\xec\x01\x01@\0\0\x7f\x04\0\x09f\
+irst-run\x01\xed\x01\x01@\x01\x06threads\0\x8a\x01\x04\0\x0fthread-provider\x01\xee\
 \x01\x04\0\x0bcli-version\x01\xce\x01\x01p\x15\x01@\x01\x03cwds\0\xef\x01\x04\0\x0e\
 slash-commands\x01\xf0\x01\x04\0\x06skills\x01\xf0\x01\x01@\x02\x06threads\x06sk\
 ills\x7f\0\xef\x01\x04\0\x0fthread-commands\x01\xf1\x01\x01@\x03\x03cwds\x08comm\
@@ -38945,8 +38977,8 @@ pub use __export_plugin_impl as __export_plugin_world;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 26452] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xb6\xcd\x01\x01A\x02\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 26459] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xbd\xcd\x01\x01A\x02\
 \x01AU\x01B\x91\x03\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\
 \x01s\0\x04rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01r\x04\x03t\
 opv\x05rightv\x06bottomv\x04leftv\x04\0\x05sides\x03\0\x05\x01k\x06\x01r\x05\x06\
@@ -39298,37 +39330,37 @@ r\x06\x09supported\x7f\x07channels\x05phases\x05newer\xb1\x01\x07checked\xb2\x01
 paired-atw\x09last-seen\xb2\x01\x09connected\x7f\x04\0\x0dremote-device\x03\0\xb5\
 \x01\x01r\x04\x05ready\x7f\x07address\x8a\x01\x04busy\x7f\x04note\x8a\x01\x04\0\x10\
 remote-tailscale\x03\0\xb7\x01\x01r\x04\x02on\x7f\x05ready\x7f\x07address\x8a\x01\
-\x05error\x8a\x01\x04\0\x0aremote-lan\x03\0\xb9\x01\x01r\x02\x04names\x04codes\x04\
-\0\x13remote-pair-request\x03\0\xbb\x01\x01r\x03\x04link\x8a\x01\x02qr\xac\x01\x0a\
-expires-atw\x04\0\x0eremote-pairing\x03\0\xbd\x01\x01k\xbc\x01\x01q\x04\x04none\0\
-\0\x07offered\x01\xbe\x01\0\x06asking\x01\xbf\x01\0\x04used\0\0\x04\0\x14remote-\
-pairing-state\x03\0\xc0\x01\x01p\xb6\x01\x01r\x06\x07enabled\x7f\x05error\x8a\x01\
-\x09tailscale\xb8\x01\x03lan\xba\x01\x07devices\xc2\x01\x07pairing\xc1\x01\x04\0\
-\x0bremote-info\x03\0\xc3\x01\x01r\x02\x04codes\x05allow\x7f\x04\0\x15remote-pai\
-ring-answer\x03\0\xc5\x01\x01q\x08\x06enable\x01\x7f\0\x0aenable-lan\x01\x7f\0\x04\
-pair\0\0\x0ecancel-pairing\0\0\x0eanswer-pairing\x01\xc6\x01\0\x11copy-pairing-l\
-ink\0\0\x06revoke\x01s\0\x0bsetup-serve\0\0\x04\0\x0dremote-action\x03\0\xc7\x01\
-\x01@\x01\x07messages\x01\0\x04\0\x03log\x01\xc9\x01\x01p\x03\x01@\0\0\xca\x01\x04\
-\0\x08projects\x01\xcb\x01\x01p\x05\x01@\0\0\xcc\x01\x04\0\x07threads\x01\xcd\x01\
-\x01@\0\0\x8a\x01\x04\0\x0dactive-thread\x01\xce\x01\x01k\x09\x01@\x01\x02ids\0\xcf\
-\x01\x04\0\x06thread\x01\xd0\x01\x01k\xd9\0\x01@\x01\x02ids\0\xd1\x01\x04\0\x0ft\
-hread-location\x01\xd2\x01\x01p\xdf\0\x01@\x01\x06threads\0\xd3\x01\x04\0\x0cthr\
-ead-tasks\x01\xd4\x01\x01@\x01\x06threads\0\x7f\x04\0\x16thread-finished-unseen\x01\
-\xd5\x01\x01@\x02\x06threads\x04tasks\0\x8a\x01\x04\0\x0btask-report\x01\xd6\x01\
-\x01p\x0b\x01@\x01\x06threads\0\xd7\x01\x04\0\x0cthread-items\x01\xd8\x01\x01k\x0d\
-\x01@\x02\x06threads\x04itemw\0\xd9\x01\x04\0\x0bthread-item\x01\xda\x01\x01k\xd7\
-\0\x01@\x02\x06threads\x04itemw\0\xdb\x01\x04\0\x0bitem-sender\x01\xdc\x01\x01@\x02\
-\x06threads\x04itemw\0\x92\x01\x04\0\x09item-meta\x01\xdd\x01\x01@\x02\x06thread\
-s\x04itemw\0\xb2\x01\x04\0\x09item-time\x01\xde\x01\x01@\x01\x06threads\0\xf1\0\x04\
-\0\x0btoken-usage\x01\xdf\x01\x01@\x01\x06threads\0w\x04\0\x14token-usage-revisi\
-on\x01\xe0\x01\x01@\x01\x06threads\0\xf3\0\x04\0\x0cthread-turns\x01\xe1\x01\x01\
-@\0\0w\x04\0\x10pricing-revision\x01\xe2\x01\x01p\xf5\0\x01@\x01\x06threads\0\xe3\
-\x01\x04\0\x13thread-model-prices\x01\xe4\x01\x01@\x01\x05query\xf7\0\0\xf9\0\x04\
-\0\x0eusage-overview\x01\xe5\x01\x01p\x0f\x01@\0\0\xe6\x01\x04\0\x06models\x01\xe7\
-\x01\x01p\x11\x01@\0\0\xe8\x01\x04\0\x09providers\x01\xe9\x01\x01@\x01\x08provid\
-ers\0\x8a\x01\x04\0\x13provider-fast-model\x01\xea\x01\x01j\0\x01s\x01@\x01\x02o\
-n\x7f\0\xeb\x01\x04\0\x12set-claude-enabled\x01\xec\x01\x01@\0\0\x7f\x04\0\x09fi\
-rst-run\x01\xed\x01\x01@\x01\x06threads\0\x8a\x01\x04\0\x0fthread-provider\x01\xee\
+\x05error\x8a\x01\x04\0\x0aremote-lan\x03\0\xb9\x01\x01r\x03\x02ids\x04names\x04\
+codes\x04\0\x13remote-pair-request\x03\0\xbb\x01\x01r\x03\x04link\x8a\x01\x02qr\xac\
+\x01\x0aexpires-atw\x04\0\x0eremote-pairing\x03\0\xbd\x01\x01k\xbc\x01\x01q\x04\x04\
+none\0\0\x07offered\x01\xbe\x01\0\x06asking\x01\xbf\x01\0\x04used\0\0\x04\0\x14r\
+emote-pairing-state\x03\0\xc0\x01\x01p\xb6\x01\x01r\x06\x07enabled\x7f\x05error\x8a\
+\x01\x09tailscale\xb8\x01\x03lan\xba\x01\x07devices\xc2\x01\x07pairing\xc1\x01\x04\
+\0\x0bremote-info\x03\0\xc3\x01\x01r\x02\x07requests\x05allow\x7f\x04\0\x15remot\
+e-pairing-answer\x03\0\xc5\x01\x01q\x08\x06enable\x01\x7f\0\x0aenable-lan\x01\x7f\
+\0\x04pair\0\0\x0ecancel-pairing\0\0\x0eanswer-pairing\x01\xc6\x01\0\x11copy-pai\
+ring-link\0\0\x06revoke\x01s\0\x0bsetup-serve\0\0\x04\0\x0dremote-action\x03\0\xc7\
+\x01\x01@\x01\x07messages\x01\0\x04\0\x03log\x01\xc9\x01\x01p\x03\x01@\0\0\xca\x01\
+\x04\0\x08projects\x01\xcb\x01\x01p\x05\x01@\0\0\xcc\x01\x04\0\x07threads\x01\xcd\
+\x01\x01@\0\0\x8a\x01\x04\0\x0dactive-thread\x01\xce\x01\x01k\x09\x01@\x01\x02id\
+s\0\xcf\x01\x04\0\x06thread\x01\xd0\x01\x01k\xd9\0\x01@\x01\x02ids\0\xd1\x01\x04\
+\0\x0fthread-location\x01\xd2\x01\x01p\xdf\0\x01@\x01\x06threads\0\xd3\x01\x04\0\
+\x0cthread-tasks\x01\xd4\x01\x01@\x01\x06threads\0\x7f\x04\0\x16thread-finished-\
+unseen\x01\xd5\x01\x01@\x02\x06threads\x04tasks\0\x8a\x01\x04\0\x0btask-report\x01\
+\xd6\x01\x01p\x0b\x01@\x01\x06threads\0\xd7\x01\x04\0\x0cthread-items\x01\xd8\x01\
+\x01k\x0d\x01@\x02\x06threads\x04itemw\0\xd9\x01\x04\0\x0bthread-item\x01\xda\x01\
+\x01k\xd7\0\x01@\x02\x06threads\x04itemw\0\xdb\x01\x04\0\x0bitem-sender\x01\xdc\x01\
+\x01@\x02\x06threads\x04itemw\0\x92\x01\x04\0\x09item-meta\x01\xdd\x01\x01@\x02\x06\
+threads\x04itemw\0\xb2\x01\x04\0\x09item-time\x01\xde\x01\x01@\x01\x06threads\0\xf1\
+\0\x04\0\x0btoken-usage\x01\xdf\x01\x01@\x01\x06threads\0w\x04\0\x14token-usage-\
+revision\x01\xe0\x01\x01@\x01\x06threads\0\xf3\0\x04\0\x0cthread-turns\x01\xe1\x01\
+\x01@\0\0w\x04\0\x10pricing-revision\x01\xe2\x01\x01p\xf5\0\x01@\x01\x06threads\0\
+\xe3\x01\x04\0\x13thread-model-prices\x01\xe4\x01\x01@\x01\x05query\xf7\0\0\xf9\0\
+\x04\0\x0eusage-overview\x01\xe5\x01\x01p\x0f\x01@\0\0\xe6\x01\x04\0\x06models\x01\
+\xe7\x01\x01p\x11\x01@\0\0\xe8\x01\x04\0\x09providers\x01\xe9\x01\x01@\x01\x08pr\
+oviders\0\x8a\x01\x04\0\x13provider-fast-model\x01\xea\x01\x01j\0\x01s\x01@\x01\x02\
+on\x7f\0\xeb\x01\x04\0\x12set-claude-enabled\x01\xec\x01\x01@\0\0\x7f\x04\0\x09f\
+irst-run\x01\xed\x01\x01@\x01\x06threads\0\x8a\x01\x04\0\x0fthread-provider\x01\xee\
 \x01\x04\0\x0bcli-version\x01\xce\x01\x01p\x15\x01@\x01\x03cwds\0\xef\x01\x04\0\x0e\
 slash-commands\x01\xf0\x01\x04\0\x06skills\x01\xf0\x01\x01@\x02\x06threads\x06sk\
 ills\x7f\0\xef\x01\x04\0\x0fthread-commands\x01\xf1\x01\x01@\x03\x03cwds\x08comm\

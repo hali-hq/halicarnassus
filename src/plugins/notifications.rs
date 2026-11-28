@@ -194,6 +194,8 @@ pub fn dismiss(id: u64, cx: &mut App) {
 /// The user clicked notification `id` (`action`: none) or one of its
 /// actions: remove it, open what it's about, and tell its sender.
 pub fn activate(id: u64, action: Option<String>, cx: &mut App) {
+    #[cfg(test)]
+    super::drive::probe::saw("activate-notification");
     let Some(notification) = cx.default_global::<Notifications>().take(id) else {
         return;
     };
@@ -203,13 +205,30 @@ pub fn activate(id: u64, action: Option<String>, cx: &mut App) {
     {
         open(reference, &notification.source, cx);
     }
+    // Whoever's click this is (see `drive::for_plugin`) goes with it.
+    let principal = super::drive::for_plugin();
     if notification.source == HAL {
         // The app's own: a window a thread asked for, the update toast's buttons.
         let (key, action) = (notification.key, action);
         cx.defer(move |cx| {
-            if !super::held::activated(&key, action.as_deref(), cx) {
+            super::drive::as_plugin(principal, || {
+                if super::held::activated(&key, action.as_deref(), cx) {
+                    return;
+                }
+                // Installing an update (and restarting) is the user's call:
+                // not another plugin's, through its `activate-notification`,
+                // nor `hal` input's.
+                if crate::processes::grants::builtins_withheld() {
+                    log!(
+                        "[notifications] {} can't act on the app's update notification (install, \
+                         restart): only the user can, from the app's own toasts. Nothing tells a \
+                         click in another plugin's toast panel from a call it makes itself.",
+                        super::drive::who_asks()
+                    );
+                    return;
+                }
                 crate::updater::activated(&key, action.as_deref(), cx);
-            }
+            });
         });
         return;
     }
@@ -220,8 +239,12 @@ pub fn activate(id: u64, action: Option<String>, cx: &mut App) {
             action,
         });
         // Not from inside the effects of the call that asked: the sender
-        // may be the plugin that drew the click.
-        cx.defer(move |cx| registry::dispatch(&notification.source, None, event, cx));
+        // may be the plugin that drew the click. Still for whoever asked.
+        cx.defer(move |cx| {
+            super::drive::as_plugin(principal, || {
+                registry::dispatch(&notification.source, None, event, cx);
+            });
+        });
     }
 }
 

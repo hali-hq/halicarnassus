@@ -59,6 +59,77 @@ thread_local! {
     /// The first refusal ([`refused`]) of what the `hal` input command
     /// being handled set off, for [`input`] to answer with.
     static REFUSED: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The plugin whose request is being carried out, while it is: see
+    /// [`for_plugin`].
+    static FOR_PLUGIN: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The plugin, not one of the app's own acting for the user, whose request
+/// is being carried out now, if one's is: a command it ran (`run-command`),
+/// a plugin it called (`call-plugin`) or a notification it activated, and
+/// the effects and timers what handled that set off in turn (see
+/// `registry`). Built-ins act then with no more rights than any plugin, as
+/// for `hal` input (see `processes::grants::builtins_withheld`), so a
+/// plugin can't do through a built-in's command what only the user may:
+/// turn remote access on, pair a phone, install an update.
+///
+/// That includes a chain of timers a built-in arms while serving it: each
+/// fires for that plugin too, for as long as the chain goes on.
+///
+/// Not carried: other replies a built-in waits for while serving it (a
+/// worker's, a process's output, an HTTP response). Those arrive as the
+/// built-in's own.
+pub fn for_plugin() -> Option<String> {
+    FOR_PLUGIN.with_borrow(Clone::clone)
+}
+
+/// Run `f` on behalf of `plugin` ([`for_plugin`]), as it was again
+/// afterwards. `None`, or a plugin already set (the first one that isn't
+/// the user's is who it's for), leaves it as it is.
+pub fn as_plugin<R>(plugin: Option<String>, f: impl FnOnce() -> R) -> R {
+    /// Clears it again even if `f` unwinds.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FOR_PLUGIN.set(None);
+        }
+    }
+    let Some(plugin) = plugin.filter(|_| for_plugin().is_none()) else { return f() };
+    FOR_PLUGIN.set(Some(plugin));
+    let _reset = Reset;
+    f()
+}
+
+/// For tests: where a plugin's request went, and for whom
+/// ([`for_plugin`] there), so dropping an [`as_plugin`] on the way fails
+/// one.
+#[cfg(test)]
+pub mod probe {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SEEN: RefCell<Vec<(&'static str, Option<String>)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// `what` ran now.
+    pub fn saw(what: &'static str) {
+        SEEN.with_borrow_mut(|seen| seen.push((what, super::for_plugin())));
+    }
+
+    /// What ran since the last take.
+    pub fn take() -> Vec<(&'static str, Option<String>)> {
+        SEEN.take()
+    }
+}
+
+/// Who asks for what's being handled, when it isn't the user: "The plugin
+/// <id>" ([`for_plugin`]) or "Input from `hal`" ([`synthetic`]), to start a
+/// refusal with.
+pub fn who_asks() -> String {
+    match for_plugin() {
+        Some(plugin) if !synthetic() => format!("The plugin {plugin}"),
+        _ => "Input from `hal`".to_owned(),
+    }
 }
 
 /// Whether what's being handled now comes from `hal` input rather than the
@@ -69,10 +140,12 @@ pub fn synthetic() -> bool {
 }
 
 /// Why a built-in won't `doing` (as in "send messages to Claude threads")
-/// now: it's `hal` input, not the user, that asks.
+/// now: it's `hal` input or another plugin ([`for_plugin`]), not the user,
+/// that asks.
 pub fn refusal(doing: &str) -> String {
     format!(
-        "Input from `hal` can't make the app's own plugins {doing}: only the user can, in the window."
+        "{} can't make the app's own plugins {doing}: only the user can, in the window.",
+        who_asks()
     )
 }
 
@@ -619,6 +692,28 @@ mod tests {
 
     struct Emitter;
     impl gpui::EventEmitter<()> for Emitter {}
+
+    /// Who a request is carried out for: the first plugin that isn't the
+    /// user's, for as long as it runs, even if it unwinds.
+    #[test]
+    fn a_plugins_request_is_its_own_until_it_ends() {
+        assert_eq!(for_plugin(), None);
+        as_plugin(Some("a".into()), || {
+            assert_eq!(for_plugin().as_deref(), Some("a"));
+            assert!(crate::processes::grants::builtins_withheld());
+            assert!(refusal("pair phones").starts_with("The plugin a can't"));
+            // Passed on by another: still the first's.
+            as_plugin(Some("b".into()), || assert_eq!(for_plugin().as_deref(), Some("a")));
+            as_plugin(None, || assert_eq!(for_plugin().as_deref(), Some("a")));
+            assert_eq!(for_plugin().as_deref(), Some("a"));
+        });
+        assert_eq!(for_plugin(), None);
+        let unwound = std::panic::catch_unwind(|| as_plugin(Some("c".into()), || panic!("boom")));
+        assert!(unwound.is_err());
+        assert_eq!(for_plugin(), None);
+        assert!(!crate::processes::grants::builtins_withheld());
+        assert!(refusal("pair phones").starts_with("Input from `hal`"));
+    }
 
     /// What the input sets off runs inside the update, so it's `hal`'s: a
     /// text input's submit event, a deferred plugin call, its effects.
