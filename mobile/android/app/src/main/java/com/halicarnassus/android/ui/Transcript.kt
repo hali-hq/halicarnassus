@@ -165,7 +165,7 @@ private fun ToolGroupHeaderRow(
                 HalHaptics.click(view)
                 onToggle()
             }
-            .heightIn(min = 42.dp)
+            .heightIn(min = 44.dp)
             .padding(horizontal = 4.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -173,7 +173,7 @@ private fun ToolGroupHeaderRow(
         Icon(
             if (folded) Icons.AutoMirrored.Outlined.KeyboardArrowRight else Icons.Outlined.KeyboardArrowDown,
             contentDescription = null,
-            modifier = Modifier.size(16.dp),
+            modifier = Modifier.size(18.dp),
             tint = colors.textFaint,
         )
         Text(
@@ -185,13 +185,13 @@ private fun ToolGroupHeaderRow(
         if (folded && lastTool != null) {
             Text("·", style = MaterialTheme.typography.labelLarge, color = colors.textFaint)
             val labelStyle = MaterialTheme.typography.labelLarge
-            val summaryStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = CodeFont, fontSize = 12.sp)
+            val summaryStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = CodeFont, fontSize = 14.sp)
             val halCall = lastTool.halCall
             if (halCall != null) {
                 Icon(
                     painterResource(R.drawable.ic_hal_tool),
                     contentDescription = null,
-                    modifier = Modifier.size(15.dp),
+                    modifier = Modifier.size(17.dp),
                     tint = Color.Unspecified,
                 )
                 Text(
@@ -215,7 +215,7 @@ private fun ToolGroupHeaderRow(
                 Icon(
                     toolIcon(lastTool.name),
                     contentDescription = null,
-                    modifier = Modifier.size(15.dp),
+                    modifier = Modifier.size(17.dp),
                     tint = colors.textFaint,
                 )
                 Text(
@@ -245,21 +245,21 @@ private fun ToolGroupHeaderRow(
                 ToolCallStatus.Failed -> Icon(
                     Icons.Outlined.Close,
                     contentDescription = stringResource(R.string.cd_tool_failed),
-                    modifier = Modifier.size(15.dp),
+                    modifier = Modifier.size(17.dp),
                     tint = colors.danger,
                 )
                 ToolCallStatus.Running -> if (inRunningTurn) {
-                    PulsingDot(color = colors.accent, size = 7.dp)
+                    PulsingDot(color = colors.accent, size = 8.dp)
                 }
                 ToolCallStatus.Ok -> Icon(
                     Icons.Outlined.Check,
                     contentDescription = stringResource(R.string.cd_tool_succeeded),
-                    modifier = Modifier.size(15.dp),
+                    modifier = Modifier.size(17.dp),
                     tint = colors.success,
                 )
             }
             // Align status icon with unfolded ToolRow's status icon (to the left of its chevron).
-            Spacer(Modifier.width(16.dp))
+            Spacer(Modifier.width(18.dp))
         }
     }
 }
@@ -339,7 +339,7 @@ private fun Thinking(body: ItemBody.Thinking, modifier: Modifier) {
             Icon(
                 painterResource(R.drawable.ic_sparkle),
                 contentDescription = null,
-                modifier = Modifier.size(14.dp),
+                modifier = Modifier.size(16.dp),
                 tint = colors.textFaint,
             )
             Text(
@@ -350,11 +350,11 @@ private fun Thinking(body: ItemBody.Thinking, modifier: Modifier) {
             Icon(
                 if (open) Icons.Outlined.KeyboardArrowDown else Icons.AutoMirrored.Outlined.KeyboardArrowRight,
                 contentDescription = null,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(18.dp),
                 tint = colors.textFaint,
             )
             if (body.streaming) {
-                PulsingDot(color = colors.accent, size = 6.dp)
+                PulsingDot(color = colors.accent, size = 7.dp)
             }
         }
         if (open && body.text.isNotBlank()) {
@@ -425,13 +425,13 @@ private fun ToolRow(
                     .clickable(
                         onClickLabel = stringResource(if (open) R.string.action_collapse else R.string.action_expand),
                     ) { open = !open }
-                    .heightIn(min = 42.dp)
+                    .heightIn(min = 44.dp)
                     .padding(horizontal = 4.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 val nameColor = if (pending) colors.text else colors.textMuted
-                val summaryStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = CodeFont, fontSize = 12.sp)
+                val summaryStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = CodeFont, fontSize = 14.sp)
                 val summaryColor = if (pending) colors.textMuted else colors.textFaint
                 val halCall = tool.halCall
                 if (halCall != null) {
@@ -440,7 +440,7 @@ private fun ToolRow(
                     Icon(
                         painterResource(R.drawable.ic_hal_tool),
                         contentDescription = null,
-                        modifier = Modifier.size(15.dp),
+                        modifier = Modifier.size(17.dp),
                         tint = Color.Unspecified,
                     )
                     // One line, so a long title still leaves the title first.
@@ -464,7 +464,7 @@ private fun ToolRow(
                     Icon(
                         toolIcon(tool.name),
                         contentDescription = null,
-                        modifier = Modifier.size(15.dp),
+                        modifier = Modifier.size(17.dp),
                         tint = if (pending) colors.textMuted else colors.textFaint,
                     )
                     Text(
@@ -491,21 +491,21 @@ private fun ToolRow(
                     failed -> Icon(
                         Icons.Outlined.Close,
                         contentDescription = stringResource(R.string.cd_tool_failed),
-                        modifier = Modifier.size(15.dp),
+                        modifier = Modifier.size(17.dp),
                         tint = colors.danger,
                     )
                     succeeded -> Icon(
                         Icons.Outlined.Check,
                         contentDescription = stringResource(R.string.cd_tool_succeeded),
-                        modifier = Modifier.size(15.dp),
+                        modifier = Modifier.size(17.dp),
                         tint = colors.success,
                     )
-                    inFlight -> PulsingDot(color = colors.accent, size = 7.dp)
+                    inFlight -> PulsingDot(color = colors.accent, size = 8.dp)
                 }
                 Icon(
                     if (open) Icons.Outlined.KeyboardArrowDown else Icons.AutoMirrored.Outlined.KeyboardArrowRight,
                     contentDescription = null,
-                    modifier = Modifier.size(16.dp),
+                    modifier = Modifier.size(18.dp),
                     tint = if (pending) colors.textMuted else colors.textFaint,
                 )
             }

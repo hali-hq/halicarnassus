@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795874422,
+  "description": "Allow dragging/swiping right anywhere in an open conversation to interactively slide the conversation pane away and reveal the thread list (Discord/Slack-style sliding pane rather than only relying on the top-left Back button or system edge-back gesture).\n\nDetails:\n- Interactive horizontal drag that tracks the user's finger with velocity/threshold snapping back to the thread list (or settling back into the conversation if released early).\n- Must cooperate cleanly with horizontally scrollable transcript elements (code blocks, markdown tables, image thumbnail strips) so swiping inside those scrolls them instead of hijacking the pane drag.\n- Pairs naturally with T-wydk (Discord-style multi-instance drawer: machines rail + projects + threads).",
+  "id": "T-7rtj",
+  "labels": [
+    "mobile"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Mobile: drag right from conversation to return to thread list / drawer",
+  "updated": 1795874422
+}

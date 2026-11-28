@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795874293,
+  "description": "Show the active model (and effort, when supported) plus context window usage in the mobile conversation composer, and let the user change model/effort mid-conversation directly from the composer.\n\nIncludes:\n- Expose thread context usage and mid-thread model/effort switching over the remote protocol (`crates/remote-proto`, `src/remote/`, `mobile/core`) if not already wired.\n- Display compact model + context-usage controls inside `Composer` in `mobile/android` (matching the desktop composer's model/effort/context pills) with a picker sheet to change model/effort.",
+  "id": "T-nzce",
+  "labels": [
+    "mobile",
+    "remote"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Mobile: show model and context usage in composer with switcher",
+  "updated": 1795874293
+}

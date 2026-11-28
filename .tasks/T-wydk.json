@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795874294,
+  "description": "Support pairing and connecting to multiple Halicarnassus host instances (multiple Macs/machines) from the mobile app, navigated via a Discord-style drawer:\n\n- Left icon rail = paired machines (\"servers\"), with connection/status indicators and an add/pair action.\n- Adjacent column = projects on the selected machine (\"channels\"), with running / needs-input / unseen badges.\n- Selecting a project shows its threads (and tapping a thread opens the conversation).\n- Requires multi-host credential/session management in `mobile/core` and `mobile/android` (`Hub`, `CredentialStore`, navigation/drawer layout).",
+  "id": "T-wydk",
+  "labels": [
+    "mobile",
+    "remote"
+  ],
+  "priority": 3,
+  "size": "l",
+  "status": "todo",
+  "title": "Mobile: multi-instance support with Discord-style drawer",
+  "updated": 1795874294
+}

@@ -242,7 +242,7 @@ fun CodeBlock(
                     Icon(
                         if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
                         contentDescription = null,
-                        modifier = Modifier.size(13.dp),
+                        modifier = Modifier.size(15.dp),
                         tint = if (copied) colors.success else colors.textFaint,
                     )
                     Text(
@@ -257,7 +257,7 @@ fun CodeBlock(
                 code,
                 style = MaterialTheme.typography.bodySmall.copy(
                     fontFamily = CodeFont,
-                    lineHeight = 19.sp,
+                    lineHeight = 22.sp,
                 ),
                 color = if (error) colors.danger else colors.text,
                 softWrap = wrap,

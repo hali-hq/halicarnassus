@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795874295,
+  "description": "Overhaul `NewThreadScreen` in `mobile/android` so it feels like the desktop app's new-thread experience instead of a generic stacked form:\n\n- **Skip project picker inside a project:** when starting a new thread from inside a project, bind it to that project directly instead of asking the user to pick the project again.\n- **No \"Default\" options; remember last choice:** remove the explicit `Default` option from permissions, model, and effort pickers. Persist the user's last-used model, effort, and permission mode locally and pre-select those next time (falling back gracefully if a saved model/effort isn't offered by the host).\n- **Desktop-style visual layout:** redesign the screen to mirror the desktop new-thread composer/modal look (composer-first input with inline compact pills/chips for worktree, model, effort, permission mode, and attachments) rather than a tall form of dropdown boxes.",
+  "id": "T-91v8",
+  "labels": [
+    "mobile"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Mobile: redesign New Thread screen like desktop and remember last settings",
+  "updated": 1795874295
+}

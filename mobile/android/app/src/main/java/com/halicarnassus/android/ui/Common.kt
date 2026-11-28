@@ -201,7 +201,7 @@ fun HalPill(
         modifier
             .clip(RoundedCornerShape(4.dp))
             .background(bg)
-            .padding(horizontal = 6.dp, vertical = 2.dp),
+            .padding(horizontal = 7.dp, vertical = 3.dp),
     ) {
         Text(
             text = text,
@@ -347,21 +347,21 @@ private const val TAILSCALE_PACKAGE = "com.tailscale.ipn"
 @Composable
 fun ThreadStatusIcon(thread: ThreadInfo, modifier: Modifier = Modifier) {
     val colors = HalTheme.colors
-    Box(modifier.size(20.dp), contentAlignment = Alignment.Center) {
+    Box(modifier.size(22.dp), contentAlignment = Alignment.Center) {
         when {
             thread.needsInput -> {
                 val cd = stringResource(R.string.cd_needs_input)
                 Box(
                     Modifier
                         .semantics { contentDescription = cd }
-                        .size(8.dp)
+                        .size(9.dp)
                         .clip(CircleShape)
                         .background(colors.warning),
                 )
             }
             thread.running -> PulsingDot(
                 color = colors.accent,
-                size = 8.dp,
+                size = 9.dp,
                 contentDescription = stringResource(R.string.cd_working),
             )
             thread.unseen -> {
@@ -369,7 +369,7 @@ fun ThreadStatusIcon(thread: ThreadInfo, modifier: Modifier = Modifier) {
                 Box(
                     Modifier
                         .semantics { contentDescription = cd }
-                        .size(8.dp)
+                        .size(9.dp)
                         .clip(CircleShape)
                         .background(colors.success),
                 )
@@ -423,7 +423,7 @@ fun projectSeriesIndex(name: String): Int {
 
 /** A project's icon from the Mac, or its deterministic 2-letter series tile. */
 @Composable
-fun ProjectAvatar(project: ProjectInfo, size: Dp = 36.dp) {
+fun ProjectAvatar(project: ProjectInfo, size: Dp = 40.dp) {
     val colors = HalTheme.colors
     val shape = RoundedCornerShape(size / 4)
     val icon = project.icon

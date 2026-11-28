@@ -448,10 +448,10 @@ private const val MAX_PHOTOS = 6
 private fun Working() {
     val colors = HalTheme.colors
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        PulsingDot(color = colors.accent, size = 8.dp)
+        PulsingDot(color = colors.accent, size = 9.dp)
         Spacer(Modifier.width(10.dp))
         Text(
             stringResource(R.string.thread_working),
@@ -490,8 +490,8 @@ private fun Composer(
             .fillMaxWidth()
             .navigationBarsPadding()
             .imePadding()
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         warning?.let {
             Text(
@@ -513,38 +513,42 @@ private fun Composer(
         }
         Surface(
             color = colors.surfaceOpaque,
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(20.dp),
             border = BorderStroke(1.dp, if (focused) colors.borderStrong else colors.border),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Column(Modifier.padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 4.dp)) {
+            Column(Modifier.padding(start = 18.dp, end = 10.dp, top = 14.dp, bottom = 8.dp)) {
                 if (attachments.items.isNotEmpty()) {
                     AttachmentRow(
                         attachments.items,
                         attachments::remove,
-                        Modifier.padding(end = 6.dp, bottom = 8.dp),
+                        Modifier.padding(end = 8.dp, bottom = 10.dp),
                     )
                 }
                 val placeholder = stringResource(if (running) R.string.composer_steer else R.string.composer_message)
+                val composerTextStyle = MaterialTheme.typography.bodyLarge.copy(
+                    fontSize = 18.sp,
+                    lineHeight = 26.sp,
+                )
                 BasicTextField(
                     state = draft,
                     interactionSource = interactionSource,
                     lineLimits = TextFieldLineLimits.MultiLine(1, 6),
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.text),
+                    textStyle = composerTextStyle.copy(color = colors.text),
                     cursorBrush = SolidColor(colors.accent),
                     decorator = { inner ->
                         Box(
                             Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 24.dp)
-                                .padding(end = 6.dp, bottom = 2.dp),
+                                .heightIn(min = 34.dp)
+                                .padding(end = 8.dp, bottom = 6.dp),
                             contentAlignment = Alignment.CenterStart,
                         ) {
                             if (draft.text.isEmpty()) {
                                 Text(
                                     placeholder,
-                                    style = MaterialTheme.typography.bodyLarge,
+                                    style = composerTextStyle,
                                     color = colors.textFaint,
                                 )
                             }
@@ -558,22 +562,22 @@ private fun Composer(
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     IconButton(
                         onClick = onAttach,
-                        modifier = Modifier.size(40.dp),
+                        modifier = Modifier.size(52.dp),
                     ) {
                         Icon(
                             Icons.Outlined.AddPhotoAlternate,
                             contentDescription = stringResource(R.string.action_attach_photos),
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(26.dp),
                             tint = colors.textMuted,
                         )
                     }
                     if (running) {
                         val queueCd = stringResource(R.string.composer_queue_cd)
-                        val chipShape = RoundedCornerShape(8.dp)
+                        val chipShape = RoundedCornerShape(10.dp)
                         Surface(
                             color = if (queue) colors.accentSoft else Color.Transparent,
                             shape = chipShape,
@@ -588,19 +592,19 @@ private fun Composer(
                                 .semantics { contentDescription = queueCd },
                         ) {
                             Row(
-                                Modifier.heightIn(min = 34.dp).padding(horizontal = 10.dp, vertical = 6.dp),
+                                Modifier.heightIn(min = 44.dp).padding(horizontal = 13.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
                             ) {
                                 Icon(
                                     Icons.Outlined.Schedule,
                                     contentDescription = null,
-                                    modifier = Modifier.size(14.dp),
+                                    modifier = Modifier.size(18.dp),
                                     tint = if (queue) colors.accent else colors.textFaint,
                                 )
                                 Text(
                                     stringResource(R.string.composer_queue),
-                                    style = MaterialTheme.typography.labelMedium,
+                                    style = MaterialTheme.typography.labelLarge,
                                     color = if (queue) colors.text else colors.textMuted,
                                 )
                             }
@@ -611,7 +615,7 @@ private fun Composer(
                         val stopCd = stringResource(R.string.action_stop)
                         Box(
                             Modifier
-                                .size(44.dp)
+                                .size(52.dp)
                                 .clip(CircleShape)
                                 .clickable(role = Role.Button, onClick = onStop)
                                 .semantics { contentDescription = stopCd },
@@ -619,7 +623,7 @@ private fun Composer(
                         ) {
                             Box(
                                 Modifier
-                                    .size(34.dp)
+                                    .size(44.dp)
                                     .clip(CircleShape)
                                     .background(colors.surfaceHover)
                                     .border(1.dp, colors.borderStrong, CircleShape),
@@ -628,7 +632,7 @@ private fun Composer(
                                 Icon(
                                     Icons.Filled.Stop,
                                     contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(21.dp),
                                     tint = colors.text,
                                 )
                             }
@@ -637,7 +641,7 @@ private fun Composer(
                     val sendCd = stringResource(R.string.action_send)
                     Box(
                         Modifier
-                            .size(44.dp)
+                            .size(52.dp)
                             .clip(CircleShape)
                             .clickable(enabled = canSend, role = Role.Button, onClick = onSend)
                             .semantics { contentDescription = sendCd },
@@ -645,7 +649,7 @@ private fun Composer(
                     ) {
                         Box(
                             Modifier
-                                .size(34.dp)
+                                .size(44.dp)
                                 .clip(CircleShape)
                                 .background(if (canSend) colors.accent else colors.surfaceHover),
                             contentAlignment = Alignment.Center,
@@ -653,7 +657,7 @@ private fun Composer(
                             Icon(
                                 Icons.Rounded.ArrowUpward,
                                 contentDescription = null,
-                                modifier = Modifier.size(18.dp),
+                                modifier = Modifier.size(24.dp),
                                 tint = if (canSend) colors.appBg else colors.textFaint,
                             )
                         }

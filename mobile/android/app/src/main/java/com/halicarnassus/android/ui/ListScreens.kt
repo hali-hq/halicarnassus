@@ -143,7 +143,7 @@ fun ProjectsScreen(
                             ProjectRow(project, threads) { onOpenProject(project.path) }
                             HorizontalDivider(
                                 color = colors.border.copy(alpha = colors.border.alpha * 0.6f),
-                                modifier = Modifier.padding(start = 64.dp),
+                                modifier = Modifier.padding(start = 68.dp),
                             )
                         }
                     }
@@ -173,12 +173,12 @@ private fun ProjectRow(project: ProjectInfo, threads: Map<String, ThreadInfo>, o
         Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .heightIn(min = 58.dp)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .heightIn(min = 64.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        ProjectAvatar(project, size = 36.dp)
+        ProjectAvatar(project, size = 40.dp)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 project.name,
@@ -323,7 +323,7 @@ fun ThreadsScreen(
                             ThreadListRow(row) { onOpenThread(row.thread.id) }
                             HorizontalDivider(
                                 color = colors.border.copy(alpha = colors.border.alpha * 0.55f),
-                                modifier = Modifier.padding(start = (46 + row.depth * 18).dp),
+                                modifier = Modifier.padding(start = (48 + row.depth * 18).dp),
                             )
                         }
                     }
@@ -363,8 +363,8 @@ private fun ThreadListRow(row: ThreadRow, onClick: () -> Unit) {
         Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .heightIn(min = 52.dp)
-            .padding(horizontal = 16.dp, vertical = 9.dp),
+            .heightIn(min = 58.dp)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (row.depth > 0) Spacer(Modifier.width((row.depth * 18).dp))
@@ -386,12 +386,12 @@ private fun ThreadListRow(row: ThreadRow, onClick: () -> Unit) {
                     Icon(
                         painterResource(R.drawable.ic_git_branch),
                         contentDescription = null,
-                        modifier = Modifier.size(12.dp),
+                        modifier = Modifier.size(14.dp),
                         tint = colors.textFaint,
                     )
                     Text(
                         branch,
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = CodeFont, fontSize = 12.sp),
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = CodeFont, fontSize = 14.sp),
                         color = colors.textFaint,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,

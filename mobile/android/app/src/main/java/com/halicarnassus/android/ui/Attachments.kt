@@ -80,19 +80,19 @@ fun AttachmentRow(attachments: List<Attachment>, onRemove: (Attachment) -> Unit,
     val shape = RoundedCornerShape(8.dp)
     Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         attachments.forEach { attachment ->
-            Box(Modifier.size(72.dp)) {
+            Box(Modifier.size(84.dp)) {
                 AsyncImage(
                     model = attachment.uri,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
-                        .size(72.dp)
+                        .size(84.dp)
                         .clip(shape)
                         .border(1.dp, colors.border, shape),
                 )
                 if (attachment.ref == null) {
                     PulsingDot(
-                        size = 10.dp,
+                        size = 11.dp,
                         modifier = Modifier.align(Alignment.Center),
                     )
                 }
@@ -100,7 +100,7 @@ fun AttachmentRow(attachments: List<Attachment>, onRemove: (Attachment) -> Unit,
                     onClick = { onRemove(attachment) },
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .size(28.dp)
+                        .size(32.dp)
                         .padding(2.dp)
                         .clip(CircleShape)
                         .background(colors.menuBg.copy(alpha = 0.9f)),
@@ -108,7 +108,7 @@ fun AttachmentRow(attachments: List<Attachment>, onRemove: (Attachment) -> Unit,
                     Icon(
                         Icons.Filled.Close,
                         stringResource(R.string.cd_remove_photo),
-                        Modifier.size(15.dp),
+                        Modifier.size(17.dp),
                         tint = colors.text,
                     )
                 }
