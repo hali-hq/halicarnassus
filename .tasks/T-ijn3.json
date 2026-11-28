@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795883362,
+  "description": "GPUI da3a2740 (in since 2026-11-28, T-gz74) keeps Taffy layout nodes between frames (zed-industries/zed#67222), but a node sized by a measure function can't stay cached: the closure is new every frame, so every text element and all its ancestors are laid out again each frame. #67223 adds `Window::request_keyed_measured_layout`, which takes a key describing everything the measured size depends on; while the key is unchanged, Taffy's cached sizes are kept.\n\nTo do:\n- Switch our `request_measured_layout` call in `src/ui/text_input.rs` (~line 1597) to the keyed form, with a key covering everything the size depends on (text content/version, font, size, wrap width inputs, placeholder, scale…). A key missing an input means stale layout: be thorough.\n- Look for other host elements with measured layouts (conversation text, markdown, plugin text nodes) that would benefit, and do the same where the key is cheap to compute.\n- Measure draws and main-thread time before and after on a test instance (AGENTS.md, Performance; release host), and put the numbers in the history entry. Read #67223's description for how GPUI expects the key to be built.",
+  "id": "T-ijn3",
+  "labels": [
+    "host",
+    "performance"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Keyed measured layout for text: let GPUI keep cached text sizes between frames",
+  "updated": 1795883362
+}

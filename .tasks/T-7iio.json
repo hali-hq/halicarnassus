@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795883358,
+  "description": "GPUI da3a2740 (in since 2026-11-28, T-gz74) adds `NativeView` (zed-industries/zed#67311, follow-up fixes #67316): an element that places an `NSView` in the window and composites it with the scene, so GPUI content can draw both under and over it. Zed's Delta uses it for a `WKWebView` in a pane with GPUI dialogs and toolbars over the page.\n\nOur browser pane (`src/ui/webview.rs`, ~2.2k lines) predates this: each page is a `WKWebView` in a holder view above GPUI's view, placed every frame by a canvas (`place`/`end_frame`). Since nothing GPUI draws can cover a native view, it hides pages while anything GPUI draws is over them (⌘K, Settings, approval cards, `Cover::AllBut`) and shows a WebKit snapshot instead.\n\nGoal: move pages onto `NativeView` so menus, dialogs and approval cards sit over the live page, and remove as much of the hide/snapshot/cover machinery as it makes redundant.\n\nRead first: GPUI's `NativeView` (crates/gpui + crates/gpui_macos/src/window/native_views.rs at rev da3a2740) and both PR descriptions, especially focus, first-responder, key-equivalent and mouse handling.\n\nKeep working: keyboard handoff (page takes keys on click, GPUI's ⌘-shortcuts still win, focus returns to GPUI), Mouse 4/5 navigation, site-permission prompts, `hal browser` (text, JS, screenshots: check screenshots still capture the page), video in a modal preview, pages in background tabs/panes, restart in place. Measure draws and main-thread time before and after (AGENTS.md, Performance).",
+  "id": "T-7iio",
+  "labels": [
+    "host",
+    "browser"
+  ],
+  "priority": 2,
+  "size": "l",
+  "status": "todo",
+  "title": "Browser pane: host pages with GPUI's NativeView so GPUI can draw over a live page",
+  "updated": 1795883358
+}
