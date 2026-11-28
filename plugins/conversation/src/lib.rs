@@ -2080,7 +2080,9 @@ fn thinking(thread: &str, id: u64, text: String, streaming: bool, expanded: bool
         .id(format!("think-{thread}-{id}"))
         .flex_row()
         .items_center()
-        .gap(6.)
+        // The same inset and gap as a tool call's row, so icons line up.
+        .gap(8.)
+        .px(8.)
         .text_sm()
         .text_color("text-faint")
         .hover(|s| s.text_color("text-muted"))
@@ -2099,7 +2101,7 @@ fn thinking(thread: &str, id: u64, text: String, streaming: bool, expanded: bool
         .when(expanded && has_text, |d| {
             d.child(
                 div()
-                    .ml(20.)
+                    .ml(28.)
                     .pl(12.)
                     .border_l(1.)
                     .border_color("border")
