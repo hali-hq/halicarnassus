@@ -132,6 +132,22 @@ To install into `/Applications/Halicarnassium.app` and restart an existing copy 
 ./scripts/install.sh
 ```
 
+### Signing local builds
+
+`scripts/bundle.sh` signs the bundle it builds. macOS ties its Local Network, Camera and Microphone grants to the signing identity. With an ad-hoc signature every rebuild looks like a new app, so it asks again, and wireless ADB or the phone's LAN connection stops working until you allow it. With a stable certificate the grants survive `scripts/install.sh` rebuilds. Unless `HAL_SIGN_IDENTITY` is set, it picks the first of these that `security find-identity -v -p codesigning` lists:
+
+1. a certificate named exactly **`Halicarnassus Dev`**
+2. an **`Apple Development:`** certificate (the first one, by SHA-1). Xcode creates one when you sign in with an Apple ID under Settings → Accounts.
+3. otherwise ad hoc (`-`), which works anywhere but forgets the grants
+
+Without an Apple Development certificate, you can make a self-signed one in **Keychain Access** once:
+
+1. **Keychain Access → Certificate Assistant → Create a Certificate…**
+2. Name `Halicarnassus Dev`, Identity Type **Self Signed Root**, Certificate Type **Code Signing**. Click **Create**, and it goes in the login keychain.
+3. Run `security find-identity -v -p codesigning` and check that `"Halicarnassus Dev"` is listed. The next `scripts/bundle.sh` prints `signed … (Halicarnassus Dev)`. The first time, macOS may ask to let `codesign` use the key: choose **Always Allow**.
+
+`HAL_SIGN_IDENTITY` overrides the choice: `-` for ad hoc, or a certificate's name or SHA-1. Release builds (`HAL_RELEASE_VERSION`) sign ad hoc unless it's set, and CI signs them again. Bundles never use the Hardened Runtime (`--options runtime`), because Wasmtime's JIT needs writable executable memory (T-a0wk).
+
 ### Halicarnassus vs. Halicarnassium
 
 Builds from source are named **Halicarnassium** (pale-blue icon `assets/AppIcon-pale-blue.icns`, bundle ID `dev.halicarnassus.source`, data folder `~/Library/Application Support/Halicarnassium`), so they run side by side with a release **Halicarnassus** build without colliding on threads, settings, or sockets. `build.rs` switches to Halicarnassus when `HAL_RELEASE_VERSION` is set.

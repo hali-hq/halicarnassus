@@ -64,7 +64,44 @@ cat > "$app/Contents/Info.plist" <<PLIST
        without these macOS ends the app instead. -->
   <key>NSCameraUsageDescription</key><string>A web page you allowed wants to use the camera.</string>
   <key>NSMicrophoneUsageDescription</key><string>A web page you allowed wants to use the microphone.</string>
+  <!-- Asked the first time the app reaches a device on this network: a paired phone,
+       wireless ADB, a dev server on another machine. -->
+  <key>NSLocalNetworkUsageDescription</key><string>Halicarnassus uses your local network to reach phones you've paired with it and development tools running on this network.</string>
 </dict>
 </plist>
 PLIST
+# Sign the whole bundle, so Info.plist is bound to it and macOS can tell one
+# build from the next. With a stable certificate ("Halicarnassus Dev", see
+# CONTRIBUTOR.md) it keeps the Local Network, Camera and Microphone grants
+# across rebuilds; ad hoc, it asks again after each one. HAL_SIGN_IDENTITY
+# picks the identity (`-` for ad hoc, or a certificate's name or SHA-1).
+# No Hardened Runtime (`--options runtime`): Wasmtime's JIT needs writable
+# executable memory, which it would forbid without an entitlement (T-a0wk).
+# Release builds are signed again by .github/workflows/release.yml.
+# Unset, a source build looks for "Halicarnassus Dev", then the first Apple
+# Development certificate (by SHA-1, which stays unambiguous when there are
+# several), then signs ad hoc. A release build signs ad hoc unless asked.
+identities=$(security find-identity -v -p codesigning 2>/dev/null || true)
+label=
+if [ -n "${HAL_SIGN_IDENTITY:-}" ]; then
+  identity=$HAL_SIGN_IDENTITY
+elif [ -n "${HAL_RELEASE_VERSION:-}" ]; then
+  identity=-
+elif printf '%s\n' "$identities" | grep -q '"Halicarnassus Dev"$'; then
+  identity="Halicarnassus Dev"
+else
+  dev=$(printf '%s\n' "$identities" | sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) "\(Apple Development: .*\)"$/\1 \2/p' | head -1)
+  if [ -n "$dev" ]; then
+    identity=${dev%% *} label=${dev#* }
+  else
+    identity=-
+  fi
+fi
+codesign --force --deep --sign "$identity" "$app"
+codesign --verify --deep --strict "$app"
+if [ "$identity" = - ]; then
+  echo "signed $app (ad-hoc)"
+else
+  echo "signed $app (${label:-$identity})"
+fi
 echo "built $app"
