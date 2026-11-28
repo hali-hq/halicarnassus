@@ -444,6 +444,7 @@ impl Settings {
                     .border_color("border")
                     .child(
                         div()
+                            .flex_none()
                             .mb(8.)
                             .flex_row()
                             .items_center()
@@ -465,7 +466,9 @@ impl Settings {
                                 ),
                             ),
                     )
-                    .children(nav),
+                    // The sections scroll under the search field once they
+                    // outgrow the window.
+                    .child(div().flex_1().min_h_0().scroll_y().flex_col().gap(2.).children(nav)),
             )
             .child(
                 div()
