@@ -23,11 +23,11 @@ path = "src/bin/hal-curtain.rs"
 [dependencies]
 # GPUI tracks Zed's main branch; the crates.io release lags by a year.
 # Pinned to a specific commit for reproducible builds — bump deliberately.
-gpui = { git = "https://github.com/zed-industries/zed", rev = "0a514d7ef59c6357878a244fdf8365d03c504767" }
+gpui = { git = "https://github.com/zed-industries/zed", rev = "da3a2740330a76c4c5985a4e34186962b5486db4" }
 # - `font-kit`: the macOS text system. Without it GPUI renders *no text at all*.
 # - `runtime_shaders`: compile Metal shaders at launch instead of build time, so
 #   we don't depend on Xcode's separately-downloaded Metal Toolchain component.
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "0a514d7ef59c6357878a244fdf8365d03c504767", features = ["font-kit", "runtime_shaders"] }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "da3a2740330a76c4c5985a4e34186962b5486db4", features = ["font-kit", "runtime_shaders"] }
 
 anyhow = "1"
 base64 = "0.23"
@@ -50,7 +50,7 @@ notify = { version = "9", default-features = false, features = ["macos_fsevent"]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 # Off-screen rasterization of plugin vector scenes to PNG (`src/plugins/vector_export.rs`;
 # already in the dependency tree through GPUI).
-resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 html5ever = "0.35"
 serde = { version = "1", features = ["derive"] }

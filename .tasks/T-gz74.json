@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795882403,
+      "by": "Paulius Imbrasas",
+      "text": "GPUI bumped to da3a2740 (zed#67486, CADisplayLink) on branch t-gz74-gpui-update, commit d3f3af50; resvg 0.46→0.49 to share GPUI's copy. Tests pass; test instance draws, watchdog nudge restarts the CADisplayLink and frames come back. Restart-in-place kept as backstop: remaining step is to remove it (keep detection + report) once a real wake on the external display passes with no frames-*.json in ~/Library/Logs/Halicarnassium/.",
+      "thread": "T-gz74: Update GPUI for CADisplayLink fix (zed#67486)"
+    }
+  ],
   "created": 1795620311,
   "description": "After the Mac wakes on an external monitor, the window can stop drawing while the app is otherwise fine (2026-11-24 22:44, 2026-11-25 09:04). The cause is GPUI's frame pacing on `CAMetalDisplayLink` (zed-industries/zed#65472, 2026-10-29): the link stays attached, unpaused and woken, yet never calls back. Upstream: zed-industries/zed#67004 (open; same Mac model; Zed freezes the same way after wake), #67295 (frames up to a minute late; gone with the old `CVDisplayLink` path), #67207 (closed as a duplicate).\n\nWorkaround in place (see `src/frames.rs` and docs/history/2026-11-25.md): the frame watchdog notices the silent window, tries a new display link, and if frames don't come back restarts the app in place.\n\nTo do:\n- Watch #67004 and update GPUI once a fix lands upstream; then check a wake on the external display no longer freezes (the frames reports in ~/Library/Logs/Halicarnassium/ stop appearing) and remove the restart from the watchdog (keep the detection and report).\n- If upstream takes long: carry a GPUI patch that switches a window whose link went silent to the `CVDisplayLink` frame source (keeping the Metal link otherwise, which avoids the 33 ms per-frame `nextDrawable` block on M5 Macs).\n- With the user's OK, add our findings (debug state showing attached/unpaused/woken but silent; the wake pattern) to #67004.",
   "id": "T-gz74",
@@ -11,5 +18,5 @@
   "size": "m",
   "status": "todo",
   "title": "Window stops drawing after wake or display change (GPUI CAMetalDisplayLink bug): replace the restart-in-place workaround with a real fix",
-  "updated": 1795620311
+  "updated": 1795882403
 }

@@ -3,20 +3,22 @@
 //! Three times the app has seemed frozen after the Mac woke on an external
 //! monitor (T-y0yc). The third time (2026-11-24, 22:44) its main thread was
 //! fine: it handled keys, and quit the moment it was asked. What had stopped
-//! was the window drawing. GPUI draws when the window's `CAMetalDisplayLink`
-//! calls back, and the link only does when it can hand over a drawable for
-//! the display the layer is on. Around a wake displays come and go (the
-//! system log said "invalid display identifier" on our main thread). The
-//! fourth time (2026-11-25, 09:04) this module's report showed the link
-//! attached, unpaused and asked for a frame, yet silent, even one made two
-//! minutes after the wake: not a link GPUI forgot to start.
+//! was the window drawing. GPUI then drew when the window's
+//! `CAMetalDisplayLink` called back, and the link only does when it can hand
+//! over a drawable for the display the layer is on. Around a wake displays
+//! come and go (the system log said "invalid display identifier" on our main
+//! thread). The fourth time (2026-11-25, 09:04) this module's report showed
+//! the link attached, unpaused and asked for a frame, yet silent, even one
+//! made two minutes after the wake: not a link GPUI forgot to start.
 //!
-//! It's GPUI's bug, not ours: its frame pacing moved to `CAMetalDisplayLink`
-//! on 2026-10-29 (zed-industries/zed#65472), and Zed's own windows freeze
-//! the same way after a wake (#67004, open). Resizing or hiding the window
-//! doesn't bring it back there; restarting does. Until upstream fixes it
-//! (T-gz74), this restarts the app in place, which keeps every conversation
-//! and terminal running.
+//! It was GPUI's bug, not ours: its frame pacing moved to
+//! `CAMetalDisplayLink` on 2026-10-29 (zed-industries/zed#65472), and Zed's
+//! own windows froze the same way after a wake (#67004). Upstream replaced it
+//! with the view's `CADisplayLink` (#67486, 2026-11-27), which AppKit keeps
+//! on the right display itself. Until a wake on the external display is seen
+//! to pass without a `frames-*.json` report (T-gz74), this still restarts the
+//! app in place as a backstop, which keeps every conversation and terminal
+//! running.
 //!
 //! So after a wake, a change of displays, or the window becoming visible, a
 //! probe asks for a frame every [`EVERY`] for [`WATCH`]. When one hasn't come
@@ -25,8 +27,9 @@
 //!   window's screen and scale, its frame source and whether it's attached;
 //!   window titles left out) is kept for the report;
 //! - GPUI's view is marked as needing display: AppKit has it draw at once,
-//!   and GPUI makes a new display link. That frame doesn't count: the check
-//!   waits [`SETTLE`] and asks for one the new link must deliver;
+//!   and GPUI stops and restarts its display link. That frame doesn't count:
+//!   the check waits [`SETTLE`] and asks for one the restarted link must
+//!   deliver;
 //! - if none comes, the report goes to `frames-<time>.json` beside
 //!   `app.log`, and the app restarts in place. Not in its first
 //!   [`GRACE`]: a fresh start that's frozen too would restart for ever.
