@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795883818,
+  "description": "Every thread that launches a test instance reinvents this. A fresh `HAL_DATA_DIR` opens on the welcome screen, which takes input and covers screenshots, and has no project, so there's no composer. Agents hand-wrote `plugin-data/hal.onboarding.json`, `index.json` or sqlite rows, scripted `key:next` clicks, or copied the live database while it was locked (seen in ~12 threads, 2026-11-25 to 2026-11-28).\n\nAdd `HAL_*` hooks in `src/dev.rs`, e.g. `HAL_SKIP_ONBOARDING=1` and a way to open a given folder as a project (or document that a path argument does). Then replace the `key:skip` step in AGENTS.md's \"Setting up a test instance\" with them.",
+  "id": "T-i7oq",
+  "labels": [
+    "host"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Test hooks: skip onboarding and seed a project in a fresh data dir",
+  "updated": 1795883818
+}

@@ -1,7 +1,7 @@
 # Working on Halicarnassus
 
 Start with `CONTRIBUTOR.md` to see how the app fits together. The `halicarnassus:ui-plugins` skill
-covers plugin work. This file is about how we track work.
+covers plugin work. This file is about how we work: tracking, git, testing and merging.
 
 **`hal …` below means the `hal` tool** (`mcp__hal__hal`; load it with ToolSearch
 `select:mcp__hal__hal` the first time), with the command's words as its `args` list:
@@ -9,6 +9,26 @@ covers plugin work. This file is about how we track work.
 the app draws tool calls as tidy rows and Bash calls as raw shell. The CLI is only for test
 instances (`HAL_DATA_DIR=/tmp/<name> hal …`, which the tool can't reach), scripts and
 background commands.
+
+## Every provider reads this
+
+Threads here run on Claude Code, Codex, Antigravity and local models, and this file is the one
+piece of guidance they all read. Claude's skills and memory don't reach the others.
+
+- **Hali has four providers:** Claude Code, Codex, Antigravity and Local. Shared plugins draw
+  the UI; providers only supply data and the actions they support. Don't add a
+  provider-specific renderer for something a shared view already shows. When you add or fix
+  provider support, compare it end to end with the Claude path, and look for Claude-only text
+  or commands left in shared UI.
+- **Reviews without a Skill tool.** `rust-lint` (`lint.py`) is not the review, and reading the
+  skill yourself isn't either. Start a reviewer thread (`hal thread new`) whose brief is
+  `.claude/skills/rust-review/SKILL.md` over your branch's diff, and fix what it finds. Every
+  Rust change that reaches `main` gets a review by an agent that didn't write it, plugin-only
+  commits made straight on `main` included.
+- **Sandboxed shells.** A command that fails with a sandbox or permission error has told you
+  nothing: rerun it outside the sandbox before reporting a result. Git writes from a worktree,
+  cargo, `hal` on a test instance's socket and launching the app usually need that, so ask for
+  it on the first call rather than retrying.
 
 ## Vague feature requests: ask first
 
@@ -18,6 +38,16 @@ how it's reached (click, keys), what it replaces and what it leaves alone. Use
 `AskUserQuestion` and offer concrete options, with a sketch or screenshot when that's clearer.
 A wrong guess costs a build, a merge and a revert. A question costs one turn. Skip this only
 when there's one obvious reading.
+
+Asking is for features, not for everything:
+
+- **Bug fixes cover the siblings.** If the same bug is in similar components (every dropdown,
+  every pane), fix them all without asking.
+- **Making something generic:** the existing implementation is the spec. Extend it to the other
+  providers or plugins rather than redesigning it.
+- **Ask everything in one go,** not one question per turn.
+- **A question isn't an order.** When the user asks why or whether, answer, and change nothing
+  until they ask for it.
 
 ## Plans: the task tracker (`.tasks/`)
 
@@ -58,7 +88,11 @@ How to use it:
 
 - **Asked to do it now:** just do it. Don't file an issue. Log it in history once it lands.
 - **Mentioned for later** (a fix, feature or idea that isn't the current task): file an issue
-  the moment it comes up. `todo` for work that's wanted, `backlog` for ideas.
+  the moment it comes up. `todo` for work that's wanted, `backlog` for ideas. Commit the new
+  `.tasks/<id>.json` on `main` right away, on its own: worktrees and other threads can't see an
+  uncommitted issue.
+- **Which tracker:** `hal call tasks` works on the folder the thread was started in (the main
+  checkout or its worktree), not your shell's. Pass `--project <absolute path>` to reach another.
 - **Not clear which:** ask the user rather than guessing.
 - **Starting an issue:** claim it (`hal call tasks claim <id>`; by hand, set `in-progress` and
   add a comment naming your thread and worktree/branch). Unclaim it, or set it back to `todo`,
@@ -75,7 +109,9 @@ How to use it:
 - **What to log:** an entry for every change that lands and every decision made, with the
   reason. A rejected approach counts as a decision. Entries are short: a `###` heading, then
   what changed or was decided, why, and where (files, commits, branches). Never rewrite an
-  earlier entry. If things changed, add a new one that says so.
+  earlier entry. If things changed, add a new one that says so. Append with an edit; never
+  write the whole file back, since other threads' entries may be in it uncommitted.
+  `.gitattributes` merges these files as a union, so parallel appends merge without conflicts.
 - **Closing a day:** before your first history entry on a new day, check earlier day files for
   a `## Summary`. Any file without one gets a 3–6 line summary at the top, plus a one-line entry
   in `docs/history/README.md`. That index is the place to look things up first; open a day file
@@ -88,9 +124,15 @@ The user usually has several threads working on this repo at once.
 - **See what others are doing** before touching host code (`src/`, the WIT, the SDK):
   - `git worktree list`
   - `git -C <worktree> status`
-  - the app's thread list and thread show commands for live status and recent items. For SQL
-    inspection, use a consistent offline copy of `conversations.sqlite` including any outstanding WAL.
-    `threads.metadata` holds title and cwd. `items` holds transcript entries ordered by position.
+  - the app's thread list and thread show commands for live status and recent items. For SQL,
+    use `hal query` (its `--help` lists the tables and columns; `thread_stats` has title, cwd
+    and archived), or a consistent offline copy of `conversations.sqlite` including any
+    outstanding WAL. `items` holds transcript entries ordered by position.
+- **The main checkout is shared.** Other threads' uncommitted edits sit in the same files.
+  Stage only your own changes (explicit paths or `git add -p`, never `git add -A`) and read
+  `git diff --cached` before committing. Before squash-merging, check `git status` on `main` is
+  clean; if a merge can't be finished, `git merge --abort` rather than leaving `main` conflicted.
+  Never copy files from a worktree into `main`: merge the branch again.
 - **Do non-trivial or host-side work in a new worktree.** Wait for overlapping work to land
   first when the user asks you to.
 - **Docs edits in worktrees:** issues and history files get edited on several branches,
@@ -106,6 +148,10 @@ The user usually has several threads working on this repo at once.
   - Workers report by `hal thread send <coordinator> --queue`. That fails while the coordinator
     waits on a question to the user, so ask questions between reports, and check a quiet
     worker's thread file before assuming it's still busy.
+  - Coordinator to worker: anything that changes what the worker is doing goes as a plain
+    `hal thread send`, which steers its current turn. Use `--queue` only for FYIs: a queued
+    message can't be taken back, so it arrives even after plans change.
+  - Start a fresh worker for a new task once a worker's context is mostly full.
   - Before merging, see what conflicts with `git merge-tree --write-tree main <branch>` (and
     stop if it does: don't chain the merge after it). After merging branches that touched the
     same crate, run that workspace's tests again: tests can disagree when git merges cleanly.
@@ -128,7 +174,10 @@ So waste turns into lag, not just into heat.
 - **Keep render cheap and slow work off the main thread** (see the review skill's
   `project.md`). That includes file reads and writes on every event or plugin call:
   after the Mac wakes, its security checks can make each one slow, and the window froze
-  for a minute that way once. In a plugin, slow work goes in a worker (`hal_sdk::worker`).
+  for a minute that way once. Reviews keep finding the same calls: `canonicalize`,
+  `metadata`, git lookups, `fsync`, `remove_file` and joining a thread, inside `render`,
+  `cx.update` or a host call. Look for them in your diff before reporting.
+  In a plugin, slow work goes in a worker (`hal_sdk::worker`).
   Use one when the main thread would wait on I/O, or when the answer is much smaller than
   the work, not to reshape data the plugin must decode again. Measure with
   `HAL_SLOW_CALLS=<ms>` on a release build first.
@@ -173,6 +222,26 @@ So waste turns into lag, not just into heat.
   with the CLI, `HAL_DATA_DIR=/tmp/<name> "$HAL_CLI" …` in Bash (the tool only reaches the app
   you run in), which wins over the `HAL_SOCKET` your thread inherits from that app. The other `HAL_*` test hooks are documented at the top of
   `src/dev.rs`; `HAL_RESTART_AT` tests restarting in place.
+- **Setting up a test instance:**
+  - A worktree's own `./target/debug/halicarnassus` loads that worktree's `plugins/`, so it's
+    how you try a branch's plugins too. The installed app (and `hal build`) builds from the
+    main checkout. Don't copy wasm or sources into a data dir, and don't merge just to test.
+  - Start it as a background command with its output in a log, not as a blocking one, and
+    wait until `whoami` answers on its data dir (not until a socket file appears).
+  - `HAL_GRANT_ALL=1` skips capability prompts. A fresh data dir opens on the welcome screen:
+    `hal click key:skip hal.onboarding` gets past it.
+  - To seed real conversations, copy the database with `sqlite3 <db> ".backup <copy>"`, not `cp`.
+- **Tests and scratch scripts never touch the real data dir.** Before calling a helper from a
+  test, check whether it saves anything. A test once overwrote the user's `ui.json` and lost
+  their plugin grants.
+- **Show visible changes before merging them.** Screenshot the panel you changed (including
+  its overflow case, like a list that now has to scroll) and show it in the conversation with
+  `hal call preview show <png>`, not as a path. Before telling the user how to try something,
+  run that exact path yourself. A new pane or command needs search keywords, so ⌘K finds it.
+- **Clean up after yourself.** Remove the `/tmp` copies, target dirs, data dirs and app copies
+  you made. Scratch files go in `/tmp`, never in the checkout.
+- **Keep `main` clean.** If lint, a build warning or a flaky test shows up that isn't yours,
+  fix it when it's tiny, otherwise file an issue. Don't re-check it and step around it.
 - **Shut test instances down when you're done** with them, before you report back. The user
   shouldn't find leftover windows. Also stop the old one before relaunching after a
   rebuild: a leftover instance on the same data dir keeps the socket, so `hal` keeps talking
@@ -194,6 +263,15 @@ So waste turns into lag, not just into heat.
   `hal whoami`'s `host:` line says whether the host is behind that tree, and so whether a
   rebuild and restart would change anything.
 
+## Repo facts
+
+- Check `hal help` or `hal <cmd> --help` before a subcommand or flag you haven't used. Plugin
+  ids are `hal.<name>`.
+- Plugin crates are named after their folder (`-p conversation`). The host has no lib target:
+  `cargo test --bin halicarnassus`.
+- `plugins/sdk/src/bindings.rs` is generated. On a conflict, resolve the WIT and regenerate it
+  (`cargo run --manifest-path plugins/sdk/gen/Cargo.toml`); don't merge it by hand.
+
 ## "Merge and install"
 
 When the user says **merge and install**, do all of these. You don't need to wait for those
@@ -209,7 +287,8 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    alongside the code and tests on the branch so they land together.
 3. **Squash-merge each finished branch into one commit on main.** From the main checkout,
    run `git merge --squash <branch>`, inspect the staged diff, then `git commit` with a
-   message describing the completed change. A Claude Code session in a worktree can use
+   message describing the completed change. Never `git merge --no-ff`: `main` gets one
+   commit per branch. A Claude Code session in a worktree can use
    `ExitWorktree` with `keep` to return to the main checkout for this step.
 4. Push immediately with `git push origin main`. If the remote advanced, fetch it, rebase
    the unpublished squash commit onto `origin/main`, and verify the result before pushing.
@@ -235,7 +314,7 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    its worktree and deleting the branch. Git's ancestry check cannot recognize a squash
    merge, so use `git branch -D <branch>` only after verifying that tip landed in full.
 
-"Merge" on its own means steps 1–4 and 6 (pushing included). Skip the install only when the
+"Merge" on its own means all of these steps, install included. Skip the install only when the
 user says so.
 
 ## Releases

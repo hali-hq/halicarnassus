@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795883816,
+  "description": "Agents re-check these as \"not mine\" in nearly every lint or test run (found in ~15 threads, 2026-11-25 to 2026-11-28). Fix them once so `lint.py` and builds on `main` come back clean:\n\n- `src/ui/text_input.rs:1918-1922`: 3 `clippy::reversed_empty_ranges` errors in tests. The `#[expect]` at line 1900 doesn't cover them; `lint.py` exits 1 on every run.\n- `src/ui/selection.rs:59`: dead-code warning `field bounds is never read`, printed by every host build.\n- `watcher::tests::events_arrive_once_per_burst` flakes in full test runs (one thread needed five runs).\n\nFrom the AGENTS.md review of recent threads.",
+  "id": "T-aga2",
+  "labels": [
+    "host"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Clear the lint and test noise every thread trips over on main",
+  "updated": 1795883816
+}

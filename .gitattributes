@@ -1,0 +1,2 @@
+# Parallel branches all append to the same day file: keep both sides.
+docs/history/*.md merge=union
