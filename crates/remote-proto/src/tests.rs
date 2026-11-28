@@ -387,3 +387,155 @@ fn welcome_paths_are_checked_like_the_link() {
     assert!(mac_id_ok(MAC));
     assert!(!mac_id_ok(&MAC.to_uppercase()) && !mac_id_ok(&MAC[1..]));
 }
+
+fn plain_summary() -> ThreadSummary {
+    ThreadSummary {
+        id: "t".into(),
+        title: None,
+        project: "/p".into(),
+        cwd: "/p".into(),
+        branch: None,
+        status: ThreadStatus::Idle,
+        needs_input: false,
+        unseen: false,
+        updated_at: 1,
+        parent: None,
+        model: None,
+        model_id: None,
+        model_name: None,
+        effort: None,
+        effort_levels: vec![],
+        mode: None,
+        context: None,
+    }
+}
+
+#[test]
+fn summaries_from_an_older_mac_have_no_model_details_or_context() {
+    let old = json!({
+        "id": "t", "project": "/p", "cwd": "/p", "status": "idle",
+        "needs_input": false, "unseen": false, "updated_at": 1
+    });
+    let summary: ThreadSummary = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(summary, plain_summary());
+    // And a summary with none of them reads as the old one did.
+    assert_eq!(round_trip(&plain_summary()), old);
+}
+
+#[test]
+fn summaries_carry_effort_mode_and_context() {
+    let summary = ThreadSummary {
+        model: Some("hal.claude:opus".into()),
+        model_id: Some("hal.claude:claude-opus-5-5".into()),
+        model_name: Some("Opus 5.5".into()),
+        effort: Some("medium".into()),
+        effort_levels: vec!["low".into(), "medium".into(), "high".into()],
+        mode: Some(PermissionMode::AcceptEdits),
+        context: Some(ContextUsage {
+            total_tokens: 52_000,
+            max_tokens: 200_000,
+            auto_compact_at: Some(167_000),
+            slices: vec![
+                ContextSlice {
+                    id: "messages".into(),
+                    name: "Messages".into(),
+                    tokens: 40_000,
+                    kind: ContextKind::Used,
+                },
+                ContextSlice {
+                    id: "free_space".into(),
+                    name: "Free space".into(),
+                    tokens: 148_000,
+                    kind: ContextKind::Free,
+                },
+            ],
+            message_parts: vec![ContextPart { name: "Tool results".into(), tokens: 30_000 }],
+        }),
+        ..plain_summary()
+    };
+    let json = round_trip(&summary);
+    assert_eq!(json["effort"], "medium");
+    assert_eq!(json["mode"], "accept_edits");
+    assert_eq!(json["model_name"], "Opus 5.5");
+    assert_eq!(json["context"]["max_tokens"], 200_000);
+    assert_eq!(json["context"]["slices"][1]["kind"], "free");
+    assert_eq!(json["context"]["message_parts"][0]["tokens"], 30_000);
+    // An older app reads it all the same, skipping what it doesn't know.
+    #[derive(Deserialize)]
+    struct OldSummary {
+        id: String,
+        model: Option<String>,
+    }
+    let old: OldSummary = serde_json::from_value(json).unwrap();
+    assert_eq!((old.id.as_str(), old.model.as_deref()), ("t", Some("hal.claude:opus")));
+}
+
+#[test]
+fn unknown_modes_and_context_kinds_are_read_not_refused() {
+    let summary: ThreadSummary = serde_json::from_value(json!({
+        "id": "t", "project": "/p", "cwd": "/p", "status": "idle",
+        "needs_input": false, "unseen": false, "updated_at": 1,
+        "mode": "yolo",
+        "context": {"total_tokens": 1, "max_tokens": 2,
+                    "slices": [{"id": "x", "name": "X", "tokens": 1, "kind": "sideways"}]}
+    }))
+    .unwrap();
+    assert_eq!(summary.mode, Some(PermissionMode::Unknown));
+    let context = summary.context.unwrap();
+    assert_eq!(context.slices[0].kind, ContextKind::Unknown);
+    assert_eq!(context.auto_compact_at, None);
+}
+
+#[test]
+fn model_effort_and_mode_changes_are_requests() {
+    let set_model = ClientMessage {
+        id: 1,
+        request: Request::SetModel {
+            thread: "t".into(),
+            model: "hal.claude:claude-sonnet-5-5".into(),
+            effort: Some("high".into()),
+        },
+    };
+    assert_eq!(
+        round_trip(&set_model),
+        json!({"id": 1, "request": "set_model", "thread": "t",
+               "model": "hal.claude:claude-sonnet-5-5", "effort": "high"})
+    );
+    let bare = ClientMessage {
+        id: 2,
+        request: Request::SetModel { thread: "t".into(), model: "m".into(), effort: None },
+    };
+    assert_eq!(
+        round_trip(&bare),
+        json!({"id": 2, "request": "set_model", "thread": "t", "model": "m"})
+    );
+    let effort = ClientMessage {
+        id: 3,
+        request: Request::SetEffort { thread: "t".into(), effort: "low".into() },
+    };
+    assert_eq!(
+        round_trip(&effort),
+        json!({"id": 3, "request": "set_effort", "thread": "t", "effort": "low"})
+    );
+    let mode = ClientMessage {
+        id: 4,
+        request: Request::SetMode { thread: "t".into(), mode: PermissionMode::Plan },
+    };
+    assert_eq!(
+        round_trip(&mode),
+        json!({"id": 4, "request": "set_mode", "thread": "t", "mode": "plan"})
+    );
+    // An older Mac reads them as requests it doesn't know, and says so.
+    #[derive(Deserialize)]
+    #[serde(tag = "request", rename_all = "snake_case")]
+    enum OldRequest {
+        Stop {
+            #[expect(dead_code, reason = "only its tag is read")]
+            thread: String,
+        },
+        #[serde(other)]
+        Unknown,
+    }
+    let old: OldRequest = serde_json::from_value(serde_json::to_value(&set_model).unwrap()).unwrap();
+    assert!(matches!(old, OldRequest::Unknown));
+}

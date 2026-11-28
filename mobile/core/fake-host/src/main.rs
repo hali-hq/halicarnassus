@@ -19,10 +19,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use hal_remote_proto::secure::{self, Channel, HostOpening, Refusal, RefusalReason};
 use hal_remote_proto::{
-    self as proto, Answer, ClientMessage, Event, ImageRef, Item, ItemKind, Mode, Model, NewThread,
-    Notification, NotificationKind, Permission, Project, Question, QuestionOption, ReplyResult,
-    Request, Response, ServerMessage, ThreadStatus, ThreadSummary, Tool, ToolOutput, Transcript,
-    Upload, Welcome,
+    self as proto, Answer, ClientMessage, ContextKind, ContextPart, ContextSlice, ContextUsage,
+    Event, ImageRef, Item, ItemKind, Mode, Model, NewThread, Notification, NotificationKind,
+    Permission, PermissionMode, Project, Question, QuestionOption, ReplyResult, Request, Response,
+    ServerMessage, ThreadStatus, ThreadSummary, Tool, ToolOutput, Transcript, Upload, Welcome,
 };
 use tungstenite::{Message, WebSocket};
 
@@ -218,6 +218,16 @@ impl World {
             },
         );
         self.thread_mut("t-backoff").unseen = true;
+        // Context windows filling at different rates: calm, warming, nearly
+        // full; the newest threads haven't reported yet.
+        for (id, total) in
+            [("t-hal", 52_000), ("t-backoff", 144_000), ("t-site", 18_500), ("t-dark", 158_000)]
+        {
+            self.thread_mut(id).context = Some(context(total));
+        }
+        let site = self.thread_mut("t-site");
+        set_model(site, &models()[1], None);
+        self.thread_mut("t-dark").mode = Some(PermissionMode::AcceptEdits);
     }
 
     fn add_thread(
@@ -245,9 +255,16 @@ impl World {
                 unseen: false,
                 updated_at: now(),
                 parent: parent.map(str::to_owned),
-                model: Some("claude:opus".into()),
+                model: None,
+                model_id: None,
+                model_name: None,
+                effort: None,
+                effort_levels: vec![],
+                mode: Some(PermissionMode::Auto),
+                context: None,
             },
         );
+        set_model(self.thread_mut(id), &models()[0], Some("medium"));
         self.items.insert(id.into(), Vec::new());
         if let Some(p) = self.projects.iter_mut().find(|p| p.path == project) {
             p.threads.insert(0, id.into());
@@ -867,6 +884,10 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             }))
         }
         Request::NewThread(new) => {
+            // As the Mac does: refused, not started in the default mode.
+            if new.mode == Some(PermissionMode::Unknown) {
+                return err("The Mac's app doesn't know that mode: update it.");
+            }
             let id = format!("t-{}", random_hex(3));
             let Some(project) =
                 w.projects.iter().find(|p| new.cwd.starts_with(&p.path)).map(|p| p.path.clone())
@@ -879,7 +900,13 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 "new thread {id}: worktree={worktree:?} model={model:?} effort={effort:?} mode={mode:?}"
             );
             w.add_thread(&id, &project, &title, worktree.as_deref(), None);
-            w.thread_mut(&id).model = model;
+            let list = models();
+            if let Some(m) = model.and_then(|v| list.into_iter().find(|m| m.value == v)) {
+                set_model(w.thread_mut(&id), &m, effort.as_deref());
+            }
+            if let Some(mode) = mode {
+                w.thread_mut(&id).mode = Some(mode);
+            }
             let images = images.into_iter().map(|u| ImageRef(u.0)).collect();
             w.push(&id, ItemKind::User { text: prompt.clone(), images, sender: None });
             w.tell_projects();
@@ -998,6 +1025,58 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             w.uploads.insert(id.clone(), (media_type, bytes));
             ok(Response::Uploaded { upload: Upload(id) })
         }
+        Request::SetModel { thread, model, effort } => {
+            let Some(m) = models().into_iter().find(|m| m.value == model) else {
+                return err("That model isn't on the Mac now");
+            };
+            if let Some(e) = &effort
+                && !m.effort_levels.contains(e)
+            {
+                return err(&format!("{} doesn't take {e} effort.", m.display_name));
+            }
+            let Some(t) = w.threads.get_mut(&thread) else { return err("No such thread") };
+            let provider = |v: &str| v.split_once(':').map(|(p, _)| p.to_owned());
+            let started = t.context.is_some() || t.status == ThreadStatus::Running;
+            if started && t.model.as_deref().and_then(provider) != provider(&m.value) {
+                return err(&format!(
+                    "This thread runs on {}. Start a new thread to use {}.",
+                    if t.model.as_deref().is_some_and(|v| v.starts_with("codex:")) {
+                        "Codex"
+                    } else {
+                        "Claude Code"
+                    },
+                    m.provider,
+                ));
+            }
+            eprintln!("set model {thread}: {model} effort={effort:?}");
+            set_model(t, &m, effort.as_deref());
+            // The window's size depends on the model.
+            if let Some(c) = &t.context {
+                t.context = Some(context(c.total_tokens));
+            }
+            w.tell_thread(&thread);
+            ok(Response::Done)
+        }
+        Request::SetEffort { thread, effort } => {
+            let Some(t) = w.threads.get_mut(&thread) else { return err("No such thread") };
+            if !t.effort_levels.contains(&effort) {
+                return err("This thread's model doesn't take that effort");
+            }
+            eprintln!("set effort {thread}: {effort}");
+            t.effort = Some(effort);
+            w.tell_thread(&thread);
+            ok(Response::Done)
+        }
+        Request::SetMode { thread, mode } => {
+            if mode == PermissionMode::Unknown {
+                return err("This Mac doesn't know that mode");
+            }
+            let Some(t) = w.threads.get_mut(&thread) else { return err("No such thread") };
+            eprintln!("set mode {thread}: {mode:?}");
+            t.mode = Some(mode);
+            w.tell_thread(&thread);
+            ok(Response::Done)
+        }
         Request::Hello { .. } => err("Already said hello"),
         Request::Unknown => err("This Mac doesn't know that request"),
     }
@@ -1015,15 +1094,75 @@ fn models() -> Vec<Model> {
     vec![
         model(
             "claude:opus",
-            "Opus",
+            "Opus 5.5",
             "Claude Code",
             &["low", "medium", "high", "xhigh", "max"],
             true,
         ),
-        model("claude:sonnet", "Sonnet", "Claude Code", &["low", "medium", "high"], false),
-        model("claude:haiku", "Haiku", "Claude Code", &[], false),
-        model("codex:gpt", "GPT", "Codex", &["low", "medium", "high"], false),
+        model("claude:sonnet", "Sonnet 5.5", "Claude Code", &["low", "medium", "high"], false),
+        model("claude:haiku", "Haiku 5.5", "Claude Code", &[], false),
+        model("codex:gpt", "GPT-5.5", "Codex", &["low", "medium", "high"], false),
     ]
+}
+
+/// Put `thread` on model `m`, at `effort` if it takes it, else keeping its
+/// own if it takes that, else high (or the model's top level), as the Mac
+/// pins it.
+fn set_model(thread: &mut ThreadSummary, m: &Model, effort: Option<&str>) {
+    let levels = &m.effort_levels;
+    let takes = |e: &&str| levels.iter().any(|l| l == e);
+    let effort = effort
+        .filter(takes)
+        .or(thread.effort.as_deref().filter(takes))
+        .or(levels.iter().any(|l| l == "high").then_some("high"))
+        .or(levels.last().map(String::as_str))
+        .map(str::to_owned);
+    thread.model = Some(m.value.clone());
+    thread.model_id = Some(m.value.clone());
+    thread.model_name = Some(m.display_name.clone());
+    thread.effort_levels = levels.clone();
+    thread.effort = effort;
+}
+
+/// A 200k context window `total` tokens full, split as Claude Code reports it.
+fn context(total: u64) -> ContextUsage {
+    const MAX: u64 = 200_000;
+    const BUFFER: u64 = 33_000;
+    let total = total.min(MAX - BUFFER);
+    let fixed =
+        [("system_prompt", "System prompt", 3_100), ("system_tools", "System tools", 11_400)];
+    let fixed_sum: u64 = fixed.iter().map(|(_, _, t)| t).sum();
+    let messages = total.saturating_sub(fixed_sum);
+    let slice = |id: &str, name: &str, tokens: u64, kind| ContextSlice {
+        id: id.into(),
+        name: name.into(),
+        tokens,
+        kind,
+    };
+    let mut slices: Vec<ContextSlice> =
+        fixed.iter().map(|(id, name, t)| slice(id, name, *t, ContextKind::Used)).collect();
+    slices.push(slice("messages", "Messages", messages, ContextKind::Used));
+    slices.push(slice("autocompact_buffer", "Autocompact buffer", BUFFER, ContextKind::Buffer));
+    slices.push(slice(
+        "free_space",
+        "Free space",
+        MAX - BUFFER - total.max(fixed_sum),
+        ContextKind::Free,
+    ));
+    let part =
+        |name: &str, share: u64| ContextPart { name: name.into(), tokens: messages * share / 100 };
+    ContextUsage {
+        total_tokens: total.max(fixed_sum),
+        max_tokens: MAX,
+        auto_compact_at: Some(MAX - BUFFER),
+        slices,
+        message_parts: vec![
+            part("Tool results", 58),
+            part("Tool calls", 17),
+            part("Assistant messages", 15),
+            part("User messages", 10),
+        ],
+    }
 }
 
 /// Stream a made-up reply into `thread`, a few words at a time, then end the
@@ -1098,6 +1237,9 @@ fn stream_reply(world: Shared, thread: String, prompt: String) {
         let t = w.thread_mut(&thread);
         t.status = ThreadStatus::Idle;
         t.unseen = true;
+        // Each turn fills the window a little more.
+        let before = t.context.as_ref().map_or(14_500, |c| c.total_tokens);
+        t.context = Some(context(before + 2_400));
         w.tell_thread(&thread);
         let kind = if stopped { NotificationKind::Failed } else { NotificationKind::Finished };
         w.notify(&thread, kind, "Done, and all tests pass.");

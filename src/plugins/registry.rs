@@ -2436,6 +2436,8 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 if readiness_changed {
                     crate::project::forget_probes(plugin_id, cx);
                 }
+                // Phones name threads' models by the catalog.
+                crate::remote::providers_changed(cx);
             }
             Effect::ImportsChanged => bump_epoch(cx),
             Effect::ImportRefresh => crate::import::refresh(cx),

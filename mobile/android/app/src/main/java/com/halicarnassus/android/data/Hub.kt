@@ -424,6 +424,12 @@ class Hub(private val app: Application) : Platform {
 
     suspend fun stop(thread: String) = client.stop(thread)
 
+    /** Switch a thread's model (a [ModelInfo.value] for its folder), and its effort with it. */
+    suspend fun setModel(thread: String, model: String, effort: String?) =
+        client.setModel(thread, model, effort)
+
+    suspend fun setEffort(thread: String, effort: String) = client.setEffort(thread, effort)
+
     suspend fun answerPermission(thread: String, item: Long, allow: Boolean, remember: Boolean) =
         client.answerPermission(thread, item, allow, remember)
 

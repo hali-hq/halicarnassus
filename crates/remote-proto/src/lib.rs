@@ -245,6 +245,24 @@ pub enum Request {
     /// Hand the host an image to attach to a later [`Request::Send`] or
     /// [`Request::NewThread`]. Answered with [`Response::Uploaded`].
     Upload { name: String, media_type: String, data_base64: String },
+    /// Switch a thread to another model ([`Model::value`], as
+    /// [`Request::Models`] lists them for its folder), and to `effort` (one
+    /// of that model's [`Model::effort_levels`]) with it. Left out, the
+    /// thread keeps its effort if the new model takes it, else it gets the
+    /// one the Mac would pick. A thread that has started stays on its
+    /// provider: switching it to another's model is an error. Answered with
+    /// [`Response::Done`]; the change comes back in an [`Event::Thread`].
+    SetModel {
+        thread: String,
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
+    /// Change a thread's effort: one of its model's
+    /// [`ThreadSummary::effort_levels`]. Answered with [`Response::Done`].
+    SetEffort { thread: String, effort: String },
+    /// Change what a thread may do unasked. Answered with [`Response::Done`].
+    SetMode { thread: String, mode: PermissionMode },
     /// One this host doesn't know yet (from a newer app): answer it with an
     /// error reply, keeping the connection.
     #[serde(other)]
@@ -309,6 +327,10 @@ pub enum PermissionMode {
     Plan,
     /// Never ask.
     FullAccess,
+    /// One this peer doesn't know yet (from a newer one): a host refuses
+    /// to set it; an app shows no mode.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -505,8 +527,79 @@ pub struct ThreadSummary {
     /// under that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// The model it runs, as the Mac stores it (a provider's value, or an
+    /// exact id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// That model's [`Model::value`], when the Mac's catalog knows it: what
+    /// to match against [`Request::Models`] to mark the current one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// What the Mac's composer calls the model ("Opus 5.5"). Left out by
+    /// an older Mac; the app then makes do with `model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
+    /// The effort it runs at, if chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// The efforts its model takes: empty when it takes none (or the Mac
+    /// doesn't know).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effort_levels: Vec<String>,
+    /// What it may do unasked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PermissionMode>,
+    /// How full its context window is, once the agent has said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextUsage>,
+}
+
+/// How full a thread's context window is, and with what (the desktop's
+/// context meter and its breakdown).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUsage {
+    /// Tokens in the window now.
+    pub total_tokens: u64,
+    /// The window's size.
+    pub max_tokens: u64,
+    /// Auto-compaction starts at this many tokens; left out when it's off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_at: Option<u64>,
+    /// What fills it, in the agent's order: used slices, the compaction
+    /// buffer, free space.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slices: Vec<ContextSlice>,
+    /// What the "messages" slice is made of (tool calls, results, …).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub message_parts: Vec<ContextPart>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextSlice {
+    /// Stable: `system_prompt`, `system_tools`, `messages`, `free_space`, …
+    pub id: String,
+    pub name: String,
+    pub tokens: u64,
+    pub kind: ContextKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextKind {
+    /// Takes room in the window.
+    Used,
+    /// Kept free for auto-compaction.
+    Buffer,
+    Free,
+    /// One this app doesn't know yet: leave it out.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextPart {
+    pub name: String,
+    pub tokens: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

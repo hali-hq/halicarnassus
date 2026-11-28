@@ -1,0 +1,592 @@
+package com.halicarnassus.android.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.halicarnassus.android.R
+import com.halicarnassus.core.ContextInfo
+import com.halicarnassus.core.ContextLevel
+import com.halicarnassus.core.ModelInfo
+import com.halicarnassus.core.ThreadInfo
+import kotlin.math.roundToInt
+
+// ---- Labels (as the desktop composer writes them; unit-tested) ---------------------
+
+/** Compact token count, as the desktop's: 980, 21.1k, 967k, 1M, 1.5M. */
+fun formatTokens(tokens: Long): String {
+    fun oneDecimal(n: Double): String = String.format(java.util.Locale.ROOT, "%.1f", n).removeSuffix(".0")
+    return when {
+        tokens < 1_000 -> tokens.coerceAtLeast(0).toString()
+        tokens < 100_000 -> "${oneDecimal(tokens / 1e3)}k"
+        tokens < 1_000_000 -> "${tokens / 1_000}k"
+        else -> "${oneDecimal(tokens / 1e6)}M"
+    }
+}
+
+/** "xhigh" → "Extra high", "medium" → "Medium". */
+fun effortLabel(effort: String): String = when (effort) {
+    "xhigh" -> "Extra high"
+    "max" -> "Max"
+    else -> effort.replaceFirstChar { it.uppercase() }
+}
+
+/** The model chip's text: "Opus 5.5 · Medium", or the name alone for a model without effort. */
+fun modelChipLabel(name: String?, effort: String?, fallback: String): String {
+    val model = name?.takeIf { it.isNotBlank() } ?: fallback
+    return if (effort.isNullOrBlank()) model else "$model · ${effortLabel(effort)}"
+}
+
+/** A whole percentage of the window, 0 to 100. */
+fun contextPercent(fraction: Float): Int = (fraction.coerceIn(0f, 1f) * 100).roundToInt()
+
+/** One slice's share of the window: "12%", or "<1%" for a sliver; "0%" without a window. */
+fun shareLabel(tokens: Long, max: Long): String {
+    if (max <= 0) return "0%"
+    val p = tokens.toDouble() / max * 100
+    return if (tokens > 0 && p < 1) "<1%" else "${p.roundToInt()}%"
+}
+
+/** Whether `model` is the one the thread runs (by the id the Mac lists it under). */
+fun isCurrentModel(thread: ThreadInfo, model: ModelInfo): Boolean =
+    model.value == (thread.modelId ?: thread.model)
+
+/** The models by provider, keeping the Mac's order. */
+fun byProvider(models: List<ModelInfo>): List<Pair<String, List<ModelInfo>>> =
+    models.groupBy { it.provider }.toList()
+
+// ---- Colors -----------------------------------------------------------------------
+
+/** Calm until auto-compaction (or the limit) gets close, as on the desktop. */
+@Composable
+private fun levelColor(level: ContextLevel): Color {
+    val colors = HalTheme.colors
+    return when (level) {
+        ContextLevel.CALM -> colors.textMuted
+        ContextLevel.WARNING -> colors.warning
+        ContextLevel.DANGER -> colors.danger
+    }
+}
+
+/**
+ * A stable color per context category, from the theme's chart series as the desktop
+ * picks them (`context_category_color`); unknown ones take the rest by position.
+ */
+@Composable
+private fun categoryColor(id: String, ix: Int): Color {
+    val series = HalTheme.colors.series
+    val slot = when (id) {
+        "messages" -> 0
+        "system_tools" -> 1
+        "mcp_tools" -> 6
+        "custom_agents" -> 2
+        "memory_files" -> 3
+        "skills" -> 5
+        "system_prompt" -> 7
+        else -> listOf(4, 2, 3, 6)[ix % 4]
+    }
+    return series[slot % series.size]
+}
+
+// ---- Toolbar controls ---------------------------------------------------------------
+
+/**
+ * The model (and effort) in the composer's toolbar; tap to switch. Where "Opus 5.5 ·
+ * Medium" doesn't fit (a narrow phone mid-turn), the model's name alone: the effort
+ * gives way before the name is cut.
+ */
+@Composable
+fun ModelChip(thread: ThreadInfo, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val colors = HalTheme.colors
+    val fallback = stringResource(R.string.model_default)
+    val full = modelChipLabel(thread.modelName, thread.effort, fallback)
+    val short = modelChipLabel(thread.modelName, null, fallback)
+    val cd = stringResource(R.string.composer_model_cd, full)
+    val shape = RoundedCornerShape(10.dp)
+    val style = MaterialTheme.typography.labelLarge
+    val measurer = rememberTextMeasurer()
+    BoxWithConstraints(modifier) {
+        // Padding and the arrow: 8 + 2 + 2 + 18.
+        val room = constraints.maxWidth - with(LocalDensity.current) { 30.dp.roundToPx() }
+        val label = if (full == short || measurer.measure(full, style).size.width <= room) full else short
+        ModelChipBody(label, cd, shape, style, colors.textMuted, colors.textFaint, onClick)
+    }
+}
+
+@Composable
+private fun ModelChipBody(
+    label: String,
+    cd: String,
+    shape: RoundedCornerShape,
+    style: TextStyle,
+    textColor: Color,
+    arrowColor: Color,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier
+            .clip(shape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics(mergeDescendants = true) { contentDescription = cd }
+            .heightIn(min = 44.dp)
+            .padding(start = 8.dp, end = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            label,
+            style = style,
+            color = textColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        Icon(
+            Icons.Filled.KeyboardArrowDown,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+            tint = arrowColor,
+        )
+    }
+}
+
+/**
+ * How full the context window is, as a ring that fills clockwise from 12 o'clock;
+ * neutral, then amber and red near auto-compaction (as the desktop's meter). Tap for
+ * the breakdown.
+ */
+@Composable
+fun ContextRing(context: ContextInfo, onClick: () -> Unit) {
+    val colors = HalTheme.colors
+    val percent = contextPercent(context.fraction)
+    val cd = stringResource(R.string.composer_context_cd, percent)
+    val fill = levelColor(context.level)
+    val track = colors.border
+    val sweep = context.fraction.coerceIn(0f, 1f) * 360f
+    Box(
+        Modifier
+            .size(44.dp)
+            .clip(CircleShape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = cd },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(32.dp)) {
+            val stroke = 3.dp.toPx()
+            val inset = stroke / 2
+            val arcSize = Size(size.width - stroke, size.height - stroke)
+            val topLeft = Offset(inset, inset)
+            drawArc(track, 0f, 360f, useCenter = false, topLeft = topLeft, size = arcSize, style = Stroke(stroke))
+            if (sweep > 0f) {
+                drawArc(
+                    fill, -90f, sweep.coerceAtLeast(6f), useCenter = false,
+                    topLeft = topLeft, size = arcSize, style = Stroke(stroke, cap = StrokeCap.Round),
+                )
+            }
+        }
+        // The number inside: a gauge, not a spinner.
+        Text(
+            "$percent",
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, lineHeight = 11.sp),
+            color = if (context.level == ContextLevel.CALM) colors.textMuted else fill,
+            maxLines = 1,
+        )
+    }
+}
+
+// ---- Sheets -----------------------------------------------------------------------
+
+/**
+ * A bottom sheet in Hali's colors. `pinned` stays in view above the scrolling
+ * `content` (an error the user must see whatever they've scrolled to).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HalSheet(
+    onDismiss: () -> Unit,
+    pinned: @Composable ColumnScope.() -> Unit = {},
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val colors = HalTheme.colors
+    @Suppress("DEPRECATION")
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.menuBg,
+        contentColor = colors.text,
+        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+        dragHandle = { BottomSheetDefaults.DragHandle(color = colors.borderStrong) },
+    ) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            content = pinned,
+        )
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(top = 8.dp, bottom = 20.dp)
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            content = content,
+        )
+    }
+}
+
+@Composable
+private fun SheetHeading(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text,
+        style = MaterialTheme.typography.titleLarge,
+        color = HalTheme.colors.text,
+        modifier = modifier.semantics { heading() },
+    )
+}
+
+/**
+ * Switch the thread's model and effort, as the desktop composer's model menu does.
+ * `models`: the Mac's for the thread's folder, `null` while they're read (the view
+ * model reads them when it opens the sheet; Retry reads them again).
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ModelSheet(
+    thread: ThreadInfo,
+    models: List<ModelInfo>?,
+    error: String?,
+    onRetry: () -> Unit,
+    onModel: (ModelInfo) -> Unit,
+    onEffort: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    HalSheet(
+        onDismiss,
+        pinned = {
+            SheetHeading(stringResource(R.string.model_sheet_title))
+            error?.let {
+                Text(
+                    if (models == null) stringResource(R.string.model_sheet_failed, it) else it,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.danger,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
+        },
+    ) {
+        when {
+            models == null && error != null -> TextButton(onClick = onRetry) {
+                Text(stringResource(R.string.model_sheet_retry), color = colors.accent)
+            }
+            models == null -> Row(
+                Modifier.padding(vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                PulsingDot(size = 8.dp)
+                Text(
+                    stringResource(R.string.model_sheet_loading),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.textMuted,
+                )
+            }
+            else -> {
+                val groups = remember(models) { byProvider(models) }
+                Column(Modifier.selectableGroup()) {
+                    groups.forEach { (provider, list) ->
+                        if (groups.size > 1) {
+                            Text(
+                                provider,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.textFaint,
+                                modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 4.dp),
+                            )
+                        }
+                        list.forEach { m ->
+                            val selected = isCurrentModel(thread, m)
+                            ModelRow(m, selected) {
+                                HalHaptics.click(view)
+                                // Already on it: nothing to ask the Mac.
+                                if (!selected) onModel(m)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        HorizontalDivider(color = colors.border, modifier = Modifier.padding(vertical = 4.dp))
+        Text(
+            stringResource(R.string.model_sheet_effort),
+            style = MaterialTheme.typography.titleMedium,
+            color = colors.text,
+            modifier = Modifier.semantics { heading() },
+        )
+        if (thread.effortLevels.isEmpty()) {
+            Text(
+                stringResource(
+                    R.string.model_sheet_no_effort,
+                    thread.modelName?.takeIf { it.isNotBlank() } ?: stringResource(R.string.model_default),
+                ),
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.textMuted,
+            )
+        } else {
+            FlowRow(
+                Modifier.selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                thread.effortLevels.forEach { level ->
+                    val selected = level == thread.effort
+                    EffortChip(effortLabel(level), selected) {
+                        HalHaptics.click(view)
+                        if (!selected) onEffort(level)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModelRow(model: ModelInfo, selected: Boolean, onClick: () -> Unit) {
+    val colors = HalTheme.colors
+    val shape = RoundedCornerShape(12.dp)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(if (selected) colors.accentSoft else Color.Transparent)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
+            .heightIn(min = 56.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                model.displayName,
+                style = MaterialTheme.typography.bodyLarge,
+                color = colors.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (model.description.isNotBlank()) {
+                Text(
+                    model.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textFaint,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (selected) {
+            Icon(Icons.Outlined.Check, contentDescription = null, tint = colors.accent, modifier = Modifier.size(22.dp))
+        }
+    }
+}
+
+@Composable
+private fun EffortChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    val colors = HalTheme.colors
+    val shape = RoundedCornerShape(10.dp)
+    Surface(
+        color = if (selected) colors.accentSoft else Color.Transparent,
+        shape = shape,
+        border = BorderStroke(1.dp, if (selected) colors.accent else colors.border),
+        modifier = Modifier
+            .clip(shape)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick),
+    ) {
+        Box(
+            Modifier.heightIn(min = 44.dp).padding(horizontal = 14.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelLarge,
+                color = if (selected) colors.text else colors.textMuted,
+            )
+        }
+    }
+}
+
+/** The `/context` breakdown: a stacked bar, then a row per category, as on the desktop. */
+@Composable
+fun ContextSheet(context: ContextInfo, onDismiss: () -> Unit) {
+    val colors = HalTheme.colors
+    val max = context.maxTokens
+    HalSheet(onDismiss) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+            SheetHeading(stringResource(R.string.context_sheet_title), Modifier.weight(1f))
+            Text(
+                stringResource(R.string.context_sheet_used, formatTokens(context.totalTokens), formatTokens(max)),
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.textMuted,
+                modifier = Modifier.padding(bottom = 3.dp),
+            )
+        }
+        val used = context.used.mapIndexed { ix, slice -> slice to categoryColor(slice.id, ix) }
+        val share = { tokens: Long -> (tokens.toFloat() / max.coerceAtLeast(1)).coerceIn(0f, 1f) }
+        // Full but not broken down (an agent that only says the total): the total alone.
+        val parts = used.map { (slice, color) -> share(slice.tokens) to color }
+            .ifEmpty { if (context.totalTokens > 0) listOf(context.fraction to colors.accent) else emptyList() }
+            .filter { it.first > 0f }
+        val buffer = share(context.bufferTokens)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .height(10.dp)
+                .clip(CircleShape)
+                .background(colors.surfaceHover),
+        ) {
+            parts.forEach { (w, color) -> Box(Modifier.fillMaxHeight().weight(w).background(color)) }
+            val rest = 1f - parts.sumOf { it.first.toDouble() }.toFloat() - buffer
+            if (rest > 0f) Spacer(Modifier.weight(rest))
+            if (buffer > 0f) Box(Modifier.fillMaxHeight().weight(buffer).background(colors.borderStrong))
+        }
+        val percent = shareLabel(context.totalTokens, max)
+        Text(
+            context.autoCompactAt?.let {
+                stringResource(R.string.context_sheet_compacts_at, percent, formatTokens(it))
+            } ?: stringResource(R.string.context_sheet_compact_off, percent),
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textFaint,
+        )
+        HorizontalDivider(color = colors.border)
+        Column {
+            used.forEach { (slice, color) ->
+                ContextRow(color, slice.name, slice.tokens, max)
+                if (slice.id == "messages") {
+                    context.messageParts.forEach { part -> ContextRow(null, part.name, part.tokens, max, nested = true) }
+                }
+            }
+            if (context.bufferTokens > 0) {
+                ContextRow(colors.borderStrong, stringResource(R.string.context_buffer), context.bufferTokens, max)
+            }
+            context.freeTokens?.let { free ->
+                ContextRow(colors.surfaceHover, stringResource(R.string.context_free), free, max, outlined = true)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ContextRow(
+    swatch: Color?,
+    name: String,
+    tokens: Long,
+    max: Long,
+    nested: Boolean = false,
+    outlined: Boolean = false,
+) {
+    val colors = HalTheme.colors
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .semantics(mergeDescendants = true) {}
+            .heightIn(min = if (nested) 32.dp else 40.dp)
+            .padding(start = if (nested) 22.dp else 0.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (swatch != null) {
+            val shape = RoundedCornerShape(3.dp)
+            Box(
+                Modifier
+                    .size(12.dp)
+                    .clip(shape)
+                    .background(swatch)
+                    // A swatch as pale as the sheet still reads as one.
+                    .then(if (outlined) Modifier.border(1.dp, colors.border, shape) else Modifier),
+            )
+        }
+        Text(
+            name,
+            style = if (nested) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
+            color = if (nested) colors.textFaint else colors.textMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            formatTokens(tokens),
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (nested) colors.textMuted else colors.text,
+        )
+        Text(
+            shareLabel(tokens, max),
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textFaint,
+            textAlign = TextAlign.End,
+            modifier = Modifier.width(44.dp),
+        )
+    }
+}

@@ -179,14 +179,14 @@ line=$(views | grep -E '^New thread\|' | tail -1)
 read -r l t r b <<< "${line#*|}"
 adb shell input tap $(((l + r) / 2)) $(((t + b) / 2))
 wait_for "What should it do\?"
-wait_for "Opus" 10                      # the default
+wait_for "Opus 5.5" 10                  # the default
 adb shell input keyevent KEYCODE_BACK   # the keyboard
 # Another folder reads its models again, with its own default (the fake host's
 # website project defaults to Sonnet).
 tap "halicarnassus"
 wait_for "website"
 tap "website"
-wait_for "Sonnet" 10
+wait_for "Sonnet 5.5" 10
 tap "Close"                             # the form
 wait_for "Fix the reconnect backoff"
 
@@ -246,6 +246,12 @@ wait_for "Already sent" 5
 kill -CONT "$host_pid"
 wait_for "You said: smoke sent" 60
 wait_for "Message" 60                  # the turn ended
+# The keyboard leaves room for little of the transcript: put it away (only if
+# it's up, as Back would otherwise leave the thread) so both replies would show.
+if adb shell dumpsys input_method | grep -q 'mInputShown=true'; then
+  adb shell input keyevent KEYCODE_BACK
+  sleep 1
+fi
 shown=$(views | grep -ciE '^You said: smoke sent' || true)
 [ "$shown" = 1 ] || fail "the sent message ran $shown times"
 

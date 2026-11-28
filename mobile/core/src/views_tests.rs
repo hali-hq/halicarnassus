@@ -121,3 +121,140 @@ fn replies_link_their_pictures_once_each() {
         spans.iter().filter_map(|s| Some((s.text.as_str(), s.image.as_deref()?))).collect();
     assert_eq!(tappable, [("a", "f:a"), ("b", "f:a"), ("c", "f:c")]);
 }
+
+fn wire_summary() -> proto::ThreadSummary {
+    proto::ThreadSummary {
+        id: "t".into(),
+        title: None,
+        project: "/p".into(),
+        cwd: "/p".into(),
+        branch: None,
+        status: proto::ThreadStatus::Idle,
+        needs_input: false,
+        unseen: false,
+        updated_at: 1,
+        parent: None,
+        model: None,
+        model_id: None,
+        model_name: None,
+        effort: None,
+        effort_levels: Vec::new(),
+        mode: None,
+        context: None,
+    }
+}
+
+fn levels(l: &[&str]) -> Vec<String> {
+    l.iter().map(|l| (*l).to_owned()).collect()
+}
+
+#[test]
+fn threads_show_their_model_and_the_effort_the_desktop_shows() {
+    let info = ThreadInfo::from(proto::ThreadSummary {
+        model: Some("hal.claude:opus".into()),
+        model_id: Some("hal.claude:claude-opus-5-5".into()),
+        model_name: Some("Opus 5.5".into()),
+        effort: Some("medium".into()),
+        effort_levels: levels(&["low", "medium", "high"]),
+        mode: Some(proto::PermissionMode::AcceptEdits),
+        ..wire_summary()
+    });
+    assert_eq!(info.model_name.as_deref(), Some("Opus 5.5"));
+    assert_eq!(info.model_id.as_deref(), Some("hal.claude:claude-opus-5-5"));
+    assert_eq!(info.effort.as_deref(), Some("medium"));
+    assert_eq!(info.mode, Some(PermissionMode::AcceptEdits));
+
+    // None chosen, or one the model doesn't take: what the desktop pins.
+    let pinned = |effort: Option<&str>, l: &[&str]| {
+        ThreadInfo::from(proto::ThreadSummary {
+            effort: effort.map(Into::into),
+            effort_levels: levels(l),
+            ..wire_summary()
+        })
+        .effort
+    };
+    assert_eq!(pinned(None, &["low", "high", "max"]).as_deref(), Some("high"));
+    assert_eq!(pinned(Some("xhigh"), &["low", "medium"]).as_deref(), Some("medium"));
+    assert_eq!(pinned(Some("high"), &[]), None);
+
+    // An older Mac: no name, no mode; the value stands in for the name.
+    let old = ThreadInfo::from(proto::ThreadSummary {
+        model: Some("hal.codex:gpt-5.5".into()),
+        mode: Some(proto::PermissionMode::Unknown),
+        ..wire_summary()
+    });
+    assert_eq!(old.model_name.as_deref(), Some("gpt-5.5"));
+    assert_eq!(old.mode, None);
+    assert_eq!(old.context, None);
+}
+
+#[test]
+fn context_usage_reads_as_the_desktops_meter() {
+    let slice = |id: &str, tokens: u64, kind: proto::ContextKind| proto::ContextSlice {
+        id: id.into(),
+        name: id.to_uppercase(),
+        tokens,
+        kind,
+    };
+    let usage = |total: u64, auto_compact_at: Option<u64>| proto::ContextUsage {
+        total_tokens: total,
+        max_tokens: 200_000,
+        auto_compact_at,
+        slices: vec![
+            slice("system_prompt", 3_000, proto::ContextKind::Used),
+            slice("mcp_tools", 0, proto::ContextKind::Used),
+            slice("messages", total - 3_000, proto::ContextKind::Used),
+            slice("autocompact_buffer", 33_000, proto::ContextKind::Buffer),
+            slice("free_space", 200_000 - 33_000 - total, proto::ContextKind::Free),
+            slice("later", 5, proto::ContextKind::Unknown),
+        ],
+        message_parts: vec![
+            proto::ContextPart { name: "Tool results".into(), tokens: 20_000 },
+            proto::ContextPart { name: "Images".into(), tokens: 0 },
+        ],
+    };
+    let info = ContextInfo::from(usage(52_000, Some(167_000)));
+    assert!((info.fraction - 0.26).abs() < 1e-6);
+    assert_eq!(info.level, ContextLevel::Calm);
+    // Only what takes room, and only known kinds.
+    let used: Vec<_> = info.used.iter().map(|s| (s.id.as_str(), s.tokens)).collect();
+    assert_eq!(used, [("system_prompt", 3_000), ("messages", 49_000)]);
+    assert_eq!(info.message_parts.len(), 1);
+    assert_eq!((info.buffer_tokens, info.free_tokens), (33_000, Some(115_000)));
+    assert_eq!(info.auto_compact_at, Some(167_000));
+
+    // Warm near auto-compaction, hot right before it.
+    assert_eq!(ContextInfo::from(usage(130_000, Some(167_000))).level, ContextLevel::Warning);
+    assert_eq!(ContextInfo::from(usage(152_000, Some(167_000))).level, ContextLevel::Danger);
+    // Without it, against the window itself.
+    assert_eq!(ContextInfo::from(usage(144_000, None)).level, ContextLevel::Calm);
+    assert_eq!(ContextInfo::from(usage(160_000, None)).level, ContextLevel::Warning);
+    // A window of zero doesn't divide by it.
+    let empty = proto::ContextUsage {
+        total_tokens: 0,
+        max_tokens: 0,
+        auto_compact_at: None,
+        slices: vec![],
+        message_parts: vec![],
+    };
+    let empty = ContextInfo::from(empty);
+    assert_eq!(empty.fraction, 0.0);
+    // No free slice: no free row, rather than "0 free".
+    assert_eq!(empty.free_tokens, None);
+
+    // An auto-compaction point of 0 is none: measured against the window.
+    let zero = ContextInfo::from(usage(52_000, Some(0)));
+    assert_eq!((zero.level, zero.auto_compact_at), (ContextLevel::Calm, None));
+    // Slices too big to add up don't overflow.
+    let huge = proto::ContextUsage {
+        total_tokens: 1,
+        max_tokens: 2,
+        auto_compact_at: None,
+        slices: vec![
+            slice("autocompact_buffer", u64::MAX, proto::ContextKind::Buffer),
+            slice("more", u64::MAX, proto::ContextKind::Buffer),
+        ],
+        message_parts: vec![],
+    };
+    assert_eq!(ContextInfo::from(huge).buffer_tokens, i64::MAX);
+}

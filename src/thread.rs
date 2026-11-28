@@ -2680,7 +2680,7 @@ impl Thread {
     // ---- Session plumbing -------------------------------------------------
 
     /// It has had an agent, so its provider is settled.
-    fn has_started(&self) -> bool {
+    pub fn has_started(&self) -> bool {
         self.session.is_some() || self.session_id.is_some()
     }
 

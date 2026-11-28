@@ -31,7 +31,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -45,7 +44,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
-import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -106,6 +104,9 @@ import com.halicarnassus.core.ClientException
 import com.halicarnassus.core.ConnectionState
 import com.halicarnassus.core.ItemBody
 import com.halicarnassus.core.ItemView
+import com.halicarnassus.core.ModelInfo
+import com.halicarnassus.core.ThreadInfo
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
@@ -116,7 +117,6 @@ class ThreadViewModel(private val hub: Hub, val thread: String) : ViewModel(), T
         private set
     val transcript = hub.openThread(thread)
     val draft = TextFieldState()
-    var queue by mutableStateOf(false)
     /** User fold overrides keyed by each tool group's first item id. */
     val foldedGroups = mutableStateMapOf<Long, Boolean>()
     /** Where the thread's pictures open; read when it opens, so always the transcript's latest. */
@@ -136,13 +136,12 @@ class ThreadViewModel(private val hub: Hub, val thread: String) : ViewModel(), T
         val text = draft.text.toString().trim()
         if ((text.isEmpty() && attachments.items.isEmpty()) || attachments.uploading) return
         val photos = attachments.take()
-        val queued = queue
         draft.clearText()
-        queue = false
         warning = null
         // The Hub owns it from here: it waits for the connection, and comes
         // back as this thread's draft if it doesn't go, screen open or not.
-        hub.send(thread, text, photos.mapNotNull { it.ref }, queued)
+        // Mid-turn it steers: the composer has no Queue toggle.
+        hub.send(thread, text, photos.mapNotNull { it.ref }, queue = false)
     }
 
     /** Shown above the composer: a returned draft may have been sent after all. */
@@ -190,6 +189,74 @@ class ThreadViewModel(private val hub: Hub, val thread: String) : ViewModel(), T
 
     fun loadEarlier() = hub.loadEarlier(thread)
 
+    /** Which of the composer's sheets is open. Kept here, so it survives rotation. */
+    var sheet by mutableStateOf<ComposerSheet?>(null)
+        private set
+
+    /** Open the model sheet and read the Mac's models for the thread's folder (again). */
+    fun openModelSheet(cwd: String) {
+        modelError = null
+        sheet = ComposerSheet.Model
+        loadModels(cwd)
+    }
+
+    fun openContextSheet() {
+        sheet = ComposerSheet.Context
+    }
+
+    /** Close either sheet; an error it showed goes with it. */
+    fun closeSheet() {
+        sheet = null
+        modelError = null
+        sheetSeq++
+    }
+
+    /** The Mac's models for the thread's folder, once read for the model sheet. */
+    var models by mutableStateOf<List<ModelInfo>?>(null)
+        private set
+
+    /** Why the models couldn't be read, or a switch the Mac refused: shown in the sheet. */
+    var modelError by mutableStateOf<String?>(null)
+        private set
+
+    private var loadingModels: Job? = null
+
+    fun loadModels(cwd: String) {
+        if (loadingModels?.isActive == true) return
+        modelError = null
+        loadingModels = viewModelScope.launch {
+            try {
+                models = hub.models(cwd)
+            } catch (e: ClientException) {
+                modelError = e.message.orEmpty()
+            }
+        }
+    }
+
+    fun setModel(model: ModelInfo, effort: String?) = sheetCall { hub.setModel(thread, model.value, effort) }
+
+    fun setEffort(effort: String) = sheetCall { hub.setEffort(thread, effort) }
+
+    /** Counts the sheet's changes: only the latest one's outcome shows. */
+    private var sheetSeq = 0
+
+    /**
+     * A change from the model sheet: its refusal shows there, where the user is looking,
+     * unless a later change (or closing the sheet) came since.
+     */
+    private fun sheetCall(action: suspend () -> Unit) {
+        val seq = ++sheetSeq
+        modelError = null
+        viewModelScope.launch {
+            try {
+                action()
+            } catch (e: ClientException) {
+                failures++
+                if (seq == sheetSeq) modelError = e.message.orEmpty()
+            }
+        }
+    }
+
     override fun answerPermission(item: Long, allow: Boolean, remember: Boolean) =
         call { hub.answerPermission(thread, item, allow, remember) }
 
@@ -209,6 +276,8 @@ class ThreadViewModel(private val hub: Hub, val thread: String) : ViewModel(), T
 
     override fun onCleared() = hub.closeThread(thread)
 }
+
+enum class ComposerSheet { Model, Context }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -256,6 +325,32 @@ fun ThreadScreen(hub: Hub, threadId: String, onBack: () -> Unit) {
 
     val pickPhotos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_PHOTOS)) {
         vm.attachments.add(it)
+    }
+
+    // A breakdown with nothing to break down (a new session hasn't reported) closes,
+    // rather than popping up again once it does.
+    val hasContext = thread?.context != null
+    LaunchedEffect(hasContext) {
+        if (!hasContext && vm.sheet == ComposerSheet.Context) vm.closeSheet()
+    }
+    if (thread != null) {
+        when (vm.sheet) {
+            ComposerSheet.Model -> ModelSheet(
+                thread = thread,
+                models = vm.models,
+                error = vm.modelError,
+                onRetry = { vm.loadModels(thread.cwd) },
+                onModel = { m ->
+                    // Keep the effort if the new model takes it; the Mac picks otherwise.
+                    vm.setModel(m, thread.effort?.takeIf { it in m.effortLevels })
+                },
+                onEffort = vm::setEffort,
+                onDismiss = vm::closeSheet,
+            )
+            // Gone (a new session not reported yet): nothing to show, so no sheet.
+            ComposerSheet.Context -> thread.context?.let { ContextSheet(it, onDismiss = vm::closeSheet) }
+            null -> {}
+        }
     }
 
     Box(Modifier.fillMaxSize().halCanvasBackground(colors)) {
@@ -313,11 +408,6 @@ fun ThreadScreen(hub: Hub, threadId: String, onBack: () -> Unit) {
                     draft = vm.draft,
                     attachments = vm.attachments,
                     running = running,
-                    queue = vm.queue,
-                    onQueueChange = {
-                        HalHaptics.toggle(view, it)
-                        vm.queue = it
-                    },
                     onAttach = {
                         pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                     },
@@ -333,6 +423,15 @@ fun ThreadScreen(hub: Hub, threadId: String, onBack: () -> Unit) {
                     offline = connection !is ConnectionState.Connected,
                     onCancel = hub::cancel,
                     warning = vm.warning,
+                    thread = thread,
+                    onModel = {
+                        HalHaptics.click(view)
+                        thread?.let { vm.openModelSheet(it.cwd) }
+                    },
+                    onContext = {
+                        HalHaptics.click(view)
+                        vm.openContextSheet()
+                    },
                 )
             },
             contentWindowInsets = WindowInsets(0),
@@ -462,17 +561,15 @@ private fun Working() {
 }
 
 /**
- * Inset bordered composer card matching desktop `plugins/composer`:
- * text above, quiet toolbar below with attach, inline Queue toggle while running,
- * neutral circular Stop, and sand circular arrow-up Send.
+ * Inset bordered composer card matching desktop `plugins/composer`: text above, then
+ * one quiet toolbar with attach, the model (and effort) to switch, the context ring,
+ * a neutral circular Stop while running, and the sand circular arrow-up Send.
  */
 @Composable
 private fun Composer(
     draft: TextFieldState,
     attachments: Attachments,
     running: Boolean,
-    queue: Boolean,
-    onQueueChange: (Boolean) -> Unit,
     onAttach: () -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
@@ -480,6 +577,9 @@ private fun Composer(
     offline: Boolean,
     onCancel: (PendingSend) -> Unit,
     warning: String?,
+    thread: ThreadInfo?,
+    onModel: () -> Unit,
+    onContext: () -> Unit,
 ) {
     val colors = HalTheme.colors
     val interactionSource = remember { MutableInteractionSource() }
@@ -562,11 +662,11 @@ private fun Composer(
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     IconButton(
                         onClick = onAttach,
-                        modifier = Modifier.size(52.dp),
+                        modifier = Modifier.size(48.dp),
                     ) {
                         Icon(
                             Icons.Outlined.AddPhotoAlternate,
@@ -575,47 +675,16 @@ private fun Composer(
                             tint = colors.textMuted,
                         )
                     }
-                    if (running) {
-                        val queueCd = stringResource(R.string.composer_queue_cd)
-                        val chipShape = RoundedCornerShape(10.dp)
-                        Surface(
-                            color = if (queue) colors.accentSoft else Color.Transparent,
-                            shape = chipShape,
-                            border = BorderStroke(1.dp, if (queue) colors.accent else colors.border),
-                            modifier = Modifier
-                                .clip(chipShape)
-                                .toggleable(
-                                    value = queue,
-                                    role = Role.Checkbox,
-                                    onValueChange = onQueueChange,
-                                )
-                                .semantics { contentDescription = queueCd },
-                        ) {
-                            Row(
-                                Modifier.heightIn(min = 44.dp).padding(horizontal = 13.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                            ) {
-                                Icon(
-                                    Icons.Outlined.Schedule,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
-                                    tint = if (queue) colors.accent else colors.textFaint,
-                                )
-                                Text(
-                                    stringResource(R.string.composer_queue),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = if (queue) colors.text else colors.textMuted,
-                                )
-                            }
-                        }
+                    // The model takes what's left, starting right after Attach.
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                        thread?.let { ModelChip(it, onModel) }
                     }
-                    Spacer(Modifier.weight(1f))
+                    thread?.context?.let { ContextRing(it, onContext) }
                     if (running) {
                         val stopCd = stringResource(R.string.action_stop)
                         Box(
                             Modifier
-                                .size(52.dp)
+                                .size(48.dp)
                                 .clip(CircleShape)
                                 .clickable(role = Role.Button, onClick = onStop)
                                 .semantics { contentDescription = stopCd },
@@ -641,7 +710,7 @@ private fun Composer(
                     val sendCd = stringResource(R.string.action_send)
                     Box(
                         Modifier
-                            .size(52.dp)
+                            .size(48.dp)
                             .clip(CircleShape)
                             .clickable(enabled = canSend, role = Role.Button, onClick = onSend)
                             .semantics { contentDescription = sendCd },

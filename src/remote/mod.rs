@@ -1644,7 +1644,27 @@ pub fn state_changed(changes: &app_state::StateChanges, cx: &mut App) {
             dirty.items.insert(thread.clone());
         }
     }
-    if std::mem::replace(&mut dirty.armed, true) {
+    arm_flush(cx);
+}
+
+/// The providers' models changed (a provider finished starting after a
+/// restart, one was turned on): summaries name models and their efforts by
+/// the catalog, so look at every thread's again. Only the changed ones go out.
+pub fn providers_changed(cx: &mut App) {
+    if !cx.has_global::<Remote>() {
+        return;
+    }
+    let remote = cx.global_mut::<Remote>();
+    if !has_full(remote) {
+        return;
+    }
+    remote.dirty.list = true;
+    arm_flush(cx);
+}
+
+/// Flush a moment from now, once for whatever changes before then.
+fn arm_flush(cx: &mut App) {
+    if std::mem::replace(&mut cx.global_mut::<Remote>().dirty.armed, true) {
         return;
     }
     cx.spawn(async move |cx| {
@@ -1681,8 +1701,9 @@ fn flush(cx: &mut App) {
         }
         sent_threads = now;
     } else {
+        let catalog = crate::agent::plugins::catalog();
         for id in &dirty.threads {
-            match convert::thread_summary(id, cx) {
+            match convert::thread_summary(id, &catalog, cx) {
                 Some(summary) if sent_threads.get(id) != Some(&summary) => {
                     events.push(proto::Event::Thread(summary.clone()));
                     sent_threads.insert(id.clone(), summary);
@@ -1963,6 +1984,42 @@ async fn answer(conn: u64, request: Request, cx: &mut AsyncApp) -> Result<Respon
             find(&thread, cx)?.update(cx, |t, cx| t.interrupt(cx));
             Ok(Response::Done)
         }),
+        Request::SetModel { thread, model, effort } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            let entity = find(&thread, cx)?;
+            let t = entity.read(cx);
+            let started = t.has_started().then(|| t.effective_provider(cx)).flatten();
+            let effort = model_switch(
+                &model,
+                effort.as_deref(),
+                t.effort.as_deref(),
+                started.as_deref(),
+                &switchable(cx),
+            )?;
+            entity.update(cx, |t, cx| {
+                t.set_model(Some(model), cx);
+                t.set_effort(effort, cx);
+            });
+            Ok(Response::Done)
+        }),
+        Request::SetEffort { thread, effort } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            let entity = find(&thread, cx)?;
+            let t = entity.read(cx);
+            let model = t.effective_model(cx);
+            let catalog = crate::agent::plugins::catalog();
+            let view =
+                convert::thread_model(model.as_deref(), t.resolved_model.as_deref(), &catalog);
+            effort_ok(&effort, view.as_ref())?;
+            entity.update(cx, |t, cx| t.set_effort(Some(effort), cx));
+            Ok(Response::Done)
+        }),
+        Request::SetMode { thread, mode } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            let mode = permission_mode(mode).ok_or(UNKNOWN_MODE)?;
+            find(&thread, cx)?.update(cx, |t, cx| t.set_mode(mode, cx));
+            Ok(Response::Done)
+        }),
         Request::AnswerPermission { thread, item, allow, remember } => {
             let entity = loaded(&thread, cx).await?;
             cx.update(|cx| {
@@ -2196,19 +2253,16 @@ async fn new_thread(
     cx: &mut AsyncApp,
 ) -> Result<Response, String> {
     let proto::NewThread { cwd, prompt, images, worktree, model, effort, mode, title, op: _ } = new;
+    // Refused, not dropped: the Mac's default mode may allow more than the
+    // phone asked for.
+    let mode = new_thread_mode(mode)?;
     let projects = project_paths(cx);
     let dir =
         cx.background_executor().spawn(async move { project_folder(&cwd, &projects) }).await?;
     cx.update(|cx| {
         allowed(conn, device, cx)?;
         let attachments = take_uploads(device, &images, cx)?;
-        let setup = app_state::NewThread {
-            model,
-            effort,
-            mode: mode.map(permission_mode),
-            title,
-            ..Default::default()
-        };
+        let setup = app_state::NewThread { model, effort, mode, title, ..Default::default() };
         let state = app_state::get(cx);
         let thread = match &worktree {
             Some(name) => {
@@ -2256,14 +2310,87 @@ fn project_folder(cwd: &str, projects: &[PathBuf]) -> Result<PathBuf, String> {
     }
 }
 
-fn permission_mode(mode: proto::PermissionMode) -> crate::agent::PermissionMode {
+/// A new thread's mode, if the phone chose one: an error for one this Mac
+/// doesn't know.
+fn new_thread_mode(
+    mode: Option<proto::PermissionMode>,
+) -> Result<Option<crate::agent::PermissionMode>, String> {
+    mode.map(|m| permission_mode(m).ok_or_else(|| UNKNOWN_MODE.to_owned())).transpose()
+}
+
+const UNKNOWN_MODE: &str = "The Mac's app doesn't know that mode: update it.";
+
+/// The host's mode for a phone's; `None` for one from a newer app.
+fn permission_mode(mode: proto::PermissionMode) -> Option<crate::agent::PermissionMode> {
     use crate::agent::PermissionMode as M;
-    match mode {
+    Some(match mode {
         proto::PermissionMode::Auto => M::Auto,
         proto::PermissionMode::Ask => M::Ask,
         proto::PermissionMode::AcceptEdits => M::AcceptEdits,
         proto::PermissionMode::Plan => M::Plan,
         proto::PermissionMode::FullAccess => M::FullAccess,
+        proto::PermissionMode::Unknown => return None,
+    })
+}
+
+/// The models a phone may switch a thread to: those of the providers that
+/// are on and ready, by qualified value.
+fn switchable(cx: &App) -> Vec<(String, crate::agent::ModelInfo)> {
+    crate::agent::plugins::providers(cx)
+        .into_iter()
+        .filter(|(_, info)| !info.off && info.available)
+        .flat_map(|(id, info)| {
+            info.models.into_iter().map(move |m| (format!("{id}:{}", m.value), m))
+        })
+        .collect()
+}
+
+/// Whether a thread may switch to `model` (a [`proto::Model::value`], as
+/// [`models`] lists them, or a provider's own qualified value) and, if so,
+/// the effort it runs at after: `effort` if the model takes it, else the one
+/// it had if the model takes that, else the desktop's pick
+/// ([`convert::pinned_effort`]). `started`: the provider a thread that has
+/// started runs on, which it can't leave.
+fn model_switch(
+    model: &str,
+    effort: Option<&str>,
+    current: Option<&str>,
+    started: Option<&str>,
+    catalog: &[(String, crate::agent::ModelInfo)],
+) -> Result<Option<String>, String> {
+    let (raw, m) = catalog
+        .iter()
+        .find(|(raw, m)| {
+            raw == model || convert::model_id(raw, &m.display_name, &m.description) == model
+        })
+        .ok_or("That model isn't on the Mac now (its provider may be off).")?;
+    let provider = crate::agent::plugins::provider_of(raw);
+    if let Some(started) = started
+        && provider.as_deref() != Some(started)
+    {
+        return Err(format!(
+            "This thread runs on {}. Start a new thread to use {}.",
+            crate::agent::plugins::name(Some(started)),
+            crate::agent::plugins::name(provider.as_deref()),
+        ));
+    }
+    if let Some(effort) = effort
+        && !m.effort_levels.iter().any(|l| l == effort)
+    {
+        return Err(format!("{} doesn't take {effort} effort.", m.display_name));
+    }
+    Ok(convert::pinned_effort(effort.or(current), &m.effort_levels))
+}
+
+/// Whether a thread on the model `view` describes may run at `effort`.
+fn effort_ok(effort: &str, view: Option<&convert::ModelView>) -> Result<(), String> {
+    let Some(view) = view.filter(|v| !v.effort_levels.is_empty()) else {
+        return Err("This thread's model takes no effort setting.".into());
+    };
+    if view.effort_levels.iter().any(|l| l == effort) {
+        Ok(())
+    } else {
+        Err(format!("{} doesn't take {effort} effort.", view.name))
     }
 }
 
@@ -2427,5 +2554,87 @@ mod tests {
         let tcp =
             Config { listen: Listen::Tcp(47444), port: 1, tailscale: true, tailnet_off: false };
         assert_eq!(tcp.target(), "http://127.0.0.1:47444");
+    }
+
+    fn models() -> Vec<(String, crate::agent::ModelInfo)> {
+        let entry = |raw: &str, name: &str, description: &str, levels: &[&str]| {
+            (
+                raw.to_owned(),
+                crate::agent::ModelInfo {
+                    value: raw.split_once(':').map_or(raw, |(_, v)| v).to_owned(),
+                    display_name: name.to_owned(),
+                    description: description.to_owned(),
+                    effort_levels: levels.iter().map(|l| (*l).to_owned()).collect(),
+                },
+            )
+        };
+        vec![
+            entry(
+                "hal.claude:opus",
+                "Opus",
+                "Opus 5.5 · Most capable",
+                &["low", "medium", "high", "max"],
+            ),
+            entry("hal.claude:haiku", "Haiku 5.5", "", &[]),
+            entry("hal.codex:gpt-5.5", "GPT-5.5", "", &["low", "medium"]),
+        ]
+    }
+
+    #[test]
+    fn phones_switch_models_the_picker_lists() {
+        let switch =
+            |model: &str, effort: Option<&str>, current: Option<&str>, started: Option<&str>| {
+                model_switch(model, effort, current, started, &models())
+            };
+        // By the id the phone's picker has, or the provider's own value.
+        assert_eq!(
+            switch("hal.claude:claude-opus-5-5", Some("low"), None, None),
+            Ok(Some("low".into()))
+        );
+        assert_eq!(switch("hal.claude:opus", None, Some("max"), None), Ok(Some("max".into())));
+        // Without an effort: the one it had if the model takes it, else the pinned one.
+        assert_eq!(switch("hal.claude:opus", None, None, None), Ok(Some("high".into())));
+        assert_eq!(switch("hal.codex:gpt-5.5", None, Some("max"), None), Ok(Some("medium".into())));
+        assert_eq!(switch("hal.claude:haiku", None, Some("high"), None), Ok(None));
+        // An effort the model doesn't take, or a model the Mac doesn't have.
+        assert!(
+            switch("hal.claude:haiku", Some("high"), None, None).unwrap_err().contains("Haiku")
+        );
+        assert!(switch("hal.claude:claude-opus-4-1", None, None, None).is_err());
+        // A started thread stays on its provider.
+        assert!(switch("hal.claude:haiku", None, None, Some("hal.claude")).is_ok());
+        let across = switch("hal.codex:gpt-5.5", None, None, Some("hal.claude")).unwrap_err();
+        assert!(across.contains("Start a new thread"), "{across}");
+        // One that hasn't started may change provider.
+        assert!(switch("hal.codex:gpt-5.5", None, None, None).is_ok());
+    }
+
+    #[test]
+    fn phones_set_only_efforts_the_model_takes() {
+        let view = |levels: &[&str]| convert::ModelView {
+            id: None,
+            name: "Opus 5.5".into(),
+            effort_levels: levels.iter().map(|l| (*l).to_owned()).collect(),
+        };
+        assert_eq!(effort_ok("low", Some(&view(&["low", "high"]))), Ok(()));
+        assert!(effort_ok("max", Some(&view(&["low", "high"]))).unwrap_err().contains("Opus 5.5"));
+        assert!(effort_ok("low", Some(&view(&[]))).is_err());
+        assert!(effort_ok("low", None).is_err());
+    }
+
+    #[test]
+    fn modes_from_a_newer_app_are_refused() {
+        // Starting a thread too: not quietly in the Mac's default mode.
+        assert_eq!(new_thread_mode(None), Ok(None));
+        assert_eq!(
+            new_thread_mode(Some(proto::PermissionMode::Ask)),
+            Ok(Some(crate::agent::PermissionMode::Ask))
+        );
+        assert_eq!(new_thread_mode(Some(proto::PermissionMode::Unknown)), Err(UNKNOWN_MODE.into()));
+        assert_eq!(
+            permission_mode(proto::PermissionMode::Plan),
+            Some(crate::agent::PermissionMode::Plan)
+        );
+        assert_eq!(permission_mode(proto::PermissionMode::Unknown), None);
     }
 }

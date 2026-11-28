@@ -307,6 +307,29 @@ impl HalClient {
         self.done(Request::Stop { thread }).await
     }
 
+    /// Switch a thread to another model (a [`ModelInfo::value`] from
+    /// [`HalClient::models`] for its folder), and to `effort` with it (one
+    /// of that model's levels; `None`: the Mac keeps or picks one). A
+    /// thread that has started can't move to another provider's model.
+    pub async fn set_model(
+        &self,
+        thread: String,
+        model: String,
+        effort: Option<String>,
+    ) -> Result<(), ClientError> {
+        self.done(Request::SetModel { thread, model, effort }).await
+    }
+
+    /// Change a thread's effort: one of [`ThreadInfo::effort_levels`].
+    pub async fn set_effort(&self, thread: String, effort: String) -> Result<(), ClientError> {
+        self.done(Request::SetEffort { thread, effort }).await
+    }
+
+    /// Change what a thread may do unasked.
+    pub async fn set_mode(&self, thread: String, mode: PermissionMode) -> Result<(), ClientError> {
+        self.done(Request::SetMode { thread, mode: mode.into() }).await
+    }
+
     pub async fn answer_permission(
         &self,
         thread: String,

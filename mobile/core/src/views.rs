@@ -85,11 +85,28 @@ pub struct ThreadInfo {
     /// Unix seconds.
     pub updated_at: i64,
     pub parent: Option<String>,
+    /// The model as the Mac stores it.
     pub model: Option<String>,
+    /// The [`ModelInfo::value`] it's listed under, to mark it in a picker.
+    pub model_id: Option<String>,
+    /// What to call it ("Opus 5.5"): the desktop's name, or one made from
+    /// `model` when an older Mac doesn't say.
+    pub model_name: Option<String>,
+    /// The effort it runs at, as the desktop shows it: its chosen one if its
+    /// model takes it, else high (or the model's top level). `None` for a
+    /// model without levels.
+    pub effort: Option<String>,
+    /// The efforts its model takes (empty: none, or the Mac doesn't know).
+    pub effort_levels: Vec<String>,
+    pub mode: Option<PermissionMode>,
+    /// How full its context window is, once its agent has said.
+    pub context: Option<ContextInfo>,
 }
 
 impl From<proto::ThreadSummary> for ThreadInfo {
     fn from(t: proto::ThreadSummary) -> Self {
+        let effort = pinned_effort(t.effort.as_deref(), &t.effort_levels);
+        let model_name = t.model_name.or_else(|| t.model.as_deref().map(fallback_model_name));
         ThreadInfo {
             id: t.id,
             title: t.title,
@@ -102,6 +119,121 @@ impl From<proto::ThreadSummary> for ThreadInfo {
             updated_at: to_i64(t.updated_at),
             parent: t.parent,
             model: t.model,
+            model_id: t.model_id,
+            model_name,
+            effort,
+            effort_levels: t.effort_levels,
+            mode: t.mode.and_then(PermissionMode::from_wire),
+            context: t.context.map(Into::into),
+        }
+    }
+}
+
+/// The desktop's pick when a thread hasn't chosen an effort its model takes.
+fn pinned_effort(current: Option<&str>, levels: &[String]) -> Option<String> {
+    if let Some(effort) = current.filter(|e| levels.iter().any(|l| l == e)) {
+        return Some(effort.to_owned());
+    }
+    if levels.iter().any(|l| l == "high") {
+        return Some("high".to_owned());
+    }
+    levels.last().cloned()
+}
+
+/// A model's name from its value alone ("hal.codex:gpt-5.5" → "gpt-5.5"):
+/// for an older Mac's summary, which has no name.
+fn fallback_model_name(model: &str) -> String {
+    model.split_once(':').map_or(model, |(_, bare)| bare).to_owned()
+}
+
+/// How close a context window is to filling (auto-compaction, or its hard
+/// limit): the meter's color.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ContextLevel {
+    Calm,
+    /// From 75% of the way.
+    Warning,
+    /// From 90%.
+    Danger,
+}
+
+/// A thread's context window, for its composer's meter and breakdown.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ContextInfo {
+    pub total_tokens: i64,
+    pub max_tokens: i64,
+    /// Auto-compaction starts here; `None` when it's off.
+    pub auto_compact_at: Option<i64>,
+    /// How full: 0 to 1.
+    pub fraction: f32,
+    pub level: ContextLevel,
+    /// What takes room, in the agent's order (non-empty only).
+    pub used: Vec<ContextSliceInfo>,
+    /// What "messages" is made of.
+    pub message_parts: Vec<ContextSliceInfo>,
+    /// Kept for auto-compaction (0 when there's none).
+    pub buffer_tokens: i64,
+    /// Free room; `None` when the agent didn't say (no row for it then).
+    pub free_tokens: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ContextSliceInfo {
+    /// Stable (`messages`, `system_tools`, …); empty for a message part.
+    pub id: String,
+    pub name: String,
+    pub tokens: i64,
+}
+
+impl From<proto::ContextUsage> for ContextInfo {
+    fn from(c: proto::ContextUsage) -> Self {
+        let fraction = (c.total_tokens as f64 / c.max_tokens.max(1) as f64).clamp(0., 1.) as f32;
+        // An auto-compaction point of 0 means none, not "already past it".
+        let auto_compact_at = c.auto_compact_at.filter(|&n| n > 0);
+        let limit = auto_compact_at.unwrap_or(c.max_tokens).max(1);
+        let level = c.total_tokens as f64 / limit as f64;
+        let level = if level >= 0.9 {
+            ContextLevel::Danger
+        } else if level >= 0.75 {
+            ContextLevel::Warning
+        } else {
+            ContextLevel::Calm
+        };
+        let tokens_of = |kind: proto::ContextKind| {
+            c.slices
+                .iter()
+                .filter(|s| s.kind == kind)
+                .map(|s| s.tokens)
+                .fold(0u64, u64::saturating_add)
+        };
+        let buffer_tokens = to_i64(tokens_of(proto::ContextKind::Buffer));
+        let free_tokens = c
+            .slices
+            .iter()
+            .any(|s| s.kind == proto::ContextKind::Free)
+            .then(|| to_i64(tokens_of(proto::ContextKind::Free)));
+        let used = c
+            .slices
+            .into_iter()
+            .filter(|s| s.kind == proto::ContextKind::Used && s.tokens > 0)
+            .map(|s| ContextSliceInfo { id: s.id, name: s.name, tokens: to_i64(s.tokens) })
+            .collect();
+        let message_parts = c
+            .message_parts
+            .into_iter()
+            .filter(|p| p.tokens > 0)
+            .map(|p| ContextSliceInfo { id: String::new(), name: p.name, tokens: to_i64(p.tokens) })
+            .collect();
+        ContextInfo {
+            total_tokens: to_i64(c.total_tokens),
+            max_tokens: to_i64(c.max_tokens),
+            auto_compact_at: auto_compact_at.map(to_i64),
+            fraction,
+            level,
+            used,
+            message_parts,
+            buffer_tokens,
+            free_tokens,
         }
     }
 }
@@ -166,6 +298,20 @@ pub enum PermissionMode {
     AcceptEdits,
     Plan,
     FullAccess,
+}
+
+impl PermissionMode {
+    /// `None` for one from a newer Mac.
+    fn from_wire(mode: proto::PermissionMode) -> Option<Self> {
+        Some(match mode {
+            proto::PermissionMode::Auto => PermissionMode::Auto,
+            proto::PermissionMode::Ask => PermissionMode::Ask,
+            proto::PermissionMode::AcceptEdits => PermissionMode::AcceptEdits,
+            proto::PermissionMode::Plan => PermissionMode::Plan,
+            proto::PermissionMode::FullAccess => PermissionMode::FullAccess,
+            proto::PermissionMode::Unknown => return None,
+        })
+    }
 }
 
 impl From<PermissionMode> for proto::PermissionMode {

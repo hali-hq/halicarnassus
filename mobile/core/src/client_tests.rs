@@ -164,6 +164,36 @@ fn pairs_then_answers_requests() {
     mac.reply(&client, request.id, Response::Done);
     futures_executor::block_on(send).unwrap();
 
+    // Switching model, effort and mode are plain requests the Mac answers.
+    let set_model = start(client.set_model("t".into(), "m".into(), Some("low".into())));
+    let request = mac.last(&fake.take());
+    assert_eq!(
+        request.request,
+        Request::SetModel { thread: "t".into(), model: "m".into(), effort: Some("low".into()) }
+    );
+    mac.reply(&client, request.id, Response::Done);
+    futures_executor::block_on(set_model).unwrap();
+    let set_effort = start(client.set_effort("t".into(), "max".into()));
+    let request = mac.last(&fake.take());
+    assert_eq!(request.request, Request::SetEffort { thread: "t".into(), effort: "max".into() });
+    mac.reply(&client, request.id, Response::Done);
+    futures_executor::block_on(set_effort).unwrap();
+    let set_mode = start(client.set_mode("t".into(), PermissionMode::Plan));
+    let request = mac.last(&fake.take());
+    assert_eq!(
+        request.request,
+        Request::SetMode { thread: "t".into(), mode: proto::PermissionMode::Plan }
+    );
+    let refused = ServerMessage::Reply {
+        id: request.id,
+        result: ReplyResult::Error("This thread runs on Claude Code.".into()),
+    };
+    for frame in mac.0.seal_json(&refused).unwrap() {
+        client.on_binary(1, frame);
+    }
+    let error = futures_executor::block_on(set_mode).unwrap_err();
+    assert_eq!(error.to_string(), "This thread runs on Claude Code.");
+
     // Lost mid-request: the caller hears so instead of waiting forever.
     let stop = start(client.stop("t".into()));
     client.on_closed(1, None);

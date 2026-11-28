@@ -247,6 +247,17 @@ pub fn providers(cx: &App) -> Vec<(String, ProviderInfo)> {
         .collect()
 }
 
+/// Every model the providers list now, by qualified value
+/// (`<provider>:<value>`), in catalog order.
+pub fn catalog() -> Vec<(String, ModelInfo)> {
+    lock(&PROVIDERS)
+        .iter()
+        .flat_map(|(id, info)| {
+            info.models.iter().map(move |m| (format!("{id}:{}", m.value), m.clone()))
+        })
+        .collect()
+}
+
 /// The provider plugin whose model `value` is (`hal.codex:gpt-5.5` is
 /// `hal.codex`'s), if it's one's. Legacy Bedrock
 /// model ids have colons too.

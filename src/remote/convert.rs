@@ -12,6 +12,7 @@ use hal_remote_proto as proto;
 use serde_json::Value;
 
 use crate::{
+    agent::{ContextKind, ContextUsage, ModelInfo, PermissionMode},
     app_state,
     attachments::{self, Attachment},
     store::ArchivedEntry,
@@ -108,10 +109,11 @@ pub fn projects(cx: &App, images: &mut Images) -> Vec<proto::Project> {
 pub fn summaries(cx: &App) -> HashMap<String, proto::ThreadSummary> {
     let state = app_state::get(cx);
     let state = state.read(cx);
+    let catalog = crate::agent::plugins::catalog();
     let mut all = HashMap::new();
     for project in &state.projects {
         for thread in &project.threads {
-            let summary = summary(thread.read(cx), &project.path, cx);
+            let summary = summary(thread.read(cx), &project.path, &catalog, cx);
             all.insert(summary.id.clone(), summary);
         }
     }
@@ -119,17 +121,33 @@ pub fn summaries(cx: &App) -> HashMap<String, proto::ThreadSummary> {
 }
 
 /// One thread's summary, if it's live (not archived or deleted).
-pub fn thread_summary(id: &str, cx: &App) -> Option<proto::ThreadSummary> {
+/// `catalog`: [`crate::agent::plugins::catalog`], read once per batch.
+pub fn thread_summary(
+    id: &str,
+    catalog: &[(String, ModelInfo)],
+    cx: &App,
+) -> Option<proto::ThreadSummary> {
     let state = app_state::get(cx);
     let state = state.read(cx);
     state.projects.iter().find_map(|project| {
         let thread = project.threads.iter().find(|t| t.read(cx).id == id)?;
-        Some(summary(thread.read(cx), &project.path, cx))
+        Some(summary(thread.read(cx), &project.path, catalog, cx))
     })
 }
 
-fn summary(t: &Thread, project: &Path, cx: &App) -> proto::ThreadSummary {
+fn summary(
+    t: &Thread,
+    project: &Path,
+    catalog: &[(String, ModelInfo)],
+    cx: &App,
+) -> proto::ThreadSummary {
     let branch = t.checkout.as_ref().filter(|c| c.is_linked()).and_then(|c| c.branch.clone());
+    let model = t.effective_model(cx);
+    let view = thread_model(model.as_deref(), t.resolved_model.as_deref(), catalog);
+    let (model_id, model_name, effort_levels) = match view {
+        Some(v) => (v.id, Some(v.name), v.effort_levels),
+        None => (None, None, Vec::new()),
+    };
     proto::ThreadSummary {
         id: t.id.clone(),
         title: t.title.as_ref().map(ToString::to_string),
@@ -147,8 +165,170 @@ fn summary(t: &Thread, project: &Path, cx: &App) -> proto::ThreadSummary {
             Some(ThreadParent::Thread(id)) => Some(id.clone()),
             Some(ThreadParent::Plugin(_)) | None => None,
         },
-        model: t.effective_model(cx),
+        model,
+        model_id,
+        model_name,
+        effort: t.effort.clone(),
+        effort_levels,
+        mode: Some(mode(t.mode)),
+        context: t.context.as_ref().map(context),
     }
+}
+
+/// A thread's permission mode on the wire.
+pub fn mode(mode: PermissionMode) -> proto::PermissionMode {
+    match mode {
+        PermissionMode::Auto => proto::PermissionMode::Auto,
+        PermissionMode::Ask => proto::PermissionMode::Ask,
+        PermissionMode::AcceptEdits => proto::PermissionMode::AcceptEdits,
+        PermissionMode::Plan => proto::PermissionMode::Plan,
+        PermissionMode::FullAccess => proto::PermissionMode::FullAccess,
+    }
+}
+
+/// A thread's context window, as the desktop's meter and breakdown read it.
+fn context(c: &ContextUsage) -> proto::ContextUsage {
+    proto::ContextUsage {
+        total_tokens: c.total_tokens,
+        max_tokens: c.max_tokens,
+        auto_compact_at: c.auto_compact_at,
+        slices: c
+            .categories
+            .iter()
+            .map(|s| proto::ContextSlice {
+                id: s.id.clone(),
+                name: s.name.clone(),
+                tokens: s.tokens,
+                kind: match s.kind {
+                    ContextKind::Used => proto::ContextKind::Used,
+                    ContextKind::Buffer => proto::ContextKind::Buffer,
+                    ContextKind::Free => proto::ContextKind::Free,
+                },
+            })
+            .collect(),
+        message_parts: c
+            .message_parts
+            .iter()
+            .map(|(name, tokens)| proto::ContextPart { name: name.clone(), tokens: *tokens })
+            .collect(),
+    }
+}
+
+/// The model a thread runs (`model`, its effective one), as the desktop's
+/// composer names it: one on its provider's default shows the model that
+/// default resolved to (`resolved`).
+pub fn thread_model(
+    model: Option<&str>,
+    resolved: Option<&str>,
+    catalog: &[(String, ModelInfo)],
+) -> Option<ModelView> {
+    let selected =
+        model.filter(|m| *m != "default" && !m.ends_with(":default")).or(resolved).or(model)?;
+    model_view(selected, catalog)
+}
+
+/// A model as the desktop's composer shows it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ModelView {
+    /// The [`proto::Model::value`] it's listed under, when known.
+    pub id: Option<String>,
+    pub name: String,
+    pub effort_levels: Vec<String>,
+}
+
+/// The model `selected` (a thread's model, or the one its default resolved
+/// to) names in `catalog` (qualified value, entry), named as the desktop's
+/// composer names it (`hal_sdk::models::selected_model_name`). `None` for
+/// an empty one.
+pub fn model_view(selected: &str, catalog: &[(String, ModelInfo)]) -> Option<ModelView> {
+    if selected.is_empty() {
+        return None;
+    }
+    fn claude_id(v: &str) -> &str {
+        v.strip_prefix("hal.claude:").unwrap_or(v)
+    }
+    if selected == "default" || selected.ends_with(":default") {
+        let entry = catalog.iter().find(|(raw, _)| raw == selected);
+        let name = entry
+            .and_then(|(_, m)| {
+                let d = m.description.trim();
+                if claude_id(selected) == "default" {
+                    match d.split_once("currently ") {
+                        Some((_, rest)) => rest.split([')', '·']).next(),
+                        None => d.split(" · ").next(),
+                    }
+                } else {
+                    Some(m.display_name.as_str())
+                }
+            })
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or("Default");
+        return Some(ModelView {
+            id: Some(selected.to_owned()),
+            name: name.to_owned(),
+            effort_levels: entry.map(|(_, m)| m.effort_levels.clone()).unwrap_or_default(),
+        });
+    }
+    let bare = selected.split('[').next().unwrap_or(selected);
+    let found = catalog.iter().find_map(|(raw, m)| {
+        if claude_id(raw) == "default" {
+            return None;
+        }
+        let id = model_id(raw, &m.display_name, &m.description);
+        let same = raw == selected
+            || id == bare
+            || (raw.starts_with("hal.claude:") && claude_id(&id) == bare);
+        same.then_some((id, m))
+    });
+    Some(match found {
+        Some((id, m)) => ModelView {
+            id: Some(id),
+            name: m.display_name.clone(),
+            effort_levels: m.effort_levels.clone(),
+        },
+        // A provider plugin's model it no longer lists: its own name for it.
+        None if crate::agent::plugins::provider_of(bare).is_some() => ModelView {
+            id: Some(bare.to_owned()),
+            name: bare.split_once(':').map_or(bare, |(_, model)| model).to_owned(),
+            effort_levels: Vec::new(),
+        },
+        None => ModelView { id: None, name: pretty_model_id(bare), effort_levels: Vec::new() },
+    })
+}
+
+/// "claude-opus-5-5" → "Opus 5.5", date suffixes and `[1m]` dropped
+/// (`hal_sdk::models::pretty_model_id`).
+fn pretty_model_id(id: &str) -> String {
+    let id = id.split('[').next().unwrap_or(id);
+    let parts: Vec<&str> =
+        id.trim_start_matches("claude-").split('-').filter(|p| p.len() < 8).collect();
+    let (words, nums): (Vec<&str>, Vec<&str>) =
+        parts.iter().partition(|p| !p.chars().all(|c| c.is_ascii_digit()));
+    let mut name: Vec<String> = words
+        .iter()
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+        })
+        .collect();
+    if !nums.is_empty() {
+        name.push(nums.join("."));
+    }
+    if name.is_empty() { id.to_owned() } else { name.join(" ") }
+}
+
+/// The effort a thread on a model taking `levels` runs at when it hasn't
+/// chosen one the model takes, as the desktop's composer pins it: high,
+/// else the model's top level; none for a model without levels.
+pub fn pinned_effort(current: Option<&str>, levels: &[String]) -> Option<String> {
+    if let Some(effort) = current.filter(|e| levels.iter().any(|l| l == e)) {
+        return Some(effort.to_owned());
+    }
+    if levels.iter().any(|l| l == "high") {
+        return Some("high".to_owned());
+    }
+    levels.last().cloned()
 }
 
 pub fn archived(entry: &ArchivedEntry) -> proto::ThreadSummary {
@@ -165,6 +345,12 @@ pub fn archived(entry: &ArchivedEntry) -> proto::ThreadSummary {
         updated_at: entry.updated_at,
         parent: None,
         model: None,
+        model_id: None,
+        model_name: None,
+        effort: None,
+        effort_levels: Vec::new(),
+        mode: None,
+        context: None,
     }
 }
 
@@ -895,5 +1081,131 @@ mod tests {
         assert!(archived_matches(&entry, ""));
         assert!(!archived_matches(&entry, "build android"));
         assert_eq!(archived(&entry).project, "/code/halicarnassus");
+    }
+
+    fn entry(raw: &str, name: &str, description: &str, levels: &[&str]) -> (String, ModelInfo) {
+        (
+            raw.to_owned(),
+            ModelInfo {
+                value: raw.split_once(':').map_or(raw, |(_, v)| v).to_owned(),
+                display_name: name.to_owned(),
+                description: description.to_owned(),
+                effort_levels: levels.iter().map(|l| (*l).to_owned()).collect(),
+            },
+        )
+    }
+
+    fn catalog() -> Vec<(String, ModelInfo)> {
+        vec![
+            entry(
+                "hal.claude:default",
+                "Default (recommended)",
+                "Opus 5.5 · Most capable",
+                &["low", "medium", "high"],
+            ),
+            entry(
+                "hal.claude:opus",
+                "Opus",
+                "Opus 5.5 · Most capable",
+                &["low", "medium", "high", "xhigh", "max"],
+            ),
+            entry("hal.claude:haiku", "Haiku 5.5", "Fastest", &[]),
+            entry("hal.codex:gpt-5.5", "GPT-5.5", "", &["low", "medium", "high"]),
+        ]
+    }
+
+    #[test]
+    fn threads_name_their_model_as_the_desktop_does() {
+        let view = |model: Option<&str>, resolved: Option<&str>| {
+            thread_model(model, resolved, &catalog()).map(|v| (v.id, v.name, v.effort_levels.len()))
+        };
+        // An alias, or the exact id the phone's picker sends: the same model.
+        let opus = Some((Some("hal.claude:claude-opus-5-5".to_owned()), "Opus".to_owned(), 5));
+        assert_eq!(view(Some("hal.claude:opus"), None), opus);
+        assert_eq!(view(Some("hal.claude:claude-opus-5-5"), None), opus);
+        // On the default, the model it resolved to once known, else the
+        // one the default's description names.
+        assert_eq!(view(Some("hal.claude:default"), Some("claude-opus-5-5")), opus);
+        assert_eq!(
+            view(Some("hal.claude:default"), None),
+            Some((Some("hal.claude:default".to_owned()), "Opus 5.5".to_owned(), 3))
+        );
+        assert_eq!(
+            view(Some("hal.codex:gpt-5.5"), None),
+            Some((Some("hal.codex:gpt-5.5".to_owned()), "GPT-5.5".to_owned(), 3))
+        );
+        // One the catalog doesn't list (any more).
+        assert_eq!(
+            view(Some("hal.codex:gpt-4"), None),
+            Some((Some("hal.codex:gpt-4".to_owned()), "gpt-4".to_owned(), 0))
+        );
+        assert_eq!(view(Some("claude-sonnet-4-5-20250929[1m]"), None).unwrap().1, "Sonnet 4.5");
+        assert_eq!(view(None, None), None);
+    }
+
+    #[test]
+    fn efforts_are_pinned_as_the_desktop_pins_them() {
+        let levels = |l: &[&str]| l.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+        let all = levels(&["low", "medium", "high", "max"]);
+        assert_eq!(pinned_effort(Some("medium"), &all).as_deref(), Some("medium"));
+        assert_eq!(pinned_effort(Some("xhigh"), &all).as_deref(), Some("high"));
+        assert_eq!(pinned_effort(None, &all).as_deref(), Some("high"));
+        assert_eq!(pinned_effort(None, &levels(&["low", "medium"])).as_deref(), Some("medium"));
+        assert_eq!(pinned_effort(Some("high"), &[]), None);
+    }
+
+    #[test]
+    fn context_usage_keeps_the_breakdown() {
+        let usage = ContextUsage {
+            categories: vec![
+                crate::agent::protocol::ContextCategory {
+                    id: "messages".into(),
+                    name: "Messages".into(),
+                    tokens: 12_000,
+                    kind: ContextKind::Used,
+                },
+                crate::agent::protocol::ContextCategory {
+                    id: "autocompact_buffer".into(),
+                    name: "Autocompact buffer".into(),
+                    tokens: 33_000,
+                    kind: ContextKind::Buffer,
+                },
+                crate::agent::protocol::ContextCategory {
+                    id: "free_space".into(),
+                    name: "Free space".into(),
+                    tokens: 155_000,
+                    kind: ContextKind::Free,
+                },
+            ],
+            message_parts: vec![("Tool results".into(), 9_000)],
+            total_tokens: 12_000,
+            max_tokens: 200_000,
+            auto_compact_at: Some(167_000),
+        };
+        let wire = context(&usage);
+        assert_eq!(
+            (wire.total_tokens, wire.max_tokens, wire.auto_compact_at),
+            (12_000, 200_000, Some(167_000))
+        );
+        let kinds: Vec<_> = wire.slices.iter().map(|s| (s.id.as_str(), s.kind)).collect();
+        assert_eq!(
+            kinds,
+            [
+                ("messages", proto::ContextKind::Used),
+                ("autocompact_buffer", proto::ContextKind::Buffer),
+                ("free_space", proto::ContextKind::Free),
+            ]
+        );
+        assert_eq!(
+            wire.message_parts,
+            [proto::ContextPart { name: "Tool results".into(), tokens: 9_000 }]
+        );
+    }
+
+    #[test]
+    fn modes_go_over_as_they_are() {
+        assert_eq!(mode(PermissionMode::AcceptEdits), proto::PermissionMode::AcceptEdits);
+        assert_eq!(mode(PermissionMode::FullAccess), proto::PermissionMode::FullAccess);
+        assert_eq!(mode(PermissionMode::Plan), proto::PermissionMode::Plan);
     }
 }

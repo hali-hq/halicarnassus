@@ -92,6 +92,12 @@ fn summary(id: &str, status: ThreadStatus) -> ThreadSummary {
         updated_at: 1,
         parent: None,
         model: None,
+        model_id: None,
+        model_name: None,
+        effort: None,
+        effort_levels: Vec::new(),
+        mode: None,
+        context: None,
     }
 }
 
