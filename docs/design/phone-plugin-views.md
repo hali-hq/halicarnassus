@@ -1,0 +1,307 @@
+# Plugin views on the phone
+
+Status: design for T-7ig1 (plumbing), the base for T-f3mp (code blocks in conversations),
+T-ex6p (panel catalog), T-egkd (interactive panels) and T-osl2 (send to phone). Decided with
+the user on 2026-11-28.
+
+## The idea
+
+Plugins keep running on the Mac. A phone **mounts a view** of a plugin panel on the Mac, the
+Mac calls the plugin's `render` as it does for a pane in its window, and instead of painting
+the node tree it converts it to the remote protocol's own node schema and sends it. The phone's
+shared core (`mobile/core`) folds the tree into a model that Compose and SwiftUI draw
+natively. Taps come back as the handler's action and reach the plugin's `handle`.
+
+- No WASM on the phone. iOS has no JIT, App Store guideline 2.5.2 forbids downloaded code,
+  and nearly every host import reads Mac state anyway.
+- Custom plugins (`user.*`, project plugins in `<repo>/.halicarnassus/plugins`) work like
+  built-ins: the phone never sees their code, only what they draw. `hal build` redraws them
+  on the phone too.
+- Plugins draw a **phone layout on purpose**: `view-info` gets a form factor.
+- One drawing primitive on the phone for vectors: diagrams, charts and icons are all vector
+  scenes.
+
+```mermaid
+sequenceDiagram
+    participant A as Phone app (Compose / SwiftUI)
+    participant C as mobile/core
+    participant R as Mac: src/remote
+    participant V as Mac: remote views
+    participant P as Plugin (WASM)
+    A->>C: mount_view(reference, props, width)
+    C->>R: MountView {view, show, props, width, form_factor}
+    R->>V: mount (resolve reference, allocate view id)
+    V->>P: render(view-info)
+    P-->>V: list<node> (+ set-vector-scene)
+    V-->>C: Scene {key, scene} (new ones only), View {view, rev, nodes}
+    C-->>A: take_changes(): views, scenes
+    A->>C: view_action(view, action)
+    C->>R: ViewAction {view, rev, action}
+    R->>V: verify the action is in the tree, dispatch
+    V->>P: handle(view-info, action)
+    P->>V: request-render, effects
+    V-->>C: View {view, rev+1, nodes}
+```
+
+## Scope of T-7ig1
+
+In: the protocol, the Mac's windowless views, the WIT's form factor, the core model, the fake
+host's fixtures, and enough node support for code-block renderers: `container`, `text`,
+`markdown`, `icon`, `image` (files and `vector:` scenes), `spinner`, with `click` handlers,
+vector hotspots and markdown `link` handlers.
+
+Out (later issues), but in the schema from the start so the protocol needn't change:
+`list` rows (`render-item`), `text-input`, `overlay`, `slot`, `split`, `terminal`,
+`file-view`, `web-markdown` drawn as markdown, drag and drop, hover. Until their issue lands
+the core turns them into `UiKind::Unsupported` and the apps draw a small placeholder.
+
+## Protocol (`crates/remote-proto`)
+
+All additions are new request kinds, events and optional fields, so `PROTOCOL` stays 2 (see
+"Compatibility" in its docs). An older Mac answers the new requests with an error and the
+phone falls back (code blocks draw as code).
+
+### Requests
+
+```rust
+/// Mount a view of a plugin panel for this connection. `view` is the app's own handle,
+/// unique on this connection (the core allocates it). Replies `Done`; the tree comes as
+/// `Event::View`. Errors: unknown reference, a window panel, too many views (64).
+MountView { view: u64, show: String /* reference, e.g. "panel:hal.diagrams/fence" */,
+            props: String, width: f32, height: f32 /* 0: fits its content */,
+            form_factor: FormFactor },
+ResizeView { view: u64, width: f32, height: f32 },
+UnmountView { view: u64 },
+/// A handler fired on the phone. `rev`: the tree it was drawn from.
+ViewAction { view: u64, rev: u64, action: String },
+/// A built-in icon, as a vector scene (cached by the core for this Mac version).
+Icon { name: String },   // reply: Response::Icon { scene: Option<VectorScene> }
+```
+
+`FormFactor` is `Desktop | Phone | Tablet` with `#[serde(other)] Unknown`. Sizes are in the
+phone's dp, which the Mac treats as its px (a plugin's px are points on the Mac too).
+
+### Events
+
+```rust
+/// The whole tree of a mounted view, when it changed. `rev` goes up by one each time.
+View { view: u64, rev: u64, nodes: Vec<ViewNode> },
+/// A vector scene a sent tree names (`image("vector:<name>")`), sent before the first tree
+/// that names it and again when its version changes. Keyed per plugin.
+Scene { plugin: String, name: String, version: u64, scene: VectorScene },
+/// The view can't be shown any more: the plugin crashed, was removed, or the reference
+/// stopped resolving. The app falls back (a code block draws as code).
+ViewGone { view: u64, reason: String },
+/// What the Mac's plugins offer the phone. Sent at the hello and when it changes.
+Catalog(Catalog),
+/// Effects of a phone action that belong on the phone (see "Where effects go").
+CopyText { text: String },
+```
+
+`Catalog` holds `fences: Vec<FenceClaim { language, plugin, panel }>` now (what
+`registry.fence_for` resolves, running plugins only, user plugins winning as on the Mac);
+T-ex6p adds `panels`. Also sent in `Welcome` as an optional `catalog` field.
+
+### Whole trees, not patches
+
+The Mac sends a view's whole flat node list whenever `render` returns something different
+(it already compares `tree.nodes == nodes` on the desktop; there is no node-level diff). The
+core diffs if the apps need it. Code-block trees are a few dozen nodes. Measure a big panel
+(Tasks) in T-ex6p before adding patches.
+
+### The node schema
+
+`ViewNode` mirrors WIT's `node` (`kind`, `id`, `style`, `children`, `on`, `tooltip`), with
+`hover` dropped. It is **the protocol's own type**, converted from the WIT types on the Mac,
+never the WIT types serialized as they are, so the WIT can grow without breaking phones.
+
+- `NodeKind`, `Style`, `EventKind` and `Color` are serde enums with `#[serde(other)]
+  Unknown`. Check with a test that `other` works with the tagging chosen (adjacently tagged,
+  `{"t": "gap", "v": 8}`, for variants with data).
+- Unknown styles are skipped; an unknown kind becomes `Unsupported` (its children are
+  dropped with it).
+- `image(path)` becomes an `ImageRef` through the connection's existing `convert::Images`
+  allowlist (`file`, `f:<fnv>`), so the phone can only fetch files a tree it was sent names.
+  `vector:<name>` stays as is and pairs with `Event::Scene`. `thumbnail:` and
+  `scoped-image:` resolve to their file first.
+- Vector scenes mirror WIT's `vector-scene` (shapes, paints, hotspots, `fit`).
+
+## The Mac side
+
+### Remote views (new module, e.g. `src/remote/views.rs`)
+
+A `RemoteViews` global, not a GPUI entity per view and no hidden window:
+
+- `RemoteView { conn, handle, view_id, plugin, surface, reference, props, size,
+  form_factor, generation, rendered_epoch, rev, last_nodes, scenes_sent }`.
+- **Mount:** `registry::resolve_reference`, refuse window panels (as `build_slot` does),
+  allocate `registry.next_view_id`, `interests::view_mounted`, render at once, send.
+- **Render:** factor the window-free part of `PluginView::refresh` (the `registry::call` to
+  `render` inside `with_read_check`, the skip check on generation, size and
+  `interests::changed_since`, `check_tree`) into one function both use. The desktop path must
+  behave as before.
+- **Re-render:** observe the `RenderEpoch` global, as `Root` does, and walk only the remote
+  views, at most once per frame, through the remote module's existing `arm_flush` batching.
+  A plugin's new generation (hot swap) re-renders; a plugin that stops or goes sends
+  `ViewGone`.
+- **Unmount:** on `UnmountView`, on connection close and on device revocation, do what
+  `forget_view` does for the desktop.
+- **Lists of the window's views** (`views`, `focused-view`, `ViewsChanged`) don't include
+  remote views. Fine for now; revisit with T-ex6p.
+
+### Actions
+
+The phone can only fire actions the Mac sent it. The handler for `ViewAction` checks:
+
+- the view is this connection's;
+- `action` is a handler action of a node in the current or previous tree (exact match), or a
+  hotspot action in a scene that tree shows, or a markdown `link` handler's action followed
+  by a URL that appears in that node's markdown.
+
+Then it dispatches `UiEvent::Action` through `registry::dispatch` with the remote view's
+`view-info`, as a click on the Mac would.
+
+### Where effects go
+
+Effects of a dispatch that came from a phone must not land on the Mac's screen. While a
+remote view's dispatch runs, mark the origin. Then:
+
+| Effect | From a phone action |
+|---|---|
+| `copy-to-clipboard` | `Event::CopyText` to that phone |
+| `open` (a reference) | dropped for now (T-egkd: the phone opens it) |
+| `request-render`, timers, storage, host calls | as usual |
+| focus, open-modal, screenshot, window moves | dropped |
+| `copy-image-to-clipboard` | dropped for now |
+
+### Images, icons and secrets
+
+- Image nodes reuse `convert::Images`. While in there, fix the gap the investigation found:
+  `read_image` (`src/remote/mod.rs`) doesn't call `remote::is_secret`, contrary to the comment
+  on `Images::file`. Check it there for every served file.
+- `Request::Icon` converts the embedded 24×24 stroke SVG (`src/ui/icons.rs`) to a
+  `VectorScene` once (resvg/usvg are already in the tree through GPUI) and caches it. The
+  core caches by Mac version. Strokes and fills carry `Color::Token("current")` so the app
+  tints them with the text color.
+
+### The form factor in the WIT
+
+`view-info` gets `form-factor: form-factor` (`enum form-factor { desktop, phone, tablet }`),
+`desktop` for every view in the Mac's window. Add it to the SDK's `ViewInfo` and regenerate
+`plugins/sdk/src/bindings.rs`. Document it in the `ui-plugins` skill: draw a phone layout
+when it says `phone`; touch targets at least 44 px; nothing depends on hover or keys.
+
+### Limits
+
+64 mounted views per connection. A tree over 1 MiB or a scene over 4 MiB isn't sent: the view
+gets `ViewGone` with the reason. Rendering stays on the main thread as on the desktop, so
+remote views add the cost of one plugin `render` each, only when their interests changed.
+
+## The core (`mobile/core`)
+
+The core keeps mounted views, remounts them after a reconnect (as it reopens threads), and
+turns the wire tree into a model the apps draw without knowing the protocol.
+
+### API on `HalClient`
+
+```rust
+fn mount_view(&self, show: String, props: String, width: f32, height: f32) -> u64;
+fn resize_view(&self, view: u64, width: f32, height: f32);
+fn unmount_view(&self, view: u64);
+fn view_action(&self, view: u64, action: String);
+/// The app's colors for theme tokens (`accent`, `surface`, `text-muted`, …), 0xRRGGBBAA.
+fn set_theme(&self, tokens: HashMap<String, u32>, dark: bool);
+async fn icon(&self, name: String) -> Option<UiScene>;
+```
+
+The form factor is the core's (`Phone`, or `Tablet` once the apps say so). `Changes` gains
+`views: Vec<ViewUpdate>`, `scenes: Vec<UiScene>`, `copy_text: Option<String>` and
+`catalog: Option<Vec<FenceClaim>>`.
+
+### Fences in transcripts
+
+`MdBlock::Code` gains `fence: Option<String>`: the reference to mount (`panel:<plugin>/<panel>`)
+when the catalog claims its language and the block is closed. Props are
+`{"lang": <language>, "source": <code>}`, as the Mac's markdown builds them. A new catalog
+re-emits open transcripts. A block still streaming stays code, as on the Mac.
+
+### The model
+
+```rust
+enum ViewUpdate { Tree(UiTree), Gone { view: u64, reason: String } }
+
+struct UiTree { view: u64, rev: u64, root: u32, nodes: Vec<UiNode> }
+
+struct UiNode {
+    kind: UiKind,
+    /// The plugin's id, else a stable position key: Compose/SwiftUI identity.
+    key: String,
+    style: UiStyle,
+    children: Vec<u32>,
+    /// What a tap, long press… fires: pass to `view_action`.
+    on_tap: Option<String>,
+    on_long_press: Option<String>,   // right-click
+    tooltip: Option<String>,
+}
+
+enum UiKind {
+    Container,
+    Text { content: String, selectable: bool },
+    Markdown { blocks: Vec<MdBlock>, link_action: Option<String> },
+    Icon { name: String },            // drawn with the scene from `icon(name)`
+    Image { image: String },          // an ImageRef: `image(..)` as for transcripts
+    Vector { scene: String },         // a UiScene key
+    Spinner,
+    Unsupported { what: String },
+}
+```
+
+`UiStyle` is the node's style list **folded** (later wins), with text styles **inherited**
+down the tree and colors resolved through the app's token table, so the apps never track
+cascade or tokens:
+
+- layout: `direction` (row, column, none), `wrap`, `grow`, `shrink`, `gap`, `align_items`,
+  `justify`, `align_self`;
+- size: `width`, `height`, `min_*`, `max_*` (`UiLength`: points, fraction, auto), and
+  `aspect_ratio`;
+- spacing and position: `padding`, `margin` (`UiSides`), `position` (relative or absolute,
+  with insets);
+- overflow: `overflow_hidden`, `scroll` (none, y, x);
+- look: `background` (color or gradient), `border` (`UiSides` and a color), `radius`,
+  `shadow`, `opacity`, `object_cover`, `pan_zoom`;
+- `text`: `UiText { color, size, weight, mono, italic, line_height, truncate, align, nowrap,
+  underline, strikethrough }`, inherited and resolved;
+- `font-family`, `cursor`, `window-drag` and `halo` are dropped.
+
+`UiScene { key, width, height, fit, shapes }` mirrors the wire scene, with colors resolved;
+`key` is `<plugin>/<name>@<version>`. The core drops scenes no mounted view names.
+
+Unknown token: the core logs it once and uses the text color (or transparent for
+backgrounds). Neon's spec (T-f3mp) decides the phone's token table; the core only applies it.
+
+## The fake host
+
+`mobile/core/fake-host` serves:
+
+- the catalog: `mermaid` and `vega-lite` claimed by `panel:hal.diagrams/fence`;
+- a transcript with a mermaid block, a vega-lite block, a block it can't draw, and one still
+  streaming;
+- fence trees shaped like `hal.diagrams`' (header with a title, icons and a copy action, the
+  vector scene with a hotspot, and the error card), with `Copied` shown after the copy action
+  for two seconds and a `CopyText` event;
+- a `panel:fake/kitchen-sink` view using every style and kind in the schema, for the
+  interpreters;
+- icons for the names those trees use.
+
+## Order of work (T-7ig1)
+
+1. **Milestone 1, committed early:** protocol types with serde round-trip and
+   unknown-variant tests; the core model, `HalClient` API and `Changes`, with tests of folding,
+   inheritance, token resolution and fence tagging; the fake host's fixtures. This unblocks the
+   Compose work (T-f3mp) against the fake host.
+2. **Milestone 2:** the Mac's remote views, render and re-render, conversion, scenes, icons,
+   image refs, action checks, phone-origin effects, the `is_secret` fix, the WIT form factor.
+   Host tests with a fake connection: mount, re-render on interest change, hot swap, `ViewGone`,
+   a forged action refused, a copy routed to the phone.
+3. **Milestone 3:** end to end on a test instance with the emulator app: a real `hal.diagrams`
+   block in a real transcript reaches the phone's core. Review (`rust-review`), merge.
