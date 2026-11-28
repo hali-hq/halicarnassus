@@ -106,6 +106,10 @@ data class PairedMac(
     val hostName: String,
     /** The Mac offers a Tailscale path (so turning Tailscale on can help). */
     val hasTailnet: Boolean,
+    /** Last known local-network address (`ip:port`), if the Mac advertises one. */
+    val lan: String? = null,
+    /** Tailscale host (`name.ts.net:port`), if the Mac advertises one. */
+    val tailnet: String? = null,
 )
 
 /** Where a pairing being tried goes, to show: its local address, else its Tailscale name. */
@@ -271,10 +275,12 @@ class Hub(private val app: Application) : Platform {
     private fun use(pairing: Pairing) {
         saved = pairing
         _pairing.value = PairedMac(
-            pairing.paths.macId,
-            pairing.deviceId,
-            pairing.hostName,
-            pairing.paths.tailnet != null,
+            macId = pairing.paths.macId,
+            deviceId = pairing.deviceId,
+            hostName = pairing.hostName,
+            hasTailnet = pairing.paths.tailnet != null,
+            lan = pairing.paths.lan,
+            tailnet = pairing.paths.tailnet,
         )
         discover()
         connectSaved()
@@ -505,7 +511,14 @@ class Hub(private val app: Application) : Platform {
         }
         main.post {
             saved = pairing
-            _pairing.value = PairedMac(paths.macId, deviceId, hostName, paths.tailnet != null)
+            _pairing.value = PairedMac(
+                macId = paths.macId,
+                deviceId = deviceId,
+                hostName = hostName,
+                hasTailnet = paths.tailnet != null,
+                lan = paths.lan,
+                tailnet = paths.tailnet,
+            )
             _pairingWith.value = null
             discover()
         }
@@ -516,7 +529,11 @@ class Hub(private val app: Application) : Platform {
             val now = saved ?: return@post
             if (now.paths.macId != paths.macId) return@post
             saved = now.copy(paths = paths)
-            _pairing.value = _pairing.value?.copy(hasTailnet = paths.tailnet != null)
+            _pairing.value = _pairing.value?.copy(
+                hasTailnet = paths.tailnet != null,
+                lan = paths.lan,
+                tailnet = paths.tailnet,
+            )
             scope.launch(storeIo) { runCatching { store.savePaths(paths) } }
         }
     }

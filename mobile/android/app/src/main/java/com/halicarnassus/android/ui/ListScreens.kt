@@ -1,6 +1,5 @@
 package com.halicarnassus.android.ui
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,18 +13,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.outlined.LinkOff
-import androidx.compose.material.icons.outlined.Palette
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FloatingActionButtonDefaults
@@ -37,17 +32,16 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -96,16 +90,14 @@ fun threadRows(project: ProjectInfo, all: Map<String, ThreadInfo>): List<ThreadR
 fun ProjectsScreen(
     hub: Hub,
     onOpenProject: (String) -> Unit,
-    onOpenAppearance: () -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
     val colors = HalTheme.colors
     val projects by hub.projects.collectAsStateWithLifecycle()
     val threads by hub.threads.collectAsStateWithLifecycle()
     val connection by hub.connection.collectAsStateWithLifecycle()
     val pairing by hub.pairing.collectAsStateWithLifecycle()
-    var menu by remember { mutableStateOf(false) }
-    var confirmUnpair by rememberSaveable { mutableStateOf(false) }
-    val scroll = TopAppBarDefaults.enterAlwaysScrollBehavior()
+    val scroll = TopAppBarDefaults.pinnedScrollBehavior()
     Box(Modifier.fillMaxSize().halCanvasBackground(colors)) {
         Scaffold(
             modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
@@ -131,46 +123,8 @@ fun ProjectsScreen(
                             }
                         },
                         actions = {
-                            IconButton(onClick = { menu = true }) {
-                                Icon(Icons.Filled.MoreVert, stringResource(R.string.action_more))
-                            }
-                            DropdownMenu(
-                                expanded = menu,
-                                onDismissRequest = { menu = false },
-                                containerColor = colors.menuBg,
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, colors.borderStrong),
-                            ) {
-                                DropdownMenuItem(
-                                    leadingIcon = {
-                                        Icon(
-                                            Icons.Outlined.Palette,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp),
-                                            tint = colors.textMuted,
-                                        )
-                                    },
-                                    text = { Text(stringResource(R.string.action_appearance), color = colors.text) },
-                                    onClick = {
-                                        menu = false
-                                        onOpenAppearance()
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    leadingIcon = {
-                                        Icon(
-                                            Icons.Outlined.LinkOff,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp),
-                                            tint = colors.danger,
-                                        )
-                                    },
-                                    text = { Text(stringResource(R.string.action_unpair), color = colors.danger) },
-                                    onClick = {
-                                        menu = false
-                                        confirmUnpair = true
-                                    },
-                                )
+                            IconButton(onClick = onOpenSettings) {
+                                Icon(Icons.Outlined.Settings, stringResource(R.string.action_settings))
                             }
                         },
                         scrollBehavior = scroll,
@@ -196,28 +150,6 @@ fun ProjectsScreen(
                 }
             }
         }
-    }
-    if (confirmUnpair) {
-        AlertDialog(
-            onDismissRequest = { confirmUnpair = false },
-            containerColor = colors.menuBg,
-            titleContentColor = colors.text,
-            textContentColor = colors.textMuted,
-            shape = RoundedCornerShape(12.dp),
-            title = { Text(stringResource(R.string.unpair_title)) },
-            text = { Text(stringResource(R.string.unpair_body, pairing?.hostName ?: "")) },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmUnpair = false
-                    hub.unpair()
-                }) { Text(stringResource(R.string.action_unpair), color = colors.danger) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmUnpair = false }) {
-                    Text(stringResource(R.string.action_cancel), color = colors.textMuted)
-                }
-            },
-        )
     }
 }
 
@@ -300,8 +232,15 @@ fun ThreadsScreen(
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(hub) { hub.notices.collect { snackbar.showSnackbar(it) } }
     val listState = rememberLazyListState()
-    val expanded by remember { derivedStateOf { listState.firstVisibleItemIndex == 0 } }
-    val scroll = TopAppBarDefaults.enterAlwaysScrollBehavior()
+    val expanded = rememberScrollingUp(listState)
+    val scroll = TopAppBarDefaults.pinnedScrollBehavior()
+    val runningCount = remember(rows) { rows.count { it.thread.running } }
+    val countLabel = pluralStringResource(R.plurals.thread_count, rows.size, rows.size)
+    val subtitle = if (runningCount > 0) {
+        pluralStringResource(R.plurals.project_running, runningCount, countLabel, runningCount)
+    } else {
+        countLabel
+    }
     Box(Modifier.fillMaxSize().halCanvasBackground(colors)) {
         Scaffold(
             modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
@@ -320,11 +259,11 @@ fun ThreadsScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    projectPath,
+                                    subtitle,
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = colors.textFaint,
+                                    color = if (runningCount > 0) colors.accent else colors.textFaint,
                                     maxLines = 1,
-                                    overflow = TextOverflow.StartEllipsis,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         },
@@ -392,6 +331,28 @@ fun ThreadsScreen(
             }
         }
     }
+}
+
+/** True at the top of the list and while scrolling up; false while scrolling down. */
+@Composable
+private fun rememberScrollingUp(state: LazyListState): Boolean {
+    var expanded by remember(state) { mutableStateOf(true) }
+    var prevIndex by remember(state) { mutableIntStateOf(0) }
+    var prevOffset by remember(state) { mutableIntStateOf(0) }
+    LaunchedEffect(state) {
+        snapshotFlow { state.firstVisibleItemIndex to state.firstVisibleItemScrollOffset }
+            .collect { (index, offset) ->
+                expanded = when {
+                    index == 0 && offset == 0 -> true
+                    index != prevIndex -> index < prevIndex
+                    offset != prevOffset -> offset < prevOffset
+                    else -> expanded
+                }
+                prevIndex = index
+                prevOffset = offset
+            }
+    }
+    return expanded
 }
 
 @Composable

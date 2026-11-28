@@ -70,6 +70,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -465,6 +466,7 @@ private fun PermissionButtons(
     onAnswer: (allow: Boolean, remember: Boolean) -> Unit,
 ) {
     val colors = HalTheme.colors
+    val view = LocalView.current
     // Disabled once answered, until the Mac's update replaces this row.
     var answered by remember(permission, failures) { mutableStateOf(false) }
     val shape = RoundedCornerShape(8.dp)
@@ -476,7 +478,11 @@ private fun PermissionButtons(
         TextButton(
             enabled = !answered,
             shape = shape,
-            onClick = { answered = true; onAnswer(false, false) },
+            onClick = {
+                HalHaptics.reject(view)
+                answered = true
+                onAnswer(false, false)
+            },
         ) {
             Text(stringResource(R.string.permission_deny), color = colors.textMuted)
         }
@@ -489,7 +495,11 @@ private fun PermissionButtons(
                     containerColor = colors.menuBg,
                     contentColor = colors.text,
                 ),
-                onClick = { answered = true; onAnswer(true, true) },
+                onClick = {
+                    HalHaptics.confirm(view)
+                    answered = true
+                    onAnswer(true, true)
+                },
             ) {
                 Text(stringResource(R.string.permission_always))
             }
@@ -503,7 +513,11 @@ private fun PermissionButtons(
                 disabledContainerColor = colors.surfaceHover,
                 disabledContentColor = colors.textFaint,
             ),
-            onClick = { answered = true; onAnswer(true, false) },
+            onClick = {
+                HalHaptics.confirm(view)
+                answered = true
+                onAnswer(true, false)
+            },
         ) {
             Text(stringResource(R.string.permission_allow))
         }
@@ -520,6 +534,7 @@ private fun QuestionCard(
     onSubmit: (List<AnswerInfo>) -> Unit,
 ) {
     val colors = HalTheme.colors
+    val view = LocalView.current
     val questions = tool.questions
     val chosen = remember(id) { mutableStateMapOf<Int, Set<String>>() }
     val other = remember(id) { mutableStateMapOf<Int, Boolean>() }
@@ -684,7 +699,11 @@ private fun QuestionCard(
                     disabledContainerColor = colors.surfaceHover,
                     disabledContentColor = colors.textFaint,
                 ),
-                onClick = { sent = true; onSubmit(answers) },
+                onClick = {
+                    HalHaptics.confirm(view)
+                    sent = true
+                    onSubmit(answers)
+                },
                 modifier = Modifier.align(Alignment.End),
             ) { Text(stringResource(R.string.question_submit)) }
         }
@@ -694,11 +713,26 @@ private fun QuestionCard(
 @Composable
 private fun OptionRow(label: String, description: String, selected: Boolean, multi: Boolean, onClick: () -> Unit) {
     val colors = HalTheme.colors
+    val view = LocalView.current
     val shape = RoundedCornerShape(8.dp)
     val rowModifier = if (multi) {
-        Modifier.toggleable(value = selected, role = Role.Checkbox, onValueChange = { onClick() })
+        Modifier.toggleable(
+            value = selected,
+            role = Role.Checkbox,
+            onValueChange = {
+                HalHaptics.toggle(view, !selected)
+                onClick()
+            },
+        )
     } else {
-        Modifier.selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
+        Modifier.selectable(
+            selected = selected,
+            role = Role.RadioButton,
+            onClick = {
+                if (!selected) HalHaptics.click(view)
+                onClick()
+            },
+        )
     }
     Surface(
         color = if (selected) colors.surfaceOpaque else colors.appBg,

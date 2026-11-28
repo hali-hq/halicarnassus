@@ -36,6 +36,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
@@ -131,68 +132,97 @@ fun AppearanceSheet(
                 style = MaterialTheme.typography.titleLarge,
                 color = colors.text,
             )
-            Text(
-                stringResource(R.string.appearance_theme_heading),
-                style = MaterialTheme.typography.labelMedium,
-                color = colors.textFaint,
-                modifier = Modifier.padding(top = 2.dp),
-            )
-            Column(
-                Modifier.fillMaxWidth().selectableGroup(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                ThemeOptionCard(
-                    name = stringResource(R.string.theme_system),
-                    description = stringResource(R.string.theme_system_desc),
-                    selected = choice == HalThemeChoice.SYSTEM,
-                    onClick = { onSelect(HalThemeChoice.SYSTEM) },
-                    preview = { SystemMiniPreview() },
-                )
-                ThemeOptionCard(
-                    name = stringResource(R.string.theme_dark),
-                    description = stringResource(R.string.theme_dark_desc),
-                    selected = choice == HalThemeChoice.DARK,
-                    onClick = { onSelect(HalThemeChoice.DARK) },
-                    preview = { ThemeMiniPreview(DarkPreview) },
-                )
-                ThemeOptionCard(
-                    name = stringResource(R.string.theme_light),
-                    description = stringResource(R.string.theme_light_desc),
-                    selected = choice == HalThemeChoice.LIGHT,
-                    onClick = { onSelect(HalThemeChoice.LIGHT) },
-                    preview = { ThemeMiniPreview(LightPreview) },
-                )
-                ThemeOptionCard(
-                    name = stringResource(R.string.theme_oled),
-                    description = stringResource(R.string.theme_oled_desc),
-                    selected = choice == HalThemeChoice.OLED,
-                    onClick = { onSelect(HalThemeChoice.OLED) },
-                    preview = { ThemeMiniPreview(OledPreview) },
-                )
-                ThemeOptionCard(
-                    name = stringResource(R.string.theme_glass),
-                    description = stringResource(R.string.theme_glass_desc),
-                    selected = choice == HalThemeChoice.GLASS,
-                    onClick = { onSelect(HalThemeChoice.GLASS) },
-                    preview = { ThemeMiniPreview(GlassPreview) },
-                )
-            }
-            Text(
-                stringResource(R.string.appearance_icon_heading),
-                style = MaterialTheme.typography.labelMedium,
-                color = colors.textFaint,
-                modifier = Modifier.padding(top = 10.dp),
-            )
-            AppIconGrid(
-                selected = appIcon,
-                onSelect = onSelectAppIcon,
-            )
-            Text(
-                stringResource(R.string.appearance_icon_note),
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.textFaint,
+            AppearanceContent(
+                choice = choice,
+                onSelect = onSelect,
+                appIcon = appIcon,
+                onSelectAppIcon = onSelectAppIcon,
             )
         }
+    }
+}
+
+/** Shared Theme + App icon picker body used by both [AppearanceSheet] and [SettingsScreen]. */
+@Composable
+fun AppearanceContent(
+    choice: HalThemeChoice,
+    onSelect: (HalThemeChoice) -> Unit,
+    appIcon: HalAppIcon,
+    onSelectAppIcon: (HalAppIcon) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    val pickTheme: (HalThemeChoice) -> Unit = { next ->
+        if (next != choice) HalHaptics.click(view)
+        onSelect(next)
+    }
+    val pickIcon: (HalAppIcon) -> Unit = { next ->
+        if (next != appIcon) HalHaptics.confirm(view)
+        onSelectAppIcon(next)
+    }
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            stringResource(R.string.appearance_theme_heading),
+            style = MaterialTheme.typography.labelMedium,
+            color = colors.textFaint,
+            modifier = Modifier.padding(top = 2.dp),
+        )
+        Column(
+            Modifier.fillMaxWidth().selectableGroup(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ThemeOptionCard(
+                name = stringResource(R.string.theme_system),
+                description = stringResource(R.string.theme_system_desc),
+                selected = choice == HalThemeChoice.SYSTEM,
+                onClick = { pickTheme(HalThemeChoice.SYSTEM) },
+                preview = { SystemMiniPreview() },
+            )
+            ThemeOptionCard(
+                name = stringResource(R.string.theme_dark),
+                description = stringResource(R.string.theme_dark_desc),
+                selected = choice == HalThemeChoice.DARK,
+                onClick = { pickTheme(HalThemeChoice.DARK) },
+                preview = { ThemeMiniPreview(DarkPreview) },
+            )
+            ThemeOptionCard(
+                name = stringResource(R.string.theme_light),
+                description = stringResource(R.string.theme_light_desc),
+                selected = choice == HalThemeChoice.LIGHT,
+                onClick = { pickTheme(HalThemeChoice.LIGHT) },
+                preview = { ThemeMiniPreview(LightPreview) },
+            )
+            ThemeOptionCard(
+                name = stringResource(R.string.theme_oled),
+                description = stringResource(R.string.theme_oled_desc),
+                selected = choice == HalThemeChoice.OLED,
+                onClick = { pickTheme(HalThemeChoice.OLED) },
+                preview = { ThemeMiniPreview(OledPreview) },
+            )
+            ThemeOptionCard(
+                name = stringResource(R.string.theme_glass),
+                description = stringResource(R.string.theme_glass_desc),
+                selected = choice == HalThemeChoice.GLASS,
+                onClick = { pickTheme(HalThemeChoice.GLASS) },
+                preview = { ThemeMiniPreview(GlassPreview) },
+            )
+        }
+        Text(
+            stringResource(R.string.appearance_icon_heading),
+            style = MaterialTheme.typography.labelMedium,
+            color = colors.textFaint,
+            modifier = Modifier.padding(top = 10.dp),
+        )
+        AppIconGrid(
+            selected = appIcon,
+            onSelect = pickIcon,
+        )
+        Text(
+            stringResource(R.string.appearance_icon_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textFaint,
+        )
     }
 }
 

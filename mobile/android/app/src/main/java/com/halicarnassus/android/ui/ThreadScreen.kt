@@ -72,9 +72,17 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import kotlin.math.abs
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -210,6 +218,21 @@ fun ThreadScreen(hub: Hub, threadId: String, onBack: () -> Unit) {
 
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val view = LocalView.current
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    // Dismiss the keyboard naturally when dragging the transcript to read.
+    val dismissKeyboardOnDrag = remember(focusManager, keyboard) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && abs(available.y) > 4f) {
+                    focusManager.clearFocus()
+                    keyboard?.hide()
+                }
+                return Offset.Zero
+            }
+        }
+    }
     // The list is upside down: index 0 is the newest row, at the bottom.
     val atBottom by remember { derivedStateOf { listState.firstVisibleItemIndex <= 1 } }
     // Follow new items while at the bottom. Read in a flow, not here, so a
@@ -281,12 +304,21 @@ fun ThreadScreen(hub: Hub, threadId: String, onBack: () -> Unit) {
                     attachments = vm.attachments,
                     running = running,
                     queue = vm.queue,
-                    onQueueChange = { vm.queue = it },
+                    onQueueChange = {
+                        HalHaptics.toggle(view, it)
+                        vm.queue = it
+                    },
                     onAttach = {
                         pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                     },
-                    onSend = vm::send,
-                    onStop = vm::stop,
+                    onSend = {
+                        HalHaptics.confirm(view)
+                        vm.send()
+                    },
+                    onStop = {
+                        HalHaptics.reject(view)
+                        vm.stop()
+                    },
                     pending = pending.filter { it.thread == threadId },
                     offline = connection !is ConnectionState.Connected,
                     onCancel = hub::cancel,
@@ -311,7 +343,9 @@ fun ThreadScreen(hub: Hub, threadId: String, onBack: () -> Unit) {
                                 state = listState,
                                 reverseLayout = true,
                                 contentPadding = PaddingValues(vertical = 8.dp),
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .nestedScroll(dismissKeyboardOnDrag),
                             ) {
                                 item(key = "working", contentType = "working") {
                                     if (running) Working()
@@ -348,7 +382,10 @@ fun ThreadScreen(hub: Hub, threadId: String, onBack: () -> Unit) {
                     modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
                 ) {
                     SmallFloatingActionButton(
-                        onClick = { scope.launch { listState.animateScrollToItem(0) } },
+                        onClick = {
+                            HalHaptics.click(view)
+                            scope.launch { listState.animateScrollToItem(0) }
+                        },
                         shape = CircleShape,
                         containerColor = colors.menuBg,
                         contentColor = colors.text,

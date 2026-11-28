@@ -21,7 +21,13 @@
     <string name="key_problem_forget_body">This phone forgets the Mac it was paired with. Scan a new code from the Mac to use it again.</string>
     <string name="key_problem_body">The pairing is still here, but Android\'s key store didn\'t answer (%1$s).</string>
 
-    <!-- Appearance -->
+    <!-- Settings & Appearance -->
+    <string name="action_settings">Settings</string>
+    <string name="settings_title">Settings</string>
+    <string name="settings_mac_heading">Paired Mac</string>
+    <string name="settings_path_lan">Local network</string>
+    <string name="settings_path_tailscale">Tailscale</string>
+    <string name="settings_unpair_row">Unpair this phone</string>
     <string name="action_appearance">Appearance</string>
     <string name="appearance_title">Appearance</string>
     <string name="appearance_theme_heading">Theme</string>
@@ -51,7 +57,6 @@
     <string name="action_open_tailscale">Open Tailscale</string>
     <string name="action_back">Back</string>
     <string name="action_close">Close</string>
-    <string name="action_more">More options</string>
     <string name="action_unpair">Unpair</string>
     <string name="action_cancel">Cancel</string>
     <string name="action_new_thread">New thread</string>

@@ -68,6 +68,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -88,6 +89,7 @@ import com.halicarnassus.core.ModelInfo
 import com.halicarnassus.core.NewThreadOptions
 import com.halicarnassus.core.PermissionMode
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
@@ -221,8 +223,13 @@ fun NewThreadScreen(hub: Hub, projectPath: String, onClose: () -> Unit, onStarte
     LaunchedEffect(connection is ConnectionState.Connected) {
         if (connection is ConnectionState.Connected) vm.loadModels()
     }
+    val view = LocalView.current
     val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { focus.requestFocus() }
+    LaunchedEffect(Unit) {
+        // Wait for the modal slide-up transition so the keyboard doesn't jump mid-animation.
+        delay(320)
+        focus.requestFocus()
+    }
     val pickPhotos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(6)) {
         vm.attachments.add(it)
     }
@@ -248,7 +255,10 @@ fun NewThreadScreen(hub: Hub, projectPath: String, onClose: () -> Unit, onStarte
                         },
                         actions = {
                             Button(
-                                onClick = { vm.start(onStarted) },
+                                onClick = {
+                                    HalHaptics.confirm(view)
+                                    vm.start(onStarted)
+                                },
                                 enabled = vm.canStart,
                                 shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.buttonColors(
@@ -362,7 +372,10 @@ fun NewThreadScreen(hub: Hub, projectPath: String, onClose: () -> Unit, onStarte
                         .toggleable(
                             value = vm.useWorktree,
                             role = Role.Switch,
-                            onValueChange = { vm.useWorktree = it },
+                            onValueChange = {
+                                HalHaptics.toggle(view, it)
+                                vm.useWorktree = it
+                            },
                         ),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),

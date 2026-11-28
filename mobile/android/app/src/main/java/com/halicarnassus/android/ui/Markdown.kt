@@ -46,6 +46,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -185,6 +186,7 @@ fun CodeBlock(
 ) {
     val colors = HalTheme.colors
     val context = LocalContext.current
+    val view = LocalView.current
     var copied by remember { mutableStateOf(false) }
     LaunchedEffect(copied) {
         if (copied) {
@@ -218,6 +220,7 @@ fun CodeBlock(
                     Modifier
                         .clip(RoundedCornerShape(4.dp))
                         .clickable {
+                            HalHaptics.confirm(view)
                             val clip = context.getSystemService(ClipboardManager::class.java)
                             clip?.setPrimaryClip(ClipData.newPlainText(headerLabel, code))
                             // Android 13+ shows its own system clipboard confirmation toast.

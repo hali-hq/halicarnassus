@@ -262,10 +262,10 @@ echo "== a used pairing code is refused"
 adb shell input keyevent KEYCODE_BACK   # the keyboard
 adb shell input keyevent KEYCODE_BACK   # the thread
 adb shell input keyevent KEYCODE_BACK   # the project
-wait_for "More options"
-tap "More options"
-wait_for "Unpair"
-tap "Unpair"
+wait_for "Settings"
+tap "Settings"
+wait_for "Unpair this phone"
+tap "Unpair this phone"
 wait_for "Unpair this phone\?"
 tap "Unpair"
 wait_for "Or paste the pairing code" 10
