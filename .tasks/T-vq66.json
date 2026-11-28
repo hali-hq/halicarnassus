@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795901948,
+  "description": "Pairing a phone or emulator with a test instance (the phone-views end-to-end run, T-7ig1/T-f3mp) needs the whole `HAL-PAIR-3 …` link. `hal ui --text` cuts long labels (LABEL_MAX in `src/plugins/drive.rs`), so today the only way is the Mobile pane's Copy link button, which writes the user's system clipboard; the recipe saves and restores it (text only).\n\nAdd a test-only way: e.g. print the link to the log when `HAL_REMOTE_TCP` is set, or have `hal run hal.remote/pair` return it. Document it in `src/dev.rs` and `mobile/android/README.md`.",
+  "id": "T-vq66",
+  "labels": [
+    "remote",
+    "tests"
+  ],
+  "priority": 4,
+  "size": "s",
+  "status": "todo",
+  "title": "Test hook: get a test instance's pairing link without the system clipboard",
+  "updated": 1795901948
+}
