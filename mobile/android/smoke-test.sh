@@ -281,7 +281,7 @@ adb shell input swipe $((r - 40)) $y $((l + 40)) $y 400
 sleep 1
 adb shell input swipe $((l + 60)) $y $((l + 60 + (r - l) / 2)) $y 250
 sleep 1
-views | grep -qE '^Pair another Mac\|' && fail "dragging a code block slid the conversation away"
+views | grep -qE '^Settings\|' && fail "dragging a code block slid the conversation away"
 wait_for "Message" 5
 tap "Message"
 type_text "smoke one"
@@ -360,18 +360,18 @@ if adb shell dumpsys input_method | grep -q 'mInputShown=true'; then
   adb shell input keyevent KEYCODE_BACK
   sleep 1
 fi
-views | grep -qE '^Pair another Mac\|' && fail "the drawer shows under the conversation"
+views | grep -qE '^Settings\|' && fail "the drawer shows under the conversation"
 size=$(adb shell wm size | sed -nE 's/.*: ([0-9]+)x([0-9]+).*/\1 \2/p' | tail -1)
 read -r width height <<< "$size"
 adb shell input swipe $((width / 8)) $((height / 2)) $((width * 7 / 8)) $((height / 2)) 250
-wait_for "Pair another Mac" 5
+wait_for "Settings" 5
 views | grep -qE '^Message\|' && fail "the conversation still shows with the drawer open"
 # Its edge takes it back.
 tap "Back to the conversation"
 wait_for "Message" 5
-views | grep -qE '^Pair another Mac\|' && fail "the drawer still shows after going back"
+views | grep -qE '^Settings\|' && fail "the drawer still shows after going back"
 adb shell input keyevent KEYCODE_BACK   # Back opens the drawer too
-wait_for "Pair another Mac" 5
+wait_for "Settings" 5
 
 echo "== a second Mac"
 second_port=$((PORT + 2))
@@ -385,6 +385,8 @@ for _ in $(seq 1 20); do
   sleep 0.5
 done
 [ -n "$second" ] || fail "the second fake host printed no pairing text"
+tap "Switch Mac, .*"
+wait_for "Pair another Mac" 5
 tap "Pair another Mac"
 wait_for "Or paste the pairing code"
 tap "Or paste the pairing code"
@@ -392,10 +394,13 @@ type_text "$second"
 adb shell input keyevent KEYCODE_ENTER
 wait_for "Codes match"
 tap "Codes match"
-# Back in the drawer, on the new Mac; both are in the rail.
+# Back in the drawer, on the new Mac; both are in the header switcher.
 wait_for "Studio Mac" 15
 wait_for "Fix the reconnect backoff" 15
-[ "$(views | grep -cE '^(Fake Mac|Studio Mac)(\. .*)?\|')" -ge 3 ] || fail "the rail doesn't show both Macs"
+tap "Switch Mac, .*"
+wait_for "Fake Mac.*" 5
+wait_for "Studio Mac.*" 5
+tap "Switch Mac, .*"
 # A message on the second Mac goes to it, not the first.
 tap "Fix the reconnect backoff"
 wait_for "Message"
@@ -409,11 +414,11 @@ wait_for "Message" 60                  # the turn ended
 adb shell input keyevent KEYCODE_BACK   # the keyboard
 sleep 1
 adb shell input swipe $((width / 8)) $((height / 2)) $((width * 7 / 8)) $((height / 2)) 250
-wait_for "Pair another Mac" 5
-# Switching Macs in the rail shows the first one's projects again.
-line=$(views | grep -E '^Fake Mac(\. .*)?\|' | head -1)
-read -r l t r b <<< "${line#*|}"
-adb shell input tap $(((l + r) / 2)) $(((t + b) / 2))
+wait_for "Settings" 5
+# Switching Macs in the header dropdown shows the first one's projects again.
+tap "Switch Mac, .*"
+wait_for "Fake Mac.*" 5
+tap "Fake Mac.*"
 wait_for "Fake Mac" 5
 wait_for "Connected.*|Fix the reconnect backoff" 10
 
@@ -429,7 +434,13 @@ tap "Unpair"
 wait_for "Paired Mac" 10
 views | grep -qE '^Fake Mac\|' && fail "the unpaired Mac still shows in Settings"
 wait_for "Studio Mac"
+# Exercise the Text size setting in Settings -> Appearance (visible below the single Mac card).
+wait_for "Text size" 5
+tap "Small"
+wait_for "Small · 88%" 5
 adb shell input keyevent KEYCODE_BACK   # Settings
+wait_for "Settings" 5
+tap "Switch Mac, .*"
 wait_for "Pair another Mac" 5
 tap "Pair another Mac"
 wait_for "Or paste the pairing code"

@@ -32,6 +32,20 @@
     <string name="settings_unpair_row">Unpair this phone</string>
     <string name="action_appearance">Appearance</string>
     <string name="appearance_title">Appearance</string>
+    <string name="appearance_font_heading">Text size</string>
+    <string name="font_compact">Compact</string>
+    <string name="font_compact_short">XS</string>
+    <string name="font_small">Small</string>
+    <string name="font_small_short">S</string>
+    <string name="font_medium">Medium</string>
+    <string name="font_medium_short">M</string>
+    <string name="font_large">Large</string>
+    <string name="font_large_short">L</string>
+    <string name="font_xl">Extra large</string>
+    <string name="font_xl_short">XL</string>
+    <string name="font_preview_title">Fix the reconnect backoff</string>
+    <string name="font_preview_body">Capped exponential backoff at 30 seconds and added jitter so phones don\'t retry in lockstep.</string>
+    <string name="font_preview_meta">main · 2m ago</string>
     <string name="appearance_theme_heading">Theme</string>
     <string name="theme_system">System</string>
     <string name="theme_system_desc">Follow Android\'s light and dark setting</string>
@@ -211,4 +225,9 @@
     <string name="settings_macs_heading">Paired Macs</string>
     <string name="cd_mac_needs_input">%1$s needs your input</string>
     <string name="cd_mac_unseen">%1$s has finished threads</string>
+    <string name="cd_switch_mac">Switch Mac, currently %1$s</string>
+    <plurals name="drawer_mac_count">
+        <item quantity="one">%d Mac</item>
+        <item quantity="other">%d Macs</item>
+    </plurals>
 </resources>

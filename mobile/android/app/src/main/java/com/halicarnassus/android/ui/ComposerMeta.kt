@@ -65,7 +65,6 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.halicarnassus.android.R
 import com.halicarnassus.core.ContextInfo
 import com.halicarnassus.core.ContextLevel
@@ -251,10 +250,14 @@ fun ContextRing(context: ContextInfo, onClick: () -> Unit) {
                 )
             }
         }
-        // The number inside: a gauge, not a spinner.
+        // The number inside: a gauge, not a spinner. Fixed dp-derived size so large font scales don't clip the ring.
+        val density = LocalDensity.current
         Text(
             "$percent",
-            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, lineHeight = 11.sp),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = with(density) { 11.dp.toSp() },
+                lineHeight = with(density) { 11.dp.toSp() },
+            ),
             color = if (context.level == ContextLevel.CALM) colors.textMuted else fill,
             maxLines = 1,
         )

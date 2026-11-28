@@ -24,8 +24,9 @@ class MainActivity : ComponentActivity() {
         val app = application as HalApp
         setContent {
             val choice by app.themes.choice.collectAsStateWithLifecycle()
+            val fontScale by app.themes.fontScale.collectAsStateWithLifecycle()
             val appIcon by app.appIcons.icon.collectAsStateWithLifecycle()
-            HalTheme(choice = choice) {
+            HalTheme(choice = choice, fontScale = fontScale) {
                 val isLight = HalTheme.colors.isLight
                 SideEffect {
                     val statusBar = SystemBarStyle.auto(
@@ -42,6 +43,8 @@ class MainActivity : ComponentActivity() {
                     hub = app.hub,
                     themeChoice = choice,
                     onChooseTheme = app.themes::set,
+                    fontScale = fontScale,
+                    onChooseFontScale = app.themes::setFontScale,
                     appIcon = appIcon,
                     onChooseAppIcon = app.appIcons::set,
                 )

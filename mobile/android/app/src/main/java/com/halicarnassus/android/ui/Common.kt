@@ -61,6 +61,7 @@ import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -68,7 +69,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.halicarnassus.android.R
@@ -346,23 +346,24 @@ private const val TAILSCALE_PACKAGE = "com.tailscale.ipn"
  * green dot when finished unseen.
  */
 @Composable
-fun ThreadStatusIcon(thread: ThreadInfo, modifier: Modifier = Modifier) {
+fun ThreadStatusIcon(thread: ThreadInfo, modifier: Modifier = Modifier, size: Dp = 22.dp) {
     val colors = HalTheme.colors
-    Box(modifier.size(22.dp), contentAlignment = Alignment.Center) {
+    val dotSize = if (size <= 16.dp) 8.dp else 9.dp
+    Box(modifier.size(size), contentAlignment = Alignment.Center) {
         when {
             thread.needsInput -> {
                 val cd = stringResource(R.string.cd_needs_input)
                 Box(
                     Modifier
                         .semantics { contentDescription = cd }
-                        .size(9.dp)
+                        .size(dotSize)
                         .clip(CircleShape)
                         .background(colors.warning),
                 )
             }
             thread.running -> PulsingDot(
                 color = colors.accent,
-                size = 9.dp,
+                size = dotSize,
                 contentDescription = stringResource(R.string.cd_working),
             )
             thread.unseen -> {
@@ -370,7 +371,7 @@ fun ThreadStatusIcon(thread: ThreadInfo, modifier: Modifier = Modifier) {
                 Box(
                     Modifier
                         .semantics { contentDescription = cd }
-                        .size(9.dp)
+                        .size(dotSize)
                         .clip(CircleShape)
                         .background(colors.success),
                 )
@@ -451,10 +452,11 @@ fun ProjectAvatar(project: ProjectInfo, size: Dp = 40.dp) {
                 .background(seriesColor.copy(alpha = 0.20f)),
             contentAlignment = Alignment.Center,
         ) {
+            val density = LocalDensity.current
             Text(
                 initials,
-                fontSize = (size.value * 0.40f).sp,
-                lineHeight = (size.value * 0.42f).sp,
+                fontSize = with(density) { (size * 0.40f).toSp() },
+                lineHeight = with(density) { (size * 0.42f).toSp() },
                 fontWeight = FontWeight.Bold,
                 color = seriesColor,
                 maxLines = 1,

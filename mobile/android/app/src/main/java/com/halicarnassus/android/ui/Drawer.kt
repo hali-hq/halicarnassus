@@ -1,6 +1,8 @@
 package com.halicarnassus.android.ui
 
-import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -11,10 +13,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -25,14 +25,13 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -58,8 +57,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -67,6 +69,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -80,9 +83,8 @@ import com.halicarnassus.core.ThreadInfo
 data class OpenThread(val hostId: String, val thread: String)
 
 /**
- * The drawer under the conversation, in two columns as in Discord: a rail
- * of paired Macs ("servers") with pairing another and Settings at its foot,
- * and the chosen Mac's projects ("channels"), each with its threads.
+ * The drawer under the conversation: full-width projects and threads with a
+ * header dropdown switcher for paired Macs and Settings at the top right.
  */
 @Composable
 fun MachinesDrawer(
@@ -97,91 +99,47 @@ fun MachinesDrawer(
     /** The drawer is what shows: say here what the Mac reports (a send that failed). */
     showNotices: Boolean,
 ) {
+    val colors = HalTheme.colors
     // Folded projects, as "host:path", kept across switching Macs and rotation.
     var folded by rememberSaveable { mutableStateOf(listOf<String>()) }
-    Row(Modifier.fillMaxSize()) {
-        MachineRail(machines, active, onSelectMac, onAddMac, onOpenSettings)
-        val machine = machines.firstOrNull { it.hostId == active }
-        Box(Modifier.weight(1f).fillMaxHeight()) {
-            if (machine != null) {
-                key(machine.hostId) {
-                    CompositionLocalProvider(LocalHostId provides machine.hostId) {
-                        MachinePanel(
-                            machine = machine,
-                            current = current?.thread?.takeIf { current.hostId == machine.hostId },
-                            onOpenThread = { onOpenThread(OpenThread(machine.hostId, it)) },
-                            onNewThread = { onNewThread(machine.hostId, it) },
-                            folded = { "${machine.hostId}:$it" in folded },
-                            onToggleFold = {
-                                val key = "${machine.hostId}:$it"
-                                folded = if (key in folded) folded - key else folded + key
-                            },
-                            showNotices = showNotices,
-                        )
+    val machine = machines.firstOrNull { it.hostId == active }
+    val snackbar = remember { SnackbarHostState() }
+    LaunchedEffect(machine, showNotices) {
+        if (machine != null && showNotices) machine.notices.collect { snackbar.showSnackbar(it) }
+    }
+    Box(Modifier.fillMaxSize().background(colors.appBg)) {
+        Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            MacSwitcherHeader(
+                machines = machines,
+                active = machine,
+                drawerOpen = showNotices,
+                onSelectMac = onSelectMac,
+                onAddMac = onAddMac,
+                onOpenSettings = onOpenSettings,
+            )
+            HorizontalDivider(color = colors.border)
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                if (machine != null) {
+                    key(machine.hostId) {
+                        CompositionLocalProvider(LocalHostId provides machine.hostId) {
+                            MachineProjectsBody(
+                                machine = machine,
+                                current = current?.thread?.takeIf { current.hostId == machine.hostId },
+                                onOpenThread = { onOpenThread(OpenThread(machine.hostId, it)) },
+                                onNewThread = { onNewThread(machine.hostId, it) },
+                                folded = { "${machine.hostId}:$it" in folded },
+                                onToggleFold = {
+                                    val key = "${machine.hostId}:$it"
+                                    folded = if (key in folded) folded - key else folded + key
+                                },
+                            )
+                        }
                     }
                 }
             }
         }
+        SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
     }
-}
-
-@Composable
-private fun MachineRail(
-    machines: List<Machine>,
-    active: String?,
-    onSelect: (String) -> Unit,
-    onAddMac: () -> Unit,
-    onOpenSettings: () -> Unit,
-) {
-    val colors = HalTheme.colors
-    Column(
-        Modifier
-            .width(RAIL_WIDTH)
-            .fillMaxHeight()
-            .background(colors.sidebarBg)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(vertical = 12.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Column(
-            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            machines.forEach { machine ->
-                key(machine.hostId) {
-                    MachineTile(machine, selected = machine.hostId == active) { onSelect(machine.hostId) }
-                }
-            }
-        }
-        HorizontalDivider(Modifier.width(32.dp).padding(vertical = 8.dp), color = colors.border)
-        RailButton(stringResource(R.string.action_add_mac), onAddMac) {
-            Icon(Icons.Filled.Add, null, tint = colors.success, modifier = Modifier.size(24.dp))
-        }
-        Spacer(Modifier.height(8.dp))
-        RailButton(stringResource(R.string.action_settings), onOpenSettings) {
-            Icon(Icons.Outlined.Settings, null, tint = colors.textMuted, modifier = Modifier.size(22.dp))
-        }
-    }
-}
-
-@Composable
-private fun RailButton(label: String, onClick: () -> Unit, icon: @Composable () -> Unit) {
-    val colors = HalTheme.colors
-    val view = LocalView.current
-    Box(
-        Modifier
-            .size(TILE)
-            .clip(RoundedCornerShape(TILE / 2))
-            .background(colors.surfaceHover)
-            .clickable(role = Role.Button) {
-                HalHaptics.click(view)
-                onClick()
-            }
-            .semantics { contentDescription = label },
-        contentAlignment = Alignment.Center,
-    ) { icon() }
 }
 
 /** A connection's state as a dot: green connected, amber trying, red refused, grey offline. */
@@ -196,133 +154,336 @@ fun connectionColor(state: ConnectionState): Color {
     }
 }
 
-/**
- * A Mac in the rail: its initials on its series color, rounder when not
- * chosen; a pill at the left edge for the chosen one (a dot for one with
- * news); its connection in the corner; a badge when a thread needs input
- * or finished unseen.
- */
 @Composable
-private fun MachineTile(machine: Machine, selected: Boolean, onClick: () -> Unit) {
+private fun MacSwitcherHeader(
+    machines: List<Machine>,
+    active: Machine?,
+    drawerOpen: Boolean,
+    onSelectMac: (String) -> Unit,
+    onAddMac: () -> Unit,
+    onOpenSettings: () -> Unit,
+) {
     val colors = HalTheme.colors
     val view = LocalView.current
+    var expanded by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(drawerOpen) {
+        if (!drawerOpen) expanded = false
+    }
+
+    // Aggregate attention badge across non-active Macs so nothing is missed while collapsed.
+    var otherNeedsInput = false
+    var otherUnseen = false
+    machines.forEach { m ->
+        key(m.hostId) {
+            if (m.hostId != active?.hostId) {
+                val threads by m.threads.collectAsStateWithLifecycle()
+                if (threads.values.any { it.needsInput }) otherNeedsInput = true
+                if (threads.values.any { it.unseen }) otherUnseen = true
+            }
+        }
+    }
+
+    val activePairing = active?.pairing?.collectAsStateWithLifecycle()?.value
+    val activeConnection = active?.connection?.collectAsStateWithLifecycle()?.value
+    val activeName = activePairing?.hostName ?: stringResource(R.string.app_name)
+    val switchCd = stringResource(R.string.cd_switch_mac, activeName)
+
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(role = Role.Button) {
+                        HalHaptics.click(view)
+                        expanded = !expanded
+                    }
+                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                    .semantics { contentDescription = switchCd },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                MacBadge(
+                    name = activeName,
+                    connection = activeConnection ?: ConnectionState.NotPaired,
+                    size = 32.dp,
+                    cutoutBg = colors.appBg,
+                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Text(
+                            activeName,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (!expanded && (otherNeedsInput || otherUnseen)) {
+                            Box(
+                                Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (otherNeedsInput) colors.warning else colors.success),
+                            )
+                        }
+                        Icon(
+                            Icons.Filled.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = colors.textMuted,
+                            modifier = Modifier.size(18.dp).rotate(if (expanded) 180f else 0f),
+                        )
+                    }
+                    if (activeConnection != null) {
+                        val statusText = if (machines.size > 1) {
+                            "${connectionLine(activeConnection)} · ${
+                                pluralStringResource(R.plurals.drawer_mac_count, machines.size, machines.size)
+                            }"
+                        } else {
+                            connectionLine(activeConnection)
+                        }
+                        Text(
+                            statusText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (activeConnection is ConnectionState.Connected) colors.textFaint else colors.warning,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+            IconButton(
+                onClick = {
+                    HalHaptics.click(view)
+                    onOpenSettings()
+                },
+                modifier = Modifier.size(40.dp),
+            ) {
+                Icon(
+                    Icons.Outlined.Settings,
+                    contentDescription = stringResource(R.string.action_settings),
+                    tint = colors.textMuted,
+                    modifier = Modifier.size(21.dp),
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(),
+            exit = shrinkVertically(),
+        ) {
+            Column(Modifier.fillMaxWidth().background(colors.sidebarBg)) {
+                HorizontalDivider(color = colors.border)
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    machines.forEach { m ->
+                        key(m.hostId) {
+                            DropdownMacRow(
+                                machine = m,
+                                selected = m.hostId == active?.hostId,
+                                onClick = {
+                                    HalHaptics.click(view)
+                                    expanded = false
+                                    onSelectMac(m.hostId)
+                                },
+                            )
+                        }
+                    }
+                    HorizontalDivider(
+                        Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                        color = colors.border,
+                    )
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button) {
+                                HalHaptics.click(view)
+                                expanded = false
+                                onAddMac()
+                            }
+                            .heightIn(min = 40.dp)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Box(
+                            Modifier
+                                .size(26.dp)
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(colors.surfaceHover),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Filled.Add,
+                                contentDescription = null,
+                                tint = colors.success,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        Text(
+                            stringResource(R.string.action_add_mac),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.textMuted,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DropdownMacRow(
+    machine: Machine,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = HalTheme.colors
     val pairing by machine.pairing.collectAsStateWithLifecycle()
     val connection by machine.connection.collectAsStateWithLifecycle()
     val threads by machine.threads.collectAsStateWithLifecycle()
     val name = pairing?.hostName ?: machine.hostId
     val needsInput = remember(threads) { threads.values.count { it.needsInput } }
     val unseen = remember(threads) { threads.values.count { it.unseen } }
-    val series = colors.series[projectSeriesIndex(name)]
-    val corner by animateDpAsState(if (selected) 16.dp else TILE / 2, label = "tile corner")
-    val pill by animateDpAsState(
-        when {
-            selected -> 36.dp
-            needsInput > 0 || unseen > 0 -> 8.dp
-            else -> 0.dp
-        },
-        label = "tile pill",
-    )
     val news = when {
         needsInput > 0 -> stringResource(R.string.cd_mac_needs_input, name)
         unseen > 0 -> stringResource(R.string.cd_mac_unseen, name)
         else -> null
     }
-    Box(Modifier.fillMaxWidth().height(TILE)) {
+    val rowBg = if (selected) colors.selection.compositeOver(colors.sidebarBg) else colors.sidebarBg
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) colors.selection else Color.Transparent)
+            .clickable(role = Role.Button, onClick = onClick)
+            .heightIn(min = 46.dp)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .semantics {
+                contentDescription = listOfNotNull(name, news).joinToString(". ")
+                this.selected = selected
+            },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        MacBadge(name = name, connection = connection, size = 28.dp, cutoutBg = rowBg)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                name,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                color = colors.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                connectionLine(connection),
+                style = MaterialTheme.typography.labelSmall,
+                color = if (connection is ConnectionState.Connected) colors.textFaint else colors.warning,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (needsInput > 0 || unseen > 0) {
+            AttentionCountPill(
+                count = if (needsInput > 0) needsInput else unseen,
+                color = if (needsInput > 0) colors.warning else colors.success,
+            )
+        }
+        if (selected) {
+            Icon(
+                Icons.Outlined.Check,
+                contentDescription = null,
+                tint = colors.accent,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun MacBadge(
+    name: String,
+    connection: ConnectionState,
+    size: Dp,
+    cutoutBg: Color,
+) {
+    val colors = HalTheme.colors
+    val density = LocalDensity.current
+    val series = colors.series[projectSeriesIndex(name)]
+    val shape = RoundedCornerShape(size * 0.28f)
+    Box(Modifier.size(size)) {
         Box(
             Modifier
-                .align(Alignment.CenterStart)
-                .width(4.dp)
-                .height(pill)
-                .clip(RoundedCornerShape(topEnd = 4.dp, bottomEnd = 4.dp))
-                .background(colors.text),
-        )
-        Box(
-            Modifier
-                .align(Alignment.Center)
-                .size(TILE)
-                .clip(RoundedCornerShape(corner))
-                .background(if (selected) series.copy(alpha = 0.32f) else series.copy(alpha = 0.18f))
-                .then(if (selected) Modifier.border(1.5.dp, series.copy(alpha = 0.7f), RoundedCornerShape(corner)) else Modifier)
-                .clickable(role = Role.Button) {
-                    HalHaptics.click(view)
-                    onClick()
-                }
-                .semantics {
-                    contentDescription = listOfNotNull(name, news).joinToString(". ")
-                    this.selected = selected
-                },
+                .fillMaxSize()
+                .clip(shape)
+                .background(series.copy(alpha = 0.22f))
+                .border(1.dp, series.copy(alpha = 0.45f), shape),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 remember(name) { projectInitials(name) },
-                fontSize = 17.sp,
+                fontSize = with(density) { (size * 0.40f).toSp() },
+                lineHeight = with(density) { (size * 0.42f).toSp() },
                 fontWeight = FontWeight.Bold,
                 color = series,
                 maxLines = 1,
             )
         }
-        // Connection, bottom right, cut out of the rail's color.
         Box(
             Modifier
-                .align(Alignment.Center)
-                .offset(TILE / 2 - 6.dp, TILE / 2 - 6.dp)
-                .size(14.dp)
+                .align(Alignment.BottomEnd)
+                .offset(x = 2.dp, y = 2.dp)
+                .size(11.dp)
                 .clip(CircleShape)
-                .background(colors.sidebarBg)
-                .padding(2.5.dp)
+                .background(cutoutBg)
+                .padding(2.dp)
                 .clip(CircleShape)
                 .background(connectionColor(connection)),
         )
-        if (needsInput > 0 || unseen > 0) {
-            Box(
-                Modifier
-                    .align(Alignment.Center)
-                    .offset(TILE / 2 - 6.dp, -(TILE / 2 - 6.dp))
-                    .heightIn(min = 16.dp)
-                    .clip(CircleShape)
-                    .background(colors.sidebarBg)
-                    .padding(2.dp)
-                    .clip(CircleShape)
-                    .background(if (needsInput > 0) colors.warning else colors.success)
-                    .padding(horizontal = 4.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    "${if (needsInput > 0) needsInput else unseen}",
-                    fontSize = 9.sp,
-                    lineHeight = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = colors.appBg,
-                )
-            }
-        }
     }
 }
 
-/** One Mac's side of the drawer: its name and connection, then projects with their threads. */
 @Composable
-private fun MachinePanel(
-    machine: Machine,
-    current: String?,
-    onOpenThread: (String) -> Unit,
-    onNewThread: (String) -> Unit,
-    folded: (String) -> Boolean,
-    onToggleFold: (String) -> Unit,
-    showNotices: Boolean,
-) {
+private fun AttentionCountPill(count: Int, color: Color) {
     val colors = HalTheme.colors
-    val snackbar = remember { SnackbarHostState() }
-    LaunchedEffect(machine, showNotices) {
-        if (showNotices) machine.notices.collect { snackbar.showSnackbar(it) }
-    }
-    Box(Modifier.fillMaxSize()) {
-        MachinePanelContent(machine, current, onOpenThread, onNewThread, folded, onToggleFold)
-        SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
+    val density = LocalDensity.current
+    Box(
+        Modifier
+            .heightIn(min = 16.dp)
+            .clip(CircleShape)
+            .background(color)
+            .padding(horizontal = 5.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            "$count",
+            fontSize = with(density) { 10.dp.toSp() },
+            lineHeight = with(density) { 12.dp.toSp() },
+            fontWeight = FontWeight.Bold,
+            color = colors.appBg,
+            maxLines = 1,
+        )
     }
 }
 
 @Composable
-private fun MachinePanelContent(
+private fun MachineProjectsBody(
     machine: Machine,
     current: String?,
     onOpenThread: (String) -> Unit,
@@ -331,33 +492,12 @@ private fun MachinePanelContent(
     onToggleFold: (String) -> Unit,
 ) {
     val colors = HalTheme.colors
-    val pairing by machine.pairing.collectAsStateWithLifecycle()
     val connection by machine.connection.collectAsStateWithLifecycle()
     val projects by machine.projects.collectAsStateWithLifecycle()
     val threads by machine.threads.collectAsStateWithLifecycle()
     val pending by machine.pending.collectAsStateWithLifecycle()
     val rows = remember(projects, threads) { projects.associate { it.path to threadRows(it, threads) } }
-    Column(Modifier.fillMaxSize().background(colors.appBg).statusBarsPadding()) {
-        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 14.dp, bottom = 12.dp)) {
-            Text(
-                pairing?.hostName ?: stringResource(R.string.app_name),
-                style = MaterialTheme.typography.titleLarge,
-                color = colors.text,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Box(Modifier.size(7.dp).clip(CircleShape).background(connectionColor(connection)))
-                Text(
-                    connectionLine(connection),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (connection is ConnectionState.Connected) colors.textFaint else colors.warning,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        HorizontalDivider(color = colors.border)
+    Column(Modifier.fillMaxSize()) {
         ConnectionBanner(machine)
         if (pending.isNotEmpty()) {
             Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
@@ -395,7 +535,7 @@ private fun MachinePanelContent(
                         stringResource(R.string.drawer_projects).uppercase(),
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.textFaint,
-                        modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 4.dp),
+                        modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 2.dp),
                     )
                 }
                 for (project in projects) {
@@ -406,9 +546,7 @@ private fun MachinePanelContent(
                             project = project,
                             rows = mine,
                             open = open,
-                            onToggle = {
-                                onToggleFold(project.path)
-                            },
+                            onToggle = { onToggleFold(project.path) },
                             onNewThread = { onNewThread(project.path) },
                         )
                     }
@@ -422,7 +560,7 @@ private fun MachinePanelContent(
                                     stringResource(R.string.threads_empty),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.textFaint,
-                                    modifier = Modifier.padding(start = 52.dp, top = 2.dp, bottom = 8.dp),
+                                    modifier = Modifier.padding(start = 42.dp, top = 2.dp, bottom = 6.dp),
                                 )
                             }
                         }
@@ -453,21 +591,21 @@ private fun ProjectHeader(
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 6.dp)
+            .padding(horizontal = 8.dp)
             .clip(RoundedCornerShape(8.dp))
             .clickable(onClickLabel = toggleLabel, onClick = onToggle)
-            .heightIn(min = 44.dp)
-            .padding(start = 10.dp, end = 0.dp, top = 4.dp, bottom = 4.dp),
+            .heightIn(min = 38.dp)
+            .padding(start = 8.dp, end = 0.dp, top = 3.dp, bottom = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        ProjectAvatar(project, size = 26.dp)
+        ProjectAvatar(project, size = 22.dp)
         // The name takes what it needs, its state and the fold arrow follow it,
         // and New thread stays at the end.
         Row(
             Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
             Text(
                 project.name,
@@ -478,15 +616,15 @@ private fun ProjectHeader(
                 modifier = Modifier.weight(1f, fill = false),
             )
             when {
-                needsInput > 0 -> Box(Modifier.size(8.dp).clip(CircleShape).background(colors.warning))
+                needsInput > 0 -> Box(Modifier.size(7.dp).clip(CircleShape).background(colors.warning))
                 running > 0 -> PulsingDot(size = 7.dp)
-                unseen > 0 -> Box(Modifier.size(8.dp).clip(CircleShape).background(colors.success))
+                unseen > 0 -> Box(Modifier.size(7.dp).clip(CircleShape).background(colors.success))
             }
             Icon(
                 Icons.Filled.KeyboardArrowDown,
                 contentDescription = null,
                 tint = colors.textFaint,
-                modifier = Modifier.size(18.dp).rotate(if (open) 0f else -90f),
+                modifier = Modifier.size(17.dp).rotate(if (open) 0f else -90f),
             )
         }
         IconButton(
@@ -494,13 +632,13 @@ private fun ProjectHeader(
                 HalHaptics.click(view)
                 onNewThread()
             },
-            modifier = Modifier.size(40.dp),
+            modifier = Modifier.size(36.dp),
         ) {
             Icon(
                 Icons.Filled.Add,
                 contentDescription = stringResource(R.string.action_new_thread_in, project.name),
                 tint = colors.textMuted,
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(19.dp),
             )
         }
     }
@@ -513,17 +651,17 @@ private fun DrawerThreadRow(row: ThreadRow, selected: Boolean, onClick: () -> Un
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(start = 6.dp, end = 8.dp, top = 1.dp, bottom = 1.dp)
+            .padding(horizontal = 8.dp, vertical = 1.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(if (selected) colors.selection else Color.Transparent)
             .clickable(onClick = onClick)
-            .heightIn(min = 44.dp)
-            .padding(start = (40 + row.depth * 14).dp, end = 8.dp, top = 7.dp, bottom = 7.dp)
+            .heightIn(min = 38.dp)
+            .padding(start = (11 + row.depth * 14).dp, end = 10.dp, top = 5.dp, bottom = 5.dp)
             .semantics { this.selected = selected },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        ThreadStatusIcon(thread)
-        Spacer(Modifier.width(8.dp))
+        ThreadStatusIcon(thread, size = 16.dp)
+        Spacer(Modifier.width(7.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(
                 thread.title ?: stringResource(R.string.untitled_thread),
@@ -609,6 +747,3 @@ fun NoThreadPane(onOpenDrawer: () -> Unit) {
         }
     }
 }
-
-private val RAIL_WIDTH = 72.dp
-private val TILE = 48.dp

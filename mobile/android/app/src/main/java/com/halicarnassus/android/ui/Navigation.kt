@@ -112,6 +112,8 @@ fun HalAppUi(
     hub: Hub,
     themeChoice: HalThemeChoice,
     onChooseTheme: (HalThemeChoice) -> Unit,
+    fontScale: HalFontScale,
+    onChooseFontScale: (HalFontScale) -> Unit,
     appIcon: HalAppIcon,
     onChooseAppIcon: (HalAppIcon) -> Unit,
 ) {
@@ -142,6 +144,8 @@ fun HalAppUi(
                 hub = hub,
                 themeChoice = themeChoice,
                 onChooseTheme = onChooseTheme,
+                fontScale = fontScale,
+                onChooseFontScale = onChooseFontScale,
                 appIcon = appIcon,
                 onChooseAppIcon = onChooseAppIcon,
             )
@@ -151,6 +155,8 @@ fun HalAppUi(
         AppearanceSheet(
             choice = themeChoice,
             onSelect = onChooseTheme,
+            fontScale = fontScale,
+            onSelectFontScale = onChooseFontScale,
             appIcon = appIcon,
             onSelectAppIcon = onChooseAppIcon,
             onDismiss = { showAppearance = false },
@@ -163,6 +169,8 @@ private fun PairedNav(
     hub: Hub,
     themeChoice: HalThemeChoice,
     onChooseTheme: (HalThemeChoice) -> Unit,
+    fontScale: HalFontScale,
+    onChooseFontScale: (HalFontScale) -> Unit,
     appIcon: HalAppIcon,
     onChooseAppIcon: (HalAppIcon) -> Unit,
 ) {
@@ -285,6 +293,8 @@ private fun PairedNav(
                     hub = hub,
                     themeChoice = themeChoice,
                     onChooseTheme = onChooseTheme,
+                    fontScale = fontScale,
+                    onChooseFontScale = onChooseFontScale,
                     appIcon = appIcon,
                     onChooseAppIcon = onChooseAppIcon,
                     onBack = back,

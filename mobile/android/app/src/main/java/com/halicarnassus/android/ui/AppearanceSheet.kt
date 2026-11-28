@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -36,9 +37,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -95,12 +100,14 @@ private val GlassPreview = ThemePreviewPalette(
     accent = Color(0xFFDFC69A),
 )
 
-/** Theme and app icon picker modeled on desktop Settings → Appearance. */
+/** Theme, text size, and app icon picker modeled on desktop Settings → Appearance. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppearanceSheet(
     choice: HalThemeChoice,
     onSelect: (HalThemeChoice) -> Unit,
+    fontScale: HalFontScale,
+    onSelectFontScale: (HalFontScale) -> Unit,
     appIcon: HalAppIcon,
     onSelectAppIcon: (HalAppIcon) -> Unit,
     onDismiss: () -> Unit,
@@ -135,6 +142,8 @@ fun AppearanceSheet(
             AppearanceContent(
                 choice = choice,
                 onSelect = onSelect,
+                fontScale = fontScale,
+                onSelectFontScale = onSelectFontScale,
                 appIcon = appIcon,
                 onSelectAppIcon = onSelectAppIcon,
             )
@@ -142,17 +151,23 @@ fun AppearanceSheet(
     }
 }
 
-/** Shared Theme + App icon picker body used by both [AppearanceSheet] and [SettingsScreen]. */
+/** Shared Text size + Theme + App icon picker body used by both [AppearanceSheet] and [SettingsScreen]. */
 @Composable
 fun AppearanceContent(
     choice: HalThemeChoice,
     onSelect: (HalThemeChoice) -> Unit,
+    fontScale: HalFontScale,
+    onSelectFontScale: (HalFontScale) -> Unit,
     appIcon: HalAppIcon,
     onSelectAppIcon: (HalAppIcon) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = HalTheme.colors
     val view = LocalView.current
+    val pickFont: (HalFontScale) -> Unit = { next ->
+        if (next != fontScale) HalHaptics.click(view)
+        onSelectFontScale(next)
+    }
     val pickTheme: (HalThemeChoice) -> Unit = { next ->
         if (next != choice) HalHaptics.click(view)
         onSelect(next)
@@ -162,11 +177,15 @@ fun AppearanceContent(
         onSelectAppIcon(next)
     }
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        FontSizePicker(
+            selected = fontScale,
+            onSelect = pickFont,
+        )
         Text(
             stringResource(R.string.appearance_theme_heading),
             style = MaterialTheme.typography.labelMedium,
             color = colors.textFaint,
-            modifier = Modifier.padding(top = 2.dp),
+            modifier = Modifier.padding(top = 8.dp),
         )
         Column(
             Modifier.fillMaxWidth().selectableGroup(),
@@ -225,6 +244,139 @@ fun AppearanceContent(
         )
     }
 }
+
+@Composable
+private fun FontSizePicker(
+    selected: HalFontScale,
+    onSelect: (HalFontScale) -> Unit,
+) {
+    val colors = HalTheme.colors
+    val density = LocalDensity.current
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(top = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                stringResource(R.string.appearance_font_heading),
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.textFaint,
+            )
+            Text(
+                "${fontScaleName(selected)} · ${(selected.scale * 100).toInt()}%",
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.textMuted,
+            )
+        }
+        Surface(
+            color = colors.surfaceOpaque,
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, colors.border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .selectableGroup()
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                HalFontScale.entries.forEachIndexed { index, preset ->
+                    val isSelected = preset == selected
+                    val shape = RoundedCornerShape(7.dp)
+                    val fullName = fontScaleName(preset)
+                    val stepDp = (11.5f + index * 1.1f).dp
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .heightIn(min = 38.dp)
+                            .clip(shape)
+                            .background(if (isSelected) colors.accentSoft else Color.Transparent)
+                            .then(if (isSelected) Modifier.border(1.dp, colors.accent, shape) else Modifier)
+                            .selectable(
+                                selected = isSelected,
+                                role = Role.RadioButton,
+                                onClick = { onSelect(preset) },
+                            )
+                            .semantics { contentDescription = fullName },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            fontScaleShort(preset),
+                            fontSize = with(density) { stepDp.toSp() },
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (isSelected) colors.text else colors.textMuted,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+        // Live preview card so the user sees the chosen text size immediately.
+        Surface(
+            color = colors.surfaceOpaque,
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, colors.border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        stringResource(R.string.font_preview_title),
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        stringResource(R.string.font_preview_meta),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textFaint,
+                        maxLines = 1,
+                    )
+                }
+                Text(
+                    stringResource(R.string.font_preview_body),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = colors.textMuted,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun fontScaleName(scale: HalFontScale): String = stringResource(
+    when (scale) {
+        HalFontScale.COMPACT -> R.string.font_compact
+        HalFontScale.SMALL -> R.string.font_small
+        HalFontScale.MEDIUM -> R.string.font_medium
+        HalFontScale.LARGE -> R.string.font_large
+        HalFontScale.EXTRA_LARGE -> R.string.font_xl
+    },
+)
+
+@Composable
+private fun fontScaleShort(scale: HalFontScale): String = stringResource(
+    when (scale) {
+        HalFontScale.COMPACT -> R.string.font_compact_short
+        HalFontScale.SMALL -> R.string.font_small_short
+        HalFontScale.MEDIUM -> R.string.font_medium_short
+        HalFontScale.LARGE -> R.string.font_large_short
+        HalFontScale.EXTRA_LARGE -> R.string.font_xl_short
+    },
+)
 
 @Composable
 private fun AppIconGrid(

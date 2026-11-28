@@ -63,6 +63,8 @@ fun SettingsScreen(
     hub: Hub,
     themeChoice: HalThemeChoice,
     onChooseTheme: (HalThemeChoice) -> Unit,
+    fontScale: HalFontScale,
+    onChooseFontScale: (HalFontScale) -> Unit,
     appIcon: HalAppIcon,
     onChooseAppIcon: (HalAppIcon) -> Unit,
     onBack: () -> Unit,
@@ -137,6 +139,8 @@ fun SettingsScreen(
                 AppearanceContent(
                     choice = themeChoice,
                     onSelect = onChooseTheme,
+                    fontScale = fontScale,
+                    onSelectFontScale = onChooseFontScale,
                     appIcon = appIcon,
                     onSelectAppIcon = onChooseAppIcon,
                     modifier = Modifier.padding(top = if (machines.isNotEmpty()) 6.dp else 0.dp),

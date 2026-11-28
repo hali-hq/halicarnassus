@@ -16,14 +16,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,11 +46,31 @@ enum class HalThemeChoice(val id: String) {
     }
 }
 
-/** Persists the user's local Appearance choice across app restarts. */
+/**
+ * Text size presets offered in Settings → Appearance. Multiplied onto Android's
+ * system fontScale so every text style (typography, markdown, code) scales uniformly
+ * while still honoring system accessibility settings.
+ */
+enum class HalFontScale(val id: String, val scale: Float) {
+    COMPACT("compact", 0.80f),
+    SMALL("small", 0.88f),
+    MEDIUM("medium", 0.94f),
+    LARGE("large", 1.00f),
+    EXTRA_LARGE("xl", 1.12f);
+
+    companion object {
+        fun fromId(id: String?): HalFontScale = entries.firstOrNull { it.id == id } ?: MEDIUM
+    }
+}
+
+/** Persists the user's local Appearance choices across app restarts. */
 class ThemeStore(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val _choice = MutableStateFlow(HalThemeChoice.fromId(prefs.getString(KEY_THEME, null)))
     val choice: StateFlow<HalThemeChoice> = _choice.asStateFlow()
+
+    private val _fontScale = MutableStateFlow(HalFontScale.fromId(prefs.getString(KEY_FONT_SCALE, null)))
+    val fontScale: StateFlow<HalFontScale> = _fontScale.asStateFlow()
 
     fun set(next: HalThemeChoice) {
         if (_choice.value == next) return
@@ -55,9 +78,16 @@ class ThemeStore(context: Context) {
         prefs.edit { putString(KEY_THEME, next.id) }
     }
 
+    fun setFontScale(next: HalFontScale) {
+        if (_fontScale.value == next) return
+        _fontScale.value = next
+        prefs.edit { putString(KEY_FONT_SCALE, next.id) }
+    }
+
     private companion object {
         const val PREFS = "hal_appearance"
         const val KEY_THEME = "theme"
+        const val KEY_FONT_SCALE = "font_scale"
     }
 }
 
@@ -417,6 +447,7 @@ fun Modifier.halCanvasBackground(colors: HalColors): Modifier {
 @Composable
 fun HalTheme(
     choice: HalThemeChoice = HalThemeChoice.SYSTEM,
+    fontScale: HalFontScale = HalFontScale.MEDIUM,
     content: @Composable () -> Unit,
 ) {
     val systemDark = isSystemInDarkTheme()
@@ -427,7 +458,15 @@ fun HalTheme(
         HalThemeChoice.OLED -> OledHalColors
         HalThemeChoice.GLASS -> GlassHalColors
     }
+    val baseDensity = LocalDensity.current
+    val scaledDensity = remember(baseDensity, fontScale) {
+        Density(
+            density = baseDensity.density,
+            fontScale = baseDensity.fontScale * fontScale.scale,
+        )
+    }
     CompositionLocalProvider(
+        LocalDensity provides scaledDensity,
         LocalHalColors provides halColors,
         LocalContentColor provides halColors.text,
     ) {
