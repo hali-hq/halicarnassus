@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # An end-to-end smoke test of the Android app on an emulator, against the
 # fake host (mobile/core/fake-host): fend off fake Macs that break the rules,
-# pair, open the new-thread form, send, send while the Mac is unreachable,
+# pair, open New thread, send, send while the Mac is unreachable,
 # and stop. Each step checks what the
 # screen shows and that the app is still running, so a crash on any screen
 # fails it.
@@ -223,23 +223,51 @@ tap "Codes match"
 wait_for "halicarnassus" 15
 grep -q 'pairing code on the Mac' "$OUT/fake-host.log" || fail "the Mac never saw the pairing"
 
-echo "== new-thread form"
+echo "== new-thread screen"
+# Opens New thread in the project on screen (a thread may share the name, so the
+# button is the last one).
+open_new_thread() {
+  wait_for "New thread"
+  local line
+  line=$(views | grep -E '^New thread\|' | tail -1)
+  read -r l t r b <<< "${line#*|}"
+  adb shell input tap $(((l + r) / 2)) $(((t + b) / 2))
+  wait_for "What should it do\?"
+}
 tap "halicarnassus"
-wait_for "New thread"
-# The button (a thread may share the name, so the last one on screen).
-line=$(views | grep -E '^New thread\|' | tail -1)
-read -r l t r b <<< "${line#*|}"
-adb shell input tap $(((l + r) / 2)) $(((t + b) / 2))
-wait_for "What should it do\?"
-wait_for "Opus 5.5" 10                  # the default
-adb shell input keyevent KEYCODE_BACK   # the keyboard
-# Another folder reads its models again, with its own default (the fake host's
+open_new_thread
+wait_for "Working in halicarnassus"     # the project it was opened from, not a picker
+wait_for "Model: Opus 5.5.*" 10         # the folder's default, nothing remembered yet
+wait_for "Permissions: Auto.*"          # Auto until another is chosen
+tap "Close"
+# Another folder reads its own models, with its own default (the fake host's
 # website project defaults to Sonnet).
-tap "halicarnassus"
+wait_for "Fix the reconnect backoff"
+adb shell input keyevent KEYCODE_BACK   # to the projects
 wait_for "website"
 tap "website"
-wait_for "Sonnet 5.5" 10
-tap "Close"                             # the form
+open_new_thread
+wait_for "Model: Sonnet 5.5.*" 10
+# Choices stick: Haiku and Plan here...
+tap "Model: .*"
+wait_for "Haiku 5.5"
+tap "Haiku 5.5"
+adb shell input keyevent KEYCODE_BACK   # the sheet
+wait_for "Model: Haiku 5.5.*"
+tap "Permissions: .*"
+wait_for "Plan"
+tap "Plan"                              # closes the sheet
+wait_for "Permissions: Plan.*"
+tap "Close"
+wait_for "Write the landing page copy"
+adb shell input keyevent KEYCODE_BACK   # to the projects
+wait_for "halicarnassus"
+tap "halicarnassus"
+# ...are what the next new thread starts with, in any project.
+open_new_thread
+wait_for "Model: Haiku 5.5.*" 10
+wait_for "Permissions: Plan.*"
+tap "Close"
 wait_for "Fix the reconnect backoff"
 
 echo "== send"

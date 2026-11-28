@@ -1,0 +1,73 @@
+package com.halicarnassus.android.ui
+
+import android.content.Context
+import androidx.core.content.edit
+import com.halicarnassus.core.ModelInfo
+import com.halicarnassus.core.PermissionMode
+
+/**
+ * What the last new thread was started with (model, effort, permission mode), so the
+ * next one starts the same way. There's no "Default": a choice made once sticks.
+ *
+ * `read` and `write` are the storage (SharedPreferences in the app, a map in tests).
+ */
+class NewThreadPrefs(
+    private val read: (String) -> String?,
+    private val write: (String, String?) -> Unit,
+) {
+    /** The model's value as the Mac lists it (opaque; it may stop being offered). */
+    var model: String?
+        get() = read(KEY_MODEL)
+        set(value) = write(KEY_MODEL, value)
+
+    var effort: String?
+        get() = read(KEY_EFFORT)
+        set(value) = write(KEY_EFFORT, value)
+
+    /** Auto until one is chosen, as on the desktop. */
+    var mode: PermissionMode
+        get() = permissionModeOf(read(KEY_MODE))
+        set(value) = write(KEY_MODE, value.name)
+
+    companion object {
+        private const val PREFS = "hal_new_thread"
+        private const val KEY_MODEL = "model"
+        private const val KEY_EFFORT = "effort"
+        private const val KEY_MODE = "mode"
+
+        fun from(context: Context): NewThreadPrefs {
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            return NewThreadPrefs(
+                read = { prefs.getString(it, null) },
+                write = { key, value -> prefs.edit { if (value == null) remove(key) else putString(key, value) } },
+            )
+        }
+    }
+}
+
+/** A saved permission mode, or Auto when there's none (or it's from another version). */
+fun permissionModeOf(saved: String?): PermissionMode =
+    PermissionMode.entries.firstOrNull { it.name == saved } ?: PermissionMode.AUTO
+
+/**
+ * The model a new thread starts on: `wanted` (the user's last) if the Mac still offers
+ * it, else the folder's default, else the first.
+ */
+fun pickModel(models: List<ModelInfo>, wanted: String?): ModelInfo? =
+    models.firstOrNull { it.value == wanted }
+        ?: models.firstOrNull { it.default }
+        ?: models.firstOrNull()
+
+/**
+ * The effort for `model`: `wanted` if it takes it, else medium, else its first level;
+ * `null` only for a model without effort levels.
+ */
+fun pickEffort(model: ModelInfo?, wanted: String?): String? {
+    val levels = model?.effortLevels.orEmpty()
+    return when {
+        levels.isEmpty() -> null
+        wanted in levels -> wanted
+        "medium" in levels -> "medium"
+        else -> levels.first()
+    }
+}

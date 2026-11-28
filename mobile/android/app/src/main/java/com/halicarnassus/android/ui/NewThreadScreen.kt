@@ -4,13 +4,16 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -19,7 +22,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
@@ -30,17 +35,12 @@ import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
-import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.KeyboardArrowDown
-import androidx.compose.material.icons.outlined.KeyboardArrowUp
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenu
-import androidx.compose.material3.ExposedDropdownMenuAnchorType
-import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -49,8 +49,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -59,6 +57,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -68,18 +67,27 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.halicarnassus.android.HalApp
 import com.halicarnassus.android.R
 import com.halicarnassus.android.data.Hub
 import com.halicarnassus.android.data.newThreadDraftKey
@@ -89,15 +97,18 @@ import com.halicarnassus.core.ModelInfo
 import com.halicarnassus.core.NewThreadOptions
 import com.halicarnassus.core.PermissionMode
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
-class NewThreadViewModel(private val hub: Hub, project: String) : ViewModel() {
-    /** The folder: changing it reads the models again (its default may differ). */
-    var project by mutableStateOf(project)
-        private set
+/** A new thread in `project`, starting with the model, effort and mode the last one used. */
+class NewThreadViewModel(
+    private val hub: Hub,
+    val project: String,
+    private val prefs: NewThreadPrefs,
+) : ViewModel() {
     val prompt = TextFieldState()
     var useWorktree by mutableStateOf(false)
     val branch = TextFieldState()
@@ -107,12 +118,20 @@ class NewThreadViewModel(private val hub: Hub, project: String) : ViewModel() {
         private set
     var model by mutableStateOf<ModelInfo?>(null)
         private set
-    /** The model the user picked, by value; otherwise the folder's default is used. */
-    private var picked: String? = null
+    /** The effort the user last asked for; [effort] is what the model takes of it. */
+    private var wantedEffort: String? = prefs.effort
     var effort by mutableStateOf<String?>(null)
-    var mode by mutableStateOf<PermissionMode?>(null)
+        private set
+    var mode by mutableStateOf(prefs.mode)
+        private set
     var starting by mutableStateOf(false)
         private set
+    var sheet by mutableStateOf<NewThreadSheet?>(null)
+    /** The prompt took focus once: rotation doesn't take it again (from a sheet or the branch). */
+    var initialFocusDone = false
+    private val _started = Channel<String>(Channel.BUFFERED)
+    /** The started thread's id, for the screen showing then (not the one that tapped Start). */
+    val started = _started.receiveAsFlow()
     private val _errors = Channel<String>(Channel.BUFFERED)
     val errors = _errors.receiveAsFlow()
     val attachments = Attachments(hub, viewModelScope) { _errors.trySend(it) }
@@ -125,38 +144,33 @@ class NewThreadViewModel(private val hub: Hub, project: String) : ViewModel() {
     fun loadModels() {
         if (loading?.isActive == true || models != null) return
         modelsError = null
-        val folder = project
         loading = viewModelScope.launch {
             try {
-                val list = hub.models(folder)
-                if (folder != project) return@launch
+                val list = hub.models(project)
                 models = list
-                // The user's pick if it's still offered (values are opaque and
-                // may change between versions), else the folder's default.
-                model = list.firstOrNull { it.value == picked }
-                    ?: list.firstOrNull { it.default }
-                    ?: list.firstOrNull()
-                if (effort !in model?.effortLevels.orEmpty()) effort = null
+                model = pickModel(list, prefs.model)
+                effort = pickEffort(model, wantedEffort)
             } catch (e: ClientException) {
                 modelsError = e.message.orEmpty()
             }
         }
     }
 
-    fun chooseProject(path: String) {
-        if (path == project) return
-        project = path
-        // Not the old folder's default: the new folder's comes with its models.
-        if (picked == null) model = null
-        loading?.cancel()
-        models = null
-        loadModels()
+    fun chooseModel(choice: ModelInfo) {
+        model = choice
+        effort = pickEffort(choice, wantedEffort)
+        prefs.model = choice.value
     }
 
-    fun chooseModel(choice: ModelInfo) {
-        picked = choice.value
-        model = choice
-        if (effort !in choice.effortLevels) effort = null
+    fun chooseEffort(level: String) {
+        wantedEffort = level
+        effort = level
+        prefs.effort = level
+    }
+
+    fun chooseMode(choice: PermissionMode) {
+        mode = choice
+        prefs.mode = choice
     }
 
     // After every property above: Kotlin runs initializers in order, and
@@ -170,48 +184,76 @@ class NewThreadViewModel(private val hub: Hub, project: String) : ViewModel() {
         get() = !starting && prompt.text.isNotBlank() && !attachments.uploading &&
             (!useWorktree || branch.text.isNotBlank())
 
-    fun start(onStarted: (String) -> Unit) {
+    fun start() {
         if (!canStart) return
         starting = true
-        val options = NewThreadOptions(
-            cwd = project,
-            prompt = prompt.text.toString().trim(),
-            images = attachments.refs,
-            worktree = if (useWorktree) branch.text.toString().trim() else null,
-            model = model?.value,
-            effort = effort,
-            mode = mode,
-            op = "",
-        )
-        // The Hub owns it: it waits for the connection, and is listed (with
-        // Cancel) in the project's threads if this form is closed meanwhile.
-        val started = hub.newThread(options)
         viewModelScope.launch {
             try {
-                onStarted(started.await())
+                // A fast Start while the models are still coming would go without the
+                // remembered model and effort: wait for them, while connected (offline,
+                // the start waits in the Hub, listed with Cancel).
+                if (hub.connection.value is ConnectionState.Connected) {
+                    withTimeoutOrNull(MODELS_WAIT_MS) { loading?.join() }
+                }
+                // What this thread starts with is what the next one will.
+                model?.let { prefs.model = it.value }
+                effort?.let { prefs.effort = it }
+                prefs.mode = mode
+                val options = NewThreadOptions(
+                    cwd = project,
+                    prompt = prompt.text.toString().trim(),
+                    images = attachments.refs,
+                    worktree = if (useWorktree) branch.text.toString().trim() else null,
+                    model = model?.value,
+                    effort = effort,
+                    mode = mode,
+                    op = "",
+                )
+                // The Hub owns it: it waits for the connection, says why it failed
+                // (notices), and is listed (with Cancel) in the project's threads if
+                // this screen is closed meanwhile.
+                _started.send(hub.newThread(options).await())
             } catch (e: ClientException) {
-                // The prompt is still in the form: no need for the returned copy.
+                // The prompt is still in the composer: no need for the returned copy.
                 hub.takeDraft(newThreadDraftKey(project))
             } finally {
                 starting = false
             }
         }
     }
+
+    private companion object {
+        const val MODELS_WAIT_MS = 10_000L
+    }
 }
+
+enum class NewThreadSheet { Model, Mode }
 
 /** A branch name from the start of a prompt: "Fix the login bug" → "fix-the-login-bug". */
 fun branchName(prompt: String): String =
     prompt.lowercase().split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }.take(5)
         .joinToString("-").take(40).trimEnd('-')
 
+/**
+ * A new thread in a project, as the desktop's empty conversation: the project's
+ * greeting, then the composer docked at the bottom with the model, effort,
+ * permissions and worktree as chips, and the sand arrow to start it.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NewThreadScreen(hub: Hub, projectPath: String, onClose: () -> Unit, onStarted: (String) -> Unit) {
     val colors = HalTheme.colors
-    val vm = viewModel(key = "new:$projectPath") { NewThreadViewModel(hub, projectPath) }
+    val app = LocalContext.current.applicationContext as HalApp
+    val vm = viewModel(key = "new:$projectPath") { NewThreadViewModel(hub, projectPath, app.newThreadPrefs) }
     val projects by hub.projects.collectAsStateWithLifecycle()
+    val project = projects.firstOrNull { it.path == projectPath }
+    val projectName = project?.name ?: projectPath.trimEnd('/').substringAfterLast('/')
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(vm) { vm.errors.collect { snackbar.showSnackbar(it) } }
+    // Why a start failed (a worktree, branch or mode the Mac refused).
+    LaunchedEffect(hub) { hub.notices.collect { snackbar.showSnackbar(it) } }
+    val onStartedNow by rememberUpdatedState(onStarted)
+    LaunchedEffect(vm) { vm.started.collect { onStartedNow(it) } }
     // Keep the branch name following the prompt until it's edited.
     LaunchedEffect(vm) {
         snapshotFlow { vm.prompt.text.toString() }.collect { text ->
@@ -225,13 +267,38 @@ fun NewThreadScreen(hub: Hub, projectPath: String, onClose: () -> Unit, onStarte
     }
     val view = LocalView.current
     val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(vm) {
         // Wait for the modal slide-up transition so the keyboard doesn't jump mid-animation.
         delay(320)
-        focus.requestFocus()
+        if (!vm.initialFocusDone && vm.sheet == null) focus.requestFocus()
+        vm.initialFocusDone = true
     }
     val pickPhotos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(6)) {
         vm.attachments.add(it)
+    }
+
+    when (vm.sheet) {
+        NewThreadSheet.Model -> ModelSheet(
+            selected = { it.value == vm.model?.value },
+            modelName = vm.model?.displayName,
+            effortLevels = vm.model?.effortLevels.orEmpty(),
+            effort = vm.effort,
+            models = vm.models,
+            error = vm.modelsError,
+            onRetry = vm::loadModels,
+            onModel = vm::chooseModel,
+            onEffort = vm::chooseEffort,
+            onDismiss = { vm.sheet = null },
+        )
+        NewThreadSheet.Mode -> PermissionModeSheet(
+            mode = vm.mode,
+            onMode = {
+                vm.chooseMode(it)
+                vm.sheet = null
+            },
+            onDismiss = { vm.sheet = null },
+        )
+        null -> {}
     }
 
     Box(Modifier.fillMaxSize().halCanvasBackground(colors)) {
@@ -253,237 +320,403 @@ fun NewThreadScreen(hub: Hub, projectPath: String, onClose: () -> Unit, onStarte
                                 Icon(Icons.Filled.Close, stringResource(R.string.action_close))
                             }
                         },
-                        actions = {
-                            Button(
-                                onClick = {
-                                    HalHaptics.confirm(view)
-                                    vm.start(onStarted)
-                                },
-                                enabled = vm.canStart,
-                                shape = RoundedCornerShape(8.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = colors.accent,
-                                    contentColor = colors.appBg,
-                                    disabledContainerColor = colors.surfaceHover,
-                                    disabledContentColor = colors.textFaint,
-                                ),
-                                modifier = Modifier.padding(end = 10.dp),
-                            ) {
-                                if (vm.starting) {
-                                    PulsingDot(color = colors.appBg, size = 8.dp)
-                                } else {
-                                    Text(stringResource(R.string.action_start))
-                                }
-                            }
-                        },
                     )
                     HorizontalDivider(color = colors.border)
                 }
             },
             snackbarHost = { SnackbarHost(snackbar) },
+            // The composer, above the keyboard and the navigation bar, so snackbars
+            // show above it rather than behind them.
+            bottomBar = {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .imePadding()
+                        .padding(horizontal = 12.dp)
+                        .padding(bottom = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Notes(vm, offline = connection !is ConnectionState.Connected)
+                    WorktreeRow(vm)
+                    NewThreadComposer(
+                        vm = vm,
+                        focus = focus,
+                        onAttach = {
+                            pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        },
+                        onStart = {
+                            HalHaptics.confirm(view)
+                            vm.start()
+                        },
+                        onSheet = {
+                            HalHaptics.click(view)
+                            vm.sheet = it
+                            if (it == NewThreadSheet.Model) vm.loadModels()
+                        },
+                    )
+                }
+            },
+            contentWindowInsets = WindowInsets(0),
         ) { padding ->
             Column(
                 Modifier
                     .fillMaxSize()
-                    .padding(padding)
-                    .imePadding()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 14.dp)
-                    .navigationBarsPadding(),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                    .padding(padding),
             ) {
                 ConnectionBanner(hub)
-                if (vm.starting && connection !is ConnectionState.Connected) {
-                    Text(
-                        stringResource(R.string.new_thread_pending),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.textMuted,
-                    )
-                }
-                Picker(
-                    label = stringResource(R.string.new_thread_project),
-                    options = projects,
-                    selected = projects.firstOrNull { it.path == vm.project },
-                    text = { it.name },
-                    supporting = { it.path },
-                    onSelect = { vm.chooseProject(it.path) },
-                )
-                val promptLabel = stringResource(R.string.new_thread_prompt)
-                HalLabeledField(label = promptLabel) {
-                    val interactionSource = remember { MutableInteractionSource() }
-                    val focused by interactionSource.collectIsFocusedAsState()
-                    Surface(
-                        color = colors.surface,
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, if (focused) colors.borderStrong else colors.border),
-                        modifier = Modifier.fillMaxWidth(),
+                // The greeting, centred in what the composer leaves (scrolling when the
+                // keyboard leaves little).
+                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                    val room = maxHeight
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .heightIn(min = room)
+                            .padding(horizontal = 24.dp, vertical = 16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
                     ) {
-                        BasicTextField(
-                            state = vm.prompt,
-                            interactionSource = interactionSource,
-                            lineLimits = TextFieldLineLimits.MultiLine(4, 12),
-                            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.text),
-                            cursorBrush = SolidColor(colors.accent),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp)
-                                .focusRequester(focus)
-                                .semantics { contentDescription = promptLabel },
-                        )
-                    }
-                }
-                if (vm.attachments.items.isNotEmpty()) {
-                    AttachmentRow(vm.attachments.items, vm.attachments::remove)
-                }
-                val attachShape = RoundedCornerShape(8.dp)
-                Surface(
-                    color = colors.surface,
-                    shape = attachShape,
-                    border = BorderStroke(1.dp, colors.border),
-                    modifier = Modifier
-                        .clip(attachShape)
-                        .clickable(role = Role.Button) {
-                            pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                        },
-                ) {
-                    Row(
-                        Modifier.heightIn(min = 40.dp).padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Icon(
-                            Icons.Outlined.AddPhotoAlternate,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = colors.textMuted,
-                        )
+                        project?.let { ProjectAvatar(it, size = 64.dp) }
                         Text(
-                            stringResource(R.string.action_attach_photos),
-                            style = MaterialTheme.typography.labelLarge,
+                            stringResource(R.string.new_thread_greeting),
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.SemiBold,
                             color = colors.text,
                         )
-                    }
-                }
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .toggleable(
-                            value = vm.useWorktree,
-                            role = Role.Switch,
-                            onValueChange = {
-                                HalHaptics.toggle(view, it)
-                                vm.useWorktree = it
+                        val workingIn = stringResource(R.string.new_thread_working_in, projectName)
+                        val at = workingIn.lastIndexOf(projectName)
+                        Text(
+                            buildAnnotatedString {
+                                append(workingIn)
+                                if (at >= 0) {
+                                    addStyle(SpanStyle(color = colors.text, fontWeight = FontWeight.Medium), at, at + projectName.length)
+                                }
                             },
-                        ),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            stringResource(R.string.new_thread_worktree),
-                            style = MaterialTheme.typography.titleSmall,
-                            color = colors.text,
-                        )
-                        Text(
-                            stringResource(R.string.new_thread_worktree_body),
-                            style = MaterialTheme.typography.bodySmall,
+                            style = MaterialTheme.typography.bodyLarge,
                             color = colors.textMuted,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    Switch(
-                        checked = vm.useWorktree,
-                        onCheckedChange = null,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = colors.appBg,
-                            checkedTrackColor = colors.accent,
-                            uncheckedThumbColor = colors.textFaint,
-                            uncheckedTrackColor = colors.surfaceHover,
-                            uncheckedBorderColor = colors.borderStrong,
-                        ),
+                }
+            }
+        }
+    }
+}
+
+/** What's in the way above the composer: models that didn't come, or a start waiting. */
+@Composable
+private fun Notes(vm: NewThreadViewModel, offline: Boolean) {
+    val colors = HalTheme.colors
+    val modelsError = vm.modelsError
+    if (vm.models == null && modelsError != null) {
+        Row(
+            Modifier.padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                stringResource(R.string.new_thread_models_failed, modelsError),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.danger,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = vm::loadModels) {
+                Text(stringResource(R.string.action_retry), color = colors.accent)
+            }
+        }
+    }
+    if (vm.starting && offline) {
+        Text(
+            stringResource(R.string.new_thread_pending),
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textMuted,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+    }
+}
+
+/**
+ * Where the thread works, as the desktop greeting's chip: the main checkout, or
+ * (tapped) a new worktree, whose branch follows the prompt until it's edited.
+ */
+@Composable
+private fun WorktreeRow(vm: NewThreadViewModel) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        val on = vm.useWorktree
+        val shape = RoundedCornerShape(10.dp)
+        val cd = stringResource(R.string.new_thread_worktree_cd)
+        Surface(
+            color = if (on) colors.accentSoft else Color.Transparent,
+            shape = shape,
+            border = BorderStroke(1.dp, if (on) colors.accent else colors.border),
+            modifier = Modifier
+                .clip(shape)
+                .toggleable(value = on, role = Role.Switch) {
+                    HalHaptics.toggle(view, it)
+                    vm.useWorktree = it
+                }
+                .semantics { contentDescription = cd },
+        ) {
+            Row(
+                Modifier.heightIn(min = 44.dp).padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    Icons.Outlined.AccountTree,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                    tint = if (on) colors.accent else colors.textFaint,
+                )
+                Text(
+                    stringResource(if (on) R.string.new_thread_new_worktree else R.string.new_thread_main_checkout),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (on) colors.text else colors.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (vm.useWorktree) {
+            val branchLabel = stringResource(R.string.new_thread_branch)
+            val interactionSource = remember { MutableInteractionSource() }
+            val focused by interactionSource.collectIsFocusedAsState()
+            val shape2 = RoundedCornerShape(10.dp)
+            Surface(
+                color = colors.surfaceOpaque,
+                shape = shape2,
+                border = BorderStroke(1.dp, if (focused) colors.borderStrong else colors.border),
+                modifier = Modifier.weight(1f),
+            ) {
+                val style = MaterialTheme.typography.bodyMedium.copy(color = colors.text, fontFamily = CodeFont)
+                BasicTextField(
+                    state = vm.branch,
+                    interactionSource = interactionSource,
+                    lineLimits = TextFieldLineLimits.SingleLine,
+                    keyboardOptions = KeyboardOptions(
+                        autoCorrectEnabled = false,
+                        capitalization = KeyboardCapitalization.None,
+                    ),
+                    inputTransformation = InputTransformation { vm.branchEdited = true },
+                    textStyle = style,
+                    cursorBrush = SolidColor(colors.accent),
+                    decorator = { inner ->
+                        Box(contentAlignment = Alignment.CenterStart) {
+                            if (vm.branch.text.isEmpty()) {
+                                Text(branchLabel, style = style, color = colors.textFaint)
+                            }
+                            inner()
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp)
+                        .padding(horizontal = 12.dp, vertical = 12.dp)
+                        .semantics { contentDescription = branchLabel },
+                )
+            }
+        }
+    }
+}
+
+/** The composer card, as a thread's: the prompt, then attach, model, permissions and Start. */
+@Composable
+private fun NewThreadComposer(
+    vm: NewThreadViewModel,
+    focus: FocusRequester,
+    onAttach: () -> Unit,
+    onStart: () -> Unit,
+    onSheet: (NewThreadSheet) -> Unit,
+) {
+    val colors = HalTheme.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    Surface(
+        color = colors.surfaceOpaque,
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, if (focused) colors.borderStrong else colors.border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(start = 18.dp, end = 10.dp, top = 14.dp, bottom = 8.dp)) {
+            if (vm.attachments.items.isNotEmpty()) {
+                AttachmentRow(
+                    vm.attachments.items,
+                    vm.attachments::remove,
+                    Modifier.padding(end = 8.dp, bottom = 10.dp),
+                )
+            }
+            val placeholder = stringResource(R.string.new_thread_prompt)
+            val textStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 18.sp, lineHeight = 26.sp)
+            BasicTextField(
+                state = vm.prompt,
+                interactionSource = interactionSource,
+                lineLimits = TextFieldLineLimits.MultiLine(2, 8),
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                textStyle = textStyle.copy(color = colors.text),
+                cursorBrush = SolidColor(colors.accent),
+                decorator = { inner ->
+                    Box(
+                        Modifier.fillMaxWidth().padding(end = 8.dp, bottom = 6.dp),
+                        contentAlignment = Alignment.TopStart,
+                    ) {
+                        if (vm.prompt.text.isEmpty()) {
+                            Text(placeholder, style = textStyle, color = colors.textFaint)
+                        }
+                        inner()
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focus)
+                    .semantics { contentDescription = placeholder },
+            )
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                IconButton(onClick = onAttach, modifier = Modifier.size(48.dp)) {
+                    Icon(
+                        Icons.Outlined.AddPhotoAlternate,
+                        contentDescription = stringResource(R.string.action_attach_photos),
+                        modifier = Modifier.size(26.dp),
+                        tint = colors.textMuted,
                     )
                 }
-                if (vm.useWorktree) {
-                    val branchLabel = stringResource(R.string.new_thread_branch)
-                    HalLabeledField(label = branchLabel) {
-                        val interactionSource = remember { MutableInteractionSource() }
-                        val focused by interactionSource.collectIsFocusedAsState()
-                        Surface(
-                            color = colors.surface,
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, if (focused) colors.borderStrong else colors.border),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            BasicTextField(
-                                state = vm.branch,
-                                interactionSource = interactionSource,
-                                lineLimits = TextFieldLineLimits.SingleLine,
-                                inputTransformation = InputTransformation { vm.branchEdited = true },
-                                textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                    color = colors.text,
-                                    fontFamily = CodeFont,
-                                ),
-                                cursorBrush = SolidColor(colors.accent),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .padding(horizontal = 12.dp, vertical = 14.dp)
-                                    .semantics { contentDescription = branchLabel },
-                            )
+                // Between Attach and Start: the model first; where the mode's name
+                // would squeeze the model's, the mode shows as its shield alone.
+                val style = MaterialTheme.typography.labelLarge
+                val measurer = rememberTextMeasurer()
+                val modeLabel = modeName(vm.mode)
+                val loadingModels = vm.models == null && vm.modelsError == null
+                // Never "Default": the models are coming, or (failed) the chip just says Model.
+                val modelLabel = vm.model?.displayName ?: stringResource(
+                    if (loadingModels) R.string.new_thread_loading_models else R.string.model_sheet_title,
+                )
+                BoxWithConstraints(Modifier.weight(1f)) {
+                    val density = LocalDensity.current
+                    val modeWidth = measurer.measure(modeLabel, style).size.width + with(density) { 50.dp.roundToPx() }
+                    val modelWidth = measurer.measure(modelLabel, style).size.width + with(density) { 32.dp.roundToPx() }
+                    val compact = constraints.maxWidth - modeWidth < modelWidth
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                            if (loadingModels) {
+                                Row(
+                                    Modifier.heightIn(min = 44.dp).padding(start = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    PulsingDot(size = 6.dp)
+                                    Text(
+                                        stringResource(R.string.new_thread_loading_models),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = colors.textFaint,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            } else {
+                                ModelChip(modelLabel, vm.effort, onClick = { onSheet(NewThreadSheet.Model) })
+                            }
                         }
+                        ModeChip(vm.mode, compact = compact, onClick = { onSheet(NewThreadSheet.Mode) })
                     }
                 }
-                val models = vm.models
-                val modelsError = vm.modelsError
-                if (models == null && modelsError != null) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text(
-                            stringResource(R.string.new_thread_models_failed, modelsError),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.danger,
-                            modifier = Modifier.weight(1f),
-                        )
-                        TextButton(onClick = vm::loadModels) {
-                            Text(stringResource(R.string.action_retry), color = colors.accent)
-                        }
-                    }
-                } else if (models == null) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        PulsingDot(color = colors.accent, size = 8.dp)
-                        Text(
-                            stringResource(R.string.new_thread_loading_models),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = colors.textMuted,
-                        )
-                    }
-                } else {
-                    Picker(
-                        label = stringResource(R.string.new_thread_model),
-                        options = models,
-                        selected = vm.model,
-                        text = { it.displayName },
-                        supporting = { it.provider },
-                        onSelect = vm::chooseModel,
-                    )
-                    val levels = vm.model?.effortLevels.orEmpty()
-                    if (levels.isNotEmpty()) {
-                        Picker(
-                            label = stringResource(R.string.new_thread_effort),
-                            options = listOf<String?>(null) + levels,
-                            selected = vm.effort,
-                            text = { it?.replaceFirstChar(Char::uppercase) ?: stringResource(R.string.option_default) },
-                            onSelect = { vm.effort = it },
-                        )
-                    }
-                }
-                Picker(
-                    label = stringResource(R.string.new_thread_mode),
-                    options = listOf<PermissionMode?>(null) + PermissionMode.entries,
-                    selected = vm.mode,
-                    text = { modeName(it) },
-                    supporting = { modeDescription(it) },
-                    onSelect = { vm.mode = it },
+                StartButton(enabled = vm.canStart, starting = vm.starting, onClick = onStart)
+            }
+        }
+    }
+}
+
+/** The permission mode in the composer's toolbar; tap for the sheet. Full access shows amber. */
+@Composable
+private fun ModeChip(mode: PermissionMode, compact: Boolean, onClick: () -> Unit) {
+    val colors = HalTheme.colors
+    val name = modeName(mode)
+    val cd = stringResource(R.string.composer_mode_cd, name)
+    val tint = if (mode == PermissionMode.FULL_ACCESS) colors.warning else colors.textMuted
+    Row(
+        Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics(mergeDescendants = true) { contentDescription = cd }
+            .heightIn(min = 44.dp)
+            .padding(start = 6.dp, end = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(Icons.Outlined.Shield, contentDescription = null, modifier = Modifier.size(16.dp), tint = tint)
+        if (!compact) Text(name, style = MaterialTheme.typography.labelLarge, color = tint, maxLines = 1)
+        Icon(
+            Icons.Filled.KeyboardArrowDown,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+            tint = colors.textFaint,
+        )
+    }
+}
+
+/** The sand circular arrow, as a thread's Send; a pulse while the thread starts. */
+@Composable
+private fun StartButton(enabled: Boolean, starting: Boolean, onClick: () -> Unit) {
+    val colors = HalTheme.colors
+    val cd = stringResource(R.string.action_start)
+    Box(
+        Modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = cd },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier
+                .size(44.dp)
+                .clip(CircleShape)
+                .background(if (enabled || starting) colors.accent else colors.surfaceHover),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (starting) {
+                PulsingDot(color = colors.appBg, size = 8.dp)
+            } else {
+                Icon(
+                    Icons.Rounded.ArrowUpward,
+                    contentDescription = null,
+                    modifier = Modifier.size(24.dp),
+                    tint = if (enabled) colors.appBg else colors.textFaint,
+                )
+            }
+        }
+    }
+}
+
+/** Pick how much the new thread may do unasked, as the desktop's permission menu. */
+@Composable
+fun PermissionModeSheet(mode: PermissionMode, onMode: (PermissionMode) -> Unit, onDismiss: () -> Unit) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    HalSheet(onDismiss, pinned = { SheetHeading(stringResource(R.string.new_thread_mode)) }) {
+        Column(Modifier.selectableGroup()) {
+            PermissionMode.entries.forEach { m ->
+                SheetOptionRow(
+                    title = modeName(m),
+                    description = modeDescription(m),
+                    selected = m == mode,
+                    titleColor = if (m == PermissionMode.FULL_ACCESS) colors.warning else colors.text,
+                    onClick = {
+                        HalHaptics.click(view)
+                        onMode(m)
+                    },
                 )
             }
         }
@@ -491,18 +724,8 @@ fun NewThreadScreen(hub: Hub, projectPath: String, onClose: () -> Unit, onStarte
 }
 
 @Composable
-private fun HalLabeledField(label: String, content: @Composable () -> Unit) {
-    val colors = HalTheme.colors
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(label, style = MaterialTheme.typography.labelMedium, color = colors.textMuted)
-        content()
-    }
-}
-
-@Composable
-private fun modeName(mode: PermissionMode?): String = stringResource(
+private fun modeName(mode: PermissionMode): String = stringResource(
     when (mode) {
-        null -> R.string.option_default
         PermissionMode.AUTO -> R.string.mode_auto
         PermissionMode.ASK -> R.string.mode_ask
         PermissionMode.ACCEPT_EDITS -> R.string.mode_accept_edits
@@ -512,9 +735,8 @@ private fun modeName(mode: PermissionMode?): String = stringResource(
 )
 
 @Composable
-private fun modeDescription(mode: PermissionMode?): String = stringResource(
+private fun modeDescription(mode: PermissionMode): String = stringResource(
     when (mode) {
-        null -> R.string.mode_default_body
         PermissionMode.AUTO -> R.string.mode_auto_body
         PermissionMode.ASK -> R.string.mode_ask_body
         PermissionMode.ACCEPT_EDITS -> R.string.mode_accept_edits_body
@@ -522,104 +744,3 @@ private fun modeDescription(mode: PermissionMode?): String = stringResource(
         PermissionMode.FULL_ACCESS -> R.string.mode_full_access_body
     },
 )
-
-/** A labelled drop-down choice styled like desktop Settings fields. */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun <T> Picker(
-    label: String,
-    options: List<T>,
-    selected: T?,
-    text: @Composable (T) -> String,
-    onSelect: (T) -> Unit,
-    supporting: (@Composable (T) -> String)? = null,
-) {
-    val colors = HalTheme.colors
-    var open by remember { mutableStateOf(false) }
-    HalLabeledField(label = label) {
-        ExposedDropdownMenuBox(expanded = open, onExpandedChange = { open = it }) {
-            val shown = if (selected != null || options.firstOrNull() == null) {
-                @Suppress("UNCHECKED_CAST")
-                text(selected as T)
-            } else {
-                ""
-            }
-            val shape = RoundedCornerShape(8.dp)
-            Surface(
-                color = colors.surface,
-                shape = shape,
-                border = BorderStroke(1.dp, if (open) colors.borderStrong else colors.border),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable)
-                    .semantics {
-                        contentDescription = if (shown.isNotEmpty()) "$label: $shown" else label
-                    },
-            ) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .padding(horizontal = 12.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        shown,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = colors.text,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Icon(
-                        if (open) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                        tint = colors.textFaint,
-                    )
-                }
-            }
-            ExposedDropdownMenu(
-                expanded = open,
-                onDismissRequest = { open = false },
-                containerColor = colors.menuBg,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, colors.borderStrong),
-            ) {
-                options.forEach { option ->
-                    val isSelected = option == selected
-                    DropdownMenuItem(
-                        text = {
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(text(option), style = MaterialTheme.typography.bodyLarge, color = colors.text)
-                                supporting?.let {
-                                    Text(
-                                        it(option),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = colors.textFaint,
-                                    )
-                                }
-                            }
-                        },
-                        trailingIcon = if (isSelected) {
-                            {
-                                Icon(
-                                    Icons.Outlined.Check,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                    tint = colors.accent,
-                                )
-                            }
-                        } else {
-                            null
-                        },
-                        onClick = {
-                            open = false
-                            onSelect(option)
-                        },
-                    )
-                }
-            }
-        }
-    }
-}

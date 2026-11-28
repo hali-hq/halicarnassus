@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795883302,
+      "by": "Paulius Imbrasas",
+      "text": "New thread is now a desktop-style composer screen (mobile/android NewThreadScreen.kt): no project picker, since it's bound to the project it was opened from. The greeting shows the avatar and \"Working in <project>\", and the composer card has chips for Attach, Model · Effort, Permissions and a worktree pill, with the sand Start arrow. \"Default\" is gone from model, effort and mode; NewThreadPrefs.kt remembers the last choice, falling back to the folder's default model, then medium or the first effort level, then Auto. The sheets are shared with ComposerMeta.kt, and smoke-test.sh checks that choices are remembered. History: docs/history/2026-11-28.md.",
+      "thread": "T-91v8: Desktop-style New Thread screen & saved defaults"
+    }
+  ],
   "created": 1795874295,
   "description": "Overhaul `NewThreadScreen` in `mobile/android` so it feels like the desktop app's new-thread experience instead of a generic stacked form:\n\n- **Skip project picker inside a project:** when starting a new thread from inside a project, bind it to that project directly instead of asking the user to pick the project again.\n- **No \"Default\" options; remember last choice:** remove the explicit `Default` option from permissions, model, and effort pickers. Persist the user's last-used model, effort, and permission mode locally and pre-select those next time (falling back gracefully if a saved model/effort isn't offered by the host).\n- **Desktop-style visual layout:** redesign the screen to mirror the desktop new-thread composer/modal look (composer-first input with inline compact pills/chips for worktree, model, effort, permission mode, and attachments) rather than a tall form of dropdown boxes.",
   "id": "T-91v8",
@@ -8,7 +15,7 @@
   ],
   "priority": 3,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Mobile: redesign New Thread screen like desktop and remember last settings",
-  "updated": 1795874295
+  "updated": 1795883302
 }

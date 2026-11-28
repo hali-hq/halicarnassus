@@ -158,11 +158,16 @@ private fun categoryColor(id: String, ix: Int): Color {
  * gives way before the name is cut.
  */
 @Composable
-fun ModelChip(thread: ThreadInfo, onClick: () -> Unit, modifier: Modifier = Modifier) {
+fun ModelChip(thread: ThreadInfo, onClick: () -> Unit, modifier: Modifier = Modifier) =
+    ModelChip(thread.modelName, thread.effort, onClick, modifier)
+
+/** [ModelChip] for a model by name and effort (a new thread's, before it has one). */
+@Composable
+fun ModelChip(name: String?, effort: String?, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val colors = HalTheme.colors
     val fallback = stringResource(R.string.model_default)
-    val full = modelChipLabel(thread.modelName, thread.effort, fallback)
-    val short = modelChipLabel(thread.modelName, null, fallback)
+    val full = modelChipLabel(name, effort, fallback)
+    val short = modelChipLabel(name, null, fallback)
     val cd = stringResource(R.string.composer_model_cd, full)
     val shape = RoundedCornerShape(10.dp)
     val style = MaterialTheme.typography.labelLarge
@@ -264,7 +269,7 @@ fun ContextRing(context: ContextInfo, onClick: () -> Unit) {
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun HalSheet(
+internal fun HalSheet(
     onDismiss: () -> Unit,
     pinned: @Composable ColumnScope.() -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
@@ -299,7 +304,7 @@ private fun HalSheet(
 }
 
 @Composable
-private fun SheetHeading(text: String, modifier: Modifier = Modifier) {
+internal fun SheetHeading(text: String, modifier: Modifier = Modifier) {
     Text(
         text,
         style = MaterialTheme.typography.titleLarge,
@@ -313,10 +318,39 @@ private fun SheetHeading(text: String, modifier: Modifier = Modifier) {
  * `models`: the Mac's for the thread's folder, `null` while they're read (the view
  * model reads them when it opens the sheet; Retry reads them again).
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ModelSheet(
     thread: ThreadInfo,
+    models: List<ModelInfo>?,
+    error: String?,
+    onRetry: () -> Unit,
+    onModel: (ModelInfo) -> Unit,
+    onEffort: (String) -> Unit,
+    onDismiss: () -> Unit,
+) = ModelSheet(
+    selected = { isCurrentModel(thread, it) },
+    modelName = thread.modelName,
+    effortLevels = thread.effortLevels,
+    effort = thread.effort,
+    models = models,
+    error = error,
+    onRetry = onRetry,
+    onModel = onModel,
+    onEffort = onEffort,
+    onDismiss = onDismiss,
+)
+
+/**
+ * [ModelSheet] for any model choice: `selected` says which of `models` is chosen,
+ * `effortLevels` and `effort` are the chosen model's (a new thread's, say).
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ModelSheet(
+    selected: (ModelInfo) -> Boolean,
+    modelName: String?,
+    effortLevels: List<String>,
+    effort: String?,
     models: List<ModelInfo>?,
     error: String?,
     onRetry: () -> Unit,
@@ -369,17 +403,19 @@ fun ModelSheet(
                             )
                         }
                         list.forEach { m ->
-                            val selected = isCurrentModel(thread, m)
-                            ModelRow(m, selected) {
+                            val isSelected = selected(m)
+                            ModelRow(m, isSelected) {
                                 HalHaptics.click(view)
                                 // Already on it: nothing to ask the Mac.
-                                if (!selected) onModel(m)
+                                if (!isSelected) onModel(m)
                             }
                         }
                     }
                 }
             }
         }
+        // No model yet (they're coming, or didn't): no effort to speak of.
+        if (models == null && modelName == null && effortLevels.isEmpty()) return@HalSheet
         HorizontalDivider(color = colors.border, modifier = Modifier.padding(vertical = 4.dp))
         Text(
             stringResource(R.string.model_sheet_effort),
@@ -387,11 +423,11 @@ fun ModelSheet(
             color = colors.text,
             modifier = Modifier.semantics { heading() },
         )
-        if (thread.effortLevels.isEmpty()) {
+        if (effortLevels.isEmpty()) {
             Text(
                 stringResource(
                     R.string.model_sheet_no_effort,
-                    thread.modelName?.takeIf { it.isNotBlank() } ?: stringResource(R.string.model_default),
+                    modelName?.takeIf { it.isNotBlank() } ?: stringResource(R.string.model_default),
                 ),
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.textMuted,
@@ -402,11 +438,11 @@ fun ModelSheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                thread.effortLevels.forEach { level ->
-                    val selected = level == thread.effort
-                    EffortChip(effortLabel(level), selected) {
+                effortLevels.forEach { level ->
+                    val isSelected = level == effort
+                    EffortChip(effortLabel(level), isSelected) {
                         HalHaptics.click(view)
-                        if (!selected) onEffort(level)
+                        if (!isSelected) onEffort(level)
                     }
                 }
             }
@@ -415,7 +451,18 @@ fun ModelSheet(
 }
 
 @Composable
-private fun ModelRow(model: ModelInfo, selected: Boolean, onClick: () -> Unit) {
+private fun ModelRow(model: ModelInfo, selected: Boolean, onClick: () -> Unit) =
+    SheetOptionRow(model.displayName, model.description, selected, onClick)
+
+/** A choice in a sheet: its name, a line or two on what it does, and a check when chosen. */
+@Composable
+internal fun SheetOptionRow(
+    title: String,
+    description: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    titleColor: Color = HalTheme.colors.text,
+) {
     val colors = HalTheme.colors
     val shape = RoundedCornerShape(12.dp)
     Row(
@@ -431,15 +478,15 @@ private fun ModelRow(model: ModelInfo, selected: Boolean, onClick: () -> Unit) {
     ) {
         Column(Modifier.weight(1f)) {
             Text(
-                model.displayName,
+                title,
                 style = MaterialTheme.typography.bodyLarge,
-                color = colors.text,
+                color = titleColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (model.description.isNotBlank()) {
+            if (description.isNotBlank()) {
                 Text(
-                    model.description,
+                    description,
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textFaint,
                     maxLines = 2,

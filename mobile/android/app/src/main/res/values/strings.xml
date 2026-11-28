@@ -188,18 +188,17 @@
 
     <!-- New thread -->
     <string name="new_thread_title">New thread</string>
-    <string name="new_thread_project">Project</string>
+    <string name="new_thread_greeting">Let\'s build</string>
+    <string name="new_thread_working_in">Working in %1$s</string>
     <string name="new_thread_prompt">What should it do?</string>
-    <string name="new_thread_worktree">Work in a new worktree</string>
-    <string name="new_thread_worktree_body">On a branch of its own, apart from the project\'s checkout</string>
+    <string name="new_thread_main_checkout">Main checkout</string>
+    <string name="new_thread_new_worktree">New worktree</string>
+    <string name="new_thread_worktree_cd">Work in a new git worktree</string>
     <string name="new_thread_branch">Branch</string>
     <string name="new_thread_loading_models">Getting models…</string>
     <string name="new_thread_models_failed">Couldn\'t get the models: %1$s</string>
-    <string name="new_thread_model">Model</string>
-    <string name="new_thread_effort">Effort</string>
     <string name="new_thread_mode">Permissions</string>
-    <string name="option_default">Default</string>
-    <string name="mode_default_body">What new threads get on the Mac</string>
+    <string name="composer_mode_cd">Permissions: %1$s. Change permissions</string>
     <string name="mode_auto">Auto</string>
     <string name="mode_auto_body">Routine actions run; risky ones are blocked</string>
     <string name="mode_ask">Ask</string>
