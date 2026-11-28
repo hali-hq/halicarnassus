@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795902631,
+      "by": "Paulius Imbrasas",
+      "text": "Two findings from Neon's end-to-end run (2026-11-28): the headless emulator has no Tailscale, so the link's `ts=` path stalls at \"Pairing…\" and the link needed `lan=10.0.2.2:<HAL_REMOTE_TCP port>` instead. The hook should print a link with the LAN path the emulator can dial. Neon got the whole link by decoding the QR code from a screenshot of the test instance, which avoids the clipboard but is fiddly.",
+      "thread": "Plugin Support in Mobile App"
+    }
+  ],
   "created": 1795901948,
   "description": "Pairing a phone or emulator with a test instance (the phone-views end-to-end run, T-7ig1/T-f3mp) needs the whole `HAL-PAIR-3 …` link. `hal ui --text` cuts long labels (LABEL_MAX in `src/plugins/drive.rs`), so today the only way is the Mobile pane's Copy link button, which writes the user's system clipboard; the recipe saves and restores it (text only).\n\nAdd a test-only way: e.g. print the link to the log when `HAL_REMOTE_TCP` is set, or have `hal run hal.remote/pair` return it. Document it in `src/dev.rs` and `mobile/android/README.md`.",
   "id": "T-vq66",
@@ -11,5 +18,5 @@
   "size": "s",
   "status": "todo",
   "title": "Test hook: get a test instance's pairing link without the system clipboard",
-  "updated": 1795901948
+  "updated": 1795902631
 }
