@@ -128,6 +128,13 @@ pub(super) fn set_catalog(catalog: proto::Catalog, cx: &mut App) {
     }
 }
 
+/// The plugins' `view-info.id`s of every view the phones have mounted.
+pub(crate) fn view_ids(cx: &App) -> impl Iterator<Item = u64> + '_ {
+    cx.try_global::<RemoteViews>()
+        .into_iter()
+        .flat_map(|remote| remote.views.values().map(|v| v.view_id))
+}
+
 /// The projects the phone was sent changed: views mounted for one that's
 /// gone end (`Event::ViewGone`).
 pub(super) fn projects_changed(cx: &mut App) {

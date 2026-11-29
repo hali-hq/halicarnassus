@@ -571,3 +571,14 @@ fn views_of_a_removed_project_go() {
     assert_eq!(sent[0]["view"], 1);
     assert!(sent[0].get("not_offered").is_none(), "for good: {sent:?}");
 }
+
+#[test]
+fn phone_views_count_as_live_for_host_data_watchers() {
+    let (app, _rx) = app();
+    app.update(|cx| {
+        assert!(!crate::plugins::usage_cache::live_views(cx).contains(&900));
+        cx.global_mut::<RemoteViews>().views.insert((1, 1), view("hal.usage"));
+        let live = crate::plugins::usage_cache::live_views(cx);
+        assert!(live.contains(&900), "a phone's view of a usage overview: {live:?}");
+    });
+}

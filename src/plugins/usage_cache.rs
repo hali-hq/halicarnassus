@@ -194,8 +194,19 @@ pub fn refresh(plugin_id: &str, view_id: Option<u64>, query: Query, cx: &mut App
     .detach();
 }
 
-/// Wake any plugin that currently has an overview view on screen if saved
-/// turns have changed since the last notification.
+/// The ids of the views mounted now, on the Mac's screen and on phones: an
+/// overview open on a phone needs waking as much as one on screen.
+pub(crate) fn live_views(cx: &App) -> HashSet<u64> {
+    let mut live: HashSet<u64> = cx
+        .try_global::<Screen>()
+        .map(|s| s.views.iter().map(|v| v.id).collect())
+        .unwrap_or_default();
+    live.extend(crate::remote::views::view_ids(cx));
+    live
+}
+
+/// Wake any plugin that currently has an overview view on screen or on a
+/// phone if saved turns have changed since the last notification.
 pub fn notify_if_changed(cx: &mut App) {
     let rev = database::turns_revision();
     let Some(cache) = cx.try_global::<UsageOverviewCache>() else {
@@ -204,10 +215,7 @@ pub fn notify_if_changed(cx: &mut App) {
     if cache.last_notified_rev == rev || cache.watcher_views.is_empty() {
         return;
     }
-    let live: HashSet<u64> = cx
-        .try_global::<Screen>()
-        .map(|s| s.views.iter().map(|v| v.id).collect())
-        .unwrap_or_default();
+    let live = live_views(cx);
 
     let plugins = cx.update_global::<UsageOverviewCache, _>(|cache, _| {
         cache.collect_plugins_to_wake(rev, &live)
@@ -388,5 +396,15 @@ mod tests {
         assert!(cache.watcher_views.contains_key(&2));
         // Calling again at same revision wakes nobody.
         assert!(cache.collect_plugins_to_wake(2, &live).is_empty());
+    }
+
+    #[test]
+    fn a_watcher_only_a_phone_shows_is_kept_and_woken() {
+        let mut cache = UsageOverviewCache::default();
+        assert!(cache.begin_refresh("hal.usage", Some(900), &query(None), 1));
+        // 900 is a phone's view: `live_views` has it, the Mac's screen doesn't.
+        let woken = cache.collect_plugins_to_wake(2, &HashSet::from([900u64]));
+        assert_eq!(woken, ["hal.usage"]);
+        assert!(cache.watcher_views.contains_key(&900));
     }
 }
