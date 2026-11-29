@@ -1,42 +1,58 @@
 //! Panels the fake Mac offers the phone (`Catalog::panels`): a Tasks-like
 //! list for every project (a header, issues grouped by status, rows that
 //! open an issue, a Back row), a short Notes card for every project, and
-//! Site checks, which only the `website` project has.
+//! Site checks, which only the `website` project has. Usage, for the whole
+//! app, and Activity, for a thread, are in `usage.rs`.
 
-use hal_remote_proto::PanelOffer;
 use hal_remote_proto::view::{Align, Color, EventKind, Justify, Length, NodeKind, Style, Weight};
+use hal_remote_proto::{PanelOffer, PanelScope};
 
 use super::views::Tree;
 
 pub const TASKS: &str = "panel:fake/tasks";
 pub const NOTES: &str = "panel:fake/notes";
 pub const SITE_CHECKS: &str = "panel:fake.site/checks";
+/// The app-wide one, shaped like Token usage.
+pub const USAGE: &str = "panel:fake/usage";
+/// A thread's own.
+pub const ACTIVITY: &str = "panel:fake/activity";
 /// The project Site checks belongs to (the seeded `website`).
 pub const SITE: &str = "/Users/demo/website";
 
-/// The panels, in the catalog's order.
+/// The panels, in the catalog's (title) order.
 pub fn offers() -> Vec<PanelOffer> {
-    let offer = |plugin: &str, panel: &str, title: &str, project: Option<&str>| PanelOffer {
-        plugin: plugin.into(),
-        panel: panel.into(),
-        title: title.into(),
-        project: project.map(Into::into),
-    };
+    let offer =
+        |panel: &str, title: &str, project: Option<&str>, scope, icon: Option<&str>| PanelOffer {
+            plugin: if project.is_some() { "fake.site" } else { "fake" }.into(),
+            panel: panel.into(),
+            title: title.into(),
+            project: project.map(Into::into),
+            scope,
+            icon: icon.map(Into::into),
+        };
     vec![
-        offer("fake", "tasks", "Tasks", None),
-        offer("fake", "notes", "Notes", None),
-        offer("fake.site", "checks", "Site checks", Some(SITE)),
+        offer("activity", "Activity", None, PanelScope::Thread, Some("list")),
+        offer("notes", "Notes", None, PanelScope::Project, None),
+        offer("checks", "Site checks", Some(SITE), PanelScope::Project, Some("check")),
+        offer("tasks", "Tasks", None, PanelScope::Project, Some("circle-check")),
+        offer("usage", "Token usage", None, PanelScope::App, Some("cpu")),
     ]
 }
 
-/// Whether `show` mounts in `project`: one of [`offers`], for every project
-/// or that one's own. `Err` names why not.
-pub fn check(show: &str, project: Option<&str>) -> Option<Result<(), String>> {
+/// Whether `show` mounts with `project` and `thread`, by the Mac's rule
+/// ([`PanelOffer::mounts_with`]): `None` for none of [`offers`], `Err`
+/// naming why not.
+pub fn check(
+    show: &str,
+    project: Option<&str>,
+    thread: Option<&str>,
+) -> Option<Result<(), String>> {
     let offer = offers().into_iter().find(|o| o.reference() == show)?;
-    Some(match (&offer.project, project) {
-        (None, _) => Ok(()),
-        (Some(own), Some(p)) if own == p => Ok(()),
-        (Some(own), _) => Err(format!("“{show}” is only for {own}")),
+    Some(if offer.mounts_with(project, thread) {
+        Ok(())
+    } else {
+        let (project, thread) = (project.unwrap_or("no project"), thread.unwrap_or("none"));
+        Err(format!("“{show}” doesn't mount with {project} and thread {thread}"))
     })
 }
 

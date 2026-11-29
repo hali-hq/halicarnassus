@@ -1990,6 +1990,11 @@ fn flush(cx: &mut App) {
     let remote = cx.global_mut::<Remote>();
     remote.images = images;
     remote.sent_threads = sent_threads;
+    // After `sent_threads` is back: it reads them.
+    if events.iter().any(|e| matches!(e, proto::Event::ThreadRemoved { .. })) {
+        views::threads_changed(cx);
+    }
+    let remote = cx.global_mut::<Remote>();
     for conn in remote.conns.values_mut().filter(|c| c.mode == Mode::Full) {
         for event in &events {
             conn.out.send(&ServerMessage::Event(event.clone()));
@@ -2173,11 +2178,11 @@ async fn answer(
     match request {
         Request::Hello { .. } => Err("This connection said hello already.".into()),
         Request::Unknown => Err("The Mac's app doesn't know that request: update it.".into()),
-        Request::MountView { view, show, props, width, height, form_factor, project } => {
+        Request::MountView { view, show, props, width, height, form_factor, project, thread } => {
             cx.update(|cx| {
                 allowed(conn, &device, cx)?;
                 let size = (width, height);
-                let mount = views::Mount { show, props, size, form_factor, project };
+                let mount = views::Mount { show, props, size, form_factor, project, thread };
                 match views::mount(conn, view, mount, cx) {
                     Ok(()) => Ok(Response::Done),
                     // Not an error: the phone mounts it again once a

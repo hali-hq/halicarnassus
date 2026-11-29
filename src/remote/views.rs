@@ -51,8 +51,10 @@ struct RemoteView {
     width: f32,
     height: f32,
     form_factor: t::FormFactor,
-    /// The project the phone shows it for (`view-info.project`).
+    /// The project and thread the phone shows it for (`view-info.project`,
+    /// `view-info.thread`).
     project: Option<String>,
+    thread: Option<String>,
     /// The epoch, plugin generation and size of its last render.
     rendered: Option<(u64, u64, (f32, f32))>,
     /// The tree the phone has, as the plugin rendered it, and its revision.
@@ -81,6 +83,7 @@ impl RemoteView {
             height: self.height,
             form_factor: self.form_factor,
             project: self.project.clone(),
+            thread: self.thread.clone(),
         }
     }
 }
@@ -108,7 +111,9 @@ pub(super) fn set_catalog(catalog: proto::Catalog, cx: &mut App) {
     let views = cx.global_mut::<RemoteViews>();
     views.catalog = catalog;
     let gone: Vec<(u64, u64)> = (views.views.iter())
-        .filter(|(_, v)| !views.catalog.offers(&v.reference, v.project.as_deref()))
+        .filter(|(_, v)| {
+            !views.catalog.offers(&v.reference, v.project.as_deref(), v.thread.as_deref())
+        })
         .map(|(key, _)| *key)
         .collect();
     for key in gone {
@@ -126,21 +131,34 @@ pub(super) fn set_catalog(catalog: proto::Catalog, cx: &mut App) {
 /// The projects the phone was sent changed: views mounted for one that's
 /// gone end (`Event::ViewGone`).
 pub(super) fn projects_changed(cx: &mut App) {
-    if !cx.has_global::<RemoteViews>() {
-        return;
-    }
     let projects = &cx.global::<Remote>().sent_projects;
-    let gone: Vec<(u64, u64)> = (cx.global::<RemoteViews>().views.iter())
-        .filter(|(_, v)| v.project.as_ref().is_some_and(|p| !projects.iter().any(|s| s.path == *p)))
-        .map(|(key, _)| *key)
-        .collect();
-    for key in gone {
+    let gone =
+        |v: &RemoteView| v.project.as_ref().is_some_and(|p| !projects.iter().any(|s| s.path == *p));
+    let gone = views_where(gone, cx);
+    end(gone, "Its project was removed from the Mac.", cx);
+}
+
+/// The threads the phone was sent changed: views mounted for one that's
+/// gone end (`Event::ViewGone`).
+pub(super) fn threads_changed(cx: &mut App) {
+    let threads = &cx.global::<Remote>().sent_threads;
+    let gone = views_where(|v| v.thread.as_ref().is_some_and(|t| !threads.contains_key(t)), cx);
+    end(gone, "Its conversation was removed from the Mac.", cx);
+}
+
+fn views_where(pick: impl Fn(&RemoteView) -> bool, cx: &App) -> Vec<(u64, u64)> {
+    let Some(views) = cx.try_global::<RemoteViews>() else { return Vec::new() };
+    views.views.iter().filter(|(_, v)| pick(v)).map(|(key, _)| *key).collect()
+}
+
+/// Forget these views and tell their phones, for good (not `not_offered`).
+fn end(keys: Vec<(u64, u64)>, reason: &str, cx: &mut App) {
+    for key in keys {
         let Some(view) = cx.global_mut::<RemoteViews>().views.remove(&key) else { continue };
         interests::forget_view(view.view_id, cx);
-        let reason = "Its project was removed from the Mac.".to_owned();
         let gone = ServerMessage::Event(proto::Event::ViewGone {
             view: key.1,
-            reason,
+            reason: reason.to_owned(),
             not_offered: false,
         });
         if let (Some(conn), Ok(json)) = (cx.global::<Remote>().conns.get(&key.0), encode(&gone)) {
@@ -179,19 +197,33 @@ pub(super) struct Mount {
     pub props: String,
     pub size: (f32, f32),
     pub form_factor: proto::FormFactor,
-    /// The project it's shown for: one the Mac sent the phone.
+    /// The project and thread it's shown for: ones the Mac sent the phone.
     pub project: Option<String>,
+    pub thread: Option<String>,
 }
 
 /// `Request::MountView`: check `show` is something the catalog offers the
-/// phone (a fence's panel, or a panel with a phone layout, in its own
-/// project if it has one), render it and send its tree. What the catalog
-/// doesn't offer now is refused as [`Refused::NotOffered`].
-pub(super) fn mount(conn: u64, handle: u64, m: Mount, cx: &mut App) -> Result<(), Refused> {
+/// phone with this project and thread, by its scope ([`proto::Catalog::offers`]),
+/// render it and send its tree. A thread's view gets the thread's own
+/// project. A listed panel with a project or thread its scope doesn't take
+/// is a [`Refused::Error`]; one the catalog doesn't list now (its plugin may
+/// not have loaded) is [`Refused::NotOffered`].
+pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Result<(), Refused> {
     if let Some(project) = &m.project
         && !cx.global::<Remote>().sent_projects.iter().any(|p| p.path == *project)
     {
         return Err(Refused::Error(format!("There's no project at {project}.")));
+    }
+    if let Some(thread) = &m.thread {
+        let Some(summary) = cx.global::<Remote>().sent_threads.get(thread) else {
+            return Err(Refused::Error(format!("There's no conversation {thread}.")));
+        };
+        // The plugin is told the thread and its project, whatever the phone said.
+        if m.project.as_ref().is_some_and(|p| *p != summary.project) {
+            let theirs = &summary.project;
+            return Err(Refused::Error(format!("Conversation {thread} is in {theirs}.")));
+        }
+        m.project = Some(summary.project.clone());
     }
     let remote = cx.global::<RemoteViews>();
     let views = &remote.views;
@@ -208,15 +240,13 @@ pub(super) fn mount(conn: u64, handle: u64, m: Mount, cx: &mut App) -> Result<()
     if m.show.split_once(':').is_none_or(|(kind, _)| kind.is_empty()) {
         return Err(Refused::Error(format!("“{}” isn't a reference (kind:id).", m.show)));
     }
-    if !catalog.offers(&m.show, m.project.as_deref()) {
-        if let Some(offer) = catalog.panels.iter().find(|p| p.reference() == m.show)
-            && let Some(own) = &offer.project
-        {
-            let only = format!("“{}” is only for the project at {own}.", offer.title);
-            return Err(Refused::Error(only));
-        }
-        // Its plugin may not have loaded yet (after a restart).
-        return Err(Refused::NotOffered(format!("“{}” isn't offered to the phone.", m.show)));
+    if !catalog.offers(&m.show, m.project.as_deref(), m.thread.as_deref()) {
+        // Listed, so a scope or project it doesn't take: an error. Not
+        // listed: its plugin may not have loaded yet (after a restart).
+        return Err(match catalog.panels.iter().find(|p| p.reference() == m.show) {
+            Some(offer) => Refused::Error(refusal(offer, m.project.as_deref())),
+            None => Refused::NotOffered(format!("“{}” isn't offered to the phone.", m.show)),
+        });
     }
     let (plugin, surface) = match catalog.panels.iter().find(|p| p.reference() == m.show) {
         Some(offer) => (offer.plugin.clone(), offer.panel.clone()),
@@ -230,7 +260,7 @@ pub(super) fn mount(conn: u64, handle: u64, m: Mount, cx: &mut App) -> Result<()
             (claim.plugin.clone(), claim.panel.clone())
         }
     };
-    let Mount { show, props, size: (width, height), form_factor: form, project } = m;
+    let Mount { show, props, size: (width, height), form_factor: form, project, thread } = m;
     let view_id = {
         let registry = cx.default_global::<registry::PluginRegistry>();
         registry.next_view_id += 1;
@@ -247,6 +277,7 @@ pub(super) fn mount(conn: u64, handle: u64, m: Mount, cx: &mut App) -> Result<()
         height: size(height),
         form_factor: form_factor(form),
         project,
+        thread,
         rendered: None,
         nodes: None,
         sent: None,
@@ -646,6 +677,25 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
     }
 }
 
+/// Why a listed panel doesn't mount with what the phone sent.
+fn refusal(offer: &proto::PanelOffer, project: Option<&str>) -> String {
+    let title = &offer.title;
+    match (offer.scope, &offer.project) {
+        (proto::PanelScope::App, _) => {
+            format!("“{title}” is the whole app's: it takes no project or conversation.")
+        }
+        (_, Some(own)) if project.is_none_or(|p| !offer.serves(p)) => {
+            format!("“{title}” is only for the project at {own}.")
+        }
+        (proto::PanelScope::Project, _) if project.is_none() => {
+            format!("“{title}” is shown for a project.")
+        }
+        (proto::PanelScope::Project, _) => format!("“{title}” takes no conversation."),
+        (proto::PanelScope::Thread, _) => format!("“{title}” is shown for a conversation."),
+        (proto::PanelScope::Unknown, _) => format!("“{title}” isn't for the phone."),
+    }
+}
+
 /// What a Welcome and `Event::Catalog` say: the code block languages
 /// running plugins draw, and their panels with a phone layout.
 pub(super) fn catalog(cx: &App) -> proto::Catalog {
@@ -669,6 +719,12 @@ pub(super) fn catalog(cx: &App) -> proto::Catalog {
             panel: p.panel,
             title: p.title,
             project: p.project,
+            scope: match p.scope {
+                t::PanelScope::App => proto::PanelScope::App,
+                t::PanelScope::Project => proto::PanelScope::Project,
+                t::PanelScope::Thread => proto::PanelScope::Thread,
+            },
+            icon: p.icon,
         })
         .collect();
     proto::Catalog { fences, panels }

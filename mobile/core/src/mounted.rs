@@ -22,7 +22,35 @@ pub struct FenceClaim {
     pub show: String,
 }
 
-/// A plugin panel the app may show ([`crate::HalClient::panels_for`]).
+/// Where a panel goes on the phone, so what it's mounted with
+/// ([`crate::HalClient::mount_view`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PanelScope {
+    /// The drawer's Panels section ([`crate::HalClient::app_panels`]),
+    /// opened full screen: mount it with no project and no thread.
+    App,
+    /// Beside a conversation in a project
+    /// ([`crate::HalClient::panels_for`]): mount it with that project.
+    Project,
+    /// Beside a conversation, after the project's: mount it with the
+    /// thread and its project.
+    Thread,
+}
+
+impl PanelScope {
+    /// `None` for one the core doesn't know: it isn't listed.
+    fn of(scope: proto::PanelScope) -> Option<Self> {
+        match scope {
+            proto::PanelScope::App => Some(Self::App),
+            proto::PanelScope::Project => Some(Self::Project),
+            proto::PanelScope::Thread => Some(Self::Thread),
+            proto::PanelScope::Unknown => None,
+        }
+    }
+}
+
+/// A plugin panel the app may show ([`crate::HalClient::app_panels`],
+/// [`crate::HalClient::panels_for`]).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct PanelInfo {
     /// The reference to mount: `panel:<plugin>/<panel>`.
@@ -30,19 +58,27 @@ pub struct PanelInfo {
     pub title: String,
     /// The plugin's id.
     pub plugin: String,
-    /// The project it belongs to; none: every project's. Mount it with the
-    /// project it's shown for either way.
+    /// The project it belongs to; none: every project's. Mount a project or
+    /// thread panel with the project it's shown for either way.
     pub project: Option<String>,
+    /// Where it goes, and what to mount it with.
+    pub scope: PanelScope,
+    /// A built-in icon's name to list it with ([`crate::HalClient::icon`]);
+    /// none: the app's own fallback.
+    pub icon: Option<String>,
 }
 
-impl From<&proto::PanelOffer> for PanelInfo {
-    fn from(p: &proto::PanelOffer) -> Self {
-        PanelInfo {
+impl PanelInfo {
+    /// `None` for a scope the core doesn't know.
+    fn of(p: &proto::PanelOffer) -> Option<Self> {
+        Some(PanelInfo {
             show: p.reference(),
             title: p.title.clone(),
             plugin: p.plugin.clone(),
             project: p.project.clone(),
-        }
+            scope: PanelScope::of(p.scope)?,
+            icon: p.icon.clone(),
+        })
     }
 }
 
@@ -51,8 +87,9 @@ impl From<&proto::PanelOffer> for PanelInfo {
 pub struct PhoneCatalog {
     /// Code block languages a plugin draws.
     pub fences: Vec<FenceClaim>,
-    /// Panels with a phone layout, every project's: pick a project's with
-    /// [`crate::HalClient::panels_for`].
+    /// Panels with a phone layout, every scope's and project's: pick the
+    /// drawer's with [`crate::HalClient::app_panels`] and a conversation's
+    /// with [`crate::HalClient::panels_for`].
     pub panels: Vec<PanelInfo>,
 }
 
@@ -62,8 +99,9 @@ struct View {
     props: String,
     width: f32,
     height: f32,
-    /// The project it's shown for: sent again with each remount.
+    /// The project and thread it's shown for: sent again with each remount.
     project: Option<String>,
+    thread: Option<String>,
     /// The Mac didn't offer it (refused as not offered, or its catalog
     /// dropped it): mounted again when a catalog offers it.
     waiting: bool,
@@ -119,11 +157,12 @@ impl Mounted {
         width: f32,
         height: f32,
         project: Option<String>,
+        thread: Option<String>,
     ) -> (u64, Request) {
         self.next += 1;
         let view = self.next;
         let (width, height) = (finite(width), finite(height));
-        let v = View { show, props, width, height, project, waiting: false, tree: None };
+        let v = View { show, props, width, height, project, thread, waiting: false, tree: None };
         let request = mount_request(view, &v);
         self.views.insert(view, v);
         (view, request)
@@ -201,10 +240,16 @@ impl Mounted {
         self.catalog.clone()
     }
 
-    /// The panels shown in `project`: those for every project and its own,
-    /// in the catalog's order.
+    /// The app-wide panels, in the catalog's order.
+    pub(crate) fn app_panels(&self) -> Vec<PanelInfo> {
+        self.catalog.app_panels().filter_map(PanelInfo::of).collect()
+    }
+
+    /// The panels beside a conversation in `project`: the project's (for
+    /// every project and its own), then the thread panels, each in the
+    /// catalog's order ([`proto::Catalog::conversation_panels`]).
     pub(crate) fn panels_for(&self, project: &str) -> Vec<PanelInfo> {
-        self.catalog.panels.iter().filter(|p| p.serves(project)).map(PanelInfo::from).collect()
+        self.catalog.conversation_panels(project).filter_map(PanelInfo::of).collect()
     }
 
     // -----------------------------------------------------------------------
@@ -391,7 +436,7 @@ impl Mounted {
                 fences: (self.catalog.fences.iter())
                     .map(|c| FenceClaim { language: c.language.clone(), show: c.reference() })
                     .collect(),
-                panels: self.catalog.panels.iter().map(PanelInfo::from).collect(),
+                panels: self.catalog.panels.iter().filter_map(PanelInfo::of).collect(),
             }),
         }
     }
@@ -399,7 +444,7 @@ impl Mounted {
 
 /// Whether the catalog offers what `v` shows, by the Mac's own rule.
 fn offered(catalog: &proto::Catalog, v: &View) -> bool {
-    catalog.offers(&v.show, v.project.as_deref())
+    catalog.offers(&v.show, v.project.as_deref(), v.thread.as_deref())
 }
 
 /// A size from the app's layout, as the Mac can read it: JSON has no NaN.
@@ -416,6 +461,7 @@ fn mount_request(view: u64, v: &View) -> Request {
         height: v.height,
         form_factor: proto::FormFactor::Phone,
         project: v.project.clone(),
+        thread: v.thread.clone(),
     }
 }
 

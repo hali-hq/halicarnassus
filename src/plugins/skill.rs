@@ -445,11 +445,17 @@ Read these before writing code:
   (`app:expand-vector:<scene name>`) opens this view's vector scene in the phone's full-screen
   viewer.
 - Panels on the phone: `.on_phone("<panel>")` after `.panel(..)` in the manifest says the panel
-  has a phone layout (`surface-info.form-factors` lists `phone`; empty means desktop only). The
-  app then lists it in a conversation's panels: for every project, or only in its own project
-  for a project plugin that isn't `app_wide`. Windows and panels without it never reach the
-  phone. There `view.project` is the project folder it's shown for: show that project's
-  things, ahead of the workspace (Tasks uses it as its repo). It's `None` in the Mac's window.
+  has a phone layout for a project (`surface-info.form-factors` lists `phone`; empty means
+  desktop only). `.on_phone_in("<panel>", PanelScope::App | Project | Thread)` picks where the
+  app lists it (`surface-info.phone-scope`): `App` in the drawer, opened full screen, with
+  `view.project` and `view.thread` `None` (token usage, schedules); `Project` beside a
+  conversation in a project, for every project or only in its own for a project plugin that
+  isn't `app_wide` (Tasks); `Thread` beside a conversation after the project's, with
+  `view.thread` the conversation's id and `view.project` its project (its changes, its agents).
+  Show what they name, ahead of the workspace (Tasks uses `view.project` as its repo); both are
+  `None` in the Mac's window. `.panel_icon("<panel>", "<icon>")` names the built-in icon it's
+  listed with (`surface-info.icon`). Windows and panels without a phone layout never reach the
+  phone.
 - Terminals: with `"process"` in the manifest's `capabilities`, spawn a process with
   `host::process_spawn(id, &SpawnOptions {{ pty: Some((24, 80)), .. }})` (an empty `command` is
   the user's login shell) and show it with `terminal(id)`. The host does the emulation, keys,

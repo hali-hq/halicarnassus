@@ -92,6 +92,7 @@ impl DrawnView {
             height: self.size.1,
             form_factor: t::FormFactor::Desktop,
             project: None,
+            thread: None,
         }
     }
 }

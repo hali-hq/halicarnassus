@@ -130,8 +130,9 @@
 //! Mac takes only actions it sent. Effects meant for the screen they came
 //! from come back as events ([`Event::CopyText`]). [`Event::Catalog`] says
 //! which fenced code block languages a plugin draws, and which panels have a
-//! phone layout (each for every project, or for its own); a panel mounts
-//! with the project it's shown for. Views live as long as
+//! phone layout and where it goes ([`PanelScope`]: the app, a project or a
+//! thread); a panel mounts with the project or thread it's shown for. Views
+//! live as long as
 //! the connection: after a reconnect the app mounts them again.
 //!
 //! # Compatibility
@@ -146,7 +147,7 @@ use serde::{Deserialize, Serialize};
 pub mod secure;
 pub mod view;
 
-pub use view::{Catalog, FenceClaim, FormFactor, PanelOffer, VectorScene, ViewNode};
+pub use view::{Catalog, FenceClaim, FormFactor, PanelOffer, PanelScope, VectorScene, ViewNode};
 
 /// The protocol version both sides must speak. See "Compatibility" above.
 pub const PROTOCOL: u32 = 2;
@@ -297,9 +298,10 @@ pub enum Request {
     /// `height` 0: it fits its content. Answered with [`Response::Done`];
     /// the tree comes as [`Event::View`]. What [`Catalog::offers`] doesn't
     /// offer now is answered `Done`, with [`Event::ViewGone`] and
-    /// `not_offered` (sent just before the `Done`). An error for a project the Mac
-    /// didn't send or that the panel isn't for, a panel that opens as a
-    /// window, a handle in use, or too many views ([`MAX_VIEWS`]).
+    /// `not_offered` (sent just before the `Done`). An error for a project or
+    /// thread the Mac didn't send, one the panel's scope doesn't take, a
+    /// panel that opens as a window, a handle in use, or too many views
+    /// ([`MAX_VIEWS`]).
     MountView {
         view: u64,
         show: String,
@@ -315,6 +317,11 @@ pub enum Request {
         /// [`Catalog::panels`] with a project mounts only with that one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
+        /// The thread ([`ThreadSummary::id`], one the Mac sent) a
+        /// [`PanelScope::Thread`] panel is shown for: the plugin sees it as
+        /// `view-info.thread`. Absent from an older phone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<String>,
     },
     /// A mounted view's box changed. Answered with [`Response::Done`].
     ResizeView {

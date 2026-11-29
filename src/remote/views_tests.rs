@@ -57,6 +57,7 @@ fn view(plugin: &str) -> RemoteView {
         height: 0.,
         form_factor: t::FormFactor::Phone,
         project: None,
+        thread: None,
         rendered: None,
         nodes: None,
         sent: None,
@@ -341,17 +342,24 @@ fn mounting(show: &str, project: Option<&str>) -> Mount {
         size: (360., 0.),
         form_factor: proto::FormFactor::Phone,
         project: project.map(Into::into),
+        thread: None,
     }
 }
 
-/// The catalog offers Tasks everywhere and Checks in `/site`, and the phone
-/// was sent the projects `/site` and `/other`.
+/// The catalog offers Tasks everywhere and Checks in `/site`, Usage for
+/// the app and Changes for a thread, and the phone was sent the projects
+/// `/site` and `/other` and the thread `t-1`.
 fn offer_panels(cx: &mut App) {
-    let offer = |plugin: &str, panel: &str, project: Option<&str>| proto::PanelOffer {
+    let scoped = |plugin: &str, panel: &str, project: Option<&str>, scope| proto::PanelOffer {
         plugin: plugin.into(),
         panel: panel.into(),
         title: panel.into(),
         project: project.map(Into::into),
+        scope,
+        icon: None,
+    };
+    let offer = |plugin: &str, panel: &str, project: Option<&str>| {
+        scoped(plugin, panel, project, proto::PanelScope::Project)
     };
     set_catalog(
         proto::Catalog {
@@ -363,6 +371,8 @@ fn offer_panels(cx: &mut App) {
             panels: vec![
                 offer("me.tasks", "tasks", None),
                 offer("site.checks", "checks", Some("/site")),
+                scoped("hal.usage", "usage", None, proto::PanelScope::App),
+                scoped("hal.changes", "changes", None, proto::PanelScope::Thread),
             ],
         },
         cx,
@@ -373,7 +383,17 @@ fn offer_panels(cx: &mut App) {
         icon: None,
         threads: Vec::new(),
     };
-    cx.global_mut::<Remote>().sent_projects = vec![project("/site"), project("/other")];
+    let remote = cx.global_mut::<Remote>();
+    remote.sent_projects = vec![project("/site"), project("/other")];
+    remote.sent_threads.insert("t-1".into(), thread("t-1"));
+}
+
+fn thread(id: &str) -> proto::ThreadSummary {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "project": "/site", "cwd": "/site", "status": "idle",
+        "needs_input": false, "unseen": false, "updated_at": 1
+    }))
+    .expect("a summary")
 }
 
 #[test]
@@ -405,14 +425,82 @@ fn catalog_panels_mount_in_their_projects_only() {
         let err = hard(mount("panel:site.checks/checks", Some("/other"), 1, cx));
         assert!(err.contains("only for the project at /site"), "{err}");
         hard(mount("panel:site.checks/checks", None, 1, cx));
+        // A project panel needs a project.
+        let err = hard(mount("panel:me.tasks/tasks", None, 1, cx));
+        assert!(err.contains("shown for a project"), "{err}");
         // Offered: mounted (and gone at once, since no plugin runs here).
         mount("panel:site.checks/checks", Some("/site"), 1, cx).unwrap();
         mount("panel:me.tasks/tasks", Some("/other"), 2, cx).unwrap();
-        mount("panel:me.tasks/tasks", None, 3, cx).unwrap();
     });
     let gone: Vec<_> = sent(&rx).into_iter().filter(|m| m["event"] == "view_gone").collect();
-    assert_eq!(gone.len(), 3, "{gone:?}");
+    assert_eq!(gone.len(), 2, "{gone:?}");
     assert!(gone[0]["reason"].as_str().unwrap().contains("site.checks"), "{gone:?}");
+}
+
+#[test]
+fn app_and_thread_panels_mount_by_their_scope() {
+    let (app, rx) = app();
+    app.update(|cx| {
+        offer_panels(cx);
+        let mount = |show: &str, project: Option<&str>, thread: Option<&str>, cx: &mut App| {
+            let m = Mount { thread: thread.map(Into::into), ..mounting(show, project) };
+            super::mount(1, 1, m, cx)
+        };
+        let hard = |r: Result<(), Refused>| match r {
+            Err(Refused::Error(e)) => e,
+            other => panic!("{other:?}"),
+        };
+        // An app panel: with no project and no thread only.
+        let err = hard(mount("panel:hal.usage/usage", Some("/site"), None, cx));
+        assert!(err.contains("whole app's"), "{err}");
+        hard(mount("panel:hal.usage/usage", None, Some("t-1"), cx));
+        mount("panel:hal.usage/usage", None, None, cx).unwrap();
+        // A thread panel: only with a thread the Mac sent.
+        let err = hard(mount("panel:hal.changes/changes", Some("/site"), Some("t-9"), cx));
+        assert!(err.contains("no conversation t-9"), "{err}");
+        let err = hard(mount("panel:hal.changes/changes", Some("/site"), None, cx));
+        assert!(err.contains("shown for a conversation"), "{err}");
+        let err = hard(mount("panel:hal.changes/changes", Some("/other"), Some("t-1"), cx));
+        assert!(err.contains("is in /site"), "not the thread's project: {err}");
+        mount("panel:hal.changes/changes", Some("/site"), Some("t-1"), cx).unwrap();
+        // Without a project, the thread's own is used.
+        let m = Mount { thread: Some("t-1".into()), ..mounting("panel:hal.changes/changes", None) };
+        super::mount(1, 2, m, cx).unwrap();
+        // A project panel takes no thread.
+        let err = hard(mount("panel:me.tasks/tasks", Some("/site"), Some("t-1"), cx));
+        assert!(err.contains("takes no conversation"), "{err}");
+    });
+    let gone: Vec<_> = sent(&rx).into_iter().filter(|m| m["event"] == "view_gone").collect();
+    assert_eq!(gone.len(), 3, "each mounted, then gone with no plugin running: {gone:?}");
+    assert!(gone.iter().all(|g| g.get("not_offered").is_none()), "{gone:?}");
+}
+
+#[test]
+fn the_phones_thread_is_the_views_thread() {
+    let mut v = view("hal.changes");
+    assert_eq!(v.info().thread, None);
+    v.thread = Some("t-1".into());
+    assert_eq!(v.info().thread.as_deref(), Some("t-1"));
+}
+
+#[test]
+fn views_of_a_removed_thread_go() {
+    let (app, rx) = app();
+    app.update(|cx| {
+        offer_panels(cx);
+        let v = |thread: Option<&str>| RemoteView { thread: thread.map(Into::into), ..view("p") };
+        let views = &mut cx.global_mut::<RemoteViews>().views;
+        views.insert((1, 1), v(Some("t-1")));
+        views.insert((1, 2), v(None));
+        cx.global_mut::<Remote>().sent_threads.clear();
+        threads_changed(cx);
+        let left: Vec<_> = cx.global::<RemoteViews>().views.keys().copied().collect();
+        assert_eq!(left, [(1, 2)]);
+    });
+    let sent = sent(&rx);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["view"], 1);
+    assert!(sent[0].get("not_offered").is_none(), "for good: {sent:?}");
 }
 
 #[test]

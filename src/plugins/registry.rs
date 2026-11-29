@@ -295,6 +295,11 @@ pub struct PhonePanel {
     pub title: String,
     /// A scoped project plugin's repo: shown in that project only.
     pub project: Option<String>,
+    /// Where the phone lists it (`surface-info.phone-scope`). A scoped
+    /// project plugin's `app` panel is its project's: it only runs there.
+    pub scope: t::PanelScope,
+    /// A built-in icon's name to list it with.
+    pub icon: Option<String>,
 }
 
 /// [`PluginRegistry::phone_panels`] of these plugins.
@@ -314,6 +319,11 @@ fn phone_panels_of<'a>(entries: impl Iterator<Item = &'a PluginEntry>) -> Vec<Ph
                     panel: p.name.clone(),
                     title: p.title.clone(),
                     project: project.clone(),
+                    scope: match p.phone_scope {
+                        t::PanelScope::App if project.is_some() => t::PanelScope::Project,
+                        scope => scope,
+                    },
+                    icon: p.icon.clone(),
                 })
         })
         .collect();
@@ -1437,6 +1447,7 @@ fn to_layout(event: t::UiEvent, cx: &mut App) -> bool {
         height: 0.,
         form_factor: t::FormFactor::Desktop,
         project: None,
+        thread: None,
     };
     dispatch(&plugin, Some(&info), event, cx);
     true
@@ -3097,6 +3108,8 @@ pub(crate) mod tests {
             description: String::new(),
             window,
             form_factors: if phone { vec![t::FormFactor::Phone] } else { Vec::new() },
+            phone_scope: t::PanelScope::Project,
+            icon: None,
         };
         let with = |mut e: PluginEntry, panels| {
             e.manifest.as_mut().expect("a manifest").panels = panels;
@@ -3136,6 +3149,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn phone_panels_carry_their_scope_and_icon() {
+        let panel = |name: &str, scope, icon: Option<&str>| t::SurfaceInfo {
+            name: name.into(),
+            title: name.into(),
+            description: String::new(),
+            window: None,
+            form_factors: vec![t::FormFactor::Phone],
+            phone_scope: scope,
+            icon: icon.map(Into::into),
+        };
+        let with = |mut e: PluginEntry, panels| {
+            e.manifest.as_mut().expect("a manifest").panels = panels;
+            e
+        };
+        let builtin = with(
+            entry("usage", Origin::Builtin, "hal.usage"),
+            vec![
+                panel("a-usage", t::PanelScope::App, Some("cpu")),
+                panel("b-changes", t::PanelScope::Thread, None),
+            ],
+        );
+        let scoped = with(
+            entry("checks", Origin::Project, "site.checks"),
+            vec![panel("c-site", t::PanelScope::App, None)],
+        );
+        let panels = phone_panels_of([&builtin, &scoped].into_iter());
+        let got: Vec<(&str, t::PanelScope, Option<&str>)> =
+            panels.iter().map(|p| (p.panel.as_str(), p.scope, p.icon.as_deref())).collect();
+        assert_eq!(
+            got,
+            [
+                ("a-usage", t::PanelScope::App, Some("cpu")),
+                ("b-changes", t::PanelScope::Thread, None),
+                ("c-site", t::PanelScope::Project, None),
+            ],
+            "a scoped project plugin's app panel is its project's"
+        );
+    }
+
+    #[test]
     fn a_surface_is_found_by_its_qualified_id() {
         let surface = |name: &str, window| t::SurfaceInfo {
             name: name.into(),
@@ -3143,6 +3196,8 @@ pub(crate) mod tests {
             description: String::new(),
             window,
             form_factors: Vec::new(),
+            phone_scope: t::PanelScope::Project,
+            icon: None,
         };
         let mut m = project_entry(false).manifest.expect("a manifest");
         m.id = "hal.a".into();
@@ -3456,6 +3511,8 @@ pub(crate) mod tests {
             description: String::new(),
             window: None,
             form_factors: Vec::new(),
+            phone_scope: t::PanelScope::Project,
+            icon: None,
         };
         let mut builtin = entry("github-pr", Origin::Builtin, "hal.github-pr");
         builtin.manifest.as_mut().unwrap().panels = vec![panel("pr", "PR")];

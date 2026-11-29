@@ -659,6 +659,10 @@ interface types {
         /// things. None for every view in the Mac's window, which goes by
         /// the workspace as before.
         project: option<string>,
+        /// The thread the view is shown for, when the mobile app mounted a
+        /// `thread`-scoped panel beside a conversation: show that thread's
+        /// things. None for every view in the Mac's window.
+        thread: option<string>,
     }
 
     /// Where `open` should put something. The layout decides what that means.
@@ -999,10 +1003,32 @@ interface types {
         window: option<window-size>,
         /// Screens besides the Mac's window this panel has a layout for
         /// (draw it when `view-info.form-factor` says so). Empty: desktop
-        /// only. With `phone`, the mobile app lists the panel (for every
-        /// project, or a scoped project plugin's for its own) and may mount
-        /// it. Only for panels; windows and layouts are never offered.
+        /// only. With `phone`, the mobile app lists the panel where its
+        /// `phone-scope` says and may mount it. Only for panels; windows and
+        /// layouts are never offered.
         form-factors: list<form-factor>,
+        /// Where the mobile app lists the panel, read when `form-factors`
+        /// has `phone`: see `panel-scope`.
+        phone-scope: panel-scope,
+        /// A built-in icon's name (as `node-kind::icon` takes) to list the
+        /// panel with, e.g. in the phone's drawer. None: the app's own.
+        icon: option<string>,
+    }
+
+    /// Where the mobile app shows a panel (`surface-info.phone-scope`), and
+    /// so what its view is told.
+    enum panel-scope {
+        /// The whole app (token usage, schedules): listed in the drawer and
+        /// opened full screen. `view-info.project` and `thread` are none.
+        app,
+        /// A project's things (tasks, files): listed beside a conversation
+        /// in that project (for every project, or a scoped project plugin's
+        /// for its own). `view-info.project` is the project.
+        project,
+        /// One conversation's (its changes, its agents): listed beside it,
+        /// after the project's. `view-info.thread` is the thread, and
+        /// `project` its project.
+        thread,
     }
 
     /// A kind of reference a plugin can show, and the panel that shows it.

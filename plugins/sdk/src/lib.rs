@@ -331,21 +331,44 @@ impl ManifestBuilder {
             description: String::new(),
             window: None,
             form_factors: Vec::new(),
+            phone_scope: PanelScope::Project,
+            icon: None,
         });
         self
     }
     /// Your panel `panel` (declared with [`Self::panel`] before this) has a
-    /// phone layout: the mobile app lists it and may mount it, with
-    /// `view.form_factor` [`FormFactor::Phone`] (draw one column, touch
-    /// targets at least 44 px, nothing that needs hover or keys) and
-    /// `view.project` the project it's shown for. A scoped project plugin's
-    /// panel is listed in its own project only. Panels without it stay on
-    /// the Mac. Ignored for windows and for panels not declared yet.
-    pub fn on_phone(mut self, panel: &str) -> Self {
-        if let Some(p) = self.0.panels.iter_mut().find(|p| p.name == panel && p.window.is_none())
-            && !p.form_factors.contains(&FormFactor::Phone)
-        {
-            p.form_factors.push(FormFactor::Phone);
+    /// phone layout for a project: [`Self::on_phone_in`] with
+    /// [`PanelScope::Project`], as Tasks has.
+    pub fn on_phone(self, panel: &str) -> Self {
+        self.on_phone_in(panel, PanelScope::Project)
+    }
+    /// Your panel `panel` (declared with [`Self::panel`] before this) has a
+    /// phone layout, for `scope`: the mobile app lists it there and may mount
+    /// it, with `view.form_factor` [`FormFactor::Phone`] (draw one column,
+    /// touch targets at least 44 px, nothing that needs hover or keys).
+    /// [`PanelScope::App`]: in the drawer, opened full screen, with
+    /// `view.project` and `view.thread` none. [`PanelScope::Project`]: beside
+    /// a conversation, with `view.project` the project it's shown for (a
+    /// scoped project plugin's panel only in its own project).
+    /// [`PanelScope::Thread`]: beside a conversation, after the project's,
+    /// with `view.thread` the thread and `view.project` its project. Panels
+    /// without it stay on the Mac. Ignored for windows and for panels not
+    /// declared yet; called again, the last scope wins.
+    pub fn on_phone_in(mut self, panel: &str, scope: PanelScope) -> Self {
+        if let Some(p) = self.0.panels.iter_mut().find(|p| p.name == panel && p.window.is_none()) {
+            if !p.form_factors.contains(&FormFactor::Phone) {
+                p.form_factors.push(FormFactor::Phone);
+            }
+            p.phone_scope = scope;
+        }
+        self
+    }
+    /// The built-in icon (a name as [`NodeKind::Icon`] takes) to list your
+    /// panel `panel` with, declared before this: the phone's drawer shows it
+    /// beside the title. Without it, the app picks its own.
+    pub fn panel_icon(mut self, panel: &str, icon: &str) -> Self {
+        if let Some(p) = self.0.panels.iter_mut().find(|p| p.name == panel) {
+            p.icon = Some(icon.into());
         }
         self
     }
@@ -361,6 +384,8 @@ impl ManifestBuilder {
             description: String::new(),
             window: Some(size),
             form_factors: Vec::new(),
+            phone_scope: PanelScope::Project,
+            icon: None,
         });
         self
     }
@@ -410,6 +435,8 @@ impl ManifestBuilder {
             description: description.into(),
             window: None,
             form_factors: Vec::new(),
+            phone_scope: PanelScope::Project,
+            icon: None,
         });
         self
     }
@@ -821,6 +848,29 @@ mod tests {
         assert_eq!(factors("list"), [FormFactor::Phone]);
         assert!(factors("other").is_empty(), "desktop only");
         assert!(factors("pick").is_empty(), "windows aren't offered");
+    }
+
+    #[test]
+    fn on_phone_in_sets_the_scope_and_panel_icon_the_icon() {
+        let m = manifest("me.t", "T")
+            .panel("tasks", "Tasks")
+            .panel("usage", "Usage")
+            .panel("changes", "Changes")
+            .on_phone("tasks")
+            .on_phone_in("usage", PanelScope::App)
+            .on_phone_in("changes", PanelScope::Project)
+            .on_phone_in("changes", PanelScope::Thread)
+            .panel_icon("usage", "cpu")
+            .panel_icon("missing", "x")
+            .build();
+        let panel = |name: &str| m.panels.iter().find(|p| p.name == name).unwrap();
+        assert_eq!(panel("tasks").phone_scope, PanelScope::Project, "on_phone is a project's");
+        assert_eq!(panel("usage").phone_scope, PanelScope::App);
+        assert_eq!(panel("usage").form_factors, [FormFactor::Phone]);
+        assert_eq!(panel("changes").phone_scope, PanelScope::Thread, "the last wins");
+        assert_eq!(panel("changes").form_factors, [FormFactor::Phone], "once");
+        assert_eq!(panel("usage").icon.as_deref(), Some("cpu"));
+        assert_eq!(panel("tasks").icon, None);
     }
 
     #[test]

@@ -44,16 +44,64 @@ pub struct Catalog {
 
 impl Catalog {
     /// Whether it offers the phone `show` (the reference it mounts) for
-    /// `project`: one of its panels, in a project the panel
-    /// [serves](PanelOffer::serves), or a code block's panel, which takes no
-    /// project and is named as its claim does ([`FenceClaim::reference`]).
-    /// The Mac checks mounts with this, and the phone which views to mount
-    /// again.
-    pub fn offers(&self, show: &str, project: Option<&str>) -> bool {
+    /// `project` and `thread`, by the panel's [scope](PanelOffer::scope):
+    /// an app panel with neither, a project panel in a project it
+    /// [serves](PanelOffer::serves) and no thread, a thread panel with a
+    /// thread (and a project it serves, when given or when it's a scoped
+    /// project plugin's). A code block's panel takes neither and is named as
+    /// its claim does ([`FenceClaim::reference`]). The Mac checks mounts with
+    /// this, and the phone which views to mount again.
+    pub fn offers(&self, show: &str, project: Option<&str>, thread: Option<&str>) -> bool {
         match self.panels.iter().find(|p| p.reference() == show) {
-            Some(panel) => panel.project.is_none() || project.is_some_and(|q| panel.serves(q)),
-            None => project.is_none() && self.fences.iter().any(|f| f.reference() == show),
+            Some(panel) => panel.mounts_with(project, thread),
+            None => {
+                project.is_none()
+                    && thread.is_none()
+                    && self.fences.iter().any(|f| f.reference() == show)
+            }
         }
+    }
+
+    /// The app-wide panels (the phone's drawer), in catalog order.
+    pub fn app_panels(&self) -> impl Iterator<Item = &PanelOffer> {
+        self.panels.iter().filter(|p| p.scope == PanelScope::App)
+    }
+
+    /// The panels beside a conversation in `project`: the project panels it
+    /// serves, then the thread panels it serves, each in catalog order.
+    pub fn conversation_panels<'a>(
+        &'a self,
+        project: &'a str,
+    ) -> impl Iterator<Item = &'a PanelOffer> + 'a {
+        let of = move |scope: PanelScope| {
+            self.panels.iter().filter(move |p| p.scope == scope && p.serves(project))
+        };
+        of(PanelScope::Project).chain(of(PanelScope::Thread))
+    }
+}
+
+/// Where the phone shows a panel ([`PanelOffer::scope`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelScope {
+    /// The whole app (token usage, schedules): mounted with no project and
+    /// no thread; the phone lists it in its drawer.
+    App,
+    /// A project's things (tasks, files): mounted with the project; listed
+    /// beside a conversation in it.
+    #[default]
+    Project,
+    /// One conversation's (its changes, its agents): mounted with the
+    /// thread; listed beside it, after the project's.
+    Thread,
+    /// One this peer doesn't know yet: never offered.
+    #[serde(other)]
+    Unknown,
+}
+
+impl PanelScope {
+    fn is_project(&self) -> bool {
+        *self == PanelScope::Project
     }
 }
 
@@ -71,6 +119,14 @@ pub struct PanelOffer {
     /// with a project it [serves](Self::serves).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Where the phone shows it, so what it mounts with. Absent:
+    /// [`PanelScope::Project`] (all an older Mac offered).
+    #[serde(default, skip_serializing_if = "PanelScope::is_project")]
+    pub scope: PanelScope,
+    /// A built-in icon's name for it ([`crate::Request::Icon`]), as the
+    /// plugin set it. None: the app's own fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 impl PanelOffer {
@@ -84,6 +140,19 @@ impl PanelOffer {
     /// plugin in threads under its repo).
     pub fn serves(&self, project: &str) -> bool {
         self.project.as_deref().is_none_or(|own| std::path::Path::new(project).starts_with(own))
+    }
+
+    /// Whether it mounts with this project and thread, by its scope (see
+    /// [`Catalog::offers`]).
+    pub fn mounts_with(&self, project: Option<&str>, thread: Option<&str>) -> bool {
+        match self.scope {
+            PanelScope::App => project.is_none() && thread.is_none(),
+            PanelScope::Project => thread.is_none() && project.is_some_and(|q| self.serves(q)),
+            PanelScope::Thread => {
+                thread.is_some() && project.map_or(self.project.is_none(), |q| self.serves(q))
+            }
+            PanelScope::Unknown => false,
+        }
     }
 }
 

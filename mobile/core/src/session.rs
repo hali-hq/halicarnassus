@@ -1122,15 +1122,22 @@ impl Session {
         width: f32,
         height: f32,
         project: Option<String>,
+        thread: Option<String>,
     ) -> u64 {
-        let (view, request) = self.mounted.mount(show, props, width, height, project);
+        let (view, request) = self.mounted.mount(show, props, width, height, project, thread);
         if self.ready() {
             self.send(request, Pending::Mount { view });
         }
         view
     }
 
-    /// The panels shown in `project` (see [`Mounted::panels_for`]).
+    /// The drawer's panels (see [`Mounted::app_panels`]).
+    pub(crate) fn app_panels(&self) -> Vec<PanelInfo> {
+        self.mounted.app_panels()
+    }
+
+    /// The panels beside a conversation in `project` (see
+    /// [`Mounted::panels_for`]).
     pub(crate) fn panels_for(&self, project: &str) -> Vec<PanelInfo> {
         self.mounted.panels_for(project)
     }

@@ -556,6 +556,7 @@ fn view_requests_round_trip() {
             height: 0.0,
             form_factor: FormFactor::Phone,
             project: None,
+            thread: None,
         },
     };
     assert_eq!(
@@ -573,9 +574,11 @@ fn view_requests_round_trip() {
             height: 0.0,
             form_factor: FormFactor::Phone,
             project: Some("/Users/me/site".into()),
+            thread: Some("t-1".into()),
         },
     };
     assert_eq!(round_trip(&panel)["project"], json!("/Users/me/site"));
+    assert_eq!(round_trip(&panel)["thread"], json!("t-1"));
     let action = ClientMessage {
         id: 2,
         request: Request::ViewAction { view: 3, rev: 4, action: "copy".into() },
@@ -698,12 +701,16 @@ fn view_events_round_trip() {
                 panel: "tasks".into(),
                 title: "Tasks".into(),
                 project: None,
+                scope: PanelScope::Project,
+                icon: None,
             },
             PanelOffer {
                 plugin: "site.checks".into(),
                 panel: "checks".into(),
                 title: "Checks".into(),
                 project: Some("/site".into()),
+                scope: PanelScope::Project,
+                icon: None,
             },
         ],
     };
@@ -717,14 +724,22 @@ fn view_events_round_trip() {
         plugin: "hal.diagrams".into(),
         panel: "fence".into(),
     }];
-    assert!(both.offers("panel:halicarnassus.tasks/tasks", None));
-    assert!(both.offers("panel:halicarnassus.tasks/tasks", Some("/x")));
-    assert!(both.offers("panel:site.checks/checks", Some("/site/docs")));
-    assert!(!both.offers("panel:site.checks/checks", Some("/other")));
-    assert!(!both.offers("panel:site.checks/checks", None));
-    assert!(both.offers("panel:hal.diagrams/fence", None));
-    assert!(!both.offers("panel:hal.diagrams/fence", Some("/site")), "a code block takes none");
-    assert!(!both.offers("mermaid:x", None), "only the claim's own reference");
+    assert!(
+        !both.offers("panel:halicarnassus.tasks/tasks", None, None),
+        "a project panel takes one"
+    );
+    assert!(both.offers("panel:halicarnassus.tasks/tasks", Some("/x"), None));
+    assert!(both.offers("panel:site.checks/checks", Some("/site/docs"), None));
+    assert!(!both.offers("panel:site.checks/checks", Some("/other"), None));
+    assert!(!both.offers("panel:site.checks/checks", None, None));
+    assert!(both.offers("panel:hal.diagrams/fence", None, None));
+    assert!(
+        !both.offers("panel:hal.diagrams/fence", Some("/site"), None),
+        "a code block takes none"
+    );
+    assert!(!both.offers("mermaid:x", None, None), "only the claim's own reference");
+    assert!(!both.offers("panel:halicarnassus.tasks/tasks", Some("/x"), Some("t")), "no thread");
+    assert!(!both.offers("panel:hal.diagrams/fence", None, Some("t")), "a code block takes none");
     assert!(!panels.panels[1].serves("/site2"), "by whole folder names");
     assert_eq!(
         round_trip(&ServerMessage::Event(Event::Catalog(panels))),
@@ -740,6 +755,69 @@ fn view_events_round_trip() {
         id: 1,
         result: ReplyResult::Ok(Response::Icon { scene: None }),
     });
+}
+
+#[test]
+fn panels_mount_and_list_by_scope() {
+    let offer = |plugin: &str, project: Option<&str>, scope| PanelOffer {
+        plugin: plugin.into(),
+        panel: "p".into(),
+        title: plugin.into(),
+        project: project.map(Into::into),
+        scope,
+        icon: None,
+    };
+    let catalog = Catalog {
+        fences: Vec::new(),
+        panels: vec![
+            offer("usage", None, PanelScope::App),
+            offer("changes", None, PanelScope::Thread),
+            offer("tasks", None, PanelScope::Project),
+            offer("site.agents", Some("/site"), PanelScope::Thread),
+            offer("site.checks", Some("/site"), PanelScope::Project),
+            offer("future", None, PanelScope::Unknown),
+        ],
+    };
+    // App: neither a project nor a thread.
+    assert!(catalog.offers("panel:usage/p", None, None));
+    assert!(!catalog.offers("panel:usage/p", Some("/x"), None));
+    assert!(!catalog.offers("panel:usage/p", None, Some("t")));
+    // Thread: a thread, and a project it serves when given or scoped.
+    assert!(catalog.offers("panel:changes/p", Some("/x"), Some("t")));
+    assert!(catalog.offers("panel:changes/p", None, Some("t")));
+    assert!(!catalog.offers("panel:changes/p", Some("/x"), None));
+    assert!(catalog.offers("panel:site.agents/p", Some("/site/docs"), Some("t")));
+    assert!(!catalog.offers("panel:site.agents/p", Some("/other"), Some("t")));
+    assert!(
+        !catalog.offers("panel:site.agents/p", None, Some("t")),
+        "a scoped one needs its project"
+    );
+    // One this phone doesn't know goes nowhere.
+    assert!(!catalog.offers("panel:future/p", None, None));
+    assert!(!catalog.offers("panel:future/p", Some("/x"), Some("t")));
+    let names = |it: &mut dyn Iterator<Item = &PanelOffer>| -> Vec<String> {
+        it.map(|p| p.plugin.clone()).collect()
+    };
+    assert_eq!(names(&mut catalog.app_panels()), ["usage"]);
+    assert_eq!(names(&mut catalog.conversation_panels("/x")), ["tasks", "changes"]);
+    assert_eq!(
+        names(&mut catalog.conversation_panels("/site")),
+        ["tasks", "site.checks", "changes", "site.agents"],
+        "the project's first, then the thread's"
+    );
+    // Written only when it isn't `project`; a newer Mac's scope reads as unknown.
+    let wire = serde_json::to_value(&catalog).unwrap();
+    assert_eq!(wire["panels"][0]["scope"], json!("app"));
+    assert_eq!(wire["panels"][1]["scope"], json!("thread"));
+    assert!(wire["panels"][2].get("scope").is_none());
+    let read: PanelOffer = serde_json::from_value(
+        json!({"plugin": "a", "panel": "b", "title": "c", "scope": "galaxy"}),
+    )
+    .unwrap();
+    assert_eq!(read.scope, PanelScope::Unknown);
+    let old: PanelOffer =
+        serde_json::from_value(json!({"plugin": "a", "panel": "b", "title": "c"})).unwrap();
+    assert_eq!(old.scope, PanelScope::Project, "an older Mac's");
 }
 
 #[test]

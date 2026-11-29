@@ -30,7 +30,7 @@ mod views;
 mod wire;
 
 pub use markdown::{FenceMount, MdAlign, MdBlock, MdCell, MdListItem, MdRow, MdSpan};
-pub use mounted::{FenceClaim, PanelInfo, PhoneCatalog};
+pub use mounted::{FenceClaim, PanelInfo, PanelScope, PhoneCatalog};
 pub use session::{Changes, Credentials, MacPaths};
 pub use ui_tree::*;
 pub use views::*;
@@ -431,9 +431,12 @@ impl HalClient {
     /// trees come in [`Changes::views`], until [`HalClient::unmount_view`]
     /// or a [`ViewUpdate::Gone`]. Made while disconnected, it mounts once
     /// connected; it's mounted again after every reconnect, with the same
-    /// `project`: the project's path a panel is shown for (pass the one it
-    /// was listed in by [`HalClient::panels_for`]); none for a code block.
-    #[uniffi::method(default(project = None))]
+    /// `project` and `thread`, as its [`PanelInfo::scope`] asks: neither for
+    /// an app panel or a code block, the project (a [`ProjectInfo`]'s path,
+    /// the one it was listed in by [`HalClient::panels_for`]) for a project
+    /// panel, the thread's id and its project for a thread panel. The Mac
+    /// refuses other mixes.
+    #[uniffi::method(default(project = None, thread = None))]
     pub fn mount_view(
         &self,
         show: String,
@@ -441,13 +444,23 @@ impl HalClient {
         width: f32,
         height: f32,
         project: Option<String>,
+        thread: Option<String>,
     ) -> u64 {
-        self.run(|s| s.mount_view(show, props, width, height, project))
+        self.run(|s| s.mount_view(show, props, width, height, project, thread))
     }
 
-    /// The plugin panels to offer in `project` (a [`ProjectInfo`]'s path):
-    /// those for every project, then its own, in the Mac's order. Empty
-    /// until the catalog arrives; [`Changes::catalog`] says when it changes.
+    /// The app-wide plugin panels, for the drawer, in the Mac's order. Empty
+    /// until the catalog arrives (and while none has a phone layout);
+    /// [`Changes::catalog`] says when it changes.
+    pub fn app_panels(&self) -> Vec<PanelInfo> {
+        self.lock().session.app_panels()
+    }
+
+    /// The plugin panels beside a conversation in `project` (a
+    /// [`ProjectInfo`]'s path): the project's (those for every project, then
+    /// its own), then the conversation's own ([`PanelScope::Thread`]), each
+    /// in the Mac's order. Empty until the catalog arrives;
+    /// [`Changes::catalog`] says when it changes.
     pub fn panels_for(&self, project: String) -> Vec<PanelInfo> {
         self.lock().session.panels_for(&project)
     }

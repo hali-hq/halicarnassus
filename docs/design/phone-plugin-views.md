@@ -391,3 +391,73 @@ Both sides decide what's offered with one rule, `Catalog::offers(show, project)`
 protocol crate: a panel in a project it serves, or a code block's panel (no project) named as its
 claim names it (`panel:<plugin>/<panel>`, the only form the phone mounts). So a code block's view
 also goes as `not_offered` when its plugin stops, and comes back with it.
+
+## Panel scopes (T-2o14)
+
+A phone panel says where it belongs: the app, a project or a conversation (thread). The phone
+places it by that, without knowing the plugin.
+
+| Scope | Examples | On the phone | Mounted with |
+|---|---|---|---|
+| `app` | Token usage, Schedules | The drawer's Panels section, full screen | no project, no thread |
+| `project` | Tasks, Files, Git history | The pane beside a conversation in that project | its project |
+| `thread` | Changes, Agents, Background | The same pane, after the project's | its thread (and its project) |
+
+### The manifest
+
+The WIT gets `enum panel-scope { app, project, thread }` and `surface-info.phone-scope:
+panel-scope`, read only when `form-factors` lists `phone`. The SDK's
+`.on_phone(panel)` stays and means `project`, so Tasks needs no change; `.on_phone_in(panel,
+PanelScope::App)` picks another. `.panel(..)` sets `project`.
+
+A **scoped** project plugin (not `app_wide`) runs for its own repo only, so an `app` panel of
+one can't be app-wide: the Mac offers it as a `project` panel of that repo instead.
+
+### The catalog
+
+`PanelOffer.scope: PanelScope` (`App | Project | Thread`, `#[serde(other)] Unknown`), written
+only when it isn't `project`, so an older Mac's offers read as `project`, which they are. An
+older phone ignores the field and lists an app panel beside every conversation; the Mac
+refuses its mounts there (they carry a project). The Android app is the only phone so far
+and is built from this tree, so that's accepted.
+
+`Catalog::offers(show, project, thread)`, one rule for both sides:
+
+- `app`: no project and no thread;
+- `project`: a project the panel serves, and no thread;
+- `thread`: a thread; a project, when given, one the panel serves (a scoped plugin's thread
+  panel needs one);
+- `Unknown`: never (the phone doesn't know where it goes);
+- a code block's panel: no project, no thread, as before.
+
+A project panel without a project is no longer offered: it was, for an unscoped plugin's, which
+nothing used. The mount check tells a refused scope apart from a panel the catalog doesn't
+list: the first is an error reply ("“Tasks” is shown for a project."), the second stays
+`ViewGone { not_offered }`, so remounting after a restart works for all three scopes.
+
+### Thread context
+
+`MountView.thread: Option<String>` (absent: none). The Mac accepts only a thread it sent this
+phone (`Remote::sent_threads`), as it does projects, and tells the view the thread's own
+project (a different project from the phone is refused; none is filled in). A view mounted for a thread goes
+(`ViewGone`, not `not_offered`) when the Mac stops sending that thread. The plugin sees it as
+`view-info.thread: option<string>`, none for every view in the Mac's window, so desktop
+behaviour doesn't change. No plugin reads it yet; Changes, Agents and Background do in their
+own issues.
+
+### The core
+
+- `PanelInfo.scope: PanelScope` (`App | Project | Thread`).
+- `HalClient::app_panels()`: the drawer's, in catalog order.
+- `HalClient::panels_for(project)`: the conversation pane's, its project's panels then its
+  thread panels, each in catalog order (`Catalog::app_panels` and `Catalog::conversation_panels`
+  in the protocol crate, so the phone and the fake host share them).
+- `mount_view(show, props, width, height, project, thread)`, both defaulting to none: pass the
+  project for project panels, the thread (and its project) for thread panels, neither for app
+  panels. A view remounts with the same project and thread.
+
+### The fake host
+
+Adds `panel:fake/usage`, an app panel shaped like Token usage (a header with range pills, two
+vector-scene charts, rows that open a detail with a back row), and `panel:fake/activity`, a
+thread panel that shows the thread it was mounted for.

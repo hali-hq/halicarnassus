@@ -48,6 +48,7 @@ use hal_remote_proto::{
 use tungstenite::{Message, WebSocket};
 
 mod panels;
+mod usage;
 mod views;
 
 const ICON: &[u8] = include_bytes!("../../../../assets/icon.png");
@@ -1287,14 +1288,34 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             w.tell_thread(&thread);
             ok(Response::Done)
         }
-        Request::MountView { view, show, props, width, height: _, form_factor, project } => {
+        Request::MountView {
+            view,
+            show,
+            props,
+            width,
+            height: _,
+            form_factor,
+            project,
+            thread,
+        } => {
             if let Some(p) = &project
                 && !w.projects.iter().any(|known| known.path == *p)
             {
                 return err(&format!("No project “{p}”"));
             }
+            let mut project = project;
+            if let Some(t) = &thread {
+                // As the Mac: the view gets the thread's own project.
+                let Some(summary) = w.threads.get(t) else {
+                    return err(&format!("No thread “{t}”"));
+                };
+                if project.as_ref().is_some_and(|p| *p != summary.project) {
+                    return err(&format!("Thread “{t}” is in {}", summary.project));
+                }
+                project = Some(summary.project.clone());
+            }
             eprintln!("conn {conn}: view {view} is for a {form_factor:?}");
-            match w.views.mount(conn, view, show, props, width, project) {
+            match w.views.mount(conn, view, show, props, width, project, thread) {
                 Ok(frames) => {
                     w.send_to_conn(conn, frames);
                     ok(Response::Done)

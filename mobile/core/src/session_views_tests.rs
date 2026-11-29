@@ -1,9 +1,10 @@
 //! Plugin views through the session: mounting, trees and scenes, the theme,
 //! actions, reconnects, the catalog and phone-bound effects.
 
+use hal_remote_proto::ViewNode;
 use hal_remote_proto::view::{Color, Handler, NodeKind, VectorFit, VectorScene, VectorShape};
 use hal_remote_proto::view::{EventKind, VectorHotspot};
-use hal_remote_proto::{Catalog, FenceClaim as WireClaim, PanelOffer, ViewNode};
+use hal_remote_proto::{Catalog, FenceClaim as WireClaim, PanelOffer, PanelScope as WireScope};
 
 use super::*;
 use crate::{MdBlock, UiColor, UiKind, UiShape};
@@ -19,14 +20,19 @@ fn diagrams() -> Catalog {
     }
 }
 
-/// Tasks for every project, Checks for `/site` only.
-fn panels() -> Catalog {
-    let offer = |plugin: &str, panel: &str, title: &str, project: Option<&str>| PanelOffer {
+fn offer(plugin: &str, panel: &str, title: &str, project: Option<&str>) -> PanelOffer {
+    PanelOffer {
         plugin: plugin.into(),
         panel: panel.into(),
         title: title.into(),
         project: project.map(Into::into),
-    };
+        scope: WireScope::Project,
+        icon: None,
+    }
+}
+
+/// Tasks for every project, Checks for `/site` only.
+fn panels() -> Catalog {
     Catalog {
         panels: vec![
             offer("me.tasks", "tasks", "Tasks", None),
@@ -34,6 +40,24 @@ fn panels() -> Catalog {
         ],
         ..diagrams()
     }
+}
+
+/// [`panels`], with Usage for the whole app, Changes for any thread, and
+/// one of a scope this core doesn't know, in catalog (title) order.
+fn scoped() -> Catalog {
+    let scope = |mut p: PanelOffer, scope| {
+        p.scope = scope;
+        p
+    };
+    let mut catalog = panels();
+    catalog.panels = vec![
+        scope(offer("me.changes", "changes", "Changes", None), WireScope::Thread),
+        scope(offer("me.future", "x", "Future", None), WireScope::Unknown),
+        offer("site.checks", "checks", "Checks", Some("/site")),
+        offer("me.tasks", "tasks", "Tasks", None),
+        scope(offer("me.usage", "usage", "Usage", None), WireScope::App),
+    ];
+    catalog
 }
 
 /// A tree: a box with a copy button and the scene `d`.
@@ -85,7 +109,7 @@ fn a_mounted_view_gets_its_tree_and_scenes_once() {
     let mut s = session();
     let mut mac = connected(&mut s);
     s.set_theme(theme());
-    let view = s.mount_view("panel:hal.diagrams/fence".into(), "{}".into(), 360.0, 0.0, None);
+    let view = s.mount_view("panel:hal.diagrams/fence".into(), "{}".into(), 360.0, 0.0, None, None);
     let sent = mac.read(&s.take_effects());
     assert_eq!(
         sent[0].1,
@@ -166,8 +190,8 @@ fn views_mount_again_after_a_reconnect_and_go_when_refused() {
     // Mounted while offline: it goes once connected.
     s.set_server(paths(), device());
     let conn = opened(&s.take_effects());
-    let view = s.mount_view("panel:a/b".into(), String::new(), 100.0, 50.0, None);
-    let other = s.mount_view("panel:old/x".into(), String::new(), 100.0, 50.0, None);
+    let view = s.mount_view("panel:a/b".into(), String::new(), 100.0, 50.0, None, None);
+    let other = s.mount_view("panel:old/x".into(), String::new(), 100.0, 50.0, None, None);
     let (mut mac, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
     let mounts = mac.read(&effects);
     assert_eq!(mounts.len(), 2, "{mounts:?}");
@@ -209,7 +233,7 @@ fn views_mount_again_after_a_reconnect_and_go_when_refused() {
 fn forgetting_the_mac_ends_every_view() {
     let mut s = session();
     let _mac = connected(&mut s);
-    let view = s.mount_view("panel:a/b".into(), String::new(), 1.0, 0.0, None);
+    let view = s.mount_view("panel:a/b".into(), String::new(), 1.0, 0.0, None, None);
     s.take_changes();
     s.forget();
     let changes = s.take_changes();
@@ -320,11 +344,12 @@ fn a_panel_mounts_with_its_project_again_after_a_reconnect() {
         360.0,
         0.0,
         Some("/site".into()),
+        None,
     );
     let sent = mac.read(&s.take_effects());
     assert_eq!(sent[0].1["project"], "/site");
     assert_eq!(sent[0].1["view"], view);
-    let fence = s.mount_view("panel:hal.diagrams/fence".into(), "{}".into(), 1.0, 0.0, None);
+    let fence = s.mount_view("panel:hal.diagrams/fence".into(), "{}".into(), 1.0, 0.0, None, None);
     let sent = mac.read(&s.take_effects());
     assert!(sent[0].1.get("project").is_none(), "a code block has none: {:?}", sent[0].1);
     let conn = reconnect(&mut s, mac.conn);
@@ -341,7 +366,8 @@ fn a_view_mounted_again_gets_its_scene_again() {
     let mut mac = connected(&mut s);
     let plugin = "hal.diagrams".to_owned();
     let show = |s: &mut Session, mac: &mut Mac| -> u64 {
-        let view = s.mount_view("panel:hal.diagrams/fence".into(), "{}".into(), 360.0, 0.0, None);
+        let view =
+            s.mount_view("panel:hal.diagrams/fence".into(), "{}".into(), 360.0, 0.0, None, None);
         mac.read(&s.take_effects());
         // As the Mac does: each mounted view gets the scenes it names.
         let scene = scene("accent");
@@ -369,7 +395,8 @@ fn a_scene_set_after_the_tree_naming_it_is_shown_then_dropped() {
     let mut s = session();
     let mut mac = connected(&mut s);
     let plugin = "hal.diagrams".to_owned();
-    let view = s.mount_view("panel:hal.diagrams/fence".into(), "{}".into(), 1.0, f32::NAN, None);
+    let view =
+        s.mount_view("panel:hal.diagrams/fence".into(), "{}".into(), 1.0, f32::NAN, None, None);
     let sent = mac.read(&s.take_effects());
     assert_eq!(sent[0].1["height"], 0.0, "a NaN from the layout goes as 0");
     mac.event(&mut s, Event::View { view, rev: 1, plugin: plugin.clone(), nodes: nodes() });
@@ -402,6 +429,7 @@ fn views_the_mac_didnt_offer_yet_mount_when_a_catalog_does() {
         360.0,
         0.0,
         None,
+        None,
     );
     let checks = s.mount_view(
         "panel:site.checks/checks".into(),
@@ -409,6 +437,7 @@ fn views_the_mac_didnt_offer_yet_mount_when_a_catalog_does() {
         300.0,
         0.0,
         Some("/site".into()),
+        None,
     );
     let elsewhere = s.mount_view(
         "panel:site.checks/checks".into(),
@@ -416,6 +445,7 @@ fn views_the_mac_didnt_offer_yet_mount_when_a_catalog_does() {
         300.0,
         0.0,
         Some("/other".into()),
+        None,
     );
     let crashed = s.mount_view(
         "panel:me.tasks/tasks".into(),
@@ -423,6 +453,7 @@ fn views_the_mac_didnt_offer_yet_mount_when_a_catalog_does() {
         300.0,
         0.0,
         Some("/site".into()),
+        None,
     );
     let mounts = mac.read(&s.take_effects());
     assert_eq!(mounts.len(), 4);
@@ -482,4 +513,95 @@ fn views_the_mac_didnt_offer_yet_mount_when_a_catalog_does() {
     let sent = mac.read(&s.take_effects());
     let mounted: Vec<_> = (sent.iter()).filter(|m| m.1["request"] == "mount_view").collect();
     assert!(mounted.iter().all(|m| m.1["view"] != elsewhere), "unmounted: {sent:?}");
+}
+
+#[test]
+fn panels_are_placed_by_scope() {
+    let mut s = session();
+    let mut mac = connected(&mut s);
+    assert!(s.app_panels().is_empty(), "nothing before a catalog");
+    mac.event(&mut s, Event::Catalog(scoped()));
+    let catalog = s.take_changes().catalog.expect("the catalog changed");
+    let scopes: Vec<(&str, crate::PanelScope)> =
+        catalog.panels.iter().map(|p| (p.title.as_str(), p.scope)).collect();
+    assert_eq!(
+        scopes,
+        [
+            ("Changes", crate::PanelScope::Thread),
+            ("Checks", crate::PanelScope::Project),
+            ("Tasks", crate::PanelScope::Project),
+            ("Usage", crate::PanelScope::App),
+        ],
+        "one of a scope it doesn't know isn't listed"
+    );
+    let titles = |panels: Vec<crate::PanelInfo>| -> Vec<String> {
+        panels.into_iter().map(|p| p.title).collect()
+    };
+    assert_eq!(titles(s.app_panels()), ["Usage"]);
+    assert_eq!(
+        titles(s.panels_for("/site")),
+        ["Checks", "Tasks", "Changes"],
+        "the project's first"
+    );
+    assert_eq!(titles(s.panels_for("/other")), ["Tasks", "Changes"]);
+}
+
+#[test]
+fn panels_of_every_scope_mount_again_as_they_were() {
+    let mut s = session();
+    let mut mac = connected(&mut s);
+    mac.event(&mut s, Event::Catalog(scoped()));
+    let mount = |s: &mut Session, show: &str, project: Option<&str>, thread: Option<&str>| {
+        let (project, thread) = (project.map(Into::into), thread.map(Into::into));
+        s.mount_view(show.into(), String::new(), 360.0, 0.0, project, thread)
+    };
+    let usage = mount(&mut s, "panel:me.usage/usage", None, None);
+    let tasks = mount(&mut s, "panel:me.tasks/tasks", Some("/site"), None);
+    let changes = mount(&mut s, "panel:me.changes/changes", Some("/site"), Some("t-1"));
+    let sent = mac.read(&s.take_effects());
+    let field = |sent: &[(u64, serde_json::Value)], view: u64, key: &str| {
+        sent.iter().find(|m| m.1["view"] == view).map(|m| m.1[key].clone())
+    };
+    assert_eq!(field(&sent, usage, "project"), Some(serde_json::Value::Null));
+    assert_eq!(field(&sent, usage, "thread"), Some(serde_json::Value::Null));
+    assert_eq!(field(&sent, tasks, "project"), Some(json!("/site")));
+    assert_eq!(field(&sent, changes, "thread"), Some(json!("t-1")));
+
+    // A reconnect mounts each again with what it had.
+    let conn = reconnect(&mut s, mac.conn);
+    let (mut mac, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
+    let sent = mac.read(&effects);
+    assert_eq!(field(&sent, usage, "thread"), Some(serde_json::Value::Null));
+    assert_eq!(field(&sent, changes, "project"), Some(json!("/site")));
+    assert_eq!(field(&sent, changes, "thread"), Some(json!("t-1")));
+    for (id, _) in &sent {
+        mac.reply(&mut s, *id, Response::Done);
+    }
+
+    // After a restart the plugins aren't loaded yet: all three wait, then
+    // mount again when a catalog offers them, by their own scope's rule.
+    for view in [usage, tasks, changes] {
+        mac.event(&mut s, Event::ViewGone { view, reason: "Not yet".into(), not_offered: true });
+    }
+    s.take_changes();
+    mac.event(&mut s, Event::Catalog(Catalog::default()));
+    assert!(mac.read(&s.take_effects()).is_empty());
+    mac.event(&mut s, Event::Catalog(scoped()));
+    let sent = mac.read(&s.take_effects());
+    let views: Vec<_> = sent.iter().map(|m| m.1["view"].as_u64().unwrap()).collect();
+    assert_eq!(views, [usage, tasks, changes]);
+    assert_eq!(field(&sent, changes, "thread"), Some(json!("t-1")));
+
+    // One whose scope changed under it isn't offered any more: it waits.
+    for (id, _) in &sent {
+        mac.reply(&mut s, *id, Response::Done);
+    }
+    mac.event(
+        &mut s,
+        Event::ViewGone { view: usage, reason: "Not offered".into(), not_offered: true },
+    );
+    let mut moved = scoped();
+    moved.panels[4].scope = WireScope::Project;
+    mac.event(&mut s, Event::Catalog(moved));
+    assert!(mac.read(&s.take_effects()).is_empty(), "an app panel's mount takes no project");
 }

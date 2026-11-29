@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::panels;
+use super::{panels, usage};
 use hal_remote_proto::view::{
     Align, Color, EventKind, Gradient, Handler, Justify, Length, NodeKind, OverlayAnchor, Style,
     VectorAlign, VectorCircle, VectorFit, VectorHotspot, VectorPaint, VectorPath, VectorRect,
@@ -33,10 +33,13 @@ pub fn catalog() -> Catalog {
 struct View {
     show: String,
     props: String,
-    /// The project a panel was mounted for.
+    /// The project and thread a panel was mounted for.
     project: Option<String>,
-    /// The issue the Tasks panel shows.
+    thread: Option<String>,
+    /// The issue the Tasks panel shows, or the model Usage does.
     open: Option<String>,
+    /// Usage's range.
+    range: String,
     width: f32,
     rev: u64,
     /// "Copied" shows on the copy button.
@@ -81,6 +84,8 @@ impl Views {
         self.withheld = withheld;
     }
 
+    /// A `MountView`, as the Mac answers it: its fields, by name.
+    #[allow(clippy::too_many_arguments)]
     pub fn mount(
         &mut self,
         conn: u64,
@@ -89,6 +94,7 @@ impl Views {
         props: String,
         width: f32,
         project: Option<String>,
+        thread: Option<String>,
     ) -> Result<Vec<String>, String> {
         if self.views.contains_key(&(conn, view)) {
             return Err("That view is already mounted".into());
@@ -101,17 +107,23 @@ impl Views {
             let reason = format!("“{show}” isn't offered to the phone.");
             return Ok(vec![event(Event::ViewGone { view, reason, not_offered: true })]);
         }
-        match panels::check(&show, project.as_deref()) {
+        match panels::check(&show, project.as_deref(), thread.as_deref()) {
             Some(checked) => checked?,
-            None if show == FENCE || show == KITCHEN_SINK => {}
-            None => return Err(format!("No panel “{show}”")),
+            None if (show == FENCE || show == KITCHEN_SINK)
+                && project.is_none()
+                && thread.is_none() => {}
+            None => return Err(format!("No panel “{show}” with {project:?} and {thread:?}")),
         }
-        eprintln!("conn {conn}: mounted view {view} ({show}, {width} wide, {project:?})");
+        eprintln!(
+            "conn {conn}: mounted view {view} ({show}, {width} wide, {project:?}, {thread:?})"
+        );
         let v = View {
             show,
             props,
             project,
+            thread,
             open: None,
+            range: usage::RANGES[0].0.to_owned(),
             width,
             rev: 0,
             copied: false,
@@ -158,6 +170,9 @@ impl Views {
             v.open = Some(id.to_owned());
         } else if action == "back" {
             v.open = None;
+        } else if let Some(range) = action.strip_prefix("range:") {
+            v.range = range.to_owned();
+            v.open = None;
         }
         frames.extend(self.render(conn, view));
         Ok(Acted { frames, uncopy_later })
@@ -189,6 +204,13 @@ impl Views {
             panels::NOTES => ("fake".to_owned(), panels::notes(project).nodes, Vec::new()),
             panels::SITE_CHECKS => {
                 ("fake.site".to_owned(), panels::site_checks().nodes, Vec::new())
+            }
+            panels::USAGE => {
+                let (tree, scenes) = usage::usage(&v.range, v.open.as_deref());
+                ("fake".to_owned(), tree.nodes, scenes)
+            }
+            panels::ACTIVITY => {
+                ("fake".to_owned(), usage::activity(v.thread.as_deref()).nodes, Vec::new())
             }
             _ => {
                 let (nodes, scenes) = fence(&v.props, v.copied);
@@ -865,6 +887,26 @@ pub fn icon(name: &str) -> Option<VectorScene> {
             ]),
         ],
         "check" => vec![line(&[(20.0, 6.0), (9.0, 17.0), (4.0, 12.0)])],
+        "circle-check" => vec![
+            VectorShape::Circle(VectorCircle { x: 12.0, y: 12.0, radius: 9.0, paint: stroke() }),
+            line(&[(16.0, 9.0), (11.0, 15.0), (8.0, 12.0)]),
+        ],
+        "cpu" => vec![
+            rect(5.0, 5.0, 14.0, 14.0, 2.0),
+            rect(9.0, 9.0, 6.0, 6.0, 1.0),
+            line(&[(9.0, 2.0), (9.0, 5.0)]),
+            line(&[(15.0, 2.0), (15.0, 5.0)]),
+            line(&[(9.0, 19.0), (9.0, 22.0)]),
+            line(&[(15.0, 19.0), (15.0, 22.0)]),
+        ],
+        "list" => vec![
+            line(&[(8.0, 6.0), (21.0, 6.0)]),
+            line(&[(8.0, 12.0), (21.0, 12.0)]),
+            line(&[(8.0, 18.0), (21.0, 18.0)]),
+            line(&[(3.0, 6.0), (4.0, 6.0)]),
+            line(&[(3.0, 12.0), (4.0, 12.0)]),
+            line(&[(3.0, 18.0), (4.0, 18.0)]),
+        ],
         "chevron-left" => vec![line(&[(15.0, 18.0), (9.0, 12.0), (15.0, 6.0)])],
         "x" => vec![line(&[(18.0, 6.0), (6.0, 18.0)]), line(&[(6.0, 6.0), (18.0, 18.0)])],
         "maximize" => vec![
@@ -892,7 +934,7 @@ mod tests {
         let mut views = Views::default();
         let props =
             serde_json::json!({"lang": "mermaid", "source": "graph TD\nA --> B"}).to_string();
-        let frames = views.mount(1, 7, FENCE.into(), props, 360.0, None).unwrap();
+        let frames = views.mount(1, 7, FENCE.into(), props, 360.0, None, None).unwrap();
         assert_eq!(frames.len(), 2, "the scene, then the tree");
         assert!(frames[0].contains("\"scene\""));
         assert!(views.action(1, 7, "rm -rf").is_err());
@@ -913,7 +955,7 @@ mod tests {
         let props =
             serde_json::json!({"lang": "mermaid", "source": "graph TD\nA --> B"}).to_string();
         let mount = |views: &mut Views, view: u64| {
-            views.mount(1, view, FENCE.into(), props.clone(), 360.0, None).unwrap()
+            views.mount(1, view, FENCE.into(), props.clone(), 360.0, None, None).unwrap()
         };
         assert!(mount(&mut views, 7)[0].contains("\"scene\""));
         // Another view of the same block on the same connection: its own.
@@ -934,10 +976,15 @@ mod tests {
         nodes.extend(panels::tasks(Some(panels::SITE), None).nodes);
         nodes.extend(panels::tasks(Some(panels::SITE), Some("T-w1ab")).nodes);
         nodes.extend(panels::site_checks().nodes);
+        nodes.extend(usage::usage("7d", None).0.nodes);
+        nodes.extend(usage::usage("7d", Some("opus")).0.nodes);
         for node in nodes {
             if let NodeKind::Icon(name) = &node.kind {
                 assert!(icon(name).is_some(), "{name}");
             }
+        }
+        for name in panels::offers().iter().filter_map(|p| p.icon.as_deref()) {
+            assert!(icon(name).is_some(), "a panel's {name}");
         }
     }
 
@@ -946,7 +993,7 @@ mod tests {
         let mut views = Views::default();
         let mount = |views: &mut Views, view: u64, show: &str, project: Option<&str>| {
             let project = project.map(str::to_owned);
-            views.mount(1, view, show.into(), String::new(), 360.0, project)
+            views.mount(1, view, show.into(), String::new(), 360.0, project, None)
         };
         assert!(
             mount(&mut views, 1, panels::SITE_CHECKS, Some("/Users/demo/halicarnassus")).is_err()
@@ -960,7 +1007,7 @@ mod tests {
         let open = views.action(1, 3, "open:T-w1ab").unwrap();
         assert!(open.frames[0].contains("All issues"));
         assert!(!views.action(1, 3, "back").unwrap().frames[0].contains("All issues"));
-        assert!(mount(&mut views, 4, panels::NOTES, None).unwrap()[0].contains("No project"));
+        assert!(mount(&mut views, 4, panels::NOTES, None).is_err(), "a project panel needs one");
     }
 
     #[test]
@@ -968,12 +1015,57 @@ mod tests {
         let mut views = Views::default();
         views.withhold(true);
         assert_eq!(views.catalog(), Catalog::default());
-        let gone = views.mount(1, 1, panels::TASKS.into(), String::new(), 360.0, None).unwrap();
+        let gone =
+            views.mount(1, 1, panels::TASKS.into(), String::new(), 360.0, site(), None).unwrap();
         assert_eq!(gone.len(), 1);
         assert!(gone[0].contains("view_gone") && gone[0].contains("\"not_offered\":true"));
         views.withhold(false);
         assert_eq!(views.catalog(), catalog());
-        let tree = views.mount(1, 1, panels::TASKS.into(), String::new(), 360.0, None).unwrap();
+        let tree =
+            views.mount(1, 1, panels::TASKS.into(), String::new(), 360.0, site(), None).unwrap();
         assert!(tree[0].contains("\"view\""), "the view is mounted now: {tree:?}");
+    }
+
+    fn site() -> Option<String> {
+        Some(panels::SITE.to_owned())
+    }
+
+    #[test]
+    fn usage_mounts_app_wide_and_its_pills_and_rows_work() {
+        let mut views = Views::default();
+        let mount = |views: &mut Views, view, project: Option<String>, thread: Option<&str>| {
+            let thread = thread.map(str::to_owned);
+            views.mount(1, view, panels::USAGE.into(), String::new(), 360.0, project, thread)
+        };
+        assert!(mount(&mut views, 1, site(), None).is_err(), "an app panel takes no project");
+        assert!(mount(&mut views, 1, None, Some("t")).is_err(), "nor a thread");
+        let frames = mount(&mut views, 1, None, None).unwrap();
+        let scenes = frames.iter().filter(|f| f.contains("\"event\":\"scene\"")).count();
+        assert_eq!(scenes, 2, "two charts");
+        let tree = frames.last().unwrap();
+        assert!(tree.contains("range:30d") && tree.contains("open:opus"));
+        let wider = views.action(1, 1, "range:30d").unwrap();
+        assert!(
+            wider.frames.last().unwrap().contains("7800k"),
+            "30 days is 4x: {:?}",
+            wider.frames
+        );
+        assert!(wider.frames.iter().all(|f| !f.contains("usage-daily\",\"version")), "same scene");
+        let open = views.action(1, 1, "open:opus").unwrap();
+        assert!(open.frames.last().unwrap().contains("All models"));
+        assert!(open.frames.iter().any(|f| f.contains("usage-opus")), "its own chart");
+        assert!(!views.action(1, 1, "back").unwrap().frames.last().unwrap().contains("All models"));
+    }
+
+    #[test]
+    fn activity_needs_a_thread_and_shows_it() {
+        let mut views = Views::default();
+        let mount = |views: &mut Views, view, project: Option<String>, thread: Option<&str>| {
+            let thread = thread.map(str::to_owned);
+            views.mount(1, view, panels::ACTIVITY.into(), String::new(), 360.0, project, thread)
+        };
+        assert!(mount(&mut views, 1, site(), None).is_err());
+        let tree = mount(&mut views, 1, site(), Some("t-42")).unwrap();
+        assert!(tree[0].contains("thread t-42"));
     }
 }
