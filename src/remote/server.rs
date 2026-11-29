@@ -139,6 +139,9 @@ pub struct Shared {
     pub paths: Mutex<Paths>,
     /// The plugins a Welcome names, kept up to date by the main thread.
     pub plugins: Mutex<Vec<PluginName>>,
+    /// What a Welcome says the plugins offer the phone, kept up to date by
+    /// the main thread.
+    pub catalog: Mutex<hal_remote_proto::Catalog>,
     /// Connections open on every listener (a limit for the Mac), and of
     /// those still in their handshake, per path.
     pub open: Arc<AtomicUsize>,
@@ -696,6 +699,12 @@ impl Outbox {
                 false
             }
         }
+    }
+
+    /// Send a message already encoded as JSON (a [`ServerMessage`]), for a
+    /// sender that measured it first.
+    pub fn send_json(&self, text: String) {
+        self.push(Out::Message(text, None));
     }
 
     pub fn send(&self, message: &ServerMessage) {
@@ -1357,6 +1366,7 @@ fn handshake<S: Socket>(
             tailnet: paths.tailnet,
             lan_port: paths.lan_port,
             plugins: shared.plugins.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            catalog: Some(shared.catalog.lock().unwrap_or_else(|e| e.into_inner()).clone()),
             token,
         })),
     };

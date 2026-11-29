@@ -531,8 +531,14 @@ pub struct QuestionOptionView {
 
 /// The view of `item`, placed at `ix` (its place in the app's list, which is
 /// the item's own `ix` unless the list was reshaped since). `plugins` names
-/// the plugins a `hal call` row mentions.
-pub(crate) fn item_view(item: &proto::Item, ix: u64, plugins: &[proto::PluginName]) -> ItemView {
+/// the plugins a `hal call` row mentions; `fences`, the code block languages
+/// the Mac's plugins draw.
+pub(crate) fn item_view(
+    item: &proto::Item,
+    ix: u64,
+    plugins: &[proto::PluginName],
+    fences: &[proto::FenceClaim],
+) -> ItemView {
     let body = match &item.kind {
         proto::ItemKind::User { text, images, sender } => ItemBody::User {
             text: text.clone(),
@@ -549,7 +555,7 @@ pub(crate) fn item_view(item: &proto::Item, ix: u64, plugins: &[proto::PluginNam
                 }
             }
             ItemBody::Assistant {
-                blocks: markdown::parse_linking(text, &linked),
+                blocks: markdown::parse_linking(text, &linked, fences),
                 streaming: *streaming,
                 images: refs,
             }

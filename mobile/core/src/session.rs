@@ -11,7 +11,9 @@ use futures_channel::oneshot;
 use hal_remote_proto::secure::{self, Channel, ClientHandshake};
 use hal_remote_proto::{self as proto, ClientMessage, Event, ReplyResult, Request, Response};
 
+use crate::mounted::{FenceClaim, Mounted, RawViews};
 use crate::transcript::{Applied, RawPatch, Transcript};
+use crate::ui_tree::{Theme, UiScene, ViewUpdate};
 use crate::views::{ConnectionState, NotificationInfo, ProjectInfo, ThreadInfo, TranscriptPatch};
 use crate::{ClientError, Secret};
 
@@ -257,6 +259,10 @@ enum Pending {
     Earlier {
         thread: String,
     },
+    /// A view's mount: an error ends it.
+    Mount {
+        view: u64,
+    },
     /// Someone waits on it, or nobody does (`None`: a close, say).
     Call(Option<Responder>),
     /// A request with an `op` id: sent again, op and all, after a reconnect
@@ -286,6 +292,15 @@ pub struct Changes {
     /// Open threads whose transcripts changed.
     pub transcripts: Vec<TranscriptPatch>,
     pub notifications: Vec<NotificationInfo>,
+    /// Mounted plugin views whose trees changed, or that went.
+    pub views: Vec<ViewUpdate>,
+    /// Vector scenes the views' trees name, new since the last take: keep
+    /// them by key until no tree names them.
+    pub scenes: Vec<UiScene>,
+    /// A plugin view asked to copy this: put it on the clipboard.
+    pub copy_text: Option<String>,
+    /// The code block languages the Mac's plugins draw, when they changed.
+    pub catalog: Option<Vec<FenceClaim>>,
 }
 
 #[derive(Debug)]
@@ -347,6 +362,8 @@ pub(crate) struct Session {
     notifications: Vec<NotificationInfo>,
     /// The Mac's plugins' names, from its last Welcome, for `hal call` rows.
     plugins: Arc<[proto::PluginName]>,
+    /// Plugin views, their scenes, the catalog and the theme.
+    mounted: Mounted,
     dirty: Dirty,
     /// A [`Effect::Wake`] is out that the app hasn't answered.
     woken: bool,
@@ -394,6 +411,7 @@ impl Session {
             open: HashMap::new(),
             notifications: Vec::new(),
             plugins: Arc::default(),
+            mounted: Mounted::default(),
             dirty: Dirty { connection: true, ..Dirty::default() },
             woken: false,
             effects: Vec::new(),
@@ -861,7 +879,11 @@ impl Session {
                 }
                 // Kept to go again, with its op, once connected.
                 Pending::Retry(held) => self.resend.push(*held),
-                Pending::Hello | Pending::Open { .. } | Pending::Call(None) => {}
+                // Mounted again after a reconnect.
+                Pending::Hello
+                | Pending::Open { .. }
+                | Pending::Mount { .. }
+                | Pending::Call(None) => {}
             }
         }
     }
@@ -908,6 +930,7 @@ impl Session {
     /// mean nothing to another Mac, and after forgetting nothing is shown.
     fn clear_data(&mut self) {
         self.open.clear();
+        self.mounted.forget();
         self.notifications.clear();
         self.projects.clear();
         self.dirty.projects = true;
@@ -1089,6 +1112,57 @@ impl Session {
         self.wake();
     }
 
+    /// Mount a plugin view; returns its handle. Mounted again after each
+    /// reconnect, until [`Session::unmount_view`].
+    pub(crate) fn mount_view(
+        &mut self,
+        show: String,
+        props: String,
+        width: f32,
+        height: f32,
+    ) -> u64 {
+        let (view, request) = self.mounted.mount(show, props, width, height);
+        if self.ready() {
+            self.send(request, Pending::Mount { view });
+        }
+        view
+    }
+
+    pub(crate) fn resize_view(&mut self, view: u64, width: f32, height: f32) {
+        if let Some(request) = self.mounted.resize(view, width, height)
+            && self.ready()
+        {
+            self.send(request, Pending::Call(None));
+        }
+    }
+
+    pub(crate) fn unmount_view(&mut self, view: u64) {
+        if let Some(request) = self.mounted.unmount(view)
+            && self.ready()
+        {
+            self.send(request, Pending::Call(None));
+        }
+    }
+
+    /// A handler fired: dropped while disconnected (the tree it came from
+    /// is stale by the time a new one comes).
+    pub(crate) fn view_action(&mut self, view: u64, action: String) {
+        if let Some(request) = self.mounted.action(view, action)
+            && self.ready()
+        {
+            self.send(request, Pending::Call(None));
+        }
+    }
+
+    pub(crate) fn set_theme(&mut self, theme: Theme) {
+        self.mounted.set_theme(theme);
+        self.wake();
+    }
+
+    pub(crate) fn mounted(&mut self) -> &mut Mounted {
+        &mut self.mounted
+    }
+
     fn send_open(&mut self, thread: String, last: u32) {
         let request = Request::OpenThread { thread: thread.clone(), last };
         self.send(request, Pending::Open { thread });
@@ -1135,6 +1209,12 @@ impl Session {
                 }
                 self.wake();
             }
+            (Pending::Mount { view }, ReplyResult::Error(reason)) => {
+                if self.mounted.view_gone(view, reason) {
+                    self.wake();
+                }
+            }
+            (Pending::Mount { .. }, ReplyResult::Ok(_)) => {}
             (Pending::Retry(held), result) => {
                 let result = match result {
                     ReplyResult::Ok(response) => Ok(response),
@@ -1209,8 +1289,16 @@ impl Session {
             // A pairing's welcome counts only now: every message from here.
             channel.skip_messages_over(None);
         }
-        // Before the threads open again below, so their rows name plugins.
+        // Before the threads open again below, so their rows name plugins
+        // and their code blocks know which plugins draw them.
         self.plugins = welcome.plugins.into();
+        let (mounts, catalog_changed) =
+            self.mounted.welcome(&welcome.host_version, welcome.catalog);
+        if catalog_changed {
+            for transcript in self.open.values_mut() {
+                transcript.touch_replies();
+            }
+        }
         self.set_phase(Phase::Ready {
             host_name: welcome.host_name,
             host_version: welcome.host_version,
@@ -1227,6 +1315,12 @@ impl Session {
         reopen.sort();
         for (thread, last) in reopen {
             self.send_open(thread, last);
+        }
+        // And the plugin views it shows.
+        for request in mounts {
+            let Request::MountView { view, .. } = &request else { continue };
+            let view = *view;
+            self.send(request, Pending::Mount { view });
         }
         // Requests the last connection lost, with their ops: the Mac does
         // each at most once.
@@ -1272,6 +1366,29 @@ impl Session {
                     transcript.touch_hal_calls();
                 }
             }
+            Event::View { view, rev, plugin, nodes } => {
+                if !self.mounted.tree(view, rev, plugin, nodes) {
+                    return;
+                }
+            }
+            Event::Scene { plugin, name, version, scene } => {
+                self.mounted.scene(plugin, name, version, scene);
+            }
+            Event::ViewGone { view, reason } => {
+                if !self.mounted.view_gone(view, reason) {
+                    return;
+                }
+            }
+            Event::Catalog(catalog) => {
+                if !self.mounted.set_catalog(catalog) {
+                    return;
+                }
+                // Which of their code blocks plugins draw changed.
+                for transcript in self.open.values_mut() {
+                    transcript.touch_replies();
+                }
+            }
+            Event::CopyText { text } => self.mounted.copy(text),
             Event::Unknown => return,
         }
         self.wake();
@@ -1334,8 +1451,18 @@ impl Session {
             removed_threads: dirty.removed.into_iter().collect(),
             transcripts: Vec::new(),
             notifications: std::mem::take(&mut self.notifications),
+            views: Vec::new(),
+            scenes: Vec::new(),
+            copy_text: None,
+            catalog: None,
         };
-        RawChanges { changes, transcripts, plugins: self.plugins.clone() }
+        RawChanges {
+            changes,
+            transcripts,
+            plugins: self.plugins.clone(),
+            fences: self.mounted.catalog(),
+            views: self.mounted.take(),
+        }
     }
 
     #[cfg(test)]
@@ -1344,19 +1471,29 @@ impl Session {
     }
 }
 
-/// [`Changes`] whose transcript items aren't views yet.
+/// [`Changes`] whose transcript items and plugin views aren't the apps'
+/// model yet.
 pub(crate) struct RawChanges {
     changes: Changes,
     transcripts: Vec<RawPatch>,
     plugins: Arc<[proto::PluginName]>,
+    fences: Arc<[proto::FenceClaim]>,
+    views: RawViews,
 }
 
 impl RawChanges {
-    /// Make the item views (parsing markdown): the slow part, done unlocked.
-    pub(crate) fn finish(self) -> Changes {
-        let transcripts =
-            self.transcripts.into_iter().map(|patch| patch.finish(&self.plugins)).collect();
-        Changes { transcripts, ..self.changes }
+    /// Make the item views (parsing markdown) and fold the plugin views'
+    /// trees: the slow part, done unlocked.
+    pub(crate) fn finish(mut self) -> Changes {
+        let transcripts = self
+            .transcripts
+            .into_iter()
+            .map(|patch| patch.finish(&self.plugins, &self.fences))
+            .collect();
+        let copy_text = self.views.copy_text.take();
+        let catalog = self.views.catalog.take();
+        let (views, scenes) = self.views.finish();
+        Changes { transcripts, views, scenes, copy_text, catalog, ..self.changes }
     }
 }
 

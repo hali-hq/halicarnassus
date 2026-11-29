@@ -1,0 +1,504 @@
+//! Plugin views on the phone: the node schema a mounted view's tree arrives
+//! in ([`crate::Event::View`]), and the vector scenes it names
+//! ([`crate::Event::Scene`]).
+//!
+//! These mirror the plugin contract's `node`, `style` and `vector-scene`
+//! (`plugins/sdk/wit/halicarnassus.wit`), but they're the protocol's own
+//! types: the Mac converts to them, so the contract can grow without breaking
+//! phones built earlier. Every enum has an `Unknown` arm a newer Mac's
+//! additions read as, and enums with data are adjacently tagged
+//! (`{"t": "gap", "v": 8}`), so `Unknown` swallows those too.
+//!
+//! Sizes are the phone's dp, which the Mac treats as its px.
+
+use serde::{Deserialize, Serialize};
+
+use crate::ImageRef;
+
+/// What sort of screen a view is drawn for. Plugins see it in `view-info`
+/// and may draw a phone layout on purpose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormFactor {
+    Desktop,
+    #[default]
+    Phone,
+    Tablet,
+    /// One this peer doesn't know yet: the Mac treats it as a phone.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What the Mac's plugins offer the phone ([`crate::Event::Catalog`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Catalog {
+    /// Languages of fenced code blocks a running plugin draws, as the Mac
+    /// resolves them (a user's plugin wins over a built-in).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fences: Vec<FenceClaim>,
+}
+
+/// A fenced block language and the panel that draws it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FenceClaim {
+    /// As written after the fence, matched without case.
+    pub language: String,
+    /// The plugin's id (`hal.diagrams`).
+    pub plugin: String,
+    /// The panel's name (`fence`): mount `panel:<plugin>/<panel>`.
+    pub panel: String,
+}
+
+impl FenceClaim {
+    /// The reference to mount for it: `panel:<plugin>/<panel>`.
+    pub fn reference(&self) -> String {
+        format!("panel:{}/{}", self.plugin, self.panel)
+    }
+}
+
+/// What an enum with data reads a variant it doesn't know as (from a newer
+/// peer), whatever its data: `Unknown(Other)`. (`#[serde(other)]` takes only
+/// variants without data.) Written back, it's `{"t": "unknown"}`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Other;
+
+impl Serialize for Other {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry("t", "unknown")?;
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Other {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer).map(|_| Other)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Nodes
+
+/// One node of a view's tree. A tree is a flat list whose nodes name their
+/// children by index; the root is the **last** node.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ViewNode {
+    pub kind: NodeKind,
+    /// The plugin's stable identity for it, when it gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Applied in order, later wins. Text styles are inherited down the tree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub style: Vec<Style>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<Handler>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+}
+
+impl ViewNode {
+    /// A node of `kind` with nothing else.
+    pub fn new(kind: NodeKind) -> Self {
+        ViewNode {
+            kind,
+            id: None,
+            style: Vec::new(),
+            children: Vec::new(),
+            on: Vec::new(),
+            tooltip: None,
+        }
+    }
+}
+
+/// What fires a handler, and the action the phone sends back for it
+/// ([`crate::Request::ViewAction`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Handler {
+    pub event: EventKind,
+    pub action: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    /// A tap.
+    Click,
+    ClickOutside,
+    /// A long press on the phone.
+    RightClick,
+    DropFiles,
+    Hover,
+    Drag,
+    Drop,
+    DragReference,
+    DropReference,
+    CmdClick,
+    /// On a markdown node: its links that aren't web pages come back as this
+    /// action followed by the link's URL.
+    Link,
+    MiddleClick,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", content = "v", rename_all = "snake_case")]
+pub enum NodeKind {
+    /// A box; its styles lay it out.
+    Container,
+    Text {
+        content: String,
+        selectable: bool,
+    },
+    /// GitHub-flavored markdown.
+    Markdown(String),
+    /// A built-in icon by name ([`crate::Request::Icon`] draws it).
+    Icon(String),
+    /// A picture on the Mac ([`crate::Request::Image`]).
+    Image(ImageRef),
+    /// A vector scene the plugin set (`image("vector:<name>")` on the Mac),
+    /// by name: [`crate::Event::Scene`] brings it, keyed by plugin and name.
+    Vector(String),
+    /// The pulsing activity dot.
+    Spinner,
+    TextInput {
+        id: String,
+        placeholder: String,
+        max_lines: u32,
+    },
+    /// A lazily rendered list; its rows aren't sent yet.
+    List {
+        id: String,
+        items: Vec<String>,
+        follow_tail: bool,
+    },
+    /// Another panel mounted here (not drawn on the phone yet).
+    Slot {
+        show: String,
+        id: String,
+    },
+    Overlay(OverlayAnchor),
+    Terminal,
+    FileView,
+    Split {
+        id: String,
+        horizontal: bool,
+        sizes: Vec<f32>,
+    },
+    /// Markdown written for the web: drawn as markdown.
+    WebMarkdown(String),
+    /// A kind this app doesn't know: draw a placeholder, without children.
+    #[serde(untagged)]
+    Unknown(Other),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayAnchor {
+    BelowLeft,
+    BelowRight,
+    AboveLeft,
+    AboveRight,
+    #[serde(other)]
+    Unknown,
+}
+
+// ---------------------------------------------------------------------------
+// Styles
+
+/// A theme token (`accent`, `surface`, `text-muted`, …), a literal color, or
+/// a token at an opacity. `current` is the text color where it's drawn.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", content = "v", rename_all = "snake_case")]
+pub enum Color {
+    Token(String),
+    /// 0xRRGGBBAA.
+    Rgba(u32),
+    /// A token at an opacity, 0 to 1.
+    Faded(String, f32),
+    #[serde(untagged)]
+    Unknown(Other),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", content = "v", rename_all = "snake_case")]
+pub enum Length {
+    Px(f32),
+    /// Of the parent: 1 is all of it.
+    Fraction(f32),
+    Auto,
+    #[serde(untagged)]
+    Unknown(Other),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    Start,
+    Center,
+    End,
+    Stretch,
+    Baseline,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Justify {
+    Start,
+    Center,
+    End,
+    Between,
+    Around,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Weight {
+    Light,
+    Normal,
+    Medium,
+    Semibold,
+    Bold,
+    #[serde(other)]
+    Unknown,
+}
+
+/// A straight blend between two colors across a node's box.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Gradient {
+    /// Degrees, as in CSS: 0 runs bottom to top, 90 left to right.
+    pub angle: f32,
+    pub start: Color,
+    pub start_at: f32,
+    pub end: Color,
+    pub end_at: f32,
+}
+
+/// One style property; a node's list applies in order, later wins. Text
+/// styles (`text_color` to `strikethrough`) are inherited by descendants.
+/// Lengths are px (the phone's dp).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", content = "v", rename_all = "snake_case")]
+pub enum Style {
+    // Layout
+    FlexRow,
+    FlexCol,
+    FlexWrap,
+    Grow(f32),
+    Shrink(f32),
+    Gap(f32),
+    Items(Align),
+    Justify(Justify),
+    SelfAlign(Align),
+    W(Length),
+    H(Length),
+    MinW(Length),
+    MinH(Length),
+    MaxW(Length),
+    MaxH(Length),
+    AspectRatio(f32),
+    // Spacing
+    P(f32),
+    Px(f32),
+    Py(f32),
+    Pt(f32),
+    Pr(f32),
+    Pb(f32),
+    Pl(f32),
+    M(f32),
+    Mx(f32),
+    My(f32),
+    Mt(f32),
+    Mr(f32),
+    Mb(f32),
+    Ml(f32),
+    // Position
+    Absolute,
+    Relative,
+    Top(f32),
+    Right(f32),
+    Bottom(f32),
+    Left(f32),
+    Inset(f32),
+    OverflowHidden,
+    ScrollY,
+    ScrollX,
+    /// Sideways only: a vertical drag scrolls what's around it.
+    ScrollXOnly,
+    // Look
+    Bg(Color),
+    BgGradient(Gradient),
+    Border(f32),
+    BorderT(f32),
+    BorderR(f32),
+    BorderB(f32),
+    BorderL(f32),
+    BorderColor(Color),
+    Rounded(f32),
+    Shadow,
+    Opacity(f32),
+    /// Images: fill the box, cropping.
+    ObjectCover,
+    /// A vector scene the user can pan and zoom.
+    PanZoom,
+    // Text (inherited)
+    TextColor(Color),
+    TextSize(f32),
+    FontWeight(Weight),
+    Mono,
+    Italic,
+    LineHeight(f32),
+    Truncate,
+    TextCenter,
+    TextRight,
+    Nowrap,
+    Underline,
+    Strikethrough,
+    /// One this app doesn't know: skip it.
+    #[serde(untagged)]
+    Unknown(Other),
+}
+
+// ---------------------------------------------------------------------------
+// Vector scenes
+
+/// Shapes in a `width` × `height` space (y down), drawn into the node that
+/// shows it as `fit` says. Later shapes draw over earlier ones; texts over
+/// the other shapes, hotspots over everything.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VectorScene {
+    pub width: f32,
+    pub height: f32,
+    pub fit: VectorFit,
+    pub shapes: Vec<VectorShape>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorFit {
+    /// x and y scale on their own to fill the box; strokes, radii and text
+    /// sizes stay in px.
+    Stretch,
+    /// Scaled evenly to fit, centred; everything scales together.
+    Contain,
+    /// One this app doesn't know: draw it as `contain`.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", content = "v", rename_all = "snake_case")]
+pub enum VectorShape {
+    Path(VectorPath),
+    Rect(VectorRect),
+    Circle(VectorCircle),
+    Text(VectorText),
+    Hotspot(VectorHotspot),
+    #[serde(untagged)]
+    Unknown(Other),
+}
+
+/// How a shape is painted; stroke widths are px.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VectorPaint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Color>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<Color>,
+    #[serde(default)]
+    pub stroke_width: f32,
+    /// Dash and gap lengths; none for a solid stroke.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash: Option<(f32, f32)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", content = "v", rename_all = "snake_case")]
+pub enum VectorSegment {
+    LineTo((f32, f32)),
+    /// Two control points, then the end point.
+    CubicTo(((f32, f32), (f32, f32), (f32, f32))),
+    /// One this app doesn't know: skip it.
+    #[serde(untagged)]
+    Unknown(Other),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VectorPath {
+    pub start: (f32, f32),
+    pub segments: Vec<VectorSegment>,
+    /// Joins the end to the start (and fills the inside).
+    #[serde(default)]
+    pub closed: bool,
+    /// An arrowhead at the end, along the last segment.
+    #[serde(default)]
+    pub arrow: bool,
+    pub paint: VectorPaint,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VectorRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    #[serde(default)]
+    pub radius: f32,
+    pub paint: VectorPaint,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VectorCircle {
+    pub x: f32,
+    pub y: f32,
+    /// In px, so dots stay round in a stretched scene.
+    pub radius: f32,
+    pub paint: VectorPaint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorAlign {
+    Start,
+    Center,
+    End,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Text in a scene. Lines break at `\n` only, `1.25 × size` apart; `x` is
+/// where they start, centre or end (`align`), `y` the middle of the block.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VectorText {
+    pub x: f32,
+    pub y: f32,
+    pub content: String,
+    pub size: f32,
+    pub color: Color,
+    pub weight: Weight,
+    #[serde(default)]
+    pub mono: bool,
+    pub align: VectorAlign,
+}
+
+/// A place in a scene that does something when tapped: `action` goes back
+/// as a [`crate::Request::ViewAction`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VectorHotspot {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    #[serde(default)]
+    pub radius: f32,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tooltip: String,
+}

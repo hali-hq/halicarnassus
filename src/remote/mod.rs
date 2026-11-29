@@ -20,6 +20,8 @@ mod lan;
 mod pairing;
 mod server;
 mod tailscale;
+mod view_nodes;
+pub mod views;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -76,6 +78,7 @@ static SHARED: LazyLock<Arc<Shared>> = LazyLock::new(|| {
         offer: Mutex::new(None),
         paths: Mutex::new(server::Paths::default()),
         plugins: Mutex::default(),
+        catalog: Mutex::default(),
         open: Arc::default(),
         unauthenticated_tailnet: Arc::default(),
         unauthenticated_lan: Arc::default(),
@@ -463,6 +466,9 @@ struct Conn {
 #[derive(Default)]
 struct Dirty {
     list: bool,
+    /// The render epoch moved (or a scene changed) while phones show
+    /// plugin views: render those again.
+    views: bool,
     threads: BTreeSet<String>,
     items: BTreeSet<String>,
     armed: bool,
@@ -472,6 +478,7 @@ struct Dirty {
 pub fn init(cx: &mut App) {
     let (tx, mut rx) = mpsc::unbounded();
     cx.set_global(Remote::new(tx));
+    views::init(cx);
     cx.spawn(async move |cx| {
         while let Some(inbound) = rx.next().await {
             cx.update(|cx| self::inbound(inbound, cx));
@@ -515,6 +522,7 @@ pub fn init(cx: &mut App) {
 /// they differ. After a restart a phone often connects before the plugins
 /// finish loading, and would otherwise keep the empty list.
 pub fn plugins_changed(cx: &App) {
+    catalog_changed(cx);
     let plugins: Vec<proto::PluginName> = cx
         .global::<crate::plugins::registry::PluginRegistry>()
         .names()
@@ -530,6 +538,24 @@ pub fn plugins_changed(cx: &App) {
     }
     let Some(remote) = cx.try_global::<Remote>() else { return };
     let event = ServerMessage::Event(proto::Event::Plugins { plugins });
+    for conn in remote.conns.values().filter(|c| c.mode == Mode::Full) {
+        conn.out.send(&event);
+    }
+}
+
+/// Keep what a Welcome says the plugins offer the phone up to date, and
+/// tell full connections when it changes.
+fn catalog_changed(cx: &App) {
+    let catalog = views::catalog(cx);
+    {
+        let mut shared = SHARED.catalog.lock().unwrap_or_else(|e| e.into_inner());
+        if *shared == catalog {
+            return;
+        }
+        shared.clone_from(&catalog);
+    }
+    let Some(remote) = cx.try_global::<Remote>() else { return };
+    let event = ServerMessage::Event(proto::Event::Catalog(catalog));
     for conn in remote.conns.values().filter(|c| c.mode == Mode::Full) {
         conn.out.send(&event);
     }
@@ -985,13 +1011,19 @@ pub fn cancel_pairing() {
 
 fn drop_connections_of(id: &str, cx: &mut App) {
     let remote = cx.global_mut::<Remote>();
-    remote.conns.retain(|_, conn| {
+    let mut dropped = Vec::new();
+    remote.conns.retain(|conn_id, conn| {
         let keep = conn.device != id;
         if !keep {
             conn.out.hang_up_now();
+            dropped.push(*conn_id);
         }
         keep
     });
+    for conn in dropped {
+        views::closed(conn, cx);
+    }
+    let remote = cx.global_mut::<Remote>();
     let (gone, kept) =
         std::mem::take(&mut remote.uploads).into_iter().partition(|(_, d, _)| d == id);
     remote.uploads = kept;
@@ -1765,6 +1797,7 @@ fn inbound(inbound: Inbound, cx: &mut App) {
             settings_changed(cx);
         }
         Inbound::Closed { conn } => {
+            views::closed(conn, cx);
             let remote = cx.global_mut::<Remote>();
             if remote.conns.remove(&conn).is_some() && !has_full(remote) {
                 remote.sent_projects.clear();
@@ -1843,6 +1876,8 @@ fn welcome(out: &Outbox, cx: &mut App) {
     // change since then reached the connections there were, not this one.
     let plugins = SHARED.plugins.lock().unwrap_or_else(|e| e.into_inner()).clone();
     out.send(&ServerMessage::Event(proto::Event::Plugins { plugins }));
+    let catalog = SHARED.catalog.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    out.send(&ServerMessage::Event(proto::Event::Catalog(catalog)));
     for summary in threads.values() {
         out.send(&ServerMessage::Event(proto::Event::Thread(summary.clone())));
     }
@@ -1905,6 +1940,10 @@ fn arm_flush(cx: &mut App) {
 fn flush(cx: &mut App) {
     let remote = cx.global_mut::<Remote>();
     let dirty = std::mem::take(&mut remote.dirty);
+    if dirty.views {
+        views::refresh(cx);
+    }
+    let remote = cx.global_mut::<Remote>();
     if !has_full(remote) {
         return;
     }
@@ -2132,6 +2171,29 @@ async fn answer(
     match request {
         Request::Hello { .. } => Err("This connection said hello already.".into()),
         Request::Unknown => Err("The Mac's app doesn't know that request: update it.".into()),
+        Request::MountView { view, show, props, width, height, form_factor } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            views::mount(conn, view, &show, props, (width, height), form_factor, cx)?;
+            Ok(Response::Done)
+        }),
+        Request::ResizeView { view, width, height } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            views::resize(conn, view, (width, height), cx)?;
+            Ok(Response::Done)
+        }),
+        Request::UnmountView { view } => cx.update(|cx| {
+            views::unmount(conn, view, cx);
+            Ok(Response::Done)
+        }),
+        Request::ViewAction { view, rev: _, action } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            views::action(conn, view, action, cx)?;
+            Ok(Response::Done)
+        }),
+        Request::Icon { name } => {
+            let scene = cx.background_executor().spawn(async move { views::icon(&name) }).await;
+            Ok(Response::Icon { scene })
+        }
         Request::Models { cwd } => {
             // Which project's defaults: resolved off the main thread, as for
             // a new thread; a folder that's in none gets the global default.
@@ -2374,6 +2436,11 @@ fn read_image(path: &std::path::Path, permit: &server::Permit) -> Result<Respons
     use std::io::Read as _;
     let media_type =
         crate::attachments::media_type_for(path).ok_or("That isn't an image.")?.to_owned();
+    // The app's own secrets (the phones' tokens) are never served, whatever
+    // handed out the ref (`Images::file` promises this check).
+    if is_secret(path) {
+        return Err("No such image.".into());
+    }
     let (file, meta) = crate::plugins::fs::open_regular_file(path)
         .map_err(|err| format!("Couldn't read it: {err}"))?;
     if meta.len() > MAX_IMAGE {
@@ -2858,6 +2925,7 @@ mod tests {
             offer: Mutex::new(None),
             paths: Mutex::default(),
             plugins: Mutex::default(),
+            catalog: Mutex::default(),
             open: Arc::default(),
             unauthenticated_tailnet: Arc::default(),
             unauthenticated_lan: Arc::default(),

@@ -317,7 +317,7 @@ const MAX_TREE_DEPTH: usize = 512;
 /// `MAX_TREE_DEPTH`. Plugins send their trees flat, and drawing indexes and
 /// recurses without checking, so a bad index would panic the app and a
 /// cycle would run it out of stack.
-fn check_tree(nodes: &[t::Node]) -> Result<(), String> {
+pub(crate) fn check_tree(nodes: &[t::Node]) -> Result<(), String> {
     let mut seen = vec![false; nodes.len()];
     let mut stack = vec![(nodes.len() - 1, 1)];
     while let Some((ix, depth)) = stack.pop() {
@@ -714,23 +714,14 @@ impl PluginView {
         if self.frozen || !self.history_ready {
             return false;
         }
-        let epoch = cx.try_global::<RenderEpoch>().map_or(0, |e| e.0);
-        let generation = registry::generation(&self.plugin, cx);
-        // Nothing it cares about changed since (see `interests`).
-        if let Some((at, g, size)) = self.rendered
-            && g == generation
-            && size == self.size
-            && !interests::changed_since(&self.plugin, self.view_id, at, cx)
-        {
-            return false;
-        }
-        if trace_views() {
-            eprintln!(
-                "[view] {}/{} render view={} epoch={epoch} gen={generation}",
-                self.plugin, self.surface, self.view_id
-            );
-        }
-        let rebuilt = self.rendered.is_some_and(|(_, g, _)| g != generation);
+        let (view, size) = (self.view_id, self.size);
+        let record = &self.record;
+        let info = || screen::DrawnView { record: record.clone(), size }.info();
+        let (nodes, rebuilt) =
+            match render_view(&self.plugin, view, size, info, &mut self.rendered, cx) {
+                Rendered::Skipped => return false,
+                Rendered::Nodes { nodes, rebuilt } => (nodes, rebuilt),
+            };
         if rebuilt {
             // A new build of the plugin: rows may render differently now.
             self.list_generation += 1;
@@ -740,12 +731,7 @@ impl PluginView {
                 entry.state.remeasure();
             }
         }
-        self.rendered = Some((epoch, generation, self.size));
-        let info = self.info();
-        let check = interests::render_check(&self.plugin, self.view_id, cx);
-        let nodes = match registry::call(&self.plugin, cx, |p, s| {
-            with_read_check(s, check, info.id, |s| p.call_render(s, &info))
-        }) {
+        let nodes = match nodes {
             Ok(nodes) => nodes,
             Err(err) => {
                 let same = self.error.as_ref() == Some(&err);
@@ -2903,6 +2889,54 @@ fn sized_in(around: Around, styles: &[t::Style]) -> bool {
         Flow::Block => false,
     };
     grows && along && stretched
+}
+
+/// What [`render_view`] did.
+pub(crate) enum Rendered {
+    /// Nothing the view cares about changed since its last render.
+    Skipped,
+    /// It rendered: its nodes (or why it failed), and whether this is a new
+    /// build of the plugin since the last render.
+    Nodes { nodes: Result<Vec<t::Node>, String>, rebuilt: bool },
+}
+
+/// Call view `view`'s `render` (`info` makes its `view-info`), unless
+/// nothing it cares about changed since it last did (`rendered`: the epoch,
+/// plugin generation and size of that render, updated here). The
+/// window-free part of a render, shared by the views in the Mac's window and
+/// those a phone mounted (`remote::views`).
+pub(crate) fn render_view(
+    plugin: &str,
+    view: u64,
+    size: (f32, f32),
+    info: impl FnOnce() -> t::ViewInfo,
+    rendered: &mut Option<(u64, u64, (f32, f32))>,
+    cx: &mut App,
+) -> Rendered {
+    let epoch = cx.try_global::<RenderEpoch>().map_or(0, |e| e.0);
+    let generation = registry::generation(plugin, cx);
+    // Nothing it cares about changed since (see `interests`).
+    if let Some((at, g, s)) = *rendered
+        && g == generation
+        && s == size
+        && !interests::changed_since(plugin, view, at, cx)
+    {
+        return Rendered::Skipped;
+    }
+    let info = info();
+    if trace_views() {
+        eprintln!(
+            "[view] {plugin}/{} render view={} epoch={epoch} gen={generation}",
+            info.surface, info.id
+        );
+    }
+    let rebuilt = rendered.is_some_and(|(_, g, _)| g != generation);
+    *rendered = Some((epoch, generation, size));
+    let check = interests::render_check(plugin, info.id, cx);
+    let nodes = registry::call(plugin, cx, |p, s| {
+        with_read_check(s, check, info.id, |s| p.call_render(s, &info))
+    });
+    Rendered::Nodes { nodes, rebuilt }
 }
 
 /// `HAL_TRACE_VIEWS=1`: log each plugin render ("render") and each time GPUI

@@ -90,6 +90,7 @@ impl DrawnView {
             reference: self.record.reference.to_string(),
             width: self.size.0,
             height: self.size.1,
+            form_factor: t::FormFactor::Desktop,
         }
     }
 }

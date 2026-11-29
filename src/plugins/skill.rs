@@ -434,6 +434,13 @@ Read these before writing code:
 - Adapting to the space: `view.width`/`view.height` in `render` are the view's size in px
   (0 before the first layout); the view renders again when they change. Use them to collapse
   a toolbar in a narrow pane (the composer does this).
+- Phones: the mobile app can show a panel (a code block's `fence-info` panel, say) on the
+  phone, drawn natively from your nodes while your plugin keeps running on the Mac.
+  `view.form_factor` says where it's shown: `Desktop` in the Mac's window, `Phone` or `Tablet`
+  in the app (there `view.height` is 0 for a view as tall as it draws). On a phone, draw a
+  phone layout on purpose: one column, touch targets at least 44 px, nothing that needs hover
+  or keys (a tap fires `click`, a long press `right-click`). A copy there reaches the phone's
+  clipboard; opening things, focus and modals don't happen on the Mac.
 - Terminals: with `"process"` in the manifest's `capabilities`, spawn a process with
   `host::process_spawn(id, &SpawnOptions {{ pty: Some((24, 80)), .. }})` (an empty `command` is
   the user's login shell) and show it with `terminal(id)`. The host does the emulation, keys,

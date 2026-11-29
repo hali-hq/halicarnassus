@@ -44,6 +44,7 @@ impl Fixture {
             offer: Mutex::new(None),
             paths: Mutex::new(Paths { mac_id: "0123456789abcdef".into(), ..Paths::default() }),
             plugins: Mutex::default(),
+            catalog: Mutex::default(),
             open: Arc::default(),
             unauthenticated_tailnet: Arc::default(),
             unauthenticated_lan: Arc::default(),

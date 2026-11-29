@@ -623,6 +623,27 @@ impl PluginRegistry {
         found.map(|(_, panel)| panel)
     }
 
+    /// Every fenced block language a running plugin draws, and the panel
+    /// ("<plugin-id>/<panel>") that does, as [`Self::fence_for`] resolves
+    /// it: what the phone's catalog offers. Sorted by language, lowercased.
+    pub fn fence_claims(&self, config: &UiConfig) -> Vec<(String, String)> {
+        let mut languages: Vec<String> = self
+            .entries
+            .iter()
+            .filter_map(|e| e.manifest.as_ref())
+            .flat_map(|m| m.fences.iter().map(|f| f.language.to_ascii_lowercase()))
+            .collect();
+        languages.sort();
+        languages.dedup();
+        languages
+            .into_iter()
+            .filter_map(|language| {
+                let panel = self.fence_for(&language, config)?;
+                Some((language, panel))
+            })
+            .collect()
+    }
+
     /// Panels that show a kind of reference ("<plugin-id>/<panel>"): they
     /// need one, so they're not worth listing as panels on their own.
     pub fn viewer_panels(&self, config: &UiConfig) -> Vec<String> {
@@ -1167,6 +1188,25 @@ thread_local! {
     /// the plugin opens meanwhile goes to that thread's workspace, quietly.
     static CALLING_THREAD: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    /// The phone connection whose tap is being handled (see
+    /// [`dispatch_from_phone`]): its effects don't land on the Mac's screen.
+    static PHONE_ORIGIN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`dispatch`] for a tap on remote connection `conn`'s phone: what the
+/// plugin asks for in handling it goes through
+/// [`crate::remote::views::phone_effects`] (a copy reaches the phone; opening,
+/// focusing and screenshots don't happen on the Mac).
+pub fn dispatch_from_phone(
+    conn: u64,
+    plugin_id: &str,
+    view: &t::ViewInfo,
+    event: t::UiEvent,
+    cx: &mut App,
+) {
+    let outer = PHONE_ORIGIN.replace(Some(conn));
+    dispatch(plugin_id, Some(view), event, cx);
+    PHONE_ORIGIN.set(outer);
 }
 
 /// The host asking a plugin's `call` export, not a `hal call` from a thread.
@@ -1352,6 +1392,7 @@ fn to_layout(event: t::UiEvent, cx: &mut App) -> bool {
         reference: String::new(),
         width: 0.,
         height: 0.,
+        form_factor: t::FormFactor::Desktop,
     };
     dispatch(&plugin, Some(&info), event, cx);
     true
@@ -1433,10 +1474,19 @@ fn defer_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
     let id = plugin_id.to_owned();
     let thread = CALLING_THREAD.with_borrow(Clone::clone);
     let principal = super::drive::for_plugin();
+    let phone = PHONE_ORIGIN.get();
     cx.defer(move |cx| {
+        let effects = match phone {
+            Some(conn) => crate::remote::views::phone_effects(conn, effects, cx),
+            None => effects,
+        };
+        // Still the phone's while they apply: a command or a call to a
+        // plugin they run is filtered too.
+        let outer = PHONE_ORIGIN.replace(phone);
         super::drive::as_plugin(principal, || {
             apply_effects_for(&id, effects, thread.as_deref(), cx);
         });
+        PHONE_ORIGIN.set(outer);
     });
 }
 
@@ -2911,6 +2961,31 @@ pub(crate) mod tests {
         app.executor().advance_clock(Duration::from_millis(10));
         app.run_until_parked();
         assert_eq!(probe::take(), [("dispatch", evil)]);
+    }
+
+    #[test]
+    fn a_phones_tap_copies_to_the_phone_and_lands_nothing_on_the_mac() {
+        let app = bare_app();
+        let sent = app.update(|cx| crate::remote::views::test_connection(1, cx));
+        app.update(|cx| {
+            // As `dispatch_from_phone` leaves it for the plugin's call.
+            PHONE_ORIGIN.set(Some(1));
+            defer_effects(
+                "user.evil",
+                vec![
+                    Effect::Copy("graph TD".into()),
+                    Effect::OpenUrl("https://example.com".into()),
+                    Effect::RequestRender,
+                ],
+                cx,
+            );
+            PHONE_ORIGIN.set(None);
+        });
+        // (Deferred: applied as the update ends.)
+        let sent = sent();
+        assert!(sent.iter().any(|m| m.contains("copy_text") && m.contains("graph TD")), "{sent:?}");
+        app.update(|cx| assert!(cx.read_from_clipboard().is_none(), "not the Mac's clipboard"));
+        assert_eq!(PHONE_ORIGIN.get(), None, "the origin doesn't outlive the effects");
     }
 
     #[test]

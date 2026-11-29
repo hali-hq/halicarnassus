@@ -69,14 +69,23 @@ impl RawPatch {
         &self.thread
     }
 
-    /// Make the views (parsing markdown), naming `plugins` as the Mac does.
-    pub(crate) fn finish(self, plugins: &[proto::PluginName]) -> TranscriptPatch {
+    /// Make the views (parsing markdown), naming `plugins` as the Mac does
+    /// and marking the code blocks `fences` claims.
+    pub(crate) fn finish(
+        self,
+        plugins: &[proto::PluginName],
+        fences: &[proto::FenceClaim],
+    ) -> TranscriptPatch {
         TranscriptPatch {
             thread: self.thread,
             reset: self.reset,
             earlier: to_i64(self.earlier),
             len: to_i64(self.len),
-            items: self.items.iter().map(|(item, ix)| item_view(item, *ix, plugins)).collect(),
+            items: self
+                .items
+                .iter()
+                .map(|(item, ix)| item_view(item, *ix, plugins, fences))
+                .collect(),
             loaded: self.loaded,
             loading_earlier: self.loading_earlier,
             error: self.error,
@@ -243,6 +252,15 @@ impl Transcript {
         }
     }
 
+    /// Mark its replies as changed: which code blocks plugins draw did.
+    pub(crate) fn touch_replies(&mut self) {
+        for (i, item) in self.items.iter().enumerate() {
+            if matches!(&item.kind, proto::ItemKind::Assistant { .. }) {
+                self.changed.insert(i);
+            }
+        }
+    }
+
     /// What changed since the last patch, if anything did.
     pub(crate) fn take_patch(&mut self, thread: &str) -> Option<RawPatch> {
         if !self.reset && !self.touched && self.changed.is_empty() {
@@ -319,7 +337,7 @@ pub(crate) mod tests {
 
     impl Transcript {
         fn patch(&mut self) -> Option<TranscriptPatch> {
-            self.take_patch("t").map(|patch| patch.finish(&[]))
+            self.take_patch("t").map(|patch| patch.finish(&[], &[]))
         }
     }
 

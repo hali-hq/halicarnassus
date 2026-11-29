@@ -1,0 +1,891 @@
+//! Plugin views as the fake Mac draws them: a catalog claiming `mermaid` and
+//! `vega-lite` for `panel:hal.diagrams/fence`, fence trees shaped like
+//! `hal.diagrams`' (a header with the kind, icon buttons and a copy action;
+//! the drawing as a vector scene with a hotspot; an error card for a block it
+//! can't draw), `panel:fake/kitchen-sink` with every kind and style in the
+//! schema, and icons for the names those trees use.
+
+use std::collections::{HashMap, HashSet};
+
+use hal_remote_proto::view::{
+    Align, Color, EventKind, Gradient, Handler, Justify, Length, NodeKind, OverlayAnchor, Style,
+    VectorAlign, VectorCircle, VectorFit, VectorHotspot, VectorPaint, VectorPath, VectorRect,
+    VectorScene, VectorSegment, VectorShape, VectorText, Weight,
+};
+use hal_remote_proto::{
+    Catalog, Event, FenceClaim, FormFactor, ImageRef, MAX_VIEWS, ServerMessage, ViewNode,
+};
+
+const DIAGRAMS: &str = "hal.diagrams";
+const FENCE: &str = "panel:hal.diagrams/fence";
+const KITCHEN_SINK: &str = "panel:fake/kitchen-sink";
+
+/// What the Welcome and `Event::Catalog` say.
+pub fn catalog() -> Catalog {
+    let claim = |language: &str| FenceClaim {
+        language: language.into(),
+        plugin: DIAGRAMS.into(),
+        panel: "fence".into(),
+    };
+    Catalog { fences: vec![claim("mermaid"), claim("vega-lite")] }
+}
+
+struct View {
+    show: String,
+    props: String,
+    width: f32,
+    rev: u64,
+    /// "Copied" shows on the copy button.
+    copied: bool,
+    /// The actions the last tree sent, which are the only ones taken.
+    actions: HashSet<String>,
+    /// The link handler's prefix, if the last tree had one.
+    link: Option<String>,
+}
+
+/// Every connection's mounted views.
+#[derive(Default)]
+pub struct Views {
+    views: HashMap<(u64, u64), View>,
+    /// Scenes each mounted view was sent: (conn, view, plugin/name,
+    /// version). Per view, as the protocol says: a view mounted again gets
+    /// its scenes again (the app may have dropped them meanwhile).
+    sent: HashSet<(u64, u64, String, u64)>,
+}
+
+/// What an action did: frames to send now, and whether to clear "Copied"
+/// in two seconds.
+pub struct Acted {
+    pub frames: Vec<String>,
+    pub uncopy_later: bool,
+}
+
+fn event(event: Event) -> String {
+    serde_json::to_string(&ServerMessage::Event(event)).unwrap_or_default()
+}
+
+impl Views {
+    pub fn mount(
+        &mut self,
+        conn: u64,
+        view: u64,
+        show: String,
+        props: String,
+        width: f32,
+        form_factor: FormFactor,
+    ) -> Result<Vec<String>, String> {
+        if self.views.contains_key(&(conn, view)) {
+            return Err("That view is already mounted".into());
+        }
+        if self.views.keys().filter(|(c, _)| *c == conn).count() >= MAX_VIEWS {
+            return Err("Too many views".into());
+        }
+        if show != FENCE && show != KITCHEN_SINK {
+            return Err(format!("No panel “{show}”"));
+        }
+        eprintln!("conn {conn}: mounted view {view} ({show}, {width} wide, {form_factor:?})");
+        let v =
+            View { show, props, width, rev: 0, copied: false, actions: HashSet::new(), link: None };
+        self.views.insert((conn, view), v);
+        Ok(self.render(conn, view))
+    }
+
+    pub fn resize(&mut self, conn: u64, view: u64, width: f32) -> Result<Vec<String>, String> {
+        let v = self.views.get_mut(&(conn, view)).ok_or("No such view")?;
+        v.width = width;
+        Ok(self.render(conn, view))
+    }
+
+    pub fn unmount(&mut self, conn: u64, view: u64) {
+        self.views.remove(&(conn, view));
+        self.sent.retain(|(c, v, _, _)| (*c, *v) != (conn, view));
+    }
+
+    pub fn closed(&mut self, conn: u64) {
+        self.views.retain(|(c, _), _| *c != conn);
+        self.sent.retain(|(c, _, _, _)| *c != conn);
+    }
+
+    pub fn action(&mut self, conn: u64, view: u64, action: &str) -> Result<Acted, String> {
+        let v = self.views.get_mut(&(conn, view)).ok_or("No such view")?;
+        let linked = v.link.as_deref().is_some_and(|l| action.starts_with(l));
+        if !v.actions.contains(action) && !linked {
+            return Err("That action isn't in the view".into());
+        }
+        eprintln!("conn {conn}: view {view} action {action}");
+        let mut frames = Vec::new();
+        let mut uncopy_later = false;
+        if action == "copy" {
+            let source = fence_props(&v.props).map(|(_, s)| s).unwrap_or_default();
+            frames.push(event(Event::CopyText { text: source }));
+            v.copied = true;
+            uncopy_later = true;
+        } else if action == "kitchen:copy" {
+            frames.push(event(Event::CopyText { text: "From the kitchen sink".into() }));
+        }
+        frames.extend(self.render(conn, view));
+        Ok(Acted { frames, uncopy_later })
+    }
+
+    /// "Copied" is over.
+    pub fn uncopy(&mut self, conn: u64, view: u64) -> Vec<String> {
+        match self.views.get_mut(&(conn, view)) {
+            Some(v) if v.copied => {
+                v.copied = false;
+                self.render(conn, view)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The scenes the connection lacks, then the tree.
+    fn render(&mut self, conn: u64, view: u64) -> Vec<String> {
+        let Some(v) = self.views.get_mut(&(conn, view)) else { return Vec::new() };
+        let (plugin, nodes, scenes) = if v.show == KITCHEN_SINK {
+            let (nodes, scenes) = kitchen_sink(v.width);
+            ("fake".to_owned(), nodes, scenes)
+        } else {
+            let (nodes, scenes) = fence(&v.props, v.copied);
+            (DIAGRAMS.to_owned(), nodes, scenes)
+        };
+        v.rev += 1;
+        v.actions = nodes.iter().flat_map(|n| n.on.iter().map(|h| h.action.clone())).collect();
+        v.link = nodes
+            .iter()
+            .flat_map(|n| &n.on)
+            .find(|h| h.event == EventKind::Link)
+            .map(|h| h.action.clone());
+        for (_, scene) in &scenes {
+            for shape in &scene.shapes {
+                if let VectorShape::Hotspot(h) = shape {
+                    v.actions.insert(h.action.clone());
+                }
+            }
+        }
+        let rev = v.rev;
+        let mut frames = Vec::new();
+        for (name, scene) in scenes {
+            // The version is the scene's own hash: a new drawing, a new version.
+            let version = hash(&serde_json::to_string(&scene).unwrap_or_default());
+            if self.sent.insert((conn, view, format!("{plugin}/{name}"), version)) {
+                frames.push(event(Event::Scene { plugin: plugin.clone(), name, version, scene }));
+            }
+        }
+        frames.push(event(Event::View { view, rev, plugin, nodes }));
+        frames
+    }
+}
+
+fn hash(text: &str) -> u64 {
+    // FNV-1a: stable across runs, unlike the std hasher.
+    text.bytes()
+        .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+}
+
+fn fence_props(props: &str) -> Option<(String, String)> {
+    let value: serde_json::Value = serde_json::from_str(props).ok()?;
+    Some((value["lang"].as_str()?.to_owned(), value["source"].as_str()?.to_owned()))
+}
+
+// ---------------------------------------------------------------------------
+// Building trees
+
+/// A flat tree under construction; the root goes last.
+#[derive(Default)]
+struct Tree {
+    nodes: Vec<ViewNode>,
+}
+
+impl Tree {
+    fn add(&mut self, kind: NodeKind, style: Vec<Style>, children: Vec<u32>) -> u32 {
+        self.nodes.push(ViewNode { style, children, ..ViewNode::new(kind) });
+        (self.nodes.len() - 1) as u32
+    }
+
+    fn on(&mut self, node: u32, event: EventKind, action: &str) {
+        self.nodes[node as usize].on.push(Handler { event, action: action.into() });
+    }
+
+    fn tooltip(&mut self, node: u32, tooltip: &str) {
+        self.nodes[node as usize].tooltip = Some(tooltip.into());
+    }
+
+    fn id(&mut self, node: u32, id: &str) {
+        self.nodes[node as usize].id = Some(id.into());
+    }
+
+    fn text(&mut self, content: &str, style: Vec<Style>) -> u32 {
+        self.add(NodeKind::Text { content: content.into(), selectable: false }, style, vec![])
+    }
+}
+
+fn token(name: &str) -> Color {
+    Color::Token(name.into())
+}
+
+/// A fenced block as `hal.diagrams` draws it.
+fn fence(props: &str, copied: bool) -> (Vec<ViewNode>, Vec<(String, VectorScene)>) {
+    let mut t = Tree::default();
+    let (lang, source) = fence_props(props).unwrap_or_default();
+    let drawn = match lang.as_str() {
+        "mermaid" if source.trim_start().starts_with("graph") && source.contains("-->") => {
+            Ok(flowchart())
+        }
+        "vega-lite" if source.trim_start().starts_with('{') => Ok(bar_chart()),
+        "mermaid" => Err("expected a graph with at least one edge (A --> B)"),
+        _ => Err("this isn't a spec the fake host draws"),
+    };
+    // The header: the kind, then the buttons.
+    let kind = t.text(
+        if lang == "mermaid" { "Mermaid · flowchart" } else { "Vega-Lite · bar chart" },
+        vec![],
+    );
+    let mut buttons = Vec::new();
+    let button = |t: &mut Tree, icon: &str, action: &str, tip: &str, color: Option<&str>| {
+        let i = t.add(
+            NodeKind::Icon(icon.into()),
+            vec![Style::W(Length::Px(16.0)), Style::H(Length::Px(16.0))],
+            vec![],
+        );
+        let mut style = vec![
+            Style::P(6.0),
+            Style::Rounded(6.0),
+            Style::Items(Align::Center),
+            Style::Justify(Justify::Center),
+        ];
+        if let Some(c) = color {
+            style.push(Style::TextColor(token(c)));
+        }
+        let b = t.add(NodeKind::Container, style, vec![i]);
+        t.on(b, EventKind::Click, action);
+        t.tooltip(b, tip);
+        b
+    };
+    if drawn.is_ok() {
+        buttons.push(button(&mut t, "maximize", "expand", "Expand", None));
+        buttons.push(button(&mut t, "image", "copy-png", "Copy as PNG", None));
+    }
+    let (icon, tip, color) = if copied {
+        ("check", "Copied source", Some("success"))
+    } else {
+        ("copy", "Copy source", None)
+    };
+    buttons.push(button(&mut t, icon, "copy", tip, color));
+    let row = t.add(NodeKind::Container, vec![Style::FlexRow, Style::Gap(2.0)], buttons);
+    let header = t.add(
+        NodeKind::Container,
+        vec![
+            Style::FlexRow,
+            Style::Items(Align::Center),
+            Style::Justify(Justify::Between),
+            Style::Pl(12.0),
+            Style::Pr(6.0),
+            Style::Py(2.0),
+            Style::BorderB(1.0),
+            Style::BorderColor(token("border")),
+            Style::TextSize(12.0),
+            Style::TextColor(token("text-faint")),
+        ],
+        vec![kind, row],
+    );
+    let mut scenes = Vec::new();
+    let body = match drawn {
+        Ok((name, scene)) => {
+            let aspect = scene.width / scene.height;
+            let picture = t.add(
+                NodeKind::Vector(name.clone()),
+                vec![
+                    Style::W(Length::Fraction(1.0)),
+                    Style::MaxW(Length::Px(scene.width)),
+                    Style::AspectRatio(aspect),
+                ],
+                vec![],
+            );
+            scenes.push((name, scene));
+            t.add(
+                NodeKind::Container,
+                vec![
+                    Style::W(Length::Fraction(1.0)),
+                    Style::P(12.0),
+                    Style::FlexRow,
+                    Style::Justify(Justify::Center),
+                ],
+                vec![picture],
+            )
+        }
+        Err(why) => {
+            let code = t.add(
+                NodeKind::Text { content: source.clone(), selectable: true },
+                vec![Style::Nowrap],
+                vec![],
+            );
+            let scroller = t.add(
+                NodeKind::Container,
+                vec![
+                    Style::Px(12.0),
+                    Style::Py(8.0),
+                    Style::Mono,
+                    Style::TextSize(12.5),
+                    Style::LineHeight(1.5),
+                    Style::TextColor(token("text")),
+                    Style::ScrollXOnly,
+                ],
+                vec![code],
+            );
+            t.id(scroller, "source");
+            let note = t.text(&format!("Not drawn: {why}"), vec![]);
+            let footer = t.add(
+                NodeKind::Container,
+                vec![
+                    Style::Px(12.0),
+                    Style::Py(6.0),
+                    Style::BorderT(1.0),
+                    Style::BorderColor(token("border")),
+                    Style::TextSize(12.0),
+                    Style::TextColor(token("text-faint")),
+                ],
+                vec![note],
+            );
+            t.add(
+                NodeKind::Container,
+                vec![Style::FlexCol, Style::W(Length::Fraction(1.0))],
+                vec![scroller, footer],
+            )
+        }
+    };
+    t.add(
+        NodeKind::Container,
+        vec![
+            Style::FlexCol,
+            Style::W(Length::Fraction(1.0)),
+            Style::Rounded(8.0),
+            Style::Border(1.0),
+            Style::BorderColor(token("border")),
+            Style::Bg(token("code-bg")),
+            Style::OverflowHidden,
+        ],
+        vec![header, body],
+    );
+    (t.nodes, scenes)
+}
+
+fn paint(fill: Option<Color>, stroke: Option<Color>, width: f32) -> VectorPaint {
+    VectorPaint { fill, stroke, stroke_width: width, dash: None }
+}
+
+fn label(x: f32, y: f32, content: &str, color: Color) -> VectorShape {
+    VectorShape::Text(VectorText {
+        x,
+        y,
+        content: content.into(),
+        size: 14.0,
+        color,
+        weight: Weight::Medium,
+        mono: false,
+        align: VectorAlign::Center,
+    })
+}
+
+/// A two-node flowchart, A → B, A a hotspot.
+fn flowchart() -> (String, VectorScene) {
+    let boxed = |x: f32| {
+        VectorShape::Rect(VectorRect {
+            x,
+            y: 20.0,
+            w: 100.0,
+            h: 44.0,
+            radius: 6.0,
+            paint: paint(Some(token("surface-raised")), Some(token("accent")), 1.5),
+        })
+    };
+    let edge = VectorShape::Path(VectorPath {
+        start: (130.0, 42.0),
+        segments: vec![VectorSegment::CubicTo(((160.0, 42.0), (170.0, 42.0), (200.0, 42.0)))],
+        closed: false,
+        arrow: true,
+        paint: VectorPaint {
+            dash: Some((4.0, 3.0)),
+            ..paint(None, Some(token("text-muted")), 1.5)
+        },
+    });
+    let scene = VectorScene {
+        width: 330.0,
+        height: 84.0,
+        fit: VectorFit::Contain,
+        shapes: vec![
+            boxed(30.0),
+            boxed(200.0),
+            edge,
+            label(80.0, 42.0, "Start", token("text")),
+            label(250.0, 42.0, "Done", token("text")),
+            VectorShape::Hotspot(VectorHotspot {
+                x: 30.0,
+                y: 20.0,
+                w: 100.0,
+                h: 44.0,
+                radius: 6.0,
+                action: "node:A".into(),
+                tooltip: "Start\nthe first step".into(),
+            }),
+        ],
+    };
+    ("diagram-flow".into(), scene)
+}
+
+/// Three bars, stretched to the box.
+fn bar_chart() -> (String, VectorScene) {
+    let bar = |x: f32, h: f32, series: &str| {
+        VectorShape::Rect(VectorRect {
+            x,
+            y: 100.0 - h,
+            w: 20.0,
+            h,
+            radius: 2.0,
+            paint: paint(Some(token(series)), None, 0.0),
+        })
+    };
+    let axis = VectorShape::Path(VectorPath {
+        start: (0.0, 100.0),
+        segments: vec![VectorSegment::LineTo((100.0, 100.0))],
+        closed: false,
+        arrow: false,
+        paint: paint(None, Some(token("border-strong")), 1.0),
+    });
+    let dot = VectorShape::Circle(VectorCircle {
+        x: 80.0,
+        y: 10.0,
+        radius: 4.0,
+        paint: paint(Some(Color::Faded("accent".into(), 0.6)), None, 0.0),
+    });
+    let scene = VectorScene {
+        width: 100.0,
+        height: 100.0,
+        fit: VectorFit::Stretch,
+        shapes: vec![
+            bar(10.0, 40.0, "series-1"),
+            bar(40.0, 70.0, "series-2"),
+            bar(70.0, 90.0, "series-3"),
+            axis,
+            dot,
+        ],
+    };
+    ("chart-bars".into(), scene)
+}
+
+/// Every kind and style in the schema, for the apps' interpreters.
+fn kitchen_sink(width: f32) -> (Vec<ViewNode>, Vec<(String, VectorScene)>) {
+    let mut t = Tree::default();
+    let mut sections = Vec::new();
+    let heading = |t: &mut Tree, title: &str| {
+        t.text(
+            title,
+            vec![Style::FontWeight(Weight::Semibold), Style::TextSize(15.0), Style::Mt(8.0)],
+        )
+    };
+
+    // Text styles, inherited from a box.
+    let h = heading(&mut t, "Text");
+    let plain = t.text(&format!("Plain text, the view is {width} wide"), vec![]);
+    let styled = [
+        ("Bold", Style::FontWeight(Weight::Bold)),
+        ("Light", Style::FontWeight(Weight::Light)),
+        ("Medium", Style::FontWeight(Weight::Medium)),
+        ("Italic", Style::Italic),
+        ("Mono", Style::Mono),
+        ("Underline", Style::Underline),
+        ("Strikethrough", Style::Strikethrough),
+        ("Muted", Style::TextColor(token("text-muted"))),
+        ("Accent faded", Style::TextColor(Color::Faded("accent".into(), 0.6))),
+        ("Literal red", Style::TextColor(Color::Rgba(0xff44_44ff))),
+        ("Large", Style::TextSize(20.0)),
+        ("Tall lines", Style::LineHeight(2.0)),
+    ]
+    .map(|(text, style)| t.text(text, vec![style]));
+    let wrapped = t.add(
+        NodeKind::Container,
+        vec![Style::FlexRow, Style::FlexWrap, Style::Gap(8.0)],
+        styled.to_vec(),
+    );
+    let truncated = t.text(
+        "A long line that's cut short with an ellipsis rather than wrapping onto the next one",
+        vec![Style::Truncate],
+    );
+    let nowrap = t.text("No wrap: this line runs on past the edge of its box", vec![Style::Nowrap]);
+    let centred = t.text("Centred", vec![Style::TextCenter, Style::W(Length::Fraction(1.0))]);
+    let right = t.text("Right", vec![Style::TextRight, Style::W(Length::Fraction(1.0))]);
+    let selectable = t.add(
+        NodeKind::Text { content: "Selectable inside a tappable box".into(), selectable: true },
+        vec![],
+        vec![],
+    );
+    let tappable = t.add(
+        NodeKind::Container,
+        vec![Style::P(8.0), Style::Bg(token("surface-raised")), Style::Rounded(6.0)],
+        vec![selectable],
+    );
+    t.on(tappable, EventKind::Click, "kitchen:copy");
+    t.on(tappable, EventKind::RightClick, "kitchen:menu");
+    t.tooltip(tappable, "Tap to copy");
+    let inherit = t.add(
+        NodeKind::Container,
+        vec![Style::FlexCol, Style::Gap(4.0), Style::TextColor(token("text"))],
+        vec![plain, wrapped, truncated, nowrap, centred, right, tappable],
+    );
+    sections.extend([h, inherit]);
+
+    // Markdown, with a link handler.
+    let h = heading(&mut t, "Markdown");
+    let md = t.add(
+        NodeKind::Markdown(
+            "**Bold**, *italic*, `code`, a [web link](https://example.com) and a [task](mention:task:T-1).\n\n- one\n- two\n\n```rust\nfn main() {}\n```".into(),
+        ),
+        vec![],
+        vec![],
+    );
+    t.on(md, EventKind::Link, "link:");
+    let web =
+        t.add(NodeKind::WebMarkdown("Web markdown, drawn as **markdown**.".into()), vec![], vec![]);
+    sections.extend([h, md, web]);
+
+    // Icons, an image, a vector scene, a spinner.
+    let h = heading(&mut t, "Icons, image, vector, spinner");
+    let icons: Vec<u32> = ["copy", "check", "maximize", "image"]
+        .iter()
+        .map(|name| {
+            t.add(
+                NodeKind::Icon((*name).into()),
+                vec![Style::W(Length::Px(20.0)), Style::H(Length::Px(20.0))],
+                vec![],
+            )
+        })
+        .collect();
+    let tinted = t.add(
+        NodeKind::Icon("check".into()),
+        vec![
+            Style::W(Length::Px(20.0)),
+            Style::H(Length::Px(20.0)),
+            Style::TextColor(token("success")),
+        ],
+        vec![],
+    );
+    let spinner = t.add(NodeKind::Spinner, vec![], vec![]);
+    let mut row = icons;
+    row.extend([tinted, spinner]);
+    let icon_row = t.add(
+        NodeKind::Container,
+        vec![Style::FlexRow, Style::Gap(12.0), Style::Items(Align::Center)],
+        row,
+    );
+    let image = t.add(
+        NodeKind::Image(ImageRef("icon".into())),
+        vec![
+            Style::W(Length::Px(64.0)),
+            Style::H(Length::Px(64.0)),
+            Style::ObjectCover,
+            Style::Rounded(12.0),
+        ],
+        vec![],
+    );
+    let (flow_name, flow) = flowchart();
+    let vector = t.add(
+        NodeKind::Vector(flow_name.clone()),
+        vec![
+            Style::W(Length::Fraction(1.0)),
+            Style::AspectRatio(flow.width / flow.height),
+            Style::PanZoom,
+        ],
+        vec![],
+    );
+    sections.extend([h, icon_row, image, vector]);
+
+    // Layout: flex, grow and shrink, alignment, sizes, spacing, position.
+    let h = heading(&mut t, "Layout");
+    let swatch = |t: &mut Tree, label: &str, mut style: Vec<Style>| {
+        let text = t.text(label, vec![Style::TextColor(token("app-bg"))]);
+        style.extend([Style::Bg(token("accent")), Style::P(6.0), Style::Rounded(4.0)]);
+        t.add(NodeKind::Container, style, vec![text])
+    };
+    let a = swatch(&mut t, "grow 1", vec![Style::Grow(1.0)]);
+    let b = swatch(&mut t, "grow 2", vec![Style::Grow(2.0)]);
+    let c = swatch(&mut t, "no shrink", vec![Style::Shrink(0.0), Style::SelfAlign(Align::End)]);
+    let grow = t.add(
+        NodeKind::Container,
+        vec![
+            Style::FlexRow,
+            Style::Gap(6.0),
+            Style::H(Length::Px(60.0)),
+            Style::Items(Align::Start),
+            Style::Justify(Justify::Around),
+        ],
+        vec![a, b, c],
+    );
+    let justify: Vec<u32> = [Justify::Start, Justify::Center, Justify::End, Justify::Between]
+        .into_iter()
+        .map(|j| {
+            let x = swatch(&mut t, "a", vec![]);
+            let y = swatch(&mut t, "b", vec![]);
+            t.add(
+                NodeKind::Container,
+                vec![
+                    Style::FlexRow,
+                    Style::Justify(j),
+                    Style::Items(Align::Baseline),
+                    Style::Gap(4.0),
+                ],
+                vec![x, y],
+            )
+        })
+        .collect();
+    let justified = t.add(
+        NodeKind::Container,
+        vec![Style::FlexCol, Style::Gap(4.0), Style::Items(Align::Stretch)],
+        justify,
+    );
+    let sized = swatch(
+        &mut t,
+        "sized",
+        vec![
+            Style::W(Length::Fraction(0.5)),
+            Style::MinW(Length::Px(120.0)),
+            Style::MaxW(Length::Px(240.0)),
+            Style::H(Length::Auto),
+            Style::MinH(Length::Px(30.0)),
+            Style::MaxH(Length::Px(80.0)),
+            Style::Mx(4.0),
+            Style::My(2.0),
+            Style::Mt(6.0),
+            Style::Mr(1.0),
+            Style::Mb(6.0),
+            Style::Ml(1.0),
+            Style::M(2.0),
+            Style::Pt(4.0),
+            Style::Pr(4.0),
+            Style::Pb(4.0),
+            Style::Pl(4.0),
+            Style::Px(8.0),
+            Style::Py(8.0),
+        ],
+    );
+    let badge = t.text("absolute", vec![Style::TextSize(10.0)]);
+    let pinned = t.add(
+        NodeKind::Container,
+        vec![
+            Style::Absolute,
+            Style::Top(4.0),
+            Style::Right(4.0),
+            Style::Bg(token("danger")),
+            Style::Px(4.0),
+            Style::Rounded(8.0),
+        ],
+        vec![badge],
+    );
+    let corner = t.add(
+        NodeKind::Container,
+        vec![
+            Style::Absolute,
+            Style::Bottom(4.0),
+            Style::Left(4.0),
+            Style::W(Length::Px(8.0)),
+            Style::H(Length::Px(8.0)),
+            Style::Bg(token("success")),
+            Style::Rounded(4.0),
+        ],
+        vec![],
+    );
+    let inset = t.add(
+        NodeKind::Container,
+        vec![
+            Style::Absolute,
+            Style::Inset(30.0),
+            Style::Border(1.0),
+            Style::BorderColor(token("border-strong")),
+        ],
+        vec![],
+    );
+    let positioned = t.add(
+        NodeKind::Container,
+        vec![
+            Style::Relative,
+            Style::H(Length::Px(90.0)),
+            Style::Bg(token("surface")),
+            Style::Rounded(8.0),
+        ],
+        vec![pinned, corner, inset],
+    );
+    sections.extend([h, grow, justified, sized, positioned]);
+
+    // Looks: backgrounds, borders, shadow, opacity, scrolling.
+    let h = heading(&mut t, "Look");
+    let gradient = t.add(
+        NodeKind::Container,
+        vec![
+            Style::H(Length::Px(40.0)),
+            Style::BgGradient(Gradient {
+                angle: 90.0,
+                start: token("accent"),
+                start_at: 0.0,
+                end: Color::Faded("accent".into(), 0.0),
+                end_at: 1.0,
+            }),
+            Style::Rounded(8.0),
+        ],
+        vec![],
+    );
+    let edges = t.add(
+        NodeKind::Container,
+        vec![
+            Style::H(Length::Px(30.0)),
+            Style::BorderT(1.0),
+            Style::BorderR(2.0),
+            Style::BorderB(3.0),
+            Style::BorderL(4.0),
+            Style::BorderColor(token("accent")),
+        ],
+        vec![],
+    );
+    let shadow = swatch(&mut t, "shadow, opacity 0.6", vec![Style::Shadow, Style::Opacity(0.6)]);
+    let chips: Vec<u32> =
+        (1..=12).map(|i| swatch(&mut t, &format!("chip {i}"), vec![Style::Shrink(0.0)])).collect();
+    let scroll_x =
+        t.add(NodeKind::Container, vec![Style::FlexRow, Style::Gap(6.0), Style::ScrollX], chips);
+    t.id(scroll_x, "chips");
+    let lines: Vec<u32> =
+        (1..=10).map(|i| t.text(&format!("Line {i} of a box that scrolls"), vec![])).collect();
+    let scroll_y = t.add(
+        NodeKind::Container,
+        vec![Style::FlexCol, Style::H(Length::Px(80.0)), Style::ScrollY, Style::OverflowHidden],
+        lines,
+    );
+    t.id(scroll_y, "lines");
+    sections.extend([h, gradient, edges, shadow, scroll_x, scroll_y]);
+
+    // Kinds the phone doesn't draw yet: placeholders.
+    let h = heading(&mut t, "Not on the phone yet");
+    let child = t.text("a child left out", vec![]);
+    let later = [
+        NodeKind::TextInput { id: "i".into(), placeholder: "Type…".into(), max_lines: 4 },
+        NodeKind::List { id: "l".into(), items: vec!["a".into(), "b".into()], follow_tail: false },
+        NodeKind::Slot { show: "panel:fake/other".into(), id: "s".into() },
+        NodeKind::Overlay(OverlayAnchor::BelowLeft),
+        NodeKind::Terminal,
+        NodeKind::FileView,
+        NodeKind::Split { id: "split".into(), horizontal: true, sizes: vec![0.5, 0.5] },
+        NodeKind::Unknown(hal_remote_proto::view::Other),
+    ];
+    let mut placeholders: Vec<u32> =
+        later.into_iter().map(|kind| t.add(kind, vec![], vec![])).collect();
+    // One with a child, which the core drops.
+    t.nodes[placeholders[1] as usize].children = vec![child];
+    placeholders.insert(0, h);
+    sections.extend(placeholders);
+
+    let root =
+        t.add(NodeKind::Container, vec![Style::FlexCol, Style::Gap(8.0), Style::P(12.0)], sections);
+    t.id(root, "kitchen-sink");
+    (t.nodes, vec![(flow_name, flow)])
+}
+
+// ---------------------------------------------------------------------------
+// Icons
+
+/// A 24×24 stroke icon in the text color, as the Mac's are.
+pub fn icon(name: &str) -> Option<VectorScene> {
+    let stroke = || paint(None, Some(token("current")), 2.0);
+    let line = |points: &[(f32, f32)]| {
+        VectorShape::Path(VectorPath {
+            start: points[0],
+            segments: points[1..].iter().map(|p| VectorSegment::LineTo(*p)).collect(),
+            closed: false,
+            arrow: false,
+            paint: stroke(),
+        })
+    };
+    let rect = |x: f32, y: f32, w: f32, h: f32, radius: f32| {
+        VectorShape::Rect(VectorRect { x, y, w, h, radius, paint: stroke() })
+    };
+    let shapes = match name {
+        "copy" => vec![
+            rect(8.0, 8.0, 13.0, 13.0, 2.0),
+            line(&[
+                (16.0, 8.0),
+                (16.0, 5.0),
+                (14.0, 3.0),
+                (5.0, 3.0),
+                (3.0, 5.0),
+                (3.0, 14.0),
+                (5.0, 16.0),
+                (8.0, 16.0),
+            ]),
+        ],
+        "check" => vec![line(&[(20.0, 6.0), (9.0, 17.0), (4.0, 12.0)])],
+        "maximize" => vec![
+            line(&[(15.0, 3.0), (21.0, 3.0), (21.0, 9.0)]),
+            line(&[(9.0, 21.0), (3.0, 21.0), (3.0, 15.0)]),
+            line(&[(21.0, 3.0), (14.0, 10.0)]),
+            line(&[(3.0, 21.0), (10.0, 14.0)]),
+        ],
+        "image" => vec![
+            rect(3.0, 3.0, 18.0, 18.0, 2.0),
+            VectorShape::Circle(VectorCircle { x: 9.0, y: 9.0, radius: 2.0, paint: stroke() }),
+            line(&[(21.0, 15.0), (16.0, 10.0), (5.0, 21.0)]),
+        ],
+        _ => return None,
+    };
+    Some(VectorScene { width: 24.0, height: 24.0, fit: VectorFit::Contain, shapes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_copy_action_copies_and_shows_copied_and_forged_ones_are_refused() {
+        let mut views = Views::default();
+        let props =
+            serde_json::json!({"lang": "mermaid", "source": "graph TD\nA --> B"}).to_string();
+        let frames = views.mount(1, 7, FENCE.into(), props, 360.0, FormFactor::Phone).unwrap();
+        assert_eq!(frames.len(), 2, "the scene, then the tree");
+        assert!(frames[0].contains("\"scene\""));
+        assert!(views.action(1, 7, "rm -rf").is_err());
+        assert!(views.action(2, 7, "copy").is_err(), "another connection's view");
+        let acted = views.action(1, 7, "copy").unwrap();
+        assert!(acted.uncopy_later);
+        assert!(acted.frames[0].contains("copy_text"));
+        assert!(acted.frames.last().unwrap().contains("\"check\""));
+        assert_eq!(acted.frames.len(), 2, "the scene isn't sent again");
+        assert!(views.uncopy(1, 7).last().unwrap().contains("\"copy\""));
+        // The hotspot's action is taken.
+        assert!(views.action(1, 7, "node:A").is_ok());
+    }
+
+    #[test]
+    fn a_view_mounted_again_gets_its_scene_again() {
+        let mut views = Views::default();
+        let props =
+            serde_json::json!({"lang": "mermaid", "source": "graph TD\nA --> B"}).to_string();
+        let mount = |views: &mut Views, view: u64| {
+            views.mount(1, view, FENCE.into(), props.clone(), 360.0, FormFactor::Phone).unwrap()
+        };
+        assert!(mount(&mut views, 7)[0].contains("\"scene\""));
+        // Another view of the same block on the same connection: its own.
+        assert!(mount(&mut views, 8)[0].contains("\"scene\""));
+        views.unmount(1, 7);
+        let again = mount(&mut views, 7);
+        assert_eq!(again.len(), 2, "the scene, then the tree");
+        assert!(again[0].contains("\"scene\""));
+    }
+
+    #[test]
+    fn every_icon_the_trees_use_exists() {
+        let props =
+            serde_json::json!({"lang": "mermaid", "source": "graph TD\nA --> B"}).to_string();
+        let (mut nodes, _) = fence(&props, false);
+        nodes.extend(fence(&props, true).0);
+        nodes.extend(kitchen_sink(300.0).0);
+        for node in nodes {
+            if let NodeKind::Icon(name) = &node.kind {
+                assert!(icon(name).is_some(), "{name}");
+            }
+        }
+    }
+}

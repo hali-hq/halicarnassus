@@ -3,6 +3,7 @@
 //! Blocks nest (quotes, list items); inline text is flattened to runs of one
 //! style ([`MdSpan`]), which is what both UI toolkits' styled strings take.
 
+use hal_remote_proto::FenceClaim;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 /// A block of markdown.
@@ -16,10 +17,14 @@ pub enum MdBlock {
         level: u8,
         spans: Vec<MdSpan>,
     },
-    /// A fenced or indented code block, without its last newline.
+    /// A fenced or indented code block, without its last newline. `fence`:
+    /// a plugin on the Mac draws it (the block is closed and the Mac's
+    /// catalog claims its language): mount that view in its place, and show
+    /// the code until it comes or if it goes.
     Code {
         language: Option<String>,
         code: String,
+        fence: Option<FenceMount>,
     },
     Quote {
         blocks: Vec<MdBlock>,
@@ -37,6 +42,16 @@ pub enum MdBlock {
         rows: Vec<MdRow>,
     },
     Rule,
+}
+
+/// What to pass [`crate::HalClient::mount_view`] for a code block a plugin
+/// draws.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FenceMount {
+    /// The reference: `panel:<plugin>/<panel>`.
+    pub show: String,
+    /// `{"lang": …, "source": …}`, as the Mac's markdown builds them.
+    pub props: String,
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -79,6 +94,10 @@ pub struct MdSpan {
     /// A picture on the Mac it links to: an image ref for
     /// [`crate::HalClient::image`]. Tapping it opens the picture.
     pub image: Option<String>,
+    /// In a plugin view's markdown: a link that isn't a web page, which the
+    /// plugin handles. Tapping it fires this with
+    /// [`crate::HalClient::view_action`].
+    pub action: Option<String>,
 }
 
 impl MdSpan {
@@ -89,26 +108,70 @@ impl MdSpan {
             && self.code == other.code
             && self.link == other.link
             && self.image == other.image
+            && self.action == other.action
     }
 }
 
-/// [`parse_linking`] with no pictures.
+/// [`parse_linking`] with no pictures and no fences.
 #[cfg(test)]
 pub fn parse(text: &str) -> Vec<MdBlock> {
-    parse_linking(text, &[])
+    parse_linking(text, &[], &[])
 }
 
-/// Parse `text` (CommonMark with tables, strikethrough and task lists).
-/// Links to the pictures the Mac found for them (`images`: destination as
-/// markdown reads it, image ref) carry their refs.
-pub fn parse_linking(text: &str, images: &[(String, String)]) -> Vec<MdBlock> {
+/// Parse a reply's `text` (CommonMark with tables, strikethrough and task
+/// lists). Links to the pictures the Mac found for them (`images`:
+/// destination as markdown reads it, image ref) carry their refs; closed
+/// code blocks in a language `fences` claims get a [`FenceMount`].
+pub fn parse_linking(
+    text: &str,
+    images: &[(String, String)],
+    fences: &[FenceClaim],
+) -> Vec<MdBlock> {
+    parse_with(text, Builder { images, fences, ..Builder::default() })
+}
+
+/// Parse a plugin view's markdown. `link_action`: its `link` handler's
+/// action, which links that aren't web pages fire followed by their URL.
+pub fn parse_for_view(text: &str, link_action: Option<&str>) -> Vec<MdBlock> {
+    parse_with(text, Builder { link_action, ..Builder::default() })
+}
+
+fn parse_with(text: &str, mut builder: Builder<'_>) -> Vec<MdBlock> {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    let mut builder = Builder { images, ..Builder::default() };
-    for event in Parser::new_ext(text, options) {
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) = &event {
+            builder.closed = fence_closed(text.get(range).unwrap_or_default());
+        }
         builder.event(event);
     }
     builder.finish()
+}
+
+/// Whether a fenced code block's source (fences included) has its closing
+/// fence: a last line of the opening fence's character, at least as many.
+/// Lines in a list or a quote keep their indent and `>`s, which are skipped.
+/// As the Mac's markdown decides it.
+fn fence_closed(block: &str) -> bool {
+    fn strip(line: &str) -> &str {
+        line.trim_start_matches(|c: char| c == '>' || c.is_whitespace())
+    }
+    let mut lines = block.trim_end().lines();
+    let Some(open) = lines.next().map(strip) else { return false };
+    let Some(mark) = open.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+        return false;
+    };
+    let width = open.chars().take_while(|&c| c == mark).count();
+    let Some(close) = lines.last().map(strip) else { return false };
+    let run = close.chars().take_while(|&c| c == mark).count();
+    run >= width && close[run * mark.len_utf8()..].trim().is_empty()
+}
+
+/// The fence mount for a closed block in `language`, if `fences` claims it.
+fn fence_mount(fences: &[FenceClaim], language: &str, code: &str) -> Option<FenceMount> {
+    let claim = fences.iter().find(|f| f.language.eq_ignore_ascii_case(language))?;
+    let props = serde_json::json!({ "lang": language, "source": code }).to_string();
+    Some(FenceMount { show: claim.reference(), props })
 }
 
 /// What's being filled in, innermost last.
@@ -124,18 +187,25 @@ enum Open {
 struct Builder<'i> {
     /// The pictures links point to, by destination.
     images: &'i [(String, String)],
+    /// Code block languages plugins draw.
+    fences: &'i [FenceClaim],
+    /// A plugin view's `link` handler action.
+    link_action: Option<&'i str>,
+    /// Whether the fenced block starting now is closed.
+    closed: bool,
     root: Vec<MdBlock>,
     open: Vec<Open>,
     /// Inline text not yet in a block.
     spans: Vec<MdSpan>,
-    /// The code block being read: its language and text.
-    code: Option<(Option<String>, String)>,
+    /// The code block being read: its language, text and whether it's
+    /// closed.
+    code: Option<(Option<String>, String, bool)>,
     bold: u32,
     italic: u32,
     strike: u32,
-    /// Open links' targets (`None` for one that isn't a web link) and the
-    /// pictures on the Mac they point to.
-    links: Vec<(Option<String>, Option<String>)>,
+    /// Open links' targets (`None` for one that isn't a web link), the
+    /// pictures on the Mac they point to, and the actions they fire.
+    links: Vec<(Option<String>, Option<String>, Option<String>)>,
     /// Quotes, lists and items opened past [`MAX_DEPTH`]: not nested, their
     /// content goes in the innermost one kept.
     skipped: usize,
@@ -152,7 +222,7 @@ impl Builder<'_> {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
             Event::Text(text) => match &mut self.code {
-                Some((_, code)) => code.push_str(&text),
+                Some((_, code, _)) => code.push_str(&text),
                 None => self.text(&text, false),
             },
             Event::Code(text) => self.text(&text, true),
@@ -185,13 +255,13 @@ impl Builder<'_> {
             }
             Tag::CodeBlock(kind) => {
                 self.flush();
-                let language = match kind {
+                let (language, closed) = match kind {
                     CodeBlockKind::Fenced(info) => {
-                        info.split_whitespace().next().map(str::to_owned)
+                        (info.split_whitespace().next().map(str::to_owned), self.closed)
                     }
-                    CodeBlockKind::Indented => None,
+                    CodeBlockKind::Indented => (None, true),
                 };
-                self.code = Some((language, String::new()));
+                self.code = Some((language, String::new(), closed));
             }
             Tag::List(_) if self.too_deep() => {
                 self.flush();
@@ -232,13 +302,21 @@ impl Builder<'_> {
             Tag::Emphasis => self.italic += 1,
             Tag::Strong => self.bold += 1,
             Tag::Strikethrough => self.strike += 1,
-            Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
+            Tag::Link { ref dest_url, .. } | Tag::Image { ref dest_url, .. } => {
+                let is_link = matches!(tag, Tag::Link { .. });
                 // Only web links are tappable: a transcript mustn't carry
                 // intent, pairing or file links. Others stay plain text,
-                // unless the Mac sent the picture a link points to.
+                // unless the Mac sent the picture a link points to, or a
+                // plugin view's `link` handler takes them (as on the Mac,
+                // not the app's own `thread:` and `file:` references).
                 let image =
-                    self.images.iter().find(|(target, _)| **target == *dest_url).map(|(_, r)| r);
-                self.links.push((web_link(&dest_url), image.cloned()));
+                    self.images.iter().find(|(target, _)| **target == **dest_url).map(|(_, r)| r);
+                let web = web_link(dest_url);
+                let action = self
+                    .link_action
+                    .filter(|_| is_link && handled_link(dest_url, web.is_some()))
+                    .map(|prefix| format!("{prefix}{dest_url}"));
+                self.links.push((web, image.cloned(), action));
             }
             Tag::HtmlBlock
             | Tag::FootnoteDefinition(_)
@@ -271,11 +349,15 @@ impl Builder<'_> {
                 }
             }
             TagEnd::CodeBlock => {
-                if let Some((language, mut code)) = self.code.take() {
+                if let Some((language, mut code, closed)) = self.code.take() {
                     if code.ends_with('\n') {
                         code.pop();
                     }
-                    self.push(MdBlock::Code { language, code });
+                    let fence = language
+                        .as_deref()
+                        .filter(|_| closed)
+                        .and_then(|l| fence_mount(self.fences, l, &code));
+                    self.push(MdBlock::Code { language, code, fence });
                 }
             }
             TagEnd::List(_) => {
@@ -349,8 +431,9 @@ impl Builder<'_> {
             italic: self.italic > 0,
             strike: self.strike > 0,
             code,
-            link: self.links.last().and_then(|(link, _)| link.clone()),
-            image: self.links.last().and_then(|(_, image)| image.clone()),
+            link: self.links.last().and_then(|(link, _, _)| link.clone()),
+            image: self.links.last().and_then(|(_, image, _)| image.clone()),
+            action: self.links.last().and_then(|(_, _, action)| action.clone()),
         };
         match self.spans.last_mut() {
             Some(last) if last.same_style(&span) => last.text.push_str(text),
@@ -383,11 +466,18 @@ impl Builder<'_> {
 
     fn finish(mut self) -> Vec<MdBlock> {
         self.flush();
-        if let Some((language, code)) = self.code.take() {
-            self.push(MdBlock::Code { language, code });
+        if let Some((language, code, _)) = self.code.take() {
+            self.push(MdBlock::Code { language, code, fence: None });
         }
         self.root
     }
+}
+
+/// Whether a link to `url` goes to a plugin's `link` handler: not a web
+/// page, nor one of the app's own references.
+fn handled_link(url: &str, web: bool) -> bool {
+    let url = url.trim();
+    !web && !url.is_empty() && !url.starts_with("thread:") && !url.starts_with("file:")
 }
 
 /// `url` if it's an `http(s)` link, else nothing.
@@ -456,7 +546,11 @@ mod tests {
         assert_eq!(blocks[0], MdBlock::Heading { level: 1, spans: vec![plain("Title")] });
         assert_eq!(
             blocks[1],
-            MdBlock::Code { language: Some("rust".into()), code: "fn main() {}".into() }
+            MdBlock::Code {
+                language: Some("rust".into()),
+                code: "fn main() {}".into(),
+                fence: None
+            }
         );
         let MdBlock::Table { alignments, header, rows } = &blocks[2] else { panic!("{blocks:?}") };
         assert_eq!(alignments, &[MdAlign::Left, MdAlign::Right]);
@@ -499,7 +593,8 @@ mod tests {
     #[test]
     fn links_to_pictures_the_mac_sent_carry_their_refs() {
         let images = [("/tmp/a.png".to_owned(), "f:1".to_owned())];
-        let blocks = parse_linking("See [the shot](/tmp/a.png) or [other](/tmp/b.png).", &images);
+        let blocks =
+            parse_linking("See [the shot](/tmp/a.png) or [other](/tmp/b.png).", &images, &[]);
         let MdBlock::Paragraph { spans } = &blocks[0] else { panic!() };
         let linked: Vec<_> = spans
             .iter()
@@ -531,8 +626,46 @@ mod tests {
         let blocks = parse("Look:\n\n```sh\ncargo te");
         assert_eq!(
             blocks[1],
-            MdBlock::Code { language: Some("sh".into()), code: "cargo te".into() }
+            MdBlock::Code { language: Some("sh".into()), code: "cargo te".into(), fence: None }
         );
         assert!(parse("").is_empty());
+    }
+
+    #[test]
+    fn closed_blocks_in_a_claimed_language_get_a_fence_as_on_the_mac() {
+        let claims = [FenceClaim {
+            language: "Mermaid".into(),
+            plugin: "hal.diagrams".into(),
+            panel: "fence".into(),
+        }];
+        let fence = |text: &str| -> Vec<bool> {
+            fn walk(blocks: &[MdBlock], out: &mut Vec<bool>) {
+                for b in blocks {
+                    match b {
+                        MdBlock::Code { fence, .. } => out.push(fence.is_some()),
+                        MdBlock::Quote { blocks } => walk(blocks, out),
+                        MdBlock::ItemList { items, .. } => {
+                            items.iter().for_each(|i| walk(&i.blocks, out));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            walk(&parse_linking(text, &[], &claims), &mut out);
+            out
+        };
+        assert_eq!(fence("```mermaid\na\n```"), [true]);
+        assert_eq!(fence("~~~~MERMAID\na\n~~~~~\n"), [true], "any case, tildes, longer close");
+        assert_eq!(fence("- x\n\n  ```mermaid\n  a\n  ```\n"), [true], "in a list");
+        assert_eq!(fence("> ```mermaid\n> a\n> ```"), [true], "in a quote");
+        assert_eq!(fence("```mermaid\na\n``"), [false], "not closed yet");
+        assert_eq!(fence("````mermaid\na\n```"), [false], "a shorter fence doesn't close it");
+        assert_eq!(fence("```rust\na\n```"), [false], "nobody claims it");
+        let blocks = parse_linking("```mermaid\ngraph \"x\"\n```", &[], &claims);
+        let MdBlock::Code { fence: Some(mount), .. } = &blocks[0] else { panic!() };
+        assert_eq!(mount.show, "panel:hal.diagrams/fence");
+        let props: serde_json::Value = serde_json::from_str(&mount.props).unwrap();
+        assert_eq!(props, serde_json::json!({"lang": "mermaid", "source": "graph \"x\""}));
     }
 }

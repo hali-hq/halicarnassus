@@ -643,6 +643,7 @@ fn entry_thread(v: ViewEntry) -> Option<String> {
         reference: v.reference,
         width: 0.,
         height: 0.,
+        form_factor: FormFactor::Desktop,
     };
     view_thread(&info)
 }
@@ -3317,6 +3318,7 @@ mod tests {
             reference: Default::default(),
             width: 0.,
             height: 0.,
+            form_factor: FormFactor::Desktop,
         };
         let conversation = view(1, "thread", r#"{"chrome":"islands","pane":"3"}"#);
         let header = view(2, "header", r#"{"thread":"t","pane":"3"}"#);

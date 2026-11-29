@@ -8,6 +8,11 @@
 //! State lives in memory (`--devices <file>` keeps paired devices): restart
 //! it and the app must pair again.
 //!
+//! Plugin views (`views.rs`): the Welcome's catalog says `mermaid` and
+//! `vega-lite` blocks draw as `panel:hal.diagrams/fence` ("Sketch the signup
+//! flow" has them), and `panel:fake/kitchen-sink` shows every node kind and
+//! style the protocol has, for the apps' interpreters.
+//!
 //! `--misbehave <how>` makes every connection break the rules, as something
 //! on the local network pretending to be the Mac might, to check the app
 //! holds up: `huge` (a WebSocket frame announcing a gigabyte, then zeros
@@ -35,6 +40,8 @@ use hal_remote_proto::{
     ServerMessage, ThreadStatus, ThreadSummary, Tool, ToolOutput, Transcript, Upload, Welcome,
 };
 use tungstenite::{Message, WebSocket};
+
+mod views;
 
 const ICON: &[u8] = include_bytes!("../../../../assets/icon.png");
 const SCREENSHOT: &[u8] = include_bytes!("../../../../assets/screenshots/focus-mode.png");
@@ -144,7 +151,10 @@ fn main() {
             if let Err(error) = serve(stream, &world, conn) {
                 eprintln!("conn {conn}: {error}");
             }
-            lock(&world).conns.remove(&conn);
+            let mut w = lock(&world);
+            w.conns.remove(&conn);
+            w.views.closed(conn);
+            drop(w);
             eprintln!("conn {conn}: closed");
         });
     }
@@ -190,6 +200,8 @@ struct World {
     ops: HashSet<String>,
     /// Running replies' stop flags.
     streams: HashMap<String, Arc<AtomicBool>>,
+    /// Plugin views the apps mounted.
+    views: views::Views,
 }
 
 fn now() -> u64 {
@@ -222,6 +234,7 @@ impl World {
             conns: HashMap::new(),
             streams: HashMap::new(),
             ops: HashSet::new(),
+            views: views::Views::default(),
         };
         world.seed();
         world
@@ -240,6 +253,8 @@ impl World {
             Project { path: site.into(), name: "website".into(), icon: None, threads: vec![] },
         ];
         // Oldest first, so each lands on top.
+        self.add_thread("t-diagrams", site, "Sketch the signup flow", None, None);
+        self.seed_diagrams("t-diagrams");
         self.add_thread("t-shots", site, "Review the landing page screenshots", None, None);
         self.seed_screenshots("t-shots", site);
         self.add_thread("t-site", site, "Write the landing page copy", None, None);
@@ -436,6 +451,32 @@ impl World {
         );
     }
 
+    /// Code blocks a plugin on the Mac draws (`views.rs`): a mermaid block,
+    /// a vega-lite one, a mermaid one it can't draw, one nobody claims, and a
+    /// reply still streaming mid-fence.
+    fn seed_diagrams(&mut self, thread: &str) {
+        self.push(
+            thread,
+            ItemKind::User {
+                text: "Sketch the signup flow and chart last week's signups".into(),
+                images: vec![],
+                sender: None,
+            },
+        );
+        let reply = "The flow:\n\n```mermaid\ngraph LR\n  Start --> Done\n```\n\nSignups by day:\n\n```vega-lite\n{\"mark\": \"bar\", \"data\": {\"values\": [{\"a\": 1}]}}\n```\n\nThis one has a typo, so it shows as code with the reason:\n\n```mermaid\ngraph LR\n  Start -> Done\n```\n\nAnd the handler, which no plugin draws:\n\n```rust\nfn signup() {}\n```";
+        self.push(
+            thread,
+            ItemKind::Assistant { text: reply.into(), streaming: false, images: vec![] },
+        );
+        let streaming =
+            "Here's the error path, still coming:\n\n```mermaid\ngraph LR\n  Start --> Er";
+        self.push(
+            thread,
+            ItemKind::Assistant { text: streaming.into(), streaming: true, images: vec![] },
+        );
+        self.thread_mut(thread).status = ThreadStatus::Running;
+    }
+
     /// Calls of the Mac's own `hal` tool, which the app draws as what they
     /// do. The summaries are the Mac's (its command line, cut at 160).
     fn seed_hal_calls(&mut self, thread: &str) {
@@ -597,6 +638,13 @@ impl World {
     fn send_to(&self, filter: impl Fn(&Conn) -> bool, text: &str) {
         for conn in self.conns.values().filter(|c| filter(c)) {
             let _ = conn.tx.send(text.to_owned());
+        }
+    }
+
+    fn send_to_conn(&self, conn: u64, frames: Vec<String>) {
+        let Some(c) = self.conns.get(&conn) else { return };
+        for frame in frames {
+            let _ = c.tx.send(frame);
         }
     }
 
@@ -962,6 +1010,7 @@ fn hello(
         tailnet: w.paths.tailnet.clone(),
         lan_port: w.paths.lan_port,
         plugins: plugin_names(),
+        catalog: Some(views::catalog()),
     };
     (ReplyResult::Ok(Response::Welcome(welcome)), false)
 }
@@ -1213,6 +1262,43 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             w.tell_thread(&thread);
             ok(Response::Done)
         }
+        Request::MountView { view, show, props, width, height: _, form_factor } => {
+            match w.views.mount(conn, view, show, props, width, form_factor) {
+                Ok(frames) => {
+                    w.send_to_conn(conn, frames);
+                    ok(Response::Done)
+                }
+                Err(e) => err(&e),
+            }
+        }
+        Request::ResizeView { view, width, height: _ } => match w.views.resize(conn, view, width) {
+            Ok(frames) => {
+                w.send_to_conn(conn, frames);
+                ok(Response::Done)
+            }
+            Err(e) => err(&e),
+        },
+        Request::UnmountView { view } => {
+            w.views.unmount(conn, view);
+            ok(Response::Done)
+        }
+        Request::ViewAction { view, rev: _, action } => match w.views.action(conn, view, &action) {
+            Ok(acted) => {
+                w.send_to_conn(conn, acted.frames);
+                if acted.uncopy_later {
+                    let world = world.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(2));
+                        let mut w = lock(&world);
+                        let frames = w.views.uncopy(conn, view);
+                        w.send_to_conn(conn, frames);
+                    });
+                }
+                ok(Response::Done)
+            }
+            Err(e) => err(&e),
+        },
+        Request::Icon { name } => ok(Response::Icon { scene: views::icon(&name) }),
         Request::Hello { .. } => err("Already said hello"),
         Request::Unknown => err("This Mac doesn't know that request"),
     }

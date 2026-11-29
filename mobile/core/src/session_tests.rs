@@ -42,6 +42,7 @@ fn welcome(token: Option<&str>) -> Response {
         tailnet: Some(HOST.into()),
         lan_port: None,
         plugins: Vec::new(),
+        catalog: None,
     })
 }
 
@@ -1532,3 +1533,6 @@ fn hal_call_rows_follow_the_macs_plugin_names() {
     mac.event(&mut s, Event::Plugins { plugins });
     assert!(s.take_changes().transcripts.is_empty());
 }
+
+#[path = "session_views_tests.rs"]
+mod plugin_views;

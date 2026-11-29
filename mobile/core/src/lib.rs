@@ -13,7 +13,7 @@
 //! Requests that answer (models, a new thread, an image) are `async`: Kotlin
 //! suspend functions and Swift async ones, resolved when the reply arrives.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use base64::Engine as _;
@@ -22,13 +22,17 @@ use futures_channel::oneshot;
 use hal_remote_proto::{self as proto, ImageRef, Request, Response, Upload};
 
 mod markdown;
+mod mounted;
 mod session;
 mod transcript;
+mod ui_tree;
 mod views;
 mod wire;
 
-pub use markdown::{MdAlign, MdBlock, MdCell, MdListItem, MdRow, MdSpan};
+pub use markdown::{FenceMount, MdAlign, MdBlock, MdCell, MdListItem, MdRow, MdSpan};
+pub use mounted::FenceClaim;
 pub use session::{Changes, Credentials, MacPaths};
+pub use ui_tree::*;
 pub use views::*;
 
 use session::{Effect, Session};
@@ -419,6 +423,65 @@ impl HalClient {
             }
             _ => Err(ClientError::Unexpected),
         }
+    }
+
+    /// Mount a view of a plugin panel on the Mac (`show`: a reference such
+    /// as a [`FenceMount::show`], with its `props`), `width` points wide and
+    /// `height` tall (0: as tall as it draws itself). Returns its handle: its
+    /// trees come in [`Changes::views`], until [`HalClient::unmount_view`]
+    /// or a [`ViewUpdate::Gone`]. Made while disconnected, it mounts once
+    /// connected; it's mounted again after every reconnect.
+    pub fn mount_view(&self, show: String, props: String, width: f32, height: f32) -> u64 {
+        self.run(|s| s.mount_view(show, props, width, height))
+    }
+
+    /// A mounted view's box changed.
+    pub fn resize_view(&self, view: u64, width: f32, height: f32) {
+        self.run(|s| s.resize_view(view, width, height));
+    }
+
+    pub fn unmount_view(&self, view: u64) {
+        self.run(|s| s.unmount_view(view));
+    }
+
+    /// A handler of the view's tree fired: a node's [`UiNode::on_tap`] or
+    /// [`UiNode::on_long_press`], a hotspot's action, or a markdown span's
+    /// [`MdSpan::action`].
+    pub fn view_action(&self, view: u64, action: String) {
+        self.run(|s| s.view_action(view, action));
+    }
+
+    /// The app's colors for theme tokens (`accent`, `surface`,
+    /// `text-muted`, …), 0xRRGGBBAA, and whether it's dark. Views and scenes
+    /// come again in them.
+    pub fn set_theme(&self, tokens: HashMap<String, u32>, dark: bool) {
+        self.run(|s| s.set_theme(ui_tree::Theme::new(tokens, dark)));
+    }
+
+    /// A built-in icon as a scene, drawn in [`UiColor::Current`]: tint it
+    /// with the text color where it's shown. `None` for a name the Mac
+    /// doesn't know, or an older Mac. Kept for the Mac's version.
+    pub async fn icon(&self, name: String) -> Option<UiScene> {
+        let key = format!("icon/{name}");
+        let held = {
+            let mut state = self.lock();
+            let theme = state.session.mounted().theme();
+            state.session.mounted().icon(&name).map(|scene| (scene, theme))
+        };
+        if let Some((scene, theme)) = held {
+            return scene.map(|scene| ui_tree::ui_scene(key, &scene, &theme));
+        }
+        let scene = match self.call(Request::Icon { name: name.clone() }).await {
+            Ok(Response::Icon { scene }) => scene,
+            Ok(_) | Err(ClientError::Host { .. }) => None,
+            Err(_) => return None,
+        };
+        let theme = {
+            let mut state = self.lock();
+            state.session.mounted().keep_icon(name, scene.clone());
+            state.session.mounted().theme()
+        };
+        scene.map(|scene| ui_tree::ui_scene(key, &scene, &theme))
     }
 
     /// Hand the Mac an image to attach to a message; returns the ref to

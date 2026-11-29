@@ -167,6 +167,7 @@ fn pairs_then_answers_requests() {
         tailnet: Some("mac.tail.ts.net:7841".into()),
         lan_port: None,
         plugins: Vec::new(),
+        catalog: None,
     };
     mac.reply(&client, hello.id, Response::Welcome(welcome));
     client.confirm_pairing(true);
@@ -369,6 +370,7 @@ fn the_wire_takes_sealed_frames_once_the_mac_proved_itself() {
         plugins: (0..3000)
             .map(|i| proto::PluginName { id: format!("p{i}"), name: format!("Plugin {i}") })
             .collect(),
+        catalog: None,
     };
     let message =
         ServerMessage::Reply { id: hello_id, result: ReplyResult::Ok(Response::Welcome(welcome)) };
@@ -421,6 +423,7 @@ fn a_big_upload_over_a_slow_network_goes_out_as_writes_finish() {
         tailnet: None,
         lan_port: None,
         plugins: Vec::new(),
+        catalog: None,
     };
     mac.reply(&client, hello.id, Response::Welcome(welcome));
     fake.take();

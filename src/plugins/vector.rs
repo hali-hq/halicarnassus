@@ -290,6 +290,8 @@ pub type Shown = HashMap<String, Rc<Painted>>;
 /// and painted another version. A view that rendered the new one already
 /// (the plugin set it while rendering) is left alone.
 pub fn scene_changed(plugin: &str, name: &str, cx: &mut App) {
+    // And on the phones that show it.
+    crate::remote::views::scene_changed(plugin, name, cx);
     let version = lookup(plugin, name, cx).map_or(0, |s| s.version);
     for view in super::screen::drawn_views(cx) {
         let stale = {

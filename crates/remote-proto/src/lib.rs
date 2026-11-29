@@ -120,6 +120,18 @@
 //! restarts in place. The app reconnects with backoff, says hello again and
 //! reopens the threads it shows: everything it gets then replaces what it had.
 //!
+//! # Plugin views
+//!
+//! Plugins keep running on the Mac. [`Request::MountView`] asks the Mac to
+//! show a plugin panel for this connection: it renders it as it would in its
+//! window, converts the tree to [`view`]'s schema and sends it as
+//! [`Event::View`] (whole, whenever it changes), with the vector scenes it
+//! names as [`Event::Scene`]. Taps come back as [`Request::ViewAction`]; the
+//! Mac takes only actions it sent. Effects meant for the screen they came
+//! from come back as events ([`Event::CopyText`]). [`Event::Catalog`] says
+//! which fenced code block languages a plugin draws. Views live as long as
+//! the connection: after a reconnect the app mounts them again.
+//!
 //! # Compatibility
 //!
 //! [`PROTOCOL`] goes up only for changes an older peer would misread. New
@@ -130,9 +142,23 @@
 use serde::{Deserialize, Serialize};
 
 pub mod secure;
+pub mod view;
+
+pub use view::{Catalog, FenceClaim, FormFactor, VectorScene, ViewNode};
 
 /// The protocol version both sides must speak. See "Compatibility" above.
 pub const PROTOCOL: u32 = 2;
+
+/// The most views one connection may mount at once.
+pub const MAX_VIEWS: usize = 64;
+
+/// The largest view tree the Mac sends, as the JSON of the [`Event::View`]
+/// message: a bigger one ends the view with [`Event::ViewGone`].
+pub const MAX_TREE_BYTES: usize = 1 << 20;
+
+/// The largest vector scene the Mac sends, as the JSON of the
+/// [`Event::Scene`] message: a bigger one ends the view too.
+pub const MAX_SCENE_BYTES: usize = 4 << 20;
 
 /// The WebSocket's path on the host.
 pub const WS_PATH: &str = "/v1/ws";
@@ -263,6 +289,42 @@ pub enum Request {
     SetEffort { thread: String, effort: String },
     /// Change what a thread may do unasked. Answered with [`Response::Done`].
     SetMode { thread: String, mode: PermissionMode },
+    /// Mount a view of a plugin panel for this connection (see
+    /// "Plugin views"). `view`: the app's own handle for it, unique on this
+    /// connection. `show`: the reference, e.g. `panel:hal.diagrams/fence`.
+    /// `height` 0: it fits its content. Answered with [`Response::Done`];
+    /// the tree comes as [`Event::View`]. An error for an unknown reference,
+    /// a panel that opens as a window, a handle in use, or too many views
+    /// ([`MAX_VIEWS`]).
+    MountView {
+        view: u64,
+        show: String,
+        #[serde(default)]
+        props: String,
+        width: f32,
+        #[serde(default)]
+        height: f32,
+        #[serde(default)]
+        form_factor: FormFactor,
+    },
+    /// A mounted view's box changed. Answered with [`Response::Done`].
+    ResizeView {
+        view: u64,
+        width: f32,
+        #[serde(default)]
+        height: f32,
+    },
+    /// Stop showing a view. Answered with [`Response::Done`].
+    UnmountView { view: u64 },
+    /// A handler fired on the phone: `action` as a node or hotspot of the
+    /// tree `rev` named it (a markdown `link` handler's, followed by the
+    /// link's URL). Answered with [`Response::Done`], or an error for an
+    /// action the Mac didn't send.
+    ViewAction { view: u64, rev: u64, action: String },
+    /// A built-in icon, as a vector scene to tint with the text color
+    /// (its colors are the token `current`). Answered with
+    /// [`Response::Icon`]. The same for the life of a Mac version.
+    Icon { name: String },
     /// One this host doesn't know yet (from a newer app): answer it with an
     /// error reply, keeping the connection.
     #[serde(other)]
@@ -378,6 +440,11 @@ pub enum Response {
     Uploaded {
         upload: Upload,
     },
+    /// [`Request::Icon`]'s scene; none for a name the Mac doesn't know.
+    Icon {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scene: Option<VectorScene>,
+    },
     /// Done, nothing to say.
     Done,
     /// One this app doesn't know yet (from a newer host): the request it
@@ -414,6 +481,11 @@ pub struct Welcome {
     /// later changes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PluginName>,
+    /// What the Mac's plugins offer the phone, as of the hello;
+    /// [`Event::Catalog`] brings later changes. None from an older Mac,
+    /// which mounts no views.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<Catalog>,
     /// Only when this connection paired: the token to keep and key later
     /// connections with. Never sent again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -439,6 +511,7 @@ impl std::fmt::Debug for Welcome {
             .field("tailnet", &self.tailnet)
             .field("lan_port", &self.lan_port)
             .field("plugins", &self.plugins.len())
+            .field("catalog", &self.catalog)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .finish()
     }
@@ -490,6 +563,24 @@ pub enum Event {
     /// they change (they finish loading after a restart, one is installed)
     /// and when a full connection starts. Draw `hal call` rows with these.
     Plugins { plugins: Vec<PluginName> },
+    /// A mounted view's whole tree, when it changed: replace the last one.
+    /// `rev` goes up by one each time; [`Request::ViewAction`] names it.
+    /// `plugin`: whose it is, which its [`Event::Scene`]s are keyed by.
+    View { view: u64, rev: u64, plugin: String, nodes: Vec<ViewNode> },
+    /// A vector scene a tree names ([`view::NodeKind::Vector`]), keyed by
+    /// its plugin and name. Tracked **per mounted view**: sent before the
+    /// first tree of each view that names it (a view mounted again, or a
+    /// second view of the same thing, gets it again), and again when its
+    /// `version` changes. So the app may drop scenes no mounted view names.
+    Scene { plugin: String, name: String, version: u64, scene: VectorScene },
+    /// A mounted view can't be shown any more (its plugin stopped or was
+    /// removed, its reference stopped resolving, its tree grew too big). The
+    /// Mac has forgotten it; the app falls back (a code block draws as code).
+    ViewGone { view: u64, reason: String },
+    /// What the Mac's plugins offer the phone, when it changed.
+    Catalog(Catalog),
+    /// A phone action asked to copy this: put it on the phone's clipboard.
+    CopyText { text: String },
     /// One this app doesn't know yet (from a newer host): ignore it.
     #[serde(other)]
     Unknown,

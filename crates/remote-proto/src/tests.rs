@@ -171,7 +171,6 @@ fn plugin_names_arrive_as_an_event_older_apps_skip() {
     #[serde(tag = "event", rename_all = "snake_case")]
     enum Older {
         ThreadRemoved {
-            #[expect(dead_code, reason = "only the variant is checked")]
             thread: String,
         },
         #[serde(other)]
@@ -352,6 +351,7 @@ fn welcome_debug_hides_the_token() {
         tailnet: None,
         lan_port: Some(47442),
         plugins: Vec::new(),
+        catalog: None,
         token: Some("SECRETTOKEN".into()),
     };
     let message =
@@ -536,6 +536,185 @@ fn model_effort_and_mode_changes_are_requests() {
         #[serde(other)]
         Unknown,
     }
-    let old: OldRequest = serde_json::from_value(serde_json::to_value(&set_model).unwrap()).unwrap();
+    let old: OldRequest =
+        serde_json::from_value(serde_json::to_value(&set_model).unwrap()).unwrap();
     assert!(matches!(old, OldRequest::Unknown));
+}
+
+// ---------------------------------------------------------------------------
+// Plugin views
+
+#[test]
+fn view_requests_round_trip() {
+    let mount = ClientMessage {
+        id: 1,
+        request: Request::MountView {
+            view: 3,
+            show: "panel:hal.diagrams/fence".into(),
+            props: "{}".into(),
+            width: 360.0,
+            height: 0.0,
+            form_factor: FormFactor::Phone,
+        },
+    };
+    assert_eq!(
+        round_trip(&mount),
+        json!({"id": 1, "request": "mount_view", "view": 3, "show": "panel:hal.diagrams/fence",
+               "props": "{}", "width": 360.0, "height": 0.0, "form_factor": "phone"})
+    );
+    let action = ClientMessage {
+        id: 2,
+        request: Request::ViewAction { view: 3, rev: 4, action: "copy".into() },
+    };
+    assert_eq!(
+        round_trip(&action),
+        json!({"id": 2, "request": "view_action", "view": 3, "rev": 4, "action": "copy"})
+    );
+    round_trip(&ClientMessage { id: 3, request: Request::UnmountView { view: 3 } });
+    round_trip(&ClientMessage {
+        id: 4,
+        request: Request::ResizeView { view: 3, width: 1.0, height: 2.0 },
+    });
+    round_trip(&ClientMessage { id: 5, request: Request::Icon { name: "copy".into() } });
+    // A newer app's form factor reads as unknown, not a refused request.
+    let read: ClientMessage = serde_json::from_value(json!({"id": 6, "request": "mount_view",
+        "view": 1, "show": "panel:a/b", "width": 1.0, "form_factor": "watch"}))
+    .unwrap();
+    assert!(matches!(read.request, Request::MountView { form_factor: FormFactor::Unknown, .. }));
+}
+
+#[test]
+fn view_events_round_trip() {
+    use view::*;
+    let mut text = ViewNode::new(NodeKind::Text { content: "Hi".into(), selectable: false });
+    text.style = vec![Style::Gap(8.0), Style::Bg(Color::Faded("accent".into(), 0.5)), Style::Mono];
+    text.on = vec![Handler { event: EventKind::Click, action: "copy".into() }];
+    let mut root = ViewNode::new(NodeKind::Container);
+    root.children = vec![0];
+    root.id = Some("root".into());
+    let event = ServerMessage::Event(Event::View {
+        view: 1,
+        rev: 2,
+        plugin: "hal.diagrams".into(),
+        nodes: vec![text, root],
+    });
+    assert_eq!(
+        round_trip(&event),
+        json!({"message": "event", "event": "view", "view": 1, "rev": 2, "plugin": "hal.diagrams", "nodes": [
+            {"kind": {"t": "text", "v": {"content": "Hi", "selectable": false}},
+             "style": [{"t": "gap", "v": 8.0}, {"t": "bg", "v": {"t": "faded", "v": ["accent", 0.5]}},
+                       {"t": "mono"}],
+             "on": [{"event": "click", "action": "copy"}]},
+            {"kind": {"t": "container"}, "id": "root", "children": [0]},
+        ]})
+    );
+    let scene = VectorScene {
+        width: 10.0,
+        height: 5.0,
+        fit: VectorFit::Contain,
+        shapes: vec![
+            VectorShape::Path(VectorPath {
+                start: (0.0, 0.0),
+                segments: vec![
+                    VectorSegment::LineTo((1.0, 1.0)),
+                    VectorSegment::CubicTo(((1.0, 2.0), (3.0, 4.0), (5.0, 5.0))),
+                ],
+                closed: false,
+                arrow: true,
+                paint: VectorPaint {
+                    fill: None,
+                    stroke: Some(Color::Token("current".into())),
+                    stroke_width: 2.0,
+                    dash: Some((2.0, 1.0)),
+                },
+            }),
+            VectorShape::Hotspot(VectorHotspot {
+                x: 0.0,
+                y: 0.0,
+                w: 2.0,
+                h: 2.0,
+                radius: 0.0,
+                action: "node:A".into(),
+                tooltip: String::new(),
+            }),
+        ],
+    };
+    round_trip(&ServerMessage::Event(Event::Scene {
+        plugin: "hal.diagrams".into(),
+        name: "d1".into(),
+        version: 3,
+        scene: scene.clone(),
+    }));
+    round_trip(&ServerMessage::Event(Event::ViewGone { view: 1, reason: "gone".into() }));
+    round_trip(&ServerMessage::Event(Event::CopyText { text: "x".into() }));
+    let catalog = Catalog {
+        fences: vec![FenceClaim {
+            language: "mermaid".into(),
+            plugin: "hal.diagrams".into(),
+            panel: "fence".into(),
+        }],
+    };
+    assert_eq!(catalog.fences[0].reference(), "panel:hal.diagrams/fence");
+    assert_eq!(
+        round_trip(&ServerMessage::Event(Event::Catalog(catalog))),
+        json!({"message": "event", "event": "catalog",
+               "fences": [{"language": "mermaid", "plugin": "hal.diagrams", "panel": "fence"}]})
+    );
+    round_trip(&ServerMessage::Reply {
+        id: 1,
+        result: ReplyResult::Ok(Response::Icon { scene: Some(scene) }),
+    });
+    round_trip(&ServerMessage::Reply {
+        id: 1,
+        result: ReplyResult::Ok(Response::Icon { scene: None }),
+    });
+}
+
+#[test]
+fn unknown_view_variants_are_read_not_refused() {
+    use view::*;
+    // A newer Mac's kinds, styles, colors, events and shapes, with data and
+    // without: each reads as its enum's `Unknown`.
+    let nodes: Vec<ViewNode> = serde_json::from_value(json!([
+        {"kind": {"t": "hologram", "v": {"depth": 3}}, "children": [1],
+         "style": [{"t": "blur", "v": 4.0}, {"t": "glow"}, {"t": "w", "v": {"t": "vh", "v": 50}},
+                   {"t": "text_color", "v": {"t": "oklch", "v": [1, 2, 3]}},
+                   {"t": "items", "v": "spread"}],
+         "on": [{"event": "pinch", "action": "z"}]},
+        {"kind": {"t": "sparkles"}},
+    ]))
+    .unwrap();
+    assert_eq!(nodes[0].kind, NodeKind::Unknown(Other));
+    assert_eq!(nodes[1].kind, NodeKind::Unknown(Other));
+    assert_eq!(
+        nodes[0].style,
+        vec![
+            Style::Unknown(Other),
+            Style::Unknown(Other),
+            Style::W(Length::Unknown(Other)),
+            Style::TextColor(Color::Unknown(Other)),
+            Style::Items(Align::Unknown),
+        ]
+    );
+    assert_eq!(nodes[0].on[0].event, EventKind::Unknown);
+    let scene: VectorScene = serde_json::from_value(json!({
+        "width": 1, "height": 1, "fit": "cover",
+        "shapes": [{"t": "star", "v": {"points": 5}},
+                   {"t": "path", "v": {"start": [0, 0], "segments": [{"t": "arc_to", "v": [1, 2, 3]}],
+                                       "paint": {}}}]
+    }))
+    .unwrap();
+    assert_eq!(scene.fit, VectorFit::Unknown);
+    assert_eq!(scene.shapes[0], VectorShape::Unknown(Other));
+    let VectorShape::Path(path) = &scene.shapes[1] else { panic!("{scene:?}") };
+    assert_eq!(path.segments, vec![VectorSegment::Unknown(Other)]);
+}
+
+#[test]
+fn welcome_catalog_is_optional() {
+    let welcome: Welcome = serde_json::from_value(json!({
+        "protocol": 2, "host_name": "m", "host_version": "1", "device_id": "d", "mac_id": "0123456789abcdef"
+    }))
+    .unwrap();
+    assert_eq!(welcome.catalog, None);
 }

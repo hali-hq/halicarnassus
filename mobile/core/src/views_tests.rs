@@ -112,7 +112,7 @@ fn replies_link_their_pictures_once_each() {
             ],
         },
     };
-    let ItemBody::Assistant { blocks, images, .. } = item_view(&item, 0, &[]).body else {
+    let ItemBody::Assistant { blocks, images, .. } = item_view(&item, 0, &[], &[]).body else {
         panic!("an assistant item")
     };
     assert_eq!(images, ["f:a", "f:c"]);

@@ -612,6 +612,18 @@ interface types {
 
     // ---- Views & events ------------------------------------------------------
 
+    /// What sort of screen a view is drawn on (`view-info.form-factor`).
+    enum form-factor {
+        /// The Mac's window: every view there.
+        desktop,
+        /// A phone showing the view through the mobile app. Draw a phone
+        /// layout: one column, touch targets at least 44 px, nothing that
+        /// needs hover or keys (a tap is `click`, a long press `right-click`).
+        phone,
+        /// A tablet showing the view through the mobile app.
+        tablet,
+    }
+
     record view-info {
         /// Unique per mounted view (a panel mounted twice gets two ids).
         id: u64,
@@ -631,6 +643,10 @@ interface types {
         /// shows the old render.
         width: f32,
         height: f32,
+        /// Where it's shown: `desktop` in the Mac's window, `phone` or
+        /// `tablet` when the mobile app mounted it (there `height` is 0 for
+        /// a view as tall as it draws itself).
+        form-factor: form-factor,
     }
 
     /// Where `open` should put something. The layout decides what that means.

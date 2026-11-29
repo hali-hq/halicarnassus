@@ -1978,6 +1978,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::reversed_empty_ranges,
+        reason = "reversed ranges are what plugins may send, and what this checks"
+    )]
     fn ranges_from_plugins_are_clamped_and_ordered() {
         let text = "héllo"; // é is two bytes: 1..3
         assert_eq!(clamp_range(text, 1..3), 1..3);
