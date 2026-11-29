@@ -84,6 +84,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
@@ -100,6 +101,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.halicarnassus.android.HalApp
 import com.halicarnassus.android.R
 import com.halicarnassus.android.data.Machine
 import com.halicarnassus.android.data.PendingSend
@@ -116,11 +118,17 @@ import com.halicarnassus.core.OutgoingState
 import com.halicarnassus.core.ThreadInfo
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 
 /** One open thread: follows its transcript for as long as the screen is on the back stack. */
-class ThreadViewModel(private val machine: Machine, val thread: String) : ViewModel(), TranscriptActions {
+class ThreadViewModel(
+    private val machine: Machine,
+    val thread: String,
+    private val drafts: DraftStore,
+) : ViewModel(), TranscriptActions {
     override var failures by mutableIntStateOf(0)
         private set
     val transcript = machine.openThread(thread)
@@ -147,6 +155,8 @@ class ThreadViewModel(private val machine: Machine, val thread: String) : ViewMo
         if ((text.isEmpty() && attachments.items.isEmpty()) || attachments.uploading) return
         val photos = attachments.take()
         draft.clearText()
+        // Gone from the store now: a send that fails comes back through [restore].
+        drafts.clearThreadDraft(machine.hostId, thread)
         warning = null
         // The Machine owns it from here: it waits for the connection, and comes
         // back as this thread's draft if it doesn't go, screen open or not.
@@ -159,16 +169,29 @@ class ThreadViewModel(private val machine: Machine, val thread: String) : ViewMo
 
     private fun restore(returned: ReturnedDraft) {
         val now = draft.text.toString()
-        draft.setTextAndPlaceCursorAtEnd(if (now.isBlank()) returned.text else "${returned.text}\n$now")
+        // Already there (kept as the saved draft): don't say it twice.
+        val text = mergeReturned(now, returned.text)
+        if (text != now) draft.setTextAndPlaceCursorAtEnd(text)
         if (returned.warning != null) warning = returned.warning
+        saveDraft()
     }
 
+    private fun saveDraft() = drafts.setThreadDraft(machine.hostId, thread, draft.text.toString())
+
     init {
+        drafts.threadDraft(machine.hostId, thread)?.let { draft.setTextAndPlaceCursorAtEnd(it) }
         machine.takeDraft(draftKey(thread))?.let(::restore)
         viewModelScope.launch {
             machine.draftReturned.collect { key ->
                 if (key != draftKey(thread)) return@collect
                 machine.takeDraft(key)?.let(::restore)
+            }
+        }
+        // Typing saves the draft a moment after the last keystroke; closing saves it at once.
+        viewModelScope.launch {
+            snapshotFlow { draft.text.toString() }.collectLatest {
+                delay(DRAFT_SAVE_MS)
+                saveDraft()
             }
         }
     }
@@ -287,10 +310,14 @@ class ThreadViewModel(private val machine: Machine, val thread: String) : ViewMo
     }
 
     override fun onCleared() {
+        saveDraft()
         fences.dispose()
         machine.closeThread(thread)
     }
 }
+
+/** How long after the last keystroke a draft is saved. */
+internal const val DRAFT_SAVE_MS = 250L
 
 enum class ComposerSheet { Model, Context }
 
@@ -313,7 +340,8 @@ fun ThreadScreen(
     val colors = HalTheme.colors
     // One Mac's thread ids say nothing about another's, and a Mac paired
     // again is a new Machine.
-    val vm = viewModel(key = "${machine.hostId}:${machine.instanceId}:$threadId") { ThreadViewModel(machine, threadId) }
+    val drafts = (LocalContext.current.applicationContext as HalApp).drafts
+    val vm = viewModel(key = "${machine.hostId}:${machine.instanceId}:$threadId") { ThreadViewModel(machine, threadId, drafts) }
     val threads by machine.threads.collectAsStateWithLifecycle()
     val connection by machine.connection.collectAsStateWithLifecycle()
     val pending by machine.pending.collectAsStateWithLifecycle()
@@ -430,7 +458,7 @@ fun ThreadScreen(
                         },
                         navigationIcon = {
                             IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.action_back))
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.action_back_to_project))
                             }
                         },
                         actions = {

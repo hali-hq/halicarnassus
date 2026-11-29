@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.MoreHoriz
@@ -60,8 +61,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -71,6 +74,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -104,6 +109,7 @@ import com.halicarnassus.core.PanelScope
 import com.halicarnassus.core.ProjectInfo
 import com.halicarnassus.core.ThreadInfo
 import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 
 /** The floating tab bar's height, its gap above the navigation bar, and the room a panel leaves for it. */
 private val BarHeight = 60.dp
@@ -115,10 +121,11 @@ private val ThreadsBottomRoomWithBar = 148.dp
 private val ThreadsBottomRoom = 88.dp
 
 /**
- * A project's home: its threads (searchable, sortable) and its project-wide
- * plugin panels, switched with a floating capsule tab bar at the bottom
- * (hidden when the project has no panels). Occupies the foreground of
- * [SlidingPane], so swipe-right and the menu button open the drawer.
+ * A project's home: its threads (searchable, sortable, with unsent drafts) and
+ * its project-wide plugin panels, switched with a floating capsule tab bar at
+ * the bottom (hidden when the project has no panels). It sits under the open
+ * conversation or new-thread draft in [SlidingPane]; the menu button and the
+ * project's name open the Projects drawer over it.
  *
  * [host] keeps the panels mounted while switching tabs or rotating; its
  * `selectedShow` is the open tab ([THREADS_TAB] or a panel's `show`).
@@ -134,6 +141,16 @@ fun ProjectHubScreen(
     onOpenDrawer: () -> Unit,
     onOpenThread: (String) -> Unit,
     onNewThread: () -> Unit,
+    /** Unsent composer text by thread id, for the threads that have some. */
+    threadDrafts: Map<String, String> = emptyMap(),
+    /** New threads typed but not started in this project, newest first. */
+    newThreadDrafts: List<NewThreadDraft> = emptyList(),
+    onOpenDraft: (String) -> Unit = {},
+    onDiscardDraft: (String) -> Unit = {},
+    /** Put a discarded draft back (the snackbar's Undo). */
+    onRestoreDraft: (NewThreadDraft) -> Unit = {},
+    /** Whether the Threads tab is the one showing, as it changes. */
+    onThreadsTabShown: (Boolean) -> Unit = {},
     showNotices: Boolean = true,
 ) {
     val colors = HalTheme.colors
@@ -176,6 +193,23 @@ fun ProjectHubScreen(
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(machine, showNotices) {
         if (showNotices) machine.notices.collect { snackbar.showSnackbar(it) }
+    }
+    val onThreadsNow by rememberUpdatedState(onThreadsTabShown)
+    LaunchedEffect(selectedPanel == null) { onThreadsNow(selectedPanel == null) }
+    val scope = rememberCoroutineScope()
+    val discardedLabel = stringResource(R.string.draft_discarded)
+    val undoLabel = stringResource(R.string.action_undo)
+    // Discarding from the list is one tap: the snackbar offers it back.
+    val discardDraft: (String) -> Unit = { id ->
+        val draft = newThreadDrafts.firstOrNull { it.id == id }
+        onDiscardDraft(id)
+        if (draft != null) {
+            scope.launch {
+                snackbar.currentSnackbarData?.dismiss()
+                val result = snackbar.showSnackbar(discardedLabel, actionLabel = undoLabel, duration = SnackbarDuration.Long)
+                if (result == SnackbarResult.ActionPerformed) onRestoreDraft(draft)
+            }
+        }
     }
     val listState = rememberLazyListState()
     val threadsAttention = remember(projectInfo, threads) {
@@ -231,6 +265,10 @@ fun ProjectHubScreen(
                                     showSort = true
                                 },
                                 onOpenThread = onOpenThread,
+                                threadDrafts = threadDrafts,
+                                newThreadDrafts = newThreadDrafts,
+                                onOpenDraft = onOpenDraft,
+                                onDiscardDraft = discardDraft,
                             )
                         }
                     } else {
@@ -391,7 +429,12 @@ private fun HubTopBar(
         TopAppBar(
             colors = halTopAppBarColors(),
             title = {
+                val switchLabel = stringResource(R.string.hub_switch_project)
                 Row(
+                    Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(role = Role.Button, onClickLabel = switchLabel, onClick = onOpenDrawer)
+                        .padding(vertical = 4.dp, horizontal = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -413,6 +456,12 @@ private fun HubTopBar(
                             )
                         }
                     }
+                    Icon(
+                        Icons.Outlined.KeyboardArrowDown,
+                        contentDescription = null,
+                        tint = colors.textFaint,
+                        modifier = Modifier.size(20.dp).offset(x = (-4).dp),
+                    )
                 }
             },
             navigationIcon = {
@@ -448,6 +497,10 @@ private fun ThreadsTab(
     bottomRoom: Dp,
     onOpenSort: () -> Unit,
     onOpenThread: (String) -> Unit,
+    threadDrafts: Map<String, String>,
+    newThreadDrafts: List<NewThreadDraft>,
+    onOpenDraft: (String) -> Unit,
+    onDiscardDraft: (String) -> Unit,
 ) {
     val colors = HalTheme.colors
     val search = rememberTextFieldState()
@@ -460,6 +513,7 @@ private fun ThreadsTab(
     val rows = remember(project, threads, query, sort, activeOnly) {
         hubThreadRows(project, threads, query, sort, activeOnly)
     }
+    val drafts = remember(newThreadDrafts, query, activeOnly) { hubDraftRows(newThreadDrafts, query, activeOnly) }
     // Under the navigation bar, or the keyboard while searching, whichever is taller.
     val navBottom = WindowInsets.navigationBars.union(WindowInsets.ime).asPaddingValues().calculateBottomPadding()
     LazyColumn(
@@ -505,11 +559,15 @@ private fun ThreadsTab(
             }
             HorizontalDivider(color = colors.border)
         }
-        items(rows, key = { it.thread.id }, contentType = { "thread" }) { row ->
-            HubThreadRow(row) { onOpenThread(row.thread.id) }
+        items(drafts, key = { "draft:${it.id}" }, contentType = { "draft" }) { draft ->
+            HubDraftRow(draft, onOpen = { onOpenDraft(draft.id) }, onDiscard = { onDiscardDraft(draft.id) })
             HorizontalDivider(color = colors.border)
         }
-        if (rows.isEmpty()) {
+        items(rows, key = { it.thread.id }, contentType = { "thread" }) { row ->
+            HubThreadRow(row, draft = threadDrafts[row.thread.id]) { onOpenThread(row.thread.id) }
+            HorizontalDivider(color = colors.border)
+        }
+        if (rows.isEmpty() && drafts.isEmpty()) {
             item(key = "empty", contentType = "empty") {
                 Text(
                     stringResource(if (all.isEmpty()) R.string.threads_empty else R.string.hub_no_matches),
@@ -622,9 +680,12 @@ private fun HubChip(
     }
 }
 
-/** A thread in the Project Hub: status, title, how long ago, then a status pill, branch and model. */
+/**
+ * A thread in the Project Hub: status, title, how long ago, then a status pill,
+ * branch and model, and the unsent [draft] under them when there is one.
+ */
 @Composable
-private fun HubThreadRow(row: ThreadRow, onClick: () -> Unit) {
+private fun HubThreadRow(row: ThreadRow, draft: String?, onClick: () -> Unit) {
     val colors = HalTheme.colors
     val view = LocalView.current
     val thread = row.thread
@@ -661,6 +722,117 @@ private fun HubThreadRow(row: ThreadRow, onClick: () -> Unit) {
                 )
             }
             HubThreadMeta(thread)
+            draft?.let { DraftLine(it) }
+        }
+    }
+}
+
+/** `Draft` and the draft's first line, under a thread with unsent composer text. */
+@Composable
+private fun DraftLine(text: String) {
+    val colors = HalTheme.colors
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        DraftBadge()
+        Text(
+            draftPreview(text),
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun DraftBadge() {
+    val colors = HalTheme.colors
+    Text(
+        stringResource(R.string.draft_badge),
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = if (colors.isLight) colors.text else colors.accent,
+        maxLines = 1,
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(colors.accentSoft)
+            .padding(horizontal = 7.dp, vertical = 2.dp),
+    )
+}
+
+/**
+ * A new thread typed but not started, at the top of the threads: its prompt,
+ * how long ago, a `Draft` badge and the model, and a button to throw it away.
+ */
+@Composable
+private fun HubDraftRow(draft: NewThreadDraft, onOpen: () -> Unit, onDiscard: () -> Unit) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable {
+                HalHaptics.click(view)
+                onOpen()
+            }
+            .heightIn(min = 64.dp)
+            .padding(start = 16.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(
+            Icons.Outlined.EditNote,
+            contentDescription = null,
+            tint = if (colors.isLight) colors.text else colors.accent,
+            modifier = Modifier.padding(top = 1.dp).size(20.dp),
+        )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    draftPreview(draft.text),
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.text,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    shortRelativeTime(draft.updatedAt / 1000),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.textFaint,
+                    maxLines = 1,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                DraftBadge()
+                Text(
+                    stringResource(R.string.draft_new_thread),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textFaint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        IconButton(
+            onClick = {
+                HalHaptics.reject(view)
+                onDiscard()
+            },
+            modifier = Modifier.size(44.dp),
+        ) {
+            Icon(
+                Icons.Outlined.Close,
+                contentDescription = stringResource(R.string.action_discard_draft),
+                tint = colors.textMuted,
+                modifier = Modifier.size(20.dp),
+            )
         }
     }
 }

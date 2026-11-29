@@ -70,6 +70,12 @@ interface MachineOwner {
     /** The user asked to forget this Mac. */
     fun unpair(machine: Machine)
 
+    /**
+     * A send or new thread didn't go: its text waits under [key] for [Machine.takeDraft].
+     * Called on the main thread, screen or no screen.
+     */
+    fun draftReturned(machine: Machine, key: String) {}
+
     /** A thread notification arrived on this Mac's full connection. */
     fun notify(machine: Machine, info: NotificationInfo)
 
@@ -517,11 +523,14 @@ class Machine internal constructor(
         hold(pending, draftKey(thread)) { live { client.send(thread, text, images, queue, pending.op) } }
     }
 
-    /** Start a thread (it waits for the connection if there's none); completes with its id. */
-    fun newThread(options: NewThreadOptions): Deferred<String> {
+    /**
+     * Start a thread (it waits for the connection if there's none); completes with its id.
+     * If it doesn't start, its prompt comes back under [newThreadDraftKey] of [draftId].
+     */
+    fun newThread(options: NewThreadOptions, draftId: String): Deferred<String> {
         val op = newOp()
         val pending = PendingSend(op, thread = null, project = options.cwd, text = options.prompt)
-        return hold(pending, newThreadDraftKey(options.cwd)) { live { client.newThread(options.copy(op = op)) } }
+        return hold(pending, newThreadDraftKey(draftId)) { live { client.newThread(options.copy(op = op)) } }
     }
 
     private fun <T> hold(pending: PendingSend, draft: String, call: suspend () -> T): Deferred<T> {
@@ -535,6 +544,7 @@ class Machine internal constructor(
                 val warning = (e as? ClientException.Unconfirmed)?.message
                 returnedDrafts[draft] = ReturnedDraft(pending.text, warning)
                 _draftReturned.tryEmit(draft)
+                owner.draftReturned(this@Machine, draft)
                 if (e !is ClientException.Cancelled) _notices.tryEmit(e.message.orEmpty())
                 throw e
             } finally {

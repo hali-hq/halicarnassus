@@ -52,8 +52,13 @@ data class ReturnedDraft(val text: String, val warning: String?)
 /** The key a thread's returned draft goes by. */
 fun draftKey(thread: String) = "thread:$thread"
 
-/** The key the new-thread form's returned prompt goes by, per folder. */
-fun newThreadDraftKey(project: String) = "new:$project"
+/** The key a new thread's returned prompt goes by: its draft's id. */
+fun newThreadDraftKey(draftId: String) = "$NEW_THREAD_DRAFT$draftId"
+
+/** The draft id a [newThreadDraftKey] is for, or `null` for another kind of key. */
+fun newThreadDraftId(key: String): String? = key.takeIf { it.startsWith(NEW_THREAD_DRAFT) }?.removePrefix(NEW_THREAD_DRAFT)
+
+private const val NEW_THREAD_DRAFT = "new:"
 
 /** A random op for one user action: 128 bits from SecureRandom, in hex. */
 fun newOp(): String = java.util.UUID.randomUUID().toString().replace("-", "")
@@ -494,6 +499,20 @@ class Hub(
         if (notificationServiceRunning) refreshServiceStatus()
     }
 
+    /**
+     * Told of a new thread that didn't start, by its draft id, so its draft is
+     * listed again even with no screen open (the app may have only the
+     * notifications service then). Its text waits in [Machine.takeDraft].
+     */
+    var onNewThreadDraftReturned: ((machine: Machine, draftId: String) -> Unit)? = null
+
+    override fun draftReturned(machine: Machine, key: String) {
+        newThreadDraftId(key)?.let { id -> onNewThreadDraftReturned?.invoke(machine, id) }
+    }
+
+    /** Told of each Mac unpaired, after it's gone from [machines]: what the app keeps for it goes too. */
+    var onUnpaired: ((hostId: String) -> Unit)? = null
+
     /** Forget a Mac: this device must pair with it again. Nothing it sent stays. */
     fun unpair(hostId: String) {
         registry[hostId]?.let(::unpair)
@@ -506,6 +525,7 @@ class Hub(
         machine.dispose()
         notifications.cancelHost(hostId)
         publish()
+        onUnpaired?.invoke(hostId)
         // After any save in flight, so a quick unpair can't be saved over.
         scope.launch(storeIo) { store.remove(hostId) }
         // Its pictures go too. The cache doesn't say whose each is, so all go:

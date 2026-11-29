@@ -406,6 +406,10 @@ places it by that, without knowing the plugin.
 The table first put project panels in the pane beside a conversation too; the Project Hub
 (2026-11-29) moved them to tabs in the project's own screen, so the pane beside a
 conversation holds only its thread's panels.
+Later the same day the conversation (or a new thread being drafted) became a pane sliding
+over its project's hub rather than a screen pushed on top: a swipe right shows the hub
+(Tasks, Files…) with the conversation peeking at its edge, and the Projects drawer (Macs,
+Needs input, app panels, projects) opens over both from the hub's menu or project name.
 
 ### The manifest
 

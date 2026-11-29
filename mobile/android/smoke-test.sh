@@ -2,9 +2,10 @@
 # An end-to-end smoke test of the Android app on an emulator, against the
 # fake host (mobile/core/fake-host): fend off fake Macs that break the rules,
 # pair, open a project's hub (its threads, its panels in the floating tab
-# bar), open New thread, send, send while the Mac is unreachable, stop, go
-# back to the hub and swipe it away to the drawer, pair a second Mac and
-# talk to it, and unpair. Each step checks what the
+# bar), open New thread, send, send while the Mac is unreachable, stop, slide
+# the conversation away to its hub and back, keep a thread's draft and a new
+# thread's draft while checking Tasks and across a restart, pair a second Mac
+# and talk to it, and unpair. Each step checks what the
 # screen shows and that the app is still running, so a crash on any screen
 # fails it.
 #
@@ -135,6 +136,46 @@ alive() {
 
 type_text() { adb shell input text "$(printf '%s' "$1" | sed 's/ /%s/g')"; }
 
+# Wait up to $2 seconds (default 10) for a view whose own text (not its
+# description: a text field's is its placeholder) is exactly $1.
+wait_text() {
+  local text=$1 seconds=${2:-10}
+  for _ in $(seq 1 "$seconds"); do
+    alive
+    adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1
+    adb shell cat /sdcard/ui.xml | grep -qiF "text=\"$text\"" && return 0
+    sleep 1
+  done
+  fail "no text '$text'"
+}
+
+# Wait up to $2 seconds (default 5) for no view to match $1 (an ERE).
+wait_gone() {
+  local pattern=$1 seconds=${2:-5}
+  for _ in $(seq 1 "$seconds"); do
+    alive
+    views | grep -qiE "^($pattern)\|" || return 0
+    sleep 1
+  done
+  fail "a view matching '$pattern' is still there"
+}
+
+# Swipe right across the middle of the screen.
+swipe_right() {
+  local size width height
+  size=$(adb shell wm size | sed -nE 's/.*: ([0-9]+)x([0-9]+).*/\1 \2/p' | tail -1)
+  read -r width height <<< "$size"
+  adb shell input swipe $((width / 8)) $((height / 2)) $((width * 7 / 8)) $((height / 2)) 250
+}
+
+# Put the keyboard away, if it's up (Back would otherwise leave the screen).
+hide_keyboard() {
+  if adb shell dumpsys input_method | grep -q 'mInputShown=true'; then
+    adb shell input keyevent KEYCODE_BACK
+    sleep 1
+  fi
+}
+
 echo "== build"
 (cd "$HERE" && ./gradlew assembleDebug -q --console=plain)
 (cd "$CORE" && cargo build -q -p fake-host)
@@ -226,15 +267,20 @@ type_text "$pairing"
 adb shell input keyevent KEYCODE_ENTER
 wait_for "Codes match"
 tap "Codes match"
-# The drawer opens on the new Mac: threads waiting on the user, then its projects.
+# The Projects drawer opens on the new Mac: threads waiting on the user, then its projects.
 wait_for "halicarnassus" 15
 wait_for "Fake Mac"
 wait_for "NEEDS INPUT.*" 10
 wait_for "Pick an auth method"
 grep -q 'pairing code on the Mac' "$OUT/fake-host.log" || fail "the Mac never saw the pairing"
 
-# Opens project $1's hub from the drawer (opening the drawer first if it's shut).
+# Opens project $1's hub from the Projects drawer (sliding a conversation
+# away to its hub and opening the drawer first, if need be).
 open_project() {
+  if views | grep -qE '^Back to project\|'; then
+    tap "Back to project"
+    wait_for "Open drawer" 5
+  fi
   if ! views | grep -qE '^Settings\|'; then
     tap "Open drawer"
     wait_for "Settings" 5
@@ -276,7 +322,8 @@ open_new_thread halicarnassus
 wait_for "Working in halicarnassus"     # the project it was opened from, not a picker
 wait_for "Model: Opus 5.5.*" 10         # the folder's default, nothing remembered yet
 wait_for "Permissions: Auto.*"          # Auto until another is chosen
-tap "Close"
+tap "Back to project"                   # empty: nothing is kept
+wait_gone "Back to new thread" 5
 # Another folder reads its own models, with its own default (the fake host's
 # website project defaults to Sonnet).
 wait_for "Fix the reconnect backoff"
@@ -292,13 +339,13 @@ tap "Permissions: .*"
 wait_for "Plan"
 tap "Plan"                              # closes the sheet
 wait_for "Permissions: Plan.*"
-tap "Close"
+tap "Back to project"
 wait_for "Write the landing page copy"
 # ...are what the next new thread starts with, in any project.
 open_new_thread halicarnassus
 wait_for "Model: Haiku 5.5.*" 10
 wait_for "Permissions: Plan.*"
-tap "Close"
+tap "Back to project"
 wait_for "Fix the reconnect backoff"
 
 echo "== send"
@@ -315,7 +362,7 @@ adb shell input swipe $((r - 40)) $y $((l + 40)) $y 400
 sleep 1
 adb shell input swipe $((l + 60)) $y $((l + 60 + (r - l) / 2)) $y 250
 sleep 1
-views | grep -qE '^Settings\|' && fail "dragging a code block slid the conversation away"
+views | grep -qE '^Search threads…\|' && fail "dragging a code block slid the conversation away"
 wait_for "Message" 5
 tap "Message"
 type_text "smoke one"
@@ -340,11 +387,11 @@ for _ in $(seq 1 14); do adb shell input keyevent KEYCODE_DEL; done
 type_text "smoke held"
 tap "Send"
 wait_for "Waiting to send.*" 5
-# Back to the hub, then the drawer; the message stays with the app, listed there.
+# Back to the hub, then the Projects drawer; the message stays with the app, listed there.
 adb shell input keyevent KEYCODE_BACK   # the keyboard
-adb shell input keyevent KEYCODE_BACK   # the conversation, to the hub
+adb shell input keyevent KEYCODE_BACK   # the conversation slides away, to the hub
 wait_for "Search threads…" 5
-adb shell input keyevent KEYCODE_BACK   # the hub, to the drawer
+tap "Open drawer"
 wait_for "Waiting to send" 5
 kill -CONT "$host_pid"
 for _ in $(seq 1 60); do grep -qi 'text: "smoke held"' "$OUT/fake-host.log" && break; sleep 1; done
@@ -389,27 +436,114 @@ tap "Send"
 tap_when "Stop" 15
 wait_for "Interrupted.*" 15
 
-echo "== back to the hub, swipe right to the drawer"
-# Back leaves the conversation for its project's hub. Dragging the hub right
-# slides it away: the drawer shows (it's hidden from the screen reader under
-# the hub), and the hub doesn't (only its edge, to tap back to).
-if adb shell dumpsys input_method | grep -q 'mInputShown=true'; then
-  adb shell input keyevent KEYCODE_BACK
-  sleep 1
-fi
-adb shell input keyevent KEYCODE_BACK   # the conversation, to the hub
+echo "== the conversation slides over its hub"
+# Back slides the conversation right: its project's hub shows, the
+# conversation only as an edge to tap back to (hidden from the screen reader).
+hide_keyboard
+adb shell input keyevent KEYCODE_BACK
 wait_for "Search threads…" 5
-views | grep -qE '^Settings\|' && fail "the drawer shows under the hub"
-size=$(adb shell wm size | sed -nE 's/.*: ([0-9]+)x([0-9]+).*/\1 \2/p' | tail -1)
-read -r width height <<< "$size"
-adb shell input swipe $((width / 8)) $((height / 2)) $((width * 7 / 8)) $((height / 2)) 250
+views | grep -qE '^Message\|' && fail "the conversation still shows over the hub"
+tap "Back to conversation"
+wait_for "Message" 5
+views | grep -qE '^Search threads…\|' && fail "the hub shows under the conversation"
+# A swipe right anywhere on it shows the hub too, and the hub's menu the Projects drawer.
+swipe_right
+wait_for "Search threads…" 5
+tap "Open drawer"
 wait_for "Settings" 5
-views | grep -qE '^Search threads…\|' && fail "the hub still shows with the drawer open"
-# Its edge takes it back.
-tap "Close drawer"
+adb shell input keyevent KEYCODE_BACK   # Back closes the Projects drawer
 wait_for "Search threads…" 5
-views | grep -qE '^Settings\|' && fail "the drawer still shows after going back"
-adb shell input keyevent KEYCODE_BACK   # Back opens the drawer too
+views | grep -qE '^Settings\|' && fail "the Projects drawer still shows after Back"
+
+echo "== a thread's draft survives checking Tasks"
+tap "Add a dark theme"
+wait_for "Message|Steer the agent" 10   # it's running: the composer steers
+tap "Message|Steer the agent"
+type_text "smoke draft"
+hide_keyboard
+swipe_right
+wait_for "Search threads…" 5
+wait_for "Back to conversation" 5       # it peeks beside the Threads tab
+wait_for "smoke draft" 5                # the thread's row says what's unsent
+wait_for "Draft" 5
+tap "Tasks"
+wait_for "All issues|In progress.*|Todo.*" 15
+wait_gone "Back to conversation" 5      # other tabs take the whole width
+tap "Threads.*"
+wait_for "Back to conversation" 5       # and it's still there beside Threads
+tap "Back to conversation"
+wait_text "smoke draft" 5
+
+echo "== a new thread's draft is listed, kept and discarded"
+swipe_right
+wait_for "Search threads…" 5
+tap "New thread"
+wait_for "What should it do\?"
+type_text "smoke new draft"
+# Its own model, not the one new threads start with now (Haiku).
+tap "Model: .*"
+wait_for "Sonnet 5.5"
+tap "Sonnet 5.5"
+adb shell input keyevent KEYCODE_BACK   # the sheet
+wait_for "Model: Sonnet 5.5.*"
+tap "Back to project"
+wait_for "Search threads…" 5
+wait_gone "Back to new thread" 5        # closed to its draft: nothing peeks
+wait_for "smoke new draft" 5            # its row, at the top of the threads
+wait_for "Discard draft" 5
+tap "Tasks"
+wait_for "All issues|In progress.*|Todo.*" 15
+tap "Threads.*"
+wait_for "smoke new draft" 5
+tap "[Ss]moke new draft"
+wait_text "smoke new draft" 5
+tap "Back to project"
+wait_gone "Back to new thread" 5
+# New threads start with Haiku again; the draft keeps Sonnet.
+tap "New thread"
+wait_for "Model: Sonnet 5.5.*" 10
+tap "Model: .*"
+wait_for "Haiku 5.5"
+tap "Haiku 5.5"
+adb shell input keyevent KEYCODE_BACK   # the sheet
+wait_for "Model: Haiku 5.5.*"
+tap "Back to project"                   # empty: nothing is kept
+wait_gone "Back to new thread" 5
+# Both drafts outlive the app.
+adb shell am force-stop "$APP"
+adb shell am start -n "$APP/.MainActivity" >/dev/null
+wait_for "Search threads…" 20
+wait_for "smoke new draft" 10
+wait_for "smoke draft" 5
+tap "[Ss]moke new draft"
+wait_text "smoke new draft" 5
+wait_for "Model: Sonnet 5.5.*" 10       # the draft's own choice
+tap "Discard draft"
+wait_for "Search threads…" 5
+wait_gone "smoke new draft" 5
+# Discarding from the list can be undone.
+tap "New thread"
+wait_for "What should it do\?"
+type_text "smoke undo"
+tap "Back to project"
+wait_for "smoke undo" 5
+tap "Discard draft"
+wait_for "Undo" 5
+tap "Undo"
+wait_for "smoke undo" 5
+tap "Discard draft"
+wait_gone "smoke undo" 5
+# Emptying a thread's composer drops its draft.
+tap "Add a dark theme"
+wait_text "smoke draft" 10
+tap "Message|Steer the agent"
+adb shell input keyevent KEYCODE_MOVE_END
+for _ in $(seq 1 11); do adb shell input keyevent KEYCODE_DEL; done
+hide_keyboard
+swipe_right
+wait_for "Search threads…" 5
+wait_gone "smoke draft" 5
+tap "Open drawer"
 wait_for "Settings" 5
 
 echo "== a second Mac"
@@ -451,11 +585,10 @@ wait_for "You said: smoke second" 15
 grep -qi 'text: "smoke second"' "$OUT/second-host.log" || fail "the second Mac never got its message"
 grep -qi 'text: "smoke second"' "$OUT/fake-host.log" && fail "the first Mac got the second's message"
 wait_for "Message" 60                  # the turn ended
-adb shell input keyevent KEYCODE_BACK   # the keyboard
-sleep 1
-adb shell input keyevent KEYCODE_BACK   # the conversation, to the hub
+hide_keyboard
+adb shell input keyevent KEYCODE_BACK   # the conversation slides away, to the hub
 wait_for "Search threads…" 5
-adb shell input swipe $((width / 8)) $((height / 2)) $((width * 7 / 8)) $((height / 2)) 250
+tap "Open drawer"
 wait_for "Settings" 5
 # Switching Macs in the header dropdown shows the first one's projects again.
 tap "Switch Mac, .*"

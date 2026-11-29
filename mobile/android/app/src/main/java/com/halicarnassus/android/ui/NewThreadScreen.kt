@@ -33,7 +33,8 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
@@ -58,9 +59,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -96,28 +99,39 @@ import com.halicarnassus.core.PermissionMode
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** A new thread in `project`, starting with the model, effort, mode and worktree the last one used. */
+/**
+ * A new thread in `project`, starting with the model, effort, mode and worktree
+ * the last one used, or with what draft [draftId] saved. The prompt and those
+ * choices are saved as the draft while there's text, so it's listed in the
+ * project's threads and survives the app closing.
+ */
 class NewThreadViewModel(
     private val machine: Machine,
     val project: String,
     private val prefs: NewThreadPrefs,
+    private val drafts: DraftStore,
+    val draftId: String,
 ) : ViewModel() {
+    private val saved = drafts.newThreadDraft(draftId)
     val prompt = TextFieldState()
-    var useWorktree by mutableStateOf(prefs.newWorktree)
+    var useWorktree by mutableStateOf(saved?.newWorktree ?: prefs.newWorktree)
         private set
     var models by mutableStateOf<List<ModelInfo>?>(null)
         private set
     var model by mutableStateOf<ModelInfo?>(null)
         private set
-    /** The effort the user last asked for; [effort] is what the model takes of it. */
-    private var wantedEffort: String? = prefs.effort
+    /** The model and effort the user last asked for; [model] and [effort] are what's offered of them. */
+    private var wantedModel: String? = saved?.model ?: prefs.model
+    private var wantedEffort: String? = saved?.effort ?: prefs.effort
     var effort by mutableStateOf<String?>(null)
         private set
-    var mode by mutableStateOf(prefs.mode)
+    var mode by mutableStateOf(saved?.mode?.let { m -> PermissionMode.entries.firstOrNull { it.name == m } } ?: prefs.mode)
         private set
     var starting by mutableStateOf(false)
         private set
@@ -143,7 +157,7 @@ class NewThreadViewModel(
             try {
                 val list = machine.models(project)
                 models = list
-                model = pickModel(list, prefs.model)
+                model = pickModel(list, wantedModel)
                 effort = pickEffort(model, wantedEffort)
             } catch (e: ClientException) {
                 modelsError = e.message.orEmpty()
@@ -153,38 +167,91 @@ class NewThreadViewModel(
 
     fun chooseModel(choice: ModelInfo) {
         model = choice
+        wantedModel = choice.value
         effort = pickEffort(choice, wantedEffort)
         prefs.model = choice.value
+        saveDraft()
     }
 
     fun chooseEffort(level: String) {
         wantedEffort = level
         effort = level
         prefs.effort = level
+        saveDraft()
     }
 
     fun chooseMode(choice: PermissionMode) {
         mode = choice
         prefs.mode = choice
+        saveDraft()
     }
 
     fun chooseWorktree(on: Boolean) {
         useWorktree = on
         prefs.newWorktree = on
+        saveDraft()
+    }
+
+    /** Started: the draft is the thread now, so nothing saves it again. */
+    private var startedOk = false
+
+    /** Nothing typed or attached: closing it loses nothing. */
+    val isEmpty: Boolean
+        get() = prompt.text.isBlank() && attachments.items.isEmpty() && !starting
+
+    /**
+     * Something the saved draft can't keep (photos, a start under way): the
+     * screen stays open beside the hub rather than closing to the draft.
+     */
+    val mustStayOpen: Boolean
+        get() = attachments.items.isNotEmpty() || starting
+
+    private fun saveDraft(revive: Boolean = false) {
+        if (startedOk || starting) return
+        drafts.setNewThreadDraft(
+            NewThreadDraft(
+                id = draftId,
+                hostId = machine.hostId,
+                project = project,
+                text = prompt.text.toString(),
+                model = wantedModel,
+                effort = wantedEffort,
+                mode = mode.name,
+                newWorktree = useWorktree,
+                updatedAt = System.currentTimeMillis(),
+            ),
+            revive = revive,
+        )
     }
 
     // After every property above: Kotlin runs initializers in order, and
     // loadModels sets them.
     init {
-        machine.takeDraft(newThreadDraftKey(project))?.let { prompt.setTextAndPlaceCursorAtEnd(it.text) }
+        saved?.let { prompt.setTextAndPlaceCursorAtEnd(it.text) }
+        // A start that failed while no screen showed this draft: its prompt, kept with what's here.
+        machine.takeDraft(newThreadDraftKey(draftId))?.let { returned ->
+            prompt.setTextAndPlaceCursorAtEnd(mergeReturned(prompt.text.toString(), returned.text))
+        }
         loadModels()
+        // Typing saves the draft a moment after the last keystroke; closing saves it at once.
+        viewModelScope.launch {
+            snapshotFlow { prompt.text.toString() }.drop(1).collectLatest {
+                delay(DRAFT_SAVE_MS)
+                saveDraft()
+            }
+        }
     }
+
+    override fun onCleared() = saveDraft()
 
     val canStart: Boolean
         get() = !starting && prompt.text.isNotBlank() && !attachments.uploading
 
     fun start(isGit: Boolean) {
         if (!canStart) return
+        // Saved as it is now (typing may not have been saved yet), so a start
+        // that fails comes back as this draft even if this screen is gone by then.
+        saveDraft()
         starting = true
         viewModelScope.launch {
             try {
@@ -210,13 +277,19 @@ class NewThreadViewModel(
                     mode = mode,
                     op = "",
                 )
+                // It's a thread now (or held by the Machine): no longer a draft.
+                drafts.deleteNewThreadDraft(draftId)
                 // The Machine owns it: it waits for the connection, says why it failed
                 // (notices), and is listed (with Cancel) in the project's threads if
                 // this screen is closed meanwhile.
-                _started.send(machine.newThread(options).await())
+                val id = machine.newThread(options, draftId).await()
+                startedOk = true
+                _started.send(id)
             } catch (e: ClientException) {
-                // The prompt is still in the composer: no need for the returned copy.
-                machine.takeDraft(newThreadDraftKey(project))
+                // The prompt is still in the composer, and it's a draft again (the
+                // returned copy revives the same draft, so either way it's listed).
+                starting = false
+                saveDraft(revive = true)
             } finally {
                 starting = false
             }
@@ -230,17 +303,42 @@ class NewThreadViewModel(
 
 enum class NewThreadSheet { Model, Mode }
 
+/** [now] with a returned prompt put back: just it when [now] is blank or already the same, else both. */
+internal fun mergeReturned(now: String, returned: String): String = when {
+    now.isBlank() -> returned
+    returned.isBlank() || now.trim() == returned.trim() -> now
+    else -> "$returned\n$now"
+}
+
 /**
  * A new thread in a project, as the desktop's empty conversation: the project's
  * greeting, then the composer docked at the bottom with the model, effort,
- * permissions and worktree as chips, and the sand arrow to start it.
+ * permissions and worktree as chips, and the sand arrow to start it. It slides
+ * over the project's hub like a conversation, and is kept as draft [draftId].
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun NewThreadScreen(machine: Machine, projectPath: String, onClose: () -> Unit, onStarted: (String) -> Unit) {
+fun NewThreadScreen(
+    machine: Machine,
+    projectPath: String,
+    draftId: String,
+    /** It's on screen, slid fully in: the prompt may take the keyboard. */
+    focusReady: Boolean,
+    /** Back to the project's hub, the draft kept. */
+    onBack: () -> Unit,
+    /** Throw the draft away. */
+    onDiscard: () -> Unit,
+    onStarted: (String) -> Unit,
+    /** Whether it holds what the saved draft can't (photos, a start under way), as it changes. */
+    onMustStayOpenChange: (Boolean) -> Unit = {},
+) {
     val colors = HalTheme.colors
     val app = LocalContext.current.applicationContext as HalApp
-    val vm = viewModel(key = "new:${machine.hostId}:${machine.instanceId}:$projectPath") { NewThreadViewModel(machine, projectPath, app.newThreadPrefs) }
+    val vm = viewModel(key = "new:${machine.hostId}:${machine.instanceId}:$draftId") {
+        NewThreadViewModel(machine, projectPath, app.newThreadPrefs, app.drafts, draftId)
+    }
+    val onStayOpenNow by rememberUpdatedState(onMustStayOpenChange)
+    LaunchedEffect(vm) { snapshotFlow { vm.mustStayOpen }.collect { onStayOpenNow(it) } }
     val projects by machine.projects.collectAsStateWithLifecycle()
     val project = projects.firstOrNull { it.path == projectPath }
     val projectName = project?.name ?: projectPath.trimEnd('/').substringAfterLast('/')
@@ -258,10 +356,10 @@ fun NewThreadScreen(machine: Machine, projectPath: String, onClose: () -> Unit, 
     }
     val view = LocalView.current
     val focus = remember { FocusRequester() }
-    LaunchedEffect(vm) {
-        // Wait for the modal slide-up transition so the keyboard doesn't jump mid-animation.
-        delay(320)
-        if (!vm.initialFocusDone && vm.sheet == null) focus.requestFocus()
+    LaunchedEffect(vm, focusReady) {
+        // Once slid in, so the keyboard doesn't jump mid-animation.
+        if (!focusReady || vm.initialFocusDone) return@LaunchedEffect
+        if (vm.sheet == null && vm.prompt.text.isEmpty()) focus.requestFocus()
         vm.initialFocusDone = true
     }
     val pickPhotos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(6)) {
@@ -307,8 +405,27 @@ fun NewThreadScreen(machine: Machine, projectPath: String, onClose: () -> Unit, 
                             )
                         },
                         navigationIcon = {
-                            IconButton(onClick = onClose) {
-                                Icon(Icons.Filled.Close, stringResource(R.string.action_close))
+                            IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.ArrowBack,
+                                    stringResource(R.string.action_back_to_project),
+                                )
+                            }
+                        },
+                        actions = {
+                            if (!vm.isEmpty) {
+                                IconButton(
+                                    onClick = {
+                                        HalHaptics.reject(view)
+                                        onDiscard()
+                                    },
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.DeleteOutline,
+                                        contentDescription = stringResource(R.string.action_discard_draft),
+                                        tint = colors.textMuted,
+                                    )
+                                }
                             }
                         },
                     )
@@ -493,11 +610,12 @@ private fun NewThreadComposer(
     val colors = HalTheme.colors
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
+    val cardShape = RoundedCornerShape(22.dp)
     Surface(
-        color = colors.surfaceOpaque,
-        shape = RoundedCornerShape(18.dp),
-        border = BorderStroke(1.dp, if (focused) colors.borderStrong else colors.border),
-        modifier = Modifier.fillMaxWidth(),
+        color = colors.menuBg,
+        shape = cardShape,
+        border = BorderStroke(1.dp, if (focused) colors.accent.copy(alpha = 0.6f) else colors.borderStrong),
+        modifier = Modifier.fillMaxWidth().shadow(elevation = 10.dp, shape = cardShape),
     ) {
         Column(Modifier.padding(top = 12.dp, bottom = 6.dp)) {
             if (vm.attachments.items.isNotEmpty()) {

@@ -91,3 +91,20 @@ fun resolveProjectForThread(thread: ThreadInfo?, projects: List<ProjectInfo>): S
         .maxByOrNull { it.path.length }
         ?.path
 }
+
+/**
+ * The new-thread drafts the Threads tab lists above the threads: none while
+ * filtering to active threads (a draft isn't running), else those whose text
+ * matches [query], newest first.
+ */
+fun hubDraftRows(drafts: List<NewThreadDraft>, query: String, activeOnly: Boolean): List<NewThreadDraft> {
+    if (activeOnly) return emptyList()
+    val q = query.trim()
+    return drafts
+        .filter { q.isEmpty() || it.text.contains(q, ignoreCase = true) }
+        .sortedByDescending { it.updatedAt }
+}
+
+/** A draft's first non-blank line, trimmed, for a one-line preview. */
+fun draftPreview(text: String): String =
+    text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()

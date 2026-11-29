@@ -8,9 +8,11 @@ import coil3.disk.DiskCache
 import coil3.disk.directory
 import com.halicarnassus.android.data.HalImageFetcher
 import com.halicarnassus.android.data.Hub
+import com.halicarnassus.android.data.newThreadDraftKey
 import com.halicarnassus.android.notifications.HalNotifications
 import com.halicarnassus.android.notifications.NotificationPrefs
 import com.halicarnassus.android.ui.AppIconStore
+import com.halicarnassus.android.ui.DraftStore
 import com.halicarnassus.android.ui.NewThreadPrefs
 import com.halicarnassus.android.ui.ProjectTabPrefs
 import com.halicarnassus.android.ui.ThemeStore
@@ -30,6 +32,9 @@ class HalApp : Application(), SingletonImageLoader.Factory {
         private set
     lateinit var projectTabPrefs: ProjectTabPrefs
         private set
+    /** Unsent composer text and new threads, kept across restarts. */
+    lateinit var drafts: DraftStore
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -40,6 +45,16 @@ class HalApp : Application(), SingletonImageLoader.Factory {
         appIcons = AppIconStore(this)
         newThreadPrefs = NewThreadPrefs.from(this)
         projectTabPrefs = ProjectTabPrefs.from(this)
+        drafts = DraftStore.from(this)
+        // A new thread that didn't start is its draft again, with its choices.
+        hub.onNewThreadDraftReturned = { machine, draftId ->
+            machine.takeDraft(newThreadDraftKey(draftId))?.let { drafts.reviveNewThreadDraft(draftId, it.text) }
+        }
+        // An unpaired Mac's drafts and hub choices go with it (the last one's too).
+        hub.onUnpaired = { hostId ->
+            drafts.forgetHost(hostId)
+            projectTabPrefs.retainHosts(hub.machines.value.map { it.hostId }.toSet())
+        }
     }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader =

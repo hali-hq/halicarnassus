@@ -138,4 +138,76 @@ class PaneStateTest {
         assertEquals(311.08.dp.value, dockedPanelsWidth(707.dp).value, 0.1f)
         assertEquals(420.dp, dockedPanelsWidth(1200.dp))
     }
+
+    @Test
+    fun withNothingInFrontTheDrawerFillsAndStaysOpen() {
+        val s = state(drawerOpen = false, canOpenPanels = true)
+        s.setGeometry(drawerPx = 412f, panelsPx = 360f, sideBySide = false, canOpenPanels = true, hasContent = false)
+        assertTrue(s.drawerOpen)
+        assertFalse(s.panelsOpen)
+        assertFalse(s.canOpenPanels)
+        assertEquals(412f, s.drawerOffset, 0.01f)
+        // Nothing to drag over the hub, and nothing to close it to.
+        s.beginDrag()
+        assertEquals(0f, s.dragBy(-100f), 0.01f)
+        s.animateDrawer(false)
+        assertTrue(s.drawerOpen)
+    }
+
+    @Test
+    fun contentAppearingSlidesInFromTheRightEdge() {
+        val s = state(drawerOpen = true)
+        s.setGeometry(drawerPx = 412f, panelsPx = 360f, sideBySide = false, canOpenPanels = false, hasContent = false)
+        s.showContent()
+        assertFalse(s.drawerOpen)
+        s.setGeometry(drawerPx = 360f, panelsPx = 360f, sideBySide = false, canOpenPanels = false, hasContent = true, fullPx = 412f)
+        assertFalse(s.drawerOpen)
+        // Starts off screen at the right edge (the spring has no frame clock here).
+        assertEquals(412f, s.drawerOffset, 0.01f)
+        assertEquals(360f, s.drawerWidth, 0.01f)
+    }
+
+    @Test
+    fun hubTabsWithoutAPeekKeepTheHubOpenWhenThreadsComesBack() {
+        // A conversation open, the hub revealed beside it (Threads tab).
+        val s = state(drawerOpen = true)
+        s.setGeometry(drawerPx = 360f, panelsPx = 360f, sideBySide = false, canOpenPanels = true, hasContent = true, fullPx = 412f)
+        assertTrue(s.drawerOpen)
+        // Tasks: full width, no peeking conversation.
+        s.setGeometry(drawerPx = 412f, panelsPx = 360f, sideBySide = false, canOpenPanels = true, hasContent = false, fullPx = 412f)
+        assertTrue(s.drawerOpen)
+        assertEquals(412f, s.drawerOffset, 0.01f)
+        // Threads again: the conversation peeks at the edge, it doesn't snap back over the hub.
+        s.setGeometry(drawerPx = 360f, panelsPx = 360f, sideBySide = false, canOpenPanels = true, hasContent = true, fullPx = 412f)
+        assertTrue(s.drawerOpen)
+        assertEquals(360f, s.drawerOffset, 0.01f)
+    }
+
+    @Test
+    fun contentRestoredWithTheHubRevealedPeeksAtItsEdge() {
+        val s = state(drawerOpen = true)
+        s.setGeometry(drawerPx = 360f, panelsPx = 360f, sideBySide = false, canOpenPanels = false, hasContent = true, fullPx = 412f)
+        assertTrue(s.drawerOpen)
+        assertEquals(360f, s.drawerOffset, 0.01f)
+    }
+
+    @Test
+    fun hubIsRoomierBesideAConversationOnFoldInnerScreens() {
+        assertEquals(308.dp, drawerWidthFor(360.dp))
+        assertEquals(440.dp, drawerWidthFor(600.dp))
+        assertEquals(520.dp, drawerWidthFor(707.dp))
+        assertEquals(520.dp, drawerWidthFor(660.dp))
+        assertEquals(520.dp, drawerWidthFor(1200.dp))
+    }
+
+    @Test
+    fun foregroundRoundTrips() {
+        val t = OpenForeground.Thread("mac", "thread-1")
+        val n = OpenForeground.NewThread("mac", "/Users/me/my project", "abc-123")
+        assertEquals(t, decodeForeground(encodeForeground(t)))
+        assertEquals(n, decodeForeground(encodeForeground(n)))
+        assertEquals(null, encodeForeground(null))
+        assertEquals(null, decodeForeground(null))
+        assertEquals(null, decodeForeground("garbage"))
+    }
 }
