@@ -9,6 +9,8 @@
 //! background agent's tool call returns at once, so for those the task is
 //! the truth about whether it's still running.
 
+mod phone;
+
 use std::collections::HashMap;
 
 use hal_sdk::{
@@ -46,18 +48,18 @@ const KEYS: [(&str, &str, &[&str]); 6] = [
 
 /// One Agent tool call, as the transcript has it.
 #[derive(Clone)]
-struct Call {
-    item: u64,
-    description: String,
+pub(crate) struct Call {
+    pub(crate) item: u64,
+    pub(crate) description: String,
     /// `subagent_type`, e.g. "Explore".
-    kind: String,
-    prompt: String,
-    model: String,
-    effort: String,
-    background: bool,
+    pub(crate) kind: String,
+    pub(crate) prompt: String,
+    pub(crate) model: String,
+    pub(crate) effort: String,
+    pub(crate) background: bool,
     /// (text, is_error).
-    output: Option<(String, bool)>,
-    steps: Vec<SubStep>,
+    pub(crate) output: Option<(String, bool)>,
+    pub(crate) steps: Vec<SubStep>,
 }
 
 /// What's known of a thread's transcript: item id → its revision and,
@@ -74,6 +76,10 @@ struct Agents {
     saved: HashMap<String, (Request, Details)>,
     /// Per thread: the open agent's item. None is open until one is picked.
     open: HashMap<String, u64>,
+    /// Per remote phone/tablet view id, isolated from desktop state.
+    remote: HashMap<u64, phone::RemotePane>,
+    /// Monotonic counter for remote LRU eviction.
+    remote_tick: u64,
     keys: Option<Vec<(&'static str, Vec<String>)>>,
     /// The section view that last handled an event, and its thread.
     view: Option<(u64, String)>,
@@ -88,23 +94,23 @@ struct Agents {
 }
 
 /// A call with what the host knows of its task.
-struct Agent {
-    call: Call,
-    task: Option<BackgroundTask>,
-    status: Status,
+pub(crate) struct Agent {
+    pub(crate) call: Call,
+    pub(crate) task: Option<BackgroundTask>,
+    pub(crate) status: Status,
 }
 
 impl Agent {
     /// It runs in the background: asked to, or (agents run there by
     /// default now) its task says so. Its call then returns at once, and its
     /// result comes later, handed back (`host::task_report`).
-    fn background(&self) -> bool {
+    pub(crate) fn background(&self) -> bool {
         self.call.background || self.task.as_ref().is_some_and(|t| t.background)
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Status {
+pub(crate) enum Status {
     Running,
     Done,
     Failed,
@@ -117,7 +123,9 @@ impl Plugin for Agents {
             .description(
                 "A thread's subagents: what each is doing or did, in the conversation's drawer",
             )
-            .panel(SECTION, "Subagents")
+            .panel(SECTION, "Agents")
+            .on_phone_in(SECTION, PanelScope::Thread)
+            .panel_icon(SECTION, "bot")
             .panel(SUMMARY, "Subagents: summary");
         for (name, title, defaults) in KEYS {
             m = m.key(name, title, defaults);
@@ -139,18 +147,34 @@ impl Plugin for Agents {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
-        let thread = prop(view, "thread").filter(|t| !t.is_empty());
+        let thread = thread_of(view);
+        if phone::is_touch_form_factor(view.form_factor) {
+            self.declare(thread.as_deref());
+            declare_remote_view(view.id, thread.as_deref());
+            let Some(thread) = thread else {
+                return div();
+            };
+            let agents = self.agents(&thread);
+            self.arm_tick_if_running(&agents);
+            let now = host::now();
+            let pane = phone::touch_remote(
+                &mut self.remote,
+                &mut self.remote_tick,
+                view.id,
+                &thread,
+                phone::MAX_REMOTE_PANES,
+            );
+            return phone::render(view.id, pane, &agents, now, |agent| {
+                phone::full_result_text(&thread, agent)
+            });
+        }
         self.declare(thread.as_deref());
         declare_view(view.id, thread.as_deref());
         let Some(thread) = thread else {
             return div();
         };
         let agents = self.agents(&thread);
-        if agents.iter().any(|a| a.status == Status::Running) && self.ticking.is_none() {
-            let token = timer_token("tick");
-            host::set_timer(TICK_MS, &token);
-            self.ticking = Some(token);
-        }
+        self.arm_tick_if_running(&agents);
         match view.surface.as_str() {
             SUMMARY => summary(&agents),
             _ => self.section(view, &thread, &agents),
@@ -178,14 +202,42 @@ impl Plugin for Agents {
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         if let Some(view) = view
+            && phone::is_touch_form_factor(view.form_factor)
+        {
+            if let UiEvent::Action(action) = event
+                && let Some(thread) = thread_of(view)
+            {
+                let agents = self.agents(&thread);
+                let pane = phone::touch_remote(
+                    &mut self.remote,
+                    &mut self.remote_tick,
+                    view.id,
+                    &thread,
+                    phone::MAX_REMOTE_PANES,
+                );
+                phone::handle_action(pane, &thread, &agents, &action);
+            }
+            return;
+        }
+        if let Some(view) = view
             && let Some(thread) = prop(view, "thread")
         {
             self.view = Some((view.id, thread));
         }
         match event {
             UiEvent::Timer(t) => {
+                let mut changed = false;
                 if self.ticking.as_ref() == Some(&t) {
                     self.ticking = None;
+                    changed = true;
+                }
+                for pane in self.remote.values_mut() {
+                    if pane.copied_token.as_ref() == Some(&t) {
+                        pane.copied_token = None;
+                        changed = true;
+                    }
+                }
+                if changed {
                     host::request_render();
                 }
             }
@@ -205,6 +257,7 @@ impl Plugin for Agents {
                 self.saved.remove(&thread);
                 self.transcripts.remove(&thread);
                 self.open.remove(&thread);
+                self.remote.retain(|_, p| p.thread != thread);
             }
             HostEvent::ViewsChanged => self.note_views(),
             _ => {}
@@ -213,6 +266,14 @@ impl Plugin for Agents {
 }
 
 impl Agents {
+    fn arm_tick_if_running(&mut self, agents: &[Agent]) {
+        if agents.iter().any(|a| a.status == Status::Running) && self.ticking.is_none() {
+            let token = timer_token("tick");
+            host::set_timer(TICK_MS, &token);
+            self.ticking = Some(token);
+        }
+    }
+
     /// The thread's agent calls, newest first, with their tasks.
     fn agents(&mut self, thread: &str) -> Vec<Agent> {
         let tasks = host::thread_tasks(thread);
@@ -462,6 +523,14 @@ impl Agents {
     }
 }
 
+fn thread_of(view: &ViewInfo) -> Option<String> {
+    view.thread
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .or_else(|| prop(view, "thread").filter(|t| !t.is_empty()))
+}
+
 /// What one section draws from: what's said in its own thread only, so it
 /// doesn't render again while another thread streams. The rest as in
 /// [`Agents::declare`].
@@ -474,6 +543,14 @@ fn declare_view(view: u64, thread: Option<&str>) {
             Interest::all(Topic::Threads),
             Interest::all(Topic::Keybindings),
         ],
+    );
+}
+
+/// Remote phone/tablet views need only their own thread's items and tasks.
+fn declare_remote_view(view: u64, thread: Option<&str>) {
+    interests::subscribe_view(
+        view,
+        &[Interest::threads(Topic::ThreadItems, thread), Interest::threads(Topic::Threads, thread)],
     );
 }
 
@@ -494,9 +571,12 @@ impl Agents {
 
     /// Say what the sections care about: what's said in the threads they
     /// show (`rendering`, the one being drawn, which may have just mounted,
-    /// and those of the others on screen).
+    /// those of desktop views on screen, and those of remote phone/tablet views).
     fn declare(&self, rendering: Option<&str>) {
-        let threads = rendering.into_iter().chain(self.on_screen.iter().map(String::as_str));
+        let threads = rendering
+            .into_iter()
+            .chain(self.on_screen.iter().map(String::as_str))
+            .chain(self.remote.values().map(|p| p.thread.as_str()));
         interests::subscribe(&[
             // Which threads the sections show (`views`).
             Interest::all(Topic::Views),
@@ -585,11 +665,34 @@ fn summary(agents: &[Agent]) -> El {
     )
 }
 
-fn title(call: &Call) -> String {
+pub(crate) fn title(call: &Call) -> String {
     if call.description.trim().is_empty() { "Agent".to_owned() } else { call.description.clone() }
 }
 
-fn agent_metadata(agent: &Agent, status: &str, now: u64) -> Vec<String> {
+pub(crate) fn status_info(status: Status) -> (&'static str, &'static str) {
+    match status {
+        Status::Running => ("Working", "accent"),
+        Status::Done => ("Done", "success"),
+        Status::Failed => ("Failed", "danger"),
+        Status::Stopped => ("Stopped", "text-faint"),
+    }
+}
+
+/// What a running agent is doing now: its latest tool, while it works.
+pub(crate) fn doing_text(agent: &Agent) -> Option<String> {
+    (agent.status == Status::Running)
+        .then(|| {
+            agent.task.as_ref().and_then(|t| t.last_tool.clone()).or_else(|| {
+                agent.call.steps.iter().rev().find_map(|s| match s {
+                    SubStep::Tool(t) => Some(format!("{} {}", t.name, t.summary)),
+                    SubStep::Text(_) => None,
+                })
+            })
+        })
+        .flatten()
+}
+
+pub(crate) fn agent_metadata(agent: &Agent, status: &str, now: u64) -> Vec<String> {
     let call = &agent.call;
     let tools = agent.task.as_ref().and_then(|t| t.tool_uses).unwrap_or_else(|| {
         call.steps.iter().filter(|s| matches!(s, SubStep::Tool(_))).count() as u64
@@ -620,29 +723,14 @@ fn agent_metadata(agent: &Agent, status: &str, now: u64) -> Vec<String> {
 fn row(thread: &str, agent: &Agent, open: bool, now: u64, saved: Option<&Details>) -> El {
     let call = &agent.call;
     let arg = format!("{thread}|{}", call.item);
-    let (status, color) = match agent.status {
-        Status::Running => ("Working", "accent"),
-        Status::Done => ("Done", "success"),
-        Status::Failed => ("Failed", "danger"),
-        Status::Stopped => ("Stopped", "text-faint"),
-    };
+    let (status, color) = status_info(agent.status);
     let mut meta = agent_metadata(agent, status, now);
     if call.model.is_empty()
         && let Some(profile) = saved.and_then(|d| d.profile.as_deref())
     {
         meta.insert(1, profile.to_owned());
     }
-    // What it's doing now: its latest tool, while it works.
-    let doing = (agent.status == Status::Running)
-        .then(|| {
-            agent.task.as_ref().and_then(|t| t.last_tool.clone()).or_else(|| {
-                call.steps.iter().rev().find_map(|s| match s {
-                    SubStep::Tool(t) => Some(format!("{} {}", t.name, t.summary)),
-                    SubStep::Text(_) => None,
-                })
-            })
-        })
-        .flatten();
+    let doing = doing_text(agent);
     div()
         .flex_row()
         .items_start()
@@ -847,7 +935,7 @@ fn usage(details: Option<&Details>, live_tokens: Option<u64>) -> String {
     tokens.into_iter().chain([cost]).collect::<Vec<_>>().join(" · ")
 }
 
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((cut, _)) => format!("{}…", text.get(..cut).unwrap_or(text).trim_end()),
         None => text.to_owned(),
@@ -855,7 +943,7 @@ fn clip(text: &str, max: usize) -> String {
 }
 
 /// "950", "12k", "1.2M".
-fn short_count(n: u64) -> String {
+pub(crate) fn short_count(n: u64) -> String {
     match n {
         0..1000 => n.to_string(),
         1000..1_000_000 => format!("{}k", n / 1000),
@@ -864,7 +952,7 @@ fn short_count(n: u64) -> String {
 }
 
 /// "12s", "3m 04s", "1h 02m".
-fn duration(secs: u64) -> String {
+pub(crate) fn duration(secs: u64) -> String {
     match secs {
         0..60 => format!("{secs}s"),
         60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),

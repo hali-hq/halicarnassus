@@ -558,3 +558,29 @@ flowchart LR
 - **Drawer section:** Mirror Android's `Panels` section above `Projects` inside the drawer `List`/`ScrollView`, hidden when `client.appPanels()` is empty, with `44 pt` rows and active selection highlight.
 - **Full-screen panel & navigation:** Present an app-wide panel in the main detail slot with a standard navigation bar (`Menu` drawer button + panel title, no trailing project-panels button), mounting with `project: nil`. Reuse `PanelViewContent` and `VectorViewer` across both the side pane and full-screen app panels.
 - **Token usage:** Zero iOS-specific plugin code — the Mac renders the exact same `FormFactor::Phone` / `FormFactor::Tablet` Token usage views for both Android and iOS.
+
+---
+
+## 10. Conversation panels: Agents and Background (T-cpc9)
+
+`hal.agents` and `hal.background` opt their `"section"` panels in as conversation-scoped phone and tablet panels (`.on_phone_in("section", PanelScope::Thread)`), titled `"Agents"` (`"bot"` icon) and `"Background"` (`"terminal"` icon). They appear as tabs beside `Tasks` in the conversation's right-hand Panels pane and read the open conversation from `view.thread` (falling back to the `"thread"` prop). Both are read-only; stopping a subagent or background task waits for T-egkd.
+
+### Shared behavior
+
+- **No repeated chrome:** Neither panel repeats `"Agents"`, `"Background"`, or the project name; the Panels pane tab strip and eyebrow already show them.
+- **Isolated remote state:** Both plugins keep phone/tablet view state in a dedicated `HashMap<u64, RemotePane>` (64-entry LRU, reset on thread change, pruned on `ThreadDeleted`) separate from desktop drawer selection, `ViewsChanged` pruning, keyboard shortcuts, and desktop `reveal`/`output`/`stop` actions.
+- **Touch & readability:** Every tappable row (`min_h(56.)`) and button/pill (`min_h(44.)`) meets the 44 dp minimum; titles wrap naturally (`15px` medium) instead of single-line truncating; no `hover`, `tooltip`, `overlay`, or `text_input` nodes.
+- **Wire-size safety:** Lists paginate at 40 items per page (`"Show more"`), steps and prompts expand incrementally with hard caps, and background output is byte-capped at 48 KiB per tree so wire payloads stay well below `MAX_TREE_BYTES` (1 MiB).
+
+### Agents (`plugins/agents/src/phone.rs`)
+
+- **List view:** Compact summary bar (`"N working · M total"` with pulsing spinner, or `"N agents"` / `"· K failed"`) plus an `"Active"` filter pill when both working and finished agents exist (auto-clearing once none run). Each row shows status indicator, wrapping title, colored status dot + metadata (`model · effort · tools · tokens · duration · in the background`), optional `kind` badge, and live latest tool line while working.
+- **Detail view (`‹ All agents` + status pill):** Selectable title, metadata badges (`kind`, `model`, `effort`, `background`), stats line, live `"Working on"` card while running, `"Steps"` card showing the latest 15 tool steps (`•` / `✓` / `✗`, expandable via `"Show earlier steps"` up to 80), `"Prompt"` card (600-char preview with `"Show full prompt"` up to 4,000 chars), and `"Result"` / `"Error"` markdown card (up to 4,000 chars) with a `44.dp` `"Copy"` button (`host::copy_to_clipboard` → phone clipboard, `"Copied"` feedback for 1.5 s).
+
+### Background (`plugins/background/src/phone.rs`)
+
+- **List view:** Compact summary bar (`"N running · M total"` or `"N tasks"` / `"· K failed"`) plus a `"Running"` filter pill when mixed. Each row shows status indicator, wrapping title, colored status dot + exit code / duration / age, and an `"output"` badge when `output_file` is present.
+- **Detail view & live output (`‹ All tasks` + status pill):** Selectable title, kind badge (`Bash` / `Monitor` / `Terminal` / `Command`), non-zero exit badge, timing line, horizontally scrollable monospace `"Command"` card (when distinct from title), optional summary card, and `"Output"` section with `44.dp` `"Copy"` button:
+  - Opens `task.output_file` lazily via `host::file_open` (`"read-files"` capability, bounded 8-file LRU, stale handles closed on reload via session state) in event handlers — never inside `render()`.
+  - Caches the last 120 ANSI-stripped, `\r`-collapsed lines (expandable via `"Show earlier lines"` up to 600 lines, capped at 48 KiB) in a `scroll_x()` monospace code box and updates live on `HostEvent::FileChanged` with zero polling.
+  - Handles loading, binary files, missing/deleted files (with `"Try again"`), and `"read-files"` permission states cleanly; falls back to `host::task_report` or the launching tool call's output when `output_file` is absent (such as Codex background terminals).
