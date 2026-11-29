@@ -470,6 +470,9 @@ pub struct Thread {
     pub updated_at: u64,
     /// Latest context-window breakdown reported by the CLI.
     pub context: Option<ContextUsage>,
+    /// How many times its conversation was compacted, on request or by the
+    /// agent near the context limit. Counted from when this was recorded.
+    pub compactions: u32,
     /// Background commands, monitors and subagents its sessions ran.
     pub tasks: Tasks,
     /// A turn ended that the user hasn't looked at yet (see
@@ -762,6 +765,7 @@ impl Thread {
             created_at: now,
             updated_at: now,
             context: None,
+            compactions: 0,
             tasks: Tasks::default(),
             finished_unseen: false,
             context_poll: ContextPoll::default(),
@@ -1099,6 +1103,7 @@ impl Thread {
         thread.rules = snapshot.rules;
         thread.updated_at = snapshot.updated_at;
         thread.context = snapshot.context;
+        thread.compactions = snapshot.compactions;
         thread.tasks = snapshot.tasks;
         thread.finished_unseen = snapshot.finished_unseen;
         thread.claude_config_dir = snapshot.claude_config_dir;
@@ -1231,6 +1236,7 @@ impl Thread {
             instructions: self.instructions.as_deref(),
             rules: &self.rules,
             context: self.context.as_ref(),
+            compactions: self.compactions,
             claude_config_dir: self.claude_config_dir.as_deref(),
             work_dir: self.work_dir.as_deref(),
             moved_from: self.moved_from.as_deref(),
@@ -3012,11 +3018,14 @@ impl Thread {
                 }
                 self.refresh_context();
             }
-            // One the CLI did on its own, near the context limit, has no
-            // message of ours to go with.
-            AgentEvent::Compacted { trigger, .. } if trigger.as_deref() == Some("auto") => {}
-            AgentEvent::Compacted { pre_tokens, post_tokens, .. } => {
-                self.compacted(pre_tokens, post_tokens);
+            AgentEvent::Compacted { trigger, pre_tokens, post_tokens } => {
+                self.compactions = self.compactions.saturating_add(1);
+                self.persist_dirty = true;
+                // One the CLI did on its own, near the context limit, has no
+                // message of ours to go with.
+                if trigger.as_deref() != Some("auto") {
+                    self.compacted(pre_tokens, post_tokens);
+                }
                 cx.notify();
             }
             AgentEvent::SessionInfo { session_id, cwd, model, permission_mode, skills } => {
@@ -4093,6 +4102,26 @@ mod tests {
         assert_eq!(moved, None);
         // Then going back to the old folder is a real move.
         assert_eq!(settle_moved(&mut moved, &new, old.clone()), old);
+    }
+
+    #[test]
+    fn counts_every_compaction() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, cx| {
+                for trigger in [Some("auto"), Some("manual"), None] {
+                    let event = AgentEvent::Compacted {
+                        trigger: trigger.map(Into::into),
+                        pre_tokens: None,
+                        post_tokens: None,
+                    };
+                    t.handle_event(0, event, cx);
+                }
+                assert_eq!(t.compactions, 3);
+                assert_eq!(t.snapshot_with(&[]).compactions, 3);
+            });
+        });
     }
 
     #[test]

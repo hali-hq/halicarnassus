@@ -12,13 +12,13 @@ use gpui::{App, AsyncApp, Entity};
 
 use super::cli::{Progress, Reply, fail, ok};
 use crate::{
-    agent::PermissionMode,
+    agent::{ContextUsage, PermissionMode},
     app_state, store,
     thread::{Item, ItemKind, PermissionState, Sender, Thread, ThreadParent},
 };
 
 pub const HELP: &str = "\
-  hal thread list                   threads, most recent first: id, status, age, project, title
+  hal thread list                   threads, most recent first: id, status, age, context used, project, title
   hal thread list --archived [query…]  archived threads, most recently archived first; a query
                                     matches their title, first message or project
   hal thread archive <id>           put it away: out of the sidebar, kept on disk
@@ -56,7 +56,8 @@ pub const HELP: &str = "\
                                     in that folder's project (a worktree's is its repository's).
                                     It must be idle; its next message resumes the conversation
                                     there. Subthreads it started in its folder go with it
-  hal thread show <id> [--last N]   status and the last N transcript entries (default 10)
+  hal thread show <id> [--last N]   status, context window used and compactions, and the last N
+                                    transcript entries (default 10)
   hal thread wait <id> [--timeout S]  until its turn ends or it needs the user; prints its reply.
                                     Default 600 s; --timeout 0 waits as long as it takes
   <id> is a thread id or any unique prefix of one (`list` shows 8 characters), and can also
@@ -545,10 +546,14 @@ fn list(cx: &mut App) -> Reply {
                 .file_name()
                 .map_or_else(|| t.cwd.display().to_string(), |n| n.to_string_lossy().into_owned());
             format!(
-                "{}  {:<9}  {:>4}  {:<20}  {}",
+                "{}  {:<9}  {:>4}  {:>4}  {:<20}  {}",
                 short(&t.id),
                 status(t),
                 age(now.saturating_sub(t.updated_at)),
+                t.context
+                    .as_ref()
+                    .and_then(context_percent)
+                    .map_or_else(|| "-".to_owned(), |p| format!("{p}%")),
                 truncate(&project, 20),
                 title(t)
             )
@@ -875,6 +880,10 @@ fn show(thread: &Entity<Thread>, last: usize, cx: &App) -> String {
     } else if t.work_dir.is_some() {
         out.push_str(&format!("\nworking in {}", t.work_dir().display()));
     }
+    if let Some(line) = context_line(t.context.as_ref(), t.compactions) {
+        out.push('\n');
+        out.push_str(&line);
+    }
     match &t.parent {
         Some(ThreadParent::Thread(id)) => out.push_str(&format!("\nstarted by thread {id}")),
         Some(ThreadParent::Plugin(id)) => out.push_str(&format!("\nstarted by plugin {id}")),
@@ -917,6 +926,57 @@ fn show(thread: &Entity<Thread>, last: usize, cx: &App) -> String {
         out.push_str(entry);
     }
     out
+}
+
+/// How full the context window is, in whole percent (`None` when the
+/// window's size isn't known).
+fn context_percent(c: &ContextUsage) -> Option<u64> {
+    (c.max_tokens > 0).then(|| c.total_tokens.saturating_mul(100) / c.max_tokens)
+}
+
+/// `show`'s line on the context window: what's used of how much, and how
+/// often it was compacted. `None` when neither is known.
+fn context_line(context: Option<&ContextUsage>, compactions: u32) -> Option<String> {
+    let compacted = match compactions {
+        0 => None,
+        1 => Some("compacted once".to_owned()),
+        n => Some(format!("compacted {n} times")),
+    };
+    let used = context.map(|c| {
+        let mut used = format!("context: {} tokens", short_tokens(c.total_tokens));
+        if c.max_tokens > 0 {
+            used.push_str(&format!(" of {}", short_tokens(c.max_tokens)));
+        }
+        if let Some(percent) = context_percent(c) {
+            used.push_str(&format!(" ({percent}%)"));
+        }
+        if let Some(at) = c.auto_compact_at {
+            used.push_str(&format!(", compacts at {}", short_tokens(at)));
+        }
+        used
+    });
+    match (used, compacted) {
+        (Some(used), Some(compacted)) => Some(format!("{used}  ·  {compacted}")),
+        (Some(used), None) => Some(used),
+        (None, Some(compacted)) => Some(format!("context: unknown  ·  {compacted}")),
+        (None, None) => None,
+    }
+}
+
+/// A token count, short: `950`, `12.3k`, `245k`, `1M`, `1.5M`.
+fn short_tokens(n: u64) -> String {
+    fn trim(x: f64, unit: &str) -> String {
+        let s = if x < 100. { format!("{x:.1}") } else { format!("{x:.0}") };
+        format!("{}{unit}", s.strip_suffix(".0").unwrap_or(&s))
+    }
+    // Rounding up to the next unit (999_999 is 1M, not 1000k).
+    if n < 1_000 {
+        n.to_string()
+    } else if n < 999_500 {
+        trim(n as f64 / 1e3, "k")
+    } else {
+        trim(n as f64 / 1e6, "M")
+    }
 }
 
 /// One transcript item as text, or `None` for ones not worth showing.
@@ -1022,6 +1082,46 @@ mod tests {
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    fn sized(total_tokens: u64, max_tokens: u64, auto_compact_at: Option<u64>) -> ContextUsage {
+        ContextUsage {
+            categories: vec![],
+            message_parts: vec![],
+            total_tokens,
+            max_tokens,
+            auto_compact_at,
+        }
+    }
+
+    #[test]
+    fn token_counts_read_short() {
+        let cases = [
+            (950, "950"),
+            (12_345, "12.3k"),
+            (245_300, "245k"),
+            (999_999, "1M"),
+            (1_000_000, "1M"),
+            (1_500_000, "1.5M"),
+        ];
+        for (n, want) in cases {
+            assert_eq!(short_tokens(n), want, "{n}");
+        }
+    }
+
+    #[test]
+    fn context_line_says_how_full_and_how_often_compacted() {
+        assert_eq!(context_line(None, 0), None);
+        assert_eq!(
+            context_line(Some(&sized(870_000, 1_000_000, Some(967_000))), 2).as_deref(),
+            Some("context: 870k tokens of 1M (87%), compacts at 967k  ·  compacted 2 times")
+        );
+        assert_eq!(
+            context_line(Some(&sized(19_859, 258_400, None)), 0).as_deref(),
+            Some("context: 19.9k tokens of 258k (7%)")
+        );
+        assert_eq!(context_line(None, 1).as_deref(), Some("context: unknown  ·  compacted once"));
+        assert_eq!(context_percent(&sized(5, 0, None)), None);
     }
 
     #[test]

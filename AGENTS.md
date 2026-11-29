@@ -156,7 +156,9 @@ The user usually has several threads working on this repo at once.
   - Coordinator to worker: anything that changes what the worker is doing goes as a plain
     `hal thread send`, which steers its current turn. Use `--queue` only for FYIs: a queued
     message can't be taken back, so it arrives even after plans change.
-  - Start a fresh worker for a new task once a worker's context is mostly full.
+  - Start a fresh worker for a new task once a worker's context is mostly full. `hal thread
+    show <id>` says how full it is and how often it has compacted (`thread list` has the
+    percentage).
   - When a worker is told to merge another branch, the coordinator names the commit, and the
     worker merges that commit, not whatever the branch pointed at earlier. Report commit ids
     from `git rev-parse`, never from memory.

@@ -113,6 +113,10 @@ pub struct ThreadSnapshot {
     /// Last known context-window usage, so the meter shows before resuming.
     #[serde(default)]
     pub context: Option<ContextUsage>,
+    /// How many times the conversation was compacted. 0 for threads saved
+    /// before this was counted.
+    #[serde(default)]
+    pub compactions: u32,
     /// The Claude config folder the session was last run in (its transcript
     /// is there). `None` for threads saved before this was recorded.
     #[serde(default)]
@@ -199,6 +203,7 @@ pub struct ThreadSnapshotRef<'a> {
     #[serde(skip_serializing_if = "PermissionRules::is_empty")]
     pub rules: &'a PermissionRules,
     pub context: Option<&'a ContextUsage>,
+    pub compactions: u32,
     pub claude_config_dir: Option<&'a Path>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work_dir: Option<&'a Path>,
