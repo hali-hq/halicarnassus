@@ -268,13 +268,15 @@ fun ContextRing(context: ContextInfo, onClick: () -> Unit) {
 
 /**
  * A bottom sheet in Hali's colors. `pinned` stays in view above the scrolling
- * `content` (an error the user must see whatever they've scrolled to).
+ * `content` (an error the user must see whatever they've scrolled to); `footer`,
+ * when given, stays pinned below it (so controls like effort never need scrolling).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun HalSheet(
     onDismiss: () -> Unit,
     pinned: @Composable ColumnScope.() -> Unit = {},
+    footer: (@Composable ColumnScope.() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = HalTheme.colors
@@ -296,13 +298,25 @@ internal fun HalSheet(
         Column(
             Modifier
                 .fillMaxWidth()
+                .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
-                .padding(top = 8.dp, bottom = 20.dp)
-                .navigationBarsPadding(),
+                .padding(top = 8.dp, bottom = if (footer == null) 20.dp else 8.dp)
+                .then(if (footer == null) Modifier.navigationBarsPadding() else Modifier),
             verticalArrangement = Arrangement.spacedBy(8.dp),
             content = content,
         )
+        if (footer != null) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 20.dp)
+                    .navigationBarsPadding(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                content = footer,
+            )
+        }
     }
 }
 
@@ -363,6 +377,8 @@ fun ModelSheet(
 ) {
     val colors = HalTheme.colors
     val view = LocalView.current
+    // No model yet (they're coming, or didn't): no effort to speak of.
+    val showEffort = !(models == null && modelName == null && effortLevels.isEmpty())
     HalSheet(
         onDismiss,
         pinned = {
@@ -375,6 +391,43 @@ fun ModelSheet(
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
+        },
+        footer = if (showEffort) {
+            {
+                HorizontalDivider(color = colors.border, modifier = Modifier.padding(vertical = 4.dp))
+                Text(
+                    stringResource(R.string.model_sheet_effort),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.text,
+                    modifier = Modifier.semantics { heading() },
+                )
+                if (effortLevels.isEmpty()) {
+                    Text(
+                        stringResource(
+                            R.string.model_sheet_no_effort,
+                            modelName?.takeIf { it.isNotBlank() } ?: stringResource(R.string.model_default),
+                        ),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.textMuted,
+                    )
+                } else {
+                    FlowRow(
+                        Modifier.selectableGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        effortLevels.forEach { level ->
+                            val isSelected = level == effort
+                            EffortChip(effortLabel(level), isSelected) {
+                                HalHaptics.click(view)
+                                if (!isSelected) onEffort(level)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            null
         },
     ) {
         when {
@@ -413,39 +466,6 @@ fun ModelSheet(
                                 if (!isSelected) onModel(m)
                             }
                         }
-                    }
-                }
-            }
-        }
-        // No model yet (they're coming, or didn't): no effort to speak of.
-        if (models == null && modelName == null && effortLevels.isEmpty()) return@HalSheet
-        HorizontalDivider(color = colors.border, modifier = Modifier.padding(vertical = 4.dp))
-        Text(
-            stringResource(R.string.model_sheet_effort),
-            style = MaterialTheme.typography.titleMedium,
-            color = colors.text,
-            modifier = Modifier.semantics { heading() },
-        )
-        if (effortLevels.isEmpty()) {
-            Text(
-                stringResource(
-                    R.string.model_sheet_no_effort,
-                    modelName?.takeIf { it.isNotBlank() } ?: stringResource(R.string.model_default),
-                ),
-                style = MaterialTheme.typography.bodyMedium,
-                color = colors.textMuted,
-            )
-        } else {
-            FlowRow(
-                Modifier.selectableGroup(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                effortLevels.forEach { level ->
-                    val isSelected = level == effort
-                    EffortChip(effortLabel(level), isSelected) {
-                        HalHaptics.click(view)
-                        if (!isSelected) onEffort(level)
                     }
                 }
             }

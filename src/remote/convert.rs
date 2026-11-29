@@ -606,11 +606,16 @@ pub struct Listed {
     pub model: proto::Model,
 }
 
-/// The models the desktop's picker shows (`hal_sdk::models::latest`), in
-/// order: one per exact id, the newest of each Claude family, without the
-/// CLI's "default" entry; but always the one `default` names, which is
-/// marked (once).
-pub fn picker_models(listed: Vec<Listed>, default: Option<&str>) -> Vec<proto::Model> {
+/// The models the desktop's picker shows (`hal_sdk::models::latest` less the
+/// models unticked in Settings), in order: one per exact id, the newest of each
+/// Claude family, without the CLI's "default" entry; dropping every model in
+/// `hidden` unless it is the `default` (or hiding all of them would leave the
+/// picker empty). `default` is always kept and marked (once).
+pub fn picker_models(
+    listed: Vec<Listed>,
+    default: Option<&str>,
+    hidden: &[String],
+) -> Vec<proto::Model> {
     let is_default = |l: &Listed| default.is_some_and(|d| d == l.model.value || d == l.raw);
     let versions: Vec<(String, Vec<u32>)> = listed
         .iter()
@@ -651,6 +656,10 @@ pub fn picker_models(listed: Vec<Listed>, default: Option<&str>) -> Vec<proto::M
         l.model.default = !marked && is_default(&l);
         marked |= l.model.default;
         out.push(l.model);
+    }
+    let has_visible = out.iter().any(|m| m.default || !hidden.contains(&m.value));
+    if has_visible {
+        out.retain(|m| m.default || !hidden.contains(&m.value));
     }
     out
 }
@@ -841,7 +850,7 @@ mod tests {
         let values = |models: &[proto::Model]| {
             models.iter().map(|m| (m.value.clone(), m.default)).collect::<Vec<_>>()
         };
-        let models = picker_models(all(), Some("hal.claude:claude-haiku-5-5"));
+        let models = picker_models(all(), Some("hal.claude:claude-haiku-5-5"), &[]);
         assert_eq!(
             values(&models),
             [
@@ -851,11 +860,52 @@ mod tests {
             ]
         );
         // An older version kept because it's the default, by its alias too.
-        let models = picker_models(all(), Some("hal.claude:claude-opus-5-1"));
+        let models = picker_models(all(), Some("hal.claude:claude-opus-5-1"), &[]);
         assert!(values(&models).contains(&("hal.claude:claude-opus-5-1".to_owned(), true)));
-        let models = picker_models(all(), Some("hal.claude:default"));
+        let models = picker_models(all(), Some("hal.claude:default"), &[]);
         assert_eq!(values(&models)[0], ("hal.claude:default".to_owned(), true));
         assert_eq!(models.iter().filter(|m| m.default).count(), 1);
+    }
+
+    #[test]
+    fn hidden_models_leave_the_phone_picker_but_keep_default_and_never_empty_it() {
+        let all = || {
+            vec![
+                listed("hal.claude:opus", "Opus 5.5"),
+                listed("hal.claude:haiku", "Haiku 5.5"),
+                listed("hal.antigravity:gemini-4-neon", "Gemini 4 Neon"),
+            ]
+        };
+        fn ids(models: &[proto::Model]) -> Vec<&str> {
+            models.iter().map(|m| m.value.as_str()).collect()
+        }
+
+        // Unticked models are omitted.
+        let hidden = vec!["hal.claude:claude-haiku-5-5".to_owned()];
+        let models = picker_models(all(), Some("hal.claude:claude-opus-5-5"), &hidden);
+        assert_eq!(ids(&models), ["hal.claude:claude-opus-5-5", "hal.antigravity:gemini-4-neon"]);
+
+        // The default stays even if it's in hidden.
+        let hidden =
+            vec!["hal.claude:claude-opus-5-5".to_owned(), "hal.claude:claude-haiku-5-5".to_owned()];
+        let models = picker_models(all(), Some("hal.claude:claude-opus-5-5"), &hidden);
+        assert_eq!(ids(&models), ["hal.claude:claude-opus-5-5", "hal.antigravity:gemini-4-neon"]);
+
+        // Hiding every model never empties the picker.
+        let hidden = vec![
+            "hal.claude:claude-opus-5-5".to_owned(),
+            "hal.claude:claude-haiku-5-5".to_owned(),
+            "hal.antigravity:gemini-4-neon".to_owned(),
+        ];
+        let models = picker_models(all(), None, &hidden);
+        assert_eq!(
+            ids(&models),
+            [
+                "hal.claude:claude-opus-5-5",
+                "hal.claude:claude-haiku-5-5",
+                "hal.antigravity:gemini-4-neon",
+            ]
+        );
     }
 
     #[test]

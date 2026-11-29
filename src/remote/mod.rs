@@ -2248,13 +2248,32 @@ async fn answer(
             // Which project's defaults: resolved off the main thread, as for
             // a new thread; a folder that's in none gets the global default.
             let projects = project_paths(cx);
-            let dir = match cwd {
-                Some(cwd) => {
-                    cx.background_executor().spawn(async move { models_dir(&cwd, &projects) }).await
+            let composer_hidden = cx.update(|cx| {
+                crate::plugins::registry::instance(COMPOSER_PLUGIN, cx).and_then(|instance| {
+                    instance
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut i| i.state().kv.get(HIDDEN_MODELS_KEY).cloned())
+                })
+            });
+            let (dir, raw_hidden) = match (cwd, composer_hidden) {
+                (None, Some(raw)) => (None, raw),
+                (cwd, composer_hidden) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            let dir = cwd.and_then(|cwd| models_dir(&cwd, &projects));
+                            let raw_hidden = match composer_hidden {
+                                Some(raw) => raw,
+                                None => crate::plugins::config::load_kv(COMPOSER_PLUGIN)
+                                    .remove(HIDDEN_MODELS_KEY),
+                            };
+                            (dir, raw_hidden)
+                        })
+                        .await
                 }
-                None => None,
             };
-            Ok(cx.update(|cx| models(dir.as_deref(), cx)))
+            let hidden = parse_hidden_models(raw_hidden.as_deref());
+            Ok(cx.update(|cx| models(dir.as_deref(), &hidden, cx)))
         }
         Request::Archived { query } => Ok(cx.update(|cx| {
             let state = app_state::get(cx);
@@ -2606,12 +2625,26 @@ fn take_uploads(
         .collect())
 }
 
+const COMPOSER_PLUGIN: &str = "hal.composer";
+const HIDDEN_MODELS_KEY: &str = "hidden-models";
+
+/// Parse `hal.composer`'s `hidden-models` KV entry into qualified model ids,
+/// matching `plugins/composer`'s `hidden_models()`.
+fn parse_hidden_models(saved: Option<&str>) -> Vec<String> {
+    let Some(saved) = saved else { return Vec::new() };
+    serde_json::from_str::<Vec<serde_json::Value>>(saved)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v.as_str().map(|s| crate::agent::plugins::qualify_model(s.to_owned())))
+        .collect()
+}
+
 /// The models a new thread can use, as the desktop's picker shows them
 /// ([`convert::picker_models`]), each under the exact id it uses (so a phone's choice and the Mac's settings name a model the
 /// same way), and the default marked as the desktop's new-thread composer
 /// would pick it there: in `dir`'s project ([`crate::agent::plugins::
 /// default_model_for`]), else the global default.
-fn models(dir: Option<&std::path::Path>, cx: &mut App) -> Response {
+fn models(dir: Option<&std::path::Path>, hidden: &[String], cx: &mut App) -> Response {
     let default = match dir {
         Some(dir) => crate::agent::plugins::default_model_for(dir, cx),
         None => crate::agent::plugins::default_model(cx),
@@ -2638,7 +2671,7 @@ fn models(dir: Option<&std::path::Path>, cx: &mut App) -> Response {
             })
         })
         .collect();
-    let models = convert::picker_models(listed, default.as_deref());
+    let models = convert::picker_models(listed, default.as_deref(), hidden);
     Response::Models { models }
 }
 
@@ -3289,5 +3322,20 @@ mod tests {
         // A test host given by name stays in `ts=` alone: a phone refuses a
         // `lan=` that isn't an IP address.
         assert_eq!(link_lan(None, Some("localhost:47490"), true), None);
+    }
+
+    #[test]
+    fn hidden_models_kv_parses_and_qualifies_legacy_claude_ids() {
+        assert!(parse_hidden_models(None).is_empty());
+        assert!(parse_hidden_models(Some("not json")).is_empty());
+        assert_eq!(
+            parse_hidden_models(Some(
+                r#"["claude-haiku-5-5", "hal.antigravity:gemini-4-neon", 42]"#
+            )),
+            vec![
+                "hal.claude:claude-haiku-5-5".to_owned(),
+                "hal.antigravity:gemini-4-neon".to_owned(),
+            ]
+        );
     }
 }
