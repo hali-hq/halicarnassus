@@ -861,6 +861,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The thread's next batch, if one comes before `until`.
+    fn next_batch(
+        rx: &mut async_mpsc::UnboundedReceiver<Vec<Out>>,
+        until: Instant,
+    ) -> Option<Vec<Out>> {
+        while Instant::now() < until {
+            match rx.try_recv() {
+                Ok(batch) => return Some(batch),
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        None
+    }
+
     /// The real thing: FSEvents through the thread, debounced into one change.
     #[test]
     fn events_arrive_once_per_burst() {
@@ -873,30 +887,52 @@ mod tests {
         let worker = Worker::new(tx.clone(), out_tx);
         std::thread::spawn(move || worker.run(&rx));
         tx.send(Msg::Watch(1, root.clone(), Scope::Project)).unwrap();
-        // FSEvents starts from "now" when the stream is created.
-        std::thread::sleep(Duration::from_millis(300));
+        // FSEvents can hand over the setup above late, after the stream
+        // starts, and it can start late on a busy machine. Write markers
+        // until one comes through (events arrive in order, so the setup's
+        // are in by then), then drop everything until things go quiet.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let has = |batch: &[Out], path: &Path| {
+            batch.iter().any(|out| match out {
+                Out::Changed(1, change) => change.paths.iter().any(|p| p == path),
+                _ => false,
+            })
+        };
+        for round in 0.. {
+            assert!(Instant::now() < deadline, "the watch never started");
+            // A new marker each round: once the newest is in, every older
+            // one is too, so none can trail into the burst.
+            let ready = root.join(format!("ready-{round}"));
+            std::fs::write(&ready, "x").unwrap();
+            if std::iter::from_fn(|| {
+                next_batch(&mut out_rx, (Instant::now() + QUIET * 2).min(deadline))
+            })
+            .any(|batch| has(&batch, &ready))
+            {
+                break;
+            }
+        }
+        let settled = Instant::now() + Duration::from_secs(5);
+        while next_batch(&mut out_rx, Instant::now() + QUIET * 3).is_some() {
+            assert!(Instant::now() < settled, "the setup never settled");
+        }
         for n in 0..20 {
             std::fs::write(root.join(format!("target/{n}.o")), "x").unwrap();
         }
         std::fs::write(root.join("a.rs"), "x").unwrap();
         std::fs::write(root.join("b.rs"), "x").unwrap();
         // Wait for the burst, then a while longer for anything after it.
-        let mut deadline = Instant::now() + Duration::from_secs(5);
         let mut paths = Vec::new();
         let mut batches = 0;
-        while Instant::now() < deadline {
-            match out_rx.try_recv() {
-                Ok(batch) => {
-                    batches += 1;
-                    for out in batch {
-                        if let Out::Changed(1, change) = out {
-                            paths.extend(change.paths);
-                        }
-                    }
-                    deadline = Instant::now() + QUIET * 3;
+        let mut until = Instant::now() + Duration::from_secs(5);
+        while let Some(batch) = next_batch(&mut out_rx, until) {
+            batches += 1;
+            for out in batch {
+                if let Out::Changed(1, change) = out {
+                    paths.extend(change.paths);
                 }
-                Err(_) => std::thread::sleep(Duration::from_millis(20)),
             }
+            until = Instant::now() + QUIET * 3;
         }
         assert_eq!(paths, [root.join("a.rs"), root.join("b.rs")]);
         assert_eq!(batches, 1, "one burst, one change");

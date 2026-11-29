@@ -1963,7 +1963,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(clippy::reversed_empty_ranges, reason = "reversed ranges are what's under test")]
     fn the_field_scrolls_just_enough_to_show_the_caret() {
         let (lh, view) = (px(20.), px(100.));
         // Already in view: stays put.
@@ -2059,6 +2058,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::single_range_in_vec_init,
+        reason = "a list holding one chip's range is what's compared"
+    )]
     fn spans_follow_edits_around_them_and_drop_when_edited() {
         let mut spans = vec![span(3..8), span(10..12)];
         // Typing before the first chip shifts both.
