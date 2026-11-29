@@ -119,6 +119,15 @@ struct Config {
     tailnet_off: bool,
 }
 
+/// A test instance's listener port: `HAL_REMOTE_TCP` itself, nothing else
+/// (settings or the other dev hooks never make one). The pairing link and
+/// the welcome offer it as the local-network path as well as the Tailscale
+/// one, since an emulator or a test client isn't on a tailnet and would
+/// never dial the `ts=` address; and only a test instance logs the link.
+fn test_port() -> Option<u16> {
+    crate::dev::remote_tcp_port()
+}
+
 impl Config {
     fn current() -> Self {
         if let Some(port) = crate::dev::remote_tcp_port() {
@@ -567,7 +576,7 @@ fn catalog_changed(cx: &mut App) {
 fn settings_changed(cx: &mut App) {
     if let Some(remote) = cx.try_global::<Remote>() {
         let tailnet = tailnet_address(remote);
-        let lan_port = remote.lan.as_ref().map(|lan| lan.port);
+        let lan_port = remote.lan.as_ref().map(|lan| lan.port).or_else(test_port);
         let mut paths = SHARED.paths.lock().unwrap_or_else(|e| e.into_inner());
         paths.tailnet = tailnet;
         paths.lan_port = lan_port;
@@ -1399,6 +1408,18 @@ fn lan_address(remote: &Remote) -> Option<String> {
     Some(std::net::SocketAddr::new(remote.lan_addr?, port).to_string())
 }
 
+/// The pairing link's `lan=`: the local-network listener's address, or, on a
+/// test instance without one, the test listener's (the same `host:port` as
+/// `ts=`; see [`test_port`]). Only an IP address: a phone refuses a link
+/// whose `lan=` is a name (`HAL_REMOTE_LINK_HOST=localhost`), so that one
+/// stays in `ts=` alone.
+fn link_lan(lan: Option<String>, tailnet: Option<&str>, test_listener: bool) -> Option<String> {
+    lan.or_else(|| {
+        let test = tailnet.filter(|_| test_listener)?;
+        test.parse::<std::net::SocketAddr>().is_ok().then(|| test.to_owned())
+    })
+}
+
 // ---- What Settings shows ------------------------------------------------------------------
 
 /// Remote access, for Settings.
@@ -1634,8 +1655,9 @@ pub fn pair(cx: &App) -> Result<(), String> {
     // A second code would let a second phone replace the one asking.
     remote.pairing.can_offer()?;
     // Every path a phone can take now: at least one.
+    let test_listener = test_port().is_some();
     let tailnet = tailnet_address(remote);
-    let lan = lan_address(remote);
+    let lan = link_lan(lan_address(remote), tailnet.as_deref(), test_listener);
     if tailnet.is_none() && lan.is_none() {
         return Err("Neither Tailscale nor the local network is ready yet: see above.".into());
     }
@@ -1649,8 +1671,13 @@ pub fn pair(cx: &App) -> Result<(), String> {
         .as_mut()
         .map(|devices| devices.new_code(Instant::now()))
         .ok_or("Still reading the paired devices: try again in a moment.")?;
-    // It holds the code: shown, never logged.
+    // It holds the code: shown, never logged, except by a test instance.
     let link = proto::PairingLink { mac_id, code, tailnet, lan }.to_string();
+    if test_listener {
+        // The whole link, so a test pairs an emulator or a client without the
+        // user's clipboard or decoding the QR code (`hal log` shows it too).
+        log!("[remote] test pairing link: {link}");
+    }
     let offer = Offer {
         qr: Some(qr_rows(&link)?),
         link: Some(link),
@@ -3245,5 +3272,22 @@ mod tests {
             Some(crate::agent::PermissionMode::Plan)
         );
         assert_eq!(permission_mode(proto::PermissionMode::Unknown), None);
+    }
+
+    #[test]
+    fn a_test_listener_is_offered_as_the_local_network_path_too() {
+        let ts = Some("10.0.2.2:47490");
+        // A test instance with no local-network listener: the emulator,
+        // which isn't on a tailnet, dials the test listener as `lan=`.
+        assert_eq!(link_lan(None, ts, true).as_deref(), Some("10.0.2.2:47490"));
+        // A real local-network listener keeps its own address.
+        let lan = Some("192.168.1.20:47442".to_owned());
+        assert_eq!(link_lan(lan.clone(), ts, true), lan);
+        // A real Mac never offers its tailnet name as `lan=`.
+        assert_eq!(link_lan(None, Some("mac.tail1.ts.net:47443"), false), None);
+        assert_eq!(link_lan(lan.clone(), None, false), lan);
+        // A test host given by name stays in `ts=` alone: a phone refuses a
+        // `lan=` that isn't an IP address.
+        assert_eq!(link_lan(None, Some("localhost:47490"), true), None);
     }
 }

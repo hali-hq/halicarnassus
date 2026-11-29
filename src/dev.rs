@@ -85,7 +85,11 @@
 //!   user check): for testing the mobile apps' API with a local client. Still off until
 //!   turned on (Settings → Mobile, or `"remote_enabled": true` in settings.json).
 //!   `HAL_REMOTE_LINK_HOST=10.0.2.2` puts that host in the pairing link instead of
-//!   127.0.0.1 (the Android emulator reaches the Mac's loopback as 10.0.2.2)
+//!   127.0.0.1 (the Android emulator reaches the Mac's loopback as 10.0.2.2). The link
+//!   offers the test listener as `lan=` as well as `ts=` (an emulator isn't on a
+//!   tailnet), and "Pair a phone" logs the whole link as `[remote] test pairing link:
+//!   HAL-PAIR-3 …` (stderr and `hal log`), so a test pairs without the clipboard or the
+//!   QR code
 //! - `HAL_REMOTE_NO_TAILSCALE=1`       remote access has no Tailscale path at all (it never
 //!   runs `tailscale`): for trying the local-network path alone
 //! - `HAL_REMOTE_LAN_LOOPBACK=1`       the local-network listener (`remote_lan`) binds 127.0.0.1

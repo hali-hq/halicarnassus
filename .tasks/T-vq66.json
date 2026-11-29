@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "Two findings from Neon's end-to-end run (2026-11-28): the headless emulator has no Tailscale, so the link's `ts=` path stalls at \"Pairing…\" and the link needed `lan=10.0.2.2:<HAL_REMOTE_TCP port>` instead. The hook should print a link with the LAN path the emulator can dial. Neon got the whole link by decoding the QR code from a screenshot of the test instance, which avoids the clipboard but is fiddly.",
       "thread": "Plugin Support in Mobile App"
+    },
+    {
+      "at": 1795957049,
+      "by": "Paulius Imbrasas",
+      "text": "Done (2026-11-29). On a test instance (HAL_REMOTE_TCP), \"Pair a phone\" logs the whole link (`[remote] test pairing link: HAL-PAIR-3 …`, stderr and `hal log`), and the link offers the test listener as `lan=` as well as `ts=` (an IP only), with the Welcome's lan_port to match, so the emulator pairs from the logged link unedited, without the clipboard or the QR code. A real Mac is unchanged and never logs the link. Steps in mobile/android/README.md (\"Run it on an emulator, against a Mac test instance\") and src/dev.rs. Verified: an emulator paired with a test instance from the logged link and connected. Reviewed by a separate agent; its two should-fixes are fixed.",
+      "thread": "Plugin Support in Mobile App"
     }
   ],
   "created": 1795901948,
@@ -16,7 +22,7 @@
   ],
   "priority": 4,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Test hook: get a test instance's pairing link without the system clipboard",
-  "updated": 1795902631
+  "updated": 1795957049
 }

@@ -129,6 +129,43 @@ is one.
 6. **Stop everything** when done: `adb emu kill` and Ctrl-C the fake host. Also
    delete `/sdcard/ui.xml` if you dumped it.
 
+## Run it on an emulator, against a Mac test instance
+
+To try the app against the real Mac app (its plugins, real conversations),
+pair the emulator with a test instance. Same rule: emulator only, with
+`ANDROID_SERIAL` set and checked. Never pair with the app you work in.
+
+1. **Start a test instance** from your checkout, in the background, with its own
+   data dir (seed it with `sqlite3 <real db> ".backup <copy>"` for real
+   conversations):
+
+   ```sh
+   HAL_DATA_DIR=/tmp/hal-e2e HAL_BACKGROUND=1 HAL_EXIT_AFTER=1800 HAL_GRANT_ALL=1 \
+     HAL_REMOTE_TCP=47490 HAL_REMOTE_LINK_HOST=10.0.2.2 \
+     ./target/debug/halicarnassus > /tmp/hal-e2e.log 2>&1 &
+   ```
+
+   `HAL_REMOTE_TCP` listens on `127.0.0.1:47490`, which the emulator reaches as
+   `10.0.2.2:47490` (`HAL_REMOTE_LINK_HOST` puts that in the link). Wait until
+   `HAL_DATA_DIR=/tmp/hal-e2e hal whoami` answers. If it shows the welcome
+   screen, get past it (`hal click key:next hal.onboarding`, then `key:skip`).
+2. **Turn remote access on and offer a code:** `"remote_enabled": true` in
+   `/tmp/hal-e2e/settings.json` (or Settings → Mobile), then
+   `hal run hal.remote/pair`.
+3. **Read the link from the log:** a test instance logs the whole link, already
+   offering `lan=10.0.2.2:47490`, which the emulator dials:
+
+   ```sh
+   HAL_DATA_DIR=/tmp/hal-e2e hal log | grep 'test pairing link'
+   ```
+
+   Don't use the pane's Copy link button: it writes your Mac's clipboard.
+4. **Pair:** paste the link into the app's paste field (`adb shell input text`,
+   quoting it), tap **Codes match**, then allow it on the instance: find the
+   prompt's Allow button with `hal ui hal.remote` and `hal click` it.
+5. **Shut it down:** kill the instance by the pid `whoami` gives (check the data
+   dir is yours), stop the emulator, remove `/tmp/hal-e2e*`.
+
 ## Smoke test
 
 ```sh
