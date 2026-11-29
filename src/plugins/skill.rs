@@ -440,7 +440,10 @@ Read these before writing code:
   in the app (there `view.height` is 0 for a view as tall as it draws). On a phone, draw a
   phone layout on purpose: one column, touch targets at least 44 px, nothing that needs hover
   or keys (a tap fires `click`, a long press `right-click`). A copy there reaches the phone's
-  clipboard; opening things, focus and modals don't happen on the Mac.
+  clipboard; opening things, focus and modals don't happen on the Mac. Actions starting with
+  `app:` are handled by the app itself and never reach the Mac: `expand_vector_action(name)`
+  (`app:expand-vector:<scene name>`) opens this view's vector scene in the phone's full-screen
+  viewer.
 - Terminals: with `"process"` in the manifest's `capabilities`, spawn a process with
   `host::process_spawn(id, &SpawnOptions {{ pty: Some((24, 80)), .. }})` (an empty `command` is
   the user's login shell) and show it with `terminal(id)`. The host does the emulation, keys,

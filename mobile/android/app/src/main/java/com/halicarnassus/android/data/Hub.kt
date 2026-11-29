@@ -122,6 +122,8 @@ class Hub(private val app: Application) : MachineOwner {
 
     /** The phone's networks as last reported (on a LAN, on Tailscale), for new Macs. */
     private var network: Pair<Boolean, Boolean>? = null
+    /** The app's current theme tokens (`0xRRGGBBAA`) and dark flag, for new Macs. */
+    private var theme: Pair<Map<String, UInt>, Boolean>? = null
     private var visible = false
 
     private val pause = Runnable { everyMachine().forEach(Machine::pause) }
@@ -171,9 +173,18 @@ class Hub(private val app: Application) : MachineOwner {
 
     private fun newMachine(saved: Pairing?): Machine =
         Machine(app, this, main, deviceName, tailscaleOn, saved).also { machine ->
+            theme?.let { (tokens, dark) -> machine.setTheme(tokens, dark) }
             network?.let { (onLan, onTailnet) -> machine.networkChanged(onLan, onTailnet) }
             if (visible) machine.resume()
         }
+
+    /** Update the theme token table on every paired Mac (and remember it for new ones). */
+    fun setTheme(tokens: Map<String, UInt>, dark: Boolean) {
+        val next = tokens to dark
+        if (theme == next) return
+        theme = next
+        everyMachine().forEach { it.setTheme(tokens, dark) }
+    }
 
     /** Tell a Mac where Bonjour last saw it, once it knows which Mac it is. */
     private fun replayLan(machine: Machine) {

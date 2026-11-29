@@ -8955,6 +8955,13 @@ pub mod hal {
             pub struct Handler {
                 pub event: EventKind,
                 /// Delivered back to you in `ui-event::action`.
+                ///
+                /// Actions starting with `app:` are reserved for the app drawing the
+                /// view (not for plugin-defined names). On a phone or tablet the app
+                /// handles them locally and never sends them to the Mac:
+                /// - `app:expand-vector:<scene name>` (`click`, phone and tablet only):
+                ///   opens this view's vector scene of that name in the mobile app's
+                ///   full-screen viewer.
                 pub action: _rt::String,
             }
             impl ::core::fmt::Debug for Handler {

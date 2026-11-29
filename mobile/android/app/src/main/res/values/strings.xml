@@ -83,6 +83,12 @@
     <string name="action_copy">Copy</string>
     <string name="action_copied">Copied</string>
     <string name="code_plain">text</string>
+    <string name="diagram_loading">Drawing…</string>
+    <string name="diagram_expand">Expand diagram</string>
+    <string name="diagram_fit">Fit</string>
+    <string name="diagram_offline">Offline — showing source</string>
+    <string name="diagram_unavailable">Diagram unavailable</string>
+    <string name="plugin_unsupported">Update the app to show %1$s</string>
     <string name="action_expand">Show details</string>
     <string name="action_collapse">Hide details</string>
     <string name="action_expand_calls">Show calls</string>

@@ -43,8 +43,16 @@ const MAX_INLINE_HEIGHT: f32 = 800.;
 /// so a very tall diagram scrolls vertically with the message rather than
 /// turning into a narrow strip. Width always scales down to fit the pane.
 const MIN_HEIGHT_SCALE: f32 = 0.75;
+/// Phone inline caps: keep tall diagrams within roughly half a phone viewport
+/// (tapping opens the native full-screen pinch-zoom viewer).
+const PHONE_MAX_INLINE_HEIGHT: f32 = 380.;
+const PHONE_MIN_HEIGHT_SCALE: f32 = 0.55;
 /// Space around an inline drawing.
 const INLINE_PAD: f32 = 12.;
+/// Tighter inset on phones to preserve horizontal width.
+const PHONE_INLINE_PAD: f32 = 10.;
+/// Minimum touch-target size on phones, in px (dp).
+const PHONE_TOUCH_TARGET: f32 = 44.;
 /// A block's frame (`block`).
 const BORDER: f32 = 1.;
 /// Pixel density for PNG clipboard export.
@@ -180,21 +188,9 @@ impl Diagrams {
         };
         let key = key_of(&lang, &source);
         let copied = self.copied_kind(key);
+        let form_factor = view.form_factor;
         let entry = self.entry(&lang, &source);
-        let header = header(entry, key, copied);
-        let body = match &entry.drawn {
-            Ok(d) => {
-                let (w, h) = (d.scene.width.max(1.), d.scene.height.max(1.));
-                let max_w = inline_max_width(w, h);
-                let picture = vector(&scene_name(key, false), &d.scene)
-                    .w_full()
-                    .max_w(max_w)
-                    .aspect_ratio(w / h);
-                div().w_full().p(INLINE_PAD).flex_row().justify_center().child(picture)
-            }
-            Err(why) => not_drawn(&entry.source, why),
-        };
-        block().child(header).child(body)
+        fence_card(entry, copied, form_factor, |d| vector(&scene_name(entry.key, false), &d.scene))
     }
 
     fn render_expanded(&mut self, view: &ViewInfo) -> El {
@@ -220,12 +216,11 @@ impl Diagrams {
                 .w_full()
                 .bg("code-bg")
                 .child(vector(&scene_name(entry.key, true), &d.scene).size_full().pan_zoom()),
-            Err(why) => div()
-                .flex_1()
-                .min_h_0()
-                .scroll_y()
-                .id("expanded-source")
-                .child(not_drawn(&entry.source, why)),
+            Err(why) => div().flex_1().min_h_0().scroll_y().id("expanded-source").child(not_drawn(
+                &entry.source,
+                why,
+                view.form_factor,
+            )),
         };
         div().size_full().flex_col().child(stage).child(self.hints(entry))
     }
@@ -403,11 +398,15 @@ impl Diagrams {
 }
 
 /// The widest an inline `w` x `h` drawing shows: at most actual size, and
-/// narrowed for tall drawings so they stay within `MAX_INLINE_HEIGHT` down to
-/// `MIN_HEIGHT_SCALE`. The container's `w_full()` always shrinks it further to
-/// fit the message pane.
-fn inline_max_width(w: f32, h: f32) -> f32 {
-    w * (MAX_INLINE_HEIGHT / h).clamp(MIN_HEIGHT_SCALE, 1.)
+/// narrowed for tall drawings so they stay within the inline height cap down
+/// to the minimum height scale. The container's `w_full()` always shrinks it
+/// further to fit the message pane.
+fn inline_max_width(w: f32, h: f32, form_factor: FormFactor) -> f32 {
+    let (max_h, min_scale) = match form_factor {
+        FormFactor::Phone => (PHONE_MAX_INLINE_HEIGHT, PHONE_MIN_HEIGHT_SCALE),
+        FormFactor::Desktop | FormFactor::Tablet => (MAX_INLINE_HEIGHT, MIN_HEIGHT_SCALE),
+    };
+    w * (max_h / h).clamp(min_scale, 1.)
 }
 
 /// Draw a block in `lang`.
@@ -459,11 +458,112 @@ fn block() -> El {
         .overflow_hidden()
 }
 
-/// What it is, and its buttons: expand, copy as PNG (when drawn), and copy source.
-fn header(entry: &Entry, key: u64, copied: Option<CopyKind>) -> El {
+/// Assemble a fence card from its header and either the drawn diagram (built
+/// via `make_picture`, sized to the form factor's inline width cap) or its
+/// error card (`not_drawn`). Separated from `host::set_vector_scene` so unit
+/// tests can verify desktop, tablet and phone trees without host imports.
+fn fence_card(
+    entry: &Entry,
+    copied: Option<CopyKind>,
+    form_factor: FormFactor,
+    make_picture: impl FnOnce(&Diagram) -> El,
+) -> El {
+    let pad = match form_factor {
+        FormFactor::Phone => PHONE_INLINE_PAD,
+        FormFactor::Desktop | FormFactor::Tablet => INLINE_PAD,
+    };
+    let body = match &entry.drawn {
+        Ok(d) => {
+            let (w, h) = (d.scene.width.max(1.), d.scene.height.max(1.));
+            let max_w = inline_max_width(w, h, form_factor);
+            let picture = make_picture(d).w_full().max_w(max_w).aspect_ratio(w / h);
+            div().w_full().p(pad).flex_row().justify_center().child(picture)
+        }
+        Err(why) => not_drawn(&entry.source, why, form_factor),
+    };
+    block().child(header(entry, copied, form_factor)).child(body)
+}
+
+/// What it is, and its buttons: desktop offers expand, copy as PNG (when drawn),
+/// and copy source; phone and tablet offer 44 px expand (when drawn, handled
+/// natively by the phone's full-screen viewer) and copy buttons, omitting
+/// copy-png (dropped on remote clients).
+fn header(entry: &Entry, copied: Option<CopyKind>, form_factor: FormFactor) -> El {
+    match form_factor {
+        FormFactor::Phone | FormFactor::Tablet => {
+            touch_header(entry, copied == Some(CopyKind::Source))
+        }
+        FormFactor::Desktop => desktop_header(entry, copied),
+    }
+}
+
+fn touch_header(entry: &Entry, copied_source: bool) -> El {
+    let key = entry.key;
     let drawn = entry.drawn.is_ok();
-    let copied_png = copied == Some(CopyKind::Png);
+    let copy_btn = div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(5.)
+        .min_h(PHONE_TOUCH_TARGET)
+        .px(10.)
+        .rounded(6.)
+        .text_size(13.)
+        .medium()
+        .text_color(if copied_source { "success" } else { "text-faint" })
+        .on_click(format!("copy:{key:016x}"))
+        .child(icon(if copied_source { "check" } else { "copy" }).size(16.))
+        .child(text(if copied_source { "Copied" } else { "Copy" }).nowrap());
+    let actions = div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(2.)
+        .when(drawn, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .min_w(PHONE_TOUCH_TARGET)
+                    .min_h(PHONE_TOUCH_TARGET)
+                    .rounded(6.)
+                    .text_color("text-faint")
+                    .on_click(expand_vector_action(&scene_name(key, false)))
+                    .tooltip("Expand")
+                    .child(icon("maximize").size(16.)),
+            )
+        })
+        .child(copy_btn);
+    div()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(8.)
+        .min_h(PHONE_TOUCH_TARGET)
+        .pl(12.)
+        .pr(4.)
+        .border_b(1.)
+        .border_color("border")
+        .child(
+            text(kind_of(entry))
+                .text_size(13.)
+                .medium()
+                .text_color("text-faint")
+                .truncate()
+                .flex_1()
+                .min_w_0(),
+        )
+        .child(actions)
+}
+
+fn desktop_header(entry: &Entry, copied: Option<CopyKind>) -> El {
+    let key = entry.key;
+    let drawn = entry.drawn.is_ok();
     let copied_source = copied == Some(CopyKind::Source);
+    let copied_png = copied == Some(CopyKind::Png);
     div()
         .flex_row()
         .items_center()
@@ -503,33 +603,45 @@ fn header(entry: &Entry, key: u64, copied: Option<CopyKind>) -> El {
 }
 
 /// A block that isn't drawn: its source, and why not.
-fn not_drawn(source: &str, why: &str) -> El {
-    div()
+fn not_drawn(source: &str, why: &str, form_factor: FormFactor) -> El {
+    let (source_py, source_size) = match form_factor {
+        FormFactor::Phone => (10., 14.),
+        FormFactor::Desktop | FormFactor::Tablet => (8., 12.5),
+    };
+    let source_box = div()
         .w_full()
-        .flex_col()
-        .child(
-            div()
-                .w_full()
-                .px(12.)
-                .py(8.)
-                .mono()
-                .text_size(12.5)
-                .line_height(1.5)
-                .text_color("text")
-                .scroll_x_only()
-                .id("source")
-                .child(sel_text(source.to_owned()).nowrap()),
-        )
-        .child(
-            div()
-                .px(12.)
-                .py(6.)
-                .border_t(1.)
-                .border_color("border")
-                .text_xs()
-                .text_color("text-faint")
-                .child(text(format!("Not drawn: {why}"))),
-        )
+        .px(12.)
+        .py(source_py)
+        .mono()
+        .text_size(source_size)
+        .line_height(1.5)
+        .text_color("text")
+        .scroll_x_only()
+        .id("source")
+        .child(sel_text(source.to_owned()).nowrap());
+    let footer = match form_factor {
+        FormFactor::Phone => div()
+            .flex_row()
+            .items_center()
+            .gap(6.)
+            .px(12.)
+            .py(8.)
+            .border_t(1.)
+            .border_color("border")
+            .text_size(13.)
+            .text_color("text-muted")
+            .child(icon("alert").size(14.).flex_none())
+            .child(text(format!("Not drawn: {why}")).flex_1().min_w_0()),
+        FormFactor::Desktop | FormFactor::Tablet => div()
+            .px(12.)
+            .py(6.)
+            .border_t(1.)
+            .border_color("border")
+            .text_xs()
+            .text_color("text-faint")
+            .child(text(format!("Not drawn: {why}"))),
+    };
+    div().w_full().flex_col().child(source_box).child(footer)
 }
 
 export_plugin!(Diagrams);
@@ -538,14 +650,153 @@ export_plugin!(Diagrams);
 mod tests {
     use super::*;
 
+    fn sample_entry(lang: &str, source: &str) -> Entry {
+        let key = key_of(lang, source);
+        let drawn = draw(lang, source, &mut diagram::Estimate);
+        Entry { key, lang: lang.to_owned(), source: source.to_owned(), drawn }
+    }
+
+    fn click_actions(el: El) -> Vec<String> {
+        el.into_nodes()
+            .into_iter()
+            .flat_map(|n| n.on)
+            .filter(|h| h.event == EventKind::Click)
+            .map(|h| h.action)
+            .collect()
+    }
+
+    fn texts(el: El) -> Vec<String> {
+        el.into_nodes()
+            .into_iter()
+            .filter_map(|n| match n.kind {
+                NodeKind::Text(spec) => Some(spec.content),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn icons(el: El) -> Vec<String> {
+        el.into_nodes()
+            .into_iter()
+            .filter_map(|n| match n.kind {
+                NodeKind::Icon(name) => Some(name),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn inline_max_width_caps_actual_size_and_tall_drawings() {
-        // Normal: capped at actual width (never blown up; w_full shrinks if pane is narrower).
-        assert_eq!(inline_max_width(300., 200.), 300.);
-        assert_eq!(inline_max_width(1400., 200.), 1400.);
-        // Moderately tall: narrowed so height hits MAX_INLINE_HEIGHT.
-        assert_eq!(inline_max_width(300., 1000.), 240.);
-        // Very tall: doesn't collapse below MIN_HEIGHT_SCALE of actual width.
-        assert_eq!(inline_max_width(300., 4000.), 300. * MIN_HEIGHT_SCALE);
+        // Desktop & tablet: capped at actual width; tall drawings capped at 800 down to 0.75.
+        for ff in [FormFactor::Desktop, FormFactor::Tablet] {
+            assert_eq!(inline_max_width(300., 200., ff), 300.);
+            assert_eq!(inline_max_width(1400., 200., ff), 1400.);
+            assert_eq!(inline_max_width(300., 1000., ff), 240.);
+            assert_eq!(inline_max_width(300., 4000., ff), 300. * MIN_HEIGHT_SCALE);
+        }
+
+        // Phone: tall drawings cap tighter at 380 down to 0.55 so they don't swallow a screen.
+        assert_eq!(inline_max_width(300., 200., FormFactor::Phone), 300.);
+        assert_eq!(inline_max_width(300., 600., FormFactor::Phone), 190.);
+        assert_eq!(inline_max_width(300., 2000., FormFactor::Phone), 300. * PHONE_MIN_HEIGHT_SCALE);
+    }
+
+    #[test]
+    fn touch_header_omits_desktop_only_buttons_and_uses_touch_target() {
+        let entry = sample_entry("mermaid", "flowchart LR\n  A --> B");
+        assert!(entry.drawn.is_ok());
+
+        let desktop = click_actions(header(&entry, None, FormFactor::Desktop));
+        assert_eq!(desktop.len(), 3);
+        assert!(desktop[0].starts_with("expand:"));
+        assert!(desktop[1].starts_with("copy-png:"));
+        assert!(desktop[2].starts_with("copy:"));
+
+        let expected_expand = format!("app:expand-vector:d-{:016x}", entry.key);
+        for ff in [FormFactor::Phone, FormFactor::Tablet] {
+            let touch_el = header(&entry, None, ff);
+            assert_eq!(
+                click_actions(touch_el.clone()),
+                vec![expected_expand.clone(), format!("copy:{:016x}", entry.key)]
+            );
+            assert_eq!(icons(touch_el.clone()), vec!["maximize", "copy"]);
+            assert!(texts(touch_el.clone()).contains(&"Copy".to_owned()));
+            // Touch target: header, expand button, and copy button all carry min_h(44.),
+            // and the icon-only expand button carries min_w(44.).
+            let nodes = touch_el.into_nodes();
+            let min_heights: Vec<f32> = nodes
+                .iter()
+                .flat_map(|n| &n.style)
+                .filter_map(|s| match s {
+                    Style::MinH(Length::Px(px)) => Some(*px),
+                    _ => None,
+                })
+                .collect();
+            assert!(min_heights.len() >= 3 && min_heights.iter().all(|&h| h >= PHONE_TOUCH_TARGET));
+            let expand_has_min_w = nodes
+                .iter()
+                .filter(|n| {
+                    n.on.iter().any(|h| h.event == EventKind::Click && h.action == expected_expand)
+                })
+                .flat_map(|n| &n.style)
+                .any(|s| matches!(s, Style::MinW(Length::Px(px)) if *px >= PHONE_TOUCH_TARGET));
+            assert!(expand_has_min_w);
+
+            // Copied state swaps only the copy icon and label, keeping expand.
+            let copied_el = header(&entry, Some(CopyKind::Source), ff);
+            assert_eq!(icons(copied_el.clone()), vec!["maximize", "check"]);
+            assert!(texts(copied_el).contains(&"Copied".to_owned()));
+        }
+    }
+
+    #[test]
+    fn drawn_fence_card_uses_form_factor_padding_and_max_width() {
+        let entry = sample_entry("mermaid", "flowchart TD\n  A --> B\n  B --> C");
+        let diagram = entry.drawn.as_ref().expect("sample flowchart should draw");
+
+        let body_padding_and_max_w = |ff: FormFactor| {
+            let card = fence_card(&entry, None, ff, |_| div());
+            let nodes = card.into_nodes();
+            let pads: Vec<f32> = nodes
+                .iter()
+                .flat_map(|n| &n.style)
+                .filter_map(|s| match s {
+                    Style::P(px) => Some(*px),
+                    _ => None,
+                })
+                .collect();
+            let max_ws: Vec<f32> = nodes
+                .iter()
+                .flat_map(|n| &n.style)
+                .filter_map(|s| match s {
+                    Style::MaxW(Length::Px(px)) => Some(*px),
+                    _ => None,
+                })
+                .collect();
+            (pads, max_ws)
+        };
+
+        let (w, h) = (diagram.scene.width.max(1.), diagram.scene.height.max(1.));
+        let (phone_pads, phone_max_ws) = body_padding_and_max_w(FormFactor::Phone);
+        assert_eq!(phone_pads, vec![PHONE_INLINE_PAD]);
+        assert_eq!(phone_max_ws, vec![inline_max_width(w, h, FormFactor::Phone)]);
+
+        for ff in [FormFactor::Desktop, FormFactor::Tablet] {
+            let (pads, max_ws) = body_padding_and_max_w(ff);
+            assert_eq!(pads, vec![INLINE_PAD]);
+            assert_eq!(max_ws, vec![inline_max_width(w, h, ff)]);
+        }
+    }
+
+    #[test]
+    fn phone_error_card_includes_alert_icon_and_reason() {
+        let entry = sample_entry("mermaid", "gantt\n  title nope");
+        assert!(entry.drawn.is_err());
+
+        let phone_card = fence_card(&entry, None, FormFactor::Phone, |_| div());
+        assert_eq!(icons(phone_card.clone()), vec!["copy", "alert"]);
+        let all_text = texts(phone_card);
+        assert!(all_text.iter().any(|t| t.starts_with("Not drawn:")));
+        assert!(all_text.iter().any(|t| t.contains("gantt")));
     }
 }

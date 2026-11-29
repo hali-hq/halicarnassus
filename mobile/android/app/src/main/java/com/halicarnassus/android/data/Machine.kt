@@ -1,14 +1,19 @@
 package com.halicarnassus.android.data
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import com.halicarnassus.android.BuildConfig
 import com.halicarnassus.android.R
+import com.halicarnassus.android.ui.SceneData
+import com.halicarnassus.android.ui.toSceneData
 import com.halicarnassus.core.AnswerInfo
 import com.halicarnassus.core.Changes
 import com.halicarnassus.core.ClientException
@@ -24,6 +29,8 @@ import com.halicarnassus.core.Platform
 import com.halicarnassus.core.ProjectInfo
 import com.halicarnassus.core.Secret
 import com.halicarnassus.core.ThreadInfo
+import com.halicarnassus.core.UiTree
+import com.halicarnassus.core.ViewUpdate
 import com.halicarnassus.core.socketIdleMs
 import com.halicarnassus.core.socketReadChunk
 import java.io.ByteArrayOutputStream
@@ -54,6 +61,13 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/** Live state of a single mounted plugin view on a [Machine]. */
+sealed interface MountedViewState {
+    data object Loading : MountedViewState
+    data class Ready(val tree: UiTree) : MountedViewState
+    data class Gone(val reason: String) : MountedViewState
+}
 
 /** What a [Machine] tells the [Hub] that owns it. Called on the main thread. */
 interface MachineOwner {
@@ -92,6 +106,16 @@ class Machine internal constructor(
     private val wakes = Channel<Unit>(Channel.CONFLATED)
     private val worker = Dispatchers.Default.limitedParallelism(1)
     private val transcripts = HashMap<String, TranscriptState>()
+    private val mountedViews = HashMap<ULong, MutableStateFlow<MountedViewState>>()
+    private val loadingIcons = HashSet<String>()
+
+    /** Vector scenes delivered by the Mac for mounted plugin views, keyed by `UiScene.key`. */
+    private val _scenes = MutableStateFlow<Map<String, SceneData>>(emptyMap())
+    val scenes: StateFlow<Map<String, SceneData>> = _scenes.asStateFlow()
+
+    /** Built-in Mac icons fetched on demand as vector scenes, keyed by icon name. */
+    private val _icons = MutableStateFlow<Map<String, SceneData>>(emptyMap())
+    val icons: StateFlow<Map<String, SceneData>> = _icons.asStateFlow()
 
     // Debug builds also take test hosts outside the tailnet's rules (see `HalClient::new`).
     private val client = HalClient(this, deviceName, false, BuildConfig.DEBUG)
@@ -179,13 +203,49 @@ class Machine internal constructor(
     internal fun start() = connectSaved()
 
     private fun apply(changes: Changes) {
-        changes.connection?.let { _connection.value = it }
+        changes.connection?.let { nextConn ->
+            val wasConnected = _connection.value is ConnectionState.Connected
+            _connection.value = nextConn
+            if (!wasConnected && nextConn is ConnectionState.Connected) {
+                loadingIcons.clear()
+            }
+        }
         changes.projects?.let { _projects.value = it }
         if (changes.threads.isNotEmpty() || changes.removedThreads.isNotEmpty()) {
             val next = _threads.value.toMutableMap()
             changes.removedThreads.forEach { next.remove(it) }
             changes.threads.forEach { next[it.id] = it }
             _threads.value = next
+        }
+        if (changes.scenes.isNotEmpty()) {
+            val next = LinkedHashMap(_scenes.value)
+            for (scene in changes.scenes) {
+                next.remove(scene.key)
+                next[scene.key] = scene.toSceneData()
+            }
+            while (next.size > MAX_CACHED_SCENES) {
+                val oldest = next.keys.firstOrNull() ?: break
+                next.remove(oldest)
+            }
+            _scenes.value = next
+        }
+        for (update in changes.views) {
+            when (update) {
+                is ViewUpdate.Tree -> {
+                    mountedViews[update.tree.view]?.value = MountedViewState.Ready(update.tree)
+                }
+                is ViewUpdate.Gone -> {
+                    mountedViews[update.view]?.value = MountedViewState.Gone(update.reason)
+                }
+            }
+        }
+        changes.copyText?.let { text ->
+            val clip = app.getSystemService(ClipboardManager::class.java)
+            clip?.setPrimaryClip(ClipData.newPlainText("Halicarnassus", text))
+            // Android 13+ shows its own system clipboard confirmation toast.
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                _notices.tryEmit(app.getString(R.string.action_copied))
+            }
         }
         for (patch in changes.transcripts) {
             transcripts[patch.thread]?.apply(patch)
@@ -194,6 +254,8 @@ class Machine internal constructor(
 
     // -----------------------------------------------------------------------
     // What the Hub fans out to every Mac
+
+    internal fun setTheme(tokens: Map<String, UInt>, dark: Boolean) = quietly { client.setTheme(tokens, dark) }
 
     internal fun networkChanged(onLan: Boolean, onTailnet: Boolean) = quietly { client.networkChanged(onLan, onTailnet) }
 
@@ -243,6 +305,11 @@ class Machine internal constructor(
         if (disposed) return
         transcripts.keys.forEach(client::closeThread)
         transcripts.clear()
+        mountedViews.keys.forEach(client::unmountView)
+        mountedViews.clear()
+        loadingIcons.clear()
+        _scenes.value = emptyMap()
+        _icons.value = emptyMap()
         client.forget()
         disposed = true
         main.removeCallbacksAndMessages(timerToken)
@@ -252,6 +319,48 @@ class Machine internal constructor(
         returnedDrafts.clear()
         _pending.value = emptyList()
         client.close()
+    }
+
+    // -----------------------------------------------------------------------
+    // Plugin views
+
+    /**
+     * Mount a plugin panel view on the Mac and return its handle plus a
+     * [StateFlow] of its rendered trees. Main thread only.
+     */
+    fun mountView(
+        show: String,
+        props: String,
+        widthDp: Float,
+        heightDp: Float = 0f,
+    ): Pair<ULong, StateFlow<MountedViewState>>? {
+        val handle = orNull { client.mountView(show, props, widthDp, heightDp) } ?: return null
+        val flow = MutableStateFlow<MountedViewState>(MountedViewState.Loading)
+        mountedViews[handle] = flow
+        return handle to flow.asStateFlow()
+    }
+
+    fun resizeView(view: ULong, widthDp: Float, heightDp: Float = 0f) =
+        quietly { client.resizeView(view, widthDp, heightDp) }
+
+    fun unmountView(view: ULong) {
+        mountedViews.remove(view)
+        quietly { client.unmountView(view) }
+    }
+
+    fun viewAction(view: ULong, action: String) =
+        quietly { client.viewAction(view, action) }
+
+    /** Fetch a built-in Mac icon scene once and publish it in [icons]. Main thread only. */
+    fun requestIcon(name: String) {
+        if (_icons.value.containsKey(name) || !loadingIcons.add(name)) return
+        scope.launch {
+            val scene = orNull { client.icon(name) }?.toSceneData()
+            loadingIcons.remove(name)
+            if (scene != null) {
+                _icons.value = _icons.value + (name to scene)
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -606,5 +715,6 @@ class Machine internal constructor(
         /** How long one write may make no progress before the Mac counts as not reading. */
         const val WRITE_TIMEOUT_MS = 30_000L
         const val MAX_PHOTO_SIDE = 2048
+        const val MAX_CACHED_SCENES = 128
     }
 }

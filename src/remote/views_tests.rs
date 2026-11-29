@@ -231,6 +231,19 @@ fn only_actions_the_tree_offered_reach_the_plugin_and_only_on_its_connection() {
 }
 
 #[test]
+fn app_actions_are_refused_even_when_offered_by_the_tree() {
+    let (app, _rx) = app();
+    let mut images = Images::default();
+    let mut v = view("p");
+    apply(&mut v, 5, nodes(tree("app:expand-vector:d")), &|_| None, &mut images).unwrap();
+    app.update(|cx| {
+        cx.global_mut::<RemoteViews>().views.insert((1, 5), v);
+        assert!(action(1, 5, "app:expand-vector:d".into(), cx).is_err());
+        assert!(action(1, 5, "app:other".into(), cx).is_err());
+    });
+}
+
+#[test]
 fn a_phones_copy_reaches_the_phone_and_nothing_lands_on_the_macs_screen() {
     let (app, rx) = app();
     app.update(|cx| {

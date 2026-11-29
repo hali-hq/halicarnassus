@@ -198,9 +198,13 @@ pub(super) fn closed(conn: u64, cx: &mut App) {
 }
 
 /// `Request::ViewAction`: an action the view's tree offered, dispatched as
-/// a click on the Mac would be.
+/// a click on the Mac would be. Actions starting with `app:` are handled by
+/// the phone app itself and never reach the plugin.
 pub(super) fn action(conn: u64, handle: u64, action: String, cx: &mut App) -> Result<(), String> {
     let view = cx.global::<RemoteViews>().views.get(&(conn, handle)).ok_or("No such view.")?;
+    if action.starts_with("app:") {
+        return Err("App-handled actions stay on the phone.".into());
+    }
     if !view.actions.allows(&action) && !view.previous.allows(&action) {
         return Err("That action isn't in the view.".into());
     }

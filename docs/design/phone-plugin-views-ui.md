@@ -1,0 +1,314 @@
+# Plugin views on the phone: UI and interaction spec
+
+Status: design for **T-f3mp** (Android Compose UI, `hal.diagrams` phone layout, and SwiftUI notes for T-rbdz), building on [`docs/design/phone-plugin-views.md`](phone-plugin-views.md) (T-7ig1).
+
+## 1. Theme-token table (`set_theme`)
+
+`HalClient::set_theme(tokens, dark)` resolves every plugin `Color::Token` and `Color::Faded` inside `mobile/core` before trees and scenes reach the UI layer.
+
+### Encoding and lifecycle
+
+- **Byte order:** `0xRRGGBBAA` (`u32`), matching desktop `src/ui/theme.rs` and `plugins/themes/src/lib.rs`. Android's `Color.toArgb()` is `0xAARRGGBB`, so Kotlin converts explicitly:
+  ```kotlin
+  fun Color.toRgbaUInt(): UInt {
+      val argb = toArgb().toUInt()
+      return ((argb and 0x00FFFFFFu) shl 8) or (argb shr 24)
+  }
+  ```
+- **When sent:** `Hub` calls `set_theme(tokens, dark)` on every `Machine` at startup, whenever the user changes **Settings → Appearance → Theme**, whenever system dark/light mode changes while `HalThemeChoice.SYSTEM` is active, and on every newly created `Machine`.
+- **`dark` flag:** `false` for Light (`HalColors.isLight == true`), `true` for Dark, OLED Black, and Glass.
+- **Special `"current"` token (icons):** `Request::Icon` scenes carry `Color::Token("current")` so each `Icon` node tints the icon with its own inherited `UiText.color`. `"current"` is **not** in the global token map; it must stay distinct in `UiScene` paints (e.g. a `UiColor::Current` / `Option<u32>` sentinel — see [Core coordination notes](#7-core-coordination-notes)) and resolve at draw time to the `Icon` node's `style.text.color`.
+
+### Complete token mapping (`0xRRGGBBAA`)
+
+All 60 desktop tokens (`src/ui/theme.rs`, `plugins/themes/src/lib.rs`, `plugins/sdk/src/el.rs`) are populated so no built-in or custom plugin hits an unknown-token fallback.
+
+#### Semantic UI and series tokens
+
+| Token | Dark | Light | OLED Black | Glass | `HalColors` field |
+|---|---|---|---|---|---|
+| `app-bg` | `0x0e0e10ff` | `0xf6f1e4ff` | `0x000000ff` | `0x23252fff` | `appBg` |
+| `sidebar-bg` | `0x131315ff` | `0xede6d6ff` | `0x000000ff` | `0x1e2029ff` | `sidebarBg` |
+| `surface` | `0x18181bff` | `0xebe4d3ff` | `0x0b0b0cff` | `0xffffff0f` | `surface` |
+| `surface-raised` | `0x1f1f23ff` | `0xe6deccff` | `0x151517ff` | `0x353845e6` | `surfaceRaised` |
+| `surface-hover` | `0x26262bff` | `0xdfd6c2ff` | `0x1d1d20ff` | `0xffffff17` | `surfaceHover` |
+| `code-bg` | `0x141417ff` | `0xf1ebddff` | `0x000000ff` | `0x00000021` | `codeBg` |
+| `user-bubble` | `0x232328ff` | `0xeae2d0ff` | `0x161618ff` | `0xffffff14` | `userBubble` |
+| `border` | `0x26262bff` | `0xdbd2bdff` | `0x1f1f23ff` | `0xffffff1c` | `border` |
+| `border-strong` | `0x34343bff` | `0xcbc0a8ff` | `0x2e2e33ff` | `0xffffff29` | `borderStrong` |
+| `divider` | `0x26262bff` | `0xdbd2bdff` | `0x1f1f23ff` | `0xffffff1c` | `border` (alias) |
+| `text` | `0xe7e7eaff` | `0x2e2a22ff` | `0xe7e7eaff` | `0xf2f2f5ff` | `text` |
+| `text-muted` | `0xa1a1aaff` | `0x5f584bff` | `0xa1a1aaff` | `0xc3c5cfff` | `textMuted` |
+| `text-faint` | `0x6b6b76ff` | `0x8f8676ff` | `0x6b6b76ff` | `0x9699a8ff` | `textFaint` |
+| `accent` | `0xd8bc8cff` | `0x8b6b3dff` | `0xd8bc8cff` | `0xdfc69aff` | `accent` |
+| `accent-hover` | `0xe4cda5ff` | `0x765a32ff` | `0xe4cda5ff` | `0xebd6b2ff` | `accentHover` |
+| `accent-soft` | `0xd8bc8c2a` | `0x8b6b3d24` | `0xd8bc8c2a` | `0xdfc69a33` | `accentSoft` |
+| `selection` | `0xd8bc8c3d` | `0x8b6b3d33` | `0xd8bc8c3d` | `0xdfc69a4d` | `selection` |
+| `success` | `0x4ade80ff` | `0x16a34aff` | `0x4ade80ff` | `0x4ade80ff` | `success` |
+| `danger` | `0xf87171ff` | `0xdc2626ff` | `0xf87171ff` | `0xf87171ff` | `danger` |
+| `danger-soft` | `0xf8717120` | `0xdc262614` | `0xf8717120` | `0xf8717120` | `dangerSoft` |
+| `warning` | `0xfbbf24ff` | `0xb45309ff` | `0xfbbf24ff` | `0xfbbf24ff` | `warning` |
+| `warning-soft` | `0xfbbf2418` | `0xf59e0b1f` | `0xfbbf2418` | `0xfbbf2418` | `warningSoft` |
+| `info` | `0x7dd3fcff` | `0x0369a1ff` | `0x7dd3fcff` | `0x7dd3fcff` | `info` |
+| `diff-add-bg` | `0x4ade8018` | `0x16a34a1c` | `0x4ade8018` | `0x4ade8018` | `diffAddBg` |
+| `diff-del-bg` | `0xf8717118` | `0xdc26261c` | `0xf8717118` | `0xf8717118` | `diffDelBg` |
+| `series-1` | `0x6ea8feff` | `0x2563ebff` | `0x6ea8feff` | `0x6ea8feff` | `series[0]` |
+| `series-2` | `0xa3e635ff` | `0x65a30dff` | `0xa3e635ff` | `0xa3e635ff` | `series[1]` |
+| `series-3` | `0xc084fcff` | `0x9333eaff` | `0xc084fcff` | `0xc084fcff` | `series[2]` |
+| `series-4` | `0xfbbf24ff` | `0xd97706ff` | `0xfbbf24ff` | `0xfbbf24ff` | `series[3]` |
+| `series-5` | `0x4ade80ff` | `0x16a34aff` | `0x4ade80ff` | `0x4ade80ff` | `series[4]` |
+| `series-6` | `0xf472b6ff` | `0xdb2777ff` | `0xf472b6ff` | `0xf472b6ff` | `series[5]` |
+| `series-7` | `0x2dd4bfff` | `0x0d9488ff` | `0x2dd4bfff` | `0x2dd4bfff` | `series[6]` |
+| `series-8` | `0x94a3b8ff` | `0x64748bff` | `0x94a3b8ff` | `0x94a3b8ff` | `series[7]` |
+
+#### Syntax and ANSI tokens
+
+OLED Black and Glass inherit the Dark syntax/ANSI values (Glass overrides `ansi-0` to `0x00000047`).
+
+| Token | Dark / OLED / Glass | Light |
+|---|---|---|
+| `syntax-comment` | `0x6f7280ff` | `0x8f8676ff` |
+| `syntax-keyword` | `0xc099ffff` | `0x7c3aedff` |
+| `syntax-operator` | `0x89ddffff` | `0x0369a1ff` |
+| `syntax-string` | `0x9ece6aff` | `0x2e7d32ff` |
+| `syntax-number` | `0xff9e64ff` | `0xc2410cff` |
+| `syntax-constant` | `0xff9e64ff` | `0xc2410cff` |
+| `syntax-function` | `0x82aaffff` | `0x1d4ed8ff` |
+| `syntax-type` | `0x4fd6beff` | `0x0f766eff` |
+| `syntax-tag` | `0xff757fff` | `0xbe123cff` |
+| `syntax-attribute` | `0xffc777ff` | `0xa16207ff` |
+| `syntax-variable` | `0xe0af68ff` | `0x9a3412ff` |
+| `ansi-0` … `ansi-7` | `1f1f23ff` (`00000047` Glass), `f87171ff`, `4ade80ff`, `fbbf24ff`, `60a5faff`, `c084fcff`, `2dd4bfff`, `d4d4d8ff` | `2e2a22ff`, `c62828ff`, `2e7d32ff`, `9a6700ff`, `1d5fd0ff`, `8e3fc4ff`, `0f7b8aff`, `7d7566ff` |
+| `ansi-8` … `ansi-15` | `6b6b76ff`, `fca5a5ff`, `86efacff`, `fde68aff`, `93c5fdff`, `d8b4feff`, `5eead4ff`, `fafafaff` | `5f584bff`, `e0453aff`, `3d9a46ff`, `b7791fff`, `3b82f6ff`, `a855f7ff`, `0891b2ff`, `48423aff` |
+
+## 2. Mapping `UiStyle` and `UiNode` to Compose
+
+### Units and the Text size setting
+
+- **Layout, spacing, borders, radii, icons, and vector-box dimensions:** `1 px` from the Mac = `1.dp` in Compose. `mount_view` and `resize_view` report widths and heights in `dp`.
+- **Text in UI nodes (`UiText.size`):** `1 px` = `1.sp`. Because `HalTheme` already multiplies `LocalDensity.fontScale` by `HalFontScale.scale` (Compact `0.80×` … XL `1.12×`), `.sp` automatically respects both Android's accessibility font scale and Halicarnassus's **Text size** setting with no extra multiplier.
+  - Default inherited root text size (when a plugin doesn't set `text_size`): `14.sp` (matching Android's `labelMedium`/`bodySmall` tier rather than desktop's tighter `13px`).
+  - Line height: `UiText.line_height` is a multiplier (`1.5` → `(size * 1.5f).sp`); when unset, default to `(size * 1.4f).sp`.
+- **Text inside `VectorScene` (`VectorText`):** **Does not use `fontScale`.** Plugins lay out diagram boxes on the Mac using `host::measure_text` at exact scene units. Scaling vector text with `fontScale` would overflow boxes and collide with edges. Vector text converts scene units directly via `frame.unit * density.density` (pure `dp → px`), and users read small labels comfortably by tapping into the full-screen pinch-zoom viewer.
+
+### Modifier order (box model, outside → inside)
+
+Compose applies modifiers outer-to-inner; every `UiNode` builds its modifier chain in this fixed order so CSS/GPUI semantics hold:
+
+1. **Parent flex participation:** `weight(grow, fill = true)` when inside a `Row`/`Column` and `grow > 0`; `align` / `alignByBaseline` for `align_self`.
+2. **Margin:** `Modifier.padding(start, top, end, bottom)` from `style.margin`.
+3. **Opacity:** `Modifier.graphicsLayer { alpha = opacity.coerceIn(0f, 1f) }` when `opacity < 1f` (affects shadow, border, background, and subtree as one layer).
+4. **Shadow:** `Modifier.shadow(elevation = 8.dp, shape = shape, clip = false)` when `style.shadow` is true (matches GPUI `shadow_lg()`).
+5. **Size constraints and dimensions (order matters!):**
+   - First `min_w`/`max_w` and `min_h`/`max_h` (`widthIn` / `heightIn` for `Px`; fraction min/max via custom `layout` modifier when present).
+   - Second explicit `w` / `h`:
+     - `UiLength.Px(v)` → `width(v.dp)` / `height(v.dp)`
+     - `UiLength.Fraction(f)` → `fillMaxWidth(f.coerceIn(0f, 1f))` / `fillMaxHeight(f.coerceIn(0f, 1f))`
+     - `UiLength.Auto` → omitted (intrinsic size)
+   - Third `aspect_ratio(r)`: `Modifier.aspectRatio(r)` when `r.isFinite() && r > 0f`.
+   - *Why `max_w` precedes `fillMaxWidth`*: `hal.diagrams` emits `.w_full().max_w(max_w).aspect_ratio(w / h)`. Placing `widthIn(max = maxW)` **before** `fillMaxWidth()` clamps the incoming `maxWidth` first, then fills up to that cap, then `aspectRatio` derives the height. Reversing the two would let `fillMaxWidth()` tighten `minWidth` past `maxW` and ignore the cap.
+6. **Clip:** `Modifier.clip(shape)` when `overflow_hidden` is true, or when `radius > 0` and the node has a background, border, image, or clickable ripple. `shape = RoundedCornerShape(radius.coerceAtLeast(0f).dp)` (values `>= 9999` map to `CircleShape` or `RoundedCornerShape(50)`).
+7. **Background:**
+   - Solid color: `Modifier.background(color, shape)`.
+   - Linear gradient (`BgGradient`): `Modifier.drawBehind` converting CSS angle `θ` (`0°` = bottom→top, `90°` = left→right, `180°` = top→bottom) into start/end points along the box's projected half-diagonal:
+     ```
+     dx = sin(rad), dy = -cos(rad)
+     halfLen = (|dx| * w + |dy| * h) / 2
+     start = center - (dx, dy) * halfLen
+     end   = center + (dx, dy) * halfLen
+     ```
+     Color stops use `startAt.coerceIn(0f, 1f)` and `endAt.coerceIn(0f, 1f)`. Non-finite values skip the gradient.
+8. **Border:**
+   - If all 4 sides are equal and `> 0`: `Modifier.border(width.dp, borderColor, shape)`.
+   - If sides differ (e.g. `header`'s `border_b(1.)` or `not_drawn`'s `border_t(1.)`): `Modifier.drawWithContent` drawing crisp strokes along only the non-zero edges (inset by `w / 2` so 1 dp lines never clip).
+   - Default `borderColor` when unset: theme `border`.
+9. **Touch / interaction:** `combinedClickable` / `pointerInput` (see [Section 3](#3-touch-and-feedback)), inside clip so ripples stay rounded.
+10. **Scroll:**
+    - `scroll == Y`: `Modifier.verticalScroll(rememberScrollState())`
+    - `scroll == X`: `Modifier.horizontalScroll(rememberScrollState())` (Compose's touch scroll is directional, so horizontal drag scrolls sideways while vertical drag naturally bubbles to the transcript `LazyColumn` — satisfying both `scroll-x` and `scroll-x-only`).
+11. **Inner padding:** `Modifier.padding(start, top, end, bottom)` from `style.padding`.
+
+### Flex layout and absolute positioning
+
+| `UiStyle` property | Compose mapping |
+|---|---|
+| `direction = Row`, `wrap = false` | Single-line horizontal flex (`UiFlexRow`) |
+| `direction = Column` or `None`, `wrap = false` | Single-line vertical flex (`UiFlexColumn`; `None` stacks block children vertically as in GPUI `div()`) |
+| `direction = Row`, `wrap = true` | `FlowRow(horizontalArrangement, verticalArrangement)` with `gap.dp` on both axes |
+| `direction = Column`, `wrap = true` | `FlowColumn(verticalArrangement, horizontalArrangement)` with `gap.dp` on both axes |
+| `grow > 0` | Main-axis flex weight (`flex: grow 1 0`); takes proportional share of remaining space and may shrink below intrinsic size (`min_w_0`/`min_h_0`) |
+| `shrink` (when `grow == 0`) | Handled by `UiFlexRow`/`UiFlexColumn` custom `Layout` pass: `shrink == 0` (`flex_none`) keeps intrinsic size; `shrink > 0` (default `1`) shrinks proportionally only when children exceed main-axis max constraint |
+| `gap` | Spacing between adjacent flow children; preserved as a minimum gap even with `Justify.Between` / `Justify.Around` |
+| `justify` | `Start`, `Center`, `End`, `Between` (edges flush, equal space between, `>= gap`), `Around` (equal space around each) |
+| `align_items` | `Start`, `Center`, `End`, `Stretch` (remeasure/constrain cross-axis to container cross size), `Baseline` (first-baseline alignment in rows) |
+| `align_self` | Overrides parent's `align_items` for that child (`ParentDataModifier`) |
+| `position = Absolute` | Partitioned out of the flow children and placed in an enclosing `Box` / same `Layout` pass over the container's measured bounds using `top`, `right`, `bottom`, `left` insets (`dp`). When opposite edges are both set (`left` + `right` or `top` + `bottom`) and explicit size is `Auto`, the child stretches between them. Absolute children never consume `gap` or flex space. |
+
+*Implementation note:* Writing a focused ~140-line `UiFlexLayout` (`Layout` composable with a small `FlexChildData` `ParentDataModifier` carrying `grow`, `shrink`, `alignSelf`, and `absoluteInsets`) handles `Row`, `Column`, `Stretch`, `shrink`, `gap + SpaceBetween`, and `Absolute` children in a single measure pass without `IntrinsicSize` crashes or extra wrapper `Box` nodes. `FlowRow`/`FlowColumn` handle `wrap = true`.
+
+### Node kinds (`UiKind`)
+
+| `UiKind` | Compose rendering |
+|---|---|
+| `Container` | `UiFlexLayout` / `FlowRow` / `FlowColumn` rendering `children` keyed by `child.key` |
+| `Text { content, selectable }` | `Text` styled from inherited `UiText` (`color`, `size.sp`, `weight`, `mono` → `CodeFont`, `italic`, `line_height`, `align` → `Start`/`Center`/`End`, `underline`/`strikethrough`, `nowrap` → `softWrap = false`, `truncate` → `maxLines = 1, overflow = TextOverflow.Ellipsis`). Wrapped in `SelectionContainer` only when `selectable` is true (see [Section 3](#3-touch-and-feedback)). |
+| `Markdown { blocks, link_action }` | Reuses `Markdown.kt` with a `LocalPluginLinkHandler`: `http(s)://` opens externally, image links open `LocalGallery`, and custom links (when `link_action != null`) fire `view_action(view, link_action + url)`. |
+| `Icon { name }` | Fetches `UiScene` via `machine.icon(name)` (LRU-cached in memory per `Machine`), painted with `VectorSceneCanvas` tinted with `style.text.color`. Default size `16.dp` when `w`/`h` are `Auto`. |
+| `Image { image }` | Coil `AsyncImage` with `HalImage(image, LocalHostId.current)` and `ContentScale.Crop` (`object_cover`) or `ContentScale.Fit`. |
+| `Vector { scene }` | Looks up `UiScene` in `Machine`'s scene map by key and paints it on Compose `Canvas` (`VectorSceneCanvas`). Supports hotspots and `pan_zoom` (or tap-to-expand when inline). |
+| `Spinner` | `PulsingDot(color = HalTheme.colors.accent, size = 8.dp)` (honors Android's animator-duration scale). |
+| `Unsupported { what }` | Quiet muted placeholder pill (`surface` background, `1.dp` `border`, `textFaint` `labelSmall`: `"Update the app to show <what>"`), never crashing or blanking sibling nodes. |
+
+### Vector scene painter (`Canvas`)
+
+One `VectorSceneCanvas` composable draws both diagrams/charts and built-in icons, matching `src/plugins/vector.rs`:
+
+1. **Frame transform:**
+   - `VectorFit.Stretch`: `sx = boxW / scene.width`, `sy = boxH / scene.height`, `origin = (0, 0)`, `unit = density` (stroke widths, dashes, corner radii, circle radii, and text sizes stay in `dp` regardless of stretch).
+   - `VectorFit.Contain`: `s = min(boxW / scene.width, boxH / scene.height)`, centered `origin = ((boxW - scene.width * s) / 2, (boxH - scene.height * s) / 2)`, `sx = sy = unit = s` (everything scales uniformly).
+   - Non-finite or non-positive dimensions draw nothing.
+2. **Shapes (in paint order, clipped to canvas bounds):**
+   - `Path`: `moveTo`, `lineTo`, `cubicTo`, `close`. Closed paths fill then stroke (butt cap, miter join). Open paths stroke with round cap/join when solid, or butt cap with `PathEffect.dashPathEffect(floatArrayOf(on * unit, off * unit))` when dashed.
+   - **Arrowheads (`path.arrow == true`):** Exact geometry from `src/plugins/vector.rs`: `length = 4.5 * w + 3 * density` (wait: in scene units `length = 4.5 * strokePx + 3 * unit`? Actually in `vector.rs`, `arrow_size(width)` takes already-scaled `width = stroke_width * unit` and returns `(4.5 * width + 3.0 * px_scale, 2.0 * width + 1.5 * px_scale)` — using `dp` pixels: `val pxPerDp = density; length = 4.5f * strokePx + 3f * pxPerDp; half = 2f * strokePx + 1.5f * pxPerDp`), pull the last segment back by `0.6 * length` along the end tangent so the rounded cap hides inside the filled triangle.
+   - `Rect`: rounded rect with `r = (rect.radius * unit).coerceIn(0f, min(w, h) / 2f)`, fill then stroke.
+   - `Circle`: centered at `map(x, y)` with radius `circle.radius * unit`, fill then stroke.
+   - `Text`: drawn **after** all geometric shapes (in text-shape order), using Android `Canvas.nativeCanvas` + cached `android.graphics.Paint` (or Compose `TextMeasurer`). Lines split on `\n`, spaced by `1.25f * textSizePx`, block vertically centered on `map(x, y).y`, horizontally aligned `Start`/`Center`/`End` on `map(x, y).x`. Skip lines whose `textSizePx < 2f` or that fall outside clipped bounds.
+     - *Font-metric safety:* Android's Roboto runs slightly wider than macOS SF Pro at some weights. When a diagram is in a tight box and a measured label overflows slightly, `Paint.textScaleX` can be gently nudged only if needed, or (if the core/plugin passes measured rooms later) shrunk to fit; for v1, `Paint.measureText` with `Typeface.DEFAULT` / `Typeface.MONOSPACE` and standard `FontWeight` keeps labels crisp and well-centered.
+   - `Hotspot`: invisible at rest; highlighted with `accent` (`1.5.dp` stroke) + `accent.copy(alpha = 0.10f)` fill when pressed or when its tooltip callout is active.
+
+## 3. Touch and feedback
+
+Actions round-trip to the Mac over LAN (~10–20 ms) or Tailscale/cellular (~100–400 ms). Touch feedback must therefore be **local and immediate**.
+
+### Tap and pressed state
+
+- **Immediate visual press:** Any node with `on_tap != null` uses `Modifier.combinedClickable` with a Material ripple (`ripple(color = HalTheme.colors.accent)`) clipped to the node's corner radius, plus a subtle pressed background/scale response (`MutableInteractionSource.collectIsPressedAsState()`).
+- **Immediate haptic:** `HalHaptics.click(view)` fires on tap release before the network request completes.
+- **In-flight debounce / pending state:** When a tap dispatches `view_action(view, action)`, track `(tappedNodeKey, sentAtRev = tree.rev)` in the view's local Compose state:
+  - Ignore rapid duplicate taps on the same node for 250 ms while `tree.rev == sentAtRev`.
+  - If `tree.rev` hasn't advanced after 180 ms (slow Tailscale link), gently dim the tapped control to `0.6f` alpha until a new `rev` arrives or 2 s elapses. On fast LAN links (< 180 ms) this never flashes.
+
+### Long press (right-click and tooltips)
+
+| Node capabilities | Tap | Long press |
+|---|---|---|
+| `on_tap` only | Fires `on_tap` | Ignored (no accidental activation) |
+| `on_long_press` (right-click) | Fires `on_tap` if set | `LONG_PRESS` haptic + fires `on_long_press` |
+| `tooltip` (no `on_long_press`) | Fires `on_tap` if set | Light haptic + shows anchored tooltip bubble (`surfaceRaised`, `1.dp` `borderStrong`, `6.dp` radius, auto-dismisses on outside tap or after 2.5 s) |
+| Both `on_long_press` and `tooltip` | Fires `on_tap` if set | `on_long_press` wins (it is an explicit plugin action) |
+
+### Vector hotspots on touch
+
+Desktop relies on hover for hotspots (`click` nodes in Mermaid, bar/point tooltips in Vega-Lite). On a touchscreen:
+
+- **Hotspot with `action` (link or plugin action):**
+  - Tap: flashes the `accent` highlight for 220 ms, fires `HalHaptics.click`, and dispatches: `http(s)://` opens via `LocalUriHandler`; other actions go to `view_action`.
+  - Long press (when `tooltip` is non-empty): shows the tooltip callout above the hotspot without firing the action.
+- **Hotspot with empty `action` and non-empty `tooltip` (Vega-Lite data marks):**
+  - Tap: highlights the mark and pins a clean floating tooltip callout above it (clamped inside the card/screen). Tapping another mark moves the callout; tapping empty space or scrolling dismisses it.
+- **Hit-testing:** Topmost hotspot wins (reverse shape order). On touch, expand hit-test radius by `6.dp` around small hotspots (such as scatter-plot dots) and pick the nearest centroid within the expanded box so tiny data points are genuinely tappable.
+
+### Minimum touch targets
+
+- Phone-aware plugins (`hal.diagrams`) size interactive controls to at least **`44.dp × 44.dp`** natively.
+- For unadapted plugins that emit smaller interactive nodes (e.g. a desktop `24px` `icon_button`), the interpreter enforces a minimum `44.dp` touch target via `Modifier.minimumInteractiveComponentSize()` (or `sizeIn(minWidth = 44.dp, minHeight = 44.dp)` when the node is smaller and unconstrained) so nothing becomes untappable.
+
+### Text selection interaction
+
+`Transcript.kt` wraps `ItemBody.Assistant`'s `Markdown` inside `SelectionContainer`. Inside a mounted plugin view, wrap the tree root in `DisableSelection` so tapping buttons, long-pressing tooltips, or panning/zooming diagrams never summons Android's text-selection loupe. Individual `UiKind.Text(selectable = true)` nodes (like error-card source code) re-enable selection locally with `SelectionContainer`.
+
+## 4. Code-block card in a transcript
+
+### Lifecycle and states
+
+```mermaid
+flowchart TD
+    A["MdBlock.Code arrives"] --> B{"block.fence != null?"}
+    B -- "No (streaming, unclaimed, or older Mac)" --> C["Plain CodeBlock"]
+    B -- "Yes (closed claimed fence)" --> D{"Cached UiTree or connected?"}
+    D -- "Offline & no cache" --> E["Plain CodeBlock + 'Offline' note"]
+    D -- "Connected, no cache yet" --> F["Loading card (reserved height)"]
+    D -- "Cached UiTree exists" --> G["Render cached UiTree (remount quietly)"]
+    F -- "ViewUpdate.Tree" --> H{"Plugin drew OK or error card"}
+    G -- "ViewUpdate.Tree" --> H
+    F -- "ViewUpdate.Gone" --> I["Fallback to plain CodeBlock"]
+    H -- "ViewUpdate.Gone" --> I
+    H -- "Tap diagram or expand pill" --> J["Full-screen VectorViewer"]
+```
+
+1. **Streaming (`block.fence == null`):** Renders as the existing `CodeBlock(block.code, label = block.language)`. Zero layout churn while tokens stream; switches once the closing fence arrives and the core tags `block.fence`.
+2. **Loading (mounted, awaiting first `ViewUpdate.Tree`):**
+   - Same visual frame as `CodeBlock`: `RoundedCornerShape(8.dp)`, `1.dp` `colors.border`, `colors.codeBg`.
+   - Header: language label (`block.language`, `labelSmall`, `textFaint`) on the left, working local **Copy** button on the right (copies `block.code` immediately — no need to wait for the Mac).
+   - Body: reserved height of **`180.dp`** (or the last measured height for this `(threadId, fenceKey)` if previously scrolled off-screen), centered `PulsingDot(size = 8.dp)`.
+   - When the tree arrives, `Modifier.animateContentSize(tween(180))` transitions smoothly to the true height.
+3. **Offline without cache:** If `machine.connection` is not `Connected` and no cached `UiTree` exists for this block, render the plain `CodeBlock` with a quiet bottom bar (`"Offline — showing source"`) instead of an infinite spinner. As soon as the connection returns, mount and transition to the diagram.
+4. **Drawn (`ViewUpdate.Tree`):**
+   - Renders `PluginViewTree` directly (no double border — the fence plugin draws its own card frame, matching desktop).
+   - **Recycling and the 64-view Mac limit:** `ThreadViewModel` keeps an in-memory LRU cache (`fenceKey → (UiTree, measuredHeightDp)`) keyed by hash of `(fence, language, code)`. Each `FenceBlock` mounts on `DisposableEffect` when visible in the `LazyColumn` and unmounts on dispose, so off-screen blocks free their Mac view slots while scrolling back up shows the cached tree immediately with zero jump or loading flash.
+   - **Width reporting:** Pass the card's actual measured width in `dp` (`onSizeChanged`, quantized to whole `dp` so sub-pixel jitters don't spam `resize_view`) to `mount_view` / `resize_view` with `height = 0f` (fit content). Wait until width > 0 before calling `mount_view` so the first Mac render already knows the exact phone width.
+5. **Plugin error card (`hal.diagrams`'s `not_drawn`):**
+   - Arrives as a normal `ViewUpdate.Tree` and draws through the same interpreter: header with language + Copy, horizontally scrollable monospace source (`selectable = true`), and bottom divider with `"Not drawn: <reason>"`.
+6. **`ViewGone` or older Mac:**
+   - Older Mac: `block.fence` is `null` → plain `CodeBlock`.
+   - `ViewGone`: gracefully falls back to `CodeBlock(block.code, label = block.language)` (with a subtle muted footer line `"Diagram unavailable"` only if `reason` is non-empty, leaving the full source readable and copyable).
+
+### Full-screen expansion with pinch-zoom and pan (`VectorViewer`)
+
+Because `open-modal` is dropped for phone-origin actions, full-screen diagram inspection is native to the phone app — modeled on `Gallery.kt`'s `ImageViewer` and reusable for any `UiKind.Vector` scene:
+
+- **How to enter:**
+  - Tap anywhere on an inline `UiKind.Vector` (outside a hotspot), **or**
+  - Tap a header button whose click action uses the reserved app-handled action `app:expand-vector:<scene name>` (`hal_sdk::expand_vector_action(name)`, handled locally by the phone app without going to the Mac), **or**
+  - For plugins that draw an inline vector without an `app:expand-vector:` button in their header, tap the non-overlapping `Expand` footer row below the card (never overlaid on top of the drawing).
+- **Canvas & theme:** Opens a full-screen edge-to-edge `Dialog` (`usePlatformDefaultWidth = false, decorFitsSystemWindows = false`) on **`colors.codeBg.compositeOver(colors.appBg)`** (not `Color.Black`, so Light mode's dark ink on cream parchment stays legible!).
+- **Gestures (native, zero round-trips):**
+  - **Pinch to zoom:** `1×` to `8×` around the two-finger centroid.
+  - **Drag to pan:** One finger pans freely whenever `zoom > 1×` (and allows gentle recentering).
+  - **Double-tap:** Zooms to `2.5×` centered on the tap point, or smoothly resets to `1×` fit if already zoomed.
+  - **Single tap (outside a hotspot):** Toggles the floating top bar chrome.
+  - **Crisp vectors:** The zoom/pan transform (`View` equivalent) is fed into `VectorSceneCanvas`'s `Frame` (not `graphicsLayer` bitmap scaling!), so text, strokes, and arrowheads stay razor-sharp at `8×`.
+- **Top chrome (`safeDrawingPadding()`):**
+  - Left: diagram title / language pill (e.g. `mermaid · flowchart`), translucent pill matching `menuBg`.
+  - Right: **Fit / 100%** chip (visible only when `zoom > 1.05×` or panned), **Copy source** button (copies `block.code` locally, haptics + checkmark), and **Close** (`×`) circle button.
+- **Back gesture:** Closes the viewer cleanly.
+
+### Copy (`copy_text`)
+
+- Plugin-driven Copy (header button inside a `UiTree`): dispatches `view_action` → Mac runs `host::copy_to_clipboard` → core delivers `Changes.copy_text` → `Machine` writes to Android `ClipboardManager` and triggers `HalHaptics.confirm`. The plugin's own timer turns the header button into a green checkmark (`Copied`) for 1.5 s; on Android < 13 (which has no system clipboard toast), `Machine` also emits a brief snackbar notice.
+- Local Copy (loading card, fallback `CodeBlock`, and full-screen `VectorViewer`): copies `block.code` straight to `ClipboardManager` with zero latency.
+
+## 5. `hal.diagrams` phone layout (`FormFactor::Phone`)
+
+When `view.form_factor == FormFactor::Phone` (and `Tablet` keeps desktop-like proportions with touch targets), `plugins/diagrams/src/lib.rs` renders a phone-tailored fence card:
+
+| Element | Desktop (`FormFactor::Desktop`) | Phone (`FormFactor::Phone`) |
+|---|---|---|
+| **Outer frame (`block`)** | `rounded(8.)`, `border(1.)`, `border-color("border")`, `bg("code-bg")`, `overflow_hidden()` | Same (matches Android `CodeBlock` 1:1) |
+| **Header height & padding** | `pl(12.) pr(6.) py(2.)` (~29 px) | `min_h(44.) pl(12.) pr(4.)` |
+| **Header title** | `text_xs()` (11 px), `text-faint` | `text_size(13.)`, `medium()`, `text-faint`, `truncate()`, `flex_1().min_w_0()` |
+| **Header buttons** | 3 × `24×24` icon buttons: `maximize`, `copy-png`, `copy` | `44×44 px` `maximize` icon button (when drawn; uses `app:expand-vector:<scene name>` via `expand_vector_action`, handled locally by the phone's `VectorViewer`) + `44 px`-tall `copy` icon (`16px`) + `"Copy"` / `"Copied"` (`13px`, `px(10.)`), tinted `"success"` when copied. Drops `copy-png` (unsupported on remote clients). |
+| **Diagram body padding** | `p(12.)` | `p(10.)` (maximizes drawing width on 360–412 dp screens) |
+| **Max inline height** | `MAX_INLINE_HEIGHT = 800.`, `MIN_HEIGHT_SCALE = 0.75` | `PHONE_MAX_INLINE_HEIGHT = 380.`, `PHONE_MIN_HEIGHT_SCALE = 0.55` (keeps tall flowcharts readable without swallowing a full phone viewport; tap expands to full screen) |
+| **Error card source** | `px(12.) py(8.)`, `mono`, `12.5px`, `line_height(1.5)`, `scroll_x_only` | `px(12.) py(10.)`, `mono`, `14px`, `line_height(1.5)`, `scroll_x_only` (matches Android `CodeBlock`) |
+| **Error card footer** | `px(12.) py(6.)`, `11px`, `text-faint`, `"Not drawn: {why}"` | `px(12.) py(8.)`, `13px`, `text-muted`, `alert` (`14px`) + `"Not drawn: {why}"` |
+
+## 6. Notes for SwiftUI (iOS, T-rbdz)
+
+The iOS app consumes the same UniFFI `UiTree` / `UiNode` / `UiStyle` / `UiScene` types from `mobile/core`:
+
+- **Theme tokens:** Pack `UIColor` resolved against `UITraitCollection` (or the app's `HalColors`) in sRGB to `0xRRGGBBAA` (`UInt32`) and call `setTheme(tokens:dark:)` on appearance change.
+- **Flex layout:** Implement a `Layout`-protocol `UiFlexLayout` (iOS 16+) using `LayoutValueKey` for `grow`, `shrink`, `alignSelf`, and `absoluteInsets`. SwiftUI's `Layout` protocol makes `flex-wrap`, `shrink`, `justify`, `Stretch`, and absolute overlay placement straightforward in one type. Map `UiLength.fraction` via `.containerRelativeFrame` or parent-proposed size inside `UiFlexLayout`.
+- **Per-side borders:** Use an `.overlay` with a `Canvas` or `Rectangle` edges (`.border` only draws uniform borders).
+- **Typography & Dynamic Type:** Map `UiText.size` using `@ScaledMetric` (relative to `.body`) so iOS Dynamic Type and the app's text-size preference apply cleanly. Keep `VectorText` inside `Canvas` unscaled in scene units (matching Android).
+- **Vector `Canvas` & full-screen viewer:** Draw `UiScene` inside SwiftUI `Canvas { ctx, size in … }` using `Path` (`move`, `addLine`, `addCurve`, `closeSubpath`), `StrokeStyle(lineWidth:lineCap:lineJoin:dash:)`, and `ctx.resolve(Text(...))` for labels. Use `.fullScreenCover` with `MagnifyGesture` + `DragGesture` (iOS 17+) updating the scene `Frame` directly so zoom stays vector-sharp.
+- **Touch & haptics:** Custom `ButtonStyle` for immediate press feedback (`configuration.isPressed`), `.sensoryFeedback(.impact(flexibility: .soft), trigger:)` (iOS 17+) / `UIImpactFeedbackGenerator`, `.onLongPressGesture` for `on_long_press` / `.popover` tooltips, `.frame(minWidth: 44, minHeight: 44)` + `.contentShape(Rectangle())` for touch targets.
+- **Clipboard:** Write `changes.copyText` to `UIPasteboard.general.string`. Unlike Android 13+, iOS shows no system banner on clipboard write, so show a brief subtle toast or rely on the plugin's `Copied` state.
+- **Recycling & 64-view cap:** Mount in `.onAppear` / `.task` and unmount in `.onDisappear`, backed by an LRU `UiTree` cache in the thread's `@Observable` view model to keep `LazyVStack` scroll smooth.
+
+## 7. Core coordination notes
+
+Small details to align with T-7ig1 (`mobile/core`):
+
+1. **Icon `"current"` color in `UiScene`:** `UiScene` paints need a way to preserve `Color::Token("current")` (e.g. `UiColor::Current` alongside `UiColor::Rgba(u32)`, or `Option<u32>` with a `current: bool` flag) so `Icon` nodes can tint their vector scene with the node's own inherited `UiText.color` without re-fetching per color.
+2. **Fence props:** `MdBlock::Code` has `fence: Option<String>`. Including `fence_props: Option<String>` (or letting the app serialize `{"lang": language, "source": code}`) avoids duplicating JSON escaping across Kotlin and Swift; either works cleanly.

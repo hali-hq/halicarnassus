@@ -1,8 +1,34 @@
 {
   "blocked-by": [
-    "T-7ig1"
+    "T-7ig1",
+    "T-rbdz"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795898118,
+      "by": "Paulius Imbrasas",
+      "text": "Committed UI and interaction design spec at docs/design/phone-plugin-views-ui.md (85d08289 on phone-views-ui). Waiting on T-7ig1 milestone 1 to merge and build the Compose interpreter and VectorScene canvas.",
+      "thread": "Phone plugin views: UI design and Compose (T-f3mp)"
+    },
+    {
+      "at": 1795899728,
+      "by": "Paulius Imbrasas",
+      "text": "Step 2 (Android Compose UiTree interpreter, VectorScene canvas, VectorViewer, and transcript FenceBlock cards) implemented and verified on the emulator against fake-host (commits 42b715e4, 00d90a32 on phone-views-ui). `./gradlew assembleDebug testDebugUnitTest lintDebug` passes cleanly with zero warnings. Waiting on Milestone 2 for Step 3 (`hal.diagrams` phone layout).",
+      "thread": "Phone plugin views: UI design and Compose (T-f3mp)"
+    },
+    {
+      "at": 1795901697,
+      "by": "Paulius Imbrasas",
+      "text": "Step 3 (hal.diagrams phone/tablet layout) implemented on phone-views-ui: 44 px single-Copy header for Phone & Tablet (matching phone_effects dropping expand/copy-png), tighter Phone inline height cap (380/0.55) and padding (10 px), readable Phone not_drawn error card with alert icon, plus unit tests covering Desktop/Tablet/Phone. Independent rust-review pass completed and all findings fixed. Merged phone-views-plumbing through 9e65c5ab. Android + hal.diagrams side ready for coordinator review/merge (iOS remains open on T-f3mp pending T-rbdz).",
+      "thread": "Phone plugin views: UI design and Compose (T-f3mp)"
+    },
+    {
+      "at": 1795915447,
+      "by": "Paulius Imbrasas",
+      "text": "Android half merged to main (2026-11-28): Compose interpreter for plugin views, vector-scene canvas and full-screen viewer, code-block cards in transcripts, hal.diagrams phone/tablet layout, and the documented `app:` action prefix (`app:expand-vector:<scene>`, refused by the Mac). Tested end to end with a Mac test instance and the emulator. Left: the SwiftUI interpreter, which needs the iOS app (T-rbdz); notes for it are in docs/design/phone-plugin-views-ui.md.",
+      "thread": "Plugin Support in Mobile App"
+    }
+  ],
   "created": 1795897357,
   "description": "Fenced blocks a plugin claims (`manifest.fences`: `hal.diagrams` for mermaid and vega-lite, and any user or project plugin's own) draw on the phone as on the Mac, through the plugin views of T-7ig1, instead of as code. The first thing the user wants from plugins on the phone (2026-11-28).\n\n- Compose and SwiftUI interpreters for the node kinds and styles fences use, plus vector scenes drawn on a Canvas.\n- Fence views get the phone form factor; `hal.diagrams` gets a phone layout.\n- `hal call` rows that show plugin output inline, where they mount a view, use the same path.\n- A fence whose plugin crashed, or a node kind the phone doesn't know, falls back to code / an \"update the app\" placeholder.\n\nThe iOS side needs T-rbdz far enough along to show a transcript.",
   "id": "T-f3mp",
@@ -13,6 +39,6 @@
   "priority": 2,
   "size": "l",
   "status": "todo",
-  "title": "Phone: plugin code-block renderers in conversations (Android and iOS)",
-  "updated": 1795897357
+  "title": "Phone: plugin code-block renderers in conversations (iOS; Android done)",
+  "updated": 1795915448
 }

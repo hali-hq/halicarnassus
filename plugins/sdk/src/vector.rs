@@ -6,6 +6,16 @@ use crate::{
     image,
 };
 
+const EXPAND_VECTOR_ACTION_PREFIX: &str = "app:expand-vector:";
+
+/// Click action that asks a phone or tablet app to open this view's vector
+/// scene `name` (the same name passed to [`vector`] or
+/// [`host::set_vector_scene`], without `"vector:"`) in its full-screen viewer,
+/// without sending an action back to the Mac.
+pub fn expand_vector_action(name: &str) -> String {
+    format!("{EXPAND_VECTOR_ACTION_PREFIX}{name}")
+}
+
 /// Set the scene `name` and return a node drawing it, stretched to fill the
 /// node's box: give it a size (`w`/`h`, `size_full`, `grow`). The same as
 /// `host::set_vector_scene(name, scene)` and `image("vector:<name>")`.
@@ -332,5 +342,15 @@ impl VectorHotspot {
     pub fn tooltip(mut self, tooltip: impl Into<String>) -> Self {
         self.tooltip = tooltip.into();
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_vector_action_uses_reserved_app_wire_prefix() {
+        assert_eq!(expand_vector_action("d-0123"), "app:expand-vector:d-0123");
     }
 }

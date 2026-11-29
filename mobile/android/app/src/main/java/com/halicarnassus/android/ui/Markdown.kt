@@ -93,7 +93,15 @@ private fun MarkdownBlock(block: MdBlock) {
                 else -> type.titleSmall
             },
         )
-        is MdBlock.Code -> CodeBlock(block.code, label = block.language)
+        is MdBlock.Code -> {
+            val fence = block.fence
+            val host = LocalFenceHost.current
+            if (fence != null && host != null) {
+                FenceBlock(block, fence, host)
+            } else {
+                CodeBlock(block.code, label = block.language)
+            }
+        }
         is MdBlock.Quote -> Row(Modifier.height(IntrinsicSize.Min)) {
             Box(
                 Modifier
@@ -137,8 +145,16 @@ private fun RichText(spans: List<MdSpan>, style: TextStyle) {
     val codeColor = colors.accentHover
     val link = colors.info
     val gallery = LocalGallery.current
-    val text = remember(spans, codeBackground, codeColor, link, gallery) {
-        annotate(spans, codeBackground, codeColor, link) { ref -> gallery?.open(ref) }
+    val pluginAction = LocalPluginAction.current
+    val text = remember(spans, codeBackground, codeColor, link, gallery, pluginAction) {
+        annotate(
+            spans = spans,
+            codeBackground = codeBackground,
+            codeColor = codeColor,
+            linkColor = link,
+            onImage = { ref -> gallery?.open(ref) },
+            onAction = pluginAction,
+        )
     }
     Text(text, style = style, color = LocalContentColor.current)
 }
@@ -149,6 +165,7 @@ private fun annotate(
     codeColor: Color,
     linkColor: Color,
     onImage: (String) -> Unit,
+    onAction: ((String) -> Unit)? = null,
 ): AnnotatedString =
     buildAnnotatedString {
         for (span in spans) {
@@ -166,10 +183,14 @@ private fun annotate(
                 SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline),
             )
             val image = span.image
+            val action = span.action
             if (image != null) {
                 // A picture on the Mac: opens in the thread's viewer.
                 val open = LinkAnnotation.Clickable("image:$image", linkStyle) { onImage(image) }
                 withLink(open) { withStyle(style) { append(span.text) } }
+            } else if (action != null && onAction != null) {
+                val fire = LinkAnnotation.Clickable("action:$action", linkStyle) { onAction(action) }
+                withLink(fire) { withStyle(style) { append(span.text) } }
             } else if (url != null) {
                 withLink(LinkAnnotation.Url(url, linkStyle)) { withStyle(style) { append(span.text) } }
             } else {
@@ -190,6 +211,7 @@ fun CodeBlock(
     error: Boolean = false,
     wrap: Boolean = false,
     maxLines: Int = Int.MAX_VALUE,
+    footnote: String? = null,
 ) {
     val colors = HalTheme.colors
     val context = LocalContext.current
@@ -268,6 +290,15 @@ fun CodeBlock(
                     .then(if (wrap) Modifier else Modifier.horizontalScroll(rememberScrollState()))
                     .padding(horizontal = 12.dp, vertical = 10.dp),
             )
+            if (!footnote.isNullOrBlank()) {
+                HorizontalDivider(color = borderColor)
+                Text(
+                    footnote,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textFaint,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                )
+            }
         }
     }
 }
@@ -283,6 +314,7 @@ private fun Table(table: MdBlock.Table) {
     val codeColor = colors.accentHover
     val linkColor = colors.info
     val gallery = LocalGallery.current
+    val pluginAction = LocalPluginAction.current
     val rows = remember(table) { listOf(table.header) + table.rows.map { it.cells } }
     val columns = rows.maxOf { it.size }
     if (columns == 0) return
@@ -309,10 +341,15 @@ private fun Table(table: MdBlock.Table) {
                             else -> TextAlign.Start
                         }
                         val style = if (r == 0) MaterialTheme.typography.labelLarge else MaterialTheme.typography.bodyMedium
-                        val text = remember(cell, codeBackground, codeColor, linkColor, gallery) {
-                            annotate(cell?.spans.orEmpty(), codeBackground, codeColor, linkColor) { ref ->
-                                gallery?.open(ref)
-                            }
+                        val text = remember(cell, codeBackground, codeColor, linkColor, gallery, pluginAction) {
+                            annotate(
+                                spans = cell?.spans.orEmpty(),
+                                codeBackground = codeBackground,
+                                codeColor = codeColor,
+                                linkColor = linkColor,
+                                onImage = { ref -> gallery?.open(ref) },
+                                onAction = pluginAction,
+                            )
                         }
                         Text(
                             text,

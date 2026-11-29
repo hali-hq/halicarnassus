@@ -120,6 +120,8 @@ class ThreadViewModel(private val machine: Machine, val thread: String) : ViewMo
     val foldedGroups = mutableStateMapOf<Long, Boolean>()
     /** Where the thread's pictures open; read when it opens, so always the transcript's latest. */
     val gallery = GalleryState { threadImages(transcript.items) }
+    /** Mounted plugin code blocks (`mermaid`, `vega-lite`, …) and their full-screen viewer. */
+    val fences = FenceHost(machine)
     private val _errors = Channel<String>(Channel.BUFFERED)
 
     fun toggleGroup(firstItemId: Long, currentlyFolded: Boolean) {
@@ -273,7 +275,10 @@ class ThreadViewModel(private val machine: Machine, val thread: String) : ViewMo
         }
     }
 
-    override fun onCleared() = machine.closeThread(thread)
+    override fun onCleared() {
+        fences.dispose()
+        machine.closeThread(thread)
+    }
 }
 
 enum class ComposerSheet { Model, Context }
@@ -465,7 +470,11 @@ fun ThreadScreen(
                             // Every thumbnail and image link opens the viewer among all the
                             // thread's pictures, as on the Mac.
                             GalleryViewer(vm.gallery)
-                            CompositionLocalProvider(LocalGallery provides vm.gallery) {
+                            FenceVectorViewer(vm.fences)
+                            CompositionLocalProvider(
+                                LocalGallery provides vm.gallery,
+                                LocalFenceHost provides vm.fences,
+                            ) {
                                 LazyColumn(
                                     state = listState,
                                     reverseLayout = true,
