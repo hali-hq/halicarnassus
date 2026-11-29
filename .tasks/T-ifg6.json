@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795921549,
+  "description": "Give `hal.git-history` a phone and tablet layout and opt it in as a project panel: the project's commits, and a commit's message, files and diffs. Read-only. Works with today's plumbing (project panels already work). Follow the phone-layout rules in docs/design/phone-plugin-views-ui.md.",
+  "id": "T-ifg6",
+  "labels": [
+    "mobile",
+    "plugins"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Phone layout: Git history (project panel)",
+  "updated": 1795921549
+}

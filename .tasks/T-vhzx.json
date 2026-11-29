@@ -1,0 +1,18 @@
+{
+  "blocked-by": [
+    "T-2o14"
+  ],
+  "comments": [],
+  "created": 1795921543,
+  "description": "Give `hal.usage` a phone and tablet layout and opt it in as an app-wide panel (T-2o14), opened from the drawer's Panels section. The overview (range, totals, the stacked bars by provider, provider and project splits, top threads) and the drill-down into a thread's timeline. Its charts are vector scenes the phone already draws. Follow the phone-layout rules in docs/design/phone-plugin-views-ui.md. One of the two the user wants first (2026-11-28).",
+  "id": "T-vhzx",
+  "labels": [
+    "mobile",
+    "plugins"
+  ],
+  "priority": 2,
+  "size": "m",
+  "status": "todo",
+  "title": "Phone layout: Token usage (app-wide panel)",
+  "updated": 1795921543
+}

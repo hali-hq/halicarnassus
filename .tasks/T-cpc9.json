@@ -1,0 +1,18 @@
+{
+  "blocked-by": [
+    "T-2o14"
+  ],
+  "comments": [],
+  "created": 1795921545,
+  "description": "Give `hal.agents` and `hal.background` phone and tablet layouts and opt them in as conversation panels (T-2o14): a conversation's subagents with their status and steps, and its background tasks with their output. Read-only; stopping a task waits for T-egkd. Follow the phone-layout rules in docs/design/phone-plugin-views-ui.md.",
+  "id": "T-cpc9",
+  "labels": [
+    "mobile",
+    "plugins"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Phone layout: Agents and Background (conversation panels)",
+  "updated": 1795921545
+}

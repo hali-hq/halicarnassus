@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795921536,
+  "description": "Follow-up to T-ex6p, discussed with the user on 2026-11-28. The panels pane assumes every phone panel belongs to the conversation's project, which fits Tasks but not most of the app's panels.\n\n## Decided\n\nPanels fall into three scopes, and each has a place on the phone:\n\n| Scope | Examples | On the phone |\n|---|---|---|\n| The app | Token usage, Schedules, Task Manager | A **Panels** section at the top of the drawer, above the projects; tapping one opens it full screen in the conversation's place, as a thread opens |\n| A project | Tasks, Files, Git history | The right-hand pane beside a conversation in that project (as today) |\n| A conversation | Changes, Agents, Background | The same right-hand pane, as more tabs |\n\n## What it needs\n\n- **Scope in the manifest:** a phone panel declares its scope (e.g. `on_phone` gains a scope, or a `phone-scope` on `surface-info`). The catalog carries it; the phone places panels by it without knowing any plugin.\n- **Conversation context:** a conversation panel is told its thread, as project panels are told their project (`view-info.project`): e.g. `view-info.thread`. MountView carries it; the Mac accepts only threads it sent the phone. Desktop views keep their current behaviour.\n- **Core:** a helper for the app-wide panels, and one for a conversation's panels (its project's plus its own).\n- **Android:** the drawer's Panels section and full-screen panel screen; the right-hand pane adds conversation panels after the project's. The drawer section stays hidden while no app-wide panel has a phone layout.\n- **Fake host:** an app-wide and a conversation panel.\n\nPanels' phone layouts are separate issues. iOS waits for T-rbdz.",
+  "id": "T-2o14",
+  "labels": [
+    "mobile",
+    "plugins"
+  ],
+  "priority": 2,
+  "size": "l",
+  "status": "todo",
+  "title": "Phone: panels by scope (app, project, conversation), app-wide panels in the drawer",
+  "updated": 1795921536
+}
