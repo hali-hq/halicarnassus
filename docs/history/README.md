@@ -3,6 +3,9 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-11-28](2026-11-28.md): Remote-API security fixes; phone pictures, composer switcher,
+  New thread, multi-Mac drawer, plugin views and panels; GPUI frame pacing, keyed text layout,
+  `NativeView` browser pages, signed bundles; AGENTS.md lessons and union-merged history.
 - [2026-11-27](2026-11-27.md): End-to-end mobile remote access (Noise host, LAN + Tailscale,
   shared mobile core, Android app restyle/icons/native feel/tool groups); plugin capability and
   project settings panels; layered pricing catalog and Usage overview; auto-updates with

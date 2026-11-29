@@ -24,11 +24,14 @@ piece of guidance they all read. Claude's skills and memory don't reach the othe
   skill yourself isn't either. Start a reviewer thread (`hal thread new`) whose brief is
   `.claude/skills/rust-review/SKILL.md` over your branch's diff, and fix what it finds. Every
   Rust change that reaches `main` gets a review by an agent that didn't write it, plugin-only
-  commits made straight on `main` included.
+  commits made straight on `main` included. A subagent of your own counts when its brief is
+  that skill. No change is too small for it, and a coordinator reading the diff isn't the
+  review either.
 - **Sandboxed shells.** A command that fails with a sandbox or permission error has told you
   nothing: rerun it outside the sandbox before reporting a result. Git writes from a worktree,
   cargo, `hal` on a test instance's socket and launching the app usually need that, so ask for
-  it on the first call rather than retrying.
+  it on the first call rather than retrying. A test that fails only inside the sandbox isn't
+  a flake: rerun it outside before calling it one.
 
 ## Vague feature requests: ask first
 
@@ -96,7 +99,9 @@ How to use it:
 - **Not clear which:** ask the user rather than guessing.
 - **Starting an issue:** claim it (`hal call tasks claim <id>`; by hand, set `in-progress` and
   add a comment naming your thread and worktree/branch). Unclaim it, or set it back to `todo`,
-  if you stop partway.
+  if you stop partway. The plugin keeps claims in its own store, not in `.tasks/<id>.json`, so
+  the file not changing doesn't mean the claim failed: check with `hal call tasks show <id>`,
+  and don't edit `status` by hand after claiming.
 - **Finishing a change for `main`:** mark it done with a closing comment saying what
   changed and where (`hal call tasks done <id> "…"`), commit `.tasks/` with the work, and write
   it up in today's history file. Then push `main` (see "Merge and install", step 4).
@@ -126,7 +131,7 @@ The user usually has several threads working on this repo at once.
   - `git -C <worktree> status`
   - the app's thread list and thread show commands for live status and recent items. For SQL,
     use `hal query` (its `--help` lists the tables and columns; `thread_stats` has title, cwd
-    and archived), or a consistent offline copy of `conversations.sqlite` including any
+    and archived, `threads` has no `title`), or a consistent offline copy of `conversations.sqlite` including any
     outstanding WAL. `items` holds transcript entries ordered by position.
 - **The main checkout is shared.** Other threads' uncommitted edits sit in the same files.
   Stage only your own changes (explicit paths or `git add -p`, never `git add -A`) and read
@@ -152,8 +157,12 @@ The user usually has several threads working on this repo at once.
     `hal thread send`, which steers its current turn. Use `--queue` only for FYIs: a queued
     message can't be taken back, so it arrives even after plans change.
   - Start a fresh worker for a new task once a worker's context is mostly full.
+  - When a worker is told to merge another branch, the coordinator names the commit, and the
+    worker merges that commit, not whatever the branch pointed at earlier. Report commit ids
+    from `git rev-parse`, never from memory.
   - Before merging, see what conflicts with `git merge-tree --write-tree main <branch>` (and
-    stop if it does: don't chain the merge after it). After merging branches that touched the
+    stop if it does: don't chain the merge after it). Any `CONFLICT` line in its output means
+    it conflicts. Land the branch with `git merge --squash`, not by applying its diff. After merging branches that touched the
     same crate, run that workspace's tests again: tests can disagree when git merges cleanly.
 
 ## Performance
@@ -236,7 +245,9 @@ So waste turns into lag, not just into heat.
   their plugin grants.
 - **Show visible changes before merging them.** Screenshot the panel you changed (including
   its overflow case, like a list that now has to scroll) and show it in the conversation with
-  `hal call preview show <png>`, not as a path. Before telling the user how to try something,
+  `hal call preview show <png>`, not as a path. Reading the PNG yourself shows it to you, not
+  the user. A worker's screenshots count only once the user has seen them: a coordinator
+  shows them (or asks the worker to) before merging. Before telling the user how to try something,
   run that exact path yourself. A new pane or command needs search keywords, so ⌘K finds it.
 - **Clean up after yourself.** Remove the `/tmp` copies, target dirs, data dirs and app copies
   you made. Scratch files go in `/tmp`, never in the checkout.
@@ -265,8 +276,9 @@ So waste turns into lag, not just into heat.
 
 ## Repo facts
 
-- Check `hal help` or `hal <cmd> --help` before a subcommand or flag you haven't used. Plugin
-  ids are `hal.<name>`.
+- Check `hal help` or `hal <cmd> --help` before a subcommand or flag you haven't used. Built-in
+  plugin ids are `hal.<name>`. Project plugins take their project's prefix (the Tasks plugin
+  is `halicarnassus.tasks`), and `hal status` lists them all.
 - Plugin crates are named after their folder (`-p conversation`). The host has no lib target:
   `cargo test --bin halicarnassus`.
 - `plugins/sdk/src/bindings.rs` is generated. On a conflict, resolve the WIT and regenerate it
@@ -281,7 +293,9 @@ Restarting in place keeps every conversation and terminal running, so it needs n
 1. Review the Rust changes with the `rust-review` skill (it runs `rust-lint` too), over the
    branch's diff from where it left `main`. Fix the "must fix" and "should fix" findings, or
    tell the user why one stays, then run the tests again. Sloppy code shouldn't reach `main`.
-   While the work is still on its branch and changing, the review can wait.
+   While the work is still on its branch and changing, the review can wait. If the change is
+   visible, the user has seen a screenshot of it in this thread (`hal call preview show`).
+   A worker reading its own PNGs doesn't count (see "Show visible changes before merging them").
 2. Format with `cargo fmt` at the root and `cargo fmt --all` in `plugins/`. Append today's history
    entry and close any tracked issue with a comment describing the change. Commit these
    alongside the code and tests on the branch so they land together.
@@ -305,7 +319,8 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    `main`, after merging; it refuses from a worktree or another branch, because the installed
    app keeps building plugins from the tree it came from.
 6. Stop the test instances you started. Before removing a merged worktree, check whether any
-   saved thread still uses it. Use `hal query` on `threads` (including archived threads):
+   saved thread still uses it. Use `hal query` on `threads` (including archived threads; it
+   has `id` and `metadata`, and titles are in `thread_stats`):
    check both `json_extract(metadata,'$.cwd')` and `json_extract(metadata,'$.work_dir')`
    for the worktree's absolute path or a directory beneath it. Also keep the worktree if
    the current session is running there. An idle thread can resume later in the same folder.
