@@ -141,6 +141,7 @@ fn wire_summary() -> proto::ThreadSummary {
         effort_levels: Vec::new(),
         mode: None,
         context: None,
+        outbox: Vec::new(),
     }
 }
 
@@ -186,6 +187,54 @@ fn threads_show_their_model_and_the_effort_the_desktop_shows() {
     assert_eq!(old.model_name.as_deref(), Some("gpt-5.5"));
     assert_eq!(old.mode, None);
     assert_eq!(old.context, None);
+    assert!(old.outbox.is_empty());
+
+    // Outbox messages carry state, attachment count and sender; unknown states drop.
+    let with_outbox = ThreadInfo::from(proto::ThreadSummary {
+        outbox: vec![
+            proto::Outgoing {
+                id: 1,
+                text: "check tests".into(),
+                state: proto::OutgoingState::Steering,
+                attachments: 0,
+                sender: None,
+            },
+            proto::Outgoing {
+                id: 2,
+                text: "then push".into(),
+                state: proto::OutgoingState::Queued,
+                attachments: 2,
+                sender: Some("the mobile app · Pixel 9".into()),
+            },
+            proto::Outgoing {
+                id: 3,
+                text: "future state".into(),
+                state: proto::OutgoingState::Unknown,
+                attachments: 0,
+                sender: None,
+            },
+        ],
+        ..wire_summary()
+    });
+    assert_eq!(
+        with_outbox.outbox,
+        vec![
+            OutgoingMessage {
+                id: 1,
+                text: "check tests".into(),
+                state: OutgoingState::Steering,
+                attachments: 0,
+                sender: None,
+            },
+            OutgoingMessage {
+                id: 2,
+                text: "then push".into(),
+                state: OutgoingState::Queued,
+                attachments: 2,
+                sender: Some("the mobile app · Pixel 9".into()),
+            },
+        ]
+    );
 }
 
 #[test]

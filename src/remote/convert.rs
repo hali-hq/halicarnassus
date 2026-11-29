@@ -172,6 +172,21 @@ fn summary(
         effort_levels,
         mode: Some(mode(t.mode)),
         context: t.context.as_ref().map(context),
+        outbox: t.outbox.iter().map(outgoing).collect(),
+    }
+}
+
+/// One waiting outbox message on the wire.
+fn outgoing(o: &crate::thread::Outgoing) -> proto::Outgoing {
+    proto::Outgoing {
+        id: o.id,
+        text: o.text.clone(),
+        state: match o.state {
+            crate::thread::OutgoingState::Steering => proto::OutgoingState::Steering,
+            crate::thread::OutgoingState::Queued => proto::OutgoingState::Queued,
+        },
+        attachments: u32::try_from(o.attachments.len()).unwrap_or(u32::MAX),
+        sender: o.envelope.sender.as_ref().map(phone_label),
     }
 }
 
@@ -351,6 +366,7 @@ pub fn archived(entry: &ArchivedEntry) -> proto::ThreadSummary {
         effort_levels: Vec::new(),
         mode: None,
         context: None,
+        outbox: Vec::new(),
     }
 }
 
@@ -1257,5 +1273,50 @@ mod tests {
         assert_eq!(mode(PermissionMode::AcceptEdits), proto::PermissionMode::AcceptEdits);
         assert_eq!(mode(PermissionMode::FullAccess), proto::PermissionMode::FullAccess);
         assert_eq!(mode(PermissionMode::Plan), proto::PermissionMode::Plan);
+    }
+
+    #[test]
+    fn outbox_messages_carry_state_attachments_and_sender() {
+        let steered = crate::thread::Outgoing {
+            id: 4,
+            text: "check tests too".into(),
+            attachments: Vec::new(),
+            state: crate::thread::OutgoingState::Steering,
+            submitted_at_ms: None,
+            envelope: Default::default(),
+        };
+        assert_eq!(
+            outgoing(&steered),
+            proto::Outgoing {
+                id: 4,
+                text: "check tests too".into(),
+                state: proto::OutgoingState::Steering,
+                attachments: 0,
+                sender: None,
+            }
+        );
+
+        let queued = crate::thread::Outgoing {
+            id: 5,
+            text: "then push".into(),
+            attachments: vec![crate::attachments::Attachment {
+                path: PathBuf::from("shot.png"),
+                media_type: "image/png".into(),
+                name: "shot.png".into(),
+            }],
+            state: crate::thread::OutgoingState::Queued,
+            submitted_at_ms: None,
+            envelope: Some(Sender::Mobile { device: "d1".into(), name: "Pixel 9".into() }).into(),
+        };
+        assert_eq!(
+            outgoing(&queued),
+            proto::Outgoing {
+                id: 5,
+                text: "then push".into(),
+                state: proto::OutgoingState::Queued,
+                attachments: 1,
+                sender: Some("the mobile app · Pixel 9".into()),
+            }
+        );
     }
 }

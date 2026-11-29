@@ -101,6 +101,44 @@ pub struct ThreadInfo {
     pub mode: Option<PermissionMode>,
     /// How full its context window is, once its agent has said.
     pub context: Option<ContextInfo>,
+    /// Messages waiting in the thread's outbox (queued or steering, not yet in
+    /// the transcript).
+    pub outbox: Vec<OutgoingMessage>,
+}
+
+/// Whether a waiting outbox message is already steering the agent or queued for
+/// after the running turn ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum OutgoingState {
+    Steering,
+    Queued,
+}
+
+/// A message waiting in a thread's outbox on the Mac.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct OutgoingMessage {
+    pub id: i64,
+    pub text: String,
+    pub state: OutgoingState,
+    pub attachments: i32,
+    pub sender: Option<String>,
+}
+
+impl OutgoingMessage {
+    fn from_wire(o: proto::Outgoing) -> Option<Self> {
+        let state = match o.state {
+            proto::OutgoingState::Steering => OutgoingState::Steering,
+            proto::OutgoingState::Queued => OutgoingState::Queued,
+            proto::OutgoingState::Unknown => return None,
+        };
+        Some(OutgoingMessage {
+            id: to_i64(o.id),
+            text: o.text,
+            state,
+            attachments: i32::try_from(o.attachments).unwrap_or(i32::MAX),
+            sender: o.sender,
+        })
+    }
 }
 
 impl From<proto::ThreadSummary> for ThreadInfo {
@@ -125,6 +163,7 @@ impl From<proto::ThreadSummary> for ThreadInfo {
             effort_levels: t.effort_levels,
             mode: t.mode.and_then(PermissionMode::from_wire),
             context: t.context.map(Into::into),
+            outbox: t.outbox.into_iter().filter_map(OutgoingMessage::from_wire).collect(),
         }
     }
 }

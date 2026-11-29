@@ -55,7 +55,7 @@ class ComposerMetaTest {
         id = "t", title = null, project = "/p", cwd = "/p", branch = null, running = false,
         needsInput = false, unseen = false, updatedAt = 0, parent = null, model = model,
         modelId = modelId, modelName = null, effort = null, effortLevels = emptyList(),
-        mode = null, context = null,
+        mode = null, context = null, outbox = emptyList(),
     )
 
     @Test

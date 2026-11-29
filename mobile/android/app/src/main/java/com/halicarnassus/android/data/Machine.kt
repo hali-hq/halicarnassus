@@ -495,6 +495,9 @@ class Machine internal constructor(
 
     suspend fun stop(thread: String) = live { client.stop(thread) }
 
+    /** Cancel a queued message in a thread's outbox on the Mac. */
+    suspend fun unqueue(thread: String, id: Long) = live { client.unqueue(thread, id) }
+
     /** Switch a thread's model (a [ModelInfo.value] for its folder), and its effort with it. */
     suspend fun setModel(thread: String, model: String, effort: String?) =
         live { client.setModel(thread, model, effort) }

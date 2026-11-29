@@ -407,6 +407,7 @@ fn plain_summary() -> ThreadSummary {
         effort_levels: vec![],
         mode: None,
         context: None,
+        outbox: vec![],
     }
 }
 
@@ -451,6 +452,22 @@ fn summaries_carry_effort_mode_and_context() {
             ],
             message_parts: vec![ContextPart { name: "Tool results".into(), tokens: 30_000 }],
         }),
+        outbox: vec![
+            Outgoing {
+                id: 1,
+                text: "check tests too".into(),
+                state: OutgoingState::Steering,
+                attachments: 0,
+                sender: None,
+            },
+            Outgoing {
+                id: 2,
+                text: "then push".into(),
+                state: OutgoingState::Queued,
+                attachments: 2,
+                sender: Some("the mobile app · Pixel 9".into()),
+            },
+        ],
         ..plain_summary()
     };
     let json = round_trip(&summary);

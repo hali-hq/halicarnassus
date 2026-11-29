@@ -42,8 +42,9 @@ use hal_remote_proto::secure::{self, Channel, HostOpening, Refusal, RefusalReaso
 use hal_remote_proto::{
     self as proto, Answer, ClientMessage, ContextKind, ContextPart, ContextSlice, ContextUsage,
     Event, ImageRef, Item, ItemKind, Mode, Model, NewThread, Notification, NotificationKind,
-    Permission, PermissionMode, Project, Question, QuestionOption, ReplyResult, Request, Response,
-    ServerMessage, ThreadStatus, ThreadSummary, Tool, ToolOutput, Transcript, Upload, Welcome,
+    Outgoing, OutgoingState, Permission, PermissionMode, Project, Question, QuestionOption,
+    ReplyResult, Request, Response, ServerMessage, ThreadStatus, ThreadSummary, Tool, ToolOutput,
+    Transcript, Upload, Welcome,
 };
 use tungstenite::{Message, WebSocket};
 
@@ -85,6 +86,7 @@ fn main() {
     let mut code = None;
     let mut devices = None;
     let mut host_name = None;
+    let mut seed_outbox = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -95,6 +97,7 @@ fn main() {
             "--code" => code = args.next(),
             "--devices" => devices = args.next(),
             "--name" => host_name = Some(args.next().expect("--name <host name>")),
+            "--outbox" => seed_outbox = true,
             "--misbehave" => {
                 let how = match args.next().as_deref() {
                     Some("huge") => Misbehave::Huge,
@@ -137,6 +140,24 @@ fn main() {
         lan: Some(lan),
     };
     let mut world = World::new(code);
+    if seed_outbox {
+        world.thread_mut("t-backoff").outbox = vec![
+            Outgoing {
+                id: 1,
+                text: "Check the reconnect jitter test too".into(),
+                state: OutgoingState::Steering,
+                attachments: 0,
+                sender: None,
+            },
+            Outgoing {
+                id: 2,
+                text: "Then squash-merge and push to main".into(),
+                state: OutgoingState::Queued,
+                attachments: 1,
+                sender: None,
+            },
+        ];
+    }
     if let Some(name) = host_name {
         world.host_name = name;
     }
@@ -333,6 +354,7 @@ impl World {
                 effort_levels: vec![],
                 mode: Some(PermissionMode::Auto),
                 context: None,
+                outbox: Vec::new(),
             },
         );
         set_model(self.thread_mut(id), &models()[0], Some("medium"));
@@ -1162,6 +1184,13 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             }
             None => err("Nothing is running"),
         },
+        Request::Unqueue { thread, message } => {
+            if let Some(t) = w.threads.get_mut(&thread) {
+                t.outbox.retain(|o| !(o.id == message && o.state == OutgoingState::Queued));
+                w.tell_thread(&thread);
+            }
+            ok(Response::Done)
+        }
         Request::AnswerPermission { thread, item, allow, remember } => {
             let Some(ix) =
                 w.items.get(&thread).and_then(|items| items.iter().position(|i| i.id == item))

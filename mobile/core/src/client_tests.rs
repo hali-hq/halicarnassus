@@ -227,6 +227,12 @@ fn pairs_then_answers_requests() {
     let error = futures_executor::block_on(set_mode).unwrap_err();
     assert_eq!(error.to_string(), "This thread runs on Claude Code.");
 
+    let unqueue = start(client.unqueue("t".into(), 7));
+    let request = mac.last(&fake.take());
+    assert_eq!(request.request, Request::Unqueue { thread: "t".into(), message: 7 });
+    mac.reply(&client, request.id, Response::Done);
+    futures_executor::block_on(unqueue).unwrap();
+
     // Lost mid-request: the caller hears so instead of waiting forever.
     let stop = start(client.stop("t".into()));
     client.on_closed(1, None);

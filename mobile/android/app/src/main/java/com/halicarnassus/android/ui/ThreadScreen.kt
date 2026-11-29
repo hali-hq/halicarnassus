@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -83,6 +84,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import kotlin.math.abs
 import androidx.compose.ui.semantics.Role
@@ -106,6 +108,8 @@ import com.halicarnassus.core.ConnectionState
 import com.halicarnassus.core.ItemBody
 import com.halicarnassus.core.ItemView
 import com.halicarnassus.core.ModelInfo
+import com.halicarnassus.core.OutgoingMessage
+import com.halicarnassus.core.OutgoingState
 import com.halicarnassus.core.ThreadInfo
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -174,6 +178,8 @@ class ThreadViewModel(private val machine: Machine, val thread: String) : ViewMo
             stoppedAt = at
         }
     }
+
+    fun unqueue(id: Long) = call { machine.unqueue(thread, id) }
 
     /**
      * A turn that ended "error during execution" right after the user's own
@@ -477,6 +483,10 @@ fun ThreadScreen(
                     pending = pending.filter { it.thread == threadId },
                     offline = connection !is ConnectionState.Connected,
                     onCancel = machine::cancel,
+                    onUnqueue = { id ->
+                        HalHaptics.click(view)
+                        vm.unqueue(id)
+                    },
                     warning = vm.warning,
                     thread = thread,
                     onModel = {
@@ -635,6 +645,7 @@ private fun Composer(
     pending: List<PendingSend>,
     offline: Boolean,
     onCancel: (PendingSend) -> Unit,
+    onUnqueue: (Long) -> Unit,
     warning: String?,
     thread: ThreadInfo?,
     onModel: () -> Unit,
@@ -657,6 +668,14 @@ private fun Composer(
                 it,
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.danger,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+        }
+        // Messages waiting in the Mac's outbox (steered mid-turn or queued for after).
+        thread?.outbox.orEmpty().forEach { item ->
+            OutboxRow(
+                item = item,
+                onCancel = if (item.state == OutgoingState.QUEUED) ({ onUnqueue(item.id) }) else null,
                 modifier = Modifier.padding(horizontal = 4.dp),
             )
         }
@@ -793,4 +812,31 @@ private fun Composer(
             }
         }
     }
+}
+
+@Composable
+private fun OutboxRow(
+    item: OutgoingMessage,
+    onCancel: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val firstLine = item.text.lineSequence().firstOrNull { it.isNotBlank() }?.trim()
+        ?: item.text.lineSequence().firstOrNull().orEmpty().trim()
+    val base = firstLine.ifEmpty { "\uD83D\uDCF7" }
+    val withSender = item.sender?.takeIf { it.isNotBlank() }
+        ?.let { stringResource(R.string.outbox_from, it, base) }
+        ?: base
+    val preview = if (item.attachments > 0) {
+        pluralStringResource(R.plurals.outbox_images, item.attachments, withSender, item.attachments)
+    } else {
+        withSender
+    }
+    val queued = item.state == OutgoingState.QUEUED
+    PendingRow(
+        text = preview,
+        onCancel = onCancel,
+        modifier = modifier,
+        subtitle = stringResource(if (queued) R.string.outbox_queued else R.string.outbox_steering),
+        icon = if (queued) Icons.Outlined.Schedule else Icons.Rounded.ArrowUpward,
+    )
 }

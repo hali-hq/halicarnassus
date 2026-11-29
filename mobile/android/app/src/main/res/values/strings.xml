@@ -188,6 +188,13 @@
     <string name="context_free">Free space</string>
     <string name="context_sheet_compact_off">%1$s used · auto-compact off</string>
     <string name="pending_waiting">Waiting to send · kept while the app is open</string>
+    <string name="outbox_queued">Queued for after this turn</string>
+    <string name="outbox_steering">The agent reads this at its next step</string>
+    <string name="outbox_from">From %1$s: %2$s</string>
+    <plurals name="outbox_images">
+        <item quantity="one">%1$s (+%2$d image)</item>
+        <item quantity="other">%1$s (+%2$d images)</item>
+    </plurals>
     <string name="pending_heading">Waiting to send</string>
     <string name="pending_new_thread">New thread: %1$s</string>
     <string name="pending_in_thread">%1$s: %2$s</string>

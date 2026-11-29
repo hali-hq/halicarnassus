@@ -2369,6 +2369,13 @@ async fn answer(
             find(&thread, cx)?.update(cx, |t, cx| t.interrupt(cx));
             Ok(Response::Done)
         }),
+        Request::Unqueue { thread, message } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            find(&thread, cx)?.update(cx, |t, cx| {
+                let _ = t.unqueue(message, cx);
+            });
+            Ok(Response::Done)
+        }),
         Request::SetModel { thread, model, effort } => cx.update(|cx| {
             allowed(conn, &device, cx)?;
             let entity = find(&thread, cx)?;
@@ -3077,6 +3084,7 @@ mod tests {
             },
             Request::NewThread(proto::NewThread::default()),
             Request::Stop { thread: thread() },
+            Request::Unqueue { thread: thread(), message: 1 },
             Request::AnswerPermission { thread: thread(), item: 1, allow: true, remember: false },
             Request::AnswerQuestion { thread: thread(), item: 1, answers: vec![] },
             Request::OpenThread { thread: thread(), last: 10 },

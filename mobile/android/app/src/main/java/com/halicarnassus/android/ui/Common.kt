@@ -59,6 +59,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -526,15 +527,21 @@ fun EmptyState(title: String, modifier: Modifier = Modifier, body: String? = nul
 }
 
 /**
- * A message or new thread waiting to go to the Mac, with a way to take it
- * back. Held in memory only, so it says it's kept while the app is open.
+ * A message or new thread waiting to go to the Mac (or waiting in the Mac's
+ * outbox), with an optional way to cancel it.
  */
 @Composable
-fun PendingRow(text: String, onCancel: () -> Unit, modifier: Modifier = Modifier) {
+fun PendingRow(
+    text: String,
+    onCancel: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+    subtitle: String = stringResource(R.string.pending_waiting),
+    icon: ImageVector = Icons.Outlined.Schedule,
+) {
     val colors = HalTheme.colors
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Icon(
-            Icons.Outlined.Schedule,
+            icon,
             null,
             Modifier.size(16.dp),
             tint = colors.textFaint,
@@ -548,13 +555,15 @@ fun PendingRow(text: String, onCancel: () -> Unit, modifier: Modifier = Modifier
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                stringResource(R.string.pending_waiting),
+                subtitle,
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.textMuted,
             )
         }
-        TextButton(onClick = onCancel) {
-            Text(stringResource(R.string.action_cancel), color = colors.accent)
+        if (onCancel != null) {
+            TextButton(onClick = onCancel) {
+                Text(stringResource(R.string.action_cancel), color = colors.accent)
+            }
         }
     }
 }

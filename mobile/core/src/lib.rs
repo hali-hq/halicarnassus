@@ -369,6 +369,12 @@ impl HalClient {
         self.done(Request::Stop { thread }).await
     }
 
+    /// Cancel a queued message in a thread's outbox ([`OutgoingMessage::id`]).
+    pub async fn unqueue(&self, thread: String, id: i64) -> Result<(), ClientError> {
+        let message = u64::try_from(id).map_err(|_| ClientError::Unexpected)?;
+        self.done(Request::Unqueue { thread, message }).await
+    }
+
     /// Switch a thread to another model (a [`ModelInfo::value`] from
     /// [`HalClient::models`] for its folder), and to `effort` with it (one
     /// of that model's levels; `None`: the Mac keeps or picks one). A

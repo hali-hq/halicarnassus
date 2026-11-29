@@ -99,6 +99,7 @@ fn summary(id: &str, status: ThreadStatus) -> ThreadSummary {
         effort_levels: Vec::new(),
         mode: None,
         context: None,
+        outbox: Vec::new(),
     }
 }
 

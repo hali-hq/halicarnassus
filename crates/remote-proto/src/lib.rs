@@ -263,6 +263,10 @@ pub enum Request {
     },
     /// Stop the turn in progress.
     Stop { thread: String },
+    /// Cancel a queued message in a thread's outbox ([`Outgoing::id`], when
+    /// [`OutgoingState::Queued`]). Steered messages are already with the agent
+    /// and can't be cancelled. Answered with [`Response::Done`].
+    Unqueue { thread: String, message: u64 },
     /// Answer the permission prompt on a tool item ([`Tool::permission`]).
     /// `remember`: allow it from now on (the agent's suggested rule).
     AnswerPermission { thread: String, item: u64, allow: bool, remember: bool },
@@ -671,6 +675,41 @@ pub struct ThreadSummary {
     /// How full its context window is, once the agent has said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUsage>,
+    /// Messages waiting in the thread's outbox (queued for after the turn, or
+    /// steering not yet read by the agent). Empty from an older Mac.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outbox: Vec<Outgoing>,
+}
+
+/// A message waiting in a thread's outbox (not yet in the transcript).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outgoing {
+    pub id: u64,
+    pub text: String,
+    pub state: OutgoingState,
+    /// How many images are attached to this message.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub attachments: u32,
+    /// Who sent it, when not typed at the Mac (as [`ItemKind::User::sender`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutgoingState {
+    /// Written to the agent mid-turn; it reads it at its next step.
+    Steering,
+    /// Held by the Mac until the running turn ends (can be cancelled with
+    /// [`Request::Unqueue`]).
+    Queued,
+    /// One this peer doesn't know yet (from a newer host).
+    #[serde(other)]
+    Unknown,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 /// How full a thread's context window is, and with what (the desktop's
