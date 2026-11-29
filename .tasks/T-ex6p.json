@@ -4,15 +4,15 @@
   ],
   "comments": [],
   "created": 1795897361,
-  "description": "Let the phone browse plugin panels, built-in, user and project ones alike (they all run on the Mac).\n\n- The Mac sends a catalog: each plugin's panels, viewers, fences and commands, and the project a project plugin belongs to (today `Event::Plugins` carries names only). Project plugins show in their project's screen, user and built-in ones everywhere.\n- A panel opts in to the phone in its manifest (e.g. `form-factors`), since panels draw a phone layout on purpose. Others are listed as \"Open on Mac\" or hidden: decide when starting.\n- Theme: the Mac sends its resolved theme tokens, so the phone follows the user's theme plugin.\n- Proof: the Tasks project plugin (`.halicarnassus/plugins/tasks`) gets a phone layout and is usable read-only on both phones.",
+  "description": "Let the phone browse plugin panels, built-in, user and project ones alike (they all run on the Mac). Builds on T-7ig1 (docs/design/phone-plugin-views.md) and T-f3mp's Android interpreter (docs/design/phone-plugin-views-ui.md).\n\n## Decided with the user (2026-11-28)\n\n- **Where:** a new pane on the right of a conversation. Drag the conversation left (as in Discord; today dragging right reveals the drawer) to show the current project's panels as tabs, the selected panel drawn in the pane.\n- **Which panels:** only panels that opt in to the phone. Others are hidden, not listed as \"Open on Mac\" and not squeezed.\n- **Colors:** the phone's own theme (the token table T-f3mp added), not the Mac's theme. Mac-only custom tokens fall back as they do today.\n- **Proof:** the Tasks project plugin (`.halicarnassus/plugins/tasks`) gets a phone layout and is usable read-only on Android. Editing (inputs, menus) is T-egkd. iOS waits for T-rbdz.\n\n## What it needs\n\n- **Opt-in:** `surface-info` gets `form-factors: list<form-factor>` (empty: desktop only), with an SDK builder method.\n- **Catalog:** `Catalog.panels`: each opted-in panel's reference, title, plugin, and the project it belongs to (a project plugin's repo; none for built-in and user plugins, which apply everywhere).\n- **Project context:** a panel the phone mounts must know which project it's for. Today Tasks takes its project from the Mac's workspace, which is wrong for a phone. MountView carries the project (one the phone was sent), and the view learns it through a documented, generic field (e.g. `view-info.project`), not a Tasks-specific prop. Desktop views keep their current behaviour.\n- **MountView** accepts catalog panels as well as fence panels, still nothing else.\n- **Core:** panels in `Changes.catalog`, a helper for one project's panels, mount with a project.\n- **Fake host:** opted-in panels for its projects, including a Tasks-like one, for the Android work.",
   "id": "T-ex6p",
   "labels": [
     "mobile",
     "plugins"
   ],
   "priority": 3,
-  "size": "m",
+  "size": "l",
   "status": "todo",
   "title": "Phone: plugin panel catalog and per-panel phone opt-in (Tasks first)",
-  "updated": 1795897361
+  "updated": 1795916001
 }
