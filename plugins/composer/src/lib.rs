@@ -807,6 +807,7 @@ fn entry_thread(v: ViewEntry) -> Option<String> {
         width: 0.,
         height: 0.,
         form_factor: FormFactor::Desktop,
+        project: None,
     };
     view_thread(&info)
 }

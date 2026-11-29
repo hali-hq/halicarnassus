@@ -2,7 +2,20 @@
   "blocked-by": [
     "T-7ig1"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795917431,
+      "by": "Paulius Imbrasas",
+      "text": "Plumbing done on branch phone-panels-plumbing (not merged): 82d0f66b protocol/core/fake host, d14e56ac Mac side (WIT surface-info.form-factors + view-info.project, SDK on_phone, catalog panels, MountView project checks, Tasks takes view.project as its repo), db554bec history, d41a5e02 review fixes. Design: docs/design/phone-plugin-views.md, 'Panels (T-ex6p)'. Verified end to end on a test instance with a real hal-mobile-core client. Left for this issue: Tasks' phone layout and its on_phone opt-in, and the Android pane (Neon).",
+      "thread": "Phone panels: plumbing (T-ex6p)"
+    },
+    {
+      "at": 1795918836,
+      "by": "Paulius Imbrasas",
+      "text": "Plumbing merged to main (2026-11-28): surface-info.form-factors + SDK on_phone, view-info.project (Tasks uses it as its repo), Catalog.panels, MountView for catalog panels in their project, panels_for in the core, fake-host panels, and restart handling (ViewGone not_offered; the core remounts once a catalog offers the view again). Left: the Android pane (built, on phone-panels-ui) and Tasks' phone layout and opt-in.",
+      "thread": "Plugin Support in Mobile App"
+    }
+  ],
   "created": 1795897361,
   "description": "Let the phone browse plugin panels, built-in, user and project ones alike (they all run on the Mac). Builds on T-7ig1 (docs/design/phone-plugin-views.md) and T-f3mp's Android interpreter (docs/design/phone-plugin-views-ui.md).\n\n## Decided with the user (2026-11-28)\n\n- **Where:** a new pane on the right of a conversation. Drag the conversation left (as in Discord; today dragging right reveals the drawer) to show the current project's panels as tabs, the selected panel drawn in the pane.\n- **Which panels:** only panels that opt in to the phone. Others are hidden, not listed as \"Open on Mac\" and not squeezed.\n- **Colors:** the phone's own theme (the token table T-f3mp added), not the Mac's theme. Mac-only custom tokens fall back as they do today.\n- **Proof:** the Tasks project plugin (`.halicarnassus/plugins/tasks`) gets a phone layout and is usable read-only on Android. Editing (inputs, menus) is T-egkd. iOS waits for T-rbdz.\n\n## What it needs\n\n- **Opt-in:** `surface-info` gets `form-factors: list<form-factor>` (empty: desktop only), with an SDK builder method.\n- **Catalog:** `Catalog.panels`: each opted-in panel's reference, title, plugin, and the project it belongs to (a project plugin's repo; none for built-in and user plugins, which apply everywhere).\n- **Project context:** a panel the phone mounts must know which project it's for. Today Tasks takes its project from the Mac's workspace, which is wrong for a phone. MountView carries the project (one the phone was sent), and the view learns it through a documented, generic field (e.g. `view-info.project`), not a Tasks-specific prop. Desktop views keep their current behaviour.\n- **MountView** accepts catalog panels as well as fence panels, still nothing else.\n- **Core:** panels in `Changes.catalog`, a helper for one project's panels, mount with a project.\n- **Fake host:** opted-in panels for its projects, including a Tasks-like one, for the Android work.",
   "id": "T-ex6p",
@@ -14,5 +27,5 @@
   "size": "l",
   "status": "todo",
   "title": "Phone: plugin panel catalog and per-panel phone opt-in (Tasks first)",
-  "updated": 1795916001
+  "updated": 1795918836
 }

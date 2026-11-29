@@ -2,7 +2,7 @@
 //! without a real host: made-up projects and threads, replies that stream in
 //! word by word, permission prompts and questions to answer, images both ways.
 //!
-//! `cargo run -p fake-host -- [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--chunk-ms 60]`
+//! `cargo run -p fake-host -- [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--chunk-ms 60] [--late-catalog <secs>]`
 //! prints the pairing text to paste into the app (and an `adb shell input text`
 //! command that types it), and pairs without asking ("Allow" after 2 s).
 //! State lives in memory (`--devices <file>` keeps paired devices): restart
@@ -11,7 +11,13 @@
 //! Plugin views (`views.rs`): the Welcome's catalog says `mermaid` and
 //! `vega-lite` blocks draw as `panel:hal.diagrams/fence` ("Sketch the signup
 //! flow" has them), and `panel:fake/kitchen-sink` shows every node kind and
-//! style the protocol has, for the apps' interpreters.
+//! style the protocol has, for the apps' interpreters. Panels (`panels.rs`):
+//! every project offers `panel:fake/tasks` (issues by status, tap one to open
+//! it) and `panel:fake/notes`; only `website` has `panel:fake.site/checks`.
+//! `--late-catalog <secs>` plays a Mac just restarted in place: each
+//! connection's Welcome has an empty catalog and mounts are refused as not
+//! offered (`ViewGone` with `not_offered`), until the full catalog follows
+//! that many seconds later and the app mounts its views again.
 //!
 //! `--misbehave <how>` makes every connection break the rules, as something
 //! on the local network pretending to be the Mac might, to check the app
@@ -41,6 +47,7 @@ use hal_remote_proto::{
 };
 use tungstenite::{Message, WebSocket};
 
+mod panels;
 mod views;
 
 const ICON: &[u8] = include_bytes!("../../../../assets/icon.png");
@@ -102,9 +109,13 @@ fn main() {
                 let ms = args.next().and_then(|m| m.parse().ok()).expect("--chunk-ms <ms>");
                 CHUNK_MS.store(ms, Ordering::Relaxed);
             }
+            "--late-catalog" => {
+                let secs = args.next().and_then(|m| m.parse().ok()).expect("--late-catalog <secs>");
+                LATE_CATALOG.store(secs, Ordering::Relaxed);
+            }
             _ => {
                 eprintln!(
-                    "usage: fake-host [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--chunk-ms 60] [--misbehave huge|deflate|redirect|refusal|pings]"
+                    "usage: fake-host [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--chunk-ms 60] [--late-catalog <secs>] [--misbehave huge|deflate|redirect|refusal|pings]"
                 );
                 std::process::exit(2);
             }
@@ -988,6 +999,20 @@ fn hello(
     };
     let mut w = lock(world);
     w.conns.insert(conn, Conn { tx: tx.clone(), mode, open: HashSet::new() });
+    let late = LATE_CATALOG.load(Ordering::Relaxed);
+    if late > 0 && mode == Mode::Full {
+        // As after a restart in place: the plugins load after the phone is back.
+        w.views.withhold(true);
+        let world = world.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(late));
+            let mut w = lock(&world);
+            w.views.withhold(false);
+            eprintln!("the catalog is here ({late} s late)");
+            let text = frame_text(&ServerMessage::Event(Event::Catalog(w.views.catalog())));
+            w.send_to(|c| c.mode == Mode::Full, &text);
+        });
+    }
     if mode == Mode::Full {
         let projects = Event::Projects { projects: w.projects.clone() };
         let _ = tx.send(frame_text(&ServerMessage::Event(projects)));
@@ -1010,7 +1035,7 @@ fn hello(
         tailnet: w.paths.tailnet.clone(),
         lan_port: w.paths.lan_port,
         plugins: plugin_names(),
-        catalog: Some(views::catalog()),
+        catalog: Some(w.views.catalog()),
     };
     (ReplyResult::Ok(Response::Welcome(welcome)), false)
 }
@@ -1262,8 +1287,14 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             w.tell_thread(&thread);
             ok(Response::Done)
         }
-        Request::MountView { view, show, props, width, height: _, form_factor } => {
-            match w.views.mount(conn, view, show, props, width, form_factor) {
+        Request::MountView { view, show, props, width, height: _, form_factor, project } => {
+            if let Some(p) = &project
+                && !w.projects.iter().any(|known| known.path == *p)
+            {
+                return err(&format!("No project “{p}”"));
+            }
+            eprintln!("conn {conn}: view {view} is for a {form_factor:?}");
+            match w.views.mount(conn, view, show, props, width, project) {
                 Ok(frames) => {
                     w.send_to_conn(conn, frames);
                     ok(Response::Done)
@@ -1392,6 +1423,9 @@ fn context(total: u64) -> ContextUsage {
 /// The pause between streamed chunks (`--chunk-ms`): longer makes a turn
 /// easier to catch running.
 static CHUNK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(60);
+
+/// `--late-catalog`: seconds after each hello before the catalog arrives.
+static LATE_CATALOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn stream_reply(world: Shared, thread: String, prompt: String) {
     let stop = Arc::new(AtomicBool::new(false));

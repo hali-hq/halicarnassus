@@ -22,12 +22,51 @@ pub struct FenceClaim {
     pub show: String,
 }
 
+/// A plugin panel the app may show ([`crate::HalClient::panels_for`]).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PanelInfo {
+    /// The reference to mount: `panel:<plugin>/<panel>`.
+    pub show: String,
+    pub title: String,
+    /// The plugin's id.
+    pub plugin: String,
+    /// The project it belongs to; none: every project's. Mount it with the
+    /// project it's shown for either way.
+    pub project: Option<String>,
+}
+
+impl From<&proto::PanelOffer> for PanelInfo {
+    fn from(p: &proto::PanelOffer) -> Self {
+        PanelInfo {
+            show: p.reference(),
+            title: p.title.clone(),
+            plugin: p.plugin.clone(),
+            project: p.project.clone(),
+        }
+    }
+}
+
+/// What the Mac's plugins offer the phone ([`crate::Changes::catalog`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct PhoneCatalog {
+    /// Code block languages a plugin draws.
+    pub fences: Vec<FenceClaim>,
+    /// Panels with a phone layout, every project's: pick a project's with
+    /// [`crate::HalClient::panels_for`].
+    pub panels: Vec<PanelInfo>,
+}
+
 #[derive(Debug)]
 struct View {
     show: String,
     props: String,
     width: f32,
     height: f32,
+    /// The project it's shown for: sent again with each remount.
+    project: Option<String>,
+    /// The Mac didn't offer it (refused as not offered, or its catalog
+    /// dropped it): mounted again when a catalog offers it.
+    waiting: bool,
     /// The last tree the Mac sent; kept across a reconnect until the next.
     tree: Option<Tree>,
 }
@@ -55,11 +94,12 @@ pub(crate) struct Mounted {
     scenes: HashMap<(String, String), HeldScene>,
     /// Scene keys handed to the app since the theme last changed.
     emitted: HashSet<String>,
-    catalog: Arc<[proto::FenceClaim]>,
+    catalog: Arc<proto::Catalog>,
     catalog_dirty: bool,
     /// Views whose trees the app hasn't taken.
     dirty: BTreeSet<u64>,
-    gone: Vec<(u64, String)>,
+    /// Views gone, why, and whether they wait for the catalog.
+    gone: Vec<(u64, String, bool)>,
     copy_text: Option<String>,
     theme: Arc<Theme>,
     /// Icons the Mac sent, for the Mac version they came from.
@@ -78,11 +118,12 @@ impl Mounted {
         props: String,
         width: f32,
         height: f32,
+        project: Option<String>,
     ) -> (u64, Request) {
         self.next += 1;
         let view = self.next;
         let (width, height) = (finite(width), finite(height));
-        let v = View { show, props, width, height, tree: None };
+        let v = View { show, props, width, height, project, waiting: false, tree: None };
         let request = mount_request(view, &v);
         self.views.insert(view, v);
         (view, request)
@@ -96,21 +137,24 @@ impl Mounted {
             return None;
         }
         (v.width, v.height) = (width, height);
-        Some(Request::ResizeView { view, width, height })
+        // A waiting view mounts at its latest size.
+        (!v.waiting).then_some(Request::ResizeView { view, width, height })
     }
 
     pub(crate) fn unmount(&mut self, view: u64) -> Option<Request> {
         let gone = self.views.remove(&view)?;
         self.dirty.remove(&view);
-        self.forget_scenes_of(gone);
-        Some(Request::UnmountView { view })
+        if let Some(tree) = gone.tree {
+            self.forget_scenes_of(tree);
+        }
+        // A waiting view isn't mounted on the Mac.
+        (!gone.waiting).then_some(Request::UnmountView { view })
     }
 
     /// A view went: the scenes only it named are as good as dropped (the app
     /// drops scenes no tree names), so they're handed over again if a view
     /// names them later, as the Mac sends them again to each view mounted.
-    fn forget_scenes_of(&mut self, gone: View) {
-        let Some(tree) = gone.tree else { return };
+    fn forget_scenes_of(&mut self, tree: Tree) {
         for name in ui_tree::scene_names(&tree.nodes) {
             let named_elsewhere = self.views.values().filter_map(|v| v.tree.as_ref()).any(|t| {
                 t.plugin == tree.plugin && ui_tree::scene_names(&t.nodes).any(|n| n == name)
@@ -153,8 +197,14 @@ impl Mounted {
         }
     }
 
-    pub(crate) fn catalog(&self) -> Arc<[proto::FenceClaim]> {
+    pub(crate) fn catalog(&self) -> Arc<proto::Catalog> {
         self.catalog.clone()
+    }
+
+    /// The panels shown in `project`: those for every project and its own,
+    /// in the catalog's order.
+    pub(crate) fn panels_for(&self, project: &str) -> Vec<PanelInfo> {
+        self.catalog.panels.iter().filter(|p| p.serves(project)).map(PanelInfo::from).collect()
     }
 
     // -----------------------------------------------------------------------
@@ -171,16 +221,34 @@ impl Mounted {
             self.icons_version = host_version.to_owned();
         }
         let changed = self.set_catalog(catalog.unwrap_or_default());
-        let mounts = self.views.iter().map(|(id, v)| mount_request(*id, v)).collect();
+        // Waiting ones only if this Mac offers them now.
+        let mounts = (self.views.iter_mut())
+            .filter(|(_, v)| !v.waiting || offered(&self.catalog, v))
+            .map(|(id, v)| {
+                v.waiting = false;
+                mount_request(*id, v)
+            })
+            .collect();
         (mounts, changed)
+    }
+
+    /// The catalog changed: the waiting views it offers now, to mount again.
+    pub(crate) fn remount_offered(&mut self) -> Vec<(u64, Request)> {
+        (self.views.iter_mut())
+            .filter(|(_, v)| v.waiting && offered(&self.catalog, v))
+            .map(|(id, v)| {
+                v.waiting = false;
+                (*id, mount_request(*id, v))
+            })
+            .collect()
     }
 
     /// Whether it changed.
     pub(crate) fn set_catalog(&mut self, catalog: proto::Catalog) -> bool {
-        if *self.catalog == *catalog.fences {
+        if *self.catalog == catalog {
             return false;
         }
-        self.catalog = catalog.fences.into();
+        self.catalog = Arc::new(catalog);
         self.catalog_dirty = true;
         true
     }
@@ -194,6 +262,8 @@ impl Mounted {
         nodes: Vec<proto::ViewNode>,
     ) -> bool {
         let Some(v) = self.views.get_mut(&view) else { return false };
+        // A tree means it's mounted, whatever was said before.
+        v.waiting = false;
         for name in ui_tree::scene_names(&nodes) {
             if let Some(held) = self.scenes.get_mut(&(plugin.clone(), name.to_owned())) {
                 held.used = true;
@@ -229,11 +299,23 @@ impl Mounted {
         true
     }
 
-    pub(crate) fn view_gone(&mut self, view: u64, reason: String) -> bool {
-        let Some(gone) = self.views.remove(&view) else { return false };
-        self.forget_scenes_of(gone);
+    /// `not_offered`: the Mac doesn't offer it now, so it waits for a
+    /// catalog that does ([`Mounted::remount_offered`]); else it's
+    /// forgotten.
+    pub(crate) fn view_gone(&mut self, view: u64, reason: String, not_offered: bool) -> bool {
+        let tree = if not_offered {
+            let Some(v) = self.views.get_mut(&view) else { return false };
+            v.waiting = true;
+            v.tree.take()
+        } else {
+            let Some(gone) = self.views.remove(&view) else { return false };
+            gone.tree
+        };
+        if let Some(tree) = tree {
+            self.forget_scenes_of(tree);
+        }
         self.dirty.remove(&view);
-        self.gone.push((view, reason));
+        self.gone.push((view, reason, not_offered));
         true
     }
 
@@ -245,7 +327,7 @@ impl Mounted {
     pub(crate) fn forget(&mut self) {
         let views: Vec<u64> = self.views.keys().copied().collect();
         for view in views {
-            self.view_gone(view, FORGOTTEN.to_owned());
+            self.view_gone(view, FORGOTTEN.to_owned(), false);
         }
         self.scenes.clear();
         self.emitted.clear();
@@ -305,14 +387,19 @@ impl Mounted {
             scenes,
             theme: self.theme.clone(),
             copy_text: self.copy_text.take(),
-            catalog: std::mem::take(&mut self.catalog_dirty).then(|| {
-                self.catalog
-                    .iter()
+            catalog: std::mem::take(&mut self.catalog_dirty).then(|| PhoneCatalog {
+                fences: (self.catalog.fences.iter())
                     .map(|c| FenceClaim { language: c.language.clone(), show: c.reference() })
-                    .collect()
+                    .collect(),
+                panels: self.catalog.panels.iter().map(PanelInfo::from).collect(),
             }),
         }
     }
+}
+
+/// Whether the catalog offers what `v` shows, by the Mac's own rule.
+fn offered(catalog: &proto::Catalog, v: &View) -> bool {
+    catalog.offers(&v.show, v.project.as_deref())
 }
 
 /// A size from the app's layout, as the Mac can read it: JSON has no NaN.
@@ -328,6 +415,7 @@ fn mount_request(view: u64, v: &View) -> Request {
         width: v.width,
         height: v.height,
         form_factor: proto::FormFactor::Phone,
+        project: v.project.clone(),
     }
 }
 
@@ -351,19 +439,20 @@ struct RawTree {
 /// What changed about views, not yet in the apps' model.
 pub(crate) struct RawViews {
     trees: Vec<RawTree>,
-    gone: Vec<(u64, String)>,
+    gone: Vec<(u64, String, bool)>,
     scenes: Vec<(String, Arc<proto::VectorScene>)>,
     theme: Arc<Theme>,
     pub(crate) copy_text: Option<String>,
-    pub(crate) catalog: Option<Vec<FenceClaim>>,
+    pub(crate) catalog: Option<PhoneCatalog>,
 }
 
 impl RawViews {
     /// Fold the trees and resolve the scenes: done unlocked.
     pub(crate) fn finish(self) -> (Vec<ViewUpdate>, Vec<UiScene>) {
         let theme = &*self.theme;
-        let mut views: Vec<ViewUpdate> =
-            self.gone.into_iter().map(|(view, reason)| ViewUpdate::Gone { view, reason }).collect();
+        let mut views: Vec<ViewUpdate> = (self.gone.into_iter())
+            .map(|(view, reason, waiting)| ViewUpdate::Gone { view, reason, waiting })
+            .collect();
         for t in self.trees {
             let version = |name: &str| t.versions.get(name).copied();
             let cx = TreeContext { plugin: &t.plugin, scene_version: &version, theme };

@@ -555,6 +555,7 @@ fn view_requests_round_trip() {
             width: 360.0,
             height: 0.0,
             form_factor: FormFactor::Phone,
+            project: None,
         },
     };
     assert_eq!(
@@ -562,6 +563,19 @@ fn view_requests_round_trip() {
         json!({"id": 1, "request": "mount_view", "view": 3, "show": "panel:hal.diagrams/fence",
                "props": "{}", "width": 360.0, "height": 0.0, "form_factor": "phone"})
     );
+    let panel = ClientMessage {
+        id: 2,
+        request: Request::MountView {
+            view: 4,
+            show: "panel:halicarnassus.tasks/tasks".into(),
+            props: String::new(),
+            width: 360.0,
+            height: 0.0,
+            form_factor: FormFactor::Phone,
+            project: Some("/Users/me/site".into()),
+        },
+    };
+    assert_eq!(round_trip(&panel)["project"], json!("/Users/me/site"));
     let action = ClientMessage {
         id: 2,
         request: Request::ViewAction { view: 3, rev: 4, action: "copy".into() },
@@ -645,7 +659,22 @@ fn view_events_round_trip() {
         version: 3,
         scene: scene.clone(),
     }));
-    round_trip(&ServerMessage::Event(Event::ViewGone { view: 1, reason: "gone".into() }));
+    assert_eq!(
+        round_trip(&ServerMessage::Event(Event::ViewGone {
+            view: 1,
+            reason: "gone".into(),
+            not_offered: false
+        })),
+        json!({"message": "event", "event": "view_gone", "view": 1, "reason": "gone"})
+    );
+    assert_eq!(
+        round_trip(&ServerMessage::Event(Event::ViewGone {
+            view: 1,
+            reason: "later".into(),
+            not_offered: true
+        }))["not_offered"],
+        json!(true)
+    );
     round_trip(&ServerMessage::Event(Event::CopyText { text: "x".into() }));
     let catalog = Catalog {
         fences: vec![FenceClaim {
@@ -653,12 +682,55 @@ fn view_events_round_trip() {
             plugin: "hal.diagrams".into(),
             panel: "fence".into(),
         }],
+        panels: Vec::new(),
     };
     assert_eq!(catalog.fences[0].reference(), "panel:hal.diagrams/fence");
     assert_eq!(
         round_trip(&ServerMessage::Event(Event::Catalog(catalog))),
         json!({"message": "event", "event": "catalog",
                "fences": [{"language": "mermaid", "plugin": "hal.diagrams", "panel": "fence"}]})
+    );
+    let panels = Catalog {
+        fences: Vec::new(),
+        panels: vec![
+            PanelOffer {
+                plugin: "halicarnassus.tasks".into(),
+                panel: "tasks".into(),
+                title: "Tasks".into(),
+                project: None,
+            },
+            PanelOffer {
+                plugin: "site.checks".into(),
+                panel: "checks".into(),
+                title: "Checks".into(),
+                project: Some("/site".into()),
+            },
+        ],
+    };
+    assert_eq!(panels.panels[0].reference(), "panel:halicarnassus.tasks/tasks");
+    assert!(panels.panels[0].serves("/anything"));
+    assert!(panels.panels[1].serves("/site") && !panels.panels[1].serves("/other"));
+    assert!(panels.panels[1].serves("/site/docs"), "a project inside it");
+    let mut both = panels.clone();
+    both.fences = vec![FenceClaim {
+        language: "mermaid".into(),
+        plugin: "hal.diagrams".into(),
+        panel: "fence".into(),
+    }];
+    assert!(both.offers("panel:halicarnassus.tasks/tasks", None));
+    assert!(both.offers("panel:halicarnassus.tasks/tasks", Some("/x")));
+    assert!(both.offers("panel:site.checks/checks", Some("/site/docs")));
+    assert!(!both.offers("panel:site.checks/checks", Some("/other")));
+    assert!(!both.offers("panel:site.checks/checks", None));
+    assert!(both.offers("panel:hal.diagrams/fence", None));
+    assert!(!both.offers("panel:hal.diagrams/fence", Some("/site")), "a code block takes none");
+    assert!(!both.offers("mermaid:x", None), "only the claim's own reference");
+    assert!(!panels.panels[1].serves("/site2"), "by whole folder names");
+    assert_eq!(
+        round_trip(&ServerMessage::Event(Event::Catalog(panels))),
+        json!({"message": "event", "event": "catalog", "panels": [
+            {"plugin": "halicarnassus.tasks", "panel": "tasks", "title": "Tasks"},
+            {"plugin": "site.checks", "panel": "checks", "title": "Checks", "project": "/site"}]})
     );
     round_trip(&ServerMessage::Reply {
         id: 1,

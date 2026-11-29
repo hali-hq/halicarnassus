@@ -30,7 +30,7 @@ mod views;
 mod wire;
 
 pub use markdown::{FenceMount, MdAlign, MdBlock, MdCell, MdListItem, MdRow, MdSpan};
-pub use mounted::FenceClaim;
+pub use mounted::{FenceClaim, PanelInfo, PhoneCatalog};
 pub use session::{Changes, Credentials, MacPaths};
 pub use ui_tree::*;
 pub use views::*;
@@ -430,9 +430,26 @@ impl HalClient {
     /// `height` tall (0: as tall as it draws itself). Returns its handle: its
     /// trees come in [`Changes::views`], until [`HalClient::unmount_view`]
     /// or a [`ViewUpdate::Gone`]. Made while disconnected, it mounts once
-    /// connected; it's mounted again after every reconnect.
-    pub fn mount_view(&self, show: String, props: String, width: f32, height: f32) -> u64 {
-        self.run(|s| s.mount_view(show, props, width, height))
+    /// connected; it's mounted again after every reconnect, with the same
+    /// `project`: the project's path a panel is shown for (pass the one it
+    /// was listed in by [`HalClient::panels_for`]); none for a code block.
+    #[uniffi::method(default(project = None))]
+    pub fn mount_view(
+        &self,
+        show: String,
+        props: String,
+        width: f32,
+        height: f32,
+        project: Option<String>,
+    ) -> u64 {
+        self.run(|s| s.mount_view(show, props, width, height, project))
+    }
+
+    /// The plugin panels to offer in `project` (a [`ProjectInfo`]'s path):
+    /// those for every project, then its own, in the Mac's order. Empty
+    /// until the catalog arrives; [`Changes::catalog`] says when it changes.
+    pub fn panels_for(&self, project: String) -> Vec<PanelInfo> {
+        self.lock().session.panels_for(&project)
     }
 
     /// A mounted view's box changed.

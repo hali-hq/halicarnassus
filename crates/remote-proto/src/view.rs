@@ -36,6 +36,55 @@ pub struct Catalog {
     /// resolves them (a user's plugin wins over a built-in).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fences: Vec<FenceClaim>,
+    /// Panels a running plugin draws a phone layout for, by title. Empty
+    /// from an older Mac.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panels: Vec<PanelOffer>,
+}
+
+impl Catalog {
+    /// Whether it offers the phone `show` (the reference it mounts) for
+    /// `project`: one of its panels, in a project the panel
+    /// [serves](PanelOffer::serves), or a code block's panel, which takes no
+    /// project and is named as its claim does ([`FenceClaim::reference`]).
+    /// The Mac checks mounts with this, and the phone which views to mount
+    /// again.
+    pub fn offers(&self, show: &str, project: Option<&str>) -> bool {
+        match self.panels.iter().find(|p| p.reference() == show) {
+            Some(panel) => panel.project.is_none() || project.is_some_and(|q| panel.serves(q)),
+            None => project.is_none() && self.fences.iter().any(|f| f.reference() == show),
+        }
+    }
+}
+
+/// A plugin panel the phone may mount ([`crate::Request::MountView`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelOffer {
+    /// The plugin's id (`halicarnassus.tasks`).
+    pub plugin: String,
+    /// The panel's name: mount `panel:<plugin>/<panel>`.
+    pub panel: String,
+    /// The panel's title, as the Mac lists it.
+    pub title: String,
+    /// The project ([`crate::Project::path`]) it belongs to: a project
+    /// plugin's own repo. None: it works in every project. Mount it only
+    /// with a project it [serves](Self::serves).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+impl PanelOffer {
+    /// The reference to mount for it: `panel:<plugin>/<panel>`.
+    pub fn reference(&self) -> String {
+        format!("panel:{}/{}", self.plugin, self.panel)
+    }
+
+    /// Whether it's offered in `project`: it works everywhere, or `project`
+    /// is its own or a folder inside it (as the Mac serves a scoped project
+    /// plugin in threads under its repo).
+    pub fn serves(&self, project: &str) -> bool {
+        self.project.as_deref().is_none_or(|own| std::path::Path::new(project).starts_with(own))
+    }
 }
 
 /// A fenced block language and the panel that draws it.

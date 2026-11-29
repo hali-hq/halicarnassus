@@ -330,7 +330,23 @@ impl ManifestBuilder {
             title: title.into(),
             description: String::new(),
             window: None,
+            form_factors: Vec::new(),
         });
+        self
+    }
+    /// Your panel `panel` (declared with [`Self::panel`] before this) has a
+    /// phone layout: the mobile app lists it and may mount it, with
+    /// `view.form_factor` [`FormFactor::Phone`] (draw one column, touch
+    /// targets at least 44 px, nothing that needs hover or keys) and
+    /// `view.project` the project it's shown for. A scoped project plugin's
+    /// panel is listed in its own project only. Panels without it stay on
+    /// the Mac. Ignored for windows and for panels not declared yet.
+    pub fn on_phone(mut self, panel: &str) -> Self {
+        if let Some(p) = self.0.panels.iter_mut().find(|p| p.name == panel && p.window.is_none())
+            && !p.form_factors.contains(&FormFactor::Phone)
+        {
+            p.form_factors.push(FormFactor::Phone);
+        }
         self
     }
     /// A panel that opens as a window over the app instead of in a pane:
@@ -344,6 +360,7 @@ impl ManifestBuilder {
             title: title.into(),
             description: String::new(),
             window: Some(size),
+            form_factors: Vec::new(),
         });
         self
     }
@@ -392,6 +409,7 @@ impl ManifestBuilder {
             title: title.into(),
             description: description.into(),
             window: None,
+            form_factors: Vec::new(),
         });
         self
     }
@@ -785,6 +803,25 @@ pub fn view_thread(view: &ViewInfo) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn on_phone_marks_a_pane_panel_once() {
+        let m = manifest("me.t", "T")
+            .panel("list", "List")
+            .panel("other", "Other")
+            .window("pick", "Pick", WindowSize::Compact)
+            .on_phone("list")
+            .on_phone("list")
+            .on_phone("pick")
+            .on_phone("missing")
+            .build();
+        let factors = |name: &str| {
+            m.panels.iter().find(|p| p.name == name).map(|p| p.form_factors.clone()).unwrap()
+        };
+        assert_eq!(factors("list"), [FormFactor::Phone]);
+        assert!(factors("other").is_empty(), "desktop only");
+        assert!(factors("pick").is_empty(), "windows aren't offered");
+    }
 
     #[test]
     fn timer_tokens_differ_per_arm() {

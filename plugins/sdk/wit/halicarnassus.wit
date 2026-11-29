@@ -654,6 +654,11 @@ interface types {
         /// `tablet` when the mobile app mounted it (there `height` is 0 for
         /// a view as tall as it draws itself).
         form-factor: form-factor,
+        /// The project folder the view is shown for, when the mobile app
+        /// mounted it from a project (its panel list): show that project's
+        /// things. None for every view in the Mac's window, which goes by
+        /// the workspace as before.
+        project: option<string>,
     }
 
     /// Where `open` should put something. The layout decides what that means.
@@ -992,6 +997,12 @@ interface types {
         /// `open(panel:…)` shows it over everything, and the catalog (so
         /// pane pickers) leaves it out. Only for panels, not layouts.
         window: option<window-size>,
+        /// Screens besides the Mac's window this panel has a layout for
+        /// (draw it when `view-info.form-factor` says so). Empty: desktop
+        /// only. With `phone`, the mobile app lists the panel (for every
+        /// project, or a scoped project plugin's for its own) and may mount
+        /// it. Only for panels; windows and layouts are never offered.
+        form-factors: list<form-factor>,
     }
 
     /// A kind of reference a plugin can show, and the panel that shows it.

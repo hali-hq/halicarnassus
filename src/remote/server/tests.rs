@@ -68,13 +68,19 @@ impl Fixture {
     /// A local-network listener beside the Tailscale one, on loopback:
     /// (it, its address). Asked for the login check, which it never does.
     fn lan(&self) -> (Server, SocketAddr) {
-        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        let recheck = Some(recheck(&self.tailscale));
-        (
-            Server::start(Listen::Lan(addr), recheck, self.shared.clone(), self.tx.clone())
-                .unwrap(),
-            addr,
-        )
+        // The free port found may be taken by another test before the
+        // server binds it: try a few. (Any error is retried: a real one
+        // still fails, five tries later.)
+        let mut tries = 0;
+        loop {
+            let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            let recheck = Some(recheck(&self.tailscale));
+            match Server::start(Listen::Lan(addr), recheck, self.shared.clone(), self.tx.clone()) {
+                Ok(server) => return (server, addr),
+                Err(_) if tries < 5 => tries += 1,
+                Err(err) => panic!("{err}"),
+            }
+        }
     }
 
     fn ws_lan(&self, addr: SocketAddr, headers: &[(&str, &str)]) -> tungstenite::Result<Socket> {
@@ -1085,16 +1091,20 @@ fn the_oldest_reply_waiting_goes_first() {
             permit
         })
     };
-    // A big one waits for room...
-    let big = wait_for("big", 100);
+    // A big one waits for room (and once it has it, leaves none for the
+    // small one, so the order shows: both fitting at once would race)...
+    let big = wait_for("big", MAX_IN_FLIGHT_BYTES - 3);
     std::thread::sleep(Duration::from_millis(50));
     // ...and a small one that would fit now waits behind it.
     let small = wait_for("small", 5);
     assert!(went.recv_timeout(Duration::from_millis(200)).is_err(), "neither goes yet");
-    // The queued reply is written: the oldest goes first, then the next.
+    // The queued reply is written: the oldest goes first...
     drop(queued);
     assert_eq!(went.recv_timeout(Duration::from_secs(2)).unwrap(), "big");
+    assert!(went.recv_timeout(Duration::from_millis(100)).is_err(), "no room for the small one");
+    // ...then the next, once the big one is written.
+    drop(big.join().unwrap());
     assert_eq!(went.recv_timeout(Duration::from_secs(2)).unwrap(), "small");
-    drop((big.join().unwrap(), small.join().unwrap()));
+    drop(small.join().unwrap());
     assert_eq!(budget.used().bytes, 0);
 }

@@ -56,6 +56,7 @@ impl Selection {
 struct Entry {
     key: BlockKey,
     layout: TextLayout,
+    #[cfg_attr(not(test), expect(dead_code, reason = "only tests read where blocks were drawn"))]
     bounds: Bounds<Pixels>,
     /// The part of it that shows: `bounds` cut to what clips it. Only that
     /// is hit: text a box clips (a folded message's, past its last shown

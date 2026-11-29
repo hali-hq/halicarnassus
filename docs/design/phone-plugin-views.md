@@ -305,3 +305,89 @@ backgrounds). Neon's spec (T-f3mp) decides the phone's token table; the core onl
    a forged action refused, a copy routed to the phone.
 3. **Milestone 3:** end to end on a test instance with the emulator app: a real `hal.diagrams`
    block in a real transcript reaches the phone's core. Review (`rust-review`), merge.
+
+## Panels (T-ex6p)
+
+The phone lists a project's plugin panels in a pane to the right of a conversation (drag the
+conversation left), as tabs, and mounts the one picked. Only panels that say they have a phone
+layout are listed; the rest are hidden. They draw in the phone's own theme.
+
+### Opt-in
+
+`surface-info` gets `form-factors: list<form-factor>`: the screens besides the Mac's window the
+panel has a layout for. Empty (every panel today) means desktop only; `desktop` in the list
+changes nothing. The SDK's builder takes `.on_phone("<panel>")` after `.panel(..)`. Layouts and
+window panels are never offered, whatever they say.
+
+### The catalog
+
+`Catalog.panels: Vec<PanelOffer { plugin, panel, title, project: Option<String> }>`, beside
+`fences`, built in `views::catalog` from running plugins whose panel lists `phone`. Built only
+when plugins change (`plugins_changed`), compared with the last one, and sent to full
+connections when it differs, as the fences are.
+
+- `project`: a **scoped** project plugin's repo (`PluginEntry::project_root`, the folder holding
+  `.halicarnassus/plugins/`). None for built-in and user plugins, and also for a project plugin
+  that asked to be app-wide (`manifest.app_wide`): the Mac serves those in every project
+  (`PluginEntry::serves`), so the phone lists them everywhere too. Tasks is app-wide, so it
+  shows in every project, and shows that project's issues.
+- One entry per panel id: when a plugin id is loaded twice, the one `active` picks, as for
+  fences. Sorted by title.
+
+### Project context
+
+`MountView` gains `project: Option<String>` (absent from older phones: none). The Mac accepts a
+project only if it's one of the projects it last sent in `Event::Projects`
+(`Remote::sent_projects`), and a scoped project plugin's panel only with its own project.
+
+The view learns it through `view-info.project: option<string>`: the project folder a phone
+mounted it for. Every view in the Mac's window has none, so desktop behaviour doesn't change;
+a plugin that cares falls back to what it did before (Tasks: its pin, else the workspace). Tasks
+takes `view.project` as its repo when set, ahead of its pin and the workspace.
+
+### MountView
+
+Accepts `panel:<plugin>/<panel>` references of the catalog's fences and panels, nothing else.
+Catalog panels are looked up in the catalog the Mac last built (kept in `RemoteViews`), not
+through `resolve_reference`: that one filters scoped plugins by the Mac's active thread, which
+says nothing about what the phone shows.
+
+### The core
+
+- `Changes.catalog: Option<PhoneCatalog { fences, panels }>`, where a `PanelInfo` has `show`
+  (the reference), `title`, `plugin` and `project`.
+- `HalClient::panels_for(project) -> Vec<PanelInfo>`: the global panels and that project's own,
+  in catalog order.
+- `mount_view(show, props, width, height, project)`, `project` defaulting to none in Kotlin and
+  Swift. A view remounts with the same project after a reconnect.
+
+### The fake host
+
+Its projects get two opted-in panels, `panel:fake/tasks` (a header, issues grouped by status,
+tappable rows that open an issue and a Back row) and `panel:fake/notes` (a short static card),
+plus `panel:fake/site-checks`, scoped to the `website` project, so per-project filtering shows.
+
+After review: a scoped panel's project matches as on the Mac, by folder prefix
+(`PanelOffer::serves`: a project inside the repo counts). A fence's view takes no project. When
+the catalog changes, a mounted panel it no longer offers in the view's project goes with
+`ViewGone`. Views mounted for a project the Mac removes go too.
+
+### Views the Mac doesn't offer yet
+
+After a restart in place the phone is back before the plugins load, so its mounts name panels
+the catalog doesn't offer yet. The Mac answers those mounts `Done`, then sends
+`ViewGone { not_offered: true }` (additive; error replies are only text). It sends the same
+when a new catalog drops a mounted panel. Other refusals (a project it didn't send, the wrong
+project, a window, too many views) stay error replies, and other endings (crash, too big, the
+project removed) have `not_offered` false.
+
+The core keeps a view gone as `not_offered` under its handle, without its tree, and tells the
+app `ViewUpdate::Gone { waiting: true }`. The app keeps the handle and draws its fallback.
+When a later `Catalog` (or a Welcome's) offers its `show` (a fence with no project, or a panel
+in its project), the core mounts it again with the same props, project and latest size, and
+the trees come as usual. Unmounting it forgets it. Any other `Gone` is final, as before.
+
+Both sides decide what's offered with one rule, `Catalog::offers(show, project)` in the
+protocol crate: a panel in a project it serves, or a code block's panel (no project) named as its
+claim names it (`panel:<plugin>/<panel>`, the only form the phone mounts). So a code block's view
+also goes as `not_offered` when its plugin stops, and comes back with it.

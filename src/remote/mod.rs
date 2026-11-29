@@ -521,7 +521,7 @@ pub fn init(cx: &mut App) {
 /// the phone's `hal call` rows) up to date, and tell full connections when
 /// they differ. After a restart a phone often connects before the plugins
 /// finish loading, and would otherwise keep the empty list.
-pub fn plugins_changed(cx: &App) {
+pub fn plugins_changed(cx: &mut App) {
     catalog_changed(cx);
     let plugins: Vec<proto::PluginName> = cx
         .global::<crate::plugins::registry::PluginRegistry>()
@@ -545,8 +545,9 @@ pub fn plugins_changed(cx: &App) {
 
 /// Keep what a Welcome says the plugins offer the phone up to date, and
 /// tell full connections when it changes.
-fn catalog_changed(cx: &App) {
+fn catalog_changed(cx: &mut App) {
     let catalog = views::catalog(cx);
+    views::set_catalog(catalog.clone(), cx);
     {
         let mut shared = SHARED.catalog.lock().unwrap_or_else(|e| e.into_inner());
         if *shared == catalog {
@@ -1956,6 +1957,7 @@ fn flush(cx: &mut App) {
         if projects != remote.sent_projects {
             events.push(proto::Event::Projects { projects: projects.clone() });
             remote.sent_projects = projects;
+            views::projects_changed(cx);
         }
         let now = convert::summaries(cx);
         for gone in sent_threads.keys().filter(|id| !now.contains_key(*id)) {
@@ -2171,11 +2173,27 @@ async fn answer(
     match request {
         Request::Hello { .. } => Err("This connection said hello already.".into()),
         Request::Unknown => Err("The Mac's app doesn't know that request: update it.".into()),
-        Request::MountView { view, show, props, width, height, form_factor } => cx.update(|cx| {
-            allowed(conn, &device, cx)?;
-            views::mount(conn, view, &show, props, (width, height), form_factor, cx)?;
-            Ok(Response::Done)
-        }),
+        Request::MountView { view, show, props, width, height, form_factor, project } => {
+            cx.update(|cx| {
+                allowed(conn, &device, cx)?;
+                let size = (width, height);
+                let mount = views::Mount { show, props, size, form_factor, project };
+                match views::mount(conn, view, mount, cx) {
+                    Ok(()) => Ok(Response::Done),
+                    // Not an error: the phone mounts it again once a
+                    // catalog offers it (after a restart, plugins load
+                    // after the phone is back).
+                    Err(views::Refused::NotOffered(reason)) => {
+                        let gone = proto::Event::ViewGone { view, reason, not_offered: true };
+                        if let Some(c) = cx.global::<Remote>().conns.get(&conn) {
+                            c.out.send(&ServerMessage::Event(gone));
+                        }
+                        Ok(Response::Done)
+                    }
+                    Err(views::Refused::Error(reason)) => Err(reason),
+                }
+            })
+        }
         Request::ResizeView { view, width, height } => cx.update(|cx| {
             allowed(conn, &device, cx)?;
             views::resize(conn, view, (width, height), cx)?;

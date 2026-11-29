@@ -97,8 +97,12 @@ pub enum ViewUpdate {
     Tree { tree: UiTree },
     /// It can't be shown (the Mac refused it, its plugin stopped, it grew
     /// too big, or an older Mac): fall back (a code block draws as code).
-    /// The core has forgotten it.
-    Gone { view: u64, reason: String },
+    ///
+    /// `waiting`: the Mac doesn't offer it now (after a restart its plugins
+    /// load after the phone is back). Keep the handle: the core mounts it
+    /// again when the Mac offers it, and its trees come as usual. Else the
+    /// core has forgotten it.
+    Gone { view: u64, reason: String, waiting: bool },
 }
 
 /// A view's tree: `nodes[root]` is the top, and nodes name their children by

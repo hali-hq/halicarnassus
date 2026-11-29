@@ -120,6 +120,10 @@ struct PaneUi {
     /// The project picked in the project menu (its path): shown whatever
     /// the workspace is, until another pick or "Follow workspace".
     pinned: Option<String>,
+    /// The project the view is shown for (`view.project`: the phone app
+    /// mounted it from that project's panels). Wins over `pinned` and the
+    /// workspace. None in the Mac's window.
+    project: Option<String>,
     /// The project menu is open.
     project_menu: bool,
     /// The highlighted row of a project list (`choices`).
@@ -376,7 +380,7 @@ impl Tasks {
     fn sync_pane_place(&mut self, key: &str) -> bool {
         let Some(pane) = self.panes.by_key_mut(key) else { return false };
         pane.place_synced = true;
-        let cwd = pane.pinned.clone().or_else(workspace_folder);
+        let cwd = pane_folder(pane.project.as_deref(), pane.pinned.as_deref(), workspace_folder);
         let place = cwd.map(|cwd| store::locate(&cwd));
         let mut changed = false;
         if place != pane.place {
@@ -1720,6 +1724,16 @@ fn link_row(repo: &RepoData, id: &str) -> El {
     }
 }
 
+/// The folder a pane shows the tracker of: the project it's shown for
+/// (on the phone), else the one picked, else the workspace's.
+fn pane_folder(
+    project: Option<&str>,
+    pinned: Option<&str>,
+    workspace: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    project.or(pinned).map(str::to_owned).or_else(workspace)
+}
+
 /// The folder of the workspace you're in: the thread it shows, else the
 /// project it's tagged with, never another workspace's (`workspace::here`).
 fn workspace_folder() -> Option<String> {
@@ -2101,6 +2115,13 @@ impl Plugin for Tasks {
             if has_slot && let Some(id) = self.pending_open.take() {
                 pane.open = Some(id);
             }
+        }
+        // A view the phone mounted says which project it's for.
+        if let Some(pane) = self.panes.by_key_mut(&key)
+            && pane.project != view.project
+        {
+            pane.project.clone_from(&view.project);
+            pane.place_synced = false;
         }
         if self.panes.by_key(&key).is_some_and(|p| !p.place_synced) && self.sync_pane_place(&key) {
             self.sync_watches();
@@ -2601,5 +2622,14 @@ mod tests {
         assert_eq!(panes["pane-1"].get("show_closed").and_then(Value::as_bool), Some(true));
         assert_eq!(panes["pane-2"].get("sort").and_then(Value::as_str), Some("created"));
         assert!(!panes.contains_key("pane-3"));
+    }
+
+    #[test]
+    fn the_phones_project_wins_over_the_pick_and_the_workspace() {
+        let ws = || Some("/ws".to_owned());
+        assert_eq!(pane_folder(Some("/site"), Some("/picked"), ws).as_deref(), Some("/site"));
+        assert_eq!(pane_folder(None, Some("/picked"), ws).as_deref(), Some("/picked"));
+        assert_eq!(pane_folder(None, None, ws).as_deref(), Some("/ws"));
+        assert_eq!(pane_folder(None, None, || None), None);
     }
 }

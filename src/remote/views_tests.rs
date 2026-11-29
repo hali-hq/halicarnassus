@@ -56,6 +56,7 @@ fn view(plugin: &str) -> RemoteView {
         width: 360.,
         height: 0.,
         form_factor: t::FormFactor::Phone,
+        project: None,
         rendered: None,
         nodes: None,
         sent: None,
@@ -291,15 +292,18 @@ fn mounting_refuses_what_it_cant_show() {
     let (app, _rx) = app();
     app.update(|cx| {
         let mount = |show: &str, handle: u64, cx: &mut App| {
-            super::mount(1, handle, show, String::new(), (1., 0.), proto::FormFactor::Phone, cx)
+            super::mount(1, handle, mounting(show, None), cx)
         };
-        assert!(mount("nonsense", 1, cx).unwrap_err().contains("isn't a reference"));
-        assert!(mount("panel:hal.nope/x", 1, cx).unwrap_err().contains("No panel"));
+        assert!(matches!(mount("nonsense", 1, cx), Err(Refused::Error(e)) if e.contains("isn't a reference")));
+        // Nothing offers it (yet): the phone tries again on a new catalog.
+        assert!(matches!(mount("panel:hal.nope/x", 1, cx), Err(Refused::NotOffered(_))));
         for handle in 0..proto::MAX_VIEWS as u64 {
             cx.global_mut::<RemoteViews>().views.insert((1, handle), view("p"));
         }
-        assert!(mount("panel:p/fence", 999, cx).unwrap_err().contains("at once"));
-        assert!(mount("panel:p/fence", 3, cx).unwrap_err().contains("already"));
+        let err = mount("panel:p/fence", 999, cx).unwrap_err();
+        assert!(matches!(&err, Refused::Error(e) if e.contains("at once")), "{err:?}");
+        let err = mount("panel:p/fence", 3, cx).unwrap_err();
+        assert!(matches!(&err, Refused::Error(e) if e.contains("already")), "{err:?}");
     });
 }
 
@@ -328,4 +332,154 @@ fn each_mounted_view_gets_the_scenes_it_names() {
     let mut again = view("hal.diagrams");
     let out = apply(&mut again, 2, nodes(tree("copy")), &scene, &mut images).unwrap();
     assert_eq!(kinds(&out), ["scene", "view"]);
+}
+
+fn mounting(show: &str, project: Option<&str>) -> Mount {
+    Mount {
+        show: show.into(),
+        props: String::new(),
+        size: (360., 0.),
+        form_factor: proto::FormFactor::Phone,
+        project: project.map(Into::into),
+    }
+}
+
+/// The catalog offers Tasks everywhere and Checks in `/site`, and the phone
+/// was sent the projects `/site` and `/other`.
+fn offer_panels(cx: &mut App) {
+    let offer = |plugin: &str, panel: &str, project: Option<&str>| proto::PanelOffer {
+        plugin: plugin.into(),
+        panel: panel.into(),
+        title: panel.into(),
+        project: project.map(Into::into),
+    };
+    set_catalog(
+        proto::Catalog {
+            fences: vec![proto::FenceClaim {
+                language: "mermaid".into(),
+                plugin: "p".into(),
+                panel: "fence".into(),
+            }],
+            panels: vec![
+                offer("me.tasks", "tasks", None),
+                offer("site.checks", "checks", Some("/site")),
+            ],
+        },
+        cx,
+    );
+    let project = |path: &str| proto::Project {
+        path: path.into(),
+        name: path.into(),
+        icon: None,
+        threads: Vec::new(),
+    };
+    cx.global_mut::<Remote>().sent_projects = vec![project("/site"), project("/other")];
+}
+
+#[test]
+fn catalog_panels_mount_in_their_projects_only() {
+    let (app, rx) = app();
+    app.update(|cx| {
+        offer_panels(cx);
+        let mount = |show: &str, project: Option<&str>, handle: u64, cx: &mut App| {
+            super::mount(1, handle, mounting(show, project), cx)
+        };
+        let hard = |r: Result<(), Refused>| match r {
+            Err(Refused::Error(e)) => e,
+            other => panic!("{other:?}"),
+        };
+        let later = |r: Result<(), Refused>| match r {
+            Err(Refused::NotOffered(e)) => e,
+            other => panic!("{other:?}"),
+        };
+        // A project the Mac never sent: refused outright.
+        let err = hard(mount("panel:me.tasks/tasks", Some("/etc"), 1, cx));
+        assert!(err.contains("no project"), "{err}");
+        // A panel nobody offers (yet), with or without a project.
+        let err = later(mount("panel:me.other/x", None, 1, cx));
+        assert!(err.contains("isn't offered"), "{err}");
+        // A code block's panel takes no project.
+        later(mount("panel:p/fence", Some("/site"), 1, cx));
+        later(mount("panel:me.other/x", Some("/site"), 1, cx));
+        // A scoped project's panel: only in its own project.
+        let err = hard(mount("panel:site.checks/checks", Some("/other"), 1, cx));
+        assert!(err.contains("only for the project at /site"), "{err}");
+        hard(mount("panel:site.checks/checks", None, 1, cx));
+        // Offered: mounted (and gone at once, since no plugin runs here).
+        mount("panel:site.checks/checks", Some("/site"), 1, cx).unwrap();
+        mount("panel:me.tasks/tasks", Some("/other"), 2, cx).unwrap();
+        mount("panel:me.tasks/tasks", None, 3, cx).unwrap();
+    });
+    let gone: Vec<_> = sent(&rx).into_iter().filter(|m| m["event"] == "view_gone").collect();
+    assert_eq!(gone.len(), 3, "{gone:?}");
+    assert!(gone[0]["reason"].as_str().unwrap().contains("site.checks"), "{gone:?}");
+}
+
+#[test]
+fn the_phones_project_is_the_views_project() {
+    let mut v = view("me.tasks");
+    assert_eq!(v.info().project, None);
+    v.project = Some("/site".into());
+    let info = v.info();
+    assert_eq!(info.project.as_deref(), Some("/site"));
+    assert_eq!(info.form_factor, t::FormFactor::Phone);
+}
+
+#[test]
+fn a_panel_the_catalog_stops_offering_goes() {
+    let (app, rx) = app();
+    app.update(|cx| {
+        offer_panels(cx);
+        let v = |reference: &str, project: Option<&str>| RemoteView {
+            reference: reference.into(),
+            project: project.map(Into::into),
+            ..view("p")
+        };
+        let views = &mut cx.global_mut::<RemoteViews>().views;
+        views.insert((1, 1), v("panel:me.tasks/tasks", Some("/other")));
+        views.insert((1, 2), v("panel:site.checks/checks", Some("/site")));
+        views.insert((1, 3), view("p"));
+        // Checks loses its phone layout; Tasks and the fence's view stay.
+        let mut catalog = cx.global::<RemoteViews>().catalog.clone();
+        catalog.panels.retain(|p| p.plugin == "me.tasks");
+        set_catalog(catalog.clone(), cx);
+        let left: Vec<_> = cx.global::<RemoteViews>().views.keys().copied().collect();
+        assert_eq!(left, [(1, 1), (1, 3)]);
+        // The fence's plugin stops: its code block's view goes too, to come
+        // back when the plugin does.
+        catalog.fences.clear();
+        set_catalog(catalog, cx);
+        let left: Vec<_> = cx.global::<RemoteViews>().views.keys().copied().collect();
+        assert_eq!(left, [(1, 1)]);
+    });
+    let sent = sent(&rx);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(
+        (sent[1]["view"].as_u64(), &sent[1]["not_offered"]),
+        (Some(3), &serde_json::json!(true))
+    );
+    assert_eq!((sent[0]["event"].as_str(), sent[0]["view"].as_u64()), (Some("view_gone"), Some(2)));
+    assert_eq!(sent[0]["not_offered"], true, "mounted again if offered later");
+}
+
+#[test]
+fn views_of_a_removed_project_go() {
+    let (app, rx) = app();
+    app.update(|cx| {
+        offer_panels(cx);
+        let v =
+            |project: Option<&str>| RemoteView { project: project.map(Into::into), ..view("p") };
+        let views = &mut cx.global_mut::<RemoteViews>().views;
+        views.insert((1, 1), v(Some("/other")));
+        views.insert((1, 2), v(Some("/site")));
+        views.insert((1, 3), v(None));
+        cx.global_mut::<Remote>().sent_projects.retain(|p| p.path == "/site");
+        projects_changed(cx);
+        let left: Vec<_> = cx.global::<RemoteViews>().views.keys().copied().collect();
+        assert_eq!(left, [(1, 2), (1, 3)]);
+    });
+    let sent = sent(&rx);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["view"], 1);
+    assert!(sent[0].get("not_offered").is_none(), "for good: {sent:?}");
 }

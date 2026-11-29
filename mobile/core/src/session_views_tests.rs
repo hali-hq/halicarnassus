@@ -3,7 +3,7 @@
 
 use hal_remote_proto::view::{Color, Handler, NodeKind, VectorFit, VectorScene, VectorShape};
 use hal_remote_proto::view::{EventKind, VectorHotspot};
-use hal_remote_proto::{Catalog, FenceClaim as WireClaim, ViewNode};
+use hal_remote_proto::{Catalog, FenceClaim as WireClaim, PanelOffer, ViewNode};
 
 use super::*;
 use crate::{MdBlock, UiColor, UiKind, UiShape};
@@ -15,6 +15,24 @@ fn diagrams() -> Catalog {
             plugin: "hal.diagrams".into(),
             panel: "fence".into(),
         }],
+        panels: Vec::new(),
+    }
+}
+
+/// Tasks for every project, Checks for `/site` only.
+fn panels() -> Catalog {
+    let offer = |plugin: &str, panel: &str, title: &str, project: Option<&str>| PanelOffer {
+        plugin: plugin.into(),
+        panel: panel.into(),
+        title: title.into(),
+        project: project.map(Into::into),
+    };
+    Catalog {
+        panels: vec![
+            offer("me.tasks", "tasks", "Tasks", None),
+            offer("site.checks", "checks", "Checks", Some("/site")),
+        ],
+        ..diagrams()
     }
 }
 
@@ -67,7 +85,7 @@ fn a_mounted_view_gets_its_tree_and_scenes_once() {
     let mut s = session();
     let mut mac = connected(&mut s);
     s.set_theme(theme());
-    let view = s.mount_view("panel:hal.diagrams/fence".into(), "{}".into(), 360.0, 0.0);
+    let view = s.mount_view("panel:hal.diagrams/fence".into(), "{}".into(), 360.0, 0.0, None);
     let sent = mac.read(&s.take_effects());
     assert_eq!(
         sent[0].1,
@@ -148,8 +166,8 @@ fn views_mount_again_after_a_reconnect_and_go_when_refused() {
     // Mounted while offline: it goes once connected.
     s.set_server(paths(), device());
     let conn = opened(&s.take_effects());
-    let view = s.mount_view("panel:a/b".into(), String::new(), 100.0, 50.0);
-    let other = s.mount_view("panel:old/x".into(), String::new(), 100.0, 50.0);
+    let view = s.mount_view("panel:a/b".into(), String::new(), 100.0, 50.0, None);
+    let other = s.mount_view("panel:old/x".into(), String::new(), 100.0, 50.0, None);
     let (mut mac, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
     let mounts = mac.read(&effects);
     assert_eq!(mounts.len(), 2, "{mounts:?}");
@@ -159,7 +177,11 @@ fn views_mount_again_after_a_reconnect_and_go_when_refused() {
     let changes = s.take_changes();
     assert_eq!(
         changes.views,
-        vec![ViewUpdate::Gone { view: other, reason: "This Mac doesn't know that request".into() }]
+        vec![ViewUpdate::Gone {
+            view: other,
+            reason: "This Mac doesn't know that request".into(),
+            waiting: false
+        }]
     );
     mac.event(&mut s, Event::View { view, rev: 1, plugin: "a".into(), nodes: nodes() });
     s.take_changes();
@@ -175,9 +197,10 @@ fn views_mount_again_after_a_reconnect_and_go_when_refused() {
     assert!(s.take_changes().views.is_empty(), "the old tree stays until the new one");
 
     // The Mac ends it.
-    mac.event(&mut s, Event::ViewGone { view, reason: "The plugin stopped".into() });
+    let reason = "The plugin stopped".to_owned();
+    mac.event(&mut s, Event::ViewGone { view, reason: reason.clone(), not_offered: false });
     let changes = s.take_changes();
-    assert_eq!(changes.views, vec![ViewUpdate::Gone { view, reason: "The plugin stopped".into() }]);
+    assert_eq!(changes.views, vec![ViewUpdate::Gone { view, reason, waiting: false }]);
     s.view_action(view, "copy".into());
     assert!(mac.read(&s.take_effects()).is_empty(), "no actions for a view that's gone");
 }
@@ -186,7 +209,7 @@ fn views_mount_again_after_a_reconnect_and_go_when_refused() {
 fn forgetting_the_mac_ends_every_view() {
     let mut s = session();
     let _mac = connected(&mut s);
-    let view = s.mount_view("panel:a/b".into(), String::new(), 1.0, 0.0);
+    let view = s.mount_view("panel:a/b".into(), String::new(), 1.0, 0.0, None);
     s.take_changes();
     s.forget();
     let changes = s.take_changes();
@@ -223,7 +246,7 @@ fn the_catalog_marks_closed_fences_in_open_transcripts() {
 
     mac.event(&mut s, Event::Catalog(diagrams()));
     let changes = s.take_changes();
-    assert_eq!(changes.catalog.as_ref().unwrap()[0].show, "panel:hal.diagrams/fence");
+    assert_eq!(changes.catalog.as_ref().unwrap().fences[0].show, "panel:hal.diagrams/fence");
     let mount = crate::FenceMount {
         show: "panel:hal.diagrams/fence".into(),
         props: json!({"lang": "mermaid", "source": "graph TD"}).to_string(),
@@ -255,11 +278,61 @@ fn the_welcome_brings_the_catalog() {
     let changes = s.take_changes();
     assert_eq!(
         changes.catalog,
-        Some(vec![crate::FenceClaim {
-            language: "mermaid".into(),
-            show: "panel:hal.diagrams/fence".into()
-        }])
+        Some(crate::PhoneCatalog {
+            fences: vec![crate::FenceClaim {
+                language: "mermaid".into(),
+                show: "panel:hal.diagrams/fence".into()
+            }],
+            panels: Vec::new(),
+        })
     );
+}
+
+#[test]
+fn panels_come_in_the_catalog_and_by_project() {
+    let mut s = session();
+    let mut mac = connected(&mut s);
+    assert!(s.panels_for("/site").is_empty(), "nothing before a catalog");
+    mac.event(&mut s, Event::Catalog(panels()));
+    let catalog = s.take_changes().catalog.expect("the catalog changed");
+    let shows: Vec<&str> = catalog.panels.iter().map(|p| p.show.as_str()).collect();
+    assert_eq!(shows, ["panel:me.tasks/tasks", "panel:site.checks/checks"]);
+    assert_eq!(catalog.panels[1].project.as_deref(), Some("/site"));
+    assert_eq!(catalog.panels[0].title, "Tasks");
+    assert_eq!(catalog.panels[0].plugin, "me.tasks");
+    let titles = |project: &str| -> Vec<String> {
+        s.panels_for(project).into_iter().map(|p| p.title).collect()
+    };
+    assert_eq!(titles("/site"), ["Tasks", "Checks"]);
+    assert_eq!(titles("/other"), ["Tasks"]);
+    // The same again isn't a change.
+    mac.event(&mut s, Event::Catalog(panels()));
+    assert_eq!(s.take_changes().catalog, None);
+}
+
+#[test]
+fn a_panel_mounts_with_its_project_again_after_a_reconnect() {
+    let mut s = session();
+    let mut mac = connected(&mut s);
+    let view = s.mount_view(
+        "panel:me.tasks/tasks".into(),
+        String::new(),
+        360.0,
+        0.0,
+        Some("/site".into()),
+    );
+    let sent = mac.read(&s.take_effects());
+    assert_eq!(sent[0].1["project"], "/site");
+    assert_eq!(sent[0].1["view"], view);
+    let fence = s.mount_view("panel:hal.diagrams/fence".into(), "{}".into(), 1.0, 0.0, None);
+    let sent = mac.read(&s.take_effects());
+    assert!(sent[0].1.get("project").is_none(), "a code block has none: {:?}", sent[0].1);
+    let conn = reconnect(&mut s, mac.conn);
+    let (mut mac, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
+    let mounts = mac.read(&effects);
+    let project = |v: u64| mounts.iter().find(|m| m.1["view"] == v).map(|m| m.1["project"].clone());
+    assert_eq!(project(view), Some(json!("/site")));
+    assert_eq!(project(fence), Some(serde_json::Value::Null));
 }
 
 #[test]
@@ -268,7 +341,7 @@ fn a_view_mounted_again_gets_its_scene_again() {
     let mut mac = connected(&mut s);
     let plugin = "hal.diagrams".to_owned();
     let show = |s: &mut Session, mac: &mut Mac| -> u64 {
-        let view = s.mount_view("panel:hal.diagrams/fence".into(), "{}".into(), 360.0, 0.0);
+        let view = s.mount_view("panel:hal.diagrams/fence".into(), "{}".into(), 360.0, 0.0, None);
         mac.read(&s.take_effects());
         // As the Mac does: each mounted view gets the scenes it names.
         let scene = scene("accent");
@@ -296,7 +369,7 @@ fn a_scene_set_after_the_tree_naming_it_is_shown_then_dropped() {
     let mut s = session();
     let mut mac = connected(&mut s);
     let plugin = "hal.diagrams".to_owned();
-    let view = s.mount_view("panel:hal.diagrams/fence".into(), "{}".into(), 1.0, f32::NAN);
+    let view = s.mount_view("panel:hal.diagrams/fence".into(), "{}".into(), 1.0, f32::NAN, None);
     let sent = mac.read(&s.take_effects());
     assert_eq!(sent[0].1["height"], 0.0, "a NaN from the layout goes as 0");
     mac.event(&mut s, Event::View { view, rev: 1, plugin: plugin.clone(), nodes: nodes() });
@@ -316,4 +389,97 @@ fn a_scene_set_after_the_tree_naming_it_is_shown_then_dropped() {
     mac.event(&mut s, Event::View { view, rev: 2, plugin, nodes: vec![root] });
     s.take_changes();
     assert_eq!(s.mounted().held_scenes(), 0);
+}
+
+#[test]
+fn views_the_mac_didnt_offer_yet_mount_when_a_catalog_does() {
+    // As after a restart in place: the phone is back before the plugins.
+    let mut s = session();
+    let mut mac = connected(&mut s);
+    let fence = s.mount_view(
+        "panel:hal.diagrams/fence".into(),
+        "{\"lang\":\"mermaid\"}".into(),
+        360.0,
+        0.0,
+        None,
+    );
+    let checks = s.mount_view(
+        "panel:site.checks/checks".into(),
+        String::new(),
+        300.0,
+        0.0,
+        Some("/site".into()),
+    );
+    let elsewhere = s.mount_view(
+        "panel:site.checks/checks".into(),
+        String::new(),
+        300.0,
+        0.0,
+        Some("/other".into()),
+    );
+    let crashed = s.mount_view(
+        "panel:me.tasks/tasks".into(),
+        String::new(),
+        300.0,
+        0.0,
+        Some("/site".into()),
+    );
+    let mounts = mac.read(&s.take_effects());
+    assert_eq!(mounts.len(), 4);
+    for (id, _) in &mounts {
+        mac.reply(&mut s, *id, Response::Done);
+    }
+    let not_offered =
+        |view| Event::ViewGone { view, reason: "Not offered".into(), not_offered: true };
+    for view in [fence, checks, elsewhere] {
+        mac.event(&mut s, not_offered(view));
+    }
+    mac.event(
+        &mut s,
+        Event::ViewGone { view: crashed, reason: "Crashed".into(), not_offered: false },
+    );
+    let changes = s.take_changes();
+    let waiting: Vec<(u64, bool)> = (changes.views.iter())
+        .map(|v| match v {
+            ViewUpdate::Gone { view, waiting, .. } => (*view, *waiting),
+            ViewUpdate::Tree { .. } => panic!("{v:?}"),
+        })
+        .collect();
+    assert_eq!(waiting, [(fence, true), (checks, true), (elsewhere, true), (crashed, false)]);
+    s.view_action(fence, "copy".into());
+    s.resize_view(fence, 320.0, 0.0);
+    assert!(mac.read(&s.take_effects()).is_empty(), "nothing for a waiting view");
+
+    // The plugins have loaded: the views it offers mount again, as they were.
+    mac.event(&mut s, Event::Catalog(panels()));
+    let mounts = mac.read(&s.take_effects());
+    let views: Vec<_> = mounts.iter().map(|m| m.1["view"].as_u64().unwrap()).collect();
+    assert_eq!(views, [fence, checks], "not /other's, nor the crashed one");
+    assert_eq!(mounts[0].1["props"], "{\"lang\":\"mermaid\"}");
+    assert_eq!(mounts[0].1["width"], 320.0, "at its latest size");
+    assert_eq!(mounts[1].1["project"], "/site");
+    mac.event(
+        &mut s,
+        Event::View { view: fence, rev: 1, plugin: "hal.diagrams".into(), nodes: nodes() },
+    );
+    let changes = s.take_changes();
+    assert!(matches!(&changes.views[..], [ViewUpdate::Tree { tree }] if tree.view == fence));
+    // Once mounted, the same catalog again mounts nothing more.
+    mac.event(&mut s, Event::Catalog(Catalog::default()));
+    mac.event(&mut s, Event::Catalog(panels()));
+    assert!(mac.read(&s.take_effects()).is_empty());
+
+    // A reconnect mounts only the waiting views the welcome's catalog offers.
+    let conn = reconnect(&mut s, mac.conn);
+    let (mut mac, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
+    let views: Vec<_> = mac.read(&effects).iter().map(|m| m.1["view"].as_u64().unwrap()).collect();
+    assert_eq!(views, [fence, checks], "the waiting one for /other stays waiting");
+    s.unmount_view(elsewhere);
+    mac.event(&mut s, Event::Catalog(Catalog::default()));
+    let mut both = panels();
+    both.panels[1].project = None;
+    mac.event(&mut s, Event::Catalog(both));
+    let sent = mac.read(&s.take_effects());
+    let mounted: Vec<_> = (sent.iter()).filter(|m| m.1["request"] == "mount_view").collect();
+    assert!(mounted.iter().all(|m| m.1["view"] != elsewhere), "unmounted: {sent:?}");
 }

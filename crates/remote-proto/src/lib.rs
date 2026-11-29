@@ -129,7 +129,9 @@
 //! names as [`Event::Scene`]. Taps come back as [`Request::ViewAction`]; the
 //! Mac takes only actions it sent. Effects meant for the screen they came
 //! from come back as events ([`Event::CopyText`]). [`Event::Catalog`] says
-//! which fenced code block languages a plugin draws. Views live as long as
+//! which fenced code block languages a plugin draws, and which panels have a
+//! phone layout (each for every project, or for its own); a panel mounts
+//! with the project it's shown for. Views live as long as
 //! the connection: after a reconnect the app mounts them again.
 //!
 //! # Compatibility
@@ -144,7 +146,7 @@ use serde::{Deserialize, Serialize};
 pub mod secure;
 pub mod view;
 
-pub use view::{Catalog, FenceClaim, FormFactor, VectorScene, ViewNode};
+pub use view::{Catalog, FenceClaim, FormFactor, PanelOffer, VectorScene, ViewNode};
 
 /// The protocol version both sides must speak. See "Compatibility" above.
 pub const PROTOCOL: u32 = 2;
@@ -293,9 +295,11 @@ pub enum Request {
     /// "Plugin views"). `view`: the app's own handle for it, unique on this
     /// connection. `show`: the reference, e.g. `panel:hal.diagrams/fence`.
     /// `height` 0: it fits its content. Answered with [`Response::Done`];
-    /// the tree comes as [`Event::View`]. An error for an unknown reference,
-    /// a panel that opens as a window, a handle in use, or too many views
-    /// ([`MAX_VIEWS`]).
+    /// the tree comes as [`Event::View`]. What [`Catalog::offers`] doesn't
+    /// offer now is answered `Done`, with [`Event::ViewGone`] and
+    /// `not_offered` (sent just before the `Done`). An error for a project the Mac
+    /// didn't send or that the panel isn't for, a panel that opens as a
+    /// window, a handle in use, or too many views ([`MAX_VIEWS`]).
     MountView {
         view: u64,
         show: String,
@@ -306,6 +310,11 @@ pub enum Request {
         height: f32,
         #[serde(default)]
         form_factor: FormFactor,
+        /// The project ([`Project::path`], one the Mac sent) it's shown
+        /// for: the plugin sees it as `view-info.project`. A panel of
+        /// [`Catalog::panels`] with a project mounts only with that one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
     },
     /// A mounted view's box changed. Answered with [`Response::Done`].
     ResizeView {
@@ -576,7 +585,17 @@ pub enum Event {
     /// A mounted view can't be shown any more (its plugin stopped or was
     /// removed, its reference stopped resolving, its tree grew too big). The
     /// Mac has forgotten it; the app falls back (a code block draws as code).
-    ViewGone { view: u64, reason: String },
+    ///
+    /// `not_offered`: it went because the Mac doesn't offer it to the phone
+    /// now (refused at mount, its plugin not loaded yet after a restart, or
+    /// the catalog stopped listing it), not because it failed. Mount it again
+    /// when an [`Event::Catalog`] offers it. False from an older Mac.
+    ViewGone {
+        view: u64,
+        reason: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        not_offered: bool,
+    },
     /// What the Mac's plugins offer the phone, when it changed.
     Catalog(Catalog),
     /// A phone action asked to copy this: put it on the phone's clipboard.

@@ -11,7 +11,7 @@ use futures_channel::oneshot;
 use hal_remote_proto::secure::{self, Channel, ClientHandshake};
 use hal_remote_proto::{self as proto, ClientMessage, Event, ReplyResult, Request, Response};
 
-use crate::mounted::{FenceClaim, Mounted, RawViews};
+use crate::mounted::{Mounted, PanelInfo, PhoneCatalog, RawViews};
 use crate::transcript::{Applied, RawPatch, Transcript};
 use crate::ui_tree::{Theme, UiScene, ViewUpdate};
 use crate::views::{ConnectionState, NotificationInfo, ProjectInfo, ThreadInfo, TranscriptPatch};
@@ -299,8 +299,9 @@ pub struct Changes {
     pub scenes: Vec<UiScene>,
     /// A plugin view asked to copy this: put it on the clipboard.
     pub copy_text: Option<String>,
-    /// The code block languages the Mac's plugins draw, when they changed.
-    pub catalog: Option<Vec<FenceClaim>>,
+    /// What the Mac's plugins offer (code block languages, panels with a
+    /// phone layout), when it changed.
+    pub catalog: Option<PhoneCatalog>,
 }
 
 #[derive(Debug)]
@@ -1120,12 +1121,18 @@ impl Session {
         props: String,
         width: f32,
         height: f32,
+        project: Option<String>,
     ) -> u64 {
-        let (view, request) = self.mounted.mount(show, props, width, height);
+        let (view, request) = self.mounted.mount(show, props, width, height, project);
         if self.ready() {
             self.send(request, Pending::Mount { view });
         }
         view
+    }
+
+    /// The panels shown in `project` (see [`Mounted::panels_for`]).
+    pub(crate) fn panels_for(&self, project: &str) -> Vec<PanelInfo> {
+        self.mounted.panels_for(project)
     }
 
     pub(crate) fn resize_view(&mut self, view: u64, width: f32, height: f32) {
@@ -1210,7 +1217,7 @@ impl Session {
                 self.wake();
             }
             (Pending::Mount { view }, ReplyResult::Error(reason)) => {
-                if self.mounted.view_gone(view, reason) {
+                if self.mounted.view_gone(view, reason, false) {
                     self.wake();
                 }
             }
@@ -1374,14 +1381,19 @@ impl Session {
             Event::Scene { plugin, name, version, scene } => {
                 self.mounted.scene(plugin, name, version, scene);
             }
-            Event::ViewGone { view, reason } => {
-                if !self.mounted.view_gone(view, reason) {
+            Event::ViewGone { view, reason, not_offered } => {
+                if !self.mounted.view_gone(view, reason, not_offered) {
                     return;
                 }
             }
             Event::Catalog(catalog) => {
                 if !self.mounted.set_catalog(catalog) {
                     return;
+                }
+                // Views the Mac didn't offer before (its plugins loading
+                // after a restart) mount again now that it does.
+                for (view, request) in self.mounted.remount_offered() {
+                    self.send(request, Pending::Mount { view });
                 }
                 // Which of their code blocks plugins draw changed.
                 for transcript in self.open.values_mut() {
@@ -1460,7 +1472,7 @@ impl Session {
             changes,
             transcripts,
             plugins: self.plugins.clone(),
-            fences: self.mounted.catalog(),
+            catalog: self.mounted.catalog(),
             views: self.mounted.take(),
         }
     }
@@ -1477,7 +1489,7 @@ pub(crate) struct RawChanges {
     changes: Changes,
     transcripts: Vec<RawPatch>,
     plugins: Arc<[proto::PluginName]>,
-    fences: Arc<[proto::FenceClaim]>,
+    catalog: Arc<proto::Catalog>,
     views: RawViews,
 }
 
@@ -1488,7 +1500,7 @@ impl RawChanges {
         let transcripts = self
             .transcripts
             .into_iter()
-            .map(|patch| patch.finish(&self.plugins, &self.fences))
+            .map(|patch| patch.finish(&self.plugins, &self.catalog.fences))
             .collect();
         let copy_text = self.views.copy_text.take();
         let catalog = self.views.catalog.take();

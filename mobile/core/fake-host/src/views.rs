@@ -3,36 +3,40 @@
 //! `hal.diagrams`' (a header with the kind, icon buttons and a copy action;
 //! the drawing as a vector scene with a hotspot; an error card for a block it
 //! can't draw), `panel:fake/kitchen-sink` with every kind and style in the
-//! schema, and icons for the names those trees use.
+//! schema, the panels of `panels.rs`, and icons for the names those trees
+//! use.
 
 use std::collections::{HashMap, HashSet};
 
+use super::panels;
 use hal_remote_proto::view::{
     Align, Color, EventKind, Gradient, Handler, Justify, Length, NodeKind, OverlayAnchor, Style,
     VectorAlign, VectorCircle, VectorFit, VectorHotspot, VectorPaint, VectorPath, VectorRect,
     VectorScene, VectorSegment, VectorShape, VectorText, Weight,
 };
-use hal_remote_proto::{
-    Catalog, Event, FenceClaim, FormFactor, ImageRef, MAX_VIEWS, ServerMessage, ViewNode,
-};
+use hal_remote_proto::{Catalog, Event, FenceClaim, ImageRef, MAX_VIEWS, ServerMessage, ViewNode};
 
 const DIAGRAMS: &str = "hal.diagrams";
 const FENCE: &str = "panel:hal.diagrams/fence";
 const KITCHEN_SINK: &str = "panel:fake/kitchen-sink";
 
-/// What the Welcome and `Event::Catalog` say.
+/// What the Welcome and `Event::Catalog` say when everything has loaded.
 pub fn catalog() -> Catalog {
     let claim = |language: &str| FenceClaim {
         language: language.into(),
         plugin: DIAGRAMS.into(),
         panel: "fence".into(),
     };
-    Catalog { fences: vec![claim("mermaid"), claim("vega-lite")] }
+    Catalog { fences: vec![claim("mermaid"), claim("vega-lite")], panels: panels::offers() }
 }
 
 struct View {
     show: String,
     props: String,
+    /// The project a panel was mounted for.
+    project: Option<String>,
+    /// The issue the Tasks panel shows.
+    open: Option<String>,
     width: f32,
     rev: u64,
     /// "Copied" shows on the copy button.
@@ -51,6 +55,9 @@ pub struct Views {
     /// version). Per view, as the protocol says: a view mounted again gets
     /// its scenes again (the app may have dropped them meanwhile).
     sent: HashSet<(u64, u64, String, u64)>,
+    /// Plays a Mac whose plugins haven't loaded (`--late-catalog`): an
+    /// empty catalog, and mounts refused as not offered.
+    withheld: bool,
 }
 
 /// What an action did: frames to send now, and whether to clear "Copied"
@@ -65,6 +72,15 @@ fn event(event: Event) -> String {
 }
 
 impl Views {
+    /// What the catalog says now.
+    pub fn catalog(&self) -> Catalog {
+        if self.withheld { Catalog::default() } else { catalog() }
+    }
+
+    pub fn withhold(&mut self, withheld: bool) {
+        self.withheld = withheld;
+    }
+
     pub fn mount(
         &mut self,
         conn: u64,
@@ -72,7 +88,7 @@ impl Views {
         show: String,
         props: String,
         width: f32,
-        form_factor: FormFactor,
+        project: Option<String>,
     ) -> Result<Vec<String>, String> {
         if self.views.contains_key(&(conn, view)) {
             return Err("That view is already mounted".into());
@@ -80,12 +96,28 @@ impl Views {
         if self.views.keys().filter(|(c, _)| *c == conn).count() >= MAX_VIEWS {
             return Err("Too many views".into());
         }
-        if show != FENCE && show != KITCHEN_SINK {
-            return Err(format!("No panel “{show}”"));
+        if self.withheld {
+            eprintln!("conn {conn}: view {view} ({show}) isn't offered yet");
+            let reason = format!("“{show}” isn't offered to the phone.");
+            return Ok(vec![event(Event::ViewGone { view, reason, not_offered: true })]);
         }
-        eprintln!("conn {conn}: mounted view {view} ({show}, {width} wide, {form_factor:?})");
-        let v =
-            View { show, props, width, rev: 0, copied: false, actions: HashSet::new(), link: None };
+        match panels::check(&show, project.as_deref()) {
+            Some(checked) => checked?,
+            None if show == FENCE || show == KITCHEN_SINK => {}
+            None => return Err(format!("No panel “{show}”")),
+        }
+        eprintln!("conn {conn}: mounted view {view} ({show}, {width} wide, {project:?})");
+        let v = View {
+            show,
+            props,
+            project,
+            open: None,
+            width,
+            rev: 0,
+            copied: false,
+            actions: HashSet::new(),
+            link: None,
+        };
         self.views.insert((conn, view), v);
         Ok(self.render(conn, view))
     }
@@ -122,6 +154,10 @@ impl Views {
             uncopy_later = true;
         } else if action == "kitchen:copy" {
             frames.push(event(Event::CopyText { text: "From the kitchen sink".into() }));
+        } else if let Some(id) = action.strip_prefix("open:") {
+            v.open = Some(id.to_owned());
+        } else if action == "back" {
+            v.open = None;
         }
         frames.extend(self.render(conn, view));
         Ok(Acted { frames, uncopy_later })
@@ -141,12 +177,23 @@ impl Views {
     /// The scenes the connection lacks, then the tree.
     fn render(&mut self, conn: u64, view: u64) -> Vec<String> {
         let Some(v) = self.views.get_mut(&(conn, view)) else { return Vec::new() };
-        let (plugin, nodes, scenes) = if v.show == KITCHEN_SINK {
-            let (nodes, scenes) = kitchen_sink(v.width);
-            ("fake".to_owned(), nodes, scenes)
-        } else {
-            let (nodes, scenes) = fence(&v.props, v.copied);
-            (DIAGRAMS.to_owned(), nodes, scenes)
+        let project = v.project.as_deref();
+        let (plugin, nodes, scenes) = match v.show.as_str() {
+            KITCHEN_SINK => {
+                let (nodes, scenes) = kitchen_sink(v.width);
+                ("fake".to_owned(), nodes, scenes)
+            }
+            panels::TASKS => {
+                ("fake".to_owned(), panels::tasks(project, v.open.as_deref()).nodes, Vec::new())
+            }
+            panels::NOTES => ("fake".to_owned(), panels::notes(project).nodes, Vec::new()),
+            panels::SITE_CHECKS => {
+                ("fake.site".to_owned(), panels::site_checks().nodes, Vec::new())
+            }
+            _ => {
+                let (nodes, scenes) = fence(&v.props, v.copied);
+                (DIAGRAMS.to_owned(), nodes, scenes)
+            }
         };
         v.rev += 1;
         v.actions = nodes.iter().flat_map(|n| n.on.iter().map(|h| h.action.clone())).collect();
@@ -192,17 +239,17 @@ fn fence_props(props: &str) -> Option<(String, String)> {
 
 /// A flat tree under construction; the root goes last.
 #[derive(Default)]
-struct Tree {
-    nodes: Vec<ViewNode>,
+pub struct Tree {
+    pub nodes: Vec<ViewNode>,
 }
 
 impl Tree {
-    fn add(&mut self, kind: NodeKind, style: Vec<Style>, children: Vec<u32>) -> u32 {
+    pub fn add(&mut self, kind: NodeKind, style: Vec<Style>, children: Vec<u32>) -> u32 {
         self.nodes.push(ViewNode { style, children, ..ViewNode::new(kind) });
         (self.nodes.len() - 1) as u32
     }
 
-    fn on(&mut self, node: u32, event: EventKind, action: &str) {
+    pub fn on(&mut self, node: u32, event: EventKind, action: &str) {
         self.nodes[node as usize].on.push(Handler { event, action: action.into() });
     }
 
@@ -214,7 +261,7 @@ impl Tree {
         self.nodes[node as usize].id = Some(id.into());
     }
 
-    fn text(&mut self, content: &str, style: Vec<Style>) -> u32 {
+    pub fn text(&mut self, content: &str, style: Vec<Style>) -> u32 {
         self.add(NodeKind::Text { content: content.into(), selectable: false }, style, vec![])
     }
 }
@@ -818,6 +865,8 @@ pub fn icon(name: &str) -> Option<VectorScene> {
             ]),
         ],
         "check" => vec![line(&[(20.0, 6.0), (9.0, 17.0), (4.0, 12.0)])],
+        "chevron-left" => vec![line(&[(15.0, 18.0), (9.0, 12.0), (15.0, 6.0)])],
+        "x" => vec![line(&[(18.0, 6.0), (6.0, 18.0)]), line(&[(6.0, 6.0), (18.0, 18.0)])],
         "maximize" => vec![
             line(&[(15.0, 3.0), (21.0, 3.0), (21.0, 9.0)]),
             line(&[(9.0, 21.0), (3.0, 21.0), (3.0, 15.0)]),
@@ -843,7 +892,7 @@ mod tests {
         let mut views = Views::default();
         let props =
             serde_json::json!({"lang": "mermaid", "source": "graph TD\nA --> B"}).to_string();
-        let frames = views.mount(1, 7, FENCE.into(), props, 360.0, FormFactor::Phone).unwrap();
+        let frames = views.mount(1, 7, FENCE.into(), props, 360.0, None).unwrap();
         assert_eq!(frames.len(), 2, "the scene, then the tree");
         assert!(frames[0].contains("\"scene\""));
         assert!(views.action(1, 7, "rm -rf").is_err());
@@ -864,7 +913,7 @@ mod tests {
         let props =
             serde_json::json!({"lang": "mermaid", "source": "graph TD\nA --> B"}).to_string();
         let mount = |views: &mut Views, view: u64| {
-            views.mount(1, view, FENCE.into(), props.clone(), 360.0, FormFactor::Phone).unwrap()
+            views.mount(1, view, FENCE.into(), props.clone(), 360.0, None).unwrap()
         };
         assert!(mount(&mut views, 7)[0].contains("\"scene\""));
         // Another view of the same block on the same connection: its own.
@@ -882,10 +931,49 @@ mod tests {
         let (mut nodes, _) = fence(&props, false);
         nodes.extend(fence(&props, true).0);
         nodes.extend(kitchen_sink(300.0).0);
+        nodes.extend(panels::tasks(Some(panels::SITE), None).nodes);
+        nodes.extend(panels::tasks(Some(panels::SITE), Some("T-w1ab")).nodes);
+        nodes.extend(panels::site_checks().nodes);
         for node in nodes {
             if let NodeKind::Icon(name) = &node.kind {
                 assert!(icon(name).is_some(), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn panels_mount_for_their_projects_and_tasks_opens_an_issue() {
+        let mut views = Views::default();
+        let mount = |views: &mut Views, view: u64, show: &str, project: Option<&str>| {
+            let project = project.map(str::to_owned);
+            views.mount(1, view, show.into(), String::new(), 360.0, project)
+        };
+        assert!(
+            mount(&mut views, 1, panels::SITE_CHECKS, Some("/Users/demo/halicarnassus")).is_err()
+        );
+        assert!(mount(&mut views, 1, panels::SITE_CHECKS, None).is_err());
+        assert!(mount(&mut views, 1, panels::SITE_CHECKS, Some(panels::SITE)).is_ok());
+        assert!(mount(&mut views, 2, "panel:fake/nope", None).is_err());
+        let list = mount(&mut views, 3, panels::TASKS, Some(panels::SITE)).unwrap();
+        assert!(list[0].contains("Landing page hero copy") && list[0].contains("open:T-w1ab"));
+        assert!(views.action(1, 3, "open:T-ex6p").is_err(), "another project's issue");
+        let open = views.action(1, 3, "open:T-w1ab").unwrap();
+        assert!(open.frames[0].contains("All issues"));
+        assert!(!views.action(1, 3, "back").unwrap().frames[0].contains("All issues"));
+        assert!(mount(&mut views, 4, panels::NOTES, None).unwrap()[0].contains("No project"));
+    }
+
+    #[test]
+    fn before_the_catalog_mounts_are_not_offered_then_they_draw() {
+        let mut views = Views::default();
+        views.withhold(true);
+        assert_eq!(views.catalog(), Catalog::default());
+        let gone = views.mount(1, 1, panels::TASKS.into(), String::new(), 360.0, None).unwrap();
+        assert_eq!(gone.len(), 1);
+        assert!(gone[0].contains("view_gone") && gone[0].contains("\"not_offered\":true"));
+        views.withhold(false);
+        assert_eq!(views.catalog(), catalog());
+        let tree = views.mount(1, 1, panels::TASKS.into(), String::new(), 360.0, None).unwrap();
+        assert!(tree[0].contains("\"view\""), "the view is mounted now: {tree:?}");
     }
 }

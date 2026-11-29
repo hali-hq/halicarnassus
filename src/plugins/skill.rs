@@ -444,6 +444,12 @@ Read these before writing code:
   `app:` are handled by the app itself and never reach the Mac: `expand_vector_action(name)`
   (`app:expand-vector:<scene name>`) opens this view's vector scene in the phone's full-screen
   viewer.
+- Panels on the phone: `.on_phone("<panel>")` after `.panel(..)` in the manifest says the panel
+  has a phone layout (`surface-info.form-factors` lists `phone`; empty means desktop only). The
+  app then lists it in a conversation's panels: for every project, or only in its own project
+  for a project plugin that isn't `app_wide`. Windows and panels without it never reach the
+  phone. There `view.project` is the project folder it's shown for: show that project's
+  things, ahead of the workspace (Tasks uses it as its repo). It's `None` in the Mac's window.
 - Terminals: with `"process"` in the manifest's `capabilities`, spawn a process with
   `host::process_spawn(id, &SpawnOptions {{ pty: Some((24, 80)), .. }})` (an empty `command` is
   the user's login shell) and show it with `terminal(id)`. The host does the emulation, keys,

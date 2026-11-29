@@ -471,7 +471,7 @@ const SETTLED_SECS: u64 = 2;
 pub fn load_all(dir: &str) -> (Vec<Issue>, Vec<String>) {
     let Ok(entries) = host::read_folder(dir) else { return (Vec::new(), Vec::new()) };
     let entries: Vec<Entry> = entries.into_iter().map(Entry::from).collect();
-    load_listed(dir, &entries, |path| host::read_file(path))
+    load_listed(dir, &entries, host::read_file)
 }
 
 /// A folder entry, as `read-folder` gives it (or the scan worker sent it).

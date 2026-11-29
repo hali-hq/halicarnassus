@@ -32,6 +32,10 @@ use crate::plugins::{interests, vector};
 #[derive(Default)]
 pub struct RemoteViews {
     views: BTreeMap<(u64, u64), RemoteView>,
+    /// What the phone is offered, as last built (`catalog_changed`): what
+    /// it may mount. Mirrors `SHARED.catalog`, which connection threads
+    /// read for the Welcome: `catalog_changed` sets both.
+    catalog: proto::Catalog,
     _epoch: Option<Subscription>,
 }
 
@@ -47,6 +51,8 @@ struct RemoteView {
     width: f32,
     height: f32,
     form_factor: t::FormFactor,
+    /// The project the phone shows it for (`view-info.project`).
+    project: Option<String>,
     /// The epoch, plugin generation and size of its last render.
     rendered: Option<(u64, u64, (f32, f32))>,
     /// The tree the phone has, as the plugin rendered it, and its revision.
@@ -74,6 +80,7 @@ impl RemoteView {
             width: self.width,
             height: self.height,
             form_factor: self.form_factor,
+            project: self.project.clone(),
         }
     }
 }
@@ -86,7 +93,60 @@ pub(super) fn init(cx: &mut App) {
             arm_flush(cx);
         }
     });
-    cx.set_global(RemoteViews { views: BTreeMap::new(), _epoch: Some(epoch) });
+    let catalog = catalog(cx);
+    cx.set_global(RemoteViews { views: BTreeMap::new(), catalog, _epoch: Some(epoch) });
+}
+
+/// The catalog changed: what the phone may mount from now on. A mounted
+/// view it no longer offers (its plugin stopped, or reloaded without a
+/// phone layout) goes, with `Event::ViewGone` and
+/// `not_offered`: the phone mounts it again if a later catalog offers it.
+pub(super) fn set_catalog(catalog: proto::Catalog, cx: &mut App) {
+    if !cx.has_global::<RemoteViews>() {
+        return;
+    }
+    let views = cx.global_mut::<RemoteViews>();
+    views.catalog = catalog;
+    let gone: Vec<(u64, u64)> = (views.views.iter())
+        .filter(|(_, v)| !views.catalog.offers(&v.reference, v.project.as_deref()))
+        .map(|(key, _)| *key)
+        .collect();
+    for key in gone {
+        let Some(view) = cx.global_mut::<RemoteViews>().views.remove(&key) else { continue };
+        interests::forget_view(view.view_id, cx);
+        let reason = "The Mac doesn't offer this panel to the phone any more.".to_owned();
+        let gone =
+            ServerMessage::Event(proto::Event::ViewGone { view: key.1, reason, not_offered: true });
+        if let (Some(conn), Ok(json)) = (cx.global::<Remote>().conns.get(&key.0), encode(&gone)) {
+            conn.out.send_json(json);
+        }
+    }
+}
+
+/// The projects the phone was sent changed: views mounted for one that's
+/// gone end (`Event::ViewGone`).
+pub(super) fn projects_changed(cx: &mut App) {
+    if !cx.has_global::<RemoteViews>() {
+        return;
+    }
+    let projects = &cx.global::<Remote>().sent_projects;
+    let gone: Vec<(u64, u64)> = (cx.global::<RemoteViews>().views.iter())
+        .filter(|(_, v)| v.project.as_ref().is_some_and(|p| !projects.iter().any(|s| s.path == *p)))
+        .map(|(key, _)| *key)
+        .collect();
+    for key in gone {
+        let Some(view) = cx.global_mut::<RemoteViews>().views.remove(&key) else { continue };
+        interests::forget_view(view.view_id, cx);
+        let reason = "Its project was removed from the Mac.".to_owned();
+        let gone = ServerMessage::Event(proto::Event::ViewGone {
+            view: key.1,
+            reason,
+            not_offered: false,
+        });
+        if let (Some(conn), Ok(json)) = (cx.global::<Remote>().conns.get(&key.0), encode(&gone)) {
+            conn.out.send_json(json);
+        }
+    }
 }
 
 fn form_factor(form_factor: proto::FormFactor) -> t::FormFactor {
@@ -102,36 +162,75 @@ fn size(v: f32) -> f32 {
     if v.is_finite() { v.clamp(0., 100_000.).round() } else { 0. }
 }
 
-/// `Request::MountView`: resolve `show`, render it and send its tree.
-pub(super) fn mount(
-    conn: u64,
-    handle: u64,
-    show: &str,
-    props: String,
-    (width, height): (f32, f32),
-    form: proto::FormFactor,
-    cx: &mut App,
-) -> Result<(), String> {
-    let views = &cx.global::<RemoteViews>().views;
+/// Why a mount was refused.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Refused {
+    /// The catalog doesn't offer it now (or its plugin hasn't loaded): the
+    /// phone gets `ViewGone` with `not_offered` and mounts it again when a
+    /// catalog does.
+    NotOffered(String),
+    /// Anything else: an error reply.
+    Error(String),
+}
+
+/// What the phone asked to mount (`Request::MountView`).
+pub(super) struct Mount {
+    pub show: String,
+    pub props: String,
+    pub size: (f32, f32),
+    pub form_factor: proto::FormFactor,
+    /// The project it's shown for: one the Mac sent the phone.
+    pub project: Option<String>,
+}
+
+/// `Request::MountView`: check `show` is something the catalog offers the
+/// phone (a fence's panel, or a panel with a phone layout, in its own
+/// project if it has one), render it and send its tree. What the catalog
+/// doesn't offer now is refused as [`Refused::NotOffered`].
+pub(super) fn mount(conn: u64, handle: u64, m: Mount, cx: &mut App) -> Result<(), Refused> {
+    if let Some(project) = &m.project
+        && !cx.global::<Remote>().sent_projects.iter().any(|p| p.path == *project)
+    {
+        return Err(Refused::Error(format!("There's no project at {project}.")));
+    }
+    let remote = cx.global::<RemoteViews>();
+    let views = &remote.views;
     if views.contains_key(&(conn, handle)) {
-        return Err("That view is mounted already.".into());
+        return Err(Refused::Error("That view is mounted already.".into()));
     }
     if views.range((conn, 0)..=(conn, u64::MAX)).count() >= proto::MAX_VIEWS {
-        return Err(format!("A phone may show {} plugin views at once.", proto::MAX_VIEWS));
+        let many = format!("A phone may show {} plugin views at once.", proto::MAX_VIEWS);
+        return Err(Refused::Error(many));
     }
-    let panel = registry::resolve_reference(show, cx)?;
-    // Only what the catalog offers the phone, until panels have a phone
-    // opt-in (T-ex6p): a paired phone mustn't drive any panel it names.
-    let offered = catalog(cx).fences.iter().any(|f| format!("{}/{}", f.plugin, f.panel) == panel);
-    if !offered {
-        return Err(format!("“{panel}” isn't offered to the phone."));
+    // By the catalog, not `resolve_reference`, which goes by the Mac's
+    // active thread for scoped plugins: the phone says which project.
+    let catalog = &remote.catalog;
+    if m.show.split_once(':').is_none_or(|(kind, _)| kind.is_empty()) {
+        return Err(Refused::Error(format!("“{}” isn't a reference (kind:id).", m.show)));
     }
-    if registry::window_of(&panel, cx).is_some() {
-        return Err(format!("“{panel}” opens as a window, not in a pane."));
+    if !catalog.offers(&m.show, m.project.as_deref()) {
+        if let Some(offer) = catalog.panels.iter().find(|p| p.reference() == m.show)
+            && let Some(own) = &offer.project
+        {
+            let only = format!("“{}” is only for the project at {own}.", offer.title);
+            return Err(Refused::Error(only));
+        }
+        // Its plugin may not have loaded yet (after a restart).
+        return Err(Refused::NotOffered(format!("“{}” isn't offered to the phone.", m.show)));
     }
-    let (plugin, surface) =
-        registry::split_qualified(&panel).ok_or_else(|| format!("No panel “{panel}”."))?;
-    let (plugin, surface) = (plugin.to_owned(), surface.to_owned());
+    let (plugin, surface) = match catalog.panels.iter().find(|p| p.reference() == m.show) {
+        Some(offer) => (offer.plugin.clone(), offer.panel.clone()),
+        None => {
+            let claim = (catalog.fences.iter().find(|f| f.reference() == m.show))
+                .ok_or_else(|| Refused::Error(format!("No panel “{}”.", m.show)))?;
+            let panel = format!("{}/{}", claim.plugin, claim.panel);
+            if registry::window_of(&panel, cx).is_some() {
+                return Err(Refused::Error(format!("“{panel}” opens as a window, not in a pane.")));
+            }
+            (claim.plugin.clone(), claim.panel.clone())
+        }
+    };
+    let Mount { show, props, size: (width, height), form_factor: form, project } = m;
     let view_id = {
         let registry = cx.default_global::<registry::PluginRegistry>();
         registry.next_view_id += 1;
@@ -142,11 +241,12 @@ pub(super) fn mount(
         view_id,
         plugin,
         surface,
-        reference: show.to_owned(),
+        reference: show,
         props,
         width: size(width),
         height: size(height),
         form_factor: form_factor(form),
+        project,
         rendered: None,
         nodes: None,
         sent: None,
@@ -245,7 +345,11 @@ fn refresh_view(key: (u64, u64), cx: &mut App) {
         }
         Err(reason) => {
             interests::forget_view(view.view_id, cx);
-            let gone = ServerMessage::Event(proto::Event::ViewGone { view: key.1, reason });
+            let gone = ServerMessage::Event(proto::Event::ViewGone {
+                view: key.1,
+                reason,
+                not_offered: false,
+            });
             encode(&gone).into_iter().collect()
         }
     };
@@ -543,7 +647,7 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
 }
 
 /// What a Welcome and `Event::Catalog` say: the code block languages
-/// running plugins draw.
+/// running plugins draw, and their panels with a phone layout.
 pub(super) fn catalog(cx: &App) -> proto::Catalog {
     let Some(registry) = cx.try_global::<registry::PluginRegistry>() else {
         return proto::Catalog::default();
@@ -557,7 +661,17 @@ pub(super) fn catalog(cx: &App) -> proto::Catalog {
             Some(proto::FenceClaim { language, plugin: plugin.to_owned(), panel: panel.to_owned() })
         })
         .collect();
-    proto::Catalog { fences }
+    let panels = registry
+        .phone_panels(config)
+        .into_iter()
+        .map(|p| proto::PanelOffer {
+            plugin: p.plugin,
+            panel: p.panel,
+            title: p.title,
+            project: p.project,
+        })
+        .collect();
+    proto::Catalog { fences, panels }
 }
 
 /// A built-in icon as a vector scene (`Request::Icon`), its strokes and

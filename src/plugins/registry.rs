@@ -287,6 +287,40 @@ impl PluginEntry {
     }
 }
 
+/// A panel the phone may show ([`PluginRegistry::phone_panels`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhonePanel {
+    pub plugin: String,
+    pub panel: String,
+    pub title: String,
+    /// A scoped project plugin's repo: shown in that project only.
+    pub project: Option<String>,
+}
+
+/// [`PluginRegistry::phone_panels`] of these plugins.
+fn phone_panels_of<'a>(entries: impl Iterator<Item = &'a PluginEntry>) -> Vec<PhonePanel> {
+    let mut out: Vec<PhonePanel> = entries
+        .filter_map(|e| Some((e, e.manifest.as_ref()?)))
+        .flat_map(|(entry, m)| {
+            let project = entry
+                .scoped()
+                .then(|| entry.project_root().map(|p| p.display().to_string()))
+                .flatten();
+            m.panels
+                .iter()
+                .filter(|p| p.window.is_none() && p.form_factors.contains(&t::FormFactor::Phone))
+                .map(move |p| PhonePanel {
+                    plugin: m.id.clone(),
+                    panel: p.name.clone(),
+                    title: p.title.clone(),
+                    project: project.clone(),
+                })
+        })
+        .collect();
+    out.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.plugin.cmp(&b.plugin)));
+    out
+}
+
 /// A node drawn as a slider (`sliders`): see [`PluginRegistry::slider`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Slider {
@@ -642,6 +676,15 @@ impl PluginRegistry {
                 Some((language, panel))
             })
             .collect()
+    }
+
+    /// Panels of running plugins with a phone layout
+    /// (`surface-info.form-factors` has `phone`), for the phone's catalog,
+    /// by title. A [`PhonePanel::project`] is a scoped project plugin's repo;
+    /// the rest work in every project (an app-wide project plugin too, as on
+    /// the Mac). Windows are left out.
+    pub fn phone_panels(&self, config: &UiConfig) -> Vec<PhonePanel> {
+        phone_panels_of(self.active_entries(config).filter(|e| e.running()))
     }
 
     /// Panels that show a kind of reference ("<plugin-id>/<panel>"): they
@@ -1393,6 +1436,7 @@ fn to_layout(event: t::UiEvent, cx: &mut App) -> bool {
         width: 0.,
         height: 0.,
         form_factor: t::FormFactor::Desktop,
+        project: None,
     };
     dispatch(&plugin, Some(&info), event, cx);
     true
@@ -3046,12 +3090,59 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn phone_panels_are_the_opted_in_pane_panels_with_scoped_ones_projects() {
+        let panel = |name: &str, title: &str, phone: bool, window| t::SurfaceInfo {
+            name: name.into(),
+            title: title.into(),
+            description: String::new(),
+            window,
+            form_factors: if phone { vec![t::FormFactor::Phone] } else { Vec::new() },
+        };
+        let with = |mut e: PluginEntry, panels| {
+            e.manifest.as_mut().expect("a manifest").panels = panels;
+            e
+        };
+        let builtin = with(
+            entry("notes", Origin::Builtin, "hal.notes"),
+            vec![
+                panel("list", "Notes", true, None),
+                panel("desk", "Desk only", false, None),
+                panel("pick", "Picker", true, Some(t::WindowSize::Compact)),
+            ],
+        );
+        let scoped = with(
+            entry("checks", Origin::Project, "site.checks"),
+            vec![panel("checks", "Checks", true, None)],
+        );
+        let mut wide = with(
+            entry("tasks", Origin::Project, "me.tasks"),
+            vec![panel("tasks", "Tasks", true, None)],
+        );
+        wide.manifest.as_mut().expect("a manifest").app_wide = true;
+        let panels = phone_panels_of([&builtin, &scoped, &wide].into_iter());
+        let got: Vec<(&str, &str, Option<&str>)> = panels
+            .iter()
+            .map(|p| (p.plugin.as_str(), p.panel.as_str(), p.project.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("site.checks", "checks", Some("/repo")),
+                ("hal.notes", "list", None),
+                ("me.tasks", "tasks", None),
+            ],
+            "by title; windows and desktop-only panels left out; app-wide is everywhere"
+        );
+    }
+
+    #[test]
     fn a_surface_is_found_by_its_qualified_id() {
         let surface = |name: &str, window| t::SurfaceInfo {
             name: name.into(),
             title: String::new(),
             description: String::new(),
             window,
+            form_factors: Vec::new(),
         };
         let mut m = project_entry(false).manifest.expect("a manifest");
         m.id = "hal.a".into();
@@ -3364,6 +3455,7 @@ pub(crate) mod tests {
             title: title.into(),
             description: String::new(),
             window: None,
+            form_factors: Vec::new(),
         };
         let mut builtin = entry("github-pr", Origin::Builtin, "hal.github-pr");
         builtin.manifest.as_mut().unwrap().panels = vec![panel("pr", "PR")];
