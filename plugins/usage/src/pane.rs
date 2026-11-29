@@ -57,10 +57,11 @@ const MAX_PPS: f64 = 200.;
 const MENU_THREADS: usize = 15;
 /// Colors of the stacked parts: read, written, uncached input, output,
 /// and a cost with no tokens to split it by.
-const PART_COLORS: [&str; 5] = ["success", "warning", "info", "accent", "text-faint"];
+pub(crate) const PART_COLORS: [&str; 5] = ["success", "warning", "info", "accent", "text-faint"];
 /// The subagents' lane.
 const SUB_COLOR: &str = "text-muted";
-const PART_NAMES: [&str; 5] = ["cache read", "cache written", "uncached input", "output", "cost"];
+pub(crate) const PART_NAMES: [&str; 5] =
+    ["cache read", "cache written", "uncached input", "output", "cost"];
 
 /// What a pane shows, as its reference's id says.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -943,7 +944,7 @@ fn message(title: &str, detail: Option<&str>) -> El {
 }
 
 /// "in 1.2k · read 2.3M · written 120k · out 45k" (no cache parts without a cache).
-fn token_line(t: &Tokens, cache: bool) -> String {
+pub(crate) fn token_line(t: &Tokens, cache: bool) -> String {
     let mut parts = vec![format!("in {}", format_tokens(t.input))];
     if cache {
         parts.push(format!("read {}", format_tokens(t.read)));
@@ -1005,7 +1006,7 @@ fn totals(usage: &Usage) -> El {
 }
 
 /// What's missing or estimated, if anything.
-fn note(usage: &Usage) -> Option<String> {
+pub(crate) fn note(usage: &Usage) -> Option<String> {
     if usage.is_empty() && usage.timeless == 0 {
         return None;
     }
@@ -1039,7 +1040,7 @@ fn note(usage: &Usage) -> Option<String> {
 
 /// A bar's stacked parts (read, written, input, output, cost alone) in
 /// dollars or tokens.
-fn parts(usage: &Usage, id: BarId, tokens: bool) -> [f64; 5] {
+pub(crate) fn parts(usage: &Usage, id: BarId, tokens: bool) -> [f64; 5] {
     let Some((t, cost, _)) = model::bar_tokens(usage, id) else { return [0.; 5] };
     let w = t.weight();
     // A thread with no tokens recorded at all shows its costs either way.
@@ -1449,16 +1450,16 @@ fn lines(
 /// A bar to draw: where it is (screen px), how tall (any unit), and
 /// whether it's selected.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Span {
-    left: f64,
-    w: f64,
-    h: f64,
-    selected: bool,
+pub(crate) struct Span {
+    pub(crate) left: f64,
+    pub(crate) w: f64,
+    pub(crate) h: f64,
+    pub(crate) selected: bool,
 }
 
 /// Which of `spans` (in order) to draw: of each run that would overlap,
 /// the selected one, else the tallest.
-fn thin_runs(spans: &[Span]) -> Vec<usize> {
+pub(crate) fn thin_runs(spans: &[Span]) -> Vec<usize> {
     let mut kept: Vec<usize> = Vec::new();
     for (i, span) in spans.iter().enumerate() {
         match kept.last_mut() {
@@ -1476,7 +1477,7 @@ fn thin_runs(spans: &[Span]) -> Vec<usize> {
 
 /// One point per pixel column (the last in it), and always the first: a
 /// long thread zoomed out has many requests to a column.
-fn thin(points: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+pub(crate) fn thin(points: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
     let mut out: Vec<(f32, f32)> = Vec::with_capacity(points.len().min(4096));
     for p in points {
         let n = out.len();
@@ -1496,7 +1497,7 @@ fn clip(points: &[(f32, f32)], width: f32) -> Vec<(f32, f32)> {
 }
 
 /// "14:05", local time.
-fn clock(ms: u64, utc_offset: i32) -> String {
+pub(crate) fn clock(ms: u64, utc_offset: i32) -> String {
     let secs = i64::try_from(ms / 1000).unwrap_or(i64::MAX) + i64::from(utc_offset);
     let day = secs.rem_euclid(86_400);
     format!("{:02}:{:02}", day / 3600, (day % 3600) / 60)
@@ -1512,7 +1513,7 @@ fn req_tip(r: &model::Request) -> String {
 }
 
 /// A bar's tooltip: what it cost and used.
-fn bar_tip(usage: &Usage, id: BarId) -> String {
+pub(crate) fn bar_tip(usage: &Usage, id: BarId) -> String {
     let Some((t, cost, saved)) = model::bar_tokens(usage, id) else { return String::new() };
     let est = usage.turns.get(id.turn).is_some_and(|turn| match id.request {
         Some(ri) => turn.requests.get(ri).is_some_and(|r| r.rate.is_some()),

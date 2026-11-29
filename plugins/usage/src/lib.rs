@@ -39,6 +39,7 @@ mod fixture;
 mod model;
 mod overview;
 mod pane;
+mod phone;
 
 use model::{
     Axis, Input, ModelIn, ModelPriceEntry, ModelRate, RequestIn, Tokens, TurnIn, TurnMetaInput,
@@ -173,6 +174,10 @@ struct UsagePlugin {
     fixture: bool,
     /// Last `(menu, filter)` pair used to claim conditional keys (`MENU_ONLY`).
     claimed_keys: Option<(bool, bool)>,
+    /// Per-view state for remote phone/tablet mounts, isolated from desktop's
+    /// `host::views()` / `ViewsChanged` pruning.
+    remote_panes: HashMap<u64, phone::RemotePane>,
+    remote_tick: u64,
 }
 
 /// How often the costly steps ran (`stats`), to check that streaming
@@ -193,6 +198,8 @@ impl Plugin for UsagePlugin {
                 "Cost, tokens and prompt cache across threads and turn by turn, and what the cache saved",
             )
             .panel(PANE, PANE_TITLE)
+            .on_phone_in(PANE, PanelScope::App)
+            .panel_icon(PANE, "columns")
             .viewer(KIND, PANE)
             .panel(SUMMARY, "Token usage: summary")
             .command("open-pane", PANE_TITLE, Some("alt-cmd-u"))
@@ -253,6 +260,7 @@ impl Plugin for UsagePlugin {
         STATS.renders.fetch_add(1, Relaxed);
         self.declare(Some(view));
         match view.surface.as_str() {
+            PANE if phone::is_touch_form_factor(view.form_factor) => self.phone_pane(view),
             PANE => self.pane(view),
             SUMMARY => match prop(view, "thread").filter(|t| !t.is_empty()) {
                 Some(thread) => self.summary(&thread),
@@ -263,6 +271,14 @@ impl Plugin for UsagePlugin {
     }
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
+        if let Some(view) =
+            view.filter(|v| v.surface == PANE && phone::is_touch_form_factor(v.form_factor))
+        {
+            if let UiEvent::Action(action) = event {
+                self.phone_action(view.id, &action);
+            }
+            return;
+        }
         if let Some(view) = view.filter(|v| v.surface == PANE) {
             self.panes.learn(view.id);
             self.view = Some(view.id);
@@ -328,7 +344,12 @@ impl UsagePlugin {
     /// from re-rendering while unrelated threads stream.
     fn declare(&self, view: Option<&ViewInfo>) {
         let mut shown: Vec<String> = self.threads.keys().cloned().collect();
-        if let Some(view) = view {
+        for remote in self.remote_panes.values() {
+            shown.extend(remote.source.thread());
+        }
+        if let Some(view) = view
+            && !(view.surface == PANE && phone::is_touch_form_factor(view.form_factor))
+        {
             shown.extend(thread_of(view));
         }
         interests::subscribe(&[
@@ -340,6 +361,26 @@ impl UsagePlugin {
         ]);
         if let Some(view) = view {
             match view.surface.as_str() {
+                PANE if phone::is_touch_form_factor(view.form_factor) => {
+                    let source =
+                        self.remote_panes.get(&view.id).map_or(&Source::Overview, |r| &r.source);
+                    match source {
+                        Source::Thread(thread) => {
+                            let own = vec![thread.clone()];
+                            interests::subscribe_view(
+                                view.id,
+                                &[
+                                    Interest::all(Topic::Models),
+                                    Interest::threads(Topic::Threads, own.clone()),
+                                    Interest::threads(Topic::ThreadItems, own),
+                                ],
+                            );
+                        }
+                        Source::Overview | Source::Launcher | Source::Follow => {
+                            interests::subscribe_view(view.id, &[Interest::all(Topic::Models)]);
+                        }
+                    }
+                }
                 PANE => match Source::of(view) {
                     Source::Overview | Source::Launcher => {
                         let menu_open = self.panes.get(view.id).is_some_and(|p| p.menu);
@@ -388,7 +429,7 @@ impl UsagePlugin {
     /// Drop the threads no view shows any more (also when a following pane
     /// moves to another thread).
     pub(crate) fn forget_threads(&mut self) {
-        let shown: Vec<String> = host::views()
+        let mut shown: Vec<String> = host::views()
             .into_iter()
             .filter(|v| v.plugin == ID)
             .filter_map(|v| {
@@ -406,6 +447,11 @@ impl UsagePlugin {
                 }
             })
             .collect();
+        for remote in self.remote_panes.values() {
+            if let Source::Thread(thread) = &remote.source {
+                shown.push(thread.clone());
+            }
+        }
         self.threads.retain(|t, _| shown.contains(t));
     }
 

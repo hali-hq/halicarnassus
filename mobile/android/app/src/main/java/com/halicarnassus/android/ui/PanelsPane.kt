@@ -59,6 +59,7 @@ import com.halicarnassus.android.data.Machine
 import com.halicarnassus.android.data.MountedViewState
 import com.halicarnassus.core.ConnectionState
 import com.halicarnassus.core.PanelInfo
+import com.halicarnassus.core.PanelScope
 import com.halicarnassus.core.ProjectInfo
 import com.halicarnassus.core.UiScroll
 import com.halicarnassus.core.UiTree
@@ -74,6 +75,25 @@ internal fun resolveSelectedPanel(panels: List<PanelInfo>, selectedShow: String?
     return panels.first()
 }
 
+/**
+ * Cache/mount key for a panel view: thread-scoped panels key per thread so
+ * switching conversations within the same project keeps project panels mounted
+ * while mounting each conversation's own thread panels separately.
+ */
+internal fun panelMountKey(show: String, scope: PanelScope, threadId: String?): String =
+    if (scope == PanelScope.THREAD) "$show@${threadId.orEmpty()}" else show
+
+/** `(project, thread)` context passed to `mountView` for [scope]. */
+internal fun mountContextForScope(
+    scope: PanelScope,
+    project: String?,
+    threadId: String?,
+): Pair<String?, String?> = when (scope) {
+    PanelScope.APP -> null to null
+    PanelScope.PROJECT -> project to null
+    PanelScope.THREAD -> project to threadId
+}
+
 private class LivePanel(
     val handle: ULong,
     val state: StateFlow<MountedViewState>,
@@ -83,7 +103,8 @@ private class LivePanel(
 
 /**
  * Owns mounted plugin panel views, last-rendered tree cache, selected tab, and
- * full-screen [VectorViewer] state for one `(machine, project)` scope. Lives on
+ * full-screen [VectorViewer] state for one `(machine, project)` scope (or one
+ * full-screen app-wide panel when [project] is `null`). Lives on
  * [PanelsViewModel] so rotation and same-project thread switches keep views
  * alive without unmount/remount flicker, while capping live views at
  * [MAX_LIVE_PANELS] and unmounting all on [dispose].
@@ -91,7 +112,7 @@ private class LivePanel(
 @Stable
 class PanelsHost(
     val machine: Machine,
-    val project: String,
+    val project: String? = null,
 ) {
     private val live = LinkedHashMap<String, LivePanel>(8, 0.75f, true)
     private val cache = LinkedHashMap<String, UiTree>(8, 0.75f, true)
@@ -105,10 +126,13 @@ class PanelsHost(
 
     fun ensureMounted(
         show: String,
+        scope: PanelScope,
         widthDp: Float,
         heightDp: Float,
+        threadId: String? = null,
     ): StateFlow<MountedViewState>? {
-        val existing = live[show]
+        val key = panelMountKey(show, scope, threadId)
+        val existing = live[key]
         if (existing != null) {
             if (existing.widthDp != widthDp || existing.heightDp != heightDp) {
                 existing.widthDp = widthDp
@@ -117,9 +141,17 @@ class PanelsHost(
             }
             return existing.state
         }
-        val mounted = machine.mountView(show, "{}", widthDp, heightDp, project = project) ?: return null
+        val (mountProject, mountThread) = mountContextForScope(scope, project, threadId)
+        val mounted = machine.mountView(
+            show,
+            "{}",
+            widthDp,
+            heightDp,
+            project = mountProject,
+            thread = mountThread,
+        ) ?: return null
         val entry = LivePanel(mounted.first, mounted.second, widthDp, heightDp)
-        live[show] = entry
+        live[key] = entry
         while (live.size > MAX_LIVE_PANELS) {
             val oldestKey = live.keys.firstOrNull() ?: break
             val oldest = live.remove(oldestKey) ?: break
@@ -129,28 +161,40 @@ class PanelsHost(
     }
 
     /** Unmount and remount [show] from scratch (used by Retry after `ViewUpdate.Gone`). */
-    fun remount(show: String, widthDp: Float, heightDp: Float) {
-        live.remove(show)?.let { machine.unmountView(it.handle) }
-        cache.remove(show)
+    fun remount(
+        show: String,
+        scope: PanelScope,
+        widthDp: Float,
+        heightDp: Float,
+        threadId: String? = null,
+    ) {
+        val key = panelMountKey(show, scope, threadId)
+        live.remove(key)?.let { machine.unmountView(it.handle) }
+        cache.remove(key)
         if (widthDp > 0f && heightDp > 0f) {
-            ensureMounted(show, widthDp, heightDp)
+            ensureMounted(show, scope, widthDp, heightDp, threadId)
         }
     }
 
-    fun liveState(show: String): StateFlow<MountedViewState>? = live[show]?.state
+    fun liveState(key: String): StateFlow<MountedViewState>? = live[key]?.state
 
-    fun cached(show: String): UiTree? = cache[show]
+    fun anyWaiting(): Boolean = live.values.any {
+        val st = it.state.value
+        st is MountedViewState.Gone && st.waiting
+    }
 
-    fun putCache(show: String, tree: UiTree) {
-        cache[show] = tree
+    fun cached(key: String): UiTree? = cache[key]
+
+    fun putCache(key: String, tree: UiTree) {
+        cache[key] = tree
         while (cache.size > MAX_CACHED_PANELS) {
             val oldest = cache.keys.firstOrNull() ?: break
             cache.remove(oldest)
         }
     }
 
-    fun removeCache(show: String) {
-        cache.remove(show)
+    fun removeCache(key: String) {
+        cache.remove(key)
     }
 
     fun openVector(
@@ -173,13 +217,13 @@ class PanelsHost(
     }
 
     private companion object {
-        const val MAX_LIVE_PANELS = 4
-        const val MAX_CACHED_PANELS = 8
+        const val MAX_LIVE_PANELS = 6
+        const val MAX_CACHED_PANELS = 12
     }
 }
 
 /** ViewModel keeping [PanelsHost] alive across rotation and same-project thread switches. */
-class PanelsViewModel(machine: Machine, project: String) : ViewModel() {
+class PanelsViewModel(machine: Machine, project: String? = null) : ViewModel() {
     val host = PanelsHost(machine, project)
 
     override fun onCleared() {
@@ -197,6 +241,7 @@ fun PanelsPane(
     machine: Machine,
     projectName: String,
     projectInfo: ProjectInfo?,
+    threadId: String?,
     panels: List<PanelInfo>,
     catalogLoaded: Boolean,
     host: PanelsHost,
@@ -218,7 +263,6 @@ fun PanelsPane(
 
     var widthDp by remember { mutableFloatStateOf(0f) }
     var heightDp by remember { mutableFloatStateOf(0f) }
-    var retryToken by remember { mutableStateOf(0) }
 
     Column(
         modifier
@@ -277,12 +321,14 @@ fun PanelsPane(
         ) {
             when {
                 selected == null -> {
-                    val waitingView = host.selectedShow
-                        ?.let { host.liveState(it) }
+                    val selectedKey = host.selectedShow?.let { show ->
+                        host.liveState(show) ?: threadId?.let { host.liveState("$show@$it") }
+                    }
+                    val waitingView = selectedKey
                         ?.collectAsStateWithLifecycle()
                         ?.value
                         ?.let { it is MountedViewState.Gone && it.waiting }
-                        ?: false
+                        ?: host.anyWaiting()
                     when {
                         waitingView -> {
                             PanelsLoadingState(label = stringResource(R.string.panels_loading))
@@ -304,76 +350,17 @@ fun PanelsPane(
                         }
                     }
                 }
-                else -> key(selected.show, retryToken) {
-                    val mountedFlow = remember(selected.show, widthDp, heightDp, retryToken) {
-                        if (widthDp > 0f && heightDp > 0f) {
-                            host.ensureMounted(selected.show, widthDp, heightDp)
-                        } else {
-                            null
-                        }
-                    }
-                    val viewState = mountedFlow?.collectAsStateWithLifecycle()?.value ?: MountedViewState.Loading
-                    val cached = host.cached(selected.show)
-                    val isOffline = connection !is ConnectionState.Connected
-
-                    when (viewState) {
-                        is MountedViewState.Ready -> {
-                            LaunchedEffect(selected.show, viewState.tree) {
-                                host.putCache(selected.show, viewState.tree)
-                            }
-                            PanelTreeContent(
-                                tree = viewState.tree,
-                                title = selected.title,
-                                machine = machine,
-                                host = host,
-                                showOfflineStrip = isOffline,
-                            )
-                        }
-                        MountedViewState.Loading -> {
-                            when {
-                                cached != null -> {
-                                    PanelTreeContent(
-                                        tree = cached,
-                                        title = selected.title,
-                                        machine = machine,
-                                        host = host,
-                                        showOfflineStrip = isOffline,
-                                    )
-                                }
-                                isOffline -> {
-                                    PanelsOfflineState(
-                                        body = stringResource(R.string.panels_offline_one, selected.title),
-                                        onRetry = machine::retry,
-                                    )
-                                }
-                                else -> {
-                                    PanelsLoadingState(
-                                        label = stringResource(R.string.panels_loading_one, selected.title),
-                                    )
-                                }
-                            }
-                        }
-                        is MountedViewState.Gone -> {
-                            if (viewState.waiting) {
-                                // Mac plugins are still loading (e.g. after a restart in place):
-                                // keep the handle and cached tree intact while core waits to remount.
-                                PanelsLoadingState(
-                                    label = stringResource(R.string.panels_loading_one, selected.title),
-                                )
-                            } else {
-                                LaunchedEffect(selected.show) { host.removeCache(selected.show) }
-                                PanelsGoneState(
-                                    title = stringResource(R.string.panels_unavailable, selected.title),
-                                    reason = viewState.reason.takeIf { it.isNotBlank() },
-                                    onRetry = {
-                                        host.remount(selected.show, widthDp, heightDp)
-                                        retryToken++
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
+                else -> MountedPanelView(
+                    show = selected.show,
+                    scope = selected.scope,
+                    threadId = threadId,
+                    title = selected.title,
+                    widthDp = widthDp,
+                    heightDp = heightDp,
+                    machine = machine,
+                    host = host,
+                    connection = connection,
+                )
             }
         }
     }
@@ -386,6 +373,97 @@ fun PanelsPane(
             onHotspotAction = current.onHotspotAction,
             onDismiss = host::closeVector,
         )
+    }
+}
+
+/**
+ * Shared mounted-panel body used by both the right-hand [PanelsPane] and
+ * full-screen [AppPanelScreen]: handles mounting/resizing, tree caching,
+ * loading, offline, waiting (restart), and final gone states.
+ */
+@Composable
+internal fun MountedPanelView(
+    show: String,
+    scope: PanelScope,
+    threadId: String?,
+    title: String,
+    widthDp: Float,
+    heightDp: Float,
+    machine: Machine,
+    host: PanelsHost,
+    connection: ConnectionState,
+) {
+    val mountKey = remember(show, scope, threadId) { panelMountKey(show, scope, threadId) }
+    var retryToken by remember(mountKey) { mutableStateOf(0) }
+    key(mountKey, retryToken) {
+        val mountedFlow = remember(mountKey, widthDp, heightDp, retryToken) {
+            if (widthDp > 0f && heightDp > 0f) {
+                host.ensureMounted(show, scope, widthDp, heightDp, threadId)
+            } else {
+                null
+            }
+        }
+        val viewState = mountedFlow?.collectAsStateWithLifecycle()?.value ?: MountedViewState.Loading
+        val cached = host.cached(mountKey)
+        val isOffline = connection !is ConnectionState.Connected
+
+        when (viewState) {
+            is MountedViewState.Ready -> {
+                LaunchedEffect(mountKey, viewState.tree) {
+                    host.putCache(mountKey, viewState.tree)
+                }
+                PanelTreeContent(
+                    tree = viewState.tree,
+                    title = title,
+                    machine = machine,
+                    host = host,
+                    showOfflineStrip = isOffline,
+                )
+            }
+            MountedViewState.Loading -> {
+                when {
+                    cached != null -> {
+                        PanelTreeContent(
+                            tree = cached,
+                            title = title,
+                            machine = machine,
+                            host = host,
+                            showOfflineStrip = isOffline,
+                        )
+                    }
+                    isOffline -> {
+                        PanelsOfflineState(
+                            body = stringResource(R.string.panels_offline_one, title),
+                            onRetry = machine::retry,
+                        )
+                    }
+                    else -> {
+                        PanelsLoadingState(
+                            label = stringResource(R.string.panels_loading_one, title),
+                        )
+                    }
+                }
+            }
+            is MountedViewState.Gone -> {
+                if (viewState.waiting) {
+                    // Mac plugins are still loading (e.g. after a restart in place):
+                    // keep the handle and cached tree intact while core waits to remount.
+                    PanelsLoadingState(
+                        label = stringResource(R.string.panels_loading_one, title),
+                    )
+                } else {
+                    LaunchedEffect(mountKey) { host.removeCache(mountKey) }
+                    PanelsGoneState(
+                        title = stringResource(R.string.panels_unavailable, title),
+                        reason = viewState.reason.takeIf { it.isNotBlank() },
+                        onRetry = {
+                            host.remount(show, scope, widthDp, heightDp, threadId)
+                            retryToken++
+                        },
+                    )
+                }
+            }
+        }
     }
 }
 

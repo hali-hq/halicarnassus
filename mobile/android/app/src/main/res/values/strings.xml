@@ -218,9 +218,11 @@
     <string name="mode_full_access_body">Never asks</string>
     <!-- The drawer: Macs, their projects and threads, and the conversation over it. -->
     <string name="action_open_drawer">Open threads</string>
+    <string name="action_open_navigation">Open drawer</string>
     <string name="action_close_drawer">Back to the conversation</string>
     <string name="action_open_panels">Open panels</string>
     <string name="action_close_panels">Close panels</string>
+    <string name="drawer_panels">Panels</string>
     <string name="panels_title">Panels</string>
     <string name="panels_loading">Loading panels…</string>
     <string name="panels_loading_one">Loading %1$s…</string>

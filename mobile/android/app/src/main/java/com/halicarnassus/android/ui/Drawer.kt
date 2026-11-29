@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -76,23 +77,30 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.halicarnassus.android.R
 import com.halicarnassus.android.data.Machine
 import com.halicarnassus.core.ConnectionState
+import com.halicarnassus.core.PanelInfo
 import com.halicarnassus.core.ProjectInfo
 import com.halicarnassus.core.ThreadInfo
 
 /** The conversation on screen: a thread on one Mac. */
 data class OpenThread(val hostId: String, val thread: String)
 
+/** An app-wide plugin panel open full screen in the conversation's place. */
+data class OpenAppPanel(val hostId: String, val show: String, val title: String)
+
 /**
- * The drawer under the conversation: full-width projects and threads with a
- * header dropdown switcher for paired Macs and Settings at the top right.
+ * The drawer under the conversation: full-width app-wide panels (when any),
+ * projects and threads with a header dropdown switcher for paired Macs and
+ * Settings at the top right.
  */
 @Composable
 fun MachinesDrawer(
     machines: List<Machine>,
     active: String?,
     current: OpenThread?,
+    currentPanel: OpenAppPanel?,
     onSelectMac: (String) -> Unit,
     onOpenThread: (OpenThread) -> Unit,
+    onOpenPanel: (OpenAppPanel) -> Unit,
     onNewThread: (hostId: String, project: String) -> Unit,
     onAddMac: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -125,7 +133,11 @@ fun MachinesDrawer(
                             MachineProjectsBody(
                                 machine = machine,
                                 current = current?.thread?.takeIf { current.hostId == machine.hostId },
+                                currentPanelShow = currentPanel?.show?.takeIf { currentPanel.hostId == machine.hostId },
                                 onOpenThread = { onOpenThread(OpenThread(machine.hostId, it)) },
+                                onOpenPanel = { panel ->
+                                    onOpenPanel(OpenAppPanel(machine.hostId, panel.show, panel.title))
+                                },
                                 onNewThread = { onNewThread(machine.hostId, it) },
                                 folded = { "${machine.hostId}:$it" in folded },
                                 onToggleFold = {
@@ -486,13 +498,16 @@ private fun AttentionCountPill(count: Int, color: Color) {
 private fun MachineProjectsBody(
     machine: Machine,
     current: String?,
+    currentPanelShow: String?,
     onOpenThread: (String) -> Unit,
+    onOpenPanel: (PanelInfo) -> Unit,
     onNewThread: (String) -> Unit,
     folded: (String) -> Boolean,
     onToggleFold: (String) -> Unit,
 ) {
     val colors = HalTheme.colors
     val connection by machine.connection.collectAsStateWithLifecycle()
+    val appPanels by machine.appPanels.collectAsStateWithLifecycle()
     val projects by machine.projects.collectAsStateWithLifecycle()
     val threads by machine.threads.collectAsStateWithLifecycle()
     val pending by machine.pending.collectAsStateWithLifecycle()
@@ -521,52 +536,169 @@ private fun MachineProjectsBody(
             HorizontalDivider(color = colors.border)
         }
         when {
-            projects.isEmpty() && connection !is ConnectionState.Connected -> Box(
+            projects.isEmpty() && appPanels.isEmpty() && connection !is ConnectionState.Connected -> Box(
                 Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
             ) { PulsingDot(size = 10.dp) }
-            projects.isEmpty() -> EmptyState(stringResource(R.string.projects_empty))
+            projects.isEmpty() && appPanels.isEmpty() -> EmptyState(stringResource(R.string.projects_empty))
             else -> LazyColumn(
                 Modifier.fillMaxSize(),
                 contentPadding = WindowInsets.navigationBars.asPaddingValues(),
             ) {
-                item(key = "heading", contentType = "heading") {
-                    Text(
-                        stringResource(R.string.drawer_projects).uppercase(),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.textFaint,
-                        modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 2.dp),
-                    )
-                }
-                for (project in projects) {
-                    val mine = rows[project.path].orEmpty()
-                    val open = !folded(project.path)
-                    item(key = "p:${project.path}", contentType = "project") {
-                        ProjectHeader(
-                            project = project,
-                            rows = mine,
-                            open = open,
-                            onToggle = { onToggleFold(project.path) },
-                            onNewThread = { onNewThread(project.path) },
+                if (appPanels.isNotEmpty()) {
+                    item(key = "panels-heading", contentType = "heading") {
+                        Text(
+                            stringResource(R.string.drawer_panels).uppercase(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textFaint,
+                            modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 4.dp),
                         )
                     }
-                    if (open) {
-                        items(mine, key = { "t:${it.thread.id}" }, contentType = { "thread" }) { row ->
-                            DrawerThreadRow(row, selected = row.thread.id == current) { onOpenThread(row.thread.id) }
+                    items(appPanels, key = { "panel:${it.show}" }, contentType = { "app-panel" }) { panel ->
+                        DrawerPanelRow(
+                            machine = machine,
+                            panel = panel,
+                            iconName = panel.icon,
+                            selected = panel.show == currentPanelShow,
+                            onClick = { onOpenPanel(panel) },
+                        )
+                    }
+                    item(key = "panels-divider", contentType = "divider") {
+                        HorizontalDivider(
+                            Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            color = colors.border,
+                        )
+                    }
+                }
+                if (projects.isNotEmpty()) {
+                    item(key = "heading", contentType = "heading") {
+                        Text(
+                            stringResource(R.string.drawer_projects).uppercase(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textFaint,
+                            modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 2.dp),
+                        )
+                    }
+                    for (project in projects) {
+                        val mine = rows[project.path].orEmpty()
+                        val open = !folded(project.path)
+                        item(key = "p:${project.path}", contentType = "project") {
+                            ProjectHeader(
+                                project = project,
+                                rows = mine,
+                                open = open,
+                                onToggle = { onToggleFold(project.path) },
+                                onNewThread = { onNewThread(project.path) },
+                            )
                         }
-                        if (mine.isEmpty()) {
-                            item(key = "e:${project.path}", contentType = "empty") {
-                                Text(
-                                    stringResource(R.string.threads_empty),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = colors.textFaint,
-                                    modifier = Modifier.padding(start = 42.dp, top = 2.dp, bottom = 6.dp),
-                                )
+                        if (open) {
+                            items(mine, key = { "t:${it.thread.id}" }, contentType = { "thread" }) { row ->
+                                DrawerThreadRow(row, selected = row.thread.id == current) { onOpenThread(row.thread.id) }
+                            }
+                            if (mine.isEmpty()) {
+                                item(key = "e:${project.path}", contentType = "empty") {
+                                    Text(
+                                        stringResource(R.string.threads_empty),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.textFaint,
+                                        modifier = Modifier.padding(start = 42.dp, top = 2.dp, bottom = 6.dp),
+                                    )
+                                }
                             }
                         }
                     }
+                } else if (connection is ConnectionState.Connected) {
+                    item(key = "projects-empty", contentType = "empty") {
+                        Text(
+                            stringResource(R.string.projects_empty),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textFaint,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        )
+                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DrawerPanelRow(
+    machine: Machine,
+    panel: PanelInfo,
+    iconName: String?,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 1.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) colors.selection else Color.Transparent)
+            .clickable(role = Role.Button) {
+                HalHaptics.click(view)
+                onClick()
+            }
+            .heightIn(min = 44.dp)
+            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .semantics { this.selected = selected },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        PanelIconBadge(machine = machine, iconName = iconName, selected = selected)
+        Text(
+            panel.title,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = if (selected) colors.text else colors.text.copy(alpha = 0.92f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun PanelIconBadge(
+    machine: Machine,
+    iconName: String?,
+    selected: Boolean,
+) {
+    val colors = HalTheme.colors
+    val tint = if (selected) colors.accent else colors.textMuted
+    val bg = if (selected) colors.accentSoft else colors.surfaceHover
+    val name = iconName?.takeIf { it.isNotBlank() }
+    val icons by machine.icons.collectAsStateWithLifecycle()
+    val connection by machine.connection.collectAsStateWithLifecycle()
+    val connected = connection is ConnectionState.Connected
+    if (name != null && connected) {
+        LaunchedEffect(machine, name) { machine.requestIcon(name) }
+    }
+    val scene = name?.let { icons[it] }
+    Box(
+        Modifier
+            .size(28.dp)
+            .clip(RoundedCornerShape(7.dp))
+            .background(bg),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (scene != null) {
+            VectorSceneCanvas(
+                scene = scene,
+                currentTint = tint,
+                interactive = false,
+                modifier = Modifier.size(16.dp),
+            )
+        } else {
+            Icon(
+                Icons.Outlined.GridView,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(16.dp),
+            )
         }
     }
 }

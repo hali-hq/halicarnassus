@@ -150,6 +150,10 @@ class Machine internal constructor(
     private val _panels = MutableStateFlow<List<PanelInfo>>(emptyList())
     private val panelsFlow: StateFlow<List<PanelInfo>> = _panels.asStateFlow()
 
+    /** App-wide opted-in phone panels, refreshed whenever the Mac sends a new catalog. */
+    private val _appPanels = MutableStateFlow<List<PanelInfo>>(emptyList())
+    val appPanels: StateFlow<List<PanelInfo>> = _appPanels.asStateFlow()
+
     /** Whether the Mac has sent a catalog (or connected on an older host without one). */
     private val _catalogLoaded = MutableStateFlow(false)
     val catalogLoaded: StateFlow<Boolean> = _catalogLoaded.asStateFlow()
@@ -328,6 +332,7 @@ class Machine internal constructor(
         _icons.value = emptyMap()
         panelsProject = null
         _panels.value = emptyList()
+        _appPanels.value = emptyList()
         _catalogLoaded.value = false
         client.forget()
         disposed = true
@@ -359,6 +364,7 @@ class Machine internal constructor(
     private fun refreshPanels() {
         val target = panelsProject
         _panels.value = if (target == null) emptyList() else orNull { client.panelsFor(target) }.orEmpty()
+        _appPanels.value = orNull { client.appPanels() }.orEmpty()
     }
 
     /**
@@ -371,8 +377,9 @@ class Machine internal constructor(
         widthDp: Float,
         heightDp: Float = 0f,
         project: String? = null,
+        thread: String? = null,
     ): Pair<ULong, StateFlow<MountedViewState>>? {
-        val handle = orNull { client.mountView(show, props, widthDp, heightDp, project) } ?: return null
+        val handle = orNull { client.mountView(show, props, widthDp, heightDp, project, thread) } ?: return null
         val flow = MutableStateFlow<MountedViewState>(MountedViewState.Loading)
         mountedViews[handle] = flow
         return handle to flow.asStateFlow()

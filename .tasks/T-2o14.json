@@ -11,6 +11,12 @@
       "by": "Paulius Imbrasas",
       "text": "Plumbing merged to main (2026-11-28): panel scopes (app, project, thread) via `on_phone_in` / `surface-info.phone-scope`, panel icons (`panel_icon` / `surface-info.icon`), `view-info.thread`, the catalog carrying scope and icon, the Mac's scope checks on MountView (a thread panel gets its thread's project), core `app_panels()` and `panels_for` (project panels, then thread panels), and fake-host usage and activity panels. Left: the Android drawer section and panel screen, and thread panels in the right-hand pane (Neon, phone-usage-ui).",
       "thread": "Plugin Support in Mobile App"
+    },
+    {
+      "at": 1795924822,
+      "by": "Paulius Imbrasas",
+      "text": "Merged to main (2026-11-28): plumbing in 74b142b3; Android in this commit: the drawer's Panels section (app-wide panels with their icons, hidden while none), a full-screen panel screen in the conversation's place, and conversation panels in the right-hand pane mounted with their thread. Token usage is the first app-wide panel (T-vhzx).",
+      "thread": "Plugin Support in Mobile App"
     }
   ],
   "created": 1795921536,
@@ -22,7 +28,7 @@
   ],
   "priority": 2,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Phone: panels by scope (app, project, conversation), app-wide panels in the drawer",
-  "updated": 1795922853
+  "updated": 1795924822
 }

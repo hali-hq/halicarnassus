@@ -914,8 +914,11 @@ private fun RenderUiNode(
         }
 
         is UiKind.Icon -> {
-            LaunchedEffect(kind.name) {
-                state.machine.requestIcon(kind.name)
+            val connection by state.machine.connection.collectAsStateWithLifecycle()
+            if (connection is ConnectionState.Connected) {
+                LaunchedEffect(state.machine, kind.name) {
+                    state.machine.requestIcon(kind.name)
+                }
             }
             val iconScene = icons[kind.name]
             val tint = style.text.color.rgbaToComposeColor()

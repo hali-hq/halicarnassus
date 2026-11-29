@@ -2,7 +2,20 @@
   "blocked-by": [
     "T-2o14"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795924701,
+      "by": "Paulius Imbrasas",
+      "text": "Completed T-2o14 Android drawer/AppPanelScreen/thread-scope work and T-vhzx Token usage phone & tablet layout on branch `phone-usage-ui` (ready for review/merge, not merged to `main`).\n\nCommits on `phone-usage-ui` (on top of T-2o14 plumbing milestone 1 `19d7dccc`):\n- `09da5e2e` Design spec (Section 9 in `docs/design/phone-plugin-views-ui.md`)\n- `e8d29a38` Android drawer Panels section + full-screen `AppPanelScreen`\n- `4efaab6f` `plugins/usage` phone & tablet overview + thread drill-down (`plugins/usage/src/phone.rs`)\n- `c3d5b997` Merged T-2o14 plumbing milestone 1 (`19d7dccc`)\n- `9ca8fb21` Wired `appPanels`, Mac panel icons, thread-scoped `PanelsPane` mounts, and `.on_phone_in(PANE, PanelScope::App).panel_icon(PANE, \"columns\")`\n- `0be5df3e` Gated Mac icon requests on `ConnectionState.Connected` (`Drawer.kt`, `PluginView.kt`)\n- `483478d0` Visual polish: single-row control bar + `.w_full()` card headers/request rows\n- `47e57a10` Independent `rust-review` fixes: bounded wire tree (30-turn pager, 25-request inline cap, 120-char UTF-8 preview truncation), unpriced/cost-only turn formatting, dedicated `RemotePane`, clock label dedup, and 7 unit tests.\n\nVerified:\n- `./gradlew assembleDebug testDebugUnitTest lintDebug`: 0 errors/warnings\n- `cargo test -p usage`: 39 passed; `cargo check -p usage --target wasm32-wasip2`: clean; `lint.py --paths plugins/usage`: 0 errors\n- Headless emulator (`emulator-5584`) verified against both `fake-host` (app/project/thread scopes, `cpu` icon, offline, 344/411/707 dp) and a real seeded Mac test instance (`columns` icon, 411 dp phone, 344 dp Fold cover, 707 dp Fold inner, thread drill-down timeline, expanded turn requests, live `hal build hal.usage` hot-swap, and 43-turn pagination).\n\nFollow-up noted outside branch scope: `src/plugins/usage_cache.rs:199-218` only collects `watcher_views` from desktop `Screen::views`, not `RemoteViews`, so live turn completions won't auto-refresh a phone overview unless a desktop overview is also open.",
+      "thread": "Phone: drawer panels and Token usage (T-2o14, T-vhzx)"
+    },
+    {
+      "at": 1795924820,
+      "by": "Paulius Imbrasas",
+      "text": "Merged to main (2026-11-28). Token usage has a phone and tablet layout, opted in as an app-wide panel (icon `columns`) and opened from the drawer's Panels section: range and units in one row, totals (2×2 on the cover screen, 4 across on wide screens), the stacked bars and donut, provider and project splits, top threads, and a thread drill-down with its timeline and turns paged 30 at a time. Tested end to end with a test instance seeded from a copy of the real DB. Refreshing a phone overview when a turn finishes on the Mac is a separate host fix.",
+      "thread": "Plugin Support in Mobile App"
+    }
+  ],
   "created": 1795921543,
   "description": "Give `hal.usage` a phone and tablet layout and opt it in as an app-wide panel (T-2o14), opened from the drawer's Panels section. The overview (range, totals, the stacked bars by provider, provider and project splits, top threads) and the drill-down into a thread's timeline. Its charts are vector scenes the phone already draws. Follow the phone-layout rules in docs/design/phone-plugin-views-ui.md. One of the two the user wants first (2026-11-28).",
   "id": "T-vhzx",
@@ -12,7 +25,7 @@
   ],
   "priority": 2,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Phone layout: Token usage (app-wide panel)",
-  "updated": 1795921543
+  "updated": 1795924820
 }

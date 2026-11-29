@@ -424,3 +424,137 @@ The Panels pane uses `colors.sidebarBg` for its top chrome (`statusBarsPadding()
 - **Tabs & persistence:** Use a `ScrollView(.horizontal, showsIndicators: false)` tab strip for 2+ panels (hiding it for 1 panel, matching Android) and store selected panel + live `PanelsHost` handles in a project-scoped `@Observable` object so rotation and same-project thread switches keep views mounted.
 - **Full-height vs auto-height panels:** Give `PluginViewTree` `.frame(maxWidth: .infinity, maxHeight: .infinity)` when the tree contains any `UiScroll.y` node, and wrap in `ScrollView(.vertical)` otherwise. Pass measured `(width, height)` in points from `GeometryReader` (quantized to whole points) to `mountView` / `resizeView`.
 - **Tasks layout:** Zero iOS-specific plugin code — the Mac renders the exact same `FormFactor::Phone` / `FormFactor::Tablet` Tasks tree for both Android and iOS.
+
+---
+
+## 9. App-wide panels (T-2o14, T-vhzx)
+
+App-wide plugin panels (e.g. **Token usage**, **Schedules**, **Task Manager**) do not belong to a single project or conversation. Instead of living in the conversation's right-hand pane, they sit in a dedicated **Panels** section at the top of the sliding drawer and open **full screen** in the conversation's place, just like opening a thread.
+
+All panel scope filtering comes from `mobile/core` (`HalClient::app_panels()` and `HalClient::panels_for(...)`); Android and iOS never inspect plugin IDs or reimplement scope rules.
+
+### Drawer section ("Panels")
+
+- **Placement:** Inside `MachinesDrawer`'s `MachineProjectsBody`, at the very top of the scrollable `LazyColumn` — directly below `MacSwitcherHeader`, `ConnectionBanner`, and any `Waiting to send` items, and **above** the `PROJECTS` heading.
+  - If a Mac has app-wide panels even when `projects` is empty, the `LazyColumn` still renders the `Panels` section above the `"No projects on your Mac yet"` empty state so app-wide tools stay reachable.
+- **Hidden while empty:** When `machine.appPanels` is empty (no opted-in app-wide panels in the catalog, or older Mac), the section renders **nothing** — no heading, no divider, no extra vertical spacing.
+- **Row anatomy (icon + title):**
+  - Eyebrow heading: `"PANELS"` (`labelSmall`, uppercase, `colors.textFaint`, `padding(start = 16.dp, top = 10.dp, bottom = 4.dp)`), matching `"PROJECTS"`.
+  - Each panel row matches the drawer's rounded pill geometry (`padding(horizontal = 8.dp, vertical = 1.dp)`, `RoundedCornerShape(8.dp)`, **`heightIn(min = 44.dp)`**):
+    - **Leading icon badge (`28.dp`, `RoundedCornerShape(7.dp)`):** Renders the panel's Mac icon (`panel.icon`, fetched via `machine.requestIcon(name)` and drawn with `VectorSceneCanvas` at `16.dp`) when supplied by the catalog, falling back cleanly to a generic neutral icon (`Icons.Outlined.GridView`, `16.dp`) when `icon` is absent or loading. Background is `colors.accentSoft` with `colors.accent` tint when selected, else `colors.surfaceHover` with `colors.textMuted` tint.
+    - **Title:** `panel.title` (`bodyMedium`, `SemiBold` when selected else `Medium`, `colors.text`, single-line ellipsis).
+    - **Selected state:** `colors.selection` row background and `semantics { selected = true }` whenever `(machine.hostId, panel.show)` is the active full-screen panel (mutually exclusive with a selected thread row).
+    - **Feedback:** `HalHaptics.click(view)` on tap. Tapping the already-open app-wide panel simply closes the drawer without remounting.
+- **One panel vs. several:**
+  - **1 panel (e.g. Token usage only):** Eyebrow `"PANELS"`, single `44.dp` row, followed by a subtle `HorizontalDivider(padding(horizontal = 12.dp, vertical = 6.dp), color = colors.border)` before `"PROJECTS"`. Compact and balanced (~76 dp total).
+  - **2–4 panels:** Stacked `44.dp` rows (`2.dp` vertical gap) under `"PANELS"`, then the same divider before `"PROJECTS"`. All remain visible at a glance above the first project.
+  - **5+ panels:** Flows naturally in the same drawer `LazyColumn` (no nested scroll container).
+
+### Full-screen app panel screen (`AppPanelScreen`)
+
+App-wide panels occupy the foreground slot of `SlidingPane` alongside `ThreadScreen` and `NoThreadPane`:
+
+```mermaid
+flowchart LR
+    D["Drawer (left)\nPanels section + Projects"] <-->|"tap panel / swipe right / Back"| A["Full-screen AppPanelScreen\n(no right-hand pane)"]
+    D <-->|"tap thread / swipe right / Back"| T["ThreadScreen\n(+ right-hand PanelsPane)"]
+```
+
+- **Active content model:** `PairedNav` tracks one foreground `ActiveContent` (`None`, `Thread(hostId, threadId)`, or `AppPanel(hostId, show, title)`), persisted across process death and rotation via `rememberSaveable`. Opening an app-wide panel switches `ActiveContent` to `AppPanel`, closes the drawer (`pane.animateDrawer(false)`), and closes any open right-hand project pane (`pane.animatePanels(false)`).
+- **Top bar:** Standard `TopAppBar` (`halTopAppBarColors()`) + `1.dp` `colors.border` divider — identical height and chrome to `ThreadScreen`:
+  - **Left navigation button:** `Icons.Filled.Menu` (`48.dp` target, `"Open threads"` / drawer toggle) calling `pane.animateDrawer(true)`.
+  - **Title:** Live `panel.title` from `machine.appPanels` matching `show`, falling back to the saved title snapshot (`titleLarge`, single-line ellipsis).
+  - **Subtitle:** Quiet Mac name (`labelMedium`, `colors.textFaint`) shown **only when multiple Macs are paired** (`machines.size > 1`), omitted for single-Mac setups.
+  - **Right actions:** None (no right-hand Panels toggle because app-wide panels have no project/conversation side pane).
+  - **Plugin chrome rule:** Because the app's `TopAppBar` already displays the panel title, app-wide plugins must **not** repeat their title in their own top header.
+- **Sliding drawer & Back behavior:**
+  - `SlidingPane` receives `backOpensDrawer = hasOpenContent` (`true` for both `Thread` and `AppPanel`) and `canOpenPanels = active is Thread` (`false` for `AppPanel`, so left swipes clamp cleanly at `0`).
+  - **Dragging right** anywhere on the panel (or past the leading edge of any horizontal scroller via `contentNested`) slides the drawer open.
+  - **System Back priority:**
+    1. Full-screen `VectorViewer` dialog closes first.
+    2. Otherwise, when the drawer is closed, Back slides the drawer open — matching `ThreadScreen`.
+    3. When the drawer is open, Back exits the app (existing behavior).
+  - **Unpairing:** If the active panel's Mac is unpaired, `ActiveContent` resets to `None` and the drawer opens.
+- **Rotation & Fold inner screen (`>= 660.dp`):**
+  - `AppPanelViewModel` (holding `AppPanelHost`, modeled on `PanelsHost` with `project = null`) lives in `paneStore` (`ScopedStore`), keyed by `"app-panel:${machine.hostId}:${machine.instanceId}:$show"`.
+  - Rotation and Fold unfold/fold preserve the mounted view handle and cached `UiTree` with zero unmount/remount flicker. `onSizeChanged` reports quantized whole-dp `(widthDp, heightDp)` via `machine.resizeView(handle, widthDp, heightDp)` so the plugin re-lays out seamlessly at the new width.
+  - **Fold inner screen / tablet:** Because `canOpenPanels = false`, there is no docked side pane — the app-wide panel gets the **entire inner screen width** (690–820+ dp), allowing dashboards like Token usage to expand into multi-column layouts. The drawer still slides over from the left (capped at `440.dp`) with the standard `0.45` scrim.
+- **Auto-scroll & vector expansion:**
+  - Mounted with `project = null`, `props = "{}"`, and actual measured `(widthDp, heightDp)` once `widthDp > 0 && heightDp > 0`.
+  - Shares the generic `PanelTreeContent` container with `PanelsPane`: trees containing any `UiScroll.Y` node receive tight `Modifier.fillMaxSize()` (the plugin owns its pinned header and scroll region); trees without `UiScroll.Y` are wrapped in `verticalScroll(rememberScrollState())`.
+  - Hosts `VectorViewer` so tapping any chart/vector scene or `app:expand-vector:<name>` button opens full-screen vector pinch-zoom (`1×–8×`).
+  - Shows `SnackbarHost` for `machine.notices` when the drawer is closed (`!pane.open`), and respects `navigationBarsPadding()`.
+
+### States (loading, offline, gone, waiting)
+
+`AppPanelScreen` shares the exact state treatments of `PanelsPane`:
+
+| State | Condition | UI |
+|---|---|---|
+| **Loading (cached)** | `MountedViewState.Loading` with cached `UiTree` | Render cached `UiTree` immediately while remounting quietly. |
+| **Loading (fresh)** | `MountedViewState.Loading` without cache, connected | Centered `PulsingDot(10.dp)` + `"Loading <title>…"`. |
+| **Offline (cached)** | Disconnected, cached `UiTree` present | Thin muted banner (`CloudOff` + `"Offline — showing last view"`) over the cached `UiTree`. |
+| **Offline (no cache)** | Disconnected, no cache | Centered `CloudOff` + `"Offline"` + `"Connect to your Mac to view <title>."` + `"Retry"` `TextButton` (`machine::retry`). |
+| **Waiting (restart / reload)** | `MountedViewState.Gone(waiting = true)` | Keep the view handle mounted (do **not** unmount) and preserve the cache; show calm `"Loading <title>…"`. Automatically recovers when `mobile/core` remounts on the next catalog update. |
+| **Gone (final)** | `MountedViewState.Gone(waiting = false)` | Drop cached tree; show calm `"<title> isn't available"`, optional `reason` (max 4 lines), and `"Retry"` `TextButton` to remount from scratch. |
+
+### Token usage phone layout (`plugins/usage`, `FormFactor::Phone | FormFactor::Tablet`)
+
+`hal.usage` opts its `"pane"` panel in as an app-wide phone/tablet panel. When `matches!(view.form_factor, FormFactor::Phone | FormFactor::Tablet)`:
+
+- **Isolated remote state:** Remote phone/tablet views store their state in a dedicated `HashMap<u64, RemotePane>` (capped at 64 entries with LRU eviction that clears uploaded vector scenes) rather than desktop's `Panes` slot map, so desktop `HostEvent::ViewsChanged` never prunes an active phone session, while `forget_threads()` still clears deleted threads from remote views.
+- **In-view navigation (no `hal.layouts`):** A remote view starts on `Source::Overview` regardless of its `panel:hal.usage/pane` reference. Tapping a thread switches `pane.source` to `Source::Thread(id)` directly inside the view; tapping Back returns to `Source::Overview`. Never calls `hal.layouts` `show-instead`, `host::open`, `host::focus_view_itself`, or desktop keyboard claims.
+- **Dropped desktop-only elements:**
+  - Repeated `"Token usage"` title and the `"Token usage ▾"` overlay thread picker (`OverlayAnchor` is desktop-only).
+  - Bottom keyboard-shortcut hints bar.
+  - Hover-only styles and tooltips as the sole source of data (every key metric is visible inline; chart hotspots open on tap).
+  - `"Open conversation"` (`open-convo`) and `"go to message"` (`reveal`) buttons (`host::open` is dropped for phone-origin actions).
+  - Desktop `‹ › − + Fit` timeline zoom buttons (replaced by native pinch-zoom in `VectorViewer`).
+
+#### Overview layout: 344 dp Fold cover vs. Fold inner / tablet (`>= 600 dp`)
+
+| Section | Compact phone & Fold cover (`< 600 dp`, tested at `344 dp`) | Fold inner screen & tablet (`>= 600 dp`) |
+|---|---|---|
+| **Pinned control bar** (`border_b(1.)`) | Single wrapping row (`px(12.) py(8.) gap(8.)`): **Range segmented strip** (`Today`, `7d`, `30d`, `All`) taking `flex_1()` + **`$` / `Tok` toggle** on the right. Every segment has **`min_h(44.)`**. Fits on one row at 344 dp (wraps cleanly at XL font scales). Refreshing spinner sits inline when reloading. | Same bar on one spacious row with comfortable horizontal padding (`px(16.)`). |
+| **Active filters** (when filtered) | Wrapping row directly under controls (or top of scroll body): `44.dp`-tall removable accent chips (`"halicarnassus ×"`, `"Claude ×"`) + `"Clear"` when both are active. | Same. |
+| **KPI summary cards** | **Explicit 2×2 grid** (two `flex_row` pairs of `flex_1().min_w_0()` cards, `gap(8.)`): Row 1 = `Total cost` + `Saved by cache`; Row 2 = `Total tokens` + `Activity`. Compact typography (`18px` semibold mono value, `11px` muted subtitle) so `$2,673.20` and `1.06B` never clip at `156 dp` card width. | **Single 4-column row** (`4 × flex_1().min_w_0()`, `gap(10.)`). |
+| **Hourly / Daily stacked bars** | Full-width card (`chart_w = (pane_w - 48.).max(220.)`, height `176 dp`). Header: title (`"Hourly spend"` / `"Daily tokens"`) + `44×44 dp` `maximize` button (`expand_vector_action`). Compact non-interactive color legend below header. Tight left margin (`pad_l = 44.`) and sparser x-axis step (`>= 58 dp` between labels; compact `"0h"`/`"12h"` or `"Nov 27"`) prevent label collision. Tapping any bar highlights it and pins a native callout with the exact cost, tokens, turns, and provider split. | Full-width card (`chart_w = pane_w - 56.`, height `210 dp`), standard `pad_l = 54.`, richer x-axis labels, same `maximize` button and tap callouts. |
+| **By provider & model** | Full-width card. **`120×120 dp` donut centered on top** (total in center, tap for split callout), followed by full-width **`min_h(44.)` tappable provider filter rows** (color dot, name, share%, primary + secondary figures, active highlight). Divider, then **two-line model rows** (Line 1: dot + model name + primary figure; Line 2: `secondary · N turns`) over `4 dp` progress bar. | **Left column of a 2-column split** (`flex_row`, `gap(12.)`) alongside `By project`. Donut (`128×128 dp`) sits beside provider rows when card width `>= 340 dp`, else stacks cleanly above. |
+| **By project** | Full-width card below provider/model. Header `"By project"` + `"Tap to filter"`. Each row is **`min_h(44.)`** tappable (`filter-project:<path>`): Line 1 = project name + primary figure; Line 2 = `"N threads · M turns"` + `secondary · share%`; Line 3 = `4 dp` accent progress bar. | **Right column of the 2-column split** beside `By provider & model`. |
+| **Top threads** | Full-width card. Header `"Top threads"` + `"By cost"` / `"By tokens"`. Each row is **`min_h(56.)`** tappable (`source:<thread_id>`): Line 1 = provider dot + naturally wrapping title (`14px` medium) + right-aligned primary figure (`mono` semibold) + `chevron-right`; Line 2 = project pill, optional `"archived"` pill, `"N turns · secondary"`; Line 3 = `4 dp` provider-colored progress bar. | Same clean structure with generous title room and comfortable `px(14.)` padding. |
+
+#### Range pills & `$` / `Tokens` toggle
+
+- **Range pills:** 4-segment control (`Today` | `7d` | `30d` | `All`) firing `range:today|7d|30d|all`. Active segment uses `accent-soft` fill + `accent` text (`medium`) for unmistakable contrast in Dark, Light, OLED Black, and Glass themes.
+- **`$` / `Tokens` toggle:** Two-segment control (`$` | `Tok`) firing `units`. Switches KPI emphasis border, bar chart metric, donut total & slices, model/project/thread sorting, and primary/secondary figures everywhere identically to desktop, and persists via `UNITS_KEY` (`kv_set`).
+
+#### Drill-down into a thread's timeline & Back
+
+- **Pinned header (`min_h(48.)`, `border_b(1.)`):**
+  - Left: `44.dp`-tall **`‹ Overview`** button (`arrow-left` icon + `"Overview"`, `accent`, firing `source:overview`).
+  - Right: `44.dp`-tall **`$` / `Tok`** toggle (`units`).
+- **Scrollable body (`scroll_y`, keyed per thread so opening a new thread starts at top):**
+  1. **Thread header:** Wrapping thread title (`17px`, semibold, `text`) + quiet subtitle (`project · N turns`, plus `FAKE_NOTE` banner if fixture is active).
+  2. **Totals grid:** 2×2 on compact (`< 600 dp`) or single row on wide (`>= 600 dp`): `Cost`, `Saved by cache` (with hit rate %), `Main agent` tokens, and `Subagents` (when present), plus any estimation/unrecorded coverage note.
+  3. **Timeline chart card (`VectorScene`, `phone-timeline-<key>`):**
+     - Header: `"Timeline"` + `44×44 dp` `maximize` button (`expand_vector_action`) for full-screen `1×–8×` pinch-zoom.
+     - Compact color legend (`cache read`, `cache written`, `uncached`, `output`).
+     - Unified vector scene (`width = chart_w`, `height = 196 dp` compact / `224 dp` wide) drawing:
+       - Idle gap bands (`≈`, warning tint when cache expired);
+       - Stacked vertical turn bars scaled to the max turn;
+       - Cache warm/cold strip (`success` / `text-faint`);
+       - Context (blue `info`) & cumulative cost (sand `accent`) lines with inline peak legend;
+       - Clean start/mid/end local clock labels;
+       - Per-turn `VectorHotspot`s with empty action and rich tooltip callout (`Turn N · HH:MM · $cost · saved · tokens`), so tapping any bar pops up details immediately with zero round-trip.
+  4. **Turn-by-turn breakdown card (`Turns (N)`):**
+     - Replaces desktop's untappable `3 px` interactive bar divs with comfortable `min_h(52.)` tappable rows (`bar:<turn>|-`) that expand/collapse to inspect individual requests:
+       - **Row:** `Turn #` + local clock + optional `"running"` / `"↻ rewrite"` badge; right-aligned cost/tokens + expand chevron; optional 1-line user prompt preview (`text-muted`); secondary line (`model · N req · saved · subagents`); `4 dp` horizontal stacked breakdown bar using the same 4 part colors.
+       - **Expanded requests:** Shows full `in · read · written · out` line plus each main request (`Req k/n`, clock, model, cost/saved, tokens).
+     - **Tree-size cap:** Paginates turns at 30 per page (`‹ Prev` / `Next ›`, `44.dp` targets), truncates inline user prompt previews to 120 characters, and caps expanded inline request rows at 25 (with a `"+N more requests"` summary) so the wire tree stays bounded well under the 1 MiB protocol limit even on very long threads.
+  5. **Archived thread state:** Clean message with `44.dp`-tall `"Unarchive & view timeline"` and `"Back to overview"` buttons.
+
+### Notes for SwiftUI (iOS, T-rbdz)
+
+- **Drawer section:** Mirror Android's `Panels` section above `Projects` inside the drawer `List`/`ScrollView`, hidden when `client.appPanels()` is empty, with `44 pt` rows and active selection highlight.
+- **Full-screen panel & navigation:** Present an app-wide panel in the main detail slot with a standard navigation bar (`Menu` drawer button + panel title, no trailing project-panels button), mounting with `project: nil`. Reuse `PanelViewContent` and `VectorViewer` across both the side pane and full-screen app panels.
+- **Token usage:** Zero iOS-specific plugin code — the Mac renders the exact same `FormFactor::Phone` / `FormFactor::Tablet` Token usage views for both Android and iOS.

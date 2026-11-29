@@ -22,7 +22,7 @@ use crate::{
 const SERIES: [&str; 8] = [
     "series-1", "series-4", "series-7", "series-3", "series-5", "series-8", "series-2", "series-6",
 ];
-const OTHER_COLOR: &str = "text-faint";
+pub(crate) const OTHER_COLOR: &str = "text-faint";
 
 const BAR_CHART_H: f32 = 196.;
 const DONUT_SIZE: f32 = 144.;
@@ -50,7 +50,7 @@ impl Range {
         Self::ALL.iter().find(|(_, id, ..)| *id == s).map(|(r, ..)| *r)
     }
 
-    fn bucket(self) -> UsageBucket {
+    pub(crate) fn bucket(self) -> UsageBucket {
         match self {
             Range::Today => UsageBucket::Hour,
             Range::Days7 | Range::Days30 | Range::All => UsageBucket::Day,
@@ -85,12 +85,12 @@ pub struct OverviewState {
     pub bars_scene: Option<String>,
     pub donut_scene: Option<String>,
     /// Last key used to build the bar chart scene.
-    bars_key: Option<SceneKey>,
+    pub(crate) bars_key: Option<SceneKey>,
     /// Last key used to build the donut chart scene.
-    donut_key: Option<SceneKey>,
+    pub(crate) donut_key: Option<SceneKey>,
 }
 
-type SceneKey = (u64, Range, bool, u32, Option<String>, Option<String>, i32, u64);
+pub(crate) type SceneKey = (u64, Range, bool, u32, Option<String>, Option<String>, i32, u64);
 
 impl OverviewState {
     pub fn clear_scenes(&mut self) {
@@ -110,14 +110,14 @@ impl OverviewState {
 }
 
 /// Read-only display context threaded through overview rendering helpers.
-struct OverviewCtx<'a> {
-    range: Range,
-    show_tokens: bool,
-    providers: &'a [ProviderTotal],
-    colors: &'a HashMap<String, &'static str>,
-    provider_names: &'a HashMap<String, String>,
-    project_filter: Option<&'a str>,
-    provider_filter: Option<&'a str>,
+pub(crate) struct OverviewCtx<'a> {
+    pub(crate) range: Range,
+    pub(crate) show_tokens: bool,
+    pub(crate) providers: &'a [ProviderTotal],
+    pub(crate) colors: &'a HashMap<String, &'static str>,
+    pub(crate) provider_names: &'a HashMap<String, String>,
+    pub(crate) project_filter: Option<&'a str>,
+    pub(crate) provider_filter: Option<&'a str>,
 }
 
 pub fn bars_scene_name(pane_key: &str) -> String {
@@ -791,7 +791,7 @@ fn kpi_strip(t: &UsageTotals, show_tokens: bool) -> El {
         ))
 }
 
-fn coverage_note(t: &UsageTotals) -> Option<String> {
+pub(crate) fn coverage_note(t: &UsageTotals) -> Option<String> {
     let mut notes = Vec::new();
     if t.estimated_usd_turns > 0 {
         notes.push(format!(
@@ -1213,7 +1213,7 @@ fn thread_row(t: &UsageThreadRow, max_val: f64, is_selected: bool, ctx: &Overvie
         .child(progress_bar(pct, color))
 }
 
-fn primary_secondary(
+pub(crate) fn primary_secondary(
     cost: f64,
     tokens: u64,
     estimated: bool,
@@ -1226,7 +1226,7 @@ fn primary_secondary(
     }
 }
 
-fn progress_bar(fraction: f32, color: &str) -> El {
+pub(crate) fn progress_bar(fraction: f32, color: &str) -> El {
     let pct = fraction.clamp(0., 1.);
     div()
         .w_full()
@@ -1240,21 +1240,21 @@ fn progress_bar(fraction: f32, color: &str) -> El {
 // ---- Vector charts ----------------------------------------------------------
 
 #[derive(Clone, Debug)]
-struct ProviderTotal {
-    provider: String,
-    cost: f64,
-    tokens: u64,
-    turns: u64,
-    estimated: bool,
+pub(crate) struct ProviderTotal {
+    pub(crate) provider: String,
+    pub(crate) cost: f64,
+    pub(crate) tokens: u64,
+    pub(crate) turns: u64,
+    pub(crate) estimated: bool,
 }
 
 impl ProviderTotal {
-    fn value(&self, show_tokens: bool) -> f64 {
+    pub(crate) fn value(&self, show_tokens: bool) -> f64 {
         if show_tokens { self.tokens as f64 } else { self.cost }
     }
 }
 
-fn provider_totals(data: &UsageOverviewData, show_tokens: bool) -> Vec<ProviderTotal> {
+pub(crate) fn provider_totals(data: &UsageOverviewData, show_tokens: bool) -> Vec<ProviderTotal> {
     let mut map: HashMap<String, ProviderTotal> = HashMap::new();
     for m in &data.models {
         let e = map.entry(m.provider.clone()).or_insert_with(|| ProviderTotal {
@@ -1279,7 +1279,7 @@ fn provider_totals(data: &UsageOverviewData, show_tokens: bool) -> Vec<ProviderT
     out
 }
 
-fn provider_colors(providers: &[ProviderTotal]) -> HashMap<String, &'static str> {
+pub(crate) fn provider_colors(providers: &[ProviderTotal]) -> HashMap<String, &'static str> {
     providers
         .iter()
         .enumerate()
@@ -1287,15 +1287,15 @@ fn provider_colors(providers: &[ProviderTotal]) -> HashMap<String, &'static str>
         .collect()
 }
 
-struct TimeSlot {
-    label: String,
-    tip_title: String,
+pub(crate) struct TimeSlot {
+    pub(crate) label: String,
+    pub(crate) tip_title: String,
     /// `(provider, cost, tokens, turns)`
-    parts: Vec<(String, f64, u64, u64)>,
+    pub(crate) parts: Vec<(String, f64, u64, u64)>,
 }
 
 impl TimeSlot {
-    fn total(&self, show_tokens: bool) -> f64 {
+    pub(crate) fn total(&self, show_tokens: bool) -> f64 {
         self.parts.iter().map(|(_, c, t, _)| if show_tokens { *t as f64 } else { *c }).sum()
     }
 }
@@ -1418,7 +1418,7 @@ fn build_time_chart(
     scene
 }
 
-fn build_time_slots(
+pub(crate) fn build_time_slots(
     data: &UsageOverviewData,
     range: Range,
     now: u64,
@@ -1534,7 +1534,7 @@ fn build_time_slots(
         .collect()
 }
 
-fn build_donut_chart(data: &UsageOverviewData, ctx: &OverviewCtx<'_>) -> VectorScene {
+pub(crate) fn build_donut_chart(data: &UsageOverviewData, ctx: &OverviewCtx<'_>) -> VectorScene {
     let size = DONUT_SIZE;
     let cx = size / 2.;
     let cy = size / 2.;
@@ -1670,7 +1670,7 @@ pub fn format_local_day(unix_sec: u64, utc_offset: i32) -> String {
 }
 
 /// Compute a clean `(y_max, ticks)` for 0..=raw_max (4–5 ticks).
-fn nice_y_axis(raw_max: f64) -> (f64, Vec<f64>) {
+pub(crate) fn nice_y_axis(raw_max: f64) -> (f64, Vec<f64>) {
     if !raw_max.is_finite() || raw_max <= 0. {
         return (1., vec![0., 1.]);
     }
@@ -1699,7 +1699,7 @@ fn nice_step(raw: f64) -> f64 {
     nice * pow
 }
 
-fn format_axis_val(v: f64, show_tokens: bool) -> String {
+pub(crate) fn format_axis_val(v: f64, show_tokens: bool) -> String {
     if show_tokens {
         format_tokens_big(v.round().max(0.) as u64)
     } else if v == 0. {
@@ -1728,7 +1728,7 @@ pub fn format_tokens_big(n: u64) -> String {
     }
 }
 
-fn format_usd(usd: f64, estimated: bool) -> String {
+pub(crate) fn format_usd(usd: f64, estimated: bool) -> String {
     let base = if usd.abs() >= 1000. {
         let cents = (usd.abs() * 100.).round().max(0.) as u64;
         format!("${}.{:02}", format_count(cents / 100), cents % 100)
@@ -1739,7 +1739,7 @@ fn format_usd(usd: f64, estimated: bool) -> String {
     if estimated { format!("~{sign}{base}") } else { format!("{sign}{base}") }
 }
 
-fn format_count(n: u64) -> String {
+pub(crate) fn format_count(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, ch) in s.chars().enumerate() {
@@ -1752,22 +1752,22 @@ fn format_count(n: u64) -> String {
     out
 }
 
-fn plural(n: u64) -> &'static str {
+pub(crate) fn plural(n: u64) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
-fn project_label(path: &str) -> String {
+pub(crate) fn project_label(path: &str) -> String {
     if path.is_empty() {
         return "No project".into();
     }
     path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path).to_owned()
 }
 
-fn provider_name_map() -> HashMap<String, String> {
+pub(crate) fn provider_name_map() -> HashMap<String, String> {
     host::providers().into_iter().map(|p| (p.id, p.name)).collect()
 }
 
-fn provider_label(id: &str, names: &HashMap<String, String>) -> String {
+pub(crate) fn provider_label(id: &str, names: &HashMap<String, String>) -> String {
     if let Some(name) = names.get(id)
         && !name.is_empty()
     {
@@ -1782,7 +1782,7 @@ fn provider_label(id: &str, names: &HashMap<String, String>) -> String {
     }
 }
 
-fn format_model_name(raw: &str) -> String {
+pub(crate) fn format_model_name(raw: &str) -> String {
     if raw.is_empty() {
         return "(unknown)".into();
     }
