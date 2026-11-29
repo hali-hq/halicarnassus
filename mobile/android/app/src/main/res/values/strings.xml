@@ -219,6 +219,18 @@
     <!-- The drawer: Macs, their projects and threads, and the conversation over it. -->
     <string name="action_open_drawer">Open threads</string>
     <string name="action_close_drawer">Back to the conversation</string>
+    <string name="action_open_panels">Open panels</string>
+    <string name="action_close_panels">Close panels</string>
+    <string name="panels_title">Panels</string>
+    <string name="panels_loading">Loading panels…</string>
+    <string name="panels_loading_one">Loading %1$s…</string>
+    <string name="panels_empty">No panels for %1$s</string>
+    <string name="panels_empty_body">Plugins that support the phone appear here.</string>
+    <string name="panels_offline_title">Offline</string>
+    <string name="panels_offline_body">Connect to your Mac to load panels.</string>
+    <string name="panels_offline_one">Connect to your Mac to view %1$s.</string>
+    <string name="panels_offline_cached">Offline — showing last view</string>
+    <string name="panels_unavailable">%1$s isn\'t available</string>
     <string name="action_add_mac">Pair another Mac</string>
     <string name="add_mac_title">Pair another Mac</string>
     <string name="add_mac_body">On the other Mac, open Settings → Mobile, click Pair a phone and scan the code here. The Macs paired already stay connected.</string>

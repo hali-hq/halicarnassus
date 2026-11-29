@@ -312,3 +312,115 @@ Small details to align with T-7ig1 (`mobile/core`):
 
 1. **Icon `"current"` color in `UiScene`:** `UiScene` paints need a way to preserve `Color::Token("current")` (e.g. `UiColor::Current` alongside `UiColor::Rgba(u32)`, or `Option<u32>` with a `current: bool` flag) so `Icon` nodes can tint their vector scene with the node's own inherited `UiText.color` without re-fetching per color.
 2. **Fence props:** `MdBlock::Code` has `fence: Option<String>`. Including `fence_props: Option<String>` (or letting the app serialize `{"lang": language, "source": code}`) avoids duplicating JSON escaping across Kotlin and Swift; either works cleanly.
+
+---
+
+## 8. Panels pane (T-ex6p)
+
+Whole plugin panels that opt in to the phone (`surface-info.form-factors` containing `phone` or `tablet`) live in a right-hand **Panels pane** attached to the open conversation, scoped to that conversation's project. Only opted-in panels appear; desktop-only panels are omitted rather than listed or squeezed.
+
+### Gesture, layout modes, and conflict resolution
+
+`PaneState` extends from a two-stop drawer (`[0, +drawerWidth]`) to a three-position model (`PaneSide`: `Drawer`, `Center`, `Panels`) with two responsive layout modes driven by `BoxWithConstraints`:
+
+```mermaid
+flowchart LR
+    D["Drawer (left)\nMachinesDrawer"] <-->|"drag right / back"| C["Conversation (center)\nThreadScreen"]
+    C <-->|"drag left / top-bar button"| P["Panels pane (right)\nProject panels + tabs"]
+```
+
+#### Compact / Phone mode (`maxWidth < 660.dp` — portrait phones, Fold cover screen)
+
+- **Three-stop sliding sheet (`SlidingPane`):**
+  - **Left underneath:** `MachinesDrawer`, width `min(maxWidth - 52.dp, 440.dp)`.
+  - **Center on top:** `ThreadScreen` (full width), translating from `-panelsWidth` to `+drawerWidth`.
+  - **Right underneath:** `PanelsPane`, width `min(maxWidth - 52.dp, 440.dp)` — symmetric to the drawer. On a 412 dp phone this gives **360 dp** of panel width; on a 360 dp Fold cover screen it gives **308 dp**, leaving a **52 dp** peeking strip of the conversation on the left with the same `0.45` scrim, `14.dp` soft edge shadow, and tap/drag-right-to-return affordance.
+- **No cross-over in one drag:** A gesture starting from `Drawer` (`offset > 0`) clamps at `0` (`Center`) and never shoots straight into `Panels`; likewise a gesture starting from `Panels` (`offset < 0`) clamps at `0`. Only a drag starting at `Center` commits either right (`Drawer`) or left (`Panels`, when a thread is open). When `NoThreadPane` is shown (`canOpenPanels = false`), left drags clamp at `0`.
+- **Horizontal scroller conflicts (`NestedScrollConnection`):**
+  - Inside the conversation (`CodeBlock`, markdown `Table`, `UiScroll.X` nodes, `AttachmentRow`):
+    - `onPreScroll`: if `state.offset != 0f` (a pane slide is already in motion), consume `available.x` into `state.dragBy` so the slide stays smooth.
+    - `onPostScroll`: horizontal scrollers consume first. Leftover `available.x > 0` (dragging right past the start of a scroller) slides toward `Drawer`; leftover `available.x < 0` (dragging left past the end of a scroller, when `canOpenPanels`) slides toward `Panels`.
+    - `onPreFling`: if `state.offset != 0f`, settle the pane with `available.x` and consume the horizontal fling.
+  - Inside the Panels pane (scrollable tab strip, `UiScroll.X` code blocks inside Tasks descriptions):
+    - A complementary `NestedScrollConnection` lets inner horizontal scrollers scroll left/right first; once scrolled back to the start, leftover `available.x > 0` (dragging right) closes the Panels pane back toward `Center`. Dragging right on vertically scrolling or static panel content closes it directly.
+  - **Android edge-back gesture:** Android reserves ~24–32 dp along screen edges for system Back. Because `draggable` spans the full conversation body (Discord-style), dragging left anywhere across the middle of the screen reveals the Panels pane without triggering system Back.
+- **Top-bar toggle button:** `ThreadScreen`'s `TopAppBar` adds a right-hand action icon (`Icons.Outlined.ViewSidebar` / panels icon, `48.dp` target) showing an `accent` dot when the current project has opted-in panels (and tinted `accent` while open). This gives one-tap access for accessibility users, one-handed use, and side-by-side Fold mode.
+- **Back priority:**
+  1. Modal viewers/sheets (`VectorViewer`, `GalleryViewer`, `ModelSheet`, `ContextSheet`) close first via their own `BackHandler`.
+  2. In compact overlay mode, if `PaneSide.Panels` is open, `BackHandler` closes the Panels pane back to `Center` (the conversation).
+  3. At `Center`, `BackHandler(enabled = backOpensDrawer)` opens the Drawer (existing behavior).
+  4. At `Drawer`, Back exits the app (existing behavior).
+- **Focus & accessibility:** Opening either `Drawer` or `Panels` clears focus and hides the soft keyboard. Hidden layers receive the `Hidden` modifier (no keyboard focus or TalkBack semantics).
+
+#### Expanded / Fold inner screen & tablet mode (`maxWidth >= 660.dp`)
+
+- Galaxy Z Fold inner displays measure ~690–707 dp in portrait and ~820 dp in landscape; tablets are wider still. At `maxWidth >= 660.dp`, the Panels pane **docks beside the conversation** instead of covering it with a scrim:
+  - **Docked width:** `(maxWidth * 0.44f).coerceIn(300.dp, 420.dp)` — e.g. 311 dp panels + 396 dp conversation on a 707 dp Fold portrait screen, or 362 dp + 461 dp in landscape, separated by a `1.dp` `colors.border` vertical divider.
+  - **Open/close:** Starts closed until opened (state kept across fold/rotation via `PaneState`). Tapping the top-bar Panels button or dragging left on the conversation smoothly animates the docked pane in from the right; tapping the top-bar button again, tapping the panel header's close (`×`) button, or dragging right on the panel header closes it. Both panes remain simultaneously interactive with no scrim.
+  - **Drawer & Back:** Dragging right still reveals `MachinesDrawer` as before. Because the docked Panels pane is a non-modal sibling beside a fully visible conversation, Back opens the Drawer (while the header `×` and top-bar toggle dismiss the side pane).
+  - **Form factor:** Even docked on a Fold or tablet, the panel is 300–420 dp wide — phone column width — so Tasks draws its touch/phone layout for both `FormFactor::Phone` and `FormFactor::Tablet`.
+
+### Header, tabs, and empty state
+
+The Panels pane uses `colors.sidebarBg` for its top chrome (`statusBarsPadding()`), a `1.dp` `colors.border` divider, and `halCanvasBackground(colors)` for the panel body (`navigationBarsPadding()` respected inside content).
+
+| Panel count for project | Header chrome | Body |
+|---|---|---|
+| **0 panels** | Single header row: `"Panels"` + quiet project subtitle on the left, Close (`×`) on the right. | Calm `EmptyState`: `"No panels for <project>"` / `"Plugins that support the phone appear here."` (Or `"Offline"` / `"Connect to your Mac to load panels."` if disconnected before the catalog has arrived.) |
+| **1 panel** (e.g. Tasks only) | **No redundant tab bar.** Single `52.dp` header row: panel title (`titleMedium`, `colors.text`) + quiet project name subtitle (`labelSmall`, `colors.textFaint`) on the left, Close (`×`) button (`44.dp` target) on the right. | The single mounted panel filling `weight(1f)`. |
+| **2+ panels** | Compact project eyebrow (`ProjectAvatar(14.dp)` + project name, `labelSmall`, `colors.textFaint`) over a horizontally scrollable tab strip (`LazyRow` / `horizontalScroll`, `44.dp` min tab height) taking `weight(1f)` with Close (`×`) pinned on the right. Active tab uses `colors.text` semibold + a `2.dp` `colors.accent` bottom indicator; inactive tabs use `colors.textMuted`. | The selected mounted panel filling `weight(1f)`. |
+
+- **How many tabs fit:** Each tab takes its title width + `24.dp` horizontal padding (~72–104 dp). **3–4 tabs** fit visibly without scrolling on a 360 dp phone pane (2–3 on a 308 dp Fold cover screen); **5+ tabs** scroll horizontally smoothly without fighting the pane drag gesture.
+- **Tab selection persistence:** Remembered per `(hostId, project)` in `PanelsHost` (and `rememberSaveable`). Switching threads within the same project keeps the selected tab and live mounted view. If the selected panel disappears from a catalog update, fall back cleanly to the first remaining panel (or the empty state).
+
+### Lifecycle, sizing, loading, offline, and gone states
+
+- **Project-scoped host (`PanelsHost`):** Modeled on `FenceHost`, owned by a `ViewModel` inside a `ScopedStore` keyed by `"panels:${machine.hostId}:${machine.instanceId}:${project}"`. Surviving rotation and same-project thread switches avoids unmount/remount flicker and preserves Tasks' open issue state; switching projects or unpairing unmounts every live view cleanly.
+- **Mounting & sizing:** Mount only the selected panel (keeping up to 4 recently visited tabs per project in an LRU so switching between two tabs is instant), passing `project`, `widthDp`, and `heightDp` (actual measured body size in whole `dp`, quantized to avoid jitter) so full-height flex panels (`size_full` + `flex_1` + `scroll_y`) lay out pinned headers and scrollable lists accurately.
+  - **Auto-scroll safety (generic, no plugin special cases):** If the rendered `UiTree` contains any `UiScroll.Y` node, `PluginViewTree` receives tight `Modifier.fillMaxSize()` so the plugin owns its sticky header and scroll region. If the tree has no `UiScroll.Y` node, wrap it in `Modifier.fillMaxSize().verticalScroll(rememberScrollState())` so tall simple panels never clip.
+- **Loading:** If a cached `UiTree` exists for `(project, show)`, render it immediately while remounting quietly. Otherwise show a centered `PulsingDot(size = 10.dp)` with `"Loading <title>…"` (`labelMedium`, `colors.textFaint`).
+- **Offline:**
+  - With a cached `UiTree`: show the cached tree under a thin muted bar (`"Offline — showing last view"`), keeping issues readable without a connection.
+  - Without a cache: centered `CloudOff` icon + `"Offline"` + `"Connect to your Mac to view <title>."` + quiet `"Retry"` `TextButton`.
+- **Panel gone (`ViewUpdate.Gone(view, reason, waiting)`):**
+  - When `waiting = true` (the Mac restarted in place and its plugins haven't finished loading yet, or a plugin is reloading): keep the view handle mounted (do not call `unmountView`) and keep its cache entry intact. Panels show the calm loading state (`"Loading <title>…"` or `"Loading panels…"` if the catalog is temporarily empty) instead of the gone/Retry screen; inline code-block fences show plain code without the `"Diagram unavailable"` footnote. As soon as the Mac's catalog offers the view again, `mobile/core` remounts it under the same handle and delivers `ViewUpdate.Tree`.
+  - When `waiting = false` (final): drop any cached tree for that view and show a calm `EmptyState` (`"<title> isn't available"`, body `reason` if non-blank, plus a `"Retry"` `TextButton` that remounts it). If a catalog update removed the panel entirely, switch to the next remaining panel or the 0-panel empty state.
+- **Vector expansion:** `PanelsHost` also hosts a `VectorViewer` so any `UiKind.Vector` inside a panel (e.g. a diagram inside a Tasks issue description or future chart panel) expands full-screen just like inline transcript diagrams.
+
+### Tasks phone layout (`FormFactor::Phone | FormFactor::Tablet`)
+
+`.halicarnassus/plugins/tasks` opts its `"tasks"` panel into `FormFactor::Phone` and `FormFactor::Tablet` and renders a dedicated read-only touch layout whenever `matches!(view.form_factor, FormFactor::Phone | FormFactor::Tablet)`:
+
+- **Don't repeat the pane chrome (rule for all phone panels):** The Panels pane header already shows the panel's title (header/tab) and the current project (eyebrow/subtitle). Phone layouts should **not** repeat the panel title or project name in their own top header — start directly with useful content or controls (for Tasks: the open count, Sort pill, and Done toggle).
+- **Project scope:** Driven by `view.project` (wired by the plumbing branch). No desktop project switcher dropdown or "Follow workspace" menu; no `text_input` or `overlay` nodes anywhere in the phone tree; no write/mutation controls (editing, creating, commenting, status/priority/size pickers, init, claim/unclaim, start thread) — those wait for T-egkd.
+- **List view:**
+  - **Control bar (`min_h(48.)`, `border_b(1.)`):** Left shows open issue count (`"12 open"`, or `"12 open · 8 closed"` when showing closed). Right shows two `44.dp`-tall single-tap action pills:
+    - **Sort pill** (e.g. `"Priority"`): taps cycle `Priority → Size → Newest → Updated` via `"sort:<next>"` (no overlay menu needed).
+    - **Done pill** (`"Done"`): toggles `pane.show_closed` via `"toggle-closed"`, highlighted in `accent-soft` / `accent` border when active.
+  - **Status group headers:** `status_dot` + `status.title()` (`13px` semibold, `text-muted`) + count (`12px`, `text-faint`), padded cleanly (`px(14.) pt(14.) pb(6.)`).
+  - **Issue rows (`min_h(56.)`, `px(14.) py(11.)`, `border_b(1.)` `border`, `on_click("open:<id>")`):**
+    - **Line 1:** `priority_icon` + issue title (`15px`, `medium`, `text`, wrapping naturally rather than single-line truncating so titles stay legible on 308–360 dp screens).
+    - **Line 2 (indented under title, wrapping row):** monospace ID (`T-ex6p`, `12px`, `text-faint`), `size_badge` when set, up to 3 label `chip`s, `"blocked"` (`warning`) when open blockers exist, claimed `bot` icon (`accent` or `success` when finished on branch), and comment count (`message` icon + count) when non-empty.
+  - **Empty list:** Calm message (`"No open issues."` with hint to tap `"Done"` if closed issues exist, or `"No issues tracked in this project yet."`).
+- **Issue detail view (opened on row tap via `"open:<id>"`):**
+  - **Header (`min_h(48.)`, `border_b(1.)`):** `44.dp`-tall `"‹ All issues"` back button (`on_click("back")`, `accent`, skipping desktop `focus_filter_soon` on phone/tablet) on the left; monospace issue ID on the right.
+  - **Scrollable body (`scroll_y`, keyed by `phone-detail:<key>:<id>` so jumping between linked issues resets scroll to top):**
+    - Selectable title (`18px`, `semibold`, `line_height(1.3)`).
+    - Read-only metadata wrap row: status pill (`status_dot` + title), priority pill (`priority_icon` + title), size pill (when set), and label chips.
+    - Quiet dates line (`"Created … · Updated …"`).
+    - Read-only claim banner card when claimed (`bot` icon + `"Claimed by …"` / `"Done on its branch by …"`, no Open/Unclaim buttons).
+    - **Dependencies (`Blocked by` / `Blocks`):** Each linked issue is a `44.dp`-tall tappable card (`on_click("open:<id>")`) showing status dot, ID, title, and status so users can navigate dependency chains directly inside the panel.
+    - **Description:** Rendered with `markdown(...)` (scrollable code blocks, links, tables, selectable text).
+    - **Activity:** Section heading `"Activity (N)"` followed by comment cards (author, optional thread title, timestamp, markdown body, and inline attached images without desktop `file:` open clicks).
+- **Empty / blocked / scanning states:**
+  - Scanning first load: centered `spinner()`.
+  - Blocked on file access: plain message noting Tasks needs file access on the Mac.
+  - No `.tasks/` folder: plain read-only message (`"This project doesn't have a .tasks/ tracker yet."`) without the desktop project list or Init button.
+
+### Notes for SwiftUI (iOS, T-rbdz)
+
+- **Three-stop gesture & iPad/landscape split:** Drive horizontal translation with a single `DragGesture(minimumDistance: 12)` (checking horizontal dominance `|dx| > |dy|`) clamped per drag so `Drawer` and `Panels` never cross over in one swipe, alongside `horizontalSizeClass == .regular` (iPad / large landscape) switching cleanly to a side-by-side `HStack` with an animated trailing `PanelsPane` (`300–420 pt`) and no scrim.
+- **System back swipe:** iOS's interactive pop gesture uses the left screen edge; dragging left anywhere on the conversation avoids it completely, and a trailing navigation-bar toolbar button provides one-tap toggle + VoiceOver parity.
+- **Tabs & persistence:** Use a `ScrollView(.horizontal, showsIndicators: false)` tab strip for 2+ panels (hiding it for 1 panel, matching Android) and store selected panel + live `PanelsHost` handles in a project-scoped `@Observable` object so rotation and same-project thread switches keep views mounted.
+- **Full-height vs auto-height panels:** Give `PluginViewTree` `.frame(maxWidth: .infinity, maxHeight: .infinity)` when the tree contains any `UiScroll.y` node, and wrap in `ScrollView(.vertical)` otherwise. Pass measured `(width, height)` in points from `GeometryReader` (quantized to whole points) to `mountView` / `resizeView`.
+- **Tasks layout:** Zero iOS-specific plugin code — the Mac renders the exact same `FormFactor::Phone` / `FormFactor::Tablet` Tasks tree for both Android and iOS.

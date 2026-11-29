@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -40,6 +41,7 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ViewSidebar
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Stop
@@ -291,6 +293,12 @@ fun ThreadScreen(
     onOpenDrawer: () -> Unit,
     /** The conversation is what shows (the drawer isn't over it): say here what the Mac reports. */
     showNotices: Boolean = true,
+    /** Whether the current project has opted-in phone panels to show. */
+    panelsAvailable: Boolean = false,
+    /** Whether the Panels pane is currently open. */
+    panelsOpen: Boolean = false,
+    /** Toggle the right-hand Panels pane. */
+    onTogglePanels: (() -> Unit)? = null,
 ) {
     val colors = HalTheme.colors
     // One Mac's thread ids say nothing about another's, and a Mac paired
@@ -410,6 +418,39 @@ fun ThreadScreen(
                         navigationIcon = {
                             IconButton(onClick = onOpenDrawer) {
                                 Icon(Icons.Filled.Menu, stringResource(R.string.action_open_drawer))
+                            }
+                        },
+                        actions = {
+                            if (onTogglePanels != null) {
+                                IconButton(
+                                    onClick = {
+                                        HalHaptics.click(view)
+                                        onTogglePanels()
+                                    },
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            Icons.AutoMirrored.Outlined.ViewSidebar,
+                                            contentDescription = stringResource(
+                                                if (panelsOpen) R.string.action_close_panels else R.string.action_open_panels,
+                                            ),
+                                            tint = if (panelsOpen) colors.accent else colors.textMuted,
+                                        )
+                                        if (panelsAvailable && !panelsOpen) {
+                                            Box(
+                                                Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .offset(x = 3.dp, y = (-3).dp)
+                                                    .size(9.dp)
+                                                    .clip(CircleShape)
+                                                    .background(colors.sidebarBg)
+                                                    .padding(1.5.dp)
+                                                    .clip(CircleShape)
+                                                    .background(colors.accent),
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         },
                     )

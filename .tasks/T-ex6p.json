@@ -14,6 +14,24 @@
       "by": "Paulius Imbrasas",
       "text": "Plumbing merged to main (2026-11-28): surface-info.form-factors + SDK on_phone, view-info.project (Tasks uses it as its repo), Catalog.panels, MountView for catalog panels in their project, panels_for in the core, fake-host panels, and restart handling (ViewGone not_offered; the core remounts once a catalog offers the view again). Left: the Android pane (built, on phone-panels-ui) and Tasks' phone layout and opt-in.",
       "thread": "Plugin Support in Mobile App"
+    },
+    {
+      "at": 1795919599,
+      "by": "Paulius Imbrasas",
+      "text": "Android Panels pane and Tasks phone/tablet layout finished on branch `phone-panels-ui`:\n\n- **Spec:** Section 8 added to `docs/design/phone-plugin-views-ui.md` (three-pane gesture & nested-scroll handoff, compact `<660dp` vs Fold/tablet side-by-side `>=660dp`, 0/1/2+ tab rules, project-scoped `PanelsHost`, offline/gone states, Tasks phone layout, SwiftUI notes).\n- **Android (`mobile/android/app`):** `Pane.kt` (three-pane `PaneState` with axis lock, Back ordering, Fold side-by-side), `PanelsPane.kt` (`PanelsHost` LRU, single/multi-panel 64dp headers, keyed offline tab switching, auto-scroll safety, loading/offline/gone states), `ThreadScreen.kt` (top-bar toggle + accent dot), `Navigation.kt`, `Machine.kt`, unit tests (`PaneStateTest.kt`, `PanelsPaneTest.kt`).\n- **Tasks plugin (`.halicarnassus/plugins/tasks`):** opted `\"tasks\"` into `FormFactor::Phone`/`Tablet`, isolated `remote_panes` (true LRU, repo/watch cleanup, hot-reload hydration), read-only phone list + detail view with paginated open/closed sections (`120`/`40` per page) well under `MAX_TREE_BYTES`.\n- **Verification:** fake-host emulator pass (Light/Dark, phone 411dp, Fold cover 344dp, Fold inner 707dp, project switch, Back, offline cached/uncached) + real Mac test instance E2E (real Halicarnassus `.tasks/`, detail/blockers/comments, sort/done, Fold side-by-side, no-tracker empty state). Independent `rust-review` completed and all findings fixed. `./gradlew assembleDebug testDebugUnitTest lintDebug` (0 warnings), Tasks `cargo test` (29 passed), `cargo clippy --all-targets -- -D warnings`, and `wasm32-wasip2` check all pass. Ready for coordinator merge.",
+      "thread": "Phone panels: pane and Tasks layout (T-ex6p)"
+    },
+    {
+      "at": 1795920373,
+      "by": "Paulius Imbrasas",
+      "text": "Merged `phone-panels-plumbing` (`b81dfbbf`) into `phone-panels-ui` and finished restart-in-place handling (`ViewUpdate.Gone(waiting = true)`):\n\n- Android keeps handles and caches intact on `waiting = true`: fences draw plain code with no `\"Diagram unavailable\"` footnote (`PluginView.kt`), panels show calm `\"Loading panels…\"` / `\"Loading <title>…\"` without Retry (`PanelsPane.kt`), and `panelsForProject` now matches folder prefixes like `PanelOffer::serves` (`Machine.kt` + unit tests in `PanelsPaneTest.kt`).\n- Added the no-repeated-header rule for phone panels (don't repeat pane title/project; start directly with controls/content — already followed by Tasks' phone layout) and `waiting = true` lifecycle rules to Section 8 of `docs/design/phone-plugin-views-ui.md`.\n- Verified `./gradlew assembleDebug testDebugUnitTest lintDebug` (0 warnings) and tested both code blocks and panels (including project-scoped `Site checks`) on headless emulator with `fake-host --late-catalog 10`: clean waiting states during the 10s delay, automatic recovery on the same handles when the catalog arrives.",
+      "thread": "Phone panels: pane and Tasks layout (T-ex6p)"
+    },
+    {
+      "at": 1795921155,
+      "by": "Paulius Imbrasas",
+      "text": "Merged to main (2026-11-28). The phone app has a panels pane: drag a conversation left (or the top-bar button) to see the current project's phone panels as tabs; on the Fold's inner screen and tablets it sits beside the conversation. Only panels that opt in (`on_phone`) are listed; colors follow the phone's theme. Tasks has a read-only phone and tablet layout: open/closed counts, Sort, Done toggle, paginated rows, issue detail with dependencies, description and comments. Views waiting on a restarting Mac show code or loading and come back by themselves. Plumbing: 4b3f473e. Android + Tasks: this commit. Editing in panels is T-egkd; iOS waits for T-rbdz.",
+      "thread": "Plugin Support in Mobile App"
     }
   ],
   "created": 1795897361,
@@ -25,7 +43,7 @@
   ],
   "priority": 3,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Phone: plugin panel catalog and per-panel phone opt-in (Tasks first)",
-  "updated": 1795918836
+  "updated": 1795921155
 }

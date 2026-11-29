@@ -12,6 +12,7 @@
 
 mod cli;
 mod deps;
+mod phone;
 mod scan;
 mod store;
 mod who;
@@ -78,6 +79,13 @@ const ROW_HEIGHT: f32 = 30.;
 /// A scan not back after this many seconds is taken as lost (its worker
 /// was stopped, say) and posted again.
 const SCAN_LOST_SECS: u64 = 10;
+/// Cap on remote phone/tablet view states kept in memory (matches the host's
+/// 64-view connection cap).
+const MAX_REMOTE_PANES: usize = 64;
+
+fn is_touch_form_factor(ff: FormFactor) -> bool {
+    matches!(ff, FormFactor::Phone | FormFactor::Tablet)
+}
 
 /// Shared data for one repository's `.tasks/` directory (keyed by `place.main`).
 #[derive(Default)]
@@ -216,10 +224,33 @@ impl PaneUi {
     }
 }
 
+struct RemotePane {
+    ui: PaneUi,
+    last_used: u64,
+    open_limit: usize,
+    closed_limit: usize,
+}
+
+impl RemotePane {
+    fn new(touch: u64) -> Self {
+        Self {
+            ui: PaneUi::default(),
+            last_used: touch,
+            open_limit: phone::OPEN_PAGE,
+            closed_limit: phone::CLOSED_PAGE,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Tasks {
-    /// Per-pane UI state keyed by layout slot.
+    /// Per-pane UI state keyed by layout slot (desktop views).
     panes: Panes<PaneUi>,
+    /// Per-view UI state for remote phone/tablet views, isolated from desktop
+    /// `host::views()` / `ViewsChanged` pruning and `save_state`.
+    remote_panes: BTreeMap<u64, RemotePane>,
+    /// Monotonic touch counter for LRU eviction of `remote_panes`.
+    remote_touch: u64,
     /// Shared per-repository data keyed by `place.main`.
     repos: BTreeMap<String, RepoData>,
     /// The active workspace's repository (for mentions even when no pane is open).
@@ -352,6 +383,15 @@ impl Tasks {
         for key in live {
             self.sync_pane_place(&key);
         }
+        let following_remote: Vec<u64> = self
+            .remote_panes
+            .iter()
+            .filter(|(_, rp)| rp.ui.project.is_none())
+            .map(|(&id, _)| id)
+            .collect();
+        for id in following_remote {
+            self.sync_remote_place(id);
+        }
         self.prune_repos();
         self.sync_watches();
         self.offer_mentions();
@@ -411,7 +451,7 @@ impl Tasks {
         if let Some(place) = &self.workspace_place {
             keep.insert(place.main.clone());
         }
-        for pane in self.panes.values() {
+        for pane in self.panes.values().chain(self.remote_panes.values().map(|rp| &rp.ui)) {
             if let Some(place) = &pane.place {
                 keep.insert(place.main.clone());
             }
@@ -425,7 +465,7 @@ impl Tasks {
         if let Some(place) = &self.workspace_place {
             want.insert(main_place(&place.main).tasks());
         }
-        for pane in self.panes.values() {
+        for pane in self.panes.values().chain(self.remote_panes.values().map(|rp| &rp.ui)) {
             if let Some(place) = &pane.place {
                 want.insert(main_place(&place.main).tasks());
             }
@@ -687,6 +727,145 @@ impl Tasks {
 
         self.sync_places();
         self.sync_keys();
+    }
+
+    /// Ensure a `RemotePane` exists for `view_id`, marking it most-recently-used
+    /// and evicting the least-recently-used entry if past `MAX_REMOTE_PANES`.
+    /// Returns `true` if an old entry was evicted (callers should prune repos & watches).
+    fn touch_remote_pane(&mut self, view_id: u64) -> bool {
+        self.remote_touch = self.remote_touch.saturating_add(1);
+        let touch = self.remote_touch;
+        if let Some(rp) = self.remote_panes.get_mut(&view_id) {
+            rp.last_used = touch;
+            return false;
+        }
+        let mut evicted = false;
+        while self.remote_panes.len() >= MAX_REMOTE_PANES {
+            let Some(lru_id) =
+                self.remote_panes.iter().min_by_key(|(_, rp)| rp.last_used).map(|(&id, _)| id)
+            else {
+                break;
+            };
+            self.remote_panes.remove(&lru_id);
+            evicted = true;
+        }
+        self.remote_panes.insert(view_id, RemotePane::new(touch));
+        evicted
+    }
+
+    /// Sync a remote phone/tablet view's repository from `pane.project` (falling
+    /// back to `workspace_folder` if none was supplied), loading its repo if needed.
+    fn sync_remote_place(&mut self, view_id: u64) -> bool {
+        let cwd = {
+            let Some(rp) = self.remote_panes.get_mut(&view_id) else { return false };
+            rp.ui.place_synced = true;
+            pane_folder(rp.ui.project.as_deref(), None, workspace_folder)
+        };
+        let place = cwd.map(|cwd| store::locate(&cwd));
+        let mut changed = false;
+        if let Some(rp) = self.remote_panes.get_mut(&view_id)
+            && place != rp.ui.place
+        {
+            if rp.ui.place.is_some() {
+                rp.ui.open = None;
+                rp.open_limit = phone::OPEN_PAGE;
+                rp.closed_limit = phone::CLOSED_PAGE;
+            }
+            rp.ui.place = place.clone();
+            rp.ui.editing = false;
+            rp.ui.selected = 0;
+            changed = true;
+        }
+        if let Some(place) = place {
+            let main = place.main;
+            let fresh = !self.repos.contains_key(&main);
+            self.repos.entry(main.clone()).or_default();
+            if fresh {
+                self.reload_repo(&main);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Render a remote phone or tablet view (`FormFactor::Phone | FormFactor::Tablet`).
+    fn render_phone(&mut self, view: &ViewInfo) -> El {
+        let evicted = self.touch_remote_pane(view.id);
+        let needs_sync = {
+            let Some(rp) = self.remote_panes.get_mut(&view.id) else { return div() };
+            if rp.ui.project != view.project {
+                // Only clear `open` when switching away from an already-synced project
+                // (never on initial hydration after a hot-reload or eviction).
+                if rp.ui.place_synced {
+                    rp.ui.open = None;
+                    rp.open_limit = phone::OPEN_PAGE;
+                    rp.closed_limit = phone::CLOSED_PAGE;
+                }
+                rp.ui.project.clone_from(&view.project);
+                rp.ui.place_synced = false;
+            }
+            !rp.ui.place_synced
+        };
+        let place_changed = needs_sync && self.sync_remote_place(view.id);
+        if evicted || place_changed {
+            self.prune_repos();
+            self.sync_watches();
+        }
+        let Some(rp) = self.remote_panes.get(&view.id) else { return div() };
+        let has_place = rp.ui.place.is_some();
+        let repo = rp.ui.place.as_ref().and_then(|p| self.repos.get(&p.main));
+        if repo.is_some_and(|r| r.blocked.is_none() && !r.has_tracker && r.scanning.is_some()) {
+            return phone::loading_view();
+        }
+        let Some(repo) = repo.filter(|r| r.blocked.is_none() && r.has_tracker) else {
+            return phone::empty_view(has_place, repo);
+        };
+        match rp.ui.open.as_deref() {
+            Some(id) => phone::detail_view(view.id, &rp.ui, repo, id),
+            None => phone::list_view(view.id, &rp.ui, repo, rp.open_limit, rp.closed_limit),
+        }
+    }
+
+    /// Handle read-only click actions from a phone or tablet view without
+    /// touching desktop focus, timers, or keybindings.
+    fn handle_phone_action(&mut self, view_id: u64, project: Option<&str>, action: &str) {
+        let evicted = self.touch_remote_pane(view_id);
+        if let Some(rp) = self.remote_panes.get_mut(&view_id) {
+            if rp.ui.project.is_none() && project.is_some() {
+                rp.ui.project = project.map(str::to_owned);
+            }
+            let (verb, arg) = action.split_once(':').unwrap_or((action, ""));
+            match verb {
+                "open" if !arg.is_empty() => {
+                    rp.ui.open = Some(arg.to_owned());
+                }
+                "back" => {
+                    rp.ui.open = None;
+                }
+                "toggle-closed" => {
+                    rp.ui.show_closed = !rp.ui.show_closed;
+                    if !rp.ui.show_closed {
+                        rp.closed_limit = phone::CLOSED_PAGE;
+                    }
+                }
+                "more-open" => {
+                    rp.open_limit = rp.open_limit.saturating_add(phone::OPEN_PAGE);
+                }
+                "more-closed" => {
+                    rp.closed_limit = rp.closed_limit.saturating_add(phone::CLOSED_PAGE);
+                }
+                "sort" => {
+                    if let Some(sort) = Sort::parse(arg) {
+                        rp.ui.sort = sort;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if evicted {
+            self.prune_repos();
+            self.sync_watches();
+        }
     }
 
     /// After the user changed an issue: read its repo again now, so what they
@@ -1152,19 +1331,8 @@ impl Tasks {
         );
         body = body.child(meta);
         if let Some(claim) = repo.claims.get(&issue.id).filter(|_| !issue.status.closed()) {
-            // A thread archived since (it finished and was put away): name
-            // it, and bring it back rather than open it.
-            let live = host::thread(&claim.thread);
-            let archived = live
-                .is_none()
-                .then(|| host::archived_threads().into_iter().find(|t| t.id == claim.thread))
-                .flatten();
-            let title = live.and_then(|t| t.title).or_else(|| archived.as_ref()?.title.clone());
-            let mut who = title.map_or_else(|| "a thread".to_owned(), |t| format!("“{t}”"));
-            if archived.is_some() {
-                who.push_str(" (archived)");
-            }
-            let (open, action) = if archived.is_some() {
+            let (summary, is_archived) = claim_summary(claim);
+            let (open, action) = if is_archived {
                 ("Restore", format!("restore-thread:{}", claim.thread))
             } else {
                 ("Open", format!("thread:{}", claim.thread))
@@ -1175,14 +1343,7 @@ impl Tasks {
                     .items_center()
                     .gap(6.)
                     .child(icon("bot").text_color("accent"))
-                    .child(
-                        text(if claim.finished {
-                            format!("Done on its branch by {who}: shows as done once merged")
-                        } else {
-                            format!("Claimed by {who}")
-                        })
-                        .text_sm(),
-                    )
+                    .child(text(summary).text_sm())
                     .child(ghost_button(open).on_click(action))
                     .child(ghost_button("Unclaim").on_click(format!("unclaim:{}", issue.id))),
             );
@@ -1724,6 +1885,27 @@ fn link_row(repo: &RepoData, id: &str) -> El {
     }
 }
 
+/// Human-readable summary of a claim and whether the claiming thread is archived.
+pub(crate) fn claim_summary(claim: &Claim) -> (String, bool) {
+    let live = host::thread(&claim.thread);
+    let archived = live
+        .is_none()
+        .then(|| host::archived_threads().into_iter().find(|t| t.id == claim.thread))
+        .flatten();
+    let title = live.and_then(|t| t.title).or_else(|| archived.as_ref()?.title.clone());
+    let mut who = title.map_or_else(|| "a thread".to_owned(), |t| format!("“{t}”"));
+    let is_archived = archived.is_some();
+    if is_archived {
+        who.push_str(" (archived)");
+    }
+    let summary = if claim.finished {
+        format!("Done on its branch by {who}: shows as done once merged")
+    } else {
+        format!("Claimed by {who}")
+    };
+    (summary, is_archived)
+}
+
 /// The folder a pane shows the tracker of: the project it's shown for
 /// (on the phone), else the one picked, else the workspace's.
 fn pane_folder(
@@ -2002,8 +2184,9 @@ impl Plugin for Tasks {
         let built = manifest(ID, "Tasks")
             .description("Issues kept in the repo (.tasks/), for you and Claude")
             .panel("tasks", "Tasks")
+            .on_phone("tasks")
             .command("open", "Tasks: Open", Some("cmd-shift-i"));
-        DETAIL_KEYS
+        let mut out = DETAIL_KEYS
             .iter()
             .chain(&LIST_KEYS)
             .fold(built, |m, (name, title, defaults, _)| m.key(name, title, defaults))
@@ -2012,7 +2195,13 @@ impl Plugin for Tasks {
             .capability("threads")
             .skill("tasks", cli::SKILL_DESCRIPTION, cli::SKILL)
             .app_wide()
-            .build()
+            .build();
+        if let Some(panel) = out.panels.iter_mut().find(|p| p.name == "tasks")
+            && !panel.form_factors.contains(&FormFactor::Tablet)
+        {
+            panel.form_factors.push(FormFactor::Tablet);
+        }
+        out
     }
 
     /// Saved state: JSON `{"panes": { "<slot>": { "open", "sort", "pinned", "show_closed" } }}`,
@@ -2098,6 +2287,9 @@ impl Plugin for Tasks {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
+        if is_touch_form_factor(view.form_factor) {
+            return self.render_phone(view);
+        }
         let key = self.ensure_pane(view.id);
         if self.active_view.is_none() {
             self.active_view = Some(view.id);
@@ -2159,6 +2351,14 @@ impl Plugin for Tasks {
     }
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
+        if let Some(v) = view
+            && is_touch_form_factor(v.form_factor)
+        {
+            if let UiEvent::Action(a) = event {
+                self.handle_phone_action(v.id, v.project.as_deref(), &a);
+            }
+            return;
+        }
         let view_key = view.map(|v| {
             self.active_view = Some(v.id);
             self.ensure_pane(v.id)
@@ -2631,5 +2831,174 @@ mod tests {
         assert_eq!(pane_folder(None, Some("/picked"), ws).as_deref(), Some("/picked"));
         assert_eq!(pane_folder(None, None, ws).as_deref(), Some("/ws"));
         assert_eq!(pane_folder(None, None, || None), None);
+    }
+
+    #[test]
+    fn manifest_opts_tasks_panel_into_phone_and_tablet() {
+        let tasks = Tasks::default();
+        let m = tasks.manifest();
+        let panel = m.panels.iter().find(|p| p.name == "tasks").expect("tasks panel");
+        assert!(panel.form_factors.contains(&FormFactor::Phone));
+        assert!(panel.form_factors.contains(&FormFactor::Tablet));
+    }
+
+    #[test]
+    fn phone_actions_are_read_only_and_isolated_from_saved_state() {
+        let mut tasks = Tasks::default();
+        tasks.handle_phone_action(42, Some("/repo/hali"), "open:T-ex6p");
+        assert_eq!(tasks.remote_panes[&42].ui.open.as_deref(), Some("T-ex6p"));
+        assert_eq!(tasks.remote_panes[&42].ui.project.as_deref(), Some("/repo/hali"));
+        tasks.handle_phone_action(42, Some("/repo/hali"), "toggle-closed");
+        assert!(tasks.remote_panes[&42].ui.show_closed);
+        tasks.handle_phone_action(42, Some("/repo/hali"), "more-closed");
+        assert_eq!(tasks.remote_panes[&42].closed_limit, phone::CLOSED_PAGE * 2);
+        // Toggling closed off resets closed pagination back to one page.
+        tasks.handle_phone_action(42, Some("/repo/hali"), "toggle-closed");
+        assert!(!tasks.remote_panes[&42].ui.show_closed);
+        assert_eq!(tasks.remote_panes[&42].closed_limit, phone::CLOSED_PAGE);
+        tasks.handle_phone_action(42, Some("/repo/hali"), "sort:updated");
+        assert_eq!(tasks.remote_panes[&42].ui.sort, Sort::Updated);
+        // Desktop mutating actions must be ignored on phone views.
+        tasks.handle_phone_action(42, Some("/repo/hali"), "edit");
+        assert!(!tasks.remote_panes[&42].ui.editing);
+        tasks.handle_phone_action(42, Some("/repo/hali"), "back");
+        assert_eq!(tasks.remote_panes[&42].ui.open, None);
+        // Remote panes are ephemeral and never serialized into desktop slot state.
+        assert_eq!(tasks.save_state(), None);
+    }
+
+    #[test]
+    fn remote_pane_evicts_lru_not_lowest_id() {
+        let mut tasks = Tasks::default();
+        for id in 1..=MAX_REMOTE_PANES as u64 {
+            assert!(!tasks.touch_remote_pane(id));
+        }
+        // Touch view 1 again so view 2 becomes the least-recently-used.
+        assert!(!tasks.touch_remote_pane(1));
+        assert!(tasks.touch_remote_pane(MAX_REMOTE_PANES as u64 + 1));
+        assert!(tasks.remote_panes.contains_key(&1));
+        assert!(!tasks.remote_panes.contains_key(&2));
+        assert!(tasks.remote_panes.contains_key(&(MAX_REMOTE_PANES as u64 + 1)));
+    }
+
+    #[test]
+    fn phone_action_before_initial_sync_keeps_open_issue() {
+        let mut tasks = Tasks::default();
+        // Action arrives right after a hot-reload before `render_phone` has synced `place`.
+        tasks.handle_phone_action(99, None, "open:T-ex6p");
+        let rp = tasks.remote_panes.get_mut(&99).expect("remote pane");
+        assert!(!rp.ui.place_synced);
+        // Initial hydration sets `project` without clearing `open`.
+        if rp.ui.project != Some("/repo/hali".to_owned()) {
+            if rp.ui.place_synced {
+                rp.ui.open = None;
+            }
+            rp.ui.project = Some("/repo/hali".to_owned());
+        }
+        assert_eq!(rp.ui.open.as_deref(), Some("T-ex6p"));
+    }
+
+    #[test]
+    fn phone_views_emit_no_inputs_or_overlays_and_paginate_closed() {
+        fn has_unsupported(nodes: &[Node]) -> bool {
+            nodes.iter().any(|n| matches!(n.kind, NodeKind::TextInput(_) | NodeKind::Overlay(_)))
+        }
+        let issue = Issue {
+            id: "T-ex6p".into(),
+            title: "Phone: plugin panel catalog".into(),
+            status: Status::InProgress,
+            priority: 2,
+            size: 4,
+            labels: vec!["mobile".into(), "plugins".into()],
+            blocked_by: vec!["T-7ig1".into()],
+            created: 1_700_000_000,
+            updated: 1_700_003_600,
+            description: "Read-only Tasks on the phone.".into(),
+            comments: vec![Comment {
+                at: 1_700_001_800,
+                by: "Alice".into(),
+                thread: Some("Design pass".into()),
+                text: "Looks crisp.".into(),
+                files: Vec::new(),
+            }],
+        };
+        let mut issues = vec![issue];
+        for i in 0..60 {
+            issues.push(Issue {
+                id: format!("T-d{i:03}"),
+                title: format!("Closed issue {i}"),
+                status: Status::Done,
+                priority: 3,
+                size: 0,
+                labels: Vec::new(),
+                blocked_by: Vec::new(),
+                created: 1_699_900_000 + i,
+                updated: 1_699_950_000 + i,
+                description: String::new(),
+                comments: Vec::new(),
+            });
+        }
+        issues.push(Issue {
+            id: "T-7ig1".into(),
+            title: "Plumbing".into(),
+            status: Status::Done,
+            priority: 2,
+            size: 3,
+            labels: Vec::new(),
+            blocked_by: Vec::new(),
+            created: 1_699_900_000,
+            updated: 1_699_950_000,
+            description: String::new(),
+            comments: Vec::new(),
+        });
+        let repo = RepoData { issues, has_tracker: true, ..RepoData::default() };
+        let pane = PaneUi {
+            place: Some(main_place("/repo/hali")),
+            show_closed: true,
+            ..PaneUi::default()
+        };
+
+        let list_nodes =
+            phone::list_view(7, &pane, &repo, phone::OPEN_PAGE, phone::CLOSED_PAGE).into_nodes();
+        assert!(!list_nodes.is_empty());
+        assert!(!has_unsupported(&list_nodes));
+        // Pagination button appears when closed issues exceed CLOSED_PAGE (61 > 40).
+        assert!(
+            list_nodes.iter().any(|n| n.on.iter().any(|h| h.action == "more-closed")),
+            "expected more-closed pagination action"
+        );
+        // No desktop tooltips emitted on list rows.
+        assert!(list_nodes.iter().all(|n| n.tooltip.is_none()));
+
+        let detail_nodes = phone::detail_view_with(
+            7,
+            &pane,
+            &repo,
+            "T-ex6p",
+            |_| "2026-11-28".to_owned(),
+            |_| "2026-11-28 19:00".to_owned(),
+        )
+        .into_nodes();
+        assert!(!detail_nodes.is_empty());
+        assert!(!has_unsupported(&detail_nodes));
+
+        // Missing issue, blocked, no-place, and loading views all render cleanly.
+        let missing = phone::detail_view_with(
+            7,
+            &pane,
+            &repo,
+            "T-nope",
+            |_| String::new(),
+            |_| String::new(),
+        )
+        .into_nodes();
+        assert!(!has_unsupported(&missing));
+
+        let blocked_repo =
+            RepoData { blocked: Some("Access denied".into()), ..RepoData::default() };
+        assert!(!has_unsupported(&phone::empty_view(true, Some(&blocked_repo)).into_nodes()));
+        assert!(!has_unsupported(&phone::empty_view(true, None).into_nodes()));
+        assert!(!has_unsupported(&phone::empty_view(false, None).into_nodes()));
+        assert!(!has_unsupported(&phone::loading_view().into_nodes()));
     }
 }

@@ -4,18 +4,20 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
-import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.width
+import androidx.compose.ui.layout.layout
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -26,10 +28,12 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.geometry.Offset
@@ -48,6 +52,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
@@ -58,78 +63,271 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
+/** Which pane a drag gesture in progress is moving; locked per drag to prevent cross-over. */
+internal enum class DragAxis { None, Drawer, Panels }
+
 /**
- * Where the conversation pane is: over the drawer (closed, offset 0) or
- * slid right to show it (open, offset [width]), or anywhere between while a
- * finger drags it. Only [open] is saved: the offset follows from it.
+ * Where the conversation pane and its flanking panes sit:
+ * - Left: the drawer (`drawerOffset` in `[0, drawerWidth]`)
+ * - Right: the project's Panels pane (`panelsOffset` in `[0, panelsWidth]`)
+ *
+ * In compact mode (`sideBySide == false`), the conversation translates by
+ * `drawerOffset - panelsOffset` and the two sides are mutually exclusive
+ * (with per-drag clamping so a swipe never overshoots from Drawer straight
+ * into Panels or back).
+ *
+ * In expanded / Fold inner screen mode (`sideBySide == true`), Panels docks
+ * beside the conversation with no scrim while Drawer can still slide over both.
+ * Only [drawerOpen] and [panelsOpen] are saved; pixel offsets follow geometry.
  */
 @Stable
-class PaneState internal constructor(initiallyOpen: Boolean, private val scope: CoroutineScope) {
-    /** How far right the pane is, in px. Read it in layout or draw, not composition. */
-    var offset by mutableFloatStateOf(0f)
+class PaneState internal constructor(
+    initiallyDrawerOpen: Boolean,
+    initiallyPanelsOpen: Boolean = false,
+    private val scope: CoroutineScope,
+) {
+    /** How far right the conversation slid to reveal the drawer, in px. Read in layout/draw. */
+    var drawerOffset by mutableFloatStateOf(0f)
         private set
 
-    /** The offset when open: the drawer's width. */
-    private var width by mutableFloatStateOf(0f)
-
-    /** Open, or going there. */
-    var open by mutableStateOf(initiallyOpen)
+    /** How far the Panels pane is revealed, in px (`0` closed, `panelsWidth` open). Read in layout/draw. */
+    var panelsOffset by mutableFloatStateOf(0f)
         private set
 
-    private var animation: Job? = null
+    /** Signed conversation offset in compact mode: `+drawerOffset` or `-panelsOffset`. */
+    val offset: Float get() = if (sideBySide) drawerOffset else drawerOffset - panelsOffset
 
-    /** 0 closed, 1 open. */
-    val fraction: Float get() = if (width > 0f) (offset / width).coerceIn(0f, 1f) else if (open) 1f else 0f
+    /** The drawer's width in px. */
+    var drawerWidth by mutableFloatStateOf(0f)
+        private set
 
-    /** The drawer's width changed (rotation, a fold): stop any slide and sit where it was going. */
-    internal fun setWidth(px: Float) {
-        val clamped = px.coerceAtLeast(0f)
-        if (clamped == width) return
-        animation?.cancel()
-        width = clamped
-        offset = if (open) clamped else 0f
+    /** The Panels pane's width in px. */
+    var panelsWidth by mutableFloatStateOf(0f)
+        private set
+
+    /** True on Fold inner screens / tablets where Panels docks beside the conversation. */
+    var sideBySide by mutableStateOf(false)
+        private set
+
+    /** True when a conversation is open so the Panels pane can be revealed. */
+    var canOpenPanels by mutableStateOf(false)
+        private set
+
+    /** Drawer open, or animating there. */
+    var drawerOpen by mutableStateOf(initiallyDrawerOpen)
+        private set
+
+    /** Panels pane open, or animating there. */
+    var panelsOpen by mutableStateOf(initiallyPanelsOpen && !initiallyDrawerOpen)
+        private set
+
+    /** Alias for [drawerOpen]. */
+    val open: Boolean get() = drawerOpen
+
+    private var drawerAnim: Job? = null
+    private var panelsAnim: Job? = null
+    internal var dragAxis: DragAxis = DragAxis.None
+        private set
+
+    /** Drawer reveal fraction: 0 closed, 1 open. */
+    val drawerFraction: Float
+        get() = if (drawerWidth > 0f) (drawerOffset / drawerWidth).coerceIn(0f, 1f) else if (drawerOpen) 1f else 0f
+
+    /** Panels reveal fraction: 0 closed, 1 open. */
+    val panelsFraction: Float
+        get() = if (panelsWidth > 0f) (panelsOffset / panelsWidth).coerceIn(0f, 1f) else if (panelsOpen) 1f else 0f
+
+    /** Compact-mode overlay scrim fraction (0 when centered, up to 1 when either overlay side is open). */
+    val overlayFraction: Float
+        get() = if (sideBySide) drawerFraction else maxOf(drawerFraction, panelsFraction)
+
+    /** Update layout dimensions (rotation, fold/unfold, or opening/closing a thread). */
+    internal fun setGeometry(
+        drawerPx: Float,
+        panelsPx: Float,
+        sideBySide: Boolean,
+        canOpenPanels: Boolean,
+    ) {
+        val dClamped = drawerPx.coerceAtLeast(0f)
+        val pClamped = panelsPx.coerceAtLeast(0f)
+        val geometryChanged = dClamped != drawerWidth || pClamped != panelsWidth || this.sideBySide != sideBySide
+
+        this.canOpenPanels = canOpenPanels
+        this.sideBySide = sideBySide
+
+        if (!canOpenPanels) {
+            panelsAnim?.cancel()
+            panelsOpen = false
+            panelsOffset = 0f
+            if (dragAxis == DragAxis.Panels) dragAxis = DragAxis.None
+        }
+
+        // Compact overlay mode cannot show Drawer and Panels simultaneously.
+        if (!sideBySide && drawerOpen && panelsOpen) {
+            panelsAnim?.cancel()
+            panelsOpen = false
+            panelsOffset = 0f
+        }
+
+        if (geometryChanged) {
+            drawerAnim?.cancel()
+            panelsAnim?.cancel()
+            dragAxis = DragAxis.None
+            drawerWidth = dClamped
+            panelsWidth = pClamped
+            drawerOffset = if (drawerOpen) dClamped else 0f
+            panelsOffset = if (panelsOpen && canOpenPanels) pClamped else 0f
+        }
     }
 
-    /** Follow a finger: `delta` px right (negative: left). Returns how much it moved. */
+    /** Start a horizontal drag; locks axis if a side is already partly/fully revealed. */
+    internal fun beginDrag(preferred: DragAxis? = null) {
+        drawerAnim?.cancel()
+        panelsAnim?.cancel()
+        dragAxis = when {
+            preferred != null -> preferred
+            drawerOffset > 0f -> DragAxis.Drawer
+            !sideBySide && panelsOffset > 0f -> DragAxis.Panels
+            else -> DragAxis.None
+        }
+    }
+
+    /**
+     * Follow a finger across the conversation: `delta` px right (negative: left).
+     * Returns how much horizontal movement was consumed.
+     */
     fun dragBy(delta: Float): Float {
-        animation?.cancel()
-        val before = offset
-        offset = (offset + delta).coerceIn(0f, width)
-        return offset - before
+        if (delta == 0f) return 0f
+        if (dragAxis == DragAxis.None) {
+            dragAxis = when {
+                drawerOffset > 0f -> DragAxis.Drawer
+                !sideBySide && panelsOffset > 0f -> DragAxis.Panels
+                delta > 0f -> DragAxis.Drawer
+                delta < 0f && canOpenPanels && (!sideBySide || !panelsOpen) -> DragAxis.Panels
+                else -> return 0f
+            }
+        }
+        return when (dragAxis) {
+            DragAxis.Drawer -> {
+                drawerAnim?.cancel()
+                val before = drawerOffset
+                drawerOffset = (drawerOffset + delta).coerceIn(0f, drawerWidth)
+                drawerOffset - before
+            }
+            DragAxis.Panels -> {
+                if (!canOpenPanels) return 0f
+                panelsAnim?.cancel()
+                val before = panelsOffset
+                // Dragging left (negative delta) increases panelsOffset.
+                panelsOffset = (panelsOffset - delta).coerceIn(0f, panelsWidth)
+                before - panelsOffset
+            }
+            DragAxis.None -> 0f
+        }
     }
 
+    /**
+     * Follow a finger dragging inside the Panels pane (e.g. dragging right to close it).
+     * Returns consumed screen-space horizontal delta.
+     */
+    fun dragPanelsBy(delta: Float): Float {
+        if (delta == 0f || !canOpenPanels) return 0f
+        panelsAnim?.cancel()
+        dragAxis = DragAxis.Panels
+        val before = panelsOffset
+        panelsOffset = (panelsOffset - delta).coerceIn(0f, panelsWidth)
+        return before - panelsOffset
+    }
+
+    /** Stop any running animation without locking a drag axis. */
     fun stop() {
-        animation?.cancel()
+        drawerAnim?.cancel()
+        panelsAnim?.cancel()
     }
 
-    /** Let go at `velocity` px/s: a fling goes its way, else to the nearer side. */
+    /** Release a drag at `velocity` px/s (positive: right, negative: left). */
     fun settle(velocity: Float, flingPx: Float) {
-        animateTo(
-            when {
-                velocity > flingPx -> true
-                velocity < -flingPx -> false
-                else -> offset > width / 2
-            },
-            velocity,
-        )
+        val axis = when {
+            dragAxis != DragAxis.None -> dragAxis
+            drawerOffset > 0f && drawerOffset < drawerWidth -> DragAxis.Drawer
+            panelsOffset > 0f && panelsOffset < panelsWidth -> DragAxis.Panels
+            drawerOffset > 0f -> DragAxis.Drawer
+            panelsOffset > 0f -> DragAxis.Panels
+            else -> DragAxis.None
+        }
+        dragAxis = DragAxis.None
+        when (axis) {
+            DragAxis.Drawer -> {
+                val targetOpen = when {
+                    velocity > flingPx -> true
+                    velocity < -flingPx -> false
+                    else -> drawerOffset > drawerWidth / 2f
+                }
+                animateDrawer(targetOpen, velocity)
+            }
+            DragAxis.Panels -> {
+                val targetOpen = when {
+                    !canOpenPanels -> false
+                    velocity < -flingPx -> true
+                    velocity > flingPx -> false
+                    else -> panelsOffset > panelsWidth / 2f
+                }
+                // Screen-space left velocity (< 0) increases panelsOffset (> 0).
+                animatePanels(targetOpen, -velocity)
+            }
+            DragAxis.None -> Unit
+        }
     }
 
-    fun animateTo(toOpen: Boolean, velocity: Float = 0f) {
-        open = toOpen
-        animation?.cancel()
-        val target = if (toOpen) width else 0f
-        if (offset == target) return
-        animation = scope.launch {
-            animate(offset, target, velocity, spring(dampingRatio = 1f, stiffness = 600f)) { value, _ ->
-                offset = value
+    /** Open or close the left drawer. */
+    fun animateDrawer(toOpen: Boolean, velocity: Float = 0f) {
+        if (toOpen && !sideBySide && (panelsOpen || panelsOffset > 0f)) {
+            animatePanels(false)
+        }
+        drawerOpen = toOpen
+        drawerAnim?.cancel()
+        val target = if (toOpen) drawerWidth else 0f
+        if (drawerOffset == target) return
+        drawerAnim = scope.launch {
+            animate(drawerOffset, target, velocity, spring(dampingRatio = 1f, stiffness = 600f)) { value, _ ->
+                drawerOffset = value
             }
         }
     }
 
+    /** Open or close the right Panels pane. */
+    fun animatePanels(toOpen: Boolean, velocity: Float = 0f) {
+        val allowed = toOpen && canOpenPanels
+        if (allowed && !sideBySide && (drawerOpen || drawerOffset > 0f)) {
+            animateDrawer(false)
+        }
+        panelsOpen = allowed
+        panelsAnim?.cancel()
+        val target = if (allowed) panelsWidth else 0f
+        if (panelsOffset == target) return
+        panelsAnim = scope.launch {
+            animate(panelsOffset, target, velocity, spring(dampingRatio = 1f, stiffness = 600f)) { value, _ ->
+                panelsOffset = value
+            }
+        }
+    }
+
+    /** Toggle the right Panels pane. */
+    fun togglePanels() = animatePanels(!panelsOpen)
+
+    /** Backwards-compatible alias for [animateDrawer]. */
+    fun animateTo(toOpen: Boolean, velocity: Float = 0f) = animateDrawer(toOpen, velocity)
+
     companion object {
-        fun saver(scope: CoroutineScope) = Saver<PaneState, Boolean>(
-            save = { it.open },
-            restore = { PaneState(it, scope) },
+        fun saver(scope: CoroutineScope) = listSaver<PaneState, Boolean>(
+            save = { listOf(it.drawerOpen, it.panelsOpen) },
+            restore = { saved ->
+                PaneState(
+                    initiallyDrawerOpen = saved.getOrElse(0) { true },
+                    initiallyPanelsOpen = saved.getOrElse(1) { false },
+                    scope = scope,
+                )
+            },
         )
     }
 }
@@ -137,22 +335,37 @@ class PaneState internal constructor(initiallyOpen: Boolean, private val scope: 
 @Composable
 fun rememberPaneState(initiallyOpen: Boolean): PaneState {
     val scope = rememberCoroutineScope()
-    return rememberSaveable(saver = PaneState.saver(scope)) { PaneState(initiallyOpen, scope) }
+    return rememberSaveable(saver = PaneState.saver(scope)) {
+        PaneState(initiallyDrawerOpen = initiallyOpen, scope = scope)
+    }
 }
 
+/** Responsive width for the docked Panels pane on Fold inner screens / tablets. */
+internal fun dockedPanelsWidth(totalWidth: Dp): Dp =
+    (totalWidth * DOCKED_PANELS_FRACTION).coerceIn(MIN_DOCKED_PANELS, MAX_DOCKED_PANELS)
+
+/** Whether [totalWidth] has room to dock Panels beside the conversation without a scrim. */
+internal fun isSideBySideWidth(totalWidth: Dp): Boolean = totalWidth >= SIDE_BY_SIDE_MIN_WIDTH
+
 /**
- * The conversation as a pane over the drawer, as in chat apps: drag it right
- * anywhere (or tap the menu) to slide it away and show the drawer, drag it
- * back or tap its edge to return. Horizontal scrollers inside it (code,
- * tables, thumbnails) scroll first; once one is at its start, dragging on
- * moves the pane. Back from the conversation opens the drawer.
+ * Three-pane conversation shell:
+ * - Dragging right reveals [drawer] underneath on the left.
+ * - Dragging left (when [canOpenPanels]) reveals [panels] on the right:
+ *   underneath with a peeking conversation strip on compact phones, or docked
+ *   side-by-side with no scrim on Fold inner screens and tablets (`>= 660 dp`).
+ *
+ * Horizontal scrollers inside the conversation and panels scroll first; once
+ * one hits its boundary, continuing the drag moves the pane smoothly.
  */
 @Composable
 fun SlidingPane(
     state: PaneState,
     /** Back opens the drawer (there's a conversation to go back from). */
     backOpensDrawer: Boolean,
+    /** Whether a thread is open so the right-hand Panels pane can be shown. */
+    canOpenPanels: Boolean = false,
     drawer: @Composable () -> Unit,
+    panels: @Composable () -> Unit = {},
     content: @Composable () -> Unit,
 ) {
     val colors = HalTheme.colors
@@ -160,73 +373,160 @@ fun SlidingPane(
     val flingPx = with(density) { FLING_SPEED.toPx() }
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
-    // Only whether it shows, so dragging doesn't recompose.
-    val revealed by remember(state) { derivedStateOf { state.offset > 0f || state.open } }
-    val closed by remember(state) { derivedStateOf { state.offset == 0f && !state.open } }
-    LaunchedEffect(revealed) {
-        if (revealed) {
+
+    // Read coarse visibility flags only so dragging doesn't recompose.
+    val drawerRevealed by remember(state) { derivedStateOf { state.drawerOffset > 0f || state.drawerOpen } }
+    val drawerClosed by remember(state) { derivedStateOf { state.drawerOffset == 0f && !state.drawerOpen } }
+    val panelsRevealed by remember(state) { derivedStateOf { state.panelsOffset > 0f || state.panelsOpen } }
+    val overlayRevealed by remember(state) {
+        derivedStateOf {
+            drawerRevealed || (!state.sideBySide && panelsRevealed)
+        }
+    }
+
+    LaunchedEffect(overlayRevealed) {
+        if (overlayRevealed) {
             focusManager.clearFocus()
             keyboard?.hide()
         }
     }
-    BackHandler(enabled = backOpensDrawer && !state.open) { state.animateTo(true) }
-    // A horizontal scroller in the conversation hands on what it can't scroll:
-    // dragging right past its start moves the pane, and so does what follows.
-    val nested = remember(state, flingPx) {
+
+    // Back priority: in compact mode, close Panels first; otherwise Back opens the Drawer.
+    BackHandler(enabled = !state.sideBySide && state.panelsOpen) {
+        state.animatePanels(false)
+    }
+    BackHandler(enabled = backOpensDrawer && !state.drawerOpen && (state.sideBySide || !state.panelsOpen)) {
+        state.animateDrawer(true)
+    }
+
+    // Nested scroll inside the conversation: horizontal scrollers (code blocks,
+    // tables, thumbnails) consume first; leftover right opens Drawer and
+    // leftover left opens Panels.
+    val contentNested = remember(state, flingPx) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source != NestedScrollSource.UserInput || available.x == 0f || state.offset == 0f) return Offset.Zero
+                if (source != NestedScrollSource.UserInput || available.x == 0f) return Offset.Zero
+                val slidingDrawer = state.drawerOffset > 0f
+                val slidingPanels = state.panelsOffset > 0f &&
+                    (!state.sideBySide || state.panelsOffset < state.panelsWidth)
+                if (!slidingDrawer && !slidingPanels) return Offset.Zero
                 return Offset(state.dragBy(available.x), 0f)
             }
 
             override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-                if (source != NestedScrollSource.UserInput || available.x <= 0f) return Offset.Zero
-                return Offset(state.dragBy(available.x), 0f)
+                if (source != NestedScrollSource.UserInput || available.x == 0f) return Offset.Zero
+                if (available.x > 0f) {
+                    return Offset(state.dragBy(available.x), 0f)
+                }
+                if (available.x < 0f && state.canOpenPanels && (!state.sideBySide || !state.panelsOpen)) {
+                    return Offset(state.dragBy(available.x), 0f)
+                }
+                return Offset.Zero
             }
 
             override suspend fun onPreFling(available: Velocity): Velocity {
-                if (state.offset == 0f) return Velocity.Zero
+                val active = state.dragAxis != DragAxis.None ||
+                    (state.drawerOffset > 0f && state.drawerOffset < state.drawerWidth) ||
+                    (state.panelsOffset > 0f && state.panelsOffset < state.panelsWidth)
+                if (!active) return Velocity.Zero
                 state.settle(available.x, flingPx)
                 return Velocity(available.x, 0f)
             }
         }
     }
-    val dragState = rememberDraggableState { state.dragBy(it) }
+
+    // Nested scroll inside the Panels pane: horizontal scrollers (tabs, code blocks
+    // in descriptions) scroll first; leftover drag right closes the Panels pane.
+    val panelsNested = remember(state, flingPx) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source != NestedScrollSource.UserInput || available.x == 0f) return Offset.Zero
+                if (state.panelsOffset <= 0f || state.panelsOffset >= state.panelsWidth) return Offset.Zero
+                return Offset(state.dragPanelsBy(available.x), 0f)
+            }
+
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (source != NestedScrollSource.UserInput || available.x <= 0f) return Offset.Zero
+                if (state.panelsOffset <= 0f) return Offset.Zero
+                return Offset(state.dragPanelsBy(available.x), 0f)
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                if (state.panelsOffset <= 0f || state.panelsOffset >= state.panelsWidth) return Velocity.Zero
+                state.settle(available.x, flingPx)
+                return Velocity(available.x, 0f)
+            }
+        }
+    }
+
+    val rootDragState = rememberDraggableState { state.dragBy(it) }
+    val panelsDragState = rememberDraggableState { state.dragPanelsBy(it) }
+
     BoxWithConstraints(
         Modifier
             .fillMaxSize()
             .background(colors.sidebarBg)
             .draggable(
-                state = dragState,
+                state = rootDragState,
                 orientation = Orientation.Horizontal,
-                onDragStarted = { state.stop() },
+                onDragStarted = { state.beginDrag() },
                 onDragStopped = { velocity -> state.settle(velocity, flingPx) },
             ),
     ) {
+        val sideBySide = isSideBySideWidth(maxWidth)
         val drawerWidth = min((maxWidth - PEEK).coerceAtLeast(0.dp), MAX_DRAWER)
-        val widthPx = with(density) { drawerWidth.toPx() }
-        SideEffect { state.setWidth(widthPx) }
+        val panelsWidth = if (sideBySide) {
+            dockedPanelsWidth(maxWidth)
+        } else {
+            min((maxWidth - PEEK).coerceAtLeast(0.dp), MAX_PANELS)
+        }
+        val drawerPx = with(density) { drawerWidth.toPx() }
+        val panelsPx = with(density) { panelsWidth.toPx() }
+        SideEffect { state.setGeometry(drawerPx, panelsPx, sideBySide, canOpenPanels) }
+
+        // Left underneath: MachinesDrawer
         Box(
             Modifier
                 .width(drawerWidth)
                 .fillMaxHeight()
-                // Hidden under the conversation: not there for accessibility,
-                // keyboard focus (or tests).
-                .then(if (closed) Hidden else Modifier),
+                .then(if (drawerClosed) Hidden else Modifier),
         ) { drawer() }
-        val closeLabel = stringResource(R.string.action_close_drawer)
+
+        // Compact mode: Panels pane sits underneath on the right.
+        if (!sideBySide && canOpenPanels && panelsRevealed) {
+            Box(
+                Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(panelsWidth)
+                    .fillMaxHeight()
+                    .nestedScroll(panelsNested)
+                    .draggable(
+                        state = panelsDragState,
+                        orientation = Orientation.Horizontal,
+                        onDragStarted = { state.beginDrag(DragAxis.Panels) },
+                        onDragStopped = { velocity -> state.settle(velocity, flingPx) },
+                    ),
+            ) {
+                panels()
+            }
+        }
+
+        val closeDrawerLabel = stringResource(R.string.action_close_drawer)
+        val closePanelsLabel = stringResource(R.string.action_close_panels)
+
+        // Foreground sheet: conversation (plus docked Panels beside it on Fold/tablet).
         Box(
             Modifier
                 .fillMaxSize()
                 .offset { IntOffset(state.offset.roundToInt(), 0) }
                 .drawBehind {
-                    // A soft edge where the pane meets the drawer.
-                    val shade = 0.28f * (state.fraction * 4f).coerceAtMost(1f)
-                    if (shade > 0f) {
-                        val edge = EDGE.toPx()
+                    val edge = EDGE.toPx()
+                    // Soft edge shadow where the conversation meets the left drawer.
+                    val leftShade = 0.28f * (state.drawerFraction * 4f).coerceAtMost(1f)
+                    if (leftShade > 0f) {
                         drawRect(
                             Brush.horizontalGradient(
-                                listOf(Color.Transparent, Color.Black.copy(alpha = shade)),
+                                listOf(Color.Transparent, Color.Black.copy(alpha = leftShade)),
                                 startX = -edge,
                                 endX = 0f,
                             ),
@@ -234,28 +534,94 @@ fun SlidingPane(
                             size = Size(edge, size.height),
                         )
                     }
-                }
-                .nestedScroll(nested),
+                    // Symmetric soft edge shadow where the conversation meets the right Panels pane.
+                    if (!sideBySide) {
+                        val rightShade = 0.28f * (state.panelsFraction * 4f).coerceAtMost(1f)
+                        if (rightShade > 0f) {
+                            drawRect(
+                                Brush.horizontalGradient(
+                                    listOf(Color.Black.copy(alpha = rightShade), Color.Transparent),
+                                    startX = size.width,
+                                    endX = size.width + edge,
+                                ),
+                                topLeft = Offset(size.width, 0f),
+                                size = Size(edge, size.height),
+                            )
+                        }
+                    }
+                },
         ) {
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .then(if (revealed) Hidden else Modifier),
-            ) { content() }
-            if (revealed) {
+            Row(Modifier.fillMaxSize()) {
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .nestedScroll(contentNested)
+                        .then(if (overlayRevealed) Hidden else Modifier),
+                ) { content() }
+
+                // Expanded / Fold mode: Panels pane docks beside the conversation with no scrim.
+                if (sideBySide && canOpenPanels && panelsRevealed) {
+                    Box(
+                        Modifier
+                            .width(1.dp)
+                            .fillMaxHeight()
+                            .background(colors.border),
+                    )
+                    // Reveal animated width in the layout phase (no recomposition per frame,
+                    // and inner panel measures at fixed `panelsWidth` so it never spams resize).
+                    Box(
+                        Modifier
+                            .fillMaxHeight()
+                            .layout { measurable, constraints ->
+                                val visibleWidth = state.panelsOffset.roundToInt().coerceIn(0, constraints.maxWidth)
+                                val fullPx = panelsWidth.roundToPx().coerceAtLeast(0)
+                                val p = measurable.measure(
+                                    constraints.copy(minWidth = fullPx, maxWidth = fullPx),
+                                )
+                                layout(visibleWidth, p.height) {
+                                    p.placeRelative(0, 0)
+                                }
+                            }
+                            .clipToBounds()
+                            .nestedScroll(panelsNested)
+                            .draggable(
+                                state = panelsDragState,
+                                orientation = Orientation.Horizontal,
+                                onDragStarted = { state.beginDrag(DragAxis.Panels) },
+                                onDragStopped = { velocity -> state.settle(velocity, flingPx) },
+                            )
+                            .then(if (drawerRevealed) Hidden else Modifier),
+                    ) {
+                        panels()
+                    }
+                }
+            }
+
+            if (overlayRevealed) {
+                val closeLabel = if (!sideBySide && panelsRevealed && !drawerRevealed) {
+                    closePanelsLabel
+                } else {
+                    closeDrawerLabel
+                }
+                val dismissOverlay = {
+                    if (drawerRevealed) state.animateDrawer(false)
+                    if (!sideBySide && panelsRevealed) state.animatePanels(false)
+                }
                 Box(
                     Modifier
                         .fillMaxSize()
-                        .drawBehind { drawRect(Color.Black.copy(alpha = SCRIM * state.fraction)) }
+                        .drawBehind { drawRect(Color.Black.copy(alpha = SCRIM * state.overlayFraction)) }
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
-                        ) { state.animateTo(false) }
+                            onClick = dismissOverlay,
+                        )
                         .clearAndSetSemantics {
                             contentDescription = closeLabel
                             role = Role.Button
                             onClick {
-                                state.animateTo(false)
+                                dismissOverlay()
                                 true
                             }
                         },
@@ -271,9 +637,14 @@ private val Hidden = Modifier
     .focusGroup()
     .clearAndSetSemantics {}
 
-/** How much of the conversation shows beside the open drawer. */
+/** How much of the conversation shows beside an open overlay drawer or panels pane. */
 private val PEEK = 52.dp
 private val MAX_DRAWER = 440.dp
+private val MAX_PANELS = 440.dp
+private val SIDE_BY_SIDE_MIN_WIDTH = 660.dp
+private const val DOCKED_PANELS_FRACTION = 0.44f
+private val MIN_DOCKED_PANELS = 300.dp
+private val MAX_DOCKED_PANELS = 420.dp
 private val EDGE = 14.dp
 private val FLING_SPEED = 400.dp
 private const val SCRIM = 0.45f

@@ -1,0 +1,670 @@
+package com.halicarnassus.android.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.halicarnassus.android.R
+import com.halicarnassus.android.data.Machine
+import com.halicarnassus.android.data.MountedViewState
+import com.halicarnassus.core.ConnectionState
+import com.halicarnassus.core.PanelInfo
+import com.halicarnassus.core.ProjectInfo
+import com.halicarnassus.core.UiScroll
+import com.halicarnassus.core.UiTree
+import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.StateFlow
+
+/** Picks the active panel for a project: [selectedShow] if still present, else the first panel. */
+internal fun resolveSelectedPanel(panels: List<PanelInfo>, selectedShow: String?): PanelInfo? {
+    if (panels.isEmpty()) return null
+    if (selectedShow != null) {
+        panels.firstOrNull { it.show == selectedShow }?.let { return it }
+    }
+    return panels.first()
+}
+
+private class LivePanel(
+    val handle: ULong,
+    val state: StateFlow<MountedViewState>,
+    var widthDp: Float,
+    var heightDp: Float,
+)
+
+/**
+ * Owns mounted plugin panel views, last-rendered tree cache, selected tab, and
+ * full-screen [VectorViewer] state for one `(machine, project)` scope. Lives on
+ * [PanelsViewModel] so rotation and same-project thread switches keep views
+ * alive without unmount/remount flicker, while capping live views at
+ * [MAX_LIVE_PANELS] and unmounting all on [dispose].
+ */
+@Stable
+class PanelsHost(
+    val machine: Machine,
+    val project: String,
+) {
+    private val live = LinkedHashMap<String, LivePanel>(8, 0.75f, true)
+    private val cache = LinkedHashMap<String, UiTree>(8, 0.75f, true)
+
+    /** Currently selected panel reference (`panel:<plugin>/<panel>`), remembered per project. */
+    var selectedShow by mutableStateOf<String?>(null)
+
+    /** Vector scene expanded full-screen from inside a panel. */
+    var expanded by mutableStateOf<ExpandedVector?>(null)
+        private set
+
+    fun ensureMounted(
+        show: String,
+        widthDp: Float,
+        heightDp: Float,
+    ): StateFlow<MountedViewState>? {
+        val existing = live[show]
+        if (existing != null) {
+            if (existing.widthDp != widthDp || existing.heightDp != heightDp) {
+                existing.widthDp = widthDp
+                existing.heightDp = heightDp
+                machine.resizeView(existing.handle, widthDp, heightDp)
+            }
+            return existing.state
+        }
+        val mounted = machine.mountView(show, "{}", widthDp, heightDp, project = project) ?: return null
+        val entry = LivePanel(mounted.first, mounted.second, widthDp, heightDp)
+        live[show] = entry
+        while (live.size > MAX_LIVE_PANELS) {
+            val oldestKey = live.keys.firstOrNull() ?: break
+            val oldest = live.remove(oldestKey) ?: break
+            machine.unmountView(oldest.handle)
+        }
+        return entry.state
+    }
+
+    /** Unmount and remount [show] from scratch (used by Retry after `ViewUpdate.Gone`). */
+    fun remount(show: String, widthDp: Float, heightDp: Float) {
+        live.remove(show)?.let { machine.unmountView(it.handle) }
+        cache.remove(show)
+        if (widthDp > 0f && heightDp > 0f) {
+            ensureMounted(show, widthDp, heightDp)
+        }
+    }
+
+    fun liveState(show: String): StateFlow<MountedViewState>? = live[show]?.state
+
+    fun cached(show: String): UiTree? = cache[show]
+
+    fun putCache(show: String, tree: UiTree) {
+        cache[show] = tree
+        while (cache.size > MAX_CACHED_PANELS) {
+            val oldest = cache.keys.firstOrNull() ?: break
+            cache.remove(oldest)
+        }
+    }
+
+    fun removeCache(show: String) {
+        cache.remove(show)
+    }
+
+    fun openVector(
+        scene: SceneData,
+        title: String?,
+        onHotspotAction: ((String) -> Unit)? = null,
+    ) {
+        expanded = ExpandedVector(scene, title, copySource = null, onHotspotAction = onHotspotAction)
+    }
+
+    fun closeVector() {
+        expanded = null
+    }
+
+    fun dispose() {
+        live.values.forEach { machine.unmountView(it.handle) }
+        live.clear()
+        cache.clear()
+        expanded = null
+    }
+
+    private companion object {
+        const val MAX_LIVE_PANELS = 4
+        const val MAX_CACHED_PANELS = 8
+    }
+}
+
+/** ViewModel keeping [PanelsHost] alive across rotation and same-project thread switches. */
+class PanelsViewModel(machine: Machine, project: String) : ViewModel() {
+    val host = PanelsHost(machine, project)
+
+    override fun onCleared() {
+        host.dispose()
+    }
+}
+
+/**
+ * Right-hand project panels pane: shows the current project's opted-in phone
+ * panels as tabs (or a single clean header when there is only one panel), and
+ * draws the selected panel below through the shared [PluginViewTree] interpreter.
+ */
+@Composable
+fun PanelsPane(
+    machine: Machine,
+    projectName: String,
+    projectInfo: ProjectInfo?,
+    panels: List<PanelInfo>,
+    catalogLoaded: Boolean,
+    host: PanelsHost,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = HalTheme.colors
+    val density = LocalDensity.current
+    val view = LocalView.current
+    val connection by machine.connection.collectAsStateWithLifecycle()
+    val selected = remember(panels, host.selectedShow) { resolveSelectedPanel(panels, host.selectedShow) }
+
+    // Keep host.selectedShow synced when the catalog drops the previously selected panel.
+    LaunchedEffect(selected?.show) {
+        if (selected != null && host.selectedShow != selected.show) {
+            host.selectedShow = selected.show
+        }
+    }
+
+    var widthDp by remember { mutableFloatStateOf(0f) }
+    var heightDp by remember { mutableFloatStateOf(0f) }
+    var retryToken by remember { mutableStateOf(0) }
+
+    Column(
+        modifier
+            .fillMaxSize()
+            .halCanvasBackground(colors),
+    ) {
+        // Top chrome
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(colors.sidebarBg)
+                .statusBarsPadding(),
+        ) {
+            if (panels.size <= 1) {
+                SinglePanelHeader(
+                    title = selected?.title ?: stringResource(R.string.panels_title),
+                    projectName = projectName,
+                    onClose = {
+                        HalHaptics.click(view)
+                        onClose()
+                    },
+                )
+            } else {
+                MultiPanelHeader(
+                    projectName = projectName,
+                    projectInfo = projectInfo,
+                    panels = panels,
+                    selectedShow = selected?.show,
+                    onSelect = { panel ->
+                        HalHaptics.click(view)
+                        host.selectedShow = panel.show
+                    },
+                    onClose = {
+                        HalHaptics.click(view)
+                        onClose()
+                    },
+                )
+            }
+            HorizontalDivider(color = colors.border)
+        }
+
+        // Panel body
+        Box(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .onSizeChanged { sz ->
+                    if (sz.width > 0 && sz.height > 0) {
+                        val w = (sz.width / density.density).roundToInt().toFloat()
+                        val h = (sz.height / density.density).roundToInt().toFloat()
+                        if (w != widthDp) widthDp = w
+                        if (h != heightDp) heightDp = h
+                    }
+                },
+        ) {
+            when {
+                selected == null -> {
+                    val waitingView = host.selectedShow
+                        ?.let { host.liveState(it) }
+                        ?.collectAsStateWithLifecycle()
+                        ?.value
+                        ?.let { it is MountedViewState.Gone && it.waiting }
+                        ?: false
+                    when {
+                        waitingView -> {
+                            PanelsLoadingState(label = stringResource(R.string.panels_loading))
+                        }
+                        !catalogLoaded && connection !is ConnectionState.Connected -> {
+                            PanelsOfflineState(
+                                body = stringResource(R.string.panels_offline_body),
+                                onRetry = machine::retry,
+                            )
+                        }
+                        !catalogLoaded -> {
+                            PanelsLoadingState(label = stringResource(R.string.panels_loading))
+                        }
+                        else -> {
+                            EmptyState(
+                                title = stringResource(R.string.panels_empty, projectName),
+                                body = stringResource(R.string.panels_empty_body),
+                            )
+                        }
+                    }
+                }
+                else -> key(selected.show, retryToken) {
+                    val mountedFlow = remember(selected.show, widthDp, heightDp, retryToken) {
+                        if (widthDp > 0f && heightDp > 0f) {
+                            host.ensureMounted(selected.show, widthDp, heightDp)
+                        } else {
+                            null
+                        }
+                    }
+                    val viewState = mountedFlow?.collectAsStateWithLifecycle()?.value ?: MountedViewState.Loading
+                    val cached = host.cached(selected.show)
+                    val isOffline = connection !is ConnectionState.Connected
+
+                    when (viewState) {
+                        is MountedViewState.Ready -> {
+                            LaunchedEffect(selected.show, viewState.tree) {
+                                host.putCache(selected.show, viewState.tree)
+                            }
+                            PanelTreeContent(
+                                tree = viewState.tree,
+                                title = selected.title,
+                                machine = machine,
+                                host = host,
+                                showOfflineStrip = isOffline,
+                            )
+                        }
+                        MountedViewState.Loading -> {
+                            when {
+                                cached != null -> {
+                                    PanelTreeContent(
+                                        tree = cached,
+                                        title = selected.title,
+                                        machine = machine,
+                                        host = host,
+                                        showOfflineStrip = isOffline,
+                                    )
+                                }
+                                isOffline -> {
+                                    PanelsOfflineState(
+                                        body = stringResource(R.string.panels_offline_one, selected.title),
+                                        onRetry = machine::retry,
+                                    )
+                                }
+                                else -> {
+                                    PanelsLoadingState(
+                                        label = stringResource(R.string.panels_loading_one, selected.title),
+                                    )
+                                }
+                            }
+                        }
+                        is MountedViewState.Gone -> {
+                            if (viewState.waiting) {
+                                // Mac plugins are still loading (e.g. after a restart in place):
+                                // keep the handle and cached tree intact while core waits to remount.
+                                PanelsLoadingState(
+                                    label = stringResource(R.string.panels_loading_one, selected.title),
+                                )
+                            } else {
+                                LaunchedEffect(selected.show) { host.removeCache(selected.show) }
+                                PanelsGoneState(
+                                    title = stringResource(R.string.panels_unavailable, selected.title),
+                                    reason = viewState.reason.takeIf { it.isNotBlank() },
+                                    onRetry = {
+                                        host.remount(selected.show, widthDp, heightDp)
+                                        retryToken++
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    host.expanded?.let { current ->
+        VectorViewer(
+            scene = current.scene,
+            title = current.title,
+            copySource = current.copySource,
+            onHotspotAction = current.onHotspotAction,
+            onDismiss = host::closeVector,
+        )
+    }
+}
+
+@Composable
+private fun SinglePanelHeader(
+    title: String,
+    projectName: String,
+    onClose: () -> Unit,
+) {
+    val colors = HalTheme.colors
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .height(64.dp)
+            .padding(start = 16.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                title,
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (projectName.isNotBlank()) {
+                Text(
+                    projectName,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textFaint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        IconButton(onClick = onClose, modifier = Modifier.size(44.dp)) {
+            Icon(
+                Icons.Outlined.Close,
+                contentDescription = stringResource(R.string.action_close_panels),
+                tint = colors.textMuted,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun MultiPanelHeader(
+    projectName: String,
+    projectInfo: ProjectInfo?,
+    panels: List<PanelInfo>,
+    selectedShow: String?,
+    onSelect: (PanelInfo) -> Unit,
+    onClose: () -> Unit,
+) {
+    val colors = HalTheme.colors
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .height(64.dp),
+        verticalArrangement = Arrangement.Bottom,
+    ) {
+        if (projectName.isNotBlank()) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 12.dp, top = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                projectInfo?.let { ProjectAvatar(it, size = 14.dp) }
+                Text(
+                    projectName,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textFaint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .height(44.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(start = 8.dp, end = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                for (panel in panels) {
+                    val isSelected = panel.show == selectedShow
+                    Box(
+                        Modifier
+                            .width(IntrinsicSize.Max)
+                            .heightIn(min = 44.dp)
+                            .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
+                            .clickable(role = Role.Tab) { onSelect(panel) }
+                            .semantics { selected = isSelected },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = panel.title,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (isSelected) colors.text else colors.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        )
+                        if (isSelected) {
+                            Box(
+                                Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp)
+                                    .height(2.dp)
+                                    .clip(RoundedCornerShape(1.dp))
+                                    .background(colors.accent),
+                            )
+                        }
+                    }
+                }
+            }
+            IconButton(onClick = onClose, modifier = Modifier.size(44.dp)) {
+                Icon(
+                    Icons.Outlined.Close,
+                    contentDescription = stringResource(R.string.action_close_panels),
+                    tint = colors.textMuted,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PanelTreeContent(
+    tree: UiTree,
+    title: String,
+    machine: Machine,
+    host: PanelsHost,
+    showOfflineStrip: Boolean,
+) {
+    val colors = HalTheme.colors
+    // Panels with their own vertical scroller (e.g. sticky header + scroll_y list)
+    // receive tight full-size bounds; simpler panels without scroll_y get an outer
+    // vertical scroll so tall content is never clipped.
+    val managesVerticalScroll = remember(tree) {
+        tree.nodes.any { it.style.scroll == UiScroll.Y }
+    }
+    Column(Modifier.fillMaxSize()) {
+        if (showOfflineStrip) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(colors.surfaceOpaque)
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    Icons.Outlined.CloudOff,
+                    contentDescription = null,
+                    tint = colors.textFaint,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    stringResource(R.string.panels_offline_cached),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textFaint,
+                )
+            }
+            HorizontalDivider(color = colors.border)
+        }
+        val treeModifier = if (managesVerticalScroll) {
+            Modifier.weight(1f).fillMaxWidth()
+        } else {
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
+        }
+        PluginViewTree(
+            tree = tree,
+            machine = machine,
+            modifier = treeModifier,
+            onExpandVector = { scene ->
+                host.openVector(
+                    scene = scene,
+                    title = title,
+                    onHotspotAction = { action -> machine.viewAction(tree.view, action) },
+                )
+            },
+        )
+    }
+}
+
+@Composable
+private fun PanelsLoadingState(label: String) {
+    val colors = HalTheme.colors
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            PulsingDot(color = colors.accent, size = 10.dp)
+            Text(
+                label,
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.textFaint,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PanelsOfflineState(
+    body: String,
+    onRetry: () -> Unit,
+) {
+    val colors = HalTheme.colors
+    Column(
+        Modifier.fillMaxSize().padding(32.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(
+            Icons.Outlined.CloudOff,
+            contentDescription = null,
+            tint = colors.textFaint,
+            modifier = Modifier.size(28.dp),
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            stringResource(R.string.panels_offline_title),
+            style = MaterialTheme.typography.titleMedium,
+            color = colors.textMuted,
+        )
+        Text(
+            body,
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.textFaint,
+        )
+        TextButton(onClick = onRetry) {
+            Text(stringResource(R.string.action_retry), color = colors.accent)
+        }
+    }
+}
+
+@Composable
+private fun PanelsGoneState(
+    title: String,
+    reason: String?,
+    onRetry: () -> Unit,
+) {
+    val colors = HalTheme.colors
+    Column(
+        Modifier.fillMaxSize().padding(32.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            title,
+            style = MaterialTheme.typography.titleMedium,
+            color = colors.textMuted,
+        )
+        if (!reason.isNullOrBlank()) {
+            Text(
+                reason,
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.textFaint,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        TextButton(onClick = onRetry) {
+            Text(stringResource(R.string.action_retry), color = colors.accent)
+        }
+    }
+}

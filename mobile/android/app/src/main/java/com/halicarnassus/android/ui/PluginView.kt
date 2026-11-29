@@ -423,12 +423,22 @@ fun FenceBlock(
                 }
             }
             is MountedViewState.Gone -> {
-                LaunchedEffect(cacheKey) { host.removeCache(cacheKey) }
-                CodeBlock(
-                    code = block.code,
-                    label = block.language,
-                    footnote = if (state.reason.isNotBlank()) stringResource(R.string.diagram_unavailable) else null,
-                )
+                if (state.waiting) {
+                    // Mac plugins are still loading (e.g. after a restart in place): keep the
+                    // handle and cache intact so the core remounts it when the catalog offers it.
+                    CodeBlock(
+                        code = block.code,
+                        label = block.language,
+                        footnote = null,
+                    )
+                } else {
+                    LaunchedEffect(cacheKey) { host.removeCache(cacheKey) }
+                    CodeBlock(
+                        code = block.code,
+                        label = block.language,
+                        footnote = if (state.reason.isNotBlank()) stringResource(R.string.diagram_unavailable) else null,
+                    )
+                }
             }
         }
     }
@@ -1253,7 +1263,13 @@ fun DebugPluginPanelDialog(
                             MountedViewState.Loading -> Box(Modifier.fillMaxWidth().height(160.dp), contentAlignment = Alignment.Center) {
                                 PulsingDot(size = 10.dp)
                             }
-                            is MountedViewState.Gone -> Text(viewState.reason, color = colors.danger)
+                            is MountedViewState.Gone -> if (viewState.waiting) {
+                                Box(Modifier.fillMaxWidth().height(160.dp), contentAlignment = Alignment.Center) {
+                                    PulsingDot(size = 10.dp)
+                                }
+                            } else {
+                                Text(viewState.reason, color = colors.danger)
+                            }
                             is MountedViewState.Ready -> PluginViewTree(
                                 tree = viewState.tree,
                                 machine = machine,

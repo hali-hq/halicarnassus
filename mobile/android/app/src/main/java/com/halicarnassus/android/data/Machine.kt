@@ -25,6 +25,7 @@ import com.halicarnassus.core.MacPaths
 import com.halicarnassus.core.ModelInfo
 import com.halicarnassus.core.NewThreadOptions
 import com.halicarnassus.core.PairingInfo
+import com.halicarnassus.core.PanelInfo
 import com.halicarnassus.core.Platform
 import com.halicarnassus.core.ProjectInfo
 import com.halicarnassus.core.Secret
@@ -66,7 +67,7 @@ import kotlinx.coroutines.withContext
 sealed interface MountedViewState {
     data object Loading : MountedViewState
     data class Ready(val tree: UiTree) : MountedViewState
-    data class Gone(val reason: String) : MountedViewState
+    data class Gone(val reason: String, val waiting: Boolean = false) : MountedViewState
 }
 
 /** What a [Machine] tells the [Hub] that owns it. Called on the main thread. */
@@ -145,6 +146,14 @@ class Machine internal constructor(
     private val _threads = MutableStateFlow<Map<String, ThreadInfo>>(emptyMap())
     val threads: StateFlow<Map<String, ThreadInfo>> = _threads.asStateFlow()
 
+    private var panelsProject: String? = null
+    private val _panels = MutableStateFlow<List<PanelInfo>>(emptyList())
+    private val panelsFlow: StateFlow<List<PanelInfo>> = _panels.asStateFlow()
+
+    /** Whether the Mac has sent a catalog (or connected on an older host without one). */
+    private val _catalogLoaded = MutableStateFlow(false)
+    val catalogLoaded: StateFlow<Boolean> = _catalogLoaded.asStateFlow()
+
     /** The Mac this is, once paired (no token). */
     private val _pairing = MutableStateFlow(saved?.let(::macOf))
     val pairing: StateFlow<PairedMac?> = _pairing.asStateFlow()
@@ -208,9 +217,16 @@ class Machine internal constructor(
             _connection.value = nextConn
             if (!wasConnected && nextConn is ConnectionState.Connected) {
                 loadingIcons.clear()
+                // Older Macs send no Catalog event: treat Connected as catalog known (empty)
+                // until a Catalog event arrives with panels.
+                _catalogLoaded.value = true
             }
         }
         changes.projects?.let { _projects.value = it }
+        changes.catalog?.let {
+            refreshPanels()
+            _catalogLoaded.value = true
+        }
         if (changes.threads.isNotEmpty() || changes.removedThreads.isNotEmpty()) {
             val next = _threads.value.toMutableMap()
             changes.removedThreads.forEach { next.remove(it) }
@@ -235,7 +251,7 @@ class Machine internal constructor(
                     mountedViews[update.tree.view]?.value = MountedViewState.Ready(update.tree)
                 }
                 is ViewUpdate.Gone -> {
-                    mountedViews[update.view]?.value = MountedViewState.Gone(update.reason)
+                    mountedViews[update.view]?.value = MountedViewState.Gone(update.reason, update.waiting)
                 }
             }
         }
@@ -310,6 +326,9 @@ class Machine internal constructor(
         loadingIcons.clear()
         _scenes.value = emptyMap()
         _icons.value = emptyMap()
+        panelsProject = null
+        _panels.value = emptyList()
+        _catalogLoaded.value = false
         client.forget()
         disposed = true
         main.removeCallbacksAndMessages(timerToken)
@@ -325,6 +344,24 @@ class Machine internal constructor(
     // Plugin views
 
     /**
+     * Opted-in phone panels for [project], filtered by the core's `HalClient.panelsFor`
+     * and refreshed whenever the Mac sends a new catalog. Main thread only.
+     */
+    fun panelsFor(project: String): StateFlow<List<PanelInfo>> {
+        val target = project.takeIf { it.isNotEmpty() }
+        if (panelsProject != target) {
+            panelsProject = target
+            refreshPanels()
+        }
+        return panelsFlow
+    }
+
+    private fun refreshPanels() {
+        val target = panelsProject
+        _panels.value = if (target == null) emptyList() else orNull { client.panelsFor(target) }.orEmpty()
+    }
+
+    /**
      * Mount a plugin panel view on the Mac and return its handle plus a
      * [StateFlow] of its rendered trees. Main thread only.
      */
@@ -333,8 +370,9 @@ class Machine internal constructor(
         props: String,
         widthDp: Float,
         heightDp: Float = 0f,
+        project: String? = null,
     ): Pair<ULong, StateFlow<MountedViewState>>? {
-        val handle = orNull { client.mountView(show, props, widthDp, heightDp) } ?: return null
+        val handle = orNull { client.mountView(show, props, widthDp, heightDp, project) } ?: return null
         val flow = MutableStateFlow<MountedViewState>(MountedViewState.Loading)
         mountedViews[handle] = flow
         return handle to flow.asStateFlow()

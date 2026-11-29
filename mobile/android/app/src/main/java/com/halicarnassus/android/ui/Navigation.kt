@@ -187,7 +187,8 @@ private fun PairedNav(
     val show: (OpenThread) -> Unit = {
         openHost = it.hostId
         openThread = it.thread
-        pane.animateTo(false)
+        pane.animateDrawer(false)
+        if (!pane.sideBySide) pane.animatePanels(false)
     }
     // A Mac unpaired: its conversation and screens go with it.
     LaunchedEffect(machines) {
@@ -195,7 +196,8 @@ private fun PairedNav(
         if (openHost != null && openHost !in ids) {
             openHost = null
             openThread = null
-            pane.animateTo(true)
+            pane.animatePanels(false)
+            pane.animateDrawer(true)
         }
         backStack.removeAll { it is NewThreadKey && it.hostId !in ids }
     }
@@ -244,11 +246,37 @@ private fun PairedNav(
             entry<HomeKey> {
                 // Its Mac still paired (an unpair clears it just after).
                 val shown = current?.takeIf { machines.any { m -> m.hostId == it.hostId } }
+                val thread = shown?.let { open -> hub.machine(open.hostId)?.let { it to open.thread } }
+                // Resolve the open thread's project so the Panels pane and top-bar dot match it.
+                val threadMachine = thread?.first
+                val threadId = thread?.second
+                val threadMap = threadMachine?.threads?.collectAsStateWithLifecycle()?.value.orEmpty()
+                val projectList = threadMachine?.projects?.collectAsStateWithLifecycle()?.value.orEmpty()
+                val catalogLoaded = threadMachine?.catalogLoaded?.collectAsStateWithLifecycle()?.value ?: false
+                val activeThreadInfo = threadId?.let { threadMap[it] }
+                val projectPath = activeThreadInfo?.project?.takeIf { it.isNotBlank() }
+                    ?: activeThreadInfo?.cwd.orEmpty()
+                val projectInfo = remember(projectList, projectPath) {
+                    projectList.firstOrNull { it.path == projectPath }
+                }
+                val projectName = projectInfo?.name
+                    ?: projectPath.trimEnd('/').substringAfterLast('/').ifBlank { projectPath }
+                val projectPanels = remember(threadMachine, projectPath) {
+                    threadMachine?.panelsFor(projectPath)
+                }?.collectAsStateWithLifecycle()?.value.orEmpty()
                 // The conversation's ViewModels, for its thread only.
                 val paneStore: ScopedStore = viewModel(key = "pane")
+                // The Panels pane's ViewModels, kept across rotation and same-project thread switches.
+                val panelsStore: ScopedStore = viewModel(key = "panels")
+                val panelsKey = threadMachine?.let { m ->
+                    if (projectPath.isNotEmpty()) "${m.hostId}:${m.instanceId}:$projectPath" else null
+                }
+                panelsStore.use(panelsKey)
+
                 SlidingPane(
                     state = pane,
                     backOpensDrawer = shown != null,
+                    canOpenPanels = thread != null,
                     drawer = {
                         MachinesDrawer(
                             machines = machines,
@@ -262,8 +290,30 @@ private fun PairedNav(
                             showNotices = pane.open,
                         )
                     },
+                    panels = {
+                        if (threadMachine != null && panelsKey != null) {
+                            key(panelsKey) {
+                                CompositionLocalProvider(
+                                    LocalViewModelStoreOwner provides panelsStore,
+                                    LocalHostId provides threadMachine.hostId,
+                                ) {
+                                    val panelsVm = viewModel(key = panelsKey) {
+                                        PanelsViewModel(threadMachine, projectPath)
+                                    }
+                                    PanelsPane(
+                                        machine = threadMachine,
+                                        projectName = projectName,
+                                        projectInfo = projectInfo,
+                                        panels = projectPanels,
+                                        catalogLoaded = catalogLoaded,
+                                        host = panelsVm.host,
+                                        onClose = { pane.animatePanels(false) },
+                                    )
+                                }
+                            }
+                        }
+                    },
                 ) {
-                    val thread = shown?.let { open -> hub.machine(open.hostId)?.let { it to open.thread } }
                     // The Machine too: a Mac paired again gets a new one, and its
                     // conversation new ViewModels.
                     val key = thread?.let { (machine, id) -> "${machine.hostId}:${machine.instanceId}:$id" }
@@ -278,13 +328,16 @@ private fun PairedNav(
                                 ThreadScreen(
                                     machine,
                                     id,
-                                    onOpenDrawer = { pane.animateTo(true) },
+                                    onOpenDrawer = { pane.animateDrawer(true) },
                                     showNotices = !pane.open,
+                                    panelsAvailable = projectPanels.isNotEmpty(),
+                                    panelsOpen = pane.panelsOpen,
+                                    onTogglePanels = { pane.togglePanels() },
                                 )
                             }
                         }
                     } else {
-                        NoThreadPane(onOpenDrawer = { pane.animateTo(true) })
+                        NoThreadPane(onOpenDrawer = { pane.animateDrawer(true) })
                     }
                 }
             }
