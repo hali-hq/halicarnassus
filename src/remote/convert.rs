@@ -718,6 +718,25 @@ pub fn questions(input: &Value) -> Vec<proto::Question> {
         .collect()
 }
 
+/// Whether the latest user message in `thread` was sent from a paired phone.
+pub fn last_turn_from_phone(thread: &Thread) -> bool {
+    let Ok(items) = thread.history() else { return false };
+    last_user_from_phone(items)
+}
+
+fn last_user_from_phone(items: &[Item]) -> bool {
+    items
+        .iter()
+        .rev()
+        .find_map(|item| match &item.kind {
+            ItemKind::User { sender, .. } => {
+                Some(matches!(sender, Some(crate::thread::Sender::Mobile { .. })))
+            }
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
 /// What to tell a phone about a thread's turn that just ended, or `None`
 /// for one not worth a notification (housekeeping, or stopped).
 pub fn turn_finished(thread: &Thread, project: &str) -> Option<proto::Notification> {
@@ -973,6 +992,29 @@ mod tests {
         let line = one_line(&long);
         assert_eq!(line.chars().count(), 240);
         assert!(line.ends_with('…'));
+    }
+
+    #[test]
+    fn last_user_from_phone_checks_only_the_latest_user_turn() {
+        let user_item = |id: u64, sender: Option<Sender>| Item {
+            id,
+            kind: ItemKind::User {
+                text: "hi".into(),
+                attachments: Vec::new(),
+                sender,
+                meta: Default::default(),
+            },
+            at: None,
+            fork_from: None,
+            message: None,
+            git: None,
+            turn_id: None,
+        };
+        let phone = Sender::Mobile { device: "d1".into(), name: "Fold".into() };
+        assert!(!last_user_from_phone(&[]));
+        assert!(last_user_from_phone(&[user_item(1, Some(phone.clone()))]));
+        assert!(!last_user_from_phone(&[user_item(1, Some(phone.clone())), user_item(2, None)]));
+        assert!(last_user_from_phone(&[user_item(1, None), user_item(2, Some(phone))]));
     }
 
     #[test]

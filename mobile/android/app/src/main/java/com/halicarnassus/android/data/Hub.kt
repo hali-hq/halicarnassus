@@ -12,8 +12,15 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import coil3.SingletonImageLoader
+import com.halicarnassus.android.notifications.HalNotifications
+import com.halicarnassus.android.notifications.MacLinkState
+import com.halicarnassus.android.notifications.NotificationPrefs
+import com.halicarnassus.android.notifications.NotificationService
+import com.halicarnassus.android.notifications.ServiceStatus
+import com.halicarnassus.android.notifications.summarizeServiceStatus
 import com.halicarnassus.core.ImageData
 import com.halicarnassus.core.MacPaths
+import com.halicarnassus.core.NotificationInfo
 import com.halicarnassus.core.PairingInfo
 import com.halicarnassus.core.lanAddrOk
 import com.halicarnassus.core.mdnsIdKey
@@ -21,10 +28,12 @@ import com.halicarnassus.core.mdnsService
 import java.io.IOException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -80,7 +89,10 @@ sealed interface Startup {
  * Mac, which one the drawer shows, and pairing another. It hands each Mac
  * the phone's network and the app's lifecycle, and keeps the pairings.
  */
-class Hub(private val app: Application) : MachineOwner {
+class Hub(
+    private val app: Application,
+    val notificationPrefs: NotificationPrefs,
+) : MachineOwner {
     private val store = CredentialStore(app)
     private val main = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -120,13 +132,45 @@ class Hub(private val app: Application) : MachineOwner {
     private val _tailscaleOn = MutableStateFlow(false)
     val tailscaleOn: StateFlow<Boolean> = _tailscaleOn.asStateFlow()
 
+    /** Live status text for the persistent foreground-service notification. */
+    private val _serviceStatus = MutableStateFlow<ServiceStatus>(ServiceStatus.Idle)
+    val serviceStatus: StateFlow<ServiceStatus> = _serviceStatus.asStateFlow()
+
+    /** Thread requested by tapping one of our own notifications (`hostId` to `threadId`). */
+    private val _pendingOpenThread = MutableStateFlow<Pair<String, String>?>(null)
+    val pendingOpenThread: StateFlow<Pair<String, String>?> = _pendingOpenThread.asStateFlow()
+
+    fun requestOpenThread(hostId: String, threadId: String) {
+        _pendingOpenThread.value = hostId to threadId
+    }
+
+    fun consumeOpenThread() {
+        _pendingOpenThread.value = null
+    }
+
     /** The phone's networks as last reported (on a LAN, on Tailscale), for new Macs. */
     private var network: Pair<Boolean, Boolean>? = null
     /** The app's current theme tokens (`0xRRGGBBAA`) and dark flag, for new Macs. */
     private var theme: Pair<Map<String, UInt>, Boolean>? = null
     private var visible = false
+    /** Whether full [Machine] connections are paused (backgrounded or cold-booted by service). */
+    private var fullPaused = true
+    /** The thread currently visible on screen (`hostId` to `threadId`), if any. */
+    private var onScreenThread: Pair<String, String>? = null
+    /** Lightweight background notification connections, active only while [fullPaused]. */
+    private val bgClients = LinkedHashMap<String, NotificationClient>()
+    private var notificationServiceRunning = false
+    private var statusJob: Job? = null
 
-    private val pause = Runnable { everyMachine().forEach(Machine::pause) }
+    val notifications = HalNotifications(app, notificationPrefs) { hostId, threadId ->
+        visible && onScreenThread?.let { it.first == hostId && it.second == threadId } == true
+    }
+
+    private val pause = Runnable {
+        fullPaused = true
+        everyMachine().forEach(Machine::pause)
+        syncNotifications()
+    }
 
     /** Bonjour for every Mac at once: one browse, one resolve at a time. */
     private val discovery = LanDiscovery(
@@ -145,8 +189,17 @@ class Hub(private val app: Application) : MachineOwner {
             override fun onStart(owner: LifecycleOwner) {
                 main.removeCallbacks(pause)
                 visible = true
-                everyMachine().forEach(Machine::resume)
+                fullPaused = false
+                stopBgClients()
+                everyMachine().forEach {
+                    it.resume()
+                    replayLan(it)
+                }
+                onScreenThread?.let { (hostId, threadId) ->
+                    notifications.cancelThread(hostId, threadId)
+                }
                 discover()
+                syncNotifications()
             }
 
             override fun onStop(owner: LifecycleOwner) {
@@ -162,7 +215,13 @@ class Hub(private val app: Application) : MachineOwner {
             _tailscaleOn.value = onTailnet
             network = onLan to onTailnet
             everyMachine().forEach { it.networkChanged(onLan, onTailnet) }
+            bgClients.values.forEach { it.networkChanged(onLan, onTailnet) }
         }.start()
+        scope.launch {
+            notificationPrefs.settings.collect {
+                syncNotifications()
+            }
+        }
     }
 
     /** The paired Macs and the one being paired (always a connection of its own). */
@@ -200,6 +259,137 @@ class Hub(private val app: Application) : MachineOwner {
         _machines.value = registry.items
         _active.value = registry.active
         discover()
+        syncNotifications()
+    }
+
+    /** Record which thread is currently visible on screen (suppresses alerts for it and clears any stale one). */
+    fun setOnScreenThread(hostId: String?, threadId: String?) {
+        val next = if (hostId != null && threadId != null) hostId to threadId else null
+        onScreenThread = next
+        if (next != null && visible) {
+            notifications.cancelThread(next.first, next.second)
+        }
+    }
+
+    /** Called by [NotificationService] when it starts or stops. */
+    fun setNotificationServiceRunning(running: Boolean) {
+        notificationServiceRunning = running
+        if (!running) {
+            stopBgClients()
+        } else if (fullPaused) {
+            syncBgClients()
+        }
+        refreshServiceStatus()
+    }
+
+    /** Reconcile the foreground service and background `Mode::Notifications` connections. */
+    fun syncNotifications() {
+        val enabled = notificationPrefs.settings.value.enabled
+        val hasPerm = HalNotifications.hasPermission(app)
+        val loaded = _startup.value is Startup.Ready
+        val hasMacs = registry.items.isNotEmpty()
+
+        if (!enabled || !hasPerm || (loaded && !hasMacs)) {
+            stopBgClients()
+            if (notificationServiceRunning) {
+                NotificationService.stop(app)
+            }
+            refreshServiceStatus()
+            return
+        }
+
+        if (hasMacs && !notificationServiceRunning) {
+            NotificationService.start(app)
+        }
+
+        if (fullPaused && hasMacs && notificationServiceRunning) {
+            syncBgClients()
+        } else {
+            stopBgClients()
+        }
+        refreshServiceStatus()
+    }
+
+    private fun syncBgClients() {
+        val wanted = registry.items.mapNotNull { it.currentPairing() }.associateBy { it.paths.macId }
+        val stale = bgClients.keys - wanted.keys
+        for (id in stale) {
+            bgClients.remove(id)?.dispose()
+        }
+        for ((id, pairing) in wanted) {
+            val existing = bgClients[id]
+            if (existing != null) {
+                existing.updatePairing(pairing)
+            } else {
+                val client = NotificationClient(
+                    app = app,
+                    main = main,
+                    deviceName = deviceName,
+                    pairing = pairing,
+                    onNotify = { hostId, hostName, info ->
+                        notifications.post(hostId, hostName, multiMac = registry.items.size > 1, info)
+                    },
+                    onWithdraw = { hostId, threadId ->
+                        notifications.cancelThread(hostId, threadId)
+                    },
+                    onPathsChanged = { paths ->
+                        registry[paths.macId]?.updatePaths(paths)
+                        scope.launch(storeIo) { runCatching { store.savePaths(paths) } }
+                        refreshServiceStatus()
+                    },
+                )
+                bgClients[id] = client
+                client.start(network?.first, network?.second)
+            }
+        }
+    }
+
+    private fun stopBgClients() {
+        if (bgClients.isEmpty()) return
+        bgClients.values.forEach(NotificationClient::dispose)
+        bgClients.clear()
+    }
+
+    private fun refreshServiceStatus() {
+        statusJob?.cancel()
+        statusJob = null
+        val macs = registry.items
+        if (!notificationServiceRunning || macs.isEmpty()) {
+            _serviceStatus.value = ServiceStatus.Idle
+            return
+        }
+        val useBg = fullPaused && bgClients.isNotEmpty()
+        val entries: List<Pair<Triple<String, String, Boolean>, StateFlow<com.halicarnassus.core.ConnectionState>>> =
+            if (useBg) {
+                macs.mapNotNull { machine ->
+                    val bg = bgClients[machine.hostId] ?: return@mapNotNull null
+                    val pairing = machine.currentPairing()
+                    Triple(machine.hostId, machine.currentHostName(), pairing?.paths?.tailnet != null) to bg.connection
+                }
+            } else {
+                macs.map { machine ->
+                    val pairing = machine.currentPairing()
+                    Triple(machine.hostId, machine.currentHostName(), pairing?.paths?.tailnet != null) to machine.connection
+                }
+            }
+        if (entries.isEmpty()) {
+            _serviceStatus.value = ServiceStatus.Idle
+            return
+        }
+        statusJob = scope.launch {
+            val flows = entries.map { it.second } + _tailscaleOn
+            combine(flows) { values ->
+                val tailscale = values.last() as Boolean
+                val links = entries.mapIndexed { idx, (meta, _) ->
+                    MacLinkState(
+                        hostName = meta.second,
+                        hasTailnet = meta.third,
+                        connection = values[idx] as com.halicarnassus.core.ConnectionState,
+                    )
+                }
+                summarizeServiceStatus(links, tailscale)
+            }.collect { _serviceStatus.value = it }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -214,13 +404,15 @@ class Hub(private val app: Application) : MachineOwner {
                     registry.items.forEach(Machine::dispose)
                     val machines = stored.pairings.map { pairing ->
                         newMachine(pairing).also {
-                            it.start()
-                            replayLan(it)
+                            if (!fullPaused) {
+                                it.start()
+                                replayLan(it)
+                            }
                         }
                     }
                     registry.reset(machines, stored.active)
-                    publish()
                     _startup.value = Startup.Ready
+                    publish()
                 }
                 is Stored.Unreadable -> _startup.value =
                     Startup.KeyProblem(stored.error.localizedMessage ?: stored.error.javaClass.simpleName)
@@ -299,6 +491,7 @@ class Hub(private val app: Application) : MachineOwner {
     override fun pathsChanged(machine: Machine, paths: MacPaths) {
         if (registry[paths.macId] !== machine) return
         scope.launch(storeIo) { runCatching { store.savePaths(paths) } }
+        if (notificationServiceRunning) refreshServiceStatus()
     }
 
     /** Forget a Mac: this device must pair with it again. Nothing it sent stays. */
@@ -311,6 +504,7 @@ class Hub(private val app: Application) : MachineOwner {
         if (registry[hostId] !== machine) return
         registry.remove(hostId)
         machine.dispose()
+        notifications.cancelHost(hostId)
         publish()
         // After any save in flight, so a quick unpair can't be saved over.
         scope.launch(storeIo) { store.remove(hostId) }
@@ -319,6 +513,21 @@ class Hub(private val app: Application) : MachineOwner {
         val images = SingletonImageLoader.get(app)
         images.memoryCache?.clear()
         scope.launch(Dispatchers.IO) { images.diskCache?.clear() }
+    }
+
+    override fun notify(machine: Machine, info: NotificationInfo) {
+        if (registry[machine.hostId] !== machine) return
+        notifications.post(
+            hostId = machine.hostId,
+            hostName = machine.currentHostName(),
+            multiMac = registry.items.size > 1,
+            info = info,
+        )
+    }
+
+    override fun withdrawNotify(machine: Machine, threadId: String) {
+        if (registry[machine.hostId] !== machine) return
+        notifications.cancelThread(machine.hostId, threadId)
     }
 
     /** An image from the Mac `hostId` hands out by ref. */

@@ -584,6 +584,9 @@ pub enum Event {
     Items { thread: String, items: Vec<Item>, len: u64 },
     /// Worth telling the user, even with the app closed.
     Notify(Notification),
+    /// Take back any notification for `thread` (its prompt was answered, a new
+    /// turn began, or the thread went away).
+    WithdrawNotify { thread: String },
     /// The Mac's plugins, as [`Welcome::plugins`] names them, now: sent when
     /// they change (they finish loading after a restart, one is installed)
     /// and when a full connection starts. Draw `hal call` rows with these.

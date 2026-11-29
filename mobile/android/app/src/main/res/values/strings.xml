@@ -27,6 +27,52 @@
     <string name="action_settings">Settings</string>
     <string name="settings_title">Settings</string>
     <string name="settings_mac_heading">Paired Mac</string>
+    <string name="settings_notifications_heading">Notifications</string>
+    <string name="settings_notifications_title">Background notifications</string>
+    <string name="settings_notifications_desc">Alert when a thread finishes, fails, or needs input — stays connected in the background</string>
+    <string name="settings_notifications_needs_input">Needs your input</string>
+    <string name="settings_notifications_needs_input_desc">Permission prompts and questions</string>
+    <string name="settings_notifications_failed">Errors</string>
+    <string name="settings_notifications_failed_desc">When a turn stops with an error</string>
+    <string name="settings_notifications_finished">Finished</string>
+    <string name="settings_notifications_finished_desc">When a turn completes</string>
+    <string name="settings_notifications_system">System notification settings</string>
+    <string name="settings_notifications_permission_needed">Notifications are blocked in Android settings.</string>
+    <string name="settings_notifications_open_settings">Open settings</string>
+
+    <!-- Notifications -->
+    <string name="notif_channel_service">Background connection</string>
+    <string name="notif_channel_service_desc">Quiet notification shown while staying connected to your Mac for thread alerts</string>
+    <string name="notif_channel_needs_input">Needs your input</string>
+    <string name="notif_channel_needs_input_desc">A thread is waiting on a permission prompt or question</string>
+    <string name="notif_channel_failed">Errors</string>
+    <string name="notif_channel_failed_desc">A thread stopped with an error</string>
+    <string name="notif_channel_finished">Finished</string>
+    <string name="notif_channel_finished_desc">A thread finished its turn</string>
+    <string name="notif_kind_needs_input">Needs your input</string>
+    <string name="notif_kind_failed">Stopped with an error</string>
+    <string name="notif_kind_finished">Finished</string>
+    <string name="notif_action_pause">Pause</string>
+    <string name="notif_service_listening">Listening for thread updates</string>
+    <string name="notif_service_connected_one">Connected to %1$s</string>
+    <plurals name="notif_service_connected_all">
+        <item quantity="one">Connected to %d Mac</item>
+        <item quantity="other">Connected to %d Macs</item>
+    </plurals>
+    <plurals name="notif_service_connected_some">
+        <item quantity="one">Connected to %1$d of %2$d Mac</item>
+        <item quantity="other">Connected to %1$d of %2$d Macs</item>
+    </plurals>
+    <string name="notif_service_connecting_one">Connecting to %1$s…</string>
+    <string name="notif_service_connecting">Connecting…</string>
+    <string name="notif_service_tailscale">Turn on Tailscale to stay connected</string>
+    <string name="notif_service_refused_one">%1$s refused the connection</string>
+    <string name="notif_service_refused">Connection refused — open to check</string>
+    <string name="notif_service_waiting">Waiting for network</string>
+    <plurals name="notif_summary_count">
+        <item quantity="one">%d thread update</item>
+        <item quantity="other">%d thread updates</item>
+    </plurals>
     <string name="settings_path_lan">Local network</string>
     <string name="settings_path_tailscale">Tailscale</string>
     <string name="settings_unpair_row">Unpair this phone</string>

@@ -110,7 +110,8 @@ pub trait Platform: Send + Sync {
     /// `port`, and report on it as connection `conn`:
     /// [`HalClient::on_connected`] once it's up, [`HalClient::on_data`] with
     /// each read (in chunks of [`socket_read_chunk`] bytes at most),
-    /// [`HalClient::on_idle`] each time nothing came for [`socket_idle_ms`],
+    /// [`HalClient::on_idle`] each time nothing came for [`socket_idle_ms`]
+    /// (or [`notifications_socket_idle_ms`] for a `notifications_only` client),
     /// and [`HalClient::on_closed`] when it ends. The core speaks WebSocket
     /// over it; everything inside is encrypted end to end. No proxy, no TLS.
     fn open_socket(&self, conn: u64, host: String, port: u16);
@@ -145,17 +146,29 @@ const READ_CHUNK: u32 = 16 * 1024;
 /// ping was written with nothing back (40 to 60 s on a quiet connection).
 const IDLE_MS: u32 = 20_000;
 
+/// How long a background notifications connection (`notifications_only`) may
+/// read nothing before [`HalClient::on_idle`] (3 min): keeps NAT/Tailscale
+/// alive while letting a phone's cellular radio sleep between pings.
+const NOTIFICATIONS_IDLE_MS: u32 = 180_000;
+
 /// The most the platform may read from a connection at once (16 KiB).
 #[uniffi::export]
 pub fn socket_read_chunk() -> u32 {
     READ_CHUNK
 }
 
-/// How long a connection may read nothing before the platform calls
+/// How long a full connection may read nothing before the platform calls
 /// [`HalClient::on_idle`] (20 s).
 #[uniffi::export]
 pub fn socket_idle_ms() -> u32 {
     IDLE_MS
+}
+
+/// How long a background notifications connection (`notifications_only`) may
+/// read nothing before the platform calls [`HalClient::on_idle`] (3 min).
+#[uniffi::export]
+pub fn notifications_socket_idle_ms() -> u32 {
+    NOTIFICATIONS_IDLE_MS
 }
 
 /// The client: one per Mac the app talks to.
@@ -277,7 +290,8 @@ impl HalClient {
         });
     }
 
-    /// Connection `conn` read nothing for [`socket_idle_ms`].
+    /// Connection `conn` read nothing for [`socket_idle_ms`] (or
+    /// [`notifications_socket_idle_ms`] for a `notifications_only` client).
     pub fn on_idle(&self, conn: u64) {
         self.run_state(|state| {
             let result = state.wire.idle(conn);

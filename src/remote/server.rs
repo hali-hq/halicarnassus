@@ -108,6 +108,12 @@ pub const FAILURE_FRESH: Duration = Duration::from_secs(3);
 const PING_EVERY: Duration = Duration::from_secs(40);
 #[cfg(test)]
 const PING_EVERY: Duration = Duration::from_millis(200);
+/// How often the writer pings a quiet background notifications connection:
+/// slow enough to let a phone's cellular radio sleep between keepalives.
+#[cfg(not(test))]
+const NOTIFICATIONS_PING_EVERY: Duration = Duration::from_secs(240);
+#[cfg(test)]
+const NOTIFICATIONS_PING_EVERY: Duration = Duration::from_millis(400);
 /// How long a write may go without any of it going out before the
 /// connection is dropped: a phone that stopped reading (or a network that
 /// stopped carrying) would otherwise hold its writer, and its reader
@@ -122,6 +128,26 @@ const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(100);
 #[cfg(test)]
 const IDLE_TIMEOUT: Duration = Duration::from_millis(700);
+/// How long a background notifications connection may stay silent before
+/// it's dropped.
+#[cfg(not(test))]
+const NOTIFICATIONS_IDLE_TIMEOUT: Duration = Duration::from_secs(540);
+#[cfg(test)]
+const NOTIFICATIONS_IDLE_TIMEOUT: Duration = Duration::from_millis(1400);
+
+fn ping_interval(mode: Mode) -> Duration {
+    match mode {
+        Mode::Full => PING_EVERY,
+        Mode::Notifications => NOTIFICATIONS_PING_EVERY,
+    }
+}
+
+fn idle_timeout(mode: Mode) -> Duration {
+    match mode {
+        Mode::Full => IDLE_TIMEOUT,
+        Mode::Notifications => NOTIFICATIONS_IDLE_TIMEOUT,
+    }
+}
 
 /// What the connections' threads share with the main thread.
 pub struct Shared {
@@ -642,6 +668,8 @@ pub enum Out {
     /// Bytes the reader's side wrote (the handshake's answer, pongs, the
     /// closing handshake), as they are.
     Raw(Vec<u8>),
+    /// Hello succeeded in `Mode`: switch the writer's ping cadence to match.
+    Authenticated(Mode),
     /// Close the WebSocket properly, then hang up.
     Close,
     /// Hang up now.
@@ -655,7 +683,7 @@ impl Out {
         match self {
             Out::Message(text, None) | Out::Acked(text, _) | Out::Refusal(text) => text.len(),
             Out::Binary(bytes) | Out::Raw(bytes) => bytes.len(),
-            Out::Message(_, Some(_)) | Out::Close | Out::HangUp => 0,
+            Out::Message(_, Some(_)) | Out::Authenticated(_) | Out::Close | Out::HangUp => 0,
         }
     }
 }
@@ -959,10 +987,12 @@ impl<S: Socket> ReadHalf<S> {
     }
 
     /// The handshake is done: no deadline or budget, only the idle timeout.
-    fn authenticated(&mut self) {
+    fn authenticated(&mut self, mode: Mode) {
         self.deadline = None;
         self.budget = None;
-        let _ = self.stream.set_timeout(IDLE_TIMEOUT);
+        if let Err(err) = self.stream.set_timeout(idle_timeout(mode)) {
+            log!("[remote] couldn't set idle timeout: {err}");
+        }
     }
 }
 
@@ -1056,7 +1086,11 @@ fn serve<S: Socket>(
         outbox.close();
         return;
     };
-    ws.get_mut().authenticated();
+    ws.get_mut().authenticated(mode);
+    if !outbox.push(Out::Authenticated(mode)) {
+        outbox.close();
+        return;
+    }
     drop(unauthenticated);
     if tx
         .unbounded_send(Inbound::Connected { conn, route, device, mode, out: outbox.clone() })
@@ -1547,13 +1581,17 @@ fn write_loop<S: Socket>(
     queued: &AtomicUsize,
 ) {
     let mut ws = WebSocket::from_raw_socket(stream, Role::Server, None);
-    // Pings only once the handshake is done, every `PING_EVERY` whether or
-    // not messages go meanwhile: the reader drops a connection it hears
-    // nothing from (not even a pong) for `IDLE_TIMEOUT`, busy or not.
+    // Pings only once the handshake is done, at `ping_interval(mode)`: the
+    // reader drops a connection it hears nothing from (not even a pong) for
+    // `idle_timeout(mode)`. On `Mode::Notifications`, answering a phone's ping
+    // (`Out::Raw`) also resets the server's ping timer so the two sides don't
+    // wake the phone's cellular radio twice per period.
     let mut open = false;
+    let mut mode = Mode::Full;
     let mut pinged = Instant::now();
     loop {
-        let wait = PING_EVERY.saturating_sub(pinged.elapsed()).max(Duration::from_millis(1));
+        let interval = ping_interval(mode);
+        let wait = interval.saturating_sub(pinged.elapsed()).max(Duration::from_millis(1));
         let next = rx.recv_timeout(wait);
         if let Ok(out) = &next {
             queued.fetch_sub(out.bytes(), Ordering::SeqCst);
@@ -1572,8 +1610,16 @@ fn write_loop<S: Socket>(
             }
             Ok(Out::Refusal(text)) => ws.send(Message::text(text)).map_err(drop),
             Ok(Out::Raw(bytes)) => {
+                if mode == Mode::Notifications {
+                    pinged = Instant::now();
+                }
                 let stream = ws.get_mut();
                 stream.write_all(&bytes).and_then(|()| stream.flush()).map_err(drop)
+            }
+            Ok(Out::Authenticated(next_mode)) => {
+                mode = next_mode;
+                pinged = Instant::now();
+                Ok(())
             }
             Ok(Out::Close) => {
                 let _ = ws.close(None);
@@ -1586,7 +1632,7 @@ fn write_loop<S: Socket>(
         if sent.is_err() {
             break;
         }
-        if pinged.elapsed() >= PING_EVERY {
+        if pinged.elapsed() >= ping_interval(mode) {
             pinged = Instant::now();
             if open && ws.send(Message::Ping(Default::default())).is_err() {
                 break;

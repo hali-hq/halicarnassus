@@ -79,6 +79,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        (application as HalApp).hub.syncNotifications()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         readDebugPanel(intent)

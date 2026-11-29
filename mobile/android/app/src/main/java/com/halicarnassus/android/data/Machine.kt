@@ -24,6 +24,7 @@ import com.halicarnassus.core.ImageData
 import com.halicarnassus.core.MacPaths
 import com.halicarnassus.core.ModelInfo
 import com.halicarnassus.core.NewThreadOptions
+import com.halicarnassus.core.NotificationInfo
 import com.halicarnassus.core.PairingInfo
 import com.halicarnassus.core.PanelInfo
 import com.halicarnassus.core.Platform
@@ -32,20 +33,7 @@ import com.halicarnassus.core.Secret
 import com.halicarnassus.core.ThreadInfo
 import com.halicarnassus.core.UiTree
 import com.halicarnassus.core.ViewUpdate
-import com.halicarnassus.core.socketIdleMs
-import com.halicarnassus.core.socketReadChunk
 import java.io.ByteArrayOutputStream
-import java.net.ConnectException
-import java.net.InetSocketAddress
-import java.net.Socket
-import java.net.SocketTimeoutException
-import java.net.UnknownHostException
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -80,6 +68,12 @@ interface MachineOwner {
 
     /** The user asked to forget this Mac. */
     fun unpair(machine: Machine)
+
+    /** A thread notification arrived on this Mac's full connection. */
+    fun notify(machine: Machine, info: NotificationInfo)
+
+    /** A thread notification was withdrawn by the Mac. */
+    fun withdrawNotify(machine: Machine, threadId: String)
 }
 
 /**
@@ -101,7 +95,6 @@ class Machine internal constructor(
     val tailscaleOn: StateFlow<Boolean>,
     saved: Pairing?,
 ) : Platform {
-    private val sockets = ConcurrentHashMap<ULong, Connection>()
     private val timerToken = Any()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val wakes = Channel<Unit>(Channel.CONFLATED)
@@ -120,6 +113,8 @@ class Machine internal constructor(
 
     // Debug builds also take test hosts outside the tailnet's rules (see `HalClient::new`).
     private val client = HalClient(this, deviceName, false, BuildConfig.DEBUG)
+    private val transport = SocketTransport(app, client, threadPrefix = "hal")
+    private var started = false
 
     /**
      * Closed: the Mac was unpaired, replaced or its pairing given up. Set on
@@ -213,7 +208,9 @@ class Machine internal constructor(
     }
 
     /** Connect with the saved pairing (once the network and lifecycle are known). */
-    internal fun start() = connectSaved()
+    internal fun start() {
+        if (!started) connectSaved()
+    }
 
     private fun apply(changes: Changes) {
         changes.connection?.let { nextConn ->
@@ -270,17 +267,45 @@ class Machine internal constructor(
         for (patch in changes.transcripts) {
             transcripts[patch.thread]?.apply(patch)
         }
+        for (thread in changes.withdrawnNotifications) {
+            owner.withdrawNotify(this, thread)
+        }
+        for (info in changes.notifications) {
+            owner.notify(this, info)
+        }
     }
 
     // -----------------------------------------------------------------------
     // What the Hub fans out to every Mac
+
+    internal fun currentPairing(): Pairing? = saved
+
+    internal fun currentHostName(): String = _pairing.value?.hostName ?: saved?.hostName.orEmpty()
+
+    /** Keep in-memory pairing paths up to date when the background notification client learns newer ones. */
+    internal fun updatePaths(paths: MacPaths) {
+        val now = saved ?: return
+        if (disposed || now.paths.macId != paths.macId || now.paths == paths) return
+        saved = now.copy(paths = paths)
+        _pairing.value = _pairing.value?.copy(
+            hasTailnet = paths.tailnet != null,
+            lan = paths.lan,
+            tailnet = paths.tailnet,
+        )
+    }
 
     internal fun setTheme(tokens: Map<String, UInt>, dark: Boolean) = quietly { client.setTheme(tokens, dark) }
 
     internal fun networkChanged(onLan: Boolean, onTailnet: Boolean) = quietly { client.networkChanged(onLan, onTailnet) }
 
     /** The app came on screen. */
-    internal fun resume() = quietly { client.resume() }
+    internal fun resume() {
+        if (!started && saved != null) {
+            connectSaved()
+        } else {
+            quietly { client.resume() }
+        }
+    }
 
     internal fun pause() = quietly { client.pause() }
 
@@ -294,6 +319,7 @@ class Machine internal constructor(
 
     private fun connectSaved() {
         val pairing = saved ?: return
+        started = true
         quietly { client.setServer(pairing.paths, Credentials.Device(pairing.deviceId, Secret(pairing.token))) }
     }
 
@@ -338,8 +364,7 @@ class Machine internal constructor(
         disposed = true
         main.removeCallbacksAndMessages(timerToken)
         scope.cancel()
-        sockets.values.forEach(Connection::close)
-        sockets.clear()
+        transport.closeAll()
         returnedDrafts.clear()
         _pending.value = emptyList()
         client.close()
@@ -555,21 +580,20 @@ class Machine internal constructor(
      * and everything inside is encrypted end to end.
      */
     override fun openSocket(conn: ULong, host: String, port: UShort) {
-        val connection = Connection(conn, host, port.toInt())
-        sockets[conn] = connection
-        connection.start()
+        if (!disposed) transport.open(conn, host, port.toInt())
     }
 
     override fun sendBytes(conn: ULong, bytes: ByteArray) {
-        sockets[conn]?.write(bytes)
+        if (!disposed) transport.send(conn, bytes)
     }
 
     override fun closeSocket(conn: ULong) {
         // Abandoned: no need for a closing handshake.
-        sockets.remove(conn)?.close()
+        transport.close(conn)
     }
 
     override fun setTimer(timer: ULong, delayMs: ULong) {
+        if (disposed) return
         main.removeCallbacksAndMessages(timerToken)
         main.postAtTime(
             { quietly { client.onTimer(timer) } },
@@ -621,147 +645,9 @@ class Machine internal constructor(
         tailnet = pairing.paths.tailnet,
     )
 
-    /**
-     * One TCP connection for the core: it connects and reads on a thread of
-     * its own and writes, in order, on another. Reads go to the core a chunk
-     * at a time (it reads every message out of one before the next comes),
-     * and a read that waits [socketIdleMs] tells the core it's idle, so it
-     * can ping the Mac and notice a dead connection.
-     *
-     * Each finished write is reported to the core ([HalClient.onWritten]),
-     * which hands over more only as earlier writes finish: about a MiB at
-     * most waits here. A peer that stops reading (so a write makes no
-     * progress for [WRITE_TIMEOUT_MS]) is hung up on. Whatever goes wrong
-     * first is what the core is told.
-     */
-    private inner class Connection(private val conn: ULong, private val host: String, private val port: Int) {
-        private val socket = Socket()
-        private val writer: ExecutorService = Executors.newSingleThreadExecutor { task ->
-            Thread(task, "hal-write-$conn").apply { isDaemon = true }
-        }
-
-        /** Bytes handed to [write] and not yet written. */
-        private val pending = AtomicLong()
-
-        /** When the write under way started ([SystemClock.elapsedRealtime]); 0 when none is. */
-        private val writingSince = AtomicLong()
-
-        /** Closed by the core: nothing more is reported. */
-        @Volatile
-        private var closed = false
-
-        /** The first thing that went wrong, to report rather than what it caused. */
-        private val failure = AtomicReference<String?>()
-
-        fun start() {
-            Thread(::run, "hal-read-$conn").apply { isDaemon = true }.start()
-        }
-
-        private fun run() {
-            val error = try {
-                socket.tcpNoDelay = true
-                socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
-                socket.soTimeout = socketIdleMs().toInt()
-                client.onConnected(conn)
-                val input = socket.getInputStream()
-                val buffer = ByteArray(socketReadChunk().toInt())
-                while (true) {
-                    val read = try {
-                        input.read(buffer)
-                    } catch (_: SocketTimeoutException) {
-                        checkWrites()
-                        client.onIdle(conn)
-                        continue
-                    }
-                    if (read < 0) break
-                    checkWrites()
-                    client.onData(conn, buffer.copyOf(read))
-                }
-                null
-            } catch (e: Exception) {
-                // An I/O failure, and anything else (a refused address, the
-                // core failing, or closed after an unpair): never out of
-                // this thread, always reported.
-                describe(e)
-            }
-            shutDown()
-            sockets.remove(conn, this)
-            if (!closed) {
-                runCatching { client.onClosed(conn, failure.get() ?: error) }
-            }
-        }
-
-        /** Hang up on a peer whose writes have stalled. */
-        private fun checkWrites() {
-            val since = writingSince.get()
-            if (since != 0L && SystemClock.elapsedRealtime() - since > WRITE_TIMEOUT_MS) {
-                fail(app.getString(R.string.error_not_reading))
-            }
-        }
-
-        fun write(bytes: ByteArray) {
-            if (pending.addAndGet(bytes.size.toLong()) > MAX_PENDING_WRITES) {
-                fail(app.getString(R.string.error_not_reading))
-                return
-            }
-            try {
-                writer.execute {
-                    try {
-                        writingSince.set(SystemClock.elapsedRealtime())
-                        socket.getOutputStream().apply {
-                            write(bytes)
-                            flush()
-                        }
-                        writingSince.set(0)
-                        pending.addAndGet(-bytes.size.toLong())
-                        client.onWritten(conn, bytes.size.toULong())
-                    } catch (e: Exception) {
-                        // The read thread wakes on the close and reports this.
-                        writingSince.set(0)
-                        fail(describe(e))
-                    }
-                }
-            } catch (_: RejectedExecutionException) {
-                // Closed already.
-            }
-        }
-
-        /** Give up on the connection for `why` (unless something else came first). */
-        private fun fail(why: String) {
-            failure.compareAndSet(null, why)
-            shutDown()
-        }
-
-        fun close() {
-            closed = true
-            shutDown()
-        }
-
-        private fun shutDown() {
-            writer.shutdownNow()
-            runCatching { socket.close() }
-        }
-    }
-
-    private fun describe(t: Throwable): String = when (t) {
-        is UnknownHostException -> app.getString(R.string.error_unknown_host)
-        is ConnectException -> app.getString(R.string.error_not_answering)
-        is SocketTimeoutException -> app.getString(R.string.error_timed_out)
-        else -> t.message ?: t.javaClass.simpleName
-    }
-
     private companion object {
         val nextInstance = java.util.concurrent.atomic.AtomicLong()
         const val FRAME_MS = 16L
-        const val CONNECT_TIMEOUT_MS = 10_000
-        /**
-         * Bytes handed over and not yet written: the core keeps it under a
-         * MiB and a message (it waits for [HalClient.onWritten]), so past
-         * this something is wrong, and the connection is given up on.
-         */
-        const val MAX_PENDING_WRITES = 4L * 1024 * 1024
-        /** How long one write may make no progress before the Mac counts as not reading. */
-        const val WRITE_TIMEOUT_MS = 30_000L
         const val MAX_PHOTO_SIDE = 2048
         const val MAX_CACHED_SCENES = 128
     }

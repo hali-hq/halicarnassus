@@ -107,6 +107,32 @@ fn replies_are_ok_or_error() {
 }
 
 #[test]
+fn notify_and_withdraw_events_round_trip() {
+    let notify = ServerMessage::Event(Event::Notify(Notification {
+        thread: "t1".into(),
+        kind: NotificationKind::NeedsInput,
+        title: "Build".into(),
+        body: "Bash: cargo test".into(),
+    }));
+    assert_eq!(
+        round_trip(&notify),
+        json!({
+            "message": "event",
+            "event": "notify",
+            "thread": "t1",
+            "kind": "needs_input",
+            "title": "Build",
+            "body": "Bash: cargo test",
+        })
+    );
+    let withdraw = ServerMessage::Event(Event::WithdrawNotify { thread: "t1".into() });
+    assert_eq!(
+        round_trip(&withdraw),
+        json!({"message": "event", "event": "withdraw_notify", "thread": "t1"})
+    );
+}
+
+#[test]
 fn items_flatten_their_kind() {
     let event = ServerMessage::Event(Event::Items {
         thread: "t".into(),

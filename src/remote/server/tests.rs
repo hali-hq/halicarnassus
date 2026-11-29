@@ -1108,3 +1108,52 @@ fn the_oldest_reply_waiting_goes_first() {
     drop(small.join().unwrap());
     assert_eq!(budget.used().bytes, 0);
 }
+
+#[test]
+fn notifications_connections_use_slower_keepalives_and_reset_ping_on_client_pings() {
+    let mut fixture = Fixture::new("notif-keepalive", false);
+    let (full_client, device, token) = pair(&mut fixture, "Phone");
+    let (_, _, _, full_out) = fixture.connected();
+    full_out.hang_up_now();
+    drop(full_client);
+
+    let ws = fixture.ws(WS_PATH, &[]).unwrap();
+    let mut client = opened(open(ws, Auth::Device { device_id: device }, &token));
+    client.send(
+        1,
+        Request::Hello { protocol: PROTOCOL, mode: Mode::Notifications, device_name: None },
+    );
+    assert!(matches!(client.reply(1), Ok(Response::Welcome(_))));
+    let (conn, _, mode, out) = loop {
+        if let Inbound::Connected { conn, device, mode, out, .. } = fixture.inbound() {
+            break (conn, device, mode, out);
+        }
+    };
+    assert_eq!(mode, Mode::Notifications);
+
+    // 1. Pinging faster than NOTIFICATIONS_PING_EVERY (400 ms) but slower than
+    //    PING_EVERY (200 ms) keeps the Mac from sending unsolicited Pings,
+    //    proving Out::Authenticated switched mode and Out::Raw reset the timer.
+    let step = Duration::from_millis(250);
+    for _ in 0..4 {
+        std::thread::sleep(step);
+        client.ws.send(Message::Ping(Default::default())).unwrap();
+        let frame = client.ws.read().unwrap();
+        assert!(
+            matches!(frame, Message::Pong(_)),
+            "expected Pong without unsolicited server Ping, got {frame:?}"
+        );
+    }
+
+    // 2. Stay completely silent past IDLE_TIMEOUT (700 ms) but under
+    //    NOTIFICATIONS_IDLE_TIMEOUT (1400 ms): the Mac sends a Ping after
+    //    NOTIFICATIONS_PING_EVERY (400 ms) and does NOT drop at IDLE_TIMEOUT.
+    std::thread::sleep(IDLE_TIMEOUT + Duration::from_millis(150));
+    let event = hal_remote_proto::Event::WithdrawNotify { thread: "t1".into() };
+    out.send(&ServerMessage::Event(event.clone()));
+    assert_eq!(client.recv(), Some(ServerMessage::Event(event)));
+    assert!(!matches!(fixture.inbound.try_recv(), Ok(Inbound::Closed { conn: c }) if c == conn));
+
+    out.hang_up_now();
+    assert!(client.closed());
+}

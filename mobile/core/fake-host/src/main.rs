@@ -716,6 +716,13 @@ impl World {
         self.send_to(|_| true, &frame_text(&ServerMessage::Event(Event::Notify(n))));
     }
 
+    fn withdraw_notify(&self, thread: &str) {
+        self.send_to(
+            |_| true,
+            &frame_text(&ServerMessage::Event(Event::WithdrawNotify { thread: thread.into() })),
+        );
+    }
+
     fn push_and_tell(&mut self, thread: &str, kind: ItemKind) -> u64 {
         let id = self.push(thread, kind);
         let last = self.items[thread].len() - 1;
@@ -1238,6 +1245,7 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             w.tell_items(&thread, &[ix]);
             w.thread_mut(&thread).needs_input = false;
             w.tell_thread(&thread);
+            w.withdraw_notify(&thread);
             drop(w);
             stream_reply(
                 world.clone(),
@@ -1268,6 +1276,7 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             w.tell_items(&thread, &[ix]);
             w.thread_mut(&thread).needs_input = false;
             w.tell_thread(&thread);
+            w.withdraw_notify(&thread);
             drop(w);
             stream_reply(world.clone(), thread, summary);
             ok(Response::Done)

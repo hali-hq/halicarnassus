@@ -496,8 +496,13 @@ pub fn init(cx: &mut App) {
     .detach();
     let state = app_state::get(cx);
     cx.subscribe(&state, |_, event: &AppEvent, cx| {
-        let wanted = matches!(event, AppEvent::TurnFinished(_))
-            || matches!(event, AppEvent::ThreadInput(change) if change.pending);
+        let wanted = matches!(
+            event,
+            AppEvent::TurnFinished(_)
+                | AppEvent::TurnStarted(_)
+                | AppEvent::ThreadDeleted(_)
+                | AppEvent::ThreadInput(_)
+        );
         if !wanted || cx.global::<Remote>().conns.is_empty() {
             return;
         }
@@ -2085,10 +2090,48 @@ fn item_changes(
     out
 }
 
-/// A turn ended or a prompt appeared: tell every connection.
+/// How long after the last Mac click or keystroke the user still counts as
+/// sitting at the focused Mac window (suppressing phone alerts for turns not
+/// sent from the phone).
+const MAC_ACTIVE_WINDOW: Duration = Duration::from_secs(120);
+
+fn should_notify_phone(mac_focused: bool, input_age: Option<Duration>, from_phone: bool) -> bool {
+    if from_phone {
+        return true;
+    }
+    let active_at_mac = mac_focused && input_age.is_some_and(|age| age < MAC_ACTIVE_WINDOW);
+    !active_at_mac
+}
+
+fn broadcast_withdraw(thread_id: &str, cx: &App) {
+    let message = ServerMessage::Event(proto::Event::WithdrawNotify { thread: thread_id.into() });
+    for conn in cx.global::<Remote>().conns.values() {
+        conn.out.send(&message);
+    }
+}
+
+/// A turn ended, a prompt appeared/settled, a new turn started, or a thread
+/// went away: notify or withdraw on every connected phone.
 fn notify(event: &AppEvent, cx: &mut App) {
     let state = app_state::get(cx);
     let (thread_id, item) = match event {
+        AppEvent::TurnStarted(id) | AppEvent::ThreadDeleted(id) => {
+            broadcast_withdraw(id, cx);
+            return;
+        }
+        AppEvent::ThreadInput(change) if !change.pending => {
+            let remaining = state
+                .read(cx)
+                .thread(&change.thread, cx)
+                .and_then(|t| t.read(cx).pending_prompts().next().map(|(item, _)| item));
+            match remaining {
+                Some(item) => (change.thread.as_str(), Some(item)),
+                None => {
+                    broadcast_withdraw(&change.thread, cx);
+                    return;
+                }
+            }
+        }
         AppEvent::TurnFinished(id) => (id.as_str(), None),
         AppEvent::ThreadInput(change) => (change.thread.as_str(), Some(change.item)),
         _ => return,
@@ -2101,6 +2144,12 @@ fn notify(event: &AppEvent, cx: &mut App) {
     };
     let Some(thread) = state.thread(thread_id, cx) else { return };
     let thread = thread.read(cx);
+    let mac_focused = cx.active_window().is_some() || crate::dev::assume_focused();
+    let input_age = crate::plugins::screen::any_input_age(cx);
+    let from_phone = convert::last_turn_from_phone(thread);
+    if !should_notify_phone(mac_focused, input_age, from_phone) {
+        return;
+    }
     let notification = match item {
         None => convert::turn_finished(thread, &project.name),
         Some(item) => convert::needs_input(thread, item, &project.name),
@@ -3136,6 +3185,46 @@ mod tests {
         }
         let close = Request::CloseThread { thread: thread() };
         assert!(notifications_may(Mode::Notifications, &close).is_ok());
+    }
+
+    #[test]
+    fn phone_notifications_suppress_only_active_mac_turns() {
+        let recent = Some(Duration::from_secs(30));
+        let stale = Some(MAC_ACTIVE_WINDOW);
+        // Active at Mac for a Mac-originated turn: suppressed.
+        assert!(!should_notify_phone(true, recent, false));
+        // Focused Mac but idle past the window: notify.
+        assert!(should_notify_phone(true, stale, false));
+        // Focused Mac with no recorded input yet: notify.
+        assert!(should_notify_phone(true, None, false));
+        // Unfocused Mac even with recent input: notify.
+        assert!(should_notify_phone(false, recent, false));
+        // Turn sent from a phone: always notify, even when Mac is focused and active.
+        assert!(should_notify_phone(true, recent, true));
+    }
+
+    #[test]
+    fn withdraw_broadcasts_to_both_full_and_notification_connections() {
+        let (app, rx) = app_with(server::Via::Tailnet);
+        let (notif_out, notif_rx, _) = Outbox::detached();
+        app.update(|cx| {
+            let notif = Conn {
+                via: server::Via::Lan,
+                device: "d2".into(),
+                mode: Mode::Notifications,
+                out: notif_out,
+                open: HashMap::new(),
+            };
+            cx.global_mut::<Remote>().conns.insert(2, notif);
+            broadcast_withdraw("t-42", cx);
+        });
+        let expected = ServerMessage::Event(proto::Event::WithdrawNotify { thread: "t-42".into() });
+        let take_msg = |rx: std::sync::mpsc::Receiver<server::Out>| match rx.try_recv().unwrap() {
+            server::Out::Message(text, _) => serde_json::from_str::<ServerMessage>(&text).unwrap(),
+            _ => panic!("expected server::Out::Message"),
+        };
+        assert_eq!(take_msg(rx), expected);
+        assert_eq!(take_msg(notif_rx), expected);
     }
 
     #[test]

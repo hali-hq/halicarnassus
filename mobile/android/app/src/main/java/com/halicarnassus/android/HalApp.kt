@@ -8,14 +8,20 @@ import coil3.disk.DiskCache
 import coil3.disk.directory
 import com.halicarnassus.android.data.HalImageFetcher
 import com.halicarnassus.android.data.Hub
+import com.halicarnassus.android.notifications.HalNotifications
+import com.halicarnassus.android.notifications.NotificationPrefs
 import com.halicarnassus.android.ui.AppIconStore
 import com.halicarnassus.android.ui.DrawerPrefs
 import com.halicarnassus.android.ui.NewThreadPrefs
 import com.halicarnassus.android.ui.ThemeStore
 
 class HalApp : Application(), SingletonImageLoader.Factory {
+    lateinit var notificationPrefs: NotificationPrefs
+        private set
     lateinit var hub: Hub
         private set
+    val notifications: HalNotifications
+        get() = hub.notifications
     lateinit var themes: ThemeStore
         private set
     lateinit var appIcons: AppIconStore
@@ -27,7 +33,9 @@ class HalApp : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
-        hub = Hub(this)
+        notificationPrefs = NotificationPrefs.from(this)
+        hub = Hub(this, notificationPrefs)
+        notifications.ensureChannels()
         themes = ThemeStore(this)
         appIcons = AppIconStore(this)
         newThreadPrefs = NewThreadPrefs.from(this)

@@ -292,6 +292,9 @@ pub struct Changes {
     /// Open threads whose transcripts changed.
     pub transcripts: Vec<TranscriptPatch>,
     pub notifications: Vec<NotificationInfo>,
+    /// Threads whose notification should be cleared (answered prompt, new turn,
+    /// or removed thread).
+    pub withdrawn_notifications: Vec<String>,
     /// Mounted plugin views whose trees changed, or that went.
     pub views: Vec<ViewUpdate>,
     /// Vector scenes the views' trees name, new since the last take: keep
@@ -361,6 +364,7 @@ pub(crate) struct Session {
     /// Threads the app shows, and their transcripts.
     open: HashMap<String, Transcript>,
     notifications: Vec<NotificationInfo>,
+    withdrawn_notifications: Vec<String>,
     /// The Mac's plugins' names, from its last Welcome, for `hal call` rows.
     plugins: Arc<[proto::PluginName]>,
     /// Plugin views, their scenes, the catalog and the theme.
@@ -411,6 +415,7 @@ impl Session {
             threads: HashMap::new(),
             open: HashMap::new(),
             notifications: Vec::new(),
+            withdrawn_notifications: Vec::new(),
             plugins: Arc::default(),
             mounted: Mounted::default(),
             dirty: Dirty { connection: true, ..Dirty::default() },
@@ -933,6 +938,7 @@ impl Session {
         self.open.clear();
         self.mounted.forget();
         self.notifications.clear();
+        self.withdrawn_notifications.clear();
         self.projects.clear();
         self.dirty.projects = true;
         for id in self.threads.drain().map(|(id, _)| id) {
@@ -1369,7 +1375,17 @@ impl Session {
                     self.send_open(thread, u32::try_from(last).unwrap_or(OPEN_ITEMS));
                 }
             }
-            Event::Notify(notification) => self.notifications.push(notification.into()),
+            Event::Notify(notification) => {
+                self.withdrawn_notifications.retain(|t| t != &notification.thread);
+                self.notifications.retain(|n| n.thread != notification.thread);
+                self.notifications.push(notification.into());
+            }
+            Event::WithdrawNotify { thread } => {
+                self.notifications.retain(|n| n.thread != thread);
+                if !self.withdrawn_notifications.contains(&thread) {
+                    self.withdrawn_notifications.push(thread);
+                }
+            }
             Event::Plugins { plugins } => {
                 if *self.plugins == *plugins {
                     return;
@@ -1470,6 +1486,7 @@ impl Session {
             removed_threads: dirty.removed.into_iter().collect(),
             transcripts: Vec::new(),
             notifications: std::mem::take(&mut self.notifications),
+            withdrawn_notifications: std::mem::take(&mut self.withdrawn_notifications),
             views: Vec::new(),
             scenes: Vec::new(),
             copy_text: None,

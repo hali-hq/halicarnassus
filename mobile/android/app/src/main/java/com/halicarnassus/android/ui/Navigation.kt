@@ -25,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -139,6 +140,7 @@ fun HalAppUi(
     scope.use(if (paired) "paired" else null)
     val openAppearance = { showAppearance = true }
     if (!paired) {
+        LaunchedEffect(Unit) { hub.consumeOpenThread() }
         PairScreen(hub, appIcon = appIcon, onOpenAppearance = openAppearance)
     } else {
         CompositionLocalProvider(LocalViewModelStoreOwner provides scope) {
@@ -221,6 +223,29 @@ private fun PairedNav(
         }
         backStack.removeAll { it is NewThreadKey && it.hostId !in ids }
         drawerPrefs.retainHosts(ids)
+    }
+    // Tapping a notification opens its Mac and thread directly.
+    val pendingOpen by hub.pendingOpenThread.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingOpen, machines) {
+        val (hostId, threadId) = pendingOpen ?: return@LaunchedEffect
+        if (machines.any { it.hostId == hostId }) {
+            while (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
+            hub.select(hostId)
+            show(OpenThread(hostId, threadId))
+            hub.notifications.cancelThread(hostId, threadId)
+            hub.consumeOpenThread()
+        } else if (machines.isNotEmpty()) {
+            hub.consumeOpenThread()
+        }
+    }
+    // Tell the Hub which thread is actually on screen so alerts for it are suppressed.
+    val threadCovered = pane.open || (!pane.sideBySide && pane.panelsOpen)
+    val visibleOnScreen = if (backStack.lastOrNull() == HomeKey && !threadCovered) current else null
+    LaunchedEffect(visibleOnScreen) {
+        hub.setOnScreenThread(visibleOnScreen?.hostId, visibleOnScreen?.thread)
+    }
+    DisposableEffect(Unit) {
+        onDispose { hub.setOnScreenThread(null, null) }
     }
     val modalMetadata =
         NavDisplay.transitionSpec {

@@ -1186,6 +1186,34 @@ fn notifications_pass_through_once() {
 }
 
 #[test]
+fn withdraw_notify_cancels_pending_and_newer_notify_wins() {
+    let mut s = session();
+    let mut mac = connected(&mut s);
+    let n = |thread: &str, kind: proto::NotificationKind| proto::Notification {
+        thread: thread.into(),
+        kind,
+        title: "Build".into(),
+        body: "Detail".into(),
+    };
+    // Notify then withdraw in the same batch: pending notify is dropped, withdraw is emitted.
+    mac.event(&mut s, Event::Notify(n("t1", proto::NotificationKind::NeedsInput)));
+    mac.event(&mut s, Event::WithdrawNotify { thread: "t1".into() });
+    let changes = s.take_changes();
+    assert!(changes.notifications.is_empty());
+    assert_eq!(changes.withdrawn_notifications, vec!["t1"]);
+    // Taken once.
+    assert!(s.take_changes().withdrawn_notifications.is_empty());
+
+    // Withdraw then a newer notify in the same batch: newer notify wins.
+    mac.event(&mut s, Event::WithdrawNotify { thread: "t1".into() });
+    mac.event(&mut s, Event::Notify(n("t1", proto::NotificationKind::Finished)));
+    let changes = s.take_changes();
+    assert!(changes.withdrawn_notifications.is_empty());
+    assert_eq!(changes.notifications.len(), 1);
+    assert_eq!(changes.notifications[0].kind, crate::NotificationKind::Finished);
+}
+
+#[test]
 fn the_local_network_comes_first_and_tailscale_backs_it_up() {
     let mut s = session();
     s.set_server(both_paths(), device());
