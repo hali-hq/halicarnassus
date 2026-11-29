@@ -42,7 +42,7 @@ import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ViewSidebar
-import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
@@ -74,6 +74,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -296,7 +299,8 @@ enum class ComposerSheet { Model, Context }
 fun ThreadScreen(
     machine: Machine,
     threadId: String,
-    onOpenDrawer: () -> Unit,
+    /** Back to the project's hub. */
+    onBack: () -> Unit,
     /** The conversation is what shows (the drawer isn't over it): say here what the Mac reports. */
     showNotices: Boolean = true,
     /** Whether the current project has opted-in phone panels to show. */
@@ -324,6 +328,9 @@ fun ThreadScreen(
     }
 
     val listState = rememberLazyListState()
+    val density = LocalDensity.current
+    // The floating composer's height (with the keyboard or navigation bar under it).
+    var composerHeight by remember { mutableStateOf(0.dp) }
     val scope = rememberCoroutineScope()
     val view = LocalView.current
     val focusManager = LocalFocusManager.current
@@ -422,8 +429,8 @@ fun ThreadScreen(
                             }
                         },
                         navigationIcon = {
-                            IconButton(onClick = onOpenDrawer) {
-                                Icon(Icons.Filled.Menu, stringResource(R.string.action_open_drawer))
+                            IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.action_back))
                             }
                         },
                         actions = {
@@ -463,54 +470,24 @@ fun ThreadScreen(
                     HorizontalDivider(color = colors.border)
                 }
             },
-            snackbarHost = { SnackbarHost(snackbar) },
-            bottomBar = {
-                Composer(
-                    draft = vm.draft,
-                    attachments = vm.attachments,
-                    running = running,
-                    onAttach = {
-                        pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                    },
-                    onSend = {
-                        HalHaptics.confirm(view)
-                        vm.send()
-                    },
-                    onStop = {
-                        HalHaptics.reject(view)
-                        vm.stop()
-                    },
-                    pending = pending.filter { it.thread == threadId },
-                    offline = connection !is ConnectionState.Connected,
-                    onCancel = machine::cancel,
-                    onUnqueue = { id ->
-                        HalHaptics.click(view)
-                        vm.unqueue(id)
-                    },
-                    warning = vm.warning,
-                    thread = thread,
-                    onModel = {
-                        HalHaptics.click(view)
-                        thread?.let { vm.openModelSheet(it.cwd) }
-                    },
-                    onContext = {
-                        HalHaptics.click(view)
-                        vm.openContextSheet()
-                    },
-                )
-            },
             contentWindowInsets = WindowInsets(0),
         ) { padding ->
             Box(Modifier.fillMaxSize().padding(padding)) {
+                // The composer floats over the transcript, which scrolls behind it.
+                val clearComposer = Modifier.padding(bottom = composerHeight)
                 Column(Modifier.fillMaxSize()) {
                     ConnectionBanner(machine)
                     when {
                         transcript.error != null && empty ->
-                            EmptyState(stringResource(R.string.thread_cant_open), body = transcript.error)
-                        !transcript.loaded -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            EmptyState(
+                                stringResource(R.string.thread_cant_open),
+                                modifier = clearComposer,
+                                body = transcript.error,
+                            )
+                        !transcript.loaded -> Box(Modifier.fillMaxSize().then(clearComposer), contentAlignment = Alignment.Center) {
                             PulsingDot(size = 10.dp)
                         }
-                        empty -> EmptyState(stringResource(R.string.thread_empty))
+                        empty -> EmptyState(stringResource(R.string.thread_empty), modifier = clearComposer)
                         else -> {
                             val lastTurnEnd by remember(transcript) {
                                 derivedStateOf { transcript.items.indexOfLast { it.body is ItemBody.TurnEnd } }
@@ -529,7 +506,7 @@ fun ThreadScreen(
                                 LazyColumn(
                                     state = listState,
                                     reverseLayout = true,
-                                    contentPadding = PaddingValues(vertical = 8.dp),
+                                    contentPadding = PaddingValues(top = 8.dp, bottom = composerHeight + 8.dp),
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .nestedScroll(dismissKeyboardOnDrag),
@@ -586,11 +563,55 @@ fun ThreadScreen(
                         }
                     }
                 }
+                // Lines peeking out under the composer fade out at the screen's edge.
+                BottomFade(Modifier.align(Alignment.BottomCenter))
+                Composer(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .onSizeChanged { composerHeight = with(density) { it.height.toDp() } },
+                    draft = vm.draft,
+                    attachments = vm.attachments,
+                    running = running,
+                    onAttach = {
+                        pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                    onSend = {
+                        HalHaptics.confirm(view)
+                        vm.send()
+                    },
+                    onStop = {
+                        HalHaptics.reject(view)
+                        vm.stop()
+                    },
+                    pending = pending.filter { it.thread == threadId },
+                    offline = connection !is ConnectionState.Connected,
+                    onCancel = machine::cancel,
+                    onUnqueue = { id ->
+                        HalHaptics.click(view)
+                        vm.unqueue(id)
+                    },
+                    warning = vm.warning,
+                    thread = thread,
+                    onModel = {
+                        HalHaptics.click(view)
+                        thread?.let { vm.openModelSheet(it.cwd) }
+                    },
+                    onContext = {
+                        HalHaptics.click(view)
+                        vm.openContextSheet()
+                    },
+                )
+                SnackbarHost(
+                    snackbar,
+                    Modifier.align(Alignment.BottomCenter).padding(bottom = composerHeight),
+                )
                 AnimatedVisibility(
                     visible = !atBottom && !empty,
                     enter = scaleIn() + fadeIn(),
                     exit = scaleOut() + fadeOut(),
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 16.dp, bottom = composerHeight + 12.dp),
                 ) {
                     SmallFloatingActionButton(
                         onClick = {
@@ -650,50 +671,65 @@ private fun Composer(
     thread: ThreadInfo?,
     onModel: () -> Unit,
     onContext: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val colors = HalTheme.colors
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val canSend = (draft.text.isNotBlank() || attachments.items.isNotEmpty()) && !attachments.uploading
+    val outbox = thread?.outbox.orEmpty()
+    val waiting = if (offline) pending else emptyList()
+    val cardShape = RoundedCornerShape(22.dp)
     Column(
-        Modifier
+        modifier
             .fillMaxWidth()
             .navigationBarsPadding()
             .imePadding()
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        warning?.let {
-            Text(
-                it,
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.danger,
-                modifier = Modifier.padding(horizontal = 4.dp),
-            )
-        }
-        // Messages waiting in the Mac's outbox (steered mid-turn or queued for after).
-        thread?.outbox.orEmpty().forEach { item ->
-            OutboxRow(
-                item = item,
-                onCancel = if (item.state == OutgoingState.QUEUED) ({ onUnqueue(item.id) }) else null,
-                modifier = Modifier.padding(horizontal = 4.dp),
-            )
-        }
-        // Sent but not yet with the Mac: say so while there's no connection.
-        if (offline) {
-            pending.forEach { item ->
-                PendingRow(
-                    item.text.ifEmpty { "\uD83D\uDCF7" },
-                    onCancel = { onCancel(item) },
-                    modifier = Modifier.padding(horizontal = 4.dp),
-                )
+        // What's on its way (and any warning), in a floating card of its own above the composer.
+        if (warning != null || outbox.isNotEmpty() || waiting.isNotEmpty()) {
+            val shape = RoundedCornerShape(16.dp)
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .shadow(elevation = 6.dp, shape = shape)
+                    .clip(shape)
+                    .background(colors.menuBg)
+                    .border(1.dp, colors.borderStrong, shape)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                warning?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.danger,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                }
+                // Messages waiting in the Mac's outbox (steered mid-turn or queued for after).
+                outbox.forEach { item ->
+                    OutboxRow(
+                        item = item,
+                        onCancel = if (item.state == OutgoingState.QUEUED) ({ onUnqueue(item.id) }) else null,
+                    )
+                }
+                // Sent but not yet with the Mac: say so while there's no connection.
+                waiting.forEach { item ->
+                    PendingRow(
+                        item.text.ifEmpty { "\uD83D\uDCF7" },
+                        onCancel = { onCancel(item) },
+                    )
+                }
             }
         }
         Surface(
-            color = colors.surfaceOpaque,
-            shape = RoundedCornerShape(18.dp),
-            border = BorderStroke(1.dp, if (focused) colors.borderStrong else colors.border),
-            modifier = Modifier.fillMaxWidth(),
+            color = colors.menuBg,
+            shape = cardShape,
+            border = BorderStroke(1.dp, if (focused) colors.accent.copy(alpha = 0.6f) else colors.borderStrong),
+            modifier = Modifier.fillMaxWidth().shadow(elevation = 10.dp, shape = cardShape),
         ) {
             Column(Modifier.padding(top = 12.dp, bottom = 6.dp)) {
                 if (attachments.items.isNotEmpty()) {

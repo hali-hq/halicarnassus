@@ -36,6 +36,7 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -51,6 +52,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -392,9 +394,11 @@ internal fun MountedPanelView(
     machine: Machine,
     host: PanelsHost,
     connection: ConnectionState,
+    /** Room below the panel's scrolling content, to scroll clear of a bar floating over it. */
+    bottomContentPadding: Dp = 0.dp,
 ) {
     val mountKey = remember(show, scope, threadId) { panelMountKey(show, scope, threadId) }
-    var retryToken by remember(mountKey) { mutableStateOf(0) }
+    var retryToken by remember(mountKey) { mutableIntStateOf(0) }
     key(mountKey, retryToken) {
         val mountedFlow = remember(mountKey, widthDp, heightDp, retryToken) {
             if (widthDp > 0f && heightDp > 0f) {
@@ -418,6 +422,7 @@ internal fun MountedPanelView(
                     machine = machine,
                     host = host,
                     showOfflineStrip = isOffline,
+                    bottomContentPadding = bottomContentPadding,
                 )
             }
             MountedViewState.Loading -> {
@@ -429,6 +434,7 @@ internal fun MountedPanelView(
                             machine = machine,
                             host = host,
                             showOfflineStrip = isOffline,
+                            bottomContentPadding = bottomContentPadding,
                         )
                     }
                     isOffline -> {
@@ -611,6 +617,7 @@ private fun PanelTreeContent(
     machine: Machine,
     host: PanelsHost,
     showOfflineStrip: Boolean,
+    bottomContentPadding: Dp,
 ) {
     val colors = HalTheme.colors
     // Panels with their own vertical scroller (e.g. sticky header + scroll_y list)
@@ -647,11 +654,13 @@ private fun PanelTreeContent(
             Modifier.weight(1f).fillMaxWidth()
         } else {
             Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(bottom = bottomContentPadding)
         }
         PluginViewTree(
             tree = tree,
             machine = machine,
             modifier = treeModifier,
+            scrollEndPadding = if (managesVerticalScroll) bottomContentPadding else 0.dp,
             onExpandVector = { scene ->
                 host.openVector(
                     scene = scene,

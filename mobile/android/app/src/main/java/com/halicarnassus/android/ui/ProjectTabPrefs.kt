@@ -1,0 +1,135 @@
+package com.halicarnassus.android.ui
+
+import android.content.Context
+import androidx.core.content.edit
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/** The Project Hub's Threads tab's key; a project panel's is its `show` (`panel:<plugin>/<panel>`). */
+const val THREADS_TAB = "threads"
+
+/** How many slots the Project Hub's bottom bar has, `More` included when it shows. */
+const val TAB_BAR_SLOTS = 4
+
+/** The order the Project Hub's Threads tab lists a project's threads in. */
+enum class ThreadSort(val key: String) {
+    /** The Mac's order, children under their parents. */
+    RECENT("recent"),
+    NEEDS_INPUT("needs-input"),
+    RUNNING_FIRST("running-first"),
+    NAME("name"),
+    ;
+
+    companion object {
+        fun of(key: String?): ThreadSort = entries.firstOrNull { it.key == key } ?: RECENT
+    }
+}
+
+/**
+ * The tabs to show, in the user's order: the saved ones that still exist, in
+ * their saved order, then any new ones in [available]'s (the catalog's) order.
+ */
+internal fun resolveTabOrder(saved: List<String>, available: List<String>): List<String> {
+    val there = available.toSet()
+    val kept = saved.filter { it in there }.distinct()
+    return kept + available.filter { it !in kept }
+}
+
+/** The bottom bar's tabs and the `More` sheet's: all of them when they fit, else three and the rest. */
+internal data class TabSplit(val bar: List<String>, val overflow: List<String>)
+
+internal fun splitTabs(order: List<String>, slots: Int = TAB_BAR_SLOTS): TabSplit =
+    if (order.size <= slots) {
+        TabSplit(order, emptyList())
+    } else {
+        TabSplit(order.take(slots - 1), order.drop(slots - 1))
+    }
+
+/** [order] with the tab at [index] moved [by] places (clamped to the ends). */
+internal fun moveTab(order: List<String>, index: Int, by: Int): List<String> {
+    if (index !in order.indices) return order
+    val to = (index + by).coerceIn(0, order.lastIndex)
+    if (to == index) return order
+    return order.toMutableList().apply { add(to, removeAt(index)) }
+}
+
+/**
+ * The Project Hub's remembered choices, across restarts: each project's tab
+ * order (per Mac), the Threads tab's sort, and the project last opened on
+ * each Mac.
+ *
+ * `load` and `save` are the storage (SharedPreferences in the app, a map in
+ * tests); `save` with `null` removes the key.
+ */
+class ProjectTabPrefs(
+    load: () -> Map<String, String>,
+    private val save: (key: String, value: String?) -> Unit,
+) {
+    private val _values = MutableStateFlow(load())
+
+    /** Every saved value, to collect in Compose; read it with the functions below. */
+    val values: StateFlow<Map<String, String>> = _values.asStateFlow()
+
+    /** The saved tab order for [project] on [hostId] (empty: the default). */
+    fun order(values: Map<String, String>, hostId: String, project: String): List<String> =
+        values[orderKey(hostId, project)]?.split('\n')?.filter { it.isNotEmpty() }.orEmpty()
+
+    /** Save [order] for [project]; the default order (or `null`) forgets it. */
+    fun setOrder(hostId: String, project: String, order: List<String>?, default: List<String>) {
+        put(orderKey(hostId, project), order?.takeIf { it != default }?.joinToString("\n"))
+    }
+
+    fun sort(values: Map<String, String>): ThreadSort = ThreadSort.of(values[KEY_SORT])
+
+    fun setSort(sort: ThreadSort) = put(KEY_SORT, sort.key.takeIf { sort != ThreadSort.RECENT })
+
+    fun lastProject(hostId: String): String? = _values.value[lastKey(hostId)]
+
+    fun setLastProject(hostId: String, project: String?) = put(lastKey(hostId), project)
+
+    /** Forget what's saved for Macs that are no longer paired. */
+    fun retainHosts(hostIds: Set<String>) {
+        _values.value.keys
+            .filter { key -> hostOf(key)?.let { it !in hostIds } == true }
+            .forEach { put(it, null) }
+    }
+
+    private fun put(key: String, value: String?) {
+        val cur = _values.value
+        if (cur[key] == value) return
+        _values.value = if (value == null) cur - key else cur + (key to value)
+        save(key, value)
+    }
+
+    companion object {
+        private const val PREFS = "hal_project_tabs"
+        private const val KEY_SORT = "thread_sort"
+        private const val ORDER = "order:"
+        private const val LAST = "last:"
+
+        private fun orderKey(hostId: String, project: String) = "$ORDER$hostId:$project"
+        private fun lastKey(hostId: String) = "$LAST$hostId"
+
+        /** The Mac a per-Mac key belongs to; `null` for an app-wide one. */
+        private fun hostOf(key: String): String? = when {
+            key.startsWith(ORDER) -> key.removePrefix(ORDER).substringBefore(':')
+            key.startsWith(LAST) -> key.removePrefix(LAST)
+            else -> null
+        }
+
+        /** Where the drawer kept folded projects before the Project Hub (no longer read). */
+        private const val OLD_DRAWER_PREFS = "hal_drawer"
+
+        fun from(context: Context): ProjectTabPrefs {
+            context.deleteSharedPreferences(OLD_DRAWER_PREFS)
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            return ProjectTabPrefs(
+                load = { prefs.all.mapNotNull { (k, v) -> (v as? String)?.let { k to it } }.toMap() },
+                save = { key, value ->
+                    prefs.edit { if (value == null) remove(key) else putString(key, value) }
+                },
+            )
+        }
+    }
+}

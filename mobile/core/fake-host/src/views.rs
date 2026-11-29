@@ -202,6 +202,8 @@ impl Views {
                 ("fake".to_owned(), panels::tasks(project, v.open.as_deref()).nodes, Vec::new())
             }
             panels::NOTES => ("fake".to_owned(), panels::notes(project).nodes, Vec::new()),
+            panels::FILES => ("fake".to_owned(), panels::files(project).nodes, Vec::new()),
+            panels::GIT => ("fake.site".to_owned(), panels::git().nodes, Vec::new()),
             panels::SITE_CHECKS => {
                 ("fake.site".to_owned(), panels::site_checks().nodes, Vec::new())
             }
@@ -869,6 +871,15 @@ pub fn icon(name: &str) -> Option<VectorScene> {
             paint: stroke(),
         })
     };
+    let outline = |points: &[(f32, f32)]| {
+        VectorShape::Path(VectorPath {
+            start: points[0],
+            segments: points[1..].iter().map(|p| VectorSegment::LineTo(*p)).collect(),
+            closed: true,
+            arrow: false,
+            paint: stroke(),
+        })
+    };
     let rect = |x: f32, y: f32, w: f32, h: f32, radius: f32| {
         VectorShape::Rect(VectorRect { x, y, w, h, radius, paint: stroke() })
     };
@@ -906,6 +917,37 @@ pub fn icon(name: &str) -> Option<VectorScene> {
             line(&[(3.0, 6.0), (4.0, 6.0)]),
             line(&[(3.0, 12.0), (4.0, 12.0)]),
             line(&[(3.0, 18.0), (4.0, 18.0)]),
+        ],
+        "file" => vec![
+            outline(&[
+                (14.0, 2.0),
+                (6.0, 2.0),
+                (4.0, 4.0),
+                (4.0, 20.0),
+                (6.0, 22.0),
+                (18.0, 22.0),
+                (20.0, 20.0),
+                (20.0, 8.0),
+            ]),
+            line(&[(14.0, 2.0), (14.0, 8.0), (20.0, 8.0)]),
+        ],
+        "folder" => vec![outline(&[
+            (4.0, 20.0),
+            (20.0, 20.0),
+            (22.0, 18.0),
+            (22.0, 8.0),
+            (20.0, 6.0),
+            (12.0, 6.0),
+            (10.0, 3.0),
+            (4.0, 3.0),
+            (2.0, 5.0),
+            (2.0, 18.0),
+        ])],
+        "git-branch" => vec![
+            line(&[(6.0, 3.0), (6.0, 15.0)]),
+            VectorShape::Circle(VectorCircle { x: 18.0, y: 6.0, radius: 3.0, paint: stroke() }),
+            VectorShape::Circle(VectorCircle { x: 6.0, y: 18.0, radius: 3.0, paint: stroke() }),
+            line(&[(18.0, 9.0), (18.0, 11.0), (9.0, 18.0)]),
         ],
         "chevron-left" => vec![line(&[(15.0, 18.0), (9.0, 12.0), (15.0, 6.0)])],
         "x" => vec![line(&[(18.0, 6.0), (6.0, 18.0)]), line(&[(6.0, 6.0), (18.0, 18.0)])],
@@ -976,6 +1018,8 @@ mod tests {
         nodes.extend(panels::tasks(Some(panels::SITE), None).nodes);
         nodes.extend(panels::tasks(Some(panels::SITE), Some("T-w1ab")).nodes);
         nodes.extend(panels::site_checks().nodes);
+        nodes.extend(panels::files(Some(panels::SITE)).nodes);
+        nodes.extend(panels::git().nodes);
         nodes.extend(usage::usage("7d", None).0.nodes);
         nodes.extend(usage::usage("7d", Some("opus")).0.nodes);
         for node in nodes {
@@ -1008,6 +1052,10 @@ mod tests {
         assert!(open.frames[0].contains("All issues"));
         assert!(!views.action(1, 3, "back").unwrap().frames[0].contains("All issues"));
         assert!(mount(&mut views, 4, panels::NOTES, None).is_err(), "a project panel needs one");
+        assert!(mount(&mut views, 5, panels::FILES, Some("/Users/demo/halicarnassus")).is_ok());
+        assert!(mount(&mut views, 6, panels::GIT, Some("/Users/demo/halicarnassus")).is_err());
+        let git = mount(&mut views, 7, panels::GIT, Some(panels::SITE)).unwrap();
+        assert!(git[0].contains("2 commits ahead"));
     }
 
     #[test]

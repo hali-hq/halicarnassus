@@ -26,3 +26,68 @@ fun threadRows(project: ProjectInfo, all: Map<String, ThreadInfo>): List<ThreadR
     listed.forEach { add(it, 0) }
     return rows
 }
+
+/** A thread worth a look: waiting on the user, running, or with news they haven't seen. */
+fun isActiveThread(thread: ThreadInfo): Boolean = thread.needsInput || thread.running || thread.unseen
+
+/** Whether [thread] matches a search: its title, branch or model name, ignoring case. */
+fun threadMatches(thread: ThreadInfo, query: String): Boolean {
+    val q = query.trim()
+    if (q.isEmpty()) return true
+    return listOfNotNull(thread.title, thread.branch, thread.modelName).any { it.contains(q, ignoreCase = true) }
+}
+
+/**
+ * The Project Hub's thread list: the Mac's order with children indented
+ * under parents when nothing narrows or reorders it, else a flat list of the
+ * threads matching [query] (and only active ones with [activeOnly]) in
+ * [sort]'s order.
+ */
+fun hubThreadRows(
+    project: ProjectInfo,
+    all: Map<String, ThreadInfo>,
+    query: String,
+    sort: ThreadSort,
+    activeOnly: Boolean,
+): List<ThreadRow> {
+    val tree = threadRows(project, all)
+    if (query.isBlank() && !activeOnly && sort == ThreadSort.RECENT) return tree
+    val flat = tree.map { it.thread }
+        .filter { threadMatches(it, query) && (!activeOnly || isActiveThread(it)) }
+    val recent = compareByDescending<ThreadInfo> { it.updatedAt }
+    val sorted = when (sort) {
+        ThreadSort.RECENT -> flat.sortedWith(recent)
+        ThreadSort.NEEDS_INPUT -> flat.sortedWith(compareByDescending<ThreadInfo> { it.needsInput }.then(recent))
+        ThreadSort.RUNNING_FIRST -> flat.sortedWith(
+            compareByDescending<ThreadInfo> { it.running }.thenByDescending { it.needsInput }.then(recent),
+        )
+        ThreadSort.NAME -> flat.sortedWith(
+            compareBy<ThreadInfo, String>(String.CASE_INSENSITIVE_ORDER) { it.title.orEmpty() }.then(recent),
+        )
+    }
+    return sorted.map { ThreadRow(it, 0) }
+}
+
+/** The threads waiting on the user across [projects], newest first, with each one's project. */
+fun needsInputThreads(projects: List<ProjectInfo>, all: Map<String, ThreadInfo>): List<Pair<ThreadInfo, ProjectInfo>> =
+    projects.flatMap { project -> threadRows(project, all).map { it.thread to project } }
+        .filter { it.first.needsInput }
+        .distinctBy { it.first.id }
+        .sortedByDescending { it.first.updatedAt }
+
+/**
+ * The listed project [thread] belongs to: its `project` when that's one of
+ * [projects], else the project whose folder holds its `cwd` (the deepest, for
+ * nested ones; a worktree under `.hal/worktrees` is inside its project).
+ * `null` when it isn't known yet or matches none.
+ */
+fun resolveProjectForThread(thread: ThreadInfo?, projects: List<ProjectInfo>): String? {
+    if (thread == null) return null
+    projects.firstOrNull { it.path == thread.project }?.let { return it.path }
+    val cwd = thread.cwd.trimEnd('/')
+    if (cwd.isEmpty()) return null
+    return projects
+        .filter { p -> val path = p.path.trimEnd('/'); path.isNotEmpty() && (cwd == path || cwd.startsWith("$path/")) }
+        .maxByOrNull { it.path.length }
+        ?.path
+}

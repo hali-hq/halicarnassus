@@ -1,8 +1,10 @@
 //! Panels the fake Mac offers the phone (`Catalog::panels`): a Tasks-like
 //! list for every project (a header, issues grouped by status, rows that
-//! open an issue, a Back row), a short Notes card for every project, and
-//! Site checks, which only the `website` project has. Usage, for the whole
-//! app, and Activity, for a thread, are in `usage.rs`.
+//! open an issue, a Back row), short Notes and Files cards for every
+//! project, and Site checks and Git, which only the `website` project has
+//! (so it has five project panels, more than the phone's tab bar shows,
+//! while every other project has three). Usage, for the whole app, and
+//! Activity, for a thread, are in `usage.rs`.
 
 use hal_remote_proto::view::{Align, Color, EventKind, Justify, Length, NodeKind, Style, Weight};
 use hal_remote_proto::{PanelOffer, PanelScope};
@@ -11,7 +13,9 @@ use super::views::Tree;
 
 pub const TASKS: &str = "panel:fake/tasks";
 pub const NOTES: &str = "panel:fake/notes";
+pub const FILES: &str = "panel:fake/files";
 pub const SITE_CHECKS: &str = "panel:fake.site/checks";
+pub const GIT: &str = "panel:fake.site/git";
 /// The app-wide one, shaped like Token usage.
 pub const USAGE: &str = "panel:fake/usage";
 /// A thread's own.
@@ -32,7 +36,9 @@ pub fn offers() -> Vec<PanelOffer> {
         };
     vec![
         offer("activity", "Activity", None, PanelScope::Thread, Some("list")),
-        offer("notes", "Notes", None, PanelScope::Project, None),
+        offer("files", "Files", None, PanelScope::Project, Some("folder")),
+        offer("git", "Git", Some(SITE), PanelScope::Project, Some("git-branch")),
+        offer("notes", "Notes", None, PanelScope::Project, Some("file")),
         offer("checks", "Site checks", Some(SITE), PanelScope::Project, Some("check")),
         offer("tasks", "Tasks", None, PanelScope::Project, Some("circle-check")),
         offer("usage", "Token usage", None, PanelScope::App, Some("cpu")),
@@ -220,12 +226,24 @@ pub fn tasks(project: Option<&str>, open: Option<&str>) -> Tree {
 
 /// The Notes panel: one card.
 pub fn notes(project: Option<&str>) -> Tree {
+    card("Notes", &format!("Scratch notes for {}. Nothing to tap here.", project_name(project)))
+}
+
+/// The Files panel: one card.
+pub fn files(project: Option<&str>) -> Tree {
+    card("Files", &format!("The files in {}, one day. Nothing to tap here.", project_name(project)))
+}
+
+/// The Git panel (the website project's own): one card.
+pub fn git() -> Tree {
+    card("Git", "main is 2 commits ahead of origin. Nothing to tap here.")
+}
+
+/// A titled card with a line of muted text.
+fn card(title: &str, body: &str) -> Tree {
     let mut t = Tree::default();
-    let title = t.text("Notes", vec![Style::FontWeight(Weight::Semibold), Style::TextSize(17.0)]);
-    let text = t.text(
-        &format!("Scratch notes for {}. Nothing to tap here.", project_name(project)),
-        vec![Style::TextColor(token("text-muted"))],
-    );
+    let title = t.text(title, vec![Style::FontWeight(Weight::Semibold), Style::TextSize(17.0)]);
+    let text = t.text(body, vec![Style::TextColor(token("text-muted"))]);
     t.add(
         NodeKind::Container,
         vec![

@@ -180,7 +180,6 @@
     <string name="untitled_thread">New thread</string>
     <string name="thread_running">Working</string>
     <string name="thread_idle">Idle</string>
-    <string name="thread_needs_input">Needs your input</string>
 
     <!-- A thread -->
     <string name="thread_cant_open">Couldn\'t open this thread</string>
@@ -269,9 +268,8 @@
     <string name="mode_full_access">Full access</string>
     <string name="mode_full_access_body">Never asks</string>
     <!-- The drawer: Macs, their projects and threads, and the conversation over it. -->
-    <string name="action_open_drawer">Open threads</string>
     <string name="action_open_navigation">Open drawer</string>
-    <string name="action_close_drawer">Back to the conversation</string>
+    <string name="action_close_drawer">Close drawer</string>
     <string name="action_open_panels">Open panels</string>
     <string name="action_close_panels">Close panels</string>
     <string name="drawer_panels">Panels</string>
@@ -288,12 +286,46 @@
     <string name="action_add_mac">Pair another Mac</string>
     <string name="add_mac_title">Pair another Mac</string>
     <string name="add_mac_body">On the other Mac, open Settings → Mobile, click Pair a phone and scan the code here. The Macs paired already stay connected.</string>
-    <string name="action_new_thread_in">New thread in %1$s</string>
-    <string name="action_collapse_project">Hide %1$s threads</string>
-    <string name="action_expand_project">Show %1$s threads</string>
     <string name="drawer_projects">Projects</string>
-    <string name="drawer_no_thread">Pick a thread</string>
-    <string name="drawer_no_thread_body">Open the drawer to choose a thread on any of your Macs, or start a new one from a project.</string>
+    <string name="drawer_needs_input">Needs input</string>
+    <string name="project_no_threads">No threads yet</string>
+    <plurals name="project_thread_count">
+        <item quantity="one">%d thread</item>
+        <item quantity="other">%d threads</item>
+    </plurals>
+    <plurals name="project_threads_running">
+        <item quantity="one">%1$s · %2$d running</item>
+        <item quantity="other">%1$s · %2$d running</item>
+    </plurals>
+    <string name="hub_no_project">Pick a project</string>
+    <string name="hub_no_project_body">Open the drawer to choose a project on any of your Macs.</string>
+    <string name="hub_tab_threads">Threads</string>
+    <string name="hub_tab_more">More</string>
+    <string name="hub_tabs">Project tabs</string>
+    <string name="hub_more_title">More panels in %1$s</string>
+    <string name="hub_customize_tabs">Customize tabs</string>
+    <string name="hub_customize_body">Tabs show in the bottom bar in this order.</string>
+    <string name="hub_customize_body_more">The first three show in the bottom bar; the rest are under More.</string>
+    <string name="hub_in_bar">In bottom bar</string>
+    <string name="hub_in_more">In More menu</string>
+    <string name="hub_reset_tabs">Reset to default</string>
+    <string name="hub_move_up">Move %1$s up</string>
+    <string name="hub_move_down">Move %1$s down</string>
+    <string name="hub_search_threads">Search threads…</string>
+    <string name="hub_clear_search">Clear search</string>
+    <string name="hub_sort_title">Sort threads</string>
+    <string name="hub_sort_recent">Recent</string>
+    <string name="hub_sort_needs_input">Needs input</string>
+    <string name="hub_sort_running">Running first</string>
+    <string name="hub_sort_name">Name</string>
+    <string name="hub_sort_cd">Sort: %1$s</string>
+    <string name="hub_active_filter">Active (%1$d)</string>
+    <string name="hub_waiting">Waiting for you</string>
+    <string name="hub_running">Running</string>
+    <string name="hub_new_thread">New thread</string>
+    <string name="hub_no_matches">No matching threads</string>
+    <string name="hub_threads_needs_input">Threads, some need your input</string>
+    <string name="hub_threads_unseen">Threads, some have finished</string>
     <string name="settings_macs_heading">Paired Macs</string>
     <string name="cd_mac_needs_input">%1$s needs your input</string>
     <string name="cd_mac_unseen">%1$s has finished threads</string>

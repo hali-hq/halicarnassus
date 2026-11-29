@@ -13,7 +13,8 @@
 //! flow" has them), and `panel:fake/kitchen-sink` shows every node kind and
 //! style the protocol has, for the apps' interpreters. Panels (`panels.rs`):
 //! every project offers `panel:fake/tasks` (issues by status, tap one to open
-//! it) and `panel:fake/notes`; only `website` has `panel:fake.site/checks`.
+//! it), `panel:fake/notes` and `panel:fake/files`; only `website` has
+//! `panel:fake.site/checks` and `panel:fake.site/git`.
 //! `--late-catalog <secs>` plays a Mac just restarted in place: each
 //! connection's Welcome has an empty catalog and mounts are refused as not
 //! offered (`ViewGone` with `not_offered`), until the full catalog follows

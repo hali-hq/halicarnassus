@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,7 +21,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -61,18 +59,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.halicarnassus.android.R
 import com.halicarnassus.android.data.Machine
@@ -87,30 +84,31 @@ data class OpenThread(val hostId: String, val thread: String)
 /** An app-wide plugin panel open full screen in the conversation's place. */
 data class OpenAppPanel(val hostId: String, val show: String, val title: String)
 
+/** A project's hub on screen: a project on one Mac. */
+data class OpenProject(val hostId: String, val path: String)
+
 /**
- * The drawer under the conversation: full-width app-wide panels (when any),
- * projects and threads with a header dropdown switcher for paired Macs and
- * Settings at the top right.
+ * The drawer under the Project Hub: threads waiting on the user (when any),
+ * full-width app-wide panels (when any) and the Mac's projects, with a
+ * header dropdown switcher for paired Macs and Settings at the top right.
  */
 @Composable
 fun MachinesDrawer(
     machines: List<Machine>,
     active: String?,
-    current: OpenThread?,
+    currentProject: OpenProject?,
     currentPanel: OpenAppPanel?,
-    drawerPrefs: DrawerPrefs,
     onSelectMac: (String) -> Unit,
-    onOpenThread: (OpenThread) -> Unit,
+    onOpenProject: (OpenProject) -> Unit,
+    /** A thread waiting on the user, opened over its project's hub. */
+    onOpenThread: (OpenThread, project: String) -> Unit,
     onOpenPanel: (OpenAppPanel) -> Unit,
-    onNewThread: (hostId: String, project: String) -> Unit,
     onAddMac: () -> Unit,
     onOpenSettings: () -> Unit,
     /** The drawer is what shows: say here what the Mac reports (a send that failed). */
     showNotices: Boolean,
 ) {
     val colors = HalTheme.colors
-    // Folded projects, as "host:path", remembered across restarts, Mac switches and rotation.
-    val folded by drawerPrefs.folded.collectAsStateWithLifecycle()
     val machine = machines.firstOrNull { it.hostId == active }
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(machine, showNotices) {
@@ -133,15 +131,15 @@ fun MachinesDrawer(
                         CompositionLocalProvider(LocalHostId provides machine.hostId) {
                             MachineProjectsBody(
                                 machine = machine,
-                                current = current?.thread?.takeIf { current.hostId == machine.hostId },
+                                currentProject = currentProject?.path?.takeIf {
+                                    currentProject.hostId == machine.hostId && currentPanel == null
+                                },
                                 currentPanelShow = currentPanel?.show?.takeIf { currentPanel.hostId == machine.hostId },
-                                onOpenThread = { onOpenThread(OpenThread(machine.hostId, it)) },
+                                onOpenProject = { onOpenProject(OpenProject(machine.hostId, it)) },
+                                onOpenThread = { thread, project -> onOpenThread(OpenThread(machine.hostId, thread), project) },
                                 onOpenPanel = { panel ->
                                     onOpenPanel(OpenAppPanel(machine.hostId, panel.show, panel.title))
                                 },
-                                onNewThread = { onNewThread(machine.hostId, it) },
-                                folded = { DrawerPrefs.key(machine.hostId, it) in folded },
-                                onToggleFold = { drawerPrefs.toggle(machine.hostId, it) },
                             )
                         }
                     }
@@ -470,7 +468,7 @@ private fun MacBadge(
 }
 
 @Composable
-private fun AttentionCountPill(count: Int, color: Color) {
+internal fun AttentionCountPill(count: Int, color: Color) {
     val colors = HalTheme.colors
     val density = LocalDensity.current
     Box(
@@ -495,13 +493,11 @@ private fun AttentionCountPill(count: Int, color: Color) {
 @Composable
 private fun MachineProjectsBody(
     machine: Machine,
-    current: String?,
+    currentProject: String?,
     currentPanelShow: String?,
-    onOpenThread: (String) -> Unit,
+    onOpenProject: (String) -> Unit,
+    onOpenThread: (thread: String, project: String) -> Unit,
     onOpenPanel: (PanelInfo) -> Unit,
-    onNewThread: (String) -> Unit,
-    folded: (String) -> Boolean,
-    onToggleFold: (String) -> Unit,
 ) {
     val colors = HalTheme.colors
     val connection by machine.connection.collectAsStateWithLifecycle()
@@ -510,6 +506,7 @@ private fun MachineProjectsBody(
     val threads by machine.threads.collectAsStateWithLifecycle()
     val pending by machine.pending.collectAsStateWithLifecycle()
     val rows = remember(projects, threads) { projects.associate { it.path to threadRows(it, threads) } }
+    val waiting = remember(projects, threads) { needsInputThreads(projects, threads) }
     Column(Modifier.fillMaxSize()) {
         ConnectionBanner(machine)
         if (pending.isNotEmpty()) {
@@ -543,14 +540,22 @@ private fun MachineProjectsBody(
                 Modifier.fillMaxSize(),
                 contentPadding = WindowInsets.navigationBars.asPaddingValues(),
             ) {
+                // Gone entirely (no heading, divider or padding) once nothing waits.
+                if (waiting.isNotEmpty()) {
+                    item(key = "waiting-heading", contentType = "heading") {
+                        DrawerHeading(
+                            "${stringResource(R.string.drawer_needs_input).uppercase()} · ${waiting.size}",
+                            color = colors.warning,
+                        )
+                    }
+                    items(waiting, key = { "w:${it.first.id}" }, contentType = { "waiting" }) { (thread, project) ->
+                        NeedsInputRow(thread, project) { onOpenThread(thread.id, project.path) }
+                    }
+                    item(key = "waiting-divider", contentType = "divider") { DrawerDivider() }
+                }
                 if (appPanels.isNotEmpty()) {
                     item(key = "panels-heading", contentType = "heading") {
-                        Text(
-                            stringResource(R.string.drawer_panels).uppercase(),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.textFaint,
-                            modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 4.dp),
-                        )
+                        DrawerHeading(stringResource(R.string.drawer_panels).uppercase())
                     }
                     items(appPanels, key = { "panel:${it.show}" }, contentType = { "app-panel" }) { panel ->
                         DrawerPanelRow(
@@ -561,49 +566,19 @@ private fun MachineProjectsBody(
                             onClick = { onOpenPanel(panel) },
                         )
                     }
-                    item(key = "panels-divider", contentType = "divider") {
-                        HorizontalDivider(
-                            Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            color = colors.border,
-                        )
-                    }
+                    item(key = "panels-divider", contentType = "divider") { DrawerDivider() }
                 }
                 if (projects.isNotEmpty()) {
                     item(key = "heading", contentType = "heading") {
-                        Text(
-                            stringResource(R.string.drawer_projects).uppercase(),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.textFaint,
-                            modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 2.dp),
-                        )
+                        DrawerHeading(stringResource(R.string.drawer_projects).uppercase())
                     }
-                    for (project in projects) {
-                        val mine = rows[project.path].orEmpty()
-                        val open = !folded(project.path)
-                        item(key = "p:${project.path}", contentType = "project") {
-                            ProjectHeader(
-                                project = project,
-                                rows = mine,
-                                open = open,
-                                onToggle = { onToggleFold(project.path) },
-                                onNewThread = { onNewThread(project.path) },
-                            )
-                        }
-                        if (open) {
-                            items(mine, key = { "t:${it.thread.id}" }, contentType = { "thread" }) { row ->
-                                DrawerThreadRow(row, selected = row.thread.id == current) { onOpenThread(row.thread.id) }
-                            }
-                            if (mine.isEmpty()) {
-                                item(key = "e:${project.path}", contentType = "empty") {
-                                    Text(
-                                        stringResource(R.string.threads_empty),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = colors.textFaint,
-                                        modifier = Modifier.padding(start = 42.dp, top = 2.dp, bottom = 6.dp),
-                                    )
-                                }
-                            }
-                        }
+                    items(projects, key = { "p:${it.path}" }, contentType = { "project" }) { project ->
+                        DrawerProjectRow(
+                            project = project,
+                            rows = rows[project.path].orEmpty(),
+                            selected = project.path == currentProject,
+                            onClick = { onOpenProject(project.path) },
+                        )
                     }
                 } else if (connection is ConnectionState.Connected) {
                     item(key = "projects-empty", contentType = "empty") {
@@ -616,6 +591,68 @@ private fun MachineProjectsBody(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DrawerHeading(text: String, color: Color = HalTheme.colors.textFaint) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.SemiBold,
+        color = color,
+        modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 6.dp).semantics { heading() },
+    )
+}
+
+@Composable
+private fun DrawerDivider() {
+    HorizontalDivider(
+        Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+        color = HalTheme.colors.border,
+    )
+}
+
+/** A thread waiting on the user, warm-tinted: its title, and its project and how long ago. */
+@Composable
+private fun NeedsInputRow(thread: ThreadInfo, project: ProjectInfo, onClick: () -> Unit) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+            .clip(shape)
+            .background(colors.warningSoft)
+            .border(1.dp, colors.warning.copy(alpha = 0.30f), shape)
+            .clickable(role = Role.Button) {
+                HalHaptics.click(view)
+                onClick()
+            }
+            .heightIn(min = 52.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(Modifier.size(8.dp).clip(CircleShape).background(colors.warning))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                thread.title ?: stringResource(R.string.untitled_thread),
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                "${project.name} · ${shortRelativeTime(thread.updatedAt)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -634,17 +671,17 @@ private fun DrawerPanelRow(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 1.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(10.dp))
             .background(if (selected) colors.selection else Color.Transparent)
             .clickable(role = Role.Button) {
                 HalHaptics.click(view)
                 onClick()
             }
-            .heightIn(min = 44.dp)
-            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .heightIn(min = 46.dp)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
             .semantics { this.selected = selected },
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         PanelIconBadge(machine = machine, iconName = iconName, selected = selected)
         Text(
@@ -659,15 +696,12 @@ private fun DrawerPanelRow(
     }
 }
 
+/**
+ * A plugin panel's icon from the Mac (its built-in `icon` name), drawn in
+ * [tint]; the grid icon when it has none or it hasn't arrived.
+ */
 @Composable
-private fun PanelIconBadge(
-    machine: Machine,
-    iconName: String?,
-    selected: Boolean,
-) {
-    val colors = HalTheme.colors
-    val tint = if (selected) colors.accent else colors.textMuted
-    val bg = if (selected) colors.accentSoft else colors.surfaceHover
+internal fun PanelIcon(machine: Machine, iconName: String?, tint: Color, size: Dp) {
     val name = iconName?.takeIf { it.isNotBlank() }
     val icons by machine.icons.collectAsStateWithLifecycle()
     val connection by machine.connection.collectAsStateWithLifecycle()
@@ -676,179 +710,111 @@ private fun PanelIconBadge(
         LaunchedEffect(machine, name) { machine.requestIcon(name) }
     }
     val scene = name?.let { icons[it] }
-    Box(
-        Modifier
-            .size(28.dp)
-            .clip(RoundedCornerShape(7.dp))
-            .background(bg),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (scene != null) {
-            VectorSceneCanvas(
-                scene = scene,
-                currentTint = tint,
-                interactive = false,
-                modifier = Modifier.size(16.dp),
-            )
-        } else {
-            Icon(
-                Icons.Outlined.GridView,
-                contentDescription = null,
-                tint = tint,
-                modifier = Modifier.size(16.dp),
-            )
-        }
+    if (scene != null) {
+        VectorSceneCanvas(
+            scene = scene,
+            currentTint = tint,
+            interactive = false,
+            modifier = Modifier.size(size),
+        )
+    } else {
+        Icon(
+            Icons.Outlined.GridView,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(size),
+        )
     }
 }
 
 @Composable
-private fun ProjectHeader(
+private fun PanelIconBadge(
+    machine: Machine,
+    iconName: String?,
+    selected: Boolean,
+) {
+    val colors = HalTheme.colors
+    Box(
+        Modifier
+            .size(32.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) colors.accentSoft else colors.surfaceHover),
+        contentAlignment = Alignment.Center,
+    ) {
+        PanelIcon(machine, iconName, tint = if (selected) colors.accent else colors.textMuted, size = 17.dp)
+    }
+}
+
+/** A project as one row: avatar, name, how many threads (and running), and what needs a look. */
+@Composable
+private fun DrawerProjectRow(
     project: ProjectInfo,
     rows: List<ThreadRow>,
-    open: Boolean,
-    onToggle: () -> Unit,
-    onNewThread: () -> Unit,
+    selected: Boolean,
+    onClick: () -> Unit,
 ) {
     val colors = HalTheme.colors
     val view = LocalView.current
     val needsInput = remember(rows) { rows.count { it.thread.needsInput } }
     val unseen = remember(rows) { rows.count { it.thread.unseen } }
     val running = remember(rows) { rows.count { it.thread.running } }
-    val toggleLabel = stringResource(
-        if (open) R.string.action_collapse_project else R.string.action_expand_project,
-        project.name,
-    )
+    val count = pluralStringResource(R.plurals.project_thread_count, rows.size, rows.size)
+    val subtitle = when {
+        rows.isEmpty() -> stringResource(R.string.project_no_threads)
+        running > 0 -> pluralStringResource(R.plurals.project_threads_running, running, count, running)
+        else -> count
+    }
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 8.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .clickable(onClickLabel = toggleLabel, onClick = onToggle)
-            .heightIn(min = 38.dp)
-            .padding(start = 8.dp, end = 0.dp, top = 3.dp, bottom = 3.dp),
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) colors.selection else Color.Transparent)
+            .clickable(role = Role.Button) {
+                HalHaptics.click(view)
+                onClick()
+            }
+            .heightIn(min = 54.dp)
+            .padding(horizontal = 10.dp, vertical = 7.dp)
+            .semantics { this.selected = selected },
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        ProjectAvatar(project, size = 22.dp)
-        // The name takes what it needs, its state and the fold arrow follow it,
-        // and New thread stays at the end.
-        Row(
-            Modifier.weight(1f),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
+        ProjectAvatar(project, size = 32.dp)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(
                 project.name,
-                style = MaterialTheme.typography.titleSmall,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.SemiBold,
                 color = colors.text,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
-            )
-            when {
-                needsInput > 0 -> Box(Modifier.size(7.dp).clip(CircleShape).background(colors.warning))
-                running > 0 -> PulsingDot(size = 7.dp)
-                unseen > 0 -> Box(Modifier.size(7.dp).clip(CircleShape).background(colors.success))
-            }
-            Icon(
-                Icons.Filled.KeyboardArrowDown,
-                contentDescription = null,
-                tint = colors.textFaint,
-                modifier = Modifier.size(17.dp).rotate(if (open) 0f else -90f),
-            )
-        }
-        IconButton(
-            onClick = {
-                HalHaptics.click(view)
-                onNewThread()
-            },
-            modifier = Modifier.size(36.dp),
-        ) {
-            Icon(
-                Icons.Filled.Add,
-                contentDescription = stringResource(R.string.action_new_thread_in, project.name),
-                tint = colors.textMuted,
-                modifier = Modifier.size(19.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun DrawerThreadRow(row: ThreadRow, selected: Boolean, onClick: () -> Unit) {
-    val colors = HalTheme.colors
-    val thread = row.thread
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 1.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (selected) colors.selection else Color.Transparent)
-            .clickable(onClick = onClick)
-            .heightIn(min = 38.dp)
-            .padding(start = (11 + row.depth * 14).dp, end = 10.dp, top = 5.dp, bottom = 5.dp)
-            .semantics { this.selected = selected },
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        ThreadStatusIcon(thread, size = 16.dp)
-        Spacer(Modifier.width(7.dp))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-            Text(
-                thread.title ?: stringResource(R.string.untitled_thread),
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = if (selected || thread.unseen || thread.needsInput) FontWeight.SemiBold else FontWeight.Normal,
-                color = if (selected) colors.text else colors.text.copy(alpha = 0.92f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            ThreadMeta(thread)
-        }
-    }
-}
-
-@Composable
-private fun ThreadMeta(thread: ThreadInfo) {
-    val colors = HalTheme.colors
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        // "Needs your input" says more than the branch, and leaves it no room in the drawer.
-        thread.branch?.takeUnless { thread.needsInput }?.let { branch ->
-            Icon(
-                painterResource(R.drawable.ic_git_branch),
-                contentDescription = null,
-                modifier = Modifier.size(12.dp),
-                tint = colors.textFaint,
             )
             Text(
-                branch,
-                style = MaterialTheme.typography.bodySmall.copy(fontFamily = CodeFont, fontSize = 12.sp),
+                subtitle,
+                style = MaterialTheme.typography.labelMedium,
                 color = colors.textFaint,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
             )
-            Text("·", style = MaterialTheme.typography.bodySmall, color = colors.textFaint)
         }
-        Text(
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (running > 0) PulsingDot(size = 7.dp)
             when {
-                thread.needsInput -> stringResource(R.string.thread_needs_input)
-                thread.running -> stringResource(R.string.thread_running)
-                else -> relativeTime(thread.updatedAt)
-            },
-            style = MaterialTheme.typography.bodySmall,
-            color = when {
-                thread.needsInput -> colors.warning
-                thread.running -> colors.accent
-                else -> colors.textFaint
-            },
-            maxLines = 1,
-        )
+                needsInput > 0 -> AttentionCountPill(count = needsInput, color = colors.warning)
+                unseen > 0 -> Box(Modifier.size(7.dp).clip(CircleShape).background(colors.success))
+            }
+        }
     }
 }
 
-/** The conversation pane with no thread chosen yet: a calm pointer to the drawer. */
+/** The Project Hub's place with no project chosen yet: a calm pointer to the drawer. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun NoThreadPane(onOpenDrawer: () -> Unit) {
+fun NoProjectPane(onOpenDrawer: () -> Unit) {
     val colors = HalTheme.colors
     Box(Modifier.fillMaxSize().halCanvasBackground(colors)) {
         Scaffold(
@@ -860,8 +826,8 @@ fun NoThreadPane(onOpenDrawer: () -> Unit) {
                         colors = halTopAppBarColors(),
                         title = {},
                         navigationIcon = {
-                            IconButton(onClick = onOpenDrawer) {
-                                Icon(Icons.Filled.Menu, stringResource(R.string.action_open_drawer))
+                            IconButton(onClick = onOpenDrawer, modifier = Modifier.size(48.dp)) {
+                                Icon(Icons.Filled.Menu, stringResource(R.string.action_open_navigation))
                             }
                         },
                     )
@@ -870,9 +836,9 @@ fun NoThreadPane(onOpenDrawer: () -> Unit) {
             },
         ) { padding ->
             EmptyState(
-                stringResource(R.string.drawer_no_thread),
+                stringResource(R.string.hub_no_project),
                 modifier = Modifier.padding(padding),
-                body = stringResource(R.string.drawer_no_thread_body),
+                body = stringResource(R.string.hub_no_project_body),
             )
         }
     }

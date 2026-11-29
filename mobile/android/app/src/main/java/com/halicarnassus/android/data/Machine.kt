@@ -37,6 +37,7 @@ import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
@@ -141,9 +142,33 @@ class Machine internal constructor(
     private val _threads = MutableStateFlow<Map<String, ThreadInfo>>(emptyMap())
     val threads: StateFlow<Map<String, ThreadInfo>> = _threads.asStateFlow()
 
-    private var panelsProject: String? = null
-    private val _panels = MutableStateFlow<List<PanelInfo>>(emptyList())
-    private val panelsFlow: StateFlow<List<PanelInfo>> = _panels.asStateFlow()
+    /**
+     * Each project's opted-in phone panels, for the projects something has
+     * asked about: the Project Hub and a thread pushed over it can show
+     * different projects' at once.
+     */
+    private val panelsByProject = HashMap<String, ProjectPanels>()
+
+    /**
+     * One project's panel list. A catalog arriving while nothing collects it
+     * (its screen is gone, or the app is in the background) only marks it
+     * stale; it's read again when something collects it next.
+     */
+    private inner class ProjectPanels(val project: String) {
+        val flow = MutableStateFlow(read())
+        var stale = false
+        val watch: Job = scope.launch {
+            flow.subscriptionCount.collect { n -> if (n > 0 && stale) refresh() }
+        }
+
+        fun read(): List<PanelInfo> = orNull { client.panelsFor(project) }.orEmpty()
+
+        fun refresh() {
+            stale = false
+            flow.value = read()
+        }
+    }
+    private val noPanels: StateFlow<List<PanelInfo>> = MutableStateFlow(emptyList())
 
     /** App-wide opted-in phone panels, refreshed whenever the Mac sends a new catalog. */
     private val _appPanels = MutableStateFlow<List<PanelInfo>>(emptyList())
@@ -356,8 +381,7 @@ class Machine internal constructor(
         loadingIcons.clear()
         _scenes.value = emptyMap()
         _icons.value = emptyMap()
-        panelsProject = null
-        _panels.value = emptyList()
+        panelsByProject.values.forEach { it.flow.value = emptyList() }
         _appPanels.value = emptyList()
         _catalogLoaded.value = false
         client.forget()
@@ -378,17 +402,30 @@ class Machine internal constructor(
      * and refreshed whenever the Mac sends a new catalog. Main thread only.
      */
     fun panelsFor(project: String): StateFlow<List<PanelInfo>> {
-        val target = project.takeIf { it.isNotEmpty() }
-        if (panelsProject != target) {
-            panelsProject = target
-            refreshPanels()
-        }
-        return panelsFlow
+        if (project.isEmpty()) return noPanels
+        val entry = panelsByProject.getOrPut(project) { ProjectPanels(project) }
+        if (entry.stale) entry.refresh()
+        return entry.flow.asStateFlow()
     }
 
+    /**
+     * After a new catalog: read again the lists something collects, mark the
+     * rest stale, and forget idle ones for projects the Mac no longer lists.
+     */
     private fun refreshPanels() {
-        val target = panelsProject
-        _panels.value = if (target == null) emptyList() else orNull { client.panelsFor(target) }.orEmpty()
+        val listed = _projects.value.mapTo(HashSet()) { it.path }
+        val it = panelsByProject.values.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            when {
+                entry.flow.subscriptionCount.value > 0 -> entry.refresh()
+                entry.project !in listed -> {
+                    entry.watch.cancel()
+                    it.remove()
+                }
+                else -> entry.stale = true
+            }
+        }
         _appPanels.value = orNull { client.appPanels() }.orEmpty()
     }
 

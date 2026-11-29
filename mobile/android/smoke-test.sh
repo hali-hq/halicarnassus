@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # An end-to-end smoke test of the Android app on an emulator, against the
 # fake host (mobile/core/fake-host): fend off fake Macs that break the rules,
-# pair, open New thread, send, send while the Mac is unreachable, stop,
-# swipe the conversation away to the drawer, pair a second Mac and talk to
-# it, and unpair. Each step checks what the
+# pair, open a project's hub (its threads, its panels in the floating tab
+# bar), open New thread, send, send while the Mac is unreachable, stop, go
+# back to the hub and swipe it away to the drawer, pair a second Mac and
+# talk to it, and unpair. Each step checks what the
 # screen shows and that the app is still running, so a crash on any screen
 # fails it.
 #
@@ -225,16 +226,50 @@ type_text "$pairing"
 adb shell input keyevent KEYCODE_ENTER
 wait_for "Codes match"
 tap "Codes match"
-# The drawer opens on the new Mac: its projects, each with its threads.
+# The drawer opens on the new Mac: threads waiting on the user, then its projects.
 wait_for "halicarnassus" 15
 wait_for "Fake Mac"
-wait_for "Fix the reconnect backoff"
+wait_for "NEEDS INPUT.*" 10
+wait_for "Pick an auth method"
 grep -q 'pairing code on the Mac' "$OUT/fake-host.log" || fail "the Mac never saw the pairing"
 
+# Opens project $1's hub from the drawer (opening the drawer first if it's shut).
+open_project() {
+  if ! views | grep -qE '^Settings\|'; then
+    tap "Open drawer"
+    wait_for "Settings" 5
+  fi
+  tap "$1"
+  wait_for "Search threads…" 10
+}
+
+echo "== project hub"
+open_project halicarnassus
+wait_for "Fix the reconnect backoff"
+views | grep -qE '^Settings\|' && fail "the drawer still shows over the hub"
+# Its panels are tabs in the floating bar: Threads and three more fit.
+wait_for "Tasks" 10
+wait_for "Notes"
+wait_for "Files"
+views | grep -qE '^More\|' && fail "four tabs spilled into More"
+tap "Tasks"
+wait_for "All issues|In progress.*|Todo.*" 15
+tap "Threads.*"
+wait_for "Fix the reconnect backoff" 5
+# website has more panels than fit: the rest are under More.
+open_project website
+wait_for "More" 10
+tap "More"
+wait_for "MORE PANELS IN WEBSITE" 5
+wait_for "Customize tabs"
+adb shell input keyevent KEYCODE_BACK   # the sheet
+wait_for "Write the landing page copy" 5
+
 echo "== new-thread screen"
-# Opens New thread from project $1's row in the drawer.
+# Opens New thread from project $1's hub.
 open_new_thread() {
-  tap "New thread in $1"
+  open_project "$1"
+  tap "New thread"
   wait_for "What should it do\?"
 }
 open_new_thread halicarnassus
@@ -245,7 +280,6 @@ tap "Close"
 # Another folder reads its own models, with its own default (the fake host's
 # website project defaults to Sonnet).
 wait_for "Fix the reconnect backoff"
-wait_for "website"
 open_new_thread website
 wait_for "Model: Sonnet 5.5.*" 10
 # Choices stick: Haiku and Plan here...
@@ -306,9 +340,11 @@ for _ in $(seq 1 14); do adb shell input keyevent KEYCODE_DEL; done
 type_text "smoke held"
 tap "Send"
 wait_for "Waiting to send.*" 5
-# The conversation slides away; the message stays with the app, listed in the drawer.
+# Back to the hub, then the drawer; the message stays with the app, listed there.
 adb shell input keyevent KEYCODE_BACK   # the keyboard
-adb shell input keyevent KEYCODE_BACK   # the conversation, to the drawer
+adb shell input keyevent KEYCODE_BACK   # the conversation, to the hub
+wait_for "Search threads…" 5
+adb shell input keyevent KEYCODE_BACK   # the hub, to the drawer
 wait_for "Waiting to send" 5
 kill -CONT "$host_pid"
 for _ in $(seq 1 60); do grep -qi 'text: "smoke held"' "$OUT/fake-host.log" && break; sleep 1; done
@@ -317,6 +353,7 @@ sent=$(grep -ci 'text: "smoke held"' "$OUT/fake-host.log" || true)
 [ "$sent" = 1 ] || fail "the held message reached the Mac $sent times, not once"
 grep -qi 'text: "smoke offline"' "$OUT/fake-host.log" && fail "the cancelled message reached the Mac"
 views | grep -qiE '^Waiting to send' && fail "a sent message still shows as waiting"
+open_project halicarnassus
 tap "Fix the reconnect backoff"
 wait_for "You said: smoke held" 15
 wait_for "Message" 60                  # the turn ended
@@ -352,23 +389,25 @@ tap "Send"
 tap_when "Stop" 15
 wait_for "Interrupted.*" 15
 
-echo "== swipe right to the drawer"
-# Dragging the conversation right slides it away: the drawer shows (it's
-# hidden from the screen reader under the conversation), and the
-# conversation doesn't (only its edge, to tap back to).
+echo "== back to the hub, swipe right to the drawer"
+# Back leaves the conversation for its project's hub. Dragging the hub right
+# slides it away: the drawer shows (it's hidden from the screen reader under
+# the hub), and the hub doesn't (only its edge, to tap back to).
 if adb shell dumpsys input_method | grep -q 'mInputShown=true'; then
   adb shell input keyevent KEYCODE_BACK
   sleep 1
 fi
-views | grep -qE '^Settings\|' && fail "the drawer shows under the conversation"
+adb shell input keyevent KEYCODE_BACK   # the conversation, to the hub
+wait_for "Search threads…" 5
+views | grep -qE '^Settings\|' && fail "the drawer shows under the hub"
 size=$(adb shell wm size | sed -nE 's/.*: ([0-9]+)x([0-9]+).*/\1 \2/p' | tail -1)
 read -r width height <<< "$size"
 adb shell input swipe $((width / 8)) $((height / 2)) $((width * 7 / 8)) $((height / 2)) 250
 wait_for "Settings" 5
-views | grep -qE '^Message\|' && fail "the conversation still shows with the drawer open"
+views | grep -qE '^Search threads…\|' && fail "the hub still shows with the drawer open"
 # Its edge takes it back.
-tap "Back to the conversation"
-wait_for "Message" 5
+tap "Close drawer"
+wait_for "Search threads…" 5
 views | grep -qE '^Settings\|' && fail "the drawer still shows after going back"
 adb shell input keyevent KEYCODE_BACK   # Back opens the drawer too
 wait_for "Settings" 5
@@ -396,12 +435,13 @@ wait_for "Codes match"
 tap "Codes match"
 # Back in the drawer, on the new Mac; both are in the header switcher.
 wait_for "Studio Mac" 15
-wait_for "Fix the reconnect backoff" 15
+wait_for "Pick an auth method" 15
 tap "Switch Mac, .*"
 wait_for "Fake Mac.*" 5
 wait_for "Studio Mac.*" 5
 tap "Switch Mac, .*"
 # A message on the second Mac goes to it, not the first.
+open_project halicarnassus
 tap "Fix the reconnect backoff"
 wait_for "Message"
 tap "Message"
@@ -413,6 +453,8 @@ grep -qi 'text: "smoke second"' "$OUT/fake-host.log" && fail "the first Mac got 
 wait_for "Message" 60                  # the turn ended
 adb shell input keyevent KEYCODE_BACK   # the keyboard
 sleep 1
+adb shell input keyevent KEYCODE_BACK   # the conversation, to the hub
+wait_for "Search threads…" 5
 adb shell input swipe $((width / 8)) $((height / 2)) $((width * 7 / 8)) $((height / 2)) 250
 wait_for "Settings" 5
 # Switching Macs in the header dropdown shows the first one's projects again.
@@ -420,7 +462,7 @@ tap "Switch Mac, .*"
 wait_for "Fake Mac.*" 5
 tap "Fake Mac.*"
 wait_for "Fake Mac" 5
-wait_for "Connected.*|Fix the reconnect backoff" 10
+wait_for "Connected.*|Pick an auth method" 10
 
 echo "== a used pairing code is refused"
 # The host spent the code when it answered the first pairing: unpair it (the

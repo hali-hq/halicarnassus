@@ -2184,6 +2184,7 @@ impl Plugin for Tasks {
         let built = manifest(ID, "Tasks")
             .description("Issues kept in the repo (.tasks/), for you and Claude")
             .panel("tasks", "Tasks")
+            .panel_icon("tasks", "circle-check")
             .on_phone("tasks")
             .command("open", "Tasks: Open", Some("cmd-shift-i"));
         let mut out = DETAIL_KEYS
@@ -2840,6 +2841,8 @@ mod tests {
         let panel = m.panels.iter().find(|p| p.name == "tasks").expect("tasks panel");
         assert!(panel.form_factors.contains(&FormFactor::Phone));
         assert!(panel.form_factors.contains(&FormFactor::Tablet));
+        // The phone lists it with this built-in icon (`src/ui/icons.rs`).
+        assert_eq!(panel.icon.as_deref(), Some("circle-check"));
     }
 
     #[test]

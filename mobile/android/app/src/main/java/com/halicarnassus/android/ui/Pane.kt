@@ -364,7 +364,9 @@ fun SlidingPane(
     backOpensDrawer: Boolean,
     /** Whether a thread is open so the right-hand Panels pane can be shown. */
     canOpenPanels: Boolean = false,
-    drawer: @Composable () -> Unit,
+    /** Whether there's a drawer at all (a thread pushed over the Project Hub has none). */
+    hasDrawer: Boolean = true,
+    drawer: @Composable () -> Unit = {},
     panels: @Composable () -> Unit = {},
     content: @Composable () -> Unit,
 ) {
@@ -474,7 +476,7 @@ fun SlidingPane(
             ),
     ) {
         val sideBySide = isSideBySideWidth(maxWidth)
-        val drawerWidth = min((maxWidth - PEEK).coerceAtLeast(0.dp), MAX_DRAWER)
+        val drawerWidth = if (hasDrawer) min((maxWidth - PEEK).coerceAtLeast(0.dp), MAX_DRAWER) else 0.dp
         val panelsWidth = if (sideBySide) {
             dockedPanelsWidth(maxWidth)
         } else {
@@ -485,12 +487,14 @@ fun SlidingPane(
         SideEffect { state.setGeometry(drawerPx, panelsPx, sideBySide, canOpenPanels) }
 
         // Left underneath: MachinesDrawer
-        Box(
-            Modifier
-                .width(drawerWidth)
-                .fillMaxHeight()
-                .then(if (drawerClosed) Hidden else Modifier),
-        ) { drawer() }
+        if (hasDrawer) {
+            Box(
+                Modifier
+                    .width(drawerWidth)
+                    .fillMaxHeight()
+                    .then(if (drawerClosed) Hidden else Modifier),
+            ) { drawer() }
+        }
 
         // Compact mode: Panels pane sits underneath on the right.
         if (!sideBySide && canOpenPanels && panelsRevealed) {

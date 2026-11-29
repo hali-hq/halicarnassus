@@ -11,8 +11,8 @@ import com.halicarnassus.android.data.Hub
 import com.halicarnassus.android.notifications.HalNotifications
 import com.halicarnassus.android.notifications.NotificationPrefs
 import com.halicarnassus.android.ui.AppIconStore
-import com.halicarnassus.android.ui.DrawerPrefs
 import com.halicarnassus.android.ui.NewThreadPrefs
+import com.halicarnassus.android.ui.ProjectTabPrefs
 import com.halicarnassus.android.ui.ThemeStore
 
 class HalApp : Application(), SingletonImageLoader.Factory {
@@ -28,7 +28,7 @@ class HalApp : Application(), SingletonImageLoader.Factory {
         private set
     lateinit var newThreadPrefs: NewThreadPrefs
         private set
-    lateinit var drawerPrefs: DrawerPrefs
+    lateinit var projectTabPrefs: ProjectTabPrefs
         private set
 
     override fun onCreate() {
@@ -39,7 +39,7 @@ class HalApp : Application(), SingletonImageLoader.Factory {
         themes = ThemeStore(this)
         appIcons = AppIconStore(this)
         newThreadPrefs = NewThreadPrefs.from(this)
-        drawerPrefs = DrawerPrefs.from(this)
+        projectTabPrefs = ProjectTabPrefs.from(this)
     }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader =

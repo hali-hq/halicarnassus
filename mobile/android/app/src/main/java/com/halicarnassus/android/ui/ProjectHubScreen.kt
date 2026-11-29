@@ -1,0 +1,1121 @@
+package com.halicarnassus.android.ui
+
+import android.view.HapticFeedbackConstants
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
+import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.halicarnassus.android.R
+import com.halicarnassus.android.data.Machine
+import com.halicarnassus.core.ConnectionState
+import com.halicarnassus.core.PanelInfo
+import com.halicarnassus.core.PanelScope
+import com.halicarnassus.core.ProjectInfo
+import com.halicarnassus.core.ThreadInfo
+import kotlin.math.roundToInt
+
+/** The floating tab bar's height, its gap above the navigation bar, and the room a panel leaves for it. */
+private val BarHeight = 60.dp
+private val BarGap = 12.dp
+private val PanelBottomRoom = 92.dp
+
+/** Room under the thread list for the New thread button (and the bar, when it shows). */
+private val ThreadsBottomRoomWithBar = 148.dp
+private val ThreadsBottomRoom = 88.dp
+
+/**
+ * A project's home: its threads (searchable, sortable) and its project-wide
+ * plugin panels, switched with a floating capsule tab bar at the bottom
+ * (hidden when the project has no panels). Occupies the foreground of
+ * [SlidingPane], so swipe-right and the menu button open the drawer.
+ *
+ * [host] keeps the panels mounted while switching tabs or rotating; its
+ * `selectedShow` is the open tab ([THREADS_TAB] or a panel's `show`).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ProjectHubScreen(
+    machine: Machine,
+    project: String,
+    showMacName: Boolean,
+    tabPrefs: ProjectTabPrefs,
+    host: PanelsHost,
+    onOpenDrawer: () -> Unit,
+    onOpenThread: (String) -> Unit,
+    onNewThread: () -> Unit,
+    showNotices: Boolean = true,
+) {
+    val colors = HalTheme.colors
+    val density = LocalDensity.current
+    val view = LocalView.current
+    val projects by machine.projects.collectAsStateWithLifecycle()
+    val threads by machine.threads.collectAsStateWithLifecycle()
+    val connection by machine.connection.collectAsStateWithLifecycle()
+    val pairing by machine.pairing.collectAsStateWithLifecycle()
+    val allPanels by remember(machine, project) { machine.panelsFor(project) }.collectAsStateWithLifecycle()
+    val prefValues by tabPrefs.values.collectAsStateWithLifecycle()
+    val projectInfo = remember(projects, project) { projects.firstOrNull { it.path == project } }
+    val projectName = projectInfo?.name ?: project.trimEnd('/').substringAfterLast('/').ifBlank { project }
+
+    // The project's own panels; thread ones go beside a conversation.
+    val panels = remember(allPanels) { allPanels.filter { it.scope == PanelScope.PROJECT } }
+    val panelsByKey = remember(panels) { panels.associateBy { it.show } }
+    val defaultOrder = remember(panels) { listOf(THREADS_TAB) + panels.map { it.show } }
+    val order = remember(prefValues, defaultOrder, machine.hostId, project) {
+        resolveTabOrder(tabPrefs.order(prefValues, machine.hostId, project), defaultOrder)
+    }
+    val split = remember(order) { splitTabs(order) }
+    val barVisible = panels.isNotEmpty()
+    val selectedTab = host.selectedShow?.takeIf { it in order } ?: THREADS_TAB
+    val selectedPanel = panelsByKey[selectedTab]
+    val selectTab: (String) -> Unit = { tab ->
+        HalHaptics.click(view)
+        host.selectedShow = tab
+    }
+    val sort = tabPrefs.sort(prefValues)
+
+    var showMore by rememberSaveable { mutableStateOf(false) }
+    var showCustomize by rememberSaveable { mutableStateOf(false) }
+    var showSort by rememberSaveable { mutableStateOf(false) }
+    val openCustomize = {
+        showMore = false
+        showCustomize = true
+    }
+
+    val snackbar = remember { SnackbarHostState() }
+    LaunchedEffect(machine, showNotices) {
+        if (showNotices) machine.notices.collect { snackbar.showSnackbar(it) }
+    }
+    val listState = rememberLazyListState()
+    val threadsAttention = remember(projectInfo, threads) {
+        val mine = projectInfo?.let { threadRows(it, threads) }.orEmpty()
+        when {
+            mine.any { it.thread.needsInput } -> Attention.NEEDS_INPUT
+            mine.any { it.thread.unseen } -> Attention.UNSEEN
+            else -> Attention.NONE
+        }
+    }
+
+    var widthDp by remember { mutableFloatStateOf(0f) }
+    var heightDp by remember { mutableFloatStateOf(0f) }
+
+    Box(Modifier.fillMaxSize().halCanvasBackground(colors)) {
+        Scaffold(
+            containerColor = Color.Transparent,
+            contentColor = colors.text,
+            topBar = {
+                HubTopBar(
+                    projectInfo = projectInfo,
+                    projectName = projectName,
+                    subtitle = selectedPanel?.title ?: pairing?.hostName?.takeIf { showMacName },
+                    canCustomize = barVisible,
+                    onOpenDrawer = onOpenDrawer,
+                    onCustomize = {
+                        HalHaptics.click(view)
+                        showCustomize = true
+                    },
+                )
+            },
+            contentWindowInsets = WindowInsets(0),
+        ) { padding ->
+            Column(Modifier.fillMaxSize().padding(padding)) {
+                ConnectionBanner(machine)
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    if (selectedPanel == null) {
+                        if (projectInfo == null) {
+                            if (projects.isEmpty() && connection !is ConnectionState.Connected) {
+                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { PulsingDot(size = 10.dp) }
+                            } else {
+                                EmptyState(stringResource(R.string.threads_empty))
+                            }
+                        } else {
+                            ThreadsTab(
+                                project = projectInfo,
+                                threads = threads,
+                                sort = sort,
+                                listState = listState,
+                                bottomRoom = if (barVisible) ThreadsBottomRoomWithBar else ThreadsBottomRoom,
+                                onOpenSort = {
+                                    HalHaptics.click(view)
+                                    showSort = true
+                                },
+                                onOpenThread = onOpenThread,
+                            )
+                        }
+                    } else {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .navigationBarsPadding()
+                                .onSizeChanged { sz ->
+                                    if (sz.width > 0 && sz.height > 0) {
+                                        val w = (sz.width / density.density).roundToInt().toFloat()
+                                        val h = (sz.height / density.density).roundToInt().toFloat()
+                                        if (w != widthDp) widthDp = w
+                                        if (h != heightDp) heightDp = h
+                                    }
+                                },
+                        ) {
+                            MountedPanelView(
+                                show = selectedPanel.show,
+                                scope = PanelScope.PROJECT,
+                                threadId = null,
+                                title = selectedPanel.title,
+                                widthDp = widthDp,
+                                heightDp = heightDp,
+                                machine = machine,
+                                host = host,
+                                connection = connection,
+                                bottomContentPadding = if (barVisible) PanelBottomRoom else 0.dp,
+                            )
+                        }
+                    }
+
+                    // Lines peeking out under the floating controls fade out at the screen's edge.
+                    BottomFade(Modifier.align(Alignment.BottomCenter))
+                    // Floating controls over the content.
+                    Column(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(bottom = if (barVisible) BarGap else 16.dp),
+                        horizontalAlignment = Alignment.End,
+                    ) {
+                        SnackbarHost(snackbar, Modifier.fillMaxWidth())
+                        if (selectedPanel == null && projectInfo != null) {
+                            NewThreadButton(
+                                onClick = {
+                                    HalHaptics.click(view)
+                                    onNewThread()
+                                },
+                                modifier = Modifier.padding(end = 16.dp, bottom = if (barVisible) 12.dp else 0.dp),
+                            )
+                        }
+                        if (barVisible) {
+                            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                FloatingTabBar(
+                                    tabs = split.bar,
+                                    hasMore = split.overflow.isNotEmpty(),
+                                    selected = selectedTab,
+                                    moreSelected = selectedTab in split.overflow,
+                                    panels = panelsByKey,
+                                    machine = machine,
+                                    threadsAttention = threadsAttention,
+                                    onSelect = selectTab,
+                                    onMore = {
+                                        HalHaptics.click(view)
+                                        showMore = true
+                                    },
+                                    onCustomize = {
+                                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                        showCustomize = true
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showMore) {
+        MoreTabsSheet(
+            projectName = projectName,
+            tabs = split.overflow,
+            panels = panelsByKey,
+            machine = machine,
+            selected = selectedTab,
+            onSelect = { tab ->
+                selectTab(tab)
+                showMore = false
+            },
+            onCustomize = openCustomize,
+            onDismiss = { showMore = false },
+        )
+    }
+    if (showCustomize) {
+        CustomizeTabsSheet(
+            order = order,
+            defaultOrder = defaultOrder,
+            panels = panelsByKey,
+            machine = machine,
+            onChange = { tabPrefs.setOrder(machine.hostId, project, it, defaultOrder) },
+            onDismiss = { showCustomize = false },
+        )
+    }
+    if (showSort) {
+        SortSheet(
+            sort = sort,
+            onSelect = {
+                tabPrefs.setSort(it)
+                showSort = false
+            },
+            onDismiss = { showSort = false },
+        )
+    }
+    host.expanded?.let { current ->
+        VectorViewer(
+            scene = current.scene,
+            title = current.title,
+            copySource = current.copySource,
+            onHotspotAction = current.onHotspotAction,
+            onDismiss = host::closeVector,
+        )
+    }
+}
+
+private enum class Attention { NONE, NEEDS_INPUT, UNSEEN }
+
+/**
+ * A fade from clear to the canvas over the bottom edge (the navigation bar
+ * and a little above it), behind floating controls, so content scrolling
+ * under them doesn't end in a hard line at the screen's edge.
+ */
+@Composable
+internal fun BottomFade(modifier: Modifier = Modifier) {
+    val colors = HalTheme.colors
+    val nav = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    Box(
+        modifier
+            .fillMaxWidth()
+            .height(nav + 40.dp)
+            .background(Brush.verticalGradient(listOf(Color.Transparent, colors.appBg.copy(alpha = 0.78f)))),
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HubTopBar(
+    projectInfo: ProjectInfo?,
+    projectName: String,
+    subtitle: String?,
+    canCustomize: Boolean,
+    onOpenDrawer: () -> Unit,
+    onCustomize: () -> Unit,
+) {
+    val colors = HalTheme.colors
+    Column {
+        TopAppBar(
+            colors = halTopAppBarColors(),
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    projectInfo?.let { ProjectAvatar(it, size = 26.dp) }
+                    Column(Modifier.weight(1f, fill = false)) {
+                        Text(
+                            projectName,
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (!subtitle.isNullOrBlank()) {
+                            Text(
+                                subtitle,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.textFaint,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            },
+            navigationIcon = {
+                IconButton(onClick = onOpenDrawer, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Filled.Menu, stringResource(R.string.action_open_navigation))
+                }
+            },
+            actions = {
+                if (canCustomize) {
+                    IconButton(onClick = onCustomize) {
+                        Icon(
+                            Icons.Outlined.Tune,
+                            contentDescription = stringResource(R.string.hub_customize_tabs),
+                            tint = colors.textMuted,
+                        )
+                    }
+                }
+            },
+        )
+        HorizontalDivider(color = colors.border)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Threads tab
+
+@Composable
+private fun ThreadsTab(
+    project: ProjectInfo,
+    threads: Map<String, ThreadInfo>,
+    sort: ThreadSort,
+    listState: LazyListState,
+    bottomRoom: Dp,
+    onOpenSort: () -> Unit,
+    onOpenThread: (String) -> Unit,
+) {
+    val colors = HalTheme.colors
+    val search = rememberTextFieldState()
+    val query = search.text.toString()
+    var activeOnly by rememberSaveable { mutableStateOf(false) }
+    val all = remember(project, threads) { threadRows(project, threads) }
+    val activeCount = remember(all) { all.count { isActiveThread(it.thread) } }
+    // Nothing left to filter to: show everything again.
+    LaunchedEffect(all, activeCount) { if (all.isNotEmpty() && activeCount == 0) activeOnly = false }
+    val rows = remember(project, threads, query, sort, activeOnly) {
+        hubThreadRows(project, threads, query, sort, activeOnly)
+    }
+    // Under the navigation bar, or the keyboard while searching, whichever is taller.
+    val navBottom = WindowInsets.navigationBars.union(WindowInsets.ime).asPaddingValues().calculateBottomPadding()
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        state = listState,
+        contentPadding = PaddingValues(bottom = navBottom + bottomRoom),
+    ) {
+        item(key = "search", contentType = "search") {
+            SearchField(
+                state = search,
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp),
+            )
+        }
+        item(key = "chips", contentType = "chips") {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val sortLabel = sortLabel(sort)
+                val sortCd = stringResource(R.string.hub_sort_cd, sortLabel)
+                HubChip(
+                    label = sortLabel,
+                    selected = true,
+                    leading = { tint ->
+                        Icon(Icons.AutoMirrored.Filled.Sort, null, tint = tint, modifier = Modifier.size(16.dp))
+                    },
+                    trailing = { tint ->
+                        Icon(Icons.Filled.ArrowDropDown, null, tint = tint, modifier = Modifier.size(18.dp))
+                    },
+                    modifier = Modifier.semantics { contentDescription = sortCd },
+                    onClick = onOpenSort,
+                )
+                if (activeCount > 0) {
+                    HubChip(
+                        label = stringResource(R.string.hub_active_filter, activeCount),
+                        selected = activeOnly,
+                        onClick = { activeOnly = !activeOnly },
+                    )
+                }
+            }
+            HorizontalDivider(color = colors.border)
+        }
+        items(rows, key = { it.thread.id }, contentType = { "thread" }) { row ->
+            HubThreadRow(row) { onOpenThread(row.thread.id) }
+            HorizontalDivider(color = colors.border)
+        }
+        if (rows.isEmpty()) {
+            item(key = "empty", contentType = "empty") {
+                Text(
+                    stringResource(if (all.isEmpty()) R.string.threads_empty else R.string.hub_no_matches),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.textFaint,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 24.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun sortLabel(sort: ThreadSort): String = stringResource(
+    when (sort) {
+        ThreadSort.RECENT -> R.string.hub_sort_recent
+        ThreadSort.NEEDS_INPUT -> R.string.hub_sort_needs_input
+        ThreadSort.RUNNING_FIRST -> R.string.hub_sort_running
+        ThreadSort.NAME -> R.string.hub_sort_name
+    },
+)
+
+@Composable
+private fun SearchField(state: TextFieldState, modifier: Modifier = Modifier) {
+    val query = state.text
+    val colors = HalTheme.colors
+    val shape = RoundedCornerShape(14.dp)
+    Row(
+        modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(shape)
+            .background(colors.surfaceOpaque)
+            .border(1.dp, colors.border, shape)
+            .padding(start = 14.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(Icons.Outlined.Search, null, tint = colors.textFaint, modifier = Modifier.size(20.dp))
+        val placeholder = stringResource(R.string.hub_search_threads)
+        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+            if (query.isEmpty()) {
+                Text(
+                    placeholder,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = colors.textFaint,
+                    maxLines = 1,
+                )
+            }
+            BasicTextField(
+                state = state,
+                lineLimits = TextFieldLineLimits.SingleLine,
+                textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.text),
+                cursorBrush = SolidColor(colors.accent),
+                modifier = Modifier.fillMaxWidth().semantics { contentDescription = placeholder },
+            )
+        }
+        if (query.isNotEmpty()) {
+            IconButton(onClick = { state.clearText() }, modifier = Modifier.size(40.dp)) {
+                Icon(
+                    Icons.Outlined.Close,
+                    contentDescription = stringResource(R.string.hub_clear_search),
+                    tint = colors.textMuted,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        } else {
+            Spacer(Modifier.width(10.dp))
+        }
+    }
+}
+
+@Composable
+private fun HubChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    leading: (@Composable (Color) -> Unit)? = null,
+    trailing: (@Composable (Color) -> Unit)? = null,
+) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    val shape = RoundedCornerShape(10.dp)
+    val tint = if (selected) (if (colors.isLight) colors.text else colors.accent) else colors.textMuted
+    Row(
+        modifier
+            .heightIn(min = 36.dp)
+            .clip(shape)
+            .background(if (selected) colors.accentSoft else Color.Transparent)
+            .border(1.dp, if (selected) colors.accent.copy(alpha = 0.45f) else colors.border, shape)
+            .clickable(role = Role.Button) {
+                HalHaptics.click(view)
+                onClick()
+            }
+            .semantics { this.selected = selected }
+            .padding(start = if (leading != null) 10.dp else 14.dp, end = if (trailing != null) 6.dp else 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        leading?.invoke(tint)
+        Text(
+            label,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = tint,
+            maxLines = 1,
+        )
+        trailing?.invoke(tint)
+    }
+}
+
+/** A thread in the Project Hub: status, title, how long ago, then a status pill, branch and model. */
+@Composable
+private fun HubThreadRow(row: ThreadRow, onClick: () -> Unit) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    val thread = row.thread
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(if (thread.needsInput) colors.warningSoft else Color.Transparent)
+            .clickable {
+                HalHaptics.click(view)
+                onClick()
+            }
+            .heightIn(min = 64.dp)
+            .padding(start = (16 + row.depth * 18).dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        ThreadStatusIcon(thread, size = 20.dp, modifier = Modifier.padding(top = 1.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    thread.title ?: stringResource(R.string.untitled_thread),
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = if (thread.unseen || thread.needsInput) FontWeight.SemiBold else FontWeight.Medium,
+                    color = colors.text,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    shortRelativeTime(thread.updatedAt),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.textFaint,
+                    maxLines = 1,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            HubThreadMeta(thread)
+        }
+    }
+}
+
+@Composable
+private fun HubThreadMeta(thread: ThreadInfo) {
+    val colors = HalTheme.colors
+    val status = when {
+        thread.needsInput -> stringResource(R.string.hub_waiting) to colors.warning
+        thread.running -> stringResource(R.string.hub_running) to colors.accent
+        else -> null
+    }
+    val branch = thread.branch?.takeIf { it.isNotBlank() }
+    val model = thread.modelName?.takeIf { it.isNotBlank() }
+    if (status == null && branch == null && model == null) return
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        status?.let { (label, color) ->
+            Text(
+                label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = color,
+                maxLines = 1,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(color.copy(alpha = 0.16f))
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
+            )
+        }
+        branch?.let {
+            Icon(
+                painterResource(R.drawable.ic_git_branch),
+                contentDescription = null,
+                modifier = Modifier.size(12.dp),
+                tint = colors.textFaint,
+            )
+            Text(
+                it,
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = CodeFont, fontSize = 12.sp),
+                color = colors.textFaint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+        }
+        model?.let {
+            if (branch != null) Text("·", style = MaterialTheme.typography.bodySmall, color = colors.textFaint)
+            Text(
+                it,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textFaint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** The floating stadium `+ New thread` button. */
+@Composable
+private fun NewThreadButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val colors = HalTheme.colors
+    val shape = RoundedCornerShape(999.dp)
+    Row(
+        modifier
+            .shadow(elevation = 10.dp, shape = shape)
+            .clip(shape)
+            .background(colors.accent)
+            .clickable(role = Role.Button, onClick = onClick)
+            .height(56.dp)
+            .padding(start = 18.dp, end = 22.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(Icons.Filled.Add, contentDescription = null, tint = colors.appBg, modifier = Modifier.size(22.dp))
+        Text(
+            stringResource(R.string.hub_new_thread),
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = colors.appBg,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The floating tab bar
+
+/**
+ * The floating capsule: up to [TAB_BAR_SLOTS] tabs, `More` taking the last
+ * when they don't all fit, the open one on a full-height pill. A long press
+ * on any tab opens Customize tabs.
+ */
+@Composable
+private fun FloatingTabBar(
+    tabs: List<String>,
+    hasMore: Boolean,
+    selected: String,
+    moreSelected: Boolean,
+    panels: Map<String, PanelInfo>,
+    machine: Machine,
+    threadsAttention: Attention,
+    onSelect: (String) -> Unit,
+    onMore: () -> Unit,
+    onCustomize: () -> Unit,
+) {
+    val colors = HalTheme.colors
+    val shape = RoundedCornerShape(999.dp)
+    val tabsLabel = stringResource(R.string.hub_tabs)
+    Row(
+        Modifier
+            .padding(horizontal = 16.dp)
+            .widthIn(max = 460.dp)
+            .fillMaxWidth()
+            .shadow(elevation = 10.dp, shape = shape)
+            .clip(shape)
+            .background(colors.menuBg)
+            .border(1.dp, if (colors.isLight) colors.border else colors.borderStrong, shape)
+            .height(BarHeight)
+            .padding(4.dp)
+            .semantics { contentDescription = tabsLabel },
+    ) {
+        for (tab in tabs) {
+            val panel = panels[tab]
+            val title = panel?.title ?: stringResource(R.string.hub_tab_threads)
+            val attention = if (tab == THREADS_TAB) threadsAttention else Attention.NONE
+            TabSlot(
+                label = title,
+                selected = tab == selected,
+                attention = attention,
+                onClick = { onSelect(tab) },
+                onLongClick = onCustomize,
+                icon = { tint -> TabIcon(tab, panel, machine, tint, 22.dp) },
+            )
+        }
+        if (hasMore) {
+            TabSlot(
+                label = stringResource(R.string.hub_tab_more),
+                selected = moreSelected,
+                attention = Attention.NONE,
+                onClick = onMore,
+                onLongClick = onCustomize,
+                icon = { tint ->
+                    Icon(Icons.Outlined.MoreHoriz, null, tint = tint, modifier = Modifier.size(22.dp))
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun TabIcon(tab: String, panel: PanelInfo?, machine: Machine, tint: Color, size: Dp) {
+    if (tab == THREADS_TAB || panel == null) {
+        Icon(Icons.Outlined.ChatBubbleOutline, null, tint = tint, modifier = Modifier.size(size))
+    } else {
+        PanelIcon(machine, panel.icon, tint = tint, size = size)
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun androidx.compose.foundation.layout.RowScope.TabSlot(
+    label: String,
+    selected: Boolean,
+    attention: Attention,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    icon: @Composable (Color) -> Unit,
+) {
+    val colors = HalTheme.colors
+    val light = colors.isLight
+    val tint = when {
+        !selected -> colors.textMuted
+        light -> colors.text
+        else -> colors.accent
+    }
+    val news = when (attention) {
+        Attention.NEEDS_INPUT -> stringResource(R.string.hub_threads_needs_input)
+        Attention.UNSEEN -> stringResource(R.string.hub_threads_unseen)
+        Attention.NONE -> null
+    }
+    Column(
+        Modifier
+            .weight(1f)
+            .fillMaxHeight()
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (selected) colors.accentSoft else Color.Transparent)
+            .combinedClickable(
+                role = Role.Tab,
+                onClick = onClick,
+                onLongClick = onLongClick,
+                onLongClickLabel = stringResource(R.string.hub_customize_tabs),
+            )
+            .semantics {
+                this.selected = selected
+                if (news != null) contentDescription = news
+            },
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box {
+            icon(tint)
+            if (attention != Attention.NONE) {
+                // A cutout ring in the slot's colour separates it from the icon.
+                val behind = if (selected) colors.accentSoft.compositeOver(colors.menuBg) else colors.menuBg
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = 5.5.dp, y = (-3.5).dp)
+                        .size(11.dp)
+                        .clip(CircleShape)
+                        .background(behind)
+                        .padding(1.5.dp)
+                        .clip(CircleShape)
+                        .background(if (attention == Attention.NEEDS_INPUT) colors.warning else colors.success),
+                )
+            }
+        }
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = tint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 6.dp),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sheets
+
+@Composable
+private fun MoreTabsSheet(
+    projectName: String,
+    tabs: List<String>,
+    panels: Map<String, PanelInfo>,
+    machine: Machine,
+    selected: String,
+    onSelect: (String) -> Unit,
+    onCustomize: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = HalTheme.colors
+    HalSheet(
+        onDismiss,
+        pinned = {
+            Text(
+                stringResource(R.string.hub_more_title, projectName).uppercase(),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.textFaint,
+                modifier = Modifier.padding(start = 4.dp, bottom = 4.dp),
+            )
+        },
+        footer = {
+            HorizontalDivider(color = colors.border)
+            SheetRow(
+                title = stringResource(R.string.hub_customize_tabs),
+                selected = false,
+                icon = { tint -> Icon(Icons.Outlined.Tune, null, tint = tint, modifier = Modifier.size(18.dp)) },
+                onClick = onCustomize,
+            )
+        },
+    ) {
+        for (tab in tabs) {
+            val panel = panels[tab]
+            SheetRow(
+                title = panel?.title ?: stringResource(R.string.hub_tab_threads),
+                selected = tab == selected,
+                icon = { tint -> TabIcon(tab, panel, machine, tint, 18.dp) },
+                onClick = { onSelect(tab) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun SheetRow(
+    title: String,
+    selected: Boolean,
+    icon: @Composable (Color) -> Unit,
+    onClick: () -> Unit,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    val tint = if (selected) colors.accent else colors.textMuted
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (selected) colors.selection else Color.Transparent)
+            .clickable(role = Role.Button) {
+                HalHaptics.click(view)
+                onClick()
+            }
+            .heightIn(min = 52.dp)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .semantics { this.selected = selected },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(if (selected) colors.accentSoft else colors.surfaceHover),
+            contentAlignment = Alignment.Center,
+        ) { icon(tint) }
+        Text(
+            title,
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = colors.text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        trailing?.invoke()
+    }
+}
+
+/** Reorder the Project Hub's tabs with Move up / Move down, or reset them to the catalog's order. */
+@Composable
+private fun CustomizeTabsSheet(
+    order: List<String>,
+    defaultOrder: List<String>,
+    panels: Map<String, PanelInfo>,
+    machine: Machine,
+    onChange: (List<String>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    val overflows = order.size > TAB_BAR_SLOTS
+    val inBar = if (overflows) TAB_BAR_SLOTS - 1 else order.size
+    HalSheet(
+        onDismiss,
+        pinned = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                SheetHeading(stringResource(R.string.hub_customize_tabs), Modifier.weight(1f))
+                TextButton(
+                    onClick = {
+                        HalHaptics.click(view)
+                        onChange(defaultOrder)
+                    },
+                    enabled = order != defaultOrder,
+                ) {
+                    Text(
+                        stringResource(R.string.hub_reset_tabs),
+                        color = if (order != defaultOrder) colors.accent else colors.textFaint,
+                    )
+                }
+            }
+            Text(
+                stringResource(if (overflows) R.string.hub_customize_body_more else R.string.hub_customize_body),
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.textMuted,
+            )
+        },
+    ) {
+        order.forEachIndexed { index, tab ->
+            if (overflows && (index == 0 || index == inBar)) {
+                Text(
+                    stringResource(if (index == 0) R.string.hub_in_bar else R.string.hub_in_more).uppercase(),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textFaint,
+                    modifier = Modifier.padding(start = 4.dp, top = if (index == 0) 4.dp else 10.dp),
+                )
+            }
+            val panel = panels[tab]
+            val title = panel?.title ?: stringResource(R.string.hub_tab_threads)
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.surfaceHover.copy(alpha = 0.5f))
+                    .heightIn(min = 52.dp)
+                    .padding(start = 10.dp, end = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(
+                    Modifier.size(34.dp).clip(RoundedCornerShape(9.dp)).background(colors.surfaceHover),
+                    contentAlignment = Alignment.Center,
+                ) { TabIcon(tab, panel, machine, colors.textMuted, 18.dp) }
+                Text(
+                    title,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = colors.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                MoveButton(
+                    up = true,
+                    title = title,
+                    enabled = index > 0,
+                    onClick = { onChange(moveTab(order, index, -1)) },
+                )
+                MoveButton(
+                    up = false,
+                    title = title,
+                    enabled = index < order.lastIndex,
+                    onClick = { onChange(moveTab(order, index, 1)) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MoveButton(up: Boolean, title: String, enabled: Boolean, onClick: () -> Unit) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    IconButton(
+        onClick = {
+            HalHaptics.click(view)
+            onClick()
+        },
+        enabled = enabled,
+        modifier = Modifier.size(44.dp),
+    ) {
+        Icon(
+            if (up) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown,
+            contentDescription = stringResource(if (up) R.string.hub_move_up else R.string.hub_move_down, title),
+            tint = if (enabled) colors.textMuted else colors.textFaint.copy(alpha = 0.4f),
+        )
+    }
+}
+
+@Composable
+private fun SortSheet(sort: ThreadSort, onSelect: (ThreadSort) -> Unit, onDismiss: () -> Unit) {
+    val colors = HalTheme.colors
+    HalSheet(onDismiss, pinned = { SheetHeading(stringResource(R.string.hub_sort_title)) }) {
+        for (option in ThreadSort.entries) {
+            val selected = option == sort
+            SheetRow(
+                title = sortLabel(option),
+                selected = selected,
+                icon = { tint ->
+                    Icon(Icons.AutoMirrored.Filled.Sort, null, tint = tint, modifier = Modifier.size(18.dp))
+                },
+                onClick = { onSelect(option) },
+                trailing = if (selected) {
+                    { Icon(Icons.Outlined.Check, null, tint = colors.accent, modifier = Modifier.size(20.dp)) }
+                } else {
+                    null
+                },
+            )
+        }
+    }
+}

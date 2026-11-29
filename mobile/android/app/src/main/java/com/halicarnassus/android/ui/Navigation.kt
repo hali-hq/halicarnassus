@@ -55,12 +55,18 @@ import androidx.navigation3.ui.NavDisplay
 import com.halicarnassus.android.HalApp
 import com.halicarnassus.android.R
 import com.halicarnassus.android.data.Hub
+import com.halicarnassus.android.data.Machine
 import com.halicarnassus.android.data.Startup
+import com.halicarnassus.core.PanelScope
 import kotlinx.serialization.Serializable
 
-/** The drawer with the conversation over it. */
+/** The drawer with the Project Hub (or a full-screen app panel) over it. */
 @Serializable
 data object HomeKey : NavKey
+
+/** A conversation, pushed over its project's hub. */
+@Serializable
+data class ThreadKey(val hostId: String, val threadId: String) : NavKey
 
 @Serializable
 data class NewThreadKey(val hostId: String, val project: String) : NavKey
@@ -106,9 +112,9 @@ class ScopedStore : ViewModel(), ViewModelStoreOwner {
 }
 
 /**
- * Pairing until a Mac is paired, then the drawer (Macs, projects, threads)
- * with the conversation over it, plus New thread, Settings and pairing
- * another Mac above them.
+ * Pairing until a Mac is paired, then the drawer (Macs, threads needing
+ * input, app panels, projects) with a project's hub over it, and a thread,
+ * New thread, Settings and pairing another Mac pushed above them.
  */
 @Composable
 fun HalAppUi(
@@ -180,69 +186,105 @@ private fun PairedNav(
 ) {
     val machines by hub.machines.collectAsStateWithLifecycle()
     val active by hub.active.collectAsStateWithLifecycle()
-    val drawerPrefs = (LocalContext.current.applicationContext as HalApp).drawerPrefs
+    val tabPrefs = (LocalContext.current.applicationContext as HalApp).projectTabPrefs
     val backStack = rememberNavBackStack(HomeKey)
     val back: () -> Unit = { if (backStack.size > 1) backStack.removeAt(backStack.lastIndex) }
-    // The conversation or full-screen app-wide panel on screen: nothing yet, so
-    // the drawer starts open.
-    var openHost by rememberSaveable { mutableStateOf<String?>(null) }
-    var openThread by rememberSaveable { mutableStateOf<String?>(null) }
+    // The Project Hub or full-screen app-wide panel under everything: the
+    // project last opened on this Mac, else nothing yet, so the drawer starts open.
+    val lastProject = remember { active?.let { host -> tabPrefs.lastProject(host)?.let { OpenProject(host, it) } } }
+    var openHost by rememberSaveable { mutableStateOf(lastProject?.hostId) }
+    var openProject by rememberSaveable { mutableStateOf(lastProject?.path) }
     var openPanelShow by rememberSaveable { mutableStateOf<String?>(null) }
     var openPanelTitle by rememberSaveable { mutableStateOf<String?>(null) }
-    val current = openHost?.let { host -> openThread?.let { OpenThread(host, it) } }
+    val currentProject = openHost?.let { host -> openProject?.let { OpenProject(host, it) } }
     val currentPanel = openHost?.let { host ->
         openPanelShow?.let { show -> OpenAppPanel(host, show, openPanelTitle.orEmpty()) }
     }
-    val pane = rememberPaneState(initiallyOpen = true)
-    val show: (OpenThread) -> Unit = {
+    val pane = rememberPaneState(initiallyOpen = lastProject == null)
+    val setProject: (OpenProject) -> Unit = {
         openHost = it.hostId
-        openThread = it.thread
+        openProject = it.path
         openPanelShow = null
         openPanelTitle = null
+        tabPrefs.setLastProject(it.hostId, it.path)
+    }
+    val showProject: (OpenProject) -> Unit = {
+        setProject(it)
         pane.animateDrawer(false)
-        if (!pane.sideBySide) pane.animatePanels(false)
     }
     val showPanel: (OpenAppPanel) -> Unit = {
         openHost = it.hostId
-        openThread = null
+        openProject = null
         openPanelShow = it.show
         openPanelTitle = it.title
         pane.animateDrawer(false)
-        pane.animatePanels(false)
     }
-    // A Mac unpaired: its conversation, panels and screens go with it.
+    // The hub under a thread follows the thread's project once it's known
+    // (a notification can open a thread before its Mac has listed it).
+    val syncProject: (OpenProject) -> Unit = {
+        hub.select(it.hostId)
+        if (openHost != it.hostId || openProject != it.path) setProject(it)
+    }
+    // A thread over its project's hub, so Back lands there; anything already
+    // over the hub goes first, so the stack stays Home, then the thread.
+    // [project] is a listed project's path, or `null` to leave the hub be
+    // until [ThreadEntry] knows it.
+    val showThread: (OpenThread, String?) -> Unit = { open, project ->
+        hub.select(open.hostId)
+        if (project != null) setProject(OpenProject(open.hostId, project))
+        pane.animateDrawer(false)
+        while (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
+        backStack.add(ThreadKey(open.hostId, open.thread))
+    }
+    /** Push [key] unless it's already on top (a double tap). */
+    val push: (NavKey) -> Unit = { key -> if (backStack.lastOrNull() != key) backStack.add(key) }
+    // A Mac unpaired: its hub, panels, threads and screens go with it.
     LaunchedEffect(machines) {
         val ids = machines.map { it.hostId }.toSet()
         if (openHost != null && openHost !in ids) {
             openHost = null
-            openThread = null
+            openProject = null
             openPanelShow = null
             openPanelTitle = null
-            pane.animatePanels(false)
             pane.animateDrawer(true)
         }
-        backStack.removeAll { it is NewThreadKey && it.hostId !in ids }
-        drawerPrefs.retainHosts(ids)
+        backStack.removeAll {
+            (it is NewThreadKey && it.hostId !in ids) || (it is ThreadKey && it.hostId !in ids)
+        }
+        tabPrefs.retainHosts(ids)
+    }
+    // The open project went from its Mac (or a remembered one no longer exists).
+    val hubMachine = openHost?.let { host -> machines.firstOrNull { it.hostId == host } }
+    val hubProjects = hubMachine?.projects?.collectAsStateWithLifecycle()?.value.orEmpty()
+    LaunchedEffect(hubProjects, openProject) {
+        val path = openProject ?: return@LaunchedEffect
+        if (hubProjects.isNotEmpty() && hubProjects.none { it.path == path }) {
+            openHost?.let { tabPrefs.setLastProject(it, null) }
+            openProject = null
+            pane.animateDrawer(true)
+        }
     }
     // Tapping a notification opens its Mac and thread directly.
     val pendingOpen by hub.pendingOpenThread.collectAsStateWithLifecycle()
     LaunchedEffect(pendingOpen, machines) {
         val (hostId, threadId) = pendingOpen ?: return@LaunchedEffect
-        if (machines.any { it.hostId == hostId }) {
-            while (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
-            hub.select(hostId)
-            show(OpenThread(hostId, threadId))
+        val machine = machines.firstOrNull { it.hostId == hostId }
+        if (machine != null) {
+            val project = resolveProjectForThread(machine.threads.value[threadId], machine.projects.value)
+            showThread(OpenThread(hostId, threadId), project)
             hub.notifications.cancelThread(hostId, threadId)
             hub.consumeOpenThread()
         } else if (machines.isNotEmpty()) {
             hub.consumeOpenThread()
         }
     }
-    // Tell the Hub which thread is actually on screen so alerts for it are suppressed.
-    val threadCovered = pane.open || (!pane.sideBySide && pane.panelsOpen)
-    val visibleOnScreen = if (backStack.lastOrNull() == HomeKey && !threadCovered) current else null
+    // Tell the Hub which thread is actually on screen so alerts for it are
+    // suppressed: the top one, unless its compact Panels pane covers it.
+    var threadCovered by remember { mutableStateOf(false) }
+    val topThread = backStack.lastOrNull() as? ThreadKey
+    val visibleOnScreen = topThread?.takeIf { !threadCovered }
     LaunchedEffect(visibleOnScreen) {
-        hub.setOnScreenThread(visibleOnScreen?.hostId, visibleOnScreen?.thread)
+        hub.setOnScreenThread(visibleOnScreen?.hostId, visibleOnScreen?.threadId)
     }
     DisposableEffect(Unit) {
         onDispose { hub.setOnScreenThread(null, null) }
@@ -291,111 +333,64 @@ private fun PairedNav(
         entryProvider = entryProvider {
             entry<HomeKey> {
                 // Its Mac still paired (an unpair clears it just after).
-                val shown = current?.takeIf { machines.any { m -> m.hostId == it.hostId } }
-                val shownPanel = currentPanel?.takeIf { machines.any { m -> m.hostId == it.hostId } }
-                val thread = shown?.let { open -> hub.machine(open.hostId)?.let { it to open.thread } }
-                val appPanel = shownPanel?.let { open -> hub.machine(open.hostId)?.let { it to open } }
-                // Resolve the open thread's project so the Panels pane and top-bar dot match it.
-                val threadMachine = thread?.first
-                val threadId = thread?.second
-                val threadMap = threadMachine?.threads?.collectAsStateWithLifecycle()?.value.orEmpty()
-                val projectList = threadMachine?.projects?.collectAsStateWithLifecycle()?.value.orEmpty()
-                val catalogLoaded = threadMachine?.catalogLoaded?.collectAsStateWithLifecycle()?.value ?: false
-                val activeThreadInfo = threadId?.let { threadMap[it] }
-                val projectPath = activeThreadInfo?.project?.takeIf { it.isNotBlank() }
-                    ?: activeThreadInfo?.cwd.orEmpty()
-                val projectInfo = remember(projectList, projectPath) {
-                    projectList.firstOrNull { it.path == projectPath }
-                }
-                val projectName = projectInfo?.name
-                    ?: projectPath.trimEnd('/').substringAfterLast('/').ifBlank { projectPath }
-                val projectPanels = remember(threadMachine, projectPath) {
-                    threadMachine?.panelsFor(projectPath)
-                }?.collectAsStateWithLifecycle()?.value.orEmpty()
-                // The foreground screen's ViewModels (open thread or full-screen app panel).
+                val projectOpen = currentProject?.let { open -> hub.machine(open.hostId)?.let { it to open.path } }
+                val appPanel = currentPanel?.let { open -> hub.machine(open.hostId)?.let { it to open } }
+                // The foreground screen's ViewModels (a project's hub, with its
+                // mounted panels, or a full-screen app panel). The Machine too: a
+                // Mac paired again gets a new one, and its screen new ViewModels.
                 val paneStore: ScopedStore = viewModel(key = "pane")
-                // The Panels pane's ViewModels, kept across rotation and same-project thread switches.
-                val panelsStore: ScopedStore = viewModel(key = "panels")
-                val panelsKey = threadMachine?.let { m ->
-                    if (projectPath.isNotEmpty()) "${m.hostId}:${m.instanceId}:$projectPath" else null
+                val key = when {
+                    projectOpen != null -> {
+                        val (machine, path) = projectOpen
+                        "hub:${machine.hostId}:${machine.instanceId}:$path"
+                    }
+                    appPanel != null -> {
+                        val (machine, open) = appPanel
+                        "app-panel:${machine.hostId}:${machine.instanceId}:${open.show}"
+                    }
+                    else -> null
                 }
-                panelsStore.use(panelsKey)
+                paneStore.use(key)
 
                 SlidingPane(
                     state = pane,
-                    backOpensDrawer = shown != null || shownPanel != null,
-                    canOpenPanels = thread != null,
+                    backOpensDrawer = projectOpen != null || appPanel != null,
+                    canOpenPanels = false,
                     drawer = {
                         MachinesDrawer(
                             machines = machines,
                             active = active,
-                            current = current,
+                            currentProject = currentProject,
                             currentPanel = currentPanel,
-                            drawerPrefs = drawerPrefs,
                             onSelectMac = hub::select,
-                            onOpenThread = show,
+                            onOpenProject = showProject,
+                            onOpenThread = showThread,
                             onOpenPanel = showPanel,
-                            onNewThread = { host, project -> backStack.add(NewThreadKey(host, project)) },
                             onAddMac = { backStack.add(AddMacKey) },
                             onOpenSettings = { backStack.add(SettingsKey) },
                             showNotices = pane.open,
                         )
                     },
-                    panels = {
-                        if (threadMachine != null && panelsKey != null) {
-                            key(panelsKey) {
-                                CompositionLocalProvider(
-                                    LocalViewModelStoreOwner provides panelsStore,
-                                    LocalHostId provides threadMachine.hostId,
-                                ) {
-                                    val panelsVm = viewModel(key = panelsKey) {
-                                        PanelsViewModel(threadMachine, projectPath)
-                                    }
-                                    PanelsPane(
-                                        machine = threadMachine,
-                                        projectName = projectName,
-                                        projectInfo = projectInfo,
-                                        threadId = threadId,
-                                        panels = projectPanels,
-                                        catalogLoaded = catalogLoaded,
-                                        host = panelsVm.host,
-                                        onClose = { pane.animatePanels(false) },
-                                    )
-                                }
-                            }
-                        }
-                    },
                 ) {
-                    // The Machine too: a Mac paired again gets a new one, and its
-                    // foreground screen new ViewModels.
-                    val key = when {
-                        thread != null -> {
-                            val (machine, id) = thread
-                            "thread:${machine.hostId}:${machine.instanceId}:$id"
-                        }
-                        appPanel != null -> {
-                            val (machine, open) = appPanel
-                            "app-panel:${machine.hostId}:${machine.instanceId}:${open.show}"
-                        }
-                        else -> null
-                    }
-                    paneStore.use(key)
                     when {
-                        thread != null -> {
-                            val (machine, id) = thread
+                        projectOpen != null -> {
+                            val (machine, path) = projectOpen
                             key(key) {
                                 CompositionLocalProvider(
                                     LocalViewModelStoreOwner provides paneStore,
                                     LocalHostId provides machine.hostId,
                                 ) {
-                                    ThreadScreen(
-                                        machine,
-                                        id,
+                                    val hubVm = viewModel(key = key) { PanelsViewModel(machine, path) }
+                                    ProjectHubScreen(
+                                        machine = machine,
+                                        project = path,
+                                        showMacName = machines.size > 1,
+                                        tabPrefs = tabPrefs,
+                                        host = hubVm.host,
                                         onOpenDrawer = { pane.animateDrawer(true) },
+                                        onOpenThread = { thread -> push(ThreadKey(machine.hostId, thread)) },
+                                        onNewThread = { push(NewThreadKey(machine.hostId, path)) },
                                         showNotices = !pane.open,
-                                        panelsAvailable = projectPanels.isNotEmpty(),
-                                        panelsOpen = pane.panelsOpen,
-                                        onTogglePanels = { pane.togglePanels() },
                                     )
                                 }
                             }
@@ -418,8 +413,20 @@ private fun PairedNav(
                                 }
                             }
                         }
-                        else -> NoThreadPane(onOpenDrawer = { pane.animateDrawer(true) })
+                        else -> NoProjectPane(onOpenDrawer = { pane.animateDrawer(true) })
                     }
+                }
+            }
+            entry<ThreadKey> { key ->
+                val machine = hub.machine(key.hostId)
+                if (machine != null) {
+                    ThreadEntry(
+                        machine = machine,
+                        threadId = key.threadId,
+                        onBack = back,
+                        onCovered = { threadCovered = it },
+                        onProject = syncProject,
+                    )
                 }
             }
             entry<SettingsKey> {
@@ -462,9 +469,9 @@ private fun PairedNav(
                             key.project,
                             onClose = back,
                             onStarted = { thread ->
-                                // The new thread shows in the pane; back goes to the drawer.
-                                back()
-                                show(OpenThread(key.hostId, thread))
+                                // The new thread opens over its project's hub.
+                                if (backStack.lastOrNull() == key) back()
+                                push(ThreadKey(key.hostId, thread))
                             },
                         )
                     }
@@ -472,6 +479,75 @@ private fun PairedNav(
             }
         },
     )
+}
+
+/**
+ * A conversation pushed over its project's hub, with the thread's own panels
+ * (Agents, Background…) in a right-hand pane when it has any: beside it on
+ * wide screens, over it on phones. No drawer: Back returns to the hub.
+ */
+@Composable
+private fun ThreadEntry(
+    machine: Machine,
+    threadId: String,
+    onBack: () -> Unit,
+    /** Whether the compact Panels pane covers the conversation (for notification suppression). */
+    onCovered: (Boolean) -> Unit,
+    /** The listed project the thread belongs to, once known: the hub under it shows that. */
+    onProject: (OpenProject) -> Unit,
+) {
+    val threads by machine.threads.collectAsStateWithLifecycle()
+    val projects by machine.projects.collectAsStateWithLifecycle()
+    val catalogLoaded by machine.catalogLoaded.collectAsStateWithLifecycle()
+    val info = threads[threadId]
+    val resolved = remember(info, projects) { resolveProjectForThread(info, projects) }
+    LaunchedEffect(resolved) { resolved?.let { onProject(OpenProject(machine.hostId, it)) } }
+    val projectPath = resolved ?: info?.project?.takeIf { it.isNotBlank() } ?: info?.cwd.orEmpty()
+    val projectInfo = remember(projects, projectPath) { projects.firstOrNull { it.path == projectPath } }
+    val projectName = projectInfo?.name
+        ?: projectPath.trimEnd('/').substringAfterLast('/').ifBlank { projectPath }
+    val allPanels by remember(machine, projectPath) { machine.panelsFor(projectPath) }.collectAsStateWithLifecycle()
+    val threadPanels = remember(allPanels) { allPanels.filter { it.scope == PanelScope.THREAD } }
+    val pane = rememberPaneState(initiallyOpen = false)
+    val covered = !pane.sideBySide && pane.panelsOpen
+    LaunchedEffect(covered) { onCovered(covered) }
+    DisposableEffect(Unit) { onDispose { onCovered(false) } }
+    CompositionLocalProvider(LocalHostId provides machine.hostId) {
+        SlidingPane(
+            state = pane,
+            backOpensDrawer = false,
+            canOpenPanels = threadPanels.isNotEmpty(),
+            hasDrawer = false,
+            panels = {
+                if (projectPath.isNotEmpty()) {
+                    val panelsKey = "${machine.hostId}:${machine.instanceId}:$projectPath"
+                    key(panelsKey) {
+                        val panelsVm = viewModel(key = "panels:$panelsKey") { PanelsViewModel(machine, projectPath) }
+                        PanelsPane(
+                            machine = machine,
+                            projectName = projectName,
+                            projectInfo = projectInfo,
+                            threadId = threadId,
+                            panels = threadPanels,
+                            catalogLoaded = catalogLoaded,
+                            host = panelsVm.host,
+                            onClose = { pane.animatePanels(false) },
+                        )
+                    }
+                }
+            },
+        ) {
+            ThreadScreen(
+                machine,
+                threadId,
+                onBack = onBack,
+                showNotices = true,
+                panelsAvailable = threadPanels.isNotEmpty(),
+                panelsOpen = pane.panelsOpen,
+                onTogglePanels = if (threadPanels.isNotEmpty()) pane::togglePanels else null,
+            )
+        }
+    }
 }
 
 /** The Keystore didn't answer at start: the pairing is kept, try again. */

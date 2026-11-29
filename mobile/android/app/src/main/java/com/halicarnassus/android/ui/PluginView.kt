@@ -79,6 +79,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -513,6 +514,26 @@ private class TreeUiState(
     var tooltipKey by mutableStateOf<String?>(null)
 }
 
+/** The vertical scroller (by node key) that gets room below its content, and how much. */
+private data class ScrollEnd(val key: String?, val padding: Dp)
+
+private val LocalScrollEnd = compositionLocalOf { ScrollEnd(null, 0.dp) }
+
+/**
+ * The key of the shallowest vertical scroller in [tree] (the first found
+ * going down from the root, level by level), or `null` when it has none.
+ */
+internal fun outermostScrollY(tree: UiTree): String? {
+    var level = listOf(tree.root.toInt())
+    val seen = HashSet<Int>()
+    while (level.isNotEmpty()) {
+        val nodes = level.filter { seen.add(it) }.mapNotNull { tree.nodes.getOrNull(it) }
+        nodes.firstOrNull { it.style.scroll == UiScroll.Y }?.let { return it.key }
+        level = nodes.flatMap { node -> node.children.map { it.toInt() } }
+    }
+    return null
+}
+
 /**
  * Interprets a folded [UiTree] from `mobile/core` into native Jetpack Compose
  * elements, handling all styles, node kinds, vector scenes, icons, touch
@@ -524,10 +545,14 @@ fun PluginViewTree(
     machine: Machine,
     modifier: Modifier = Modifier,
     onExpandVector: ((SceneData) -> Unit)? = null,
+    /** Room below the outermost vertical scroller's content (to scroll clear of something floating over it). */
+    scrollEndPadding: Dp = 0.dp,
 ) {
     val scenes by machine.scenes.collectAsStateWithLifecycle()
     val icons by machine.icons.collectAsStateWithLifecycle()
     val state = remember(machine, onExpandVector) { TreeUiState(machine, onExpandVector) }
+    val padsEnd = scrollEndPadding > 0.dp
+    val scrollEndKey = remember(tree, padsEnd) { if (padsEnd) outermostScrollY(tree) else null }
 
     // Clear pending tap indicator as soon as the Mac's new revision arrives.
     LaunchedEffect(tree.rev) {
@@ -571,14 +596,16 @@ fun PluginViewTree(
     // `align-items: stretch` children fill the card width properly.
     DisableSelection {
         Box(modifier, propagateMinConstraints = true) {
-            RenderUiNode(
-                tree = tree,
-                index = rootIdx,
-                scenes = scenes,
-                icons = icons,
-                state = state,
-                parentDirection = null,
-            )
+            CompositionLocalProvider(LocalScrollEnd provides ScrollEnd(scrollEndKey, scrollEndPadding)) {
+                RenderUiNode(
+                    tree = tree,
+                    index = rootIdx,
+                    scenes = scenes,
+                    icons = icons,
+                    state = state,
+                    parentDirection = null,
+                )
+            }
         }
     }
 }
@@ -771,7 +798,11 @@ private fun RenderUiNode(
 
     // 10. Scroll (keyed by node.key via caller's `key(node.key)`)
     when (style.scroll) {
-        UiScroll.Y -> mod = mod.verticalScroll(rememberScrollState())
+        UiScroll.Y -> {
+            mod = mod.verticalScroll(rememberScrollState())
+            val end = LocalScrollEnd.current
+            if (node.key == end.key) mod = mod.padding(bottom = end.padding)
+        }
         UiScroll.X, UiScroll.X_ONLY -> mod = mod.horizontalScroll(rememberScrollState())
         UiScroll.NONE -> Unit
     }

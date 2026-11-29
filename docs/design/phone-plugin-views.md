@@ -400,8 +400,12 @@ places it by that, without knowing the plugin.
 | Scope | Examples | On the phone | Mounted with |
 |---|---|---|---|
 | `app` | Token usage, Schedules | The drawer's Panels section, full screen | no project, no thread |
-| `project` | Tasks, Files, Git history | The pane beside a conversation in that project | its project |
-| `thread` | Changes, Agents, Background | The same pane, after the project's | its thread (and its project) |
+| `project` | Tasks, Files, Git history | A tab in the project's hub (the floating bottom bar, or its More sheet) | its project |
+| `thread` | Changes, Agents, Background | The pane beside a conversation | its thread (and its project) |
+
+The table first put project panels in the pane beside a conversation too; the Project Hub
+(2026-11-29) moved them to tabs in the project's own screen, so the pane beside a
+conversation holds only its thread's panels.
 
 ### The manifest
 

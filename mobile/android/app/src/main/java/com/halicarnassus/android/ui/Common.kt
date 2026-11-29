@@ -475,6 +475,31 @@ fun relativeTime(seconds: Long): String = DateUtils.getRelativeTimeSpanString(
 ).toString()
 
 /**
+ * How long ago [seconds] (Unix) was, as a list shows it: `now`, `12m`, `2h`,
+ * `3d`; `null` from a week on, for a date instead.
+ */
+internal fun shortAge(seconds: Long, nowSeconds: Long): String? {
+    val ago = (nowSeconds - seconds).coerceAtLeast(0)
+    return when {
+        ago < 60 -> "now"
+        ago < 3600 -> "${ago / 60}m"
+        ago < 86_400 -> "${ago / 3600}h"
+        ago < 7 * 86_400 -> "${ago / 86_400}d"
+        else -> null
+    }
+}
+
+/** [shortAge], or the day and month ("20 Nov") from a week on. */
+fun shortRelativeTime(seconds: Long): String {
+    val now = System.currentTimeMillis()
+    return shortAge(seconds, now / 1000) ?: DateUtils.formatDateTime(
+        null,
+        seconds * 1000,
+        DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_NO_YEAR or DateUtils.FORMAT_ABBREV_MONTH,
+    )
+}
+
+/**
  * An image from the Mac, tappable to view full screen: in a thread, among all
  * its pictures ([LocalGallery]); elsewhere, alone.
  */
