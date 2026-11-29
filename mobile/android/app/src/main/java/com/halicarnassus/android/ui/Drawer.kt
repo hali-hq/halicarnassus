@@ -98,6 +98,7 @@ fun MachinesDrawer(
     active: String?,
     current: OpenThread?,
     currentPanel: OpenAppPanel?,
+    drawerPrefs: DrawerPrefs,
     onSelectMac: (String) -> Unit,
     onOpenThread: (OpenThread) -> Unit,
     onOpenPanel: (OpenAppPanel) -> Unit,
@@ -108,8 +109,8 @@ fun MachinesDrawer(
     showNotices: Boolean,
 ) {
     val colors = HalTheme.colors
-    // Folded projects, as "host:path", kept across switching Macs and rotation.
-    var folded by rememberSaveable { mutableStateOf(listOf<String>()) }
+    // Folded projects, as "host:path", remembered across restarts, Mac switches and rotation.
+    val folded by drawerPrefs.folded.collectAsStateWithLifecycle()
     val machine = machines.firstOrNull { it.hostId == active }
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(machine, showNotices) {
@@ -139,11 +140,8 @@ fun MachinesDrawer(
                                     onOpenPanel(OpenAppPanel(machine.hostId, panel.show, panel.title))
                                 },
                                 onNewThread = { onNewThread(machine.hostId, it) },
-                                folded = { "${machine.hostId}:$it" in folded },
-                                onToggleFold = {
-                                    val key = "${machine.hostId}:$it"
-                                    folded = if (key in folded) folded - key else folded + key
-                                },
+                                folded = { DrawerPrefs.key(machine.hostId, it) in folded },
+                                onToggleFold = { drawerPrefs.toggle(machine.hostId, it) },
                             )
                         }
                     }

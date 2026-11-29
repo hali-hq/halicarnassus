@@ -34,6 +34,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
@@ -50,6 +51,7 @@ import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
+import com.halicarnassus.android.HalApp
 import com.halicarnassus.android.R
 import com.halicarnassus.android.data.Hub
 import com.halicarnassus.android.data.Startup
@@ -176,6 +178,7 @@ private fun PairedNav(
 ) {
     val machines by hub.machines.collectAsStateWithLifecycle()
     val active by hub.active.collectAsStateWithLifecycle()
+    val drawerPrefs = (LocalContext.current.applicationContext as HalApp).drawerPrefs
     val backStack = rememberNavBackStack(HomeKey)
     val back: () -> Unit = { if (backStack.size > 1) backStack.removeAt(backStack.lastIndex) }
     // The conversation or full-screen app-wide panel on screen: nothing yet, so
@@ -217,6 +220,7 @@ private fun PairedNav(
             pane.animateDrawer(true)
         }
         backStack.removeAll { it is NewThreadKey && it.hostId !in ids }
+        drawerPrefs.retainHosts(ids)
     }
     val modalMetadata =
         NavDisplay.transitionSpec {
@@ -302,6 +306,7 @@ private fun PairedNav(
                             active = active,
                             current = current,
                             currentPanel = currentPanel,
+                            drawerPrefs = drawerPrefs,
                             onSelectMac = hub::select,
                             onOpenThread = show,
                             onOpenPanel = showPanel,

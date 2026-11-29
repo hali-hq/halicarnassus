@@ -381,6 +381,11 @@ pub struct NewThread {
     /// this name (as `hal thread new --worktree`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
+    /// Work in a new git worktree of the project's repository, named
+    /// automatically from the thread's title (as on the desktop). Ignored when
+    /// `worktree` names a branch explicitly.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_worktree: bool,
     /// A [`Model::value`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -625,6 +630,11 @@ pub struct Project {
     pub icon: Option<ImageRef>,
     /// Its threads' ids in the user's order (newest first unless moved).
     pub threads: Vec<String>,
+    /// Whether this project's folder is in a git repository with a main
+    /// checkout (so a new thread can start in a new worktree). `None` from an
+    /// older host that didn't report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -820,9 +830,9 @@ pub enum ItemKind {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageRef>,
-        /// Who sent it when the user didn't, or sent it from the mobile app:
-        /// another thread's title, a plugin, a schedule, "the mobile app ·
-        /// <phone>".
+        /// Who sent it when the user didn't, or sent it from a phone:
+        /// another thread's title, a plugin, a schedule, or the phone's device
+        /// name (older hosts sent `"the mobile app · <phone>"`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sender: Option<String>,
     },

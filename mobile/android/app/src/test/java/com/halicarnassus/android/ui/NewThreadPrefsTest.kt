@@ -23,11 +23,12 @@ class NewThreadPrefsTest {
     private val models = listOf(opus, sonnet, haiku)
 
     @Test
-    fun nothingSavedStartsOnAuto() {
+    fun nothingSavedStartsOnAutoAndNewWorktree() {
         val p = prefs()
         assertNull(p.model)
         assertNull(p.effort)
         assertEquals(PermissionMode.AUTO, p.mode)
+        assertTrue(p.newWorktree)
     }
 
     @Test
@@ -37,12 +38,17 @@ class NewThreadPrefsTest {
             model = "claude:sonnet"
             effort = "high"
             mode = PermissionMode.PLAN
+            newWorktree = false
         }
         // A new store over the same storage, as after a restart.
         val again = prefs(map)
         assertEquals("claude:sonnet", again.model)
         assertEquals("high", again.effort)
         assertEquals(PermissionMode.PLAN, again.mode)
+        assertFalse(again.newWorktree)
+
+        again.newWorktree = true
+        assertTrue(prefs(map).newWorktree)
     }
 
     @Test
@@ -83,15 +89,5 @@ class NewThreadPrefsTest {
     fun aModelWithoutEffortHasNone() {
         assertNull(pickEffort(haiku, "high"))
         assertNull(pickEffort(null, "high"))
-    }
-
-    @Test
-    fun branchNamesComeFromThePrompt() {
-        assertEquals("fix-the-login-bug", branchName("Fix the login bug"))
-        assertEquals("add-a-dark-mode-toggle", branchName("Add a dark-mode toggle to Settings, please!"))
-        assertEquals("", branchName("  ?! "))
-        val long = branchName("supercalifragilistic expialidocious antidisestablishment floccinaucinihilipilification")
-        assertTrue(long.length <= 40)
-        assertFalse(long.endsWith("-"))
     }
 }

@@ -2488,10 +2488,7 @@ fn outbox(thread: &str, outgoing: &[Outgoing]) -> El {
         // A message from another thread or a plugin says so.
         let preview = match host::outgoing_sender(thread, o.id) {
             Some(sender) if sender.name.is_empty() => format!("From another thread: {preview}"),
-            Some(sender) if sender.is_user() => {
-                format!("From the mobile app · {}: {preview}", sender.name)
-            }
-            Some(sender) if sender.reference.starts_with("plugin:") => {
+            Some(sender) if sender.is_user() || sender.reference.starts_with("plugin:") => {
                 format!("From {}: {preview}", sender.name)
             }
             Some(sender) => format!("From “{}”: {preview}", sender.name),

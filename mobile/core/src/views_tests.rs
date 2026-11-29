@@ -231,9 +231,52 @@ fn threads_show_their_model_and_the_effort_the_desktop_shows() {
                 text: "then push".into(),
                 state: OutgoingState::Queued,
                 attachments: 2,
-                sender: Some("the mobile app · Pixel 9".into()),
+                sender: Some("Pixel 9".into()),
             },
         ]
+    );
+}
+
+#[test]
+fn user_sender_strips_legacy_mobile_app_prefix() {
+    let legacy = item_view(
+        &proto::Item {
+            id: 1,
+            ix: 0,
+            at: None,
+            kind: proto::ItemKind::User {
+                text: "hi".into(),
+                images: vec![],
+                sender: Some("the mobile app · Pixel 9".into()),
+            },
+        },
+        0,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        legacy.body,
+        ItemBody::User { text: "hi".into(), images: vec![], sender: Some("Pixel 9".into()) }
+    );
+
+    let clean = item_view(
+        &proto::Item {
+            id: 2,
+            ix: 1,
+            at: None,
+            kind: proto::ItemKind::User {
+                text: "hi".into(),
+                images: vec![],
+                sender: Some("Pixel 9".into()),
+            },
+        },
+        1,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        clean.body,
+        ItemBody::User { text: "hi".into(), images: vec![], sender: Some("Pixel 9".into()) }
     );
 }
 
@@ -306,4 +349,39 @@ fn context_usage_reads_as_the_desktops_meter() {
         message_parts: vec![],
     };
     assert_eq!(ContextInfo::from(huge).buffer_tokens, i64::MAX);
+}
+
+#[test]
+fn new_thread_options_carry_auto_worktree_and_project_git() {
+    let wire = proto::NewThread::from(NewThreadOptions {
+        cwd: "/repo".into(),
+        prompt: "Fix bug".into(),
+        images: vec![],
+        worktree: None,
+        new_worktree: true,
+        model: None,
+        effort: None,
+        mode: Some(PermissionMode::Auto),
+        op: "op-1".into(),
+    });
+    assert!(wire.new_worktree);
+    assert_eq!(wire.worktree, None);
+
+    let git_project = ProjectInfo::from(proto::Project {
+        path: "/repo".into(),
+        name: "repo".into(),
+        icon: None,
+        threads: vec![],
+        git: Some(true),
+    });
+    assert_eq!(git_project.git, Some(true));
+
+    let plain_project = ProjectInfo::from(proto::Project {
+        path: "/notes".into(),
+        name: "notes".into(),
+        icon: None,
+        threads: vec![],
+        git: Some(false),
+    });
+    assert_eq!(plain_project.git, Some(false));
 }

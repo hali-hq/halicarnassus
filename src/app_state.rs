@@ -48,8 +48,11 @@ pub struct Project {
     pub picked_icon: Option<PathBuf>,
     /// A logo found in its folder ([`crate::project_icon::detect`]).
     pub found_icon: Option<PathBuf>,
-    /// Whether its folder was looked in for one (once per launch).
-    looked_for_icon: bool,
+    /// Whether its folder is in a git repository with a main checkout.
+    /// `None` until the background probe runs.
+    pub is_git: Option<bool>,
+    /// Whether its folder was probed (icon and git checkout, once per launch).
+    probed: bool,
 }
 
 impl Project {
@@ -61,7 +64,8 @@ impl Project {
             unreadable,
             picked_icon: None,
             found_icon: None,
-            looked_for_icon: false,
+            is_git: None,
+            probed: false,
         }
     }
 
@@ -315,7 +319,7 @@ impl AppState {
             this.last_mode = mode;
         }
         this.restore(&index, cx);
-        this.find_icons(cx);
+        this.probe_projects(cx);
         this.archived = index.archived;
         crate::handoff::discard_unclaimed();
 
@@ -539,19 +543,20 @@ impl AppState {
     /// thread, an archive): tell observers.
     fn list_changed(&mut self, cx: &mut Context<Self>) {
         self.changes.list = true;
-        self.find_icons(cx);
+        self.probe_projects(cx);
         cx.notify();
     }
 
-    /// Look for a logo in the folders of projects not looked in yet, off
-    /// the main thread; the list changes if one turns up.
-    fn find_icons(&mut self, cx: &mut Context<Self>) {
+    /// Probe newly added projects off the main thread for a folder logo and
+    /// whether they sit in a git repository with a main checkout; the list
+    /// changes if either turns up new information.
+    fn probe_projects(&mut self, cx: &mut Context<Self>) {
         let paths: Vec<PathBuf> = self
             .projects
             .iter_mut()
-            .filter(|p| !p.looked_for_icon)
+            .filter(|p| !p.probed)
             .map(|p| {
-                p.looked_for_icon = true;
+                p.probed = true;
                 p.path.clone()
             })
             .collect();
@@ -559,24 +564,37 @@ impl AppState {
             return;
         }
         cx.spawn(async move |this, cx| {
-            let found: Vec<(PathBuf, PathBuf)> = cx
+            let probed: Vec<(PathBuf, Option<PathBuf>, bool)> = cx
                 .background_spawn(async move {
                     paths
                         .into_iter()
-                        .filter_map(|p| crate::project_icon::detect(&p).map(|icon| (p, icon)))
+                        .map(|p| {
+                            let icon = crate::project_icon::detect(&p);
+                            let is_git = crate::git::checkout(&p).and_then(|c| c.main).is_some();
+                            (p, icon, is_git)
+                        })
                         .collect()
                 })
                 .await;
-            if found.is_empty() {
-                return;
-            }
             this.update(cx, |this, cx| {
-                for (path, icon) in found {
+                let mut changed = false;
+                for (path, icon, is_git) in probed {
                     if let Some(project) = this.projects.iter_mut().find(|p| p.path == path) {
-                        project.found_icon = Some(icon);
+                        if let Some(icon) = icon
+                            && project.found_icon.as_ref() != Some(&icon)
+                        {
+                            project.found_icon = Some(icon);
+                            changed = true;
+                        }
+                        if project.is_git != Some(is_git) {
+                            project.is_git = Some(is_git);
+                            changed = true;
+                        }
                     }
                 }
-                this.list_changed(cx);
+                if changed {
+                    this.list_changed(cx);
+                }
             })
             .ok();
         })

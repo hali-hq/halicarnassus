@@ -282,8 +282,15 @@ impl World {
                 name: "halicarnassus".into(),
                 icon: Some(ImageRef("icon".into())),
                 threads: vec![],
+                git: Some(true),
             },
-            Project { path: site.into(), name: "website".into(), icon: None, threads: vec![] },
+            Project {
+                path: site.into(),
+                name: "website".into(),
+                icon: None,
+                threads: vec![],
+                git: Some(true),
+            },
         ];
         // Oldest first, so each lands on top.
         self.add_thread("t-diagrams", site, "Sketch the signup flow", None, None);
@@ -1128,11 +1135,24 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 return err("That folder isn't a project here");
             };
             let title: String = new.prompt.chars().take(40).collect();
-            let NewThread { worktree, prompt, images, model, effort, mode, .. } = new;
+            let NewThread { worktree, new_worktree, prompt, images, model, effort, mode, .. } = new;
+            let branch = worktree.or_else(|| {
+                if !new_worktree {
+                    return None;
+                }
+                let slug: String = prompt
+                    .to_lowercase()
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|s| !s.is_empty())
+                    .take(5)
+                    .collect::<Vec<_>>()
+                    .join("-");
+                Some(if slug.is_empty() { "new-worktree".into() } else { slug })
+            });
             eprintln!(
-                "new thread {id}: worktree={worktree:?} model={model:?} effort={effort:?} mode={mode:?}"
+                "new thread {id}: worktree={branch:?} new_worktree={new_worktree} model={model:?} effort={effort:?} mode={mode:?}"
             );
-            w.add_thread(&id, &project, &title, worktree.as_deref(), None);
+            w.add_thread(&id, &project, &title, branch.as_deref(), None);
             let list = models();
             if let Some(m) = model.and_then(|v| list.into_iter().find(|m| m.value == v)) {
                 set_model(w.thread_mut(&id), &m, effort.as_deref());

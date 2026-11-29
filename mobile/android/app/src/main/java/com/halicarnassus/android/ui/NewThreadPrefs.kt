@@ -6,8 +6,9 @@ import com.halicarnassus.core.ModelInfo
 import com.halicarnassus.core.PermissionMode
 
 /**
- * What the last new thread was started with (model, effort, permission mode), so the
- * next one starts the same way. There's no "Default": a choice made once sticks.
+ * What the last new thread was started with (model, effort, permission mode,
+ * worktree), so the next one starts the same way. There's no "Default": a
+ * choice made once sticks.
  *
  * `read` and `write` are the storage (SharedPreferences in the app, a map in tests).
  */
@@ -29,11 +30,19 @@ class NewThreadPrefs(
         get() = permissionModeOf(read(KEY_MODE))
         set(value) = write(KEY_MODE, value.name)
 
+    /** New worktree until Main checkout is chosen, as on the desktop. */
+    var newWorktree: Boolean
+        get() = read(KEY_WORKTREE) != WORKTREE_MAIN
+        set(value) = write(KEY_WORKTREE, if (value) WORKTREE_NEW else WORKTREE_MAIN)
+
     companion object {
         private const val PREFS = "hal_new_thread"
         private const val KEY_MODEL = "model"
         private const val KEY_EFFORT = "effort"
         private const val KEY_MODE = "mode"
+        private const val KEY_WORKTREE = "worktree"
+        private const val WORKTREE_NEW = "new"
+        private const val WORKTREE_MAIN = "main"
 
         fun from(context: Context): NewThreadPrefs {
             val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

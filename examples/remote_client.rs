@@ -172,6 +172,7 @@ fn run() -> Result<(), String> {
                 prompt: prompt.join(" "),
                 images,
                 worktree: args.worktree.clone(),
+                new_worktree: false,
                 model: args.model.clone(),
                 effort: None,
                 mode,

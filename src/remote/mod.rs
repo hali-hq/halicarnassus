@@ -2688,23 +2688,54 @@ async fn new_thread(
     device: &str,
     cx: &mut AsyncApp,
 ) -> Result<Response, String> {
-    let proto::NewThread { cwd, prompt, images, worktree, model, effort, mode, title, op: _ } = new;
+    let proto::NewThread {
+        cwd,
+        prompt,
+        images,
+        worktree,
+        new_worktree,
+        model,
+        effort,
+        mode,
+        title,
+        op: _,
+    } = new;
     // Refused, not dropped: the Mac's default mode may allow more than the
     // phone asked for.
     let mode = new_thread_mode(mode)?;
     let projects = project_paths(cx);
-    let dir =
-        cx.background_executor().spawn(async move { project_folder(&cwd, &projects) }).await?;
+    let auto_worktree = worktree.is_none() && new_worktree;
+    let (dir, auto_main) = cx
+        .background_executor()
+        .spawn(async move {
+            let dir = project_folder(&cwd, &projects)?;
+            let auto_main = if auto_worktree {
+                let main = crate::git::checkout(&dir).and_then(|c| c.main).ok_or_else(|| {
+                    format!("{} isn't in a git repository with a main checkout.", dir.display())
+                })?;
+                Some(main)
+            } else {
+                None
+            };
+            Ok::<_, String>((dir, auto_main))
+        })
+        .await?;
     cx.update(|cx| {
         allowed(conn, device, cx)?;
         let attachments = take_uploads(device, &images, cx)?;
         let setup = app_state::NewThread { model, effort, mode, title, ..Default::default() };
         let state = app_state::get(cx);
-        let thread = match &worktree {
-            Some(name) => {
+        let thread = match (&worktree, auto_main) {
+            (Some(name), _) => {
                 state.update(cx, |s, cx| s.start_in_worktree(&dir, name, None, setup, cx))?
             }
-            None => state.update(cx, |s, cx| s.start_thread_with(dir, None, setup, cx)),
+            (None, Some(main)) => {
+                let thread =
+                    state.update(cx, |s, cx| s.start_thread_with(main.clone(), None, setup, cx));
+                thread.update(cx, |t, cx| t.move_to_titled_worktree_in(main, &prompt, cx))?;
+                thread
+            }
+            (None, None) => state.update(cx, |s, cx| s.start_thread_with(dir, None, setup, cx)),
         };
         if !prompt.trim().is_empty() || !attachments.is_empty() {
             let envelope = from_phone(device);

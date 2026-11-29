@@ -9,6 +9,7 @@ import coil3.disk.directory
 import com.halicarnassus.android.data.HalImageFetcher
 import com.halicarnassus.android.data.Hub
 import com.halicarnassus.android.ui.AppIconStore
+import com.halicarnassus.android.ui.DrawerPrefs
 import com.halicarnassus.android.ui.NewThreadPrefs
 import com.halicarnassus.android.ui.ThemeStore
 
@@ -21,6 +22,8 @@ class HalApp : Application(), SingletonImageLoader.Factory {
         private set
     lateinit var newThreadPrefs: NewThreadPrefs
         private set
+    lateinit var drawerPrefs: DrawerPrefs
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -28,6 +31,7 @@ class HalApp : Application(), SingletonImageLoader.Factory {
         themes = ThemeStore(this)
         appIcons = AppIconStore(this)
         newThreadPrefs = NewThreadPrefs.from(this)
+        drawerPrefs = DrawerPrefs.from(this)
     }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader =

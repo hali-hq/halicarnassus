@@ -64,11 +64,20 @@ pub struct ProjectInfo {
     pub icon: Option<String>,
     /// Its threads' ids in the user's order.
     pub threads: Vec<String>,
+    /// Whether the project is in a git repository with a main checkout (so a
+    /// new thread can start in a new worktree). `None` from an older Mac.
+    pub git: Option<bool>,
 }
 
 impl From<proto::Project> for ProjectInfo {
     fn from(p: proto::Project) -> Self {
-        ProjectInfo { path: p.path, name: p.name, icon: p.icon.map(|i| i.0), threads: p.threads }
+        ProjectInfo {
+            path: p.path,
+            name: p.name,
+            icon: p.icon.map(|i| i.0),
+            threads: p.threads,
+            git: p.git,
+        }
     }
 }
 
@@ -136,9 +145,21 @@ impl OutgoingMessage {
             text: o.text,
             state,
             attachments: i32::try_from(o.attachments).unwrap_or(i32::MAX),
-            sender: o.sender,
+            sender: o.sender.map(display_sender),
         })
     }
+}
+
+const LEGACY_MOBILE_PREFIX: &str = "the mobile app · ";
+
+/// Drop the legacy `"the mobile app · "` prefix sent by older Macs so user
+/// messages from a phone show only the device name.
+fn display_sender(sender: String) -> String {
+    sender.strip_prefix(LEGACY_MOBILE_PREFIX).map(str::to_owned).unwrap_or(sender)
+}
+
+fn display_sender_str(sender: &str) -> String {
+    sender.strip_prefix(LEGACY_MOBILE_PREFIX).unwrap_or(sender).to_owned()
 }
 
 impl From<proto::ThreadSummary> for ThreadInfo {
@@ -374,6 +395,8 @@ pub struct NewThreadOptions {
     pub images: Vec<String>,
     /// A branch name: work in a new worktree on it.
     pub worktree: Option<String>,
+    /// Work in a new git worktree named automatically from the thread's title.
+    pub new_worktree: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub mode: Option<PermissionMode>,
@@ -390,6 +413,7 @@ impl From<NewThreadOptions> for proto::NewThread {
             prompt: o.prompt,
             images: o.images.into_iter().map(proto::Upload).collect(),
             worktree: o.worktree.filter(|w| !w.trim().is_empty()),
+            new_worktree: o.new_worktree,
             model: o.model,
             effort: o.effort,
             mode: o.mode.map(Into::into),
@@ -582,7 +606,7 @@ pub(crate) fn item_view(
         proto::ItemKind::User { text, images, sender } => ItemBody::User {
             text: text.clone(),
             images: images.iter().map(|i| i.0.clone()).collect(),
-            sender: sender.clone(),
+            sender: sender.as_deref().map(display_sender_str),
         },
         proto::ItemKind::Assistant { text, streaming, images } => {
             let linked: Vec<(String, String)> =

@@ -2152,6 +2152,18 @@ impl Thread {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let main = self.worktree_main()?;
+        self.move_to_titled_worktree_in(main, text, cx)
+    }
+
+    /// [`Thread::move_to_titled_worktree`] when the repository's `main`
+    /// checkout was already resolved off the main thread.
+    pub fn move_to_titled_worktree_in(
+        &mut self,
+        main: PathBuf,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.ensure_fresh_for_worktree()?;
         let text = text.trim();
         // Named already, before its first message: no title to wait for.
         if let Some(title) = &self.title {
@@ -2184,9 +2196,7 @@ impl Thread {
         Ok(())
     }
 
-    /// The main checkout of the repository an untouched thread is in, for
-    /// [`Thread::move_to_new_worktree`].
-    fn worktree_main(&self) -> Result<PathBuf, String> {
+    fn ensure_fresh_for_worktree(&self) -> Result<(), String> {
         if self.item_count() != 0
             || self.session_id.is_some()
             || self.worktree_pending.is_some()
@@ -2194,6 +2204,13 @@ impl Thread {
         {
             return Err("Only a thread that hasn't started can move to a new worktree.".to_owned());
         }
+        Ok(())
+    }
+
+    /// The main checkout of the repository an untouched thread is in, for
+    /// [`Thread::move_to_new_worktree`].
+    fn worktree_main(&self) -> Result<PathBuf, String> {
+        self.ensure_fresh_for_worktree()?;
         git::checkout(&self.cwd).and_then(|c| c.main).ok_or_else(|| {
             format!("{} isn't in a git repository with a main checkout.", self.cwd.display())
         })

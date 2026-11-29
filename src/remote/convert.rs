@@ -101,6 +101,7 @@ pub fn projects(cx: &App, images: &mut Images) -> Vec<proto::Project> {
             name: p.name.to_string(),
             icon: p.icon().and_then(|icon| images.icon(icon)),
             threads: p.threads.iter().map(|t| t.read(cx).id.clone()).collect(),
+            git: p.is_git,
         })
         .collect()
 }
@@ -680,11 +681,11 @@ pub fn picker_models(
     out
 }
 
-/// What the phone shows a message's sender as: the desktop's label for a
-/// message from the phone ("the mobile app · Pixel 9"), else whom it names.
+/// What the phone shows a message's sender as: the device's name for a
+/// message from a phone ("Pixel 9"), else whom it names.
 fn phone_label(sender: &Sender) -> String {
     match sender {
-        Sender::Mobile { name, .. } => format!("the mobile app · {name}"),
+        Sender::Mobile { name, .. } => name.clone(),
         other => other.name(),
     }
 }
@@ -951,7 +952,7 @@ mod tests {
         let phone = Sender::Mobile { device: "d1".into(), name: "Pixel 9".into() };
         let (text, sender) = user(convert(Some(phone), "Run the tests", &mut images));
         assert_eq!(text, "Run the tests");
-        assert_eq!(sender.as_deref(), Some("the mobile app · Pixel 9"));
+        assert_eq!(sender.as_deref(), Some("Pixel 9"));
         // Typed at the Mac: unchanged.
         let (text, sender) = user(convert(None, "hello", &mut images));
         assert_eq!((text.as_str(), sender), ("hello", None));
@@ -1315,7 +1316,7 @@ mod tests {
                 text: "then push".into(),
                 state: proto::OutgoingState::Queued,
                 attachments: 1,
-                sender: Some("the mobile app · Pixel 9".into()),
+                sender: Some("Pixel 9".into()),
             }
         );
     }

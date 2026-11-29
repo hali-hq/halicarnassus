@@ -382,6 +382,7 @@ fn offer_panels(cx: &mut App) {
         name: path.into(),
         icon: None,
         threads: Vec::new(),
+        git: None,
     };
     let remote = cx.global_mut::<Remote>();
     remote.sent_projects = vec![project("/site"), project("/other")];

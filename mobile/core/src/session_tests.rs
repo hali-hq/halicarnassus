@@ -321,6 +321,7 @@ fn before_the_codes_match_a_pairing_peer_gets_little_room() {
             name: "p".into(),
             icon: None,
             threads: Vec::new(),
+            git: None,
         }],
     });
     for welcome_first in [false, true] {
@@ -1019,8 +1020,13 @@ fn requests_need_a_connection_and_resolve_with_their_reply() {
 fn projects_and_threads_follow_events() {
     let mut s = session();
     let mut mac = connected(&mut s);
-    let project =
-        Project { path: "/p".into(), name: "p".into(), icon: None, threads: vec!["a".into()] };
+    let project = Project {
+        path: "/p".into(),
+        name: "p".into(),
+        icon: None,
+        threads: vec!["a".into()],
+        git: Some(true),
+    };
     mac.event(&mut s, Event::Projects { projects: vec![project] });
     mac.event(&mut s, Event::Thread(summary("a", ThreadStatus::Idle)));
     mac.event(&mut s, Event::Thread(summary("b", ThreadStatus::Running)));

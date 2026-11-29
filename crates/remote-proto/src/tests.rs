@@ -39,6 +39,33 @@ fn requests_carry_their_id_beside_the_kind() {
         round_trip(&new),
         json!({"id": 2, "request": "new_thread", "cwd": "/p", "prompt": "hi", "mode": "accept_edits"})
     );
+    let auto_wt = ClientMessage {
+        id: 21,
+        request: Request::NewThread(NewThread {
+            cwd: "/p".into(),
+            prompt: "hi".into(),
+            new_worktree: true,
+            ..NewThread::default()
+        }),
+    };
+    assert_eq!(
+        round_trip(&auto_wt),
+        json!({"id": 21, "request": "new_thread", "cwd": "/p", "prompt": "hi", "new_worktree": true})
+    );
+    let legacy_project: Project =
+        serde_json::from_value(json!({"path": "/p", "name": "p", "threads": []})).unwrap();
+    assert_eq!(legacy_project.git, None);
+    let git_project = Project {
+        path: "/p".into(),
+        name: "p".into(),
+        icon: None,
+        threads: vec![],
+        git: Some(true),
+    };
+    assert_eq!(
+        round_trip(&git_project),
+        json!({"path": "/p", "name": "p", "threads": [], "git": true})
+    );
     let send = ClientMessage {
         id: 3,
         request: Request::Send {
@@ -465,7 +492,7 @@ fn summaries_carry_effort_mode_and_context() {
                 text: "then push".into(),
                 state: OutgoingState::Queued,
                 attachments: 2,
-                sender: Some("the mobile app · Pixel 9".into()),
+                sender: Some("Pixel 9".into()),
             },
         ],
         ..plain_summary()

@@ -28,7 +28,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
@@ -59,7 +58,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -102,17 +100,15 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** A new thread in `project`, starting with the model, effort and mode the last one used. */
+/** A new thread in `project`, starting with the model, effort, mode and worktree the last one used. */
 class NewThreadViewModel(
     private val machine: Machine,
     val project: String,
     private val prefs: NewThreadPrefs,
 ) : ViewModel() {
     val prompt = TextFieldState()
-    var useWorktree by mutableStateOf(false)
-    val branch = TextFieldState()
-    /** The branch was typed, not made from the prompt. */
-    var branchEdited by mutableStateOf(false)
+    var useWorktree by mutableStateOf(prefs.newWorktree)
+        private set
     var models by mutableStateOf<List<ModelInfo>?>(null)
         private set
     var model by mutableStateOf<ModelInfo?>(null)
@@ -172,6 +168,11 @@ class NewThreadViewModel(
         prefs.mode = choice
     }
 
+    fun chooseWorktree(on: Boolean) {
+        useWorktree = on
+        prefs.newWorktree = on
+    }
+
     // After every property above: Kotlin runs initializers in order, and
     // loadModels sets them.
     init {
@@ -180,10 +181,9 @@ class NewThreadViewModel(
     }
 
     val canStart: Boolean
-        get() = !starting && prompt.text.isNotBlank() && !attachments.uploading &&
-            (!useWorktree || branch.text.isNotBlank())
+        get() = !starting && prompt.text.isNotBlank() && !attachments.uploading
 
-    fun start() {
+    fun start(isGit: Boolean) {
         if (!canStart) return
         starting = true
         viewModelScope.launch {
@@ -198,11 +198,13 @@ class NewThreadViewModel(
                 model?.let { prefs.model = it.value }
                 effort?.let { prefs.effort = it }
                 prefs.mode = mode
+                if (isGit) prefs.newWorktree = useWorktree
                 val options = NewThreadOptions(
                     cwd = project,
                     prompt = prompt.text.toString().trim(),
                     images = attachments.refs,
-                    worktree = if (useWorktree) branch.text.toString().trim() else null,
+                    worktree = null,
+                    newWorktree = isGit && useWorktree,
                     model = model?.value,
                     effort = effort,
                     mode = mode,
@@ -228,11 +230,6 @@ class NewThreadViewModel(
 
 enum class NewThreadSheet { Model, Mode }
 
-/** A branch name from the start of a prompt: "Fix the login bug" → "fix-the-login-bug". */
-fun branchName(prompt: String): String =
-    prompt.lowercase().split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }.take(5)
-        .joinToString("-").take(40).trimEnd('-')
-
 /**
  * A new thread in a project, as the desktop's empty conversation: the project's
  * greeting, then the composer docked at the bottom with the model, effort,
@@ -247,18 +244,13 @@ fun NewThreadScreen(machine: Machine, projectPath: String, onClose: () -> Unit, 
     val projects by machine.projects.collectAsStateWithLifecycle()
     val project = projects.firstOrNull { it.path == projectPath }
     val projectName = project?.name ?: projectPath.trimEnd('/').substringAfterLast('/')
+    val isGit = project?.git != false
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(vm) { vm.errors.collect { snackbar.showSnackbar(it) } }
     // Why a start failed (a worktree, branch or mode the Mac refused).
     LaunchedEffect(machine) { machine.notices.collect { snackbar.showSnackbar(it) } }
     val onStartedNow by rememberUpdatedState(onStarted)
     LaunchedEffect(vm) { vm.started.collect { onStartedNow(it) } }
-    // Keep the branch name following the prompt until it's edited.
-    LaunchedEffect(vm) {
-        snapshotFlow { vm.prompt.text.toString() }.collect { text ->
-            if (!vm.branchEdited) vm.branch.setTextAndPlaceCursorAtEnd(branchName(text))
-        }
-    }
     // Read the models again once connected, if they failed before.
     val connection by machine.connection.collectAsStateWithLifecycle()
     LaunchedEffect(connection is ConnectionState.Connected) {
@@ -337,7 +329,7 @@ fun NewThreadScreen(machine: Machine, projectPath: String, onClose: () -> Unit, 
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Notes(vm, offline = connection !is ConnectionState.Connected)
-                    WorktreeRow(vm)
+                    if (isGit) WorktreeRow(vm)
                     NewThreadComposer(
                         vm = vm,
                         focus = focus,
@@ -346,7 +338,7 @@ fun NewThreadScreen(machine: Machine, projectPath: String, onClose: () -> Unit, 
                         },
                         onStart = {
                             HalHaptics.confirm(view)
-                            vm.start()
+                            vm.start(isGit)
                         },
                         onSheet = {
                             HalHaptics.click(view)
@@ -439,8 +431,8 @@ private fun Notes(vm: NewThreadViewModel, offline: Boolean) {
 }
 
 /**
- * Where the thread works, as the desktop greeting's chip: the main checkout, or
- * (tapped) a new worktree, whose branch follows the prompt until it's edited.
+ * Where the thread works, as the desktop greeting's chip: a new worktree
+ * (named automatically from the thread's title on the Mac), or the main checkout.
  */
 @Composable
 private fun WorktreeRow(vm: NewThreadViewModel) {
@@ -462,7 +454,7 @@ private fun WorktreeRow(vm: NewThreadViewModel) {
                 .clip(shape)
                 .toggleable(value = on, role = Role.Switch) {
                     HalHaptics.toggle(view, it)
-                    vm.useWorktree = it
+                    vm.chooseWorktree(it)
                 }
                 .semantics { contentDescription = cd },
         ) {
@@ -483,45 +475,6 @@ private fun WorktreeRow(vm: NewThreadViewModel) {
                     color = if (on) colors.text else colors.textMuted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        if (vm.useWorktree) {
-            val branchLabel = stringResource(R.string.new_thread_branch)
-            val interactionSource = remember { MutableInteractionSource() }
-            val focused by interactionSource.collectIsFocusedAsState()
-            val shape2 = RoundedCornerShape(10.dp)
-            Surface(
-                color = colors.surfaceOpaque,
-                shape = shape2,
-                border = BorderStroke(1.dp, if (focused) colors.borderStrong else colors.border),
-                modifier = Modifier.weight(1f),
-            ) {
-                val style = MaterialTheme.typography.bodyMedium.copy(color = colors.text, fontFamily = CodeFont)
-                BasicTextField(
-                    state = vm.branch,
-                    interactionSource = interactionSource,
-                    lineLimits = TextFieldLineLimits.SingleLine,
-                    keyboardOptions = KeyboardOptions(
-                        autoCorrectEnabled = false,
-                        capitalization = KeyboardCapitalization.None,
-                    ),
-                    inputTransformation = InputTransformation { vm.branchEdited = true },
-                    textStyle = style,
-                    cursorBrush = SolidColor(colors.accent),
-                    decorator = { inner ->
-                        Box(contentAlignment = Alignment.CenterStart) {
-                            if (vm.branch.text.isEmpty()) {
-                                Text(branchLabel, style = style, color = colors.textFaint)
-                            }
-                            inner()
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 44.dp)
-                        .padding(horizontal = 12.dp, vertical = 12.dp)
-                        .semantics { contentDescription = branchLabel },
                 )
             }
         }
