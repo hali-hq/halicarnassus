@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-km5m"
+  ],
+  "comments": [],
+  "created": 1796077027,
+  "description": "Open a remote instance's thread in the normal conversation pane, with no plugin changes. Plugins only see thread ids (`thread-item`, `thread-items-changed`, `active-thread-changed`… in `halicarnassus.wit`), so the host routes each call for a remote id to the client (T-km5m) instead of a local `Thread`.\n\n- Thread ids that say where a thread lives, so remote and local ids can't clash.\n- Send, stop, steer and queue; permission prompts and questions; model, effort and mode; images.\n- Protocol items carry less than local ones (`src/remote/convert.rs` drops tool-call detail on purpose). Either grow the protocol where the desktop needs it, or show less for remote items. Decide per field.\n- Panels that read the project's files on this machine (file tree, git, diff, terminals, `@` file mentions, local attachments) say they aren't available for a remote thread. Later they can be filled in one at a time by mounting the server's own plugin view, as the phone does.",
+  "id": "T-5myc",
+  "labels": [
+    "remote"
+  ],
+  "priority": 3,
+  "size": "l",
+  "status": "todo",
+  "title": "Remote threads in the conversation view, through the same host thread API",
+  "updated": 1796077027
+}

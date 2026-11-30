@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-km5m"
+  ],
+  "comments": [],
+  "created": 1796077029,
+  "description": "Remote projects and threads get their own section in the sidebar, one per paired instance, under the instance's name with its connection state. They don't mix with local projects (decided 2026-11-30; revisit later). New thread, archive and pins work as for local threads, as far as the protocol allows.",
+  "id": "T-pgrz",
+  "labels": [
+    "remote"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Sidebar: a section per remote instance",
+  "updated": 1796077029
+}
