@@ -15,6 +15,12 @@
       "by": "Paulius Imbrasas",
       "text": "Review round (Neon + Astra, 2026-11-30); corrections and additions decided with the user. **These override the earlier comment where they differ.**\n\n**Routes: use the v8 management API only** (user's choice): `GET /v8/management/credentials` (accounts, `auth_index`, provider, email, disabled, `status_message`, `quota.signals`), `POST /v8/management/requests/api-call`, `POST /v8/management/routing/cooldown/reset {auth_index}`. The earlier `/v0/management/requests/api-call` doesn't exist (v0 is `/v0/management/api-call`), and `/v0/management/reset-quota` is replaced by the v8 cooldown route. Checked in `internal/api/server_management_v8.go:28-33`.\n\n**Claude claim body:** `{program: \"cedar_ember\", grant_id, request_id}` sent as the api-call's `data` (`claudeResetGrants.ts:312`). Read the proxy's envelope (`status_code`, `header`, `body`) and settle from the upstream status and `body.result`. A transport failure, a timeout or an unrecognised answer means `unknown`, never \"not spent\". Record a successful spend separately from the cooldown-clear that follows, so retrying a failed cleanup can't spend again.\n\n**Codex via proxy:** the consume call sends only `redeem_request_id` (the backend picks the credit), so offer \"next available credit\", not a chosen one.\n\n**Refresh load:** read usage and grants in one call (`/api/oauth/usage?cedar_ember=1&skip_spend=1`); cache `/api/oauth/profile` (org uuid, plan) per `auth_index`, fetched only when missing; at most 4 requests in flight (the plugin cap is 8; leave room for a Reset). List accounts once per refresh; withdraw sources for accounts gone from a successful listing; keep the last good reading when one account's read fails.\n\n**`subscription_only` note:** `/credentials` doesn't return that flag (`auth_files.go:672-860`), and reading the auth files would expose tokens. Before clearing the cooldown, take a snapshot of `status_message` and `quota.signals`. Show the firm warning only when `status_message` named the guard; when stored 5h/7d utilization is still at or above 95% with a reset in the future, say \"the proxy may skip this account until <reset> if it's subscription_only\". Otherwise say nothing.\n\n**Setup errors** (no key, 401) link to Settings on the Mac.\n\n**Phone:** read-only (see T-xuwc).",
       "thread": "Usage Dashboard Plugin Design"
+    },
+    {
+      "at": 1796057957,
+      "by": "Paulius Imbrasas",
+      "text": "Decided with the user (2026-11-30): **absorb the existing user plugin `user.cliproxy`** (`~/Library/Application Support/Halicarnassium/plugins/cliproxy/src/lib.rs`, ~1,900 lines, built in an earlier thread). It already reads `/v8/management/credentials` and each Claude account's `/api/oauth/usage` through `/requests/api-call`, and shows per-account status and cooldowns.\n- Port its code into the built-in `hal.cliproxyapi`, and its account/status view where it helps (as the provider's detail in Settings, or what the Usage tab's proxy accounts show).\n- **The management key lives in the macOS Keychain**, as `user.cliproxy` does (`security`, with the key passed on stdin, never in saved state; service `halicarnassus.cliproxy`, account `management-key`, so the user's existing key carries over). This replaces \"saved in the plugin's kv\" above. It needs the `process` capability.\n- Switch its `curl` calls to the host's HTTP (`hal_sdk::http`, `local-network`), and drop its 15 s timer: refresh follows T-xuwc's rules (once each time a view opens, when older than 60 s).\n- Once the built-in covers what `user.cliproxy` shows, retire the user plugin: tell the user, and don't delete their folder yourself.",
+      "thread": "Usage Dashboard Plugin Design"
     }
   ],
   "created": 1796053942,
@@ -27,5 +33,5 @@
   "size": "m",
   "status": "todo",
   "title": "CLIProxyAPI allowance emitter (built-in, off by default)",
-  "updated": 1796056731
+  "updated": 1796057957
 }
