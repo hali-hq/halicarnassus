@@ -17,6 +17,7 @@
 mod convert;
 mod devices;
 mod lan;
+mod netwatch;
 mod pairing;
 mod server;
 mod tailscale;
@@ -360,6 +361,8 @@ struct Remote {
     lan_checked: Option<Instant>,
     /// Looking at that address is under way (in the background).
     lan_looking: bool,
+    /// Asked to look while one was under way: look again once it's done.
+    lan_again: bool,
     /// Bonjour's trouble, while it's re-registering or gave up.
     bonjour_error: Option<String>,
     /// Which start of the local-network path this is, so an earlier
@@ -397,6 +400,8 @@ struct Remote {
     /// path ([`watch_tailnet`]), and which start of that this is.
     watching_tailnet: Option<Duration>,
     watch_generation: u64,
+    /// Hears the Mac's addresses change while remote access is on.
+    netwatch: Option<netwatch::Watch>,
 }
 
 impl Remote {
@@ -412,6 +417,7 @@ impl Remote {
             lan_addr: None,
             lan_checked: None,
             lan_looking: false,
+            lan_again: false,
             bonjour_error: None,
             lan_generation: 0,
             lan_stopping: None,
@@ -432,6 +438,7 @@ impl Remote {
             ops: HashMap::new(),
             watching_tailnet: None,
             watch_generation: 0,
+            netwatch: None,
         }
     }
 }
@@ -461,6 +468,10 @@ struct Ts {
     checking: bool,
     /// Setting `serve` up or taking it down.
     busy: bool,
+    /// Asked to look while a look or `busy` was under way: look again once
+    /// it's done (`true`: repairing), so a change heard meanwhile isn't
+    /// lost to that look's older answer.
+    again: Option<bool>,
 }
 
 struct Conn {
@@ -668,6 +679,25 @@ fn start(cx: &mut App) {
         listen(config, cx);
     }
     start_lan(cx);
+    watch_network(cx);
+}
+
+/// Look at Tailscale (and the local address) again whenever the Mac's
+/// addresses change, while remote access is on: Tailscale coming on after
+/// the app started would otherwise go unnoticed until Settings looked, and
+/// its path stay down.
+fn watch_network(cx: &mut App) {
+    let remote = cx.global_mut::<Remote>();
+    if remote.netwatch.is_some() {
+        return;
+    }
+    let tx = remote.tx.clone();
+    match netwatch::Watch::start(move || {
+        let _ = tx.unbounded_send(Inbound::NetworkChanged);
+    }) {
+        Ok(watch) => remote.netwatch = Some(watch),
+        Err(err) => log!("[remote] {err}"),
+    }
 }
 
 /// Start the local-network path if it's on and not running: the listener,
@@ -777,6 +807,7 @@ fn drop_lan(lan: LanPath, cx: &mut App) {
 fn look_at_lan_address(cx: &mut App) {
     let remote = cx.global_mut::<Remote>();
     if remote.lan_looking {
+        remote.lan_again = true;
         return;
     }
     remote.lan_looking = true;
@@ -796,6 +827,9 @@ fn look_at_lan_address(cx: &mut App) {
             if remote.lan_addr != addr {
                 remote.lan_addr = addr;
                 settings_changed(cx);
+            }
+            if std::mem::take(&mut cx.global_mut::<Remote>().lan_again) {
+                look_at_lan_address(cx);
             }
         });
     })
@@ -887,6 +921,8 @@ fn listen(config: Config, cx: &mut App) {
                 Ok(server) => {
                     log!("[remote] listening on {:?}", server.listen());
                     remote.server = Some(server);
+                    // Why it wasn't, from before, no longer holds.
+                    remote.error = None;
                 }
                 Err(err) => {
                     log!("[remote] {err}");
@@ -919,6 +955,11 @@ fn stop_listening(why: Option<String>, cx: &mut App) {
 fn stop(cx: &mut App) {
     stop_listening(None, cx);
     stop_lan(cx);
+    let remote = cx.global_mut::<Remote>();
+    if let Some(watch) = remote.netwatch.take() {
+        // Dropping joins its thread: not on the main thread.
+        cx.background_executor().spawn(async move { drop(watch) }).detach();
+    }
     let remote = cx.global_mut::<Remote>();
     remote.error = None;
     remote.pair_error = None;
@@ -1075,8 +1116,10 @@ fn check_tailscale(repair: bool, cx: &mut App) {
     }
     let ts = &mut cx.global_mut::<Remote>().tailscale;
     if ts.checking || ts.busy {
+        ts.again = Some(ts.again.unwrap_or(false) || repair);
         return;
     }
+    let repair = repair || ts.again.take().unwrap_or(false);
     ts.checking = true;
     let target = config.target();
     let port = config.port;
@@ -1157,6 +1200,9 @@ fn check_tailscale(repair: bool, cx: &mut App) {
             // did.
             if shown_of_tailscale(cx.global::<Remote>()) != before {
                 settings_changed(cx);
+            }
+            if let Some(repair) = cx.global_mut::<Remote>().tailscale.again.take() {
+                check_tailscale(repair, cx);
             }
         });
     })
@@ -1327,6 +1373,7 @@ fn set_serve_up(old: Option<bool>, cx: &mut App) {
         return;
     }
     remote.tailscale.busy = true;
+    let port = config.port;
     let work = cx.background_executor().spawn(async move {
         let cli = tailscale::cli().ok_or("Tailscale isn't installed.")?;
         if let Some(old) = old {
@@ -1339,9 +1386,15 @@ fn set_serve_up(old: Option<bool>, cx: &mut App) {
         cx.update(|cx| {
             let remote = cx.global_mut::<Remote>();
             remote.tailscale.busy = false;
-            if let Err(err) = result {
-                log!("[remote] {err}");
-                remote.error = Some(err);
+            match result {
+                Ok(()) => {
+                    log!("[remote] set `tailscale serve` up on port {port}");
+                    remote.error = None;
+                }
+                Err(err) => {
+                    log!("[remote] {err}");
+                    remote.error = Some(err);
+                }
             }
             // And check it's ours now.
             check_tailscale(false, cx);
@@ -1837,6 +1890,17 @@ fn inbound(inbound: Inbound, cx: &mut App) {
                 remote.sent_threads.clear();
             }
             settings_changed(cx);
+        }
+        Inbound::NetworkChanged => {
+            if !crate::settings::get(|s| s.remote_enabled) {
+                return;
+            }
+            // Repairing: a missing `serve` entry is set up, and the path
+            // starts listening, once Tailscale is connected.
+            check_tailscale(true, cx);
+            if cx.global::<Remote>().lan.is_some() {
+                look_at_lan_address(cx);
+            }
         }
         Inbound::DevicesChanged => settings_changed(cx),
         Inbound::Bonjour { generation, trouble } => {

@@ -1378,7 +1378,17 @@ impl Session {
             self.close_socket();
             return self.attempt_failed(IMPOSTOR.to_owned(), false);
         }
-        let tailnet = welcome.tailnet.clone().filter(|t| proto::tailnet_addr_ok(t, hosts));
+        // A Welcome without the Tailscale name (the Mac's Tailscale path was
+        // down when this connection came) keeps the one known: it comes
+        // back up, and the phone must still find it once off Wi-Fi. (A Mac
+        // whose Tailscale path is gone for good can't say so: the name stays
+        // until it sends another or the phone pairs again. It was checked
+        // when kept, and the Mac's id is checked on every connection.)
+        let tailnet = welcome
+            .tailnet
+            .clone()
+            .filter(|t| proto::tailnet_addr_ok(t, hosts))
+            .or_else(|| server.paths.tailnet.clone());
         // Where the Mac says it can be reached now. The local address's IP is
         // the one this side reached it at (dialled now, else kept); Bonjour
         // finds it again when it moves.

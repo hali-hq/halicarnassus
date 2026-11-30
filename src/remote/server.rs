@@ -282,6 +282,10 @@ pub enum Inbound {
     /// in order (`why`), or the Mac's login changed: no one gets in until
     /// it is; hang up on the Tailscale path's phones.
     TailnetChanged { why: String },
+    /// The Mac's addresses changed (Tailscale connected or went, Wi-Fi
+    /// joined another network): look at Tailscale and the local address
+    /// again ([`super::netwatch`]).
+    NetworkChanged,
 }
 
 /// Where a connection listens.

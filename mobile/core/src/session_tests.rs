@@ -1358,13 +1358,24 @@ fn welcomes_keep_the_paths_up_to_date() {
     let mut s = session();
     s.set_server(both_paths(), device());
     let conn = opened(&s.take_effects());
-    // The Mac moved its LAN listener and dropped Tailscale.
+    // The Mac moved its LAN listener, and its Tailscale path is down for
+    // now: the Tailscale name is kept, for when it's back and the phone
+    // leaves Wi-Fi.
     let Response::Welcome(mut w) = welcome(None) else { unreachable!() };
     w.tailnet = None;
     w.lan_port = Some(9000);
     let (_, effects) = handshake(&mut s, conn, TOKEN, Response::Welcome(w));
-    let paths =
-        MacPaths { mac_id: MAC_ID.into(), tailnet: None, lan: Some("192.168.1.5:9000".into()) };
+    let paths = MacPaths { lan: Some("192.168.1.5:9000".into()), ..both_paths() };
+    assert!(effects.contains(&Effect::PathsChanged(paths)), "{effects:?}");
+    // A new Tailscale name replaces it.
+    let mut s = session();
+    s.set_server(both_paths(), device());
+    let conn = opened(&s.take_effects());
+    let renamed = "renamed-mac.tail1234.ts.net:47443";
+    let Response::Welcome(mut w) = welcome(None) else { unreachable!() };
+    w.tailnet = Some(renamed.into());
+    let (_, effects) = handshake(&mut s, conn, TOKEN, Response::Welcome(w));
+    let paths = MacPaths { tailnet: Some(renamed.into()), lan: None, ..both_paths() };
     assert!(effects.contains(&Effect::PathsChanged(paths)), "{effects:?}");
 }
 
@@ -1405,15 +1416,15 @@ fn a_message_held_while_unreachable_still_expires() {
 
 #[test]
 fn a_welcome_is_checked_even_though_its_authenticated() {
-    // A Tailscale name that fails the rules isn't kept (nor ever dialled).
+    // A Tailscale name that fails the rules isn't kept (nor ever dialled):
+    // the one known stays.
     let mut s = session();
     s.set_server(paths(), device());
     let conn = opened(&s.take_effects());
     let Response::Welcome(mut w) = welcome(None) else { unreachable!() };
     w.tailnet = Some("evil.com:80".into());
     let (_, effects) = handshake(&mut s, conn, TOKEN, Response::Welcome(w));
-    let kept = MacPaths { tailnet: None, ..paths() };
-    assert!(effects.contains(&Effect::PathsChanged(kept)), "{effects:?}");
+    assert!(!effects.iter().any(|e| matches!(e, Effect::PathsChanged(_))), "{effects:?}");
 
     // Another Mac id than the paired one: not this Mac, look elsewhere.
     for bad in ["fedcba9876543210", "NOT-AN-ID"] {
