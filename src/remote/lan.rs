@@ -122,6 +122,7 @@ pub use bonjour::Advertisement;
 
 /// How long to wait before re-registering after mDNSResponder went away,
 /// for the `tries`-th time; `None` once it has had enough tries.
+#[cfg(any(target_os = "macos", test))]
 pub fn retry_delay(tries: u32) -> Option<std::time::Duration> {
     (tries < 8).then(|| std::time::Duration::from_secs((1u64 << tries).min(60)))
 }

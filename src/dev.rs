@@ -24,7 +24,7 @@
 //! - `HAL_FRAMES_TEST_AT="25"`         act as if the window had stopped drawing then: the
 //!   frame watchdog (`frames`) makes a new display link and saves its report.
 //!   `HAL_FRAMES_TEST_MISSES="2"` counts that many probes as missed (default 1:
-//!   the new link then works); with 2 the app restarts in place
+//!   the new link then works); with 2 the app restarts in place. macOS only
 //! - `HAL_STALL_AT="25"`               block the main thread for 10 seconds then, as a
 //!   frozen app would: the stall watchdog (`stall`) saves a sample of it
 //! - `HAL_BACKGROUND=1`                open the window behind every other window, without
@@ -362,6 +362,7 @@ fn run_step(step: Step, window: WindowHandle<Root>, cx: &mut AsyncApp) {
         Step::Exit => cx.update(|cx| cx.quit()),
         // On the main thread, on purpose: what the watchdog is for.
         Step::Stall => std::thread::sleep(Duration::from_secs(10)),
+        #[cfg(target_os = "macos")]
         Step::FramesTest => {
             let misses = std::env::var("HAL_FRAMES_TEST_MISSES")
                 .ok()
@@ -369,6 +370,9 @@ fn run_step(step: Step, window: WindowHandle<Root>, cx: &mut AsyncApp) {
                 .unwrap_or(1);
             cx.update(|cx| crate::frames::test(window.into(), misses, cx));
         }
+        // The watchdog is AppKit's: there's nothing to test elsewhere.
+        #[cfg(not(target_os = "macos"))]
+        Step::FramesTest => log!("[dev] HAL_FRAMES_TEST_AT: the frame watchdog is macOS only"),
     }
 }
 

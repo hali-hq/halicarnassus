@@ -13,6 +13,8 @@ mod background;
 mod claude;
 mod data_folder;
 mod dev;
+// Watches AppKit's display link; other platforms have no such stall.
+#[cfg(target_os = "macos")]
 mod frames;
 mod git;
 mod handoff;
@@ -211,6 +213,7 @@ fn main() {
         if focus {
             cx.activate(true);
         }
+        #[cfg(target_os = "macos")]
         frames::start(window.into(), cx);
         dev::install(window, cx);
         pricing::start(cx);

@@ -53,6 +53,7 @@ impl<V> ByNode<V> {
     }
 
     /// What's kept for `plugin`'s nodes.
+    #[cfg(any(target_os = "macos", test))]
     pub fn of(&self, plugin: &str) -> impl Iterator<Item = (&String, &V)> {
         self.0.get(plugin).into_iter().flatten()
     }

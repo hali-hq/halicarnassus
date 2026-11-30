@@ -228,6 +228,7 @@ pub fn focused_itself(window: &Window, cx: &App) -> Option<(String, t::ViewInfo)
 }
 
 /// Whether view `view` has the keyboard itself (not a widget in it).
+#[cfg(target_os = "macos")]
 pub fn view_focused_itself(view: u64, window: &Window, cx: &App) -> bool {
     cx.try_global::<Screen>()
         .and_then(|s| s.own.get(&view))
