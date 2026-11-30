@@ -1,0 +1,16 @@
+{
+  "comments": [],
+  "created": 1796068115,
+  "description": "A panel can't be phone-only: `surface-info.form-factors` lists the screens *besides* the Mac (empty = Mac only, `phone` = Mac and phone), and `screen.rs` (~line 837) catalogs every declared panel for the Mac's ⌘K and pane picker. So the phone-only `hal.usage/allowance` panel (T-6h92) also shows on the Mac, where it isn't built to work. Found in T-6h92's review; the user chose to remove the limitation (2026-11-30).\n\n**Change (new WIT field or case, existing manifests unchanged):** a way to say a panel isn't for the Mac, e.g. a `mac: bool` on `surface-info` (default true) or an explicit `desktop` entry in `form-factors` with a compatible default; pick the cleanest and document it. SDK: a manifest builder call such as `.phone_only(panel)` (keeping `on_phone`/`on_phone_in` as they are). Host: the Mac's catalog (⌘K, pane picker, launchers), `hal panels`, and `hal open panel:<id>` on the Mac skip or refuse a phone-only panel with a clear message; the phone still lists and mounts it as now (`remote/`). Check every `surfaces_with` consumer.\n\n**Tests:** a phone-only panel is absent from the Mac catalog and present in the phone's; existing panels unchanged. Then T-6h92 uses it for `hal.usage/allowance`.",
+  "id": "T-jd8z",
+  "labels": [
+    "host",
+    "plugins",
+    "mobile"
+  ],
+  "priority": 2,
+  "size": "s",
+  "status": "todo",
+  "title": "Plugins can declare phone-only panels",
+  "updated": 1796068115
+}
