@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "Review round (Neon + Astra, 2026-11-30), added to the spec:\n- **Interests by name:** today's `Interest` filters by topic enum and thread ids only (`halicarnassus.wit:3744`). Add a way to name shared topics in an interest, and invalidate each view separately, so a change under one name doesn't wake subscribers of the others.\n- **Names:** namespaced and versioned by convention (`hal.allowance/v1`); the host stamps who published each value, so no plugin can write under another's identity.\n- **Order:** `published(topic)` is sorted by (plugin, key), so consumers don't reorder.\n- **Limits:** bound name and key length, value size and total bytes per plugin; going over is refused with an error the publisher sees, not dropped silently.\n- **Events:** coalesce changes by name, at most once a frame; no event for an identical republish; one invalidation when a plugin's values are withdrawn, it unloads or it crashes. Ignore late publishes from a replaced plugin instance.\n- **Echo:** a change event is for rereading only. Consumers must not refresh or republish in response (document it in the SDK); the host's loop detector applies.\n- Checked what's there: `extend` mounts panels, `import-offer` feeds a host operation, and `call-plugin` has no reply, so none of them covers this.",
       "thread": "Usage Dashboard Plugin Design"
+    },
+    {
+      "at": 1796058887,
+      "by": "Paulius Imbrasas",
+      "text": "Renamed by the user's decision (2026-11-30): \"shared topics\" are now **channels**, to avoid clashing with the interest enum `Topic`. WIT `publish(channel, …)`, `published(channel, project)`, `channel-changed`, `channel-value`, interest field `channels`, topic case `channels`; SDK `hal_sdk::channels`, `Interest::channels`, `Topic::Channels`, `HostEvent::ChannelChanged`; `allowance::CHANNEL`. Wherever these issues (T-xuwc, T-4ytn, T-7idz, T-wiwb, T-rj6q, T-p5bt) say \"topic `hal.allowance/v1`\" or \"shared topics\", read \"channel\".",
+      "thread": "Usage Dashboard Plugin Design"
     }
   ],
   "created": 1796053926,
@@ -17,6 +23,6 @@
   "priority": 3,
   "size": "m",
   "status": "todo",
-  "title": "Shared topics: plugins publish retained JSON that other plugins read",
-  "updated": 1796056489
+  "title": "Channels: plugins publish retained JSON that other plugins read",
+  "updated": 1796058887
 }
