@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-dh55"
+  ],
+  "comments": [],
+  "created": 1796071252,
+  "description": "T-6kww gave the Mac's slots the phone's nesting rules (no panel inside itself, at most 4 deep below a pane's panel or a window) with its own `MAX_SLOT_DEPTH` = 4 in `src/plugins/view.rs`, because T-dh55's `hal_remote_proto::MAX_SLOT_DEPTH` (branch `phone-nested-panels`) wasn't on `main` yet. Once both are on `main`, drop the Mac's copy and use the proto constant, so the two can't drift. The refusal texts already match the phone's (\"“x” can't show inside itself.\"; the depth line leaves out \"on the phone\").",
+  "id": "T-h8lh",
+  "labels": [
+    "host"
+  ],
+  "priority": 4,
+  "size": "xs",
+  "status": "todo",
+  "title": "Mac slot nesting: use the phone's shared MAX_SLOT_DEPTH",
+  "updated": 1796071252
+}
