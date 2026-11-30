@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1796060875,
+  "description": "`hal call preview show <png>` draws a tool row in the transcript (\"Halicarnassus · Preview · show /tmp/x.png\"). Once the preview window is closed, or if the user wasn't looking when it opened (a notification offers it instead), there's no way to open it again from that row, so the user can't see what was shown. Clicking the row (or its path) should open the preview again; a thumbnail in the row would help too. If the file is gone, say so.",
+  "id": "T-q3r3",
+  "labels": [
+    "preview"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Preview: reopen a shown image from its row in the conversation",
+  "updated": 1796060875
+}
