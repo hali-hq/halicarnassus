@@ -312,6 +312,12 @@ impl Pane {
         self.at += 1;
     }
 
+    /// A new tab showing `reference`, at the end of the strip, and show it.
+    fn add_last_tab(&mut self, reference: &str) {
+        self.add_tab(reference);
+        self.move_tab(self.at, self.tab_count() - 1);
+    }
+
     /// Close tab `ix`, unless it's the last one. Closing the shown tab shows
     /// the one after it, else the one before. Returns whether it closed.
     fn close_tab(&mut self, ix: usize) -> bool {

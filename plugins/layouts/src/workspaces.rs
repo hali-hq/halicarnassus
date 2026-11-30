@@ -215,19 +215,20 @@ impl Workspaces {
         self.switch(if forward { (self.active + 1) % n } else { (self.active + n - 1) % n })
     }
 
-    /// ⌘⇧T: a new workspace after this one, with one empty pane asking what
-    /// to show.
+    /// ⌘⇧T: a new workspace after the others, with one empty pane asking
+    /// what to show.
     pub fn add(&mut self) {
-        self.insert_new();
-        self.switch(self.active + 1);
+        let ix = self.insert_new();
+        self.switch(ix);
     }
 
-    /// A new workspace right after the active one, like it: the sidebar
-    /// shown or not, at its width.
-    fn insert_new(&mut self) {
+    /// A new workspace after the others, like the active one: the sidebar
+    /// shown or not, at its width. Returns its index.
+    fn insert_new(&mut self) -> usize {
         let id = self.free_id();
         let tiling = Tiling::for_workspace(id * SPAN, self.tiling().sidebar_width());
-        self.list.insert(self.active + 1, Workspace::new(id, tiling));
+        self.list.push(Workspace::new(id, tiling));
+        self.list.len() - 1
     }
 
     /// Close workspace `ix` (never the last one). What its panes showed goes
@@ -356,12 +357,7 @@ impl Workspaces {
     ) -> Result<String, String> {
         let ix = match self.locate(workspace, pane, projects)? {
             Some(ix) => ix,
-            None => {
-                let id = self.free_id();
-                let sidebar = self.tiling().sidebar_width();
-                self.list.push(Workspace::new(id, Tiling::for_workspace(id * SPAN, sidebar)));
-                self.list.len() - 1
-            }
+            None => self.insert_new(),
         };
         let landed = self.list[ix].tiling.put(reference, how, pane)?;
         if focus {
@@ -575,10 +571,7 @@ impl Workspaces {
         // Before a new workspace exists, so the sidebar doesn't leave one.
         let carried = self.tiling_mut().lift_out(pane)?;
         let from = self.list[self.active].id;
-        let to = to.unwrap_or_else(|| {
-            self.insert_new();
-            self.active + 1
-        });
+        let to = to.unwrap_or_else(|| self.insert_new());
         self.go(to);
         let tiling = self.tiling_mut();
         if let Some(empty) = tiling.lone_empty_pane() {
@@ -1341,12 +1334,12 @@ mod tests {
     #[test]
     fn a_new_workspace_starts_like_the_one_it_came_from() {
         let mut w = three();
-        w.insert_new();
-        assert_eq!(w.list[1].tiling.sidebar_width(), w.tiling().sidebar_width());
-        w.go(1);
+        assert_eq!(w.insert_new(), 3, "after the others");
+        assert_eq!(w.list[3].tiling.sidebar_width(), w.tiling().sidebar_width());
+        w.go(3);
         w.tiling_mut().toggle_sidebar();
-        w.insert_new();
-        assert_eq!(w.list[2].tiling.sidebar_width(), None);
+        assert_eq!(w.insert_new(), 4);
+        assert_eq!(w.list[4].tiling.sidebar_width(), None);
     }
 
     #[test]
@@ -1469,7 +1462,7 @@ mod tests {
         assert_eq!(w.begin_carry(b, Some(2)), Some(Carried::Landed(empty)));
         assert_eq!((w.active, panes_of(&w, 2)), (2, vec!["thread:b".to_owned()]));
         assert!(!w.list[0].tiling.shows("thread:b"));
-        // A new one: after the one it came from, showing it alone.
+        // A new one: after the others, showing it alone.
         assert!(w.begin_carry(empty, None).is_some());
         assert_eq!(ids(&w), [0, 1, 3]);
         assert_eq!((w.active, panes_of(&w, 2)), (2, vec!["thread:b".to_owned()]));

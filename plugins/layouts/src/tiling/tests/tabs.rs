@@ -284,3 +284,13 @@ fn tab_strip_tooltips_show_cmd_digits_up_to_ten() {
     assert_eq!(tooltips[9], "t10  ⌘0");
     assert_eq!(tooltips[10], "t11");
 }
+
+#[test]
+fn a_new_tab_goes_at_the_end_of_the_strip() {
+    for at in 0..3 {
+        let mut p = tabbed(&["a", "b", "c"], at);
+        p.add_last_tab("d");
+        assert_eq!(p.tab_shows(), ["a", "b", "c", "d"], "showing {at}");
+        assert_eq!((p.current_tab(), p.show.as_str()), (3, "d"));
+    }
+}

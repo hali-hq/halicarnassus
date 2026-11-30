@@ -73,9 +73,11 @@ impl Tiling {
         self.new_tab_in(pane);
     }
 
+    /// A new tab at the end of `pane`'s strip (⌘T, the strip's +), asking
+    /// what to show.
     pub(super) fn new_tab_in(&mut self, pane: u32) -> bool {
         let Some(p) = self.root.pane_mut(pane) else { return false };
-        p.add_tab("");
+        p.add_last_tab("");
         self.menu = None;
         self.focus(pane);
         self.start_picking(pane);
