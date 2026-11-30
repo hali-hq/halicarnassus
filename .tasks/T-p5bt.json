@@ -1,0 +1,18 @@
+{
+  "blocked-by": [
+    "T-lhnh"
+  ],
+  "comments": [],
+  "created": 1796058219,
+  "description": "When the user removes or resets their customized copy of a built-in, the built-in takes over the id, but its values published under shared topics (T-lhnh) and its `@`-mentionables stay missing until it reloads: its `init` ran while it was hidden, and what it published then was dropped. Found by the T-lhnh worker (2026-11-30).\n\nFix: when a built-in takes over from a copy, re-run its `init` or replay its held publishes and mentionables, so readers see its values straight away. Add a test for remove and reset.",
+  "id": "T-p5bt",
+  "labels": [
+    "host",
+    "plugins"
+  ],
+  "priority": 4,
+  "size": "s",
+  "status": "todo",
+  "title": "Republish shared-topic and mention values when a built-in takes over from a removed or reset copy",
+  "updated": 1796058219
+}
