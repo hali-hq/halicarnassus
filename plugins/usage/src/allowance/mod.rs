@@ -14,6 +14,7 @@
 //! allowance view with timestamps is on screen, so hidden views cost zero CPU.
 
 mod model;
+pub(crate) mod phone;
 mod resets;
 mod view;
 
@@ -28,23 +29,25 @@ use hal_sdk::{
     *,
 };
 
-pub(crate) use model::{build_summary_pills, group_by_provider, groups_status};
-pub(crate) use view::{AllowanceKeys, RenderCtx, provider_card, summary_strip};
+pub(crate) use model::{group_by_provider, groups_status};
+pub(crate) use phone::{is_wide_touch, phone_allowance_body, phone_allowance_header};
 
 use model::{
-    Scope, confirm_node_id, decode_args_2, decode_args_3, dispatch_refresh_calls,
-    manual_refresh_calls, navigable_keys, needs_countdown_timer, normalize_provider,
-    provider_title, read_published, refresh_source, session_meter_info, source_node_id,
-    stale_refresh_calls,
+    Scope, build_summary_pills, confirm_node_id, decode_args_2, decode_args_3,
+    dispatch_refresh_calls, manual_refresh_calls, navigable_keys, needs_countdown_timer,
+    normalize_provider, provider_title, read_published, refresh_source, session_meter_info,
+    source_node_id, stale_refresh_calls,
 };
 use resets::prune_confirm;
-use view::{allowance_header, allowance_hints, provider_card_body, session_row_el};
+use view::{
+    AllowanceKeys, RenderCtx, allowance_header, allowance_hints, provider_card, provider_card_body,
+    session_row_el, summary_strip,
+};
 
 use crate::{
     CARD, ID, PANE, UsagePlugin,
     overview::provider_name_map,
     pane::{Labels, Source as PaneSource},
-    phone,
 };
 
 /// Sources older than this (in seconds) trigger a refresh once when a view opens.
@@ -86,7 +89,7 @@ pub(crate) struct NoticeState {
 pub(crate) struct AllowanceState {
     /// Decoded `hal.allowance/v1` publications, cleared on `ChannelChanged`
     /// and filled lazily so streaming frames don't re-decode or deep-clone.
-    published: Option<Rc<[Emitted]>>,
+    pub(super) published: Option<Rc<[Emitted]>>,
     /// Cached `host::providers()` display names, cleared on `PluginsChanged`
     /// and `ChannelChanged`.
     provider_names: Option<Rc<HashMap<String, String>>>,
@@ -346,7 +349,6 @@ impl UsagePlugin {
         let ctx = RenderCtx {
             pane_key,
             now,
-            phone: false,
             in_settings: false,
             focused: focused.as_ref(),
             confirm: self.allowance.confirm.as_ref().filter(|c| c.view_id == view.id),
@@ -367,7 +369,7 @@ impl UsagePlugin {
             let pills = build_summary_pills(&groups, now);
             let mut inner = div().w_full().max_w(DESKTOP_MAX_W).flex_col().gap(14.);
             if !pills.is_empty() {
-                inner = inner.child(summary_strip(&pills, false));
+                inner = inner.child(summary_strip(&pills));
             }
             inner = inner.children(groups.iter().map(|g| provider_card(g, &ctx)));
             div().w_full().flex_col().items_center().p(16.).child(inner)
@@ -412,7 +414,6 @@ impl UsagePlugin {
     /// `hal.cliproxyapi`) while the Usage pane groups all sources by provider.
     pub(crate) fn allowance_card(&mut self, view: &ViewInfo) -> El {
         let now = host::now();
-        let is_phone = phone::is_touch_form_factor(view.form_factor);
         let plugin_raw = prop(view, "plugin").unwrap_or_default();
         let plugin = plugin_raw.trim();
         let provider_raw = prop(view, "provider").unwrap_or_default();
@@ -445,14 +446,13 @@ impl UsagePlugin {
             }
         });
 
-        let header = allowance_card_header(highlighted, updated, checking, refresh_act, is_phone);
+        let header = allowance_card_header(highlighted, updated, checking, refresh_act);
 
         let pane_key = format!("card-{}", view.id);
         let empty_keys = AllowanceKeys::default();
         let ctx = RenderCtx {
             pane_key: &pane_key,
             now,
-            phone: is_phone,
             in_settings: true,
             focused: None,
             confirm: None,
@@ -954,7 +954,6 @@ fn allowance_card_header(
     updated: Option<String>,
     checking: bool,
     refresh_act: Option<String>,
-    is_phone: bool,
 ) -> El {
     div()
         .flex_row()
@@ -977,21 +976,19 @@ fn allowance_card_header(
         } else {
             div()
         })
-        .when(!is_phone, |d| {
-            d.child(
-                div()
-                    .px(6.)
-                    .py(3.)
-                    .rounded(ui::MENU_ITEM_RADIUS)
-                    .text_xs()
-                    .text_color("text-muted")
-                    .hover(|s| s.bg("surface-hover").text_color("text"))
-                    .cursor_pointer()
-                    .tooltip("Open Usage › Allowance")
-                    .on_click("open-allowance")
-                    .child(icon("external-link").size(12.)),
-            )
-        })
+        .child(
+            div()
+                .px(6.)
+                .py(3.)
+                .rounded(ui::MENU_ITEM_RADIUS)
+                .text_xs()
+                .text_color("text-muted")
+                .hover(|s| s.bg("surface-hover").text_color("text"))
+                .cursor_pointer()
+                .tooltip("Open Usage › Allowance")
+                .on_click("open-allowance")
+                .child(icon("external-link").size(12.)),
+        )
 }
 
 fn has_retryable_unknown(emitted: &[Emitted], (plugin, source_id): &SourceKey) -> bool {
@@ -1465,19 +1462,7 @@ mod tests {
         });
         let groups = group_by_provider(&[emitted("hal.codex", codex)], &HashMap::new());
         let unfolded = HashSet::new();
-        let keys = AllowanceKeys::default();
-        let ctx = RenderCtx {
-            pane_key: "phone-1",
-            now,
-            phone: true,
-            in_settings: false,
-            focused: None,
-            confirm: None,
-            unfolded: &unfolded,
-            notice: None,
-            keys: &keys,
-        };
-        let nodes = provider_card(&groups[0], &ctx).into_nodes();
+        let nodes = phone::phone_allowance_body(&groups, &unfolded, None, now, false).into_nodes();
         let actions: Vec<&str> =
             nodes.iter().flat_map(|n| n.on.iter().map(|h| h.action.as_str())).collect();
         assert!(!actions.iter().any(|a| a.starts_with("allow-start-reset")));
@@ -1525,7 +1510,6 @@ mod tests {
         let ctx = RenderCtx {
             pane_key: "pane-1",
             now,
-            phone: false,
             in_settings: false,
             focused: None,
             confirm: None,
@@ -1575,7 +1559,6 @@ mod tests {
         let mac_ctx = RenderCtx {
             pane_key: "pane-1",
             now,
-            phone: false,
             in_settings: false,
             focused: None,
             confirm: None,
@@ -1607,9 +1590,9 @@ mod tests {
         assert!(!settings_actions.iter().any(|a| a.starts_with("allow-external-reset")));
         assert!(!settings_actions.iter().any(|a| a.starts_with("allow-start-reset")));
 
-        // Phone: read-only muted info ("Open on your Mac"), zero reset actions.
-        let phone_ctx = RenderCtx { phone: true, in_settings: false, ..mac_ctx };
-        let phone_nodes = provider_card(&groups[0], &phone_ctx).into_nodes();
+        // Phone: read-only row ("Open on your Mac"), zero reset actions.
+        let phone_nodes =
+            phone::phone_allowance_body(&groups, &unfolded, None, now, false).into_nodes();
         let phone_actions: Vec<&str> =
             phone_nodes.iter().flat_map(|n| n.on.iter().map(|h| h.action.as_str())).collect();
         assert!(!phone_actions.iter().any(|a| a.starts_with("allow-external-reset")));
@@ -1713,23 +1696,11 @@ mod tests {
             "Spend 1 of 2 model resets?"
         );
 
-        // Phone renders one grouped muted row per group instead of 6 duplicate lines.
+        // Phone renders one grouped read-only row per group instead of 6 duplicate lines.
         src.resets = Some(Resets { offers, attempt: None, ..Resets::default() });
         let pgroups = group_by_provider(&[emitted("hal.codex", src)], &HashMap::new());
         let unfolded = HashSet::new();
-        let keys = AllowanceKeys::default();
-        let phone_ctx = RenderCtx {
-            pane_key: "phone-1",
-            now,
-            phone: true,
-            in_settings: false,
-            focused: None,
-            confirm: None,
-            unfolded: &unfolded,
-            notice: None,
-            keys: &keys,
-        };
-        let texts: Vec<String> = provider_card(&pgroups[0], &phone_ctx)
+        let texts: Vec<String> = phone::phone_allowance_body(&pgroups, &unfolded, None, now, false)
             .into_nodes()
             .into_iter()
             .filter_map(|n| match n.kind {
@@ -1737,7 +1708,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(texts.iter().any(|t| t.contains("Full reset · 3 left · Reset on Mac")));
-        assert!(texts.iter().any(|t| t.contains("Model reset · 2 left · Reset on Mac")));
+        assert!(texts.iter().any(|t| t == "Full reset · 3 left"));
+        assert!(texts.iter().any(|t| t == "Model reset · 2 left"));
+        assert!(texts.iter().any(|t| t == "Reset on your Mac"));
     }
 }

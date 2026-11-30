@@ -24,12 +24,14 @@ pub(crate) struct ProviderGroup {
 /// Compact top-strip entry answering "can I keep working?" for one provider.
 #[derive(Clone, Debug)]
 pub(crate) struct SummaryPill {
+    pub provider: String,
     pub title: String,
     pub icon: &'static str,
     pub target: SourceKey,
     pub account: Option<String>,
     pub headline: String,
     pub refill: Option<String>,
+    pub remaining: Option<f64>,
     pub color: &'static str,
     pub urgent: bool,
     pub has_unknown_attempt: bool,
@@ -259,14 +261,19 @@ fn build_provider_pill(group: &ProviderGroup, now: u64) -> Option<SummaryPill> {
     let account = if show_account { rep.source.account.clone() } else { None };
     let (headline, refill, color, tier, rem_key, reset_key) =
         pill_metrics(rep, tightest, has_unknown_attempt, now);
+    let remaining = tightest
+        .filter(|b| !b.window_passed(rep.source.fetched_at, now))
+        .map(|b| b.remaining.clamp(0., 1.));
 
     Some(SummaryPill {
+        provider: group.provider.clone(),
         title: group.title.clone(),
         icon: group.icon,
         target: source_key(rep),
         account,
         headline,
         refill,
+        remaining,
         color,
         urgent: tier <= 2,
         has_unknown_attempt,
@@ -651,6 +658,71 @@ pub(crate) fn bucket_refill_text(
 /// delegating to [`Bucket::window_passed`].
 pub(crate) fn balance_window_passed(bal: &Balance, fetched_at: Option<u64>, now: u64) -> bool {
     Bucket { resets_at: bal.resets_at, ..Bucket::default() }.window_passed(fetched_at, now)
+}
+
+/// Refill caption for a balance, with `true` when the window has passed since fetch.
+pub(crate) fn balance_refill_text(
+    bal: &Balance,
+    fetched_at: Option<u64>,
+    now: u64,
+) -> Option<(String, bool)> {
+    if balance_window_passed(bal, fetched_at, now) {
+        return Some(("Window passed: refresh".to_owned(), true));
+    }
+    bal.resets_at
+        .and_then(|at| allowance::countdown(at, now))
+        .map(|cd| (format!("Refills in {cd}"), false))
+}
+
+/// Whether default offer copy is for a desktop action button or a read-only / muted row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OfferCopy {
+    Action,
+    Info,
+}
+
+/// Fallback label for an offer when `offer.label` is empty.
+pub(crate) fn offer_default_name(kind: OfferKind, copy: OfferCopy) -> &'static str {
+    match (kind, copy) {
+        (OfferKind::Free, _) => "Clear cooldown",
+        (OfferKind::External, OfferCopy::Action) => "Open provider reset",
+        (OfferKind::External, OfferCopy::Info) => "Provider reset",
+        (OfferKind::Spend, OfferCopy::Action) => "Reset",
+        (OfferKind::Spend, OfferCopy::Info) => "Reset credit",
+    }
+}
+
+/// Exhaustive rendering classification for a reset attempt's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttemptDisplay {
+    Pending,
+    Unknown,
+    Settled(&'static str, &'static str, &'static str),
+}
+
+/// Classify a reset attempt state into Pending, Unknown, or Settled `(icon, color, fallback)`.
+pub(crate) fn attempt_outcome(state: AttemptState) -> AttemptDisplay {
+    match state {
+        AttemptState::Pending => AttemptDisplay::Pending,
+        AttemptState::Unknown => AttemptDisplay::Unknown,
+        AttemptState::Reset => AttemptDisplay::Settled("circle-check", "success", "Windows reset"),
+        AttemptState::NothingToReset => {
+            AttemptDisplay::Settled("info", "text-muted", "Nothing to reset (no credit spent)")
+        }
+        AttemptState::NoCredit => {
+            AttemptDisplay::Settled("alert", "warning", "No reset credit left")
+        }
+        AttemptState::AlreadyUsed => {
+            AttemptDisplay::Settled("info", "text-muted", "Offer already used")
+        }
+        AttemptState::Cooldown => AttemptDisplay::Settled("info", "warning", "Reset on cooldown"),
+        AttemptState::Ineligible => {
+            AttemptDisplay::Settled("info", "text-muted", "Account not eligible")
+        }
+        AttemptState::Failed => {
+            AttemptDisplay::Settled("alert", "danger", "Reset didn't go through (nothing spent)")
+        }
+    }
 }
 
 pub(crate) fn balance_short_value(bal: &Balance) -> String {

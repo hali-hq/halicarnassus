@@ -2,13 +2,16 @@
 //! for `hal.allowance/v1`.
 
 use hal_sdk::{
-    allowance::{self, Attempt, AttemptState, Emitted, Offer, OfferKind, Resets, Source},
+    allowance::{self, Attempt, Emitted, Offer, OfferKind, Resets, Source},
     *,
 };
 
 use super::{
     ConfirmState,
-    model::{confirm_node_id, encode_args},
+    model::{
+        AttemptDisplay, OfferCopy, attempt_outcome, confirm_node_id, encode_args,
+        offer_default_name,
+    },
     view::{AllowanceKeys, RenderCtx},
 };
 
@@ -242,12 +245,12 @@ pub(crate) fn render_resets(
         col = col.child(render_attempt(emitted, resets, attempt, is_focused, ctx));
     }
 
-    // Separate actionable offers (desktop only!) from muted/informational offers
-    // and collapse identical `(label, kind, clears)` offers into one control.
+    // Separate actionable offers from muted/informational offers and collapse
+    // identical `(label, kind, clears)` offers into one control.
     let mut actionable_raw = Vec::new();
     let mut muted_raw = Vec::new();
     for offer in &resets.offers {
-        if !ctx.phone && resets.can_reset(offer) {
+        if resets.can_reset(offer) {
             actionable_raw.push(offer);
         } else {
             muted_raw.push(offer);
@@ -258,8 +261,7 @@ pub(crate) fn render_resets(
 
     // Active in-place confirm (desktop Usage pane only; Settings card routes
     // reset buttons to the Usage › Allowance tab instead of confirming in place).
-    if !ctx.phone
-        && !ctx.in_settings
+    if !ctx.in_settings
         && let Some(c) = confirm
         && let Some(group) = actionable.iter().find(|g| g.contains_id(&c.offer_id))
         && let Some(confirm_el) = render_confirm(
@@ -329,7 +331,7 @@ pub(crate) fn render_resets(
     }
 
     for group in &muted {
-        col = col.child(render_muted_offer(group, ctx.now, ctx.phone));
+        col = col.child(render_muted_offer(group, ctx.now));
     }
 
     Some(col)
@@ -340,11 +342,7 @@ pub(crate) fn offer_button_label(group: &GroupedOffer<'_>) -> String {
     let base_label = if !offer.label.is_empty() {
         offer.label.clone()
     } else {
-        match offer.kind {
-            OfferKind::Free => "Clear cooldown".to_owned(),
-            OfferKind::External => "Open provider reset".to_owned(),
-            OfferKind::Spend => "Reset".to_owned(),
-        }
+        offer_default_name(offer.kind, OfferCopy::Action).to_owned()
     };
     let count = count_label(group.left, group.total);
     match offer.kind {
@@ -438,16 +436,12 @@ fn render_offer_button(
     }
 }
 
-fn render_muted_offer(group: &GroupedOffer<'_>, now: u64, phone: bool) -> El {
+fn render_muted_offer(group: &GroupedOffer<'_>, now: u64) -> El {
     let offer = group.pick;
     let name = if !offer.label.is_empty() {
         offer.label.as_str()
     } else {
-        match offer.kind {
-            OfferKind::Free => "Clear cooldown",
-            OfferKind::External => "Open provider reset",
-            OfferKind::Spend => "Reset credit",
-        }
+        offer_default_name(offer.kind, OfferCopy::Info)
     };
     let mut parts = vec![name.to_owned()];
     if let Some(count) = count_label(group.left, group.total) {
@@ -457,12 +451,6 @@ fn render_muted_offer(group: &GroupedOffer<'_>, now: u64, phone: bool) -> El {
         && !why.is_empty()
     {
         parts.push(why.clone());
-    } else if phone && offer.usable_now {
-        let note = match offer.kind {
-            OfferKind::External => "Open on your Mac",
-            OfferKind::Spend | OfferKind::Free => "Reset on Mac",
-        };
-        parts.push(note.to_owned());
     }
     if let Some(exp) = group.earliest_expiry
         && let Some(cd) = allowance::countdown(exp, now)
@@ -592,41 +580,33 @@ fn render_attempt(
             })
     };
 
-    match attempt.state {
-        AttemptState::Pending => div()
-            .flex_row()
-            .items_center()
-            .gap(8.)
-            .px(10.)
-            .py(8.)
-            .rounded(ui::MENU_ITEM_RADIUS)
-            .bg("accent-soft")
-            .border_1()
-            .border_color(faded("accent", 0.35))
-            .child(spinner())
-            .child(
-                text(attempt.message.clone().unwrap_or_else(|| "Reset in progress…".to_owned()))
-                    .text_xs()
-                    .medium()
-                    .text_color("text")
-                    .flex_1()
-                    .min_w_0(),
-            )
-            .when_some(when, |d, ago| d.child(text(ago).text_xs().text_color("text-faint"))),
-        AttemptState::Unknown => {
+    match attempt_outcome(attempt.state) {
+        AttemptDisplay::Pending => {
+            let msg = attempt
+                .message
+                .as_deref()
+                .filter(|m| !m.is_empty())
+                .unwrap_or("Reset in progress…");
+            div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .px(10.)
+                .py(8.)
+                .rounded(ui::MENU_ITEM_RADIUS)
+                .bg("accent-soft")
+                .border_1()
+                .border_color(faded("accent", 0.35))
+                .child(spinner())
+                .child(
+                    text(msg.to_owned()).text_xs().medium().text_color("text").flex_1().min_w_0(),
+                )
+                .when_some(when, |d, ago| d.child(text(ago).text_xs().text_color("text-faint")))
+        }
+        AttemptDisplay::Unknown => {
             render_unknown_attempt(emitted, resets, attempt, when, is_focused, ctx)
         }
-        AttemptState::Reset => settled("circle-check", "success", "Windows reset"),
-        AttemptState::NothingToReset => {
-            settled("info", "text-muted", "Nothing to reset (no credit spent)")
-        }
-        AttemptState::NoCredit => settled("alert", "warning", "No reset credit left"),
-        AttemptState::AlreadyUsed => settled("info", "text-muted", "Offer already used"),
-        AttemptState::Cooldown => settled("info", "warning", "Reset on cooldown"),
-        AttemptState::Ineligible => settled("info", "text-muted", "Account not eligible"),
-        AttemptState::Failed => {
-            settled("alert", "danger", "Reset didn't go through (nothing spent)")
-        }
+        AttemptDisplay::Settled(glyph, color, fallback) => settled(glyph, color, fallback),
     }
 }
 
@@ -638,9 +618,7 @@ fn render_unknown_attempt(
     is_focused: bool,
     ctx: &RenderCtx<'_>,
 ) -> El {
-    let phone = ctx.phone;
-    let can_retry =
-        !phone && resets.understood() && !attempt.id.is_empty() && !attempt.offer.is_empty();
+    let can_retry = resets.understood() && !attempt.id.is_empty() && !attempt.offer.is_empty();
     let check_act = if ctx.in_settings {
         action("allow-open-source", encode_args(&[&emitted.plugin, &emitted.source.id]))
     } else {
@@ -648,19 +626,11 @@ fn render_unknown_attempt(
     };
     let refresh_act =
         action("allow-refresh-source", encode_args(&[&emitted.plugin, &emitted.source.id]));
-    let detail = match (&attempt.message, phone) {
-        (Some(m), true) if !m.is_empty() => {
-            format!("{m} Use Check again on your Mac to retry with the same id.")
-        }
-        (Some(m), false) if !m.is_empty() => m.clone(),
-        (_, true) => {
-            "Don't start a new reset—it could spend another credit. Refresh or use Check again on your Mac."
-                .to_owned()
-        }
-        (_, false) => {
-            "Don't start a new reset—it could spend another credit. Check again with the same id, or refresh."
-                .to_owned()
-        }
+    let detail = match &attempt.message {
+        Some(m) if !m.is_empty() => m.clone(),
+        _ => "Don't start a new reset—it could spend another credit. Check again with the same \
+              id, or refresh."
+            .to_owned(),
     };
     let check_hint =
         if is_focused && !ctx.in_settings { ctx.keys.check_again.as_str() } else { "" };
@@ -693,16 +663,16 @@ fn render_unknown_attempt(
             .flex_row()
             .items_center()
             .gap(5.)
-            .px(if phone { 12. } else { 10. })
-            .py(if phone { 6. } else { 4. })
-            .when(phone, |d| d.min_h(44.))
-            .rounded(if phone { ui::CONTROL_RADIUS } else { ui::MENU_ITEM_RADIUS })
+            .px(10.)
+            .py(4.)
+            .rounded(ui::MENU_ITEM_RADIUS)
             .border_1()
             .border_color(faded("warning", 0.45))
             .bg("surface")
             .text_xs()
             .text_color("text")
-            .when(!phone, |d| d.hover(|s| s.bg("surface-hover")).cursor_pointer())
+            .hover(|s| s.bg("surface-hover"))
+            .cursor_pointer()
             .on_click(refresh_act)
             .child("Refresh"),
     );

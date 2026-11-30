@@ -52,10 +52,13 @@ const ID: &str = "hal.usage";
 /// The kind of reference the pane shows (see [`Source`]).
 const KIND: &str = "hal.usage";
 const PANE: &str = "pane";
+const ALLOWANCE_PANEL: &str = "allowance";
 const SUMMARY: &str = "summary";
 pub(crate) const CARD: &str = "card";
 /// The pane's title, and its command's, so ⌘K lists them as one row.
 const PANE_TITLE: &str = "Token usage";
+/// The phone drawer entry's title for the standalone Allowance panel.
+const ALLOWANCE_TITLE: &str = "Allowance";
 const LAYOUTS: &str = "hal.layouts";
 const CONVERSATION: &str = "hal.conversation";
 /// The conversation's Session section mounts what extends this point.
@@ -220,6 +223,9 @@ impl Plugin for UsagePlugin {
             .panel(PANE, PANE_TITLE)
             .on_phone_in(PANE, PanelScope::App)
             .panel_icon(PANE, "columns")
+            .panel(ALLOWANCE_PANEL, ALLOWANCE_TITLE)
+            .phone_only_in(ALLOWANCE_PANEL, PanelScope::App)
+            .panel_icon(ALLOWANCE_PANEL, "sliders")
             .viewer(KIND, PANE)
             .panel(SUMMARY, "Token usage: summary")
             .panel(CARD, "Token usage: allowance card")
@@ -290,6 +296,9 @@ impl Plugin for UsagePlugin {
         match view.surface.as_str() {
             PANE if phone::is_touch_form_factor(view.form_factor) => self.phone_pane(view),
             PANE => self.pane(view),
+            ALLOWANCE_PANEL if phone::is_touch_form_factor(view.form_factor) => {
+                self.phone_allowance_panel(view)
+            }
             SUMMARY => match prop(view, "thread").filter(|t| !t.is_empty()) {
                 Some(thread) => self.summary(&thread),
                 None => div(),
@@ -316,9 +325,10 @@ impl Plugin for UsagePlugin {
             }
             _ => {}
         }
-        if let Some(view) =
-            view.filter(|v| v.surface == PANE && phone::is_touch_form_factor(v.form_factor))
-        {
+        if let Some(view) = view.filter(|v| {
+            matches!(v.surface.as_str(), PANE | ALLOWANCE_PANEL)
+                && phone::is_touch_form_factor(v.form_factor)
+        }) {
             if let UiEvent::Action(action) = event {
                 self.phone_action(view.id, &action);
             }
@@ -399,7 +409,8 @@ impl UsagePlugin {
             shown.extend(remote.source.thread());
         }
         if let Some(view) = view
-            && !(view.surface == PANE && phone::is_touch_form_factor(view.form_factor))
+            && !(matches!(view.surface.as_str(), PANE | ALLOWANCE_PANEL)
+                && phone::is_touch_form_factor(view.form_factor))
         {
             shown.extend(thread_of(view));
         }
@@ -491,6 +502,12 @@ impl UsagePlugin {
                             Interest::threads(Topic::ThreadItems, own),
                             allowance_ch,
                         ],
+                    );
+                }
+                ALLOWANCE_PANEL => {
+                    interests::subscribe_view(
+                        view.id,
+                        &[Interest::all(Topic::Models), allowance_ch],
                     );
                 }
                 CARD => {

@@ -19,8 +19,8 @@ use hal_sdk::{util::format_tokens, *};
 use crate::{
     FAKE_NOTE, UsagePlugin,
     allowance::{
-        AllowanceKeys, RenderCtx, build_summary_pills, group_by_provider, groups_status,
-        provider_card, summary_strip,
+        group_by_provider, groups_status, is_wide_touch, phone_allowance_body,
+        phone_allowance_header,
     },
     display_cost, display_signed_cost,
     model::{self, Axis, BarId, MarkerKind, Turn, Usage},
@@ -40,7 +40,7 @@ use crate::{
 
 /// Breakpoint (dp) above which the overview expands to 4-across KPIs and a
 /// 2-column provider/project split (Fold inner screen & tablets).
-const WIDE_WIDTH: f64 = 600.;
+pub(crate) const WIDE_WIDTH: f64 = 600.;
 /// Below this chart width (dp), tighten axis margins and shorten hourly labels.
 const COMPACT_CHART_WIDTH: f32 = 440.;
 /// Turns rendered per page in the drill-down breakdown (keeps wire trees small).
@@ -65,6 +65,7 @@ pub(crate) struct RemotePane {
     pub(crate) turns_page: usize,
     pub(crate) last_used: u64,
     pub(crate) allowance_opened: bool,
+    pub(crate) allowance_provider_filter: Option<String>,
     timeline_scene: Option<String>,
     timeline_key: Option<TimelineSceneKey>,
 }
@@ -79,6 +80,7 @@ impl RemotePane {
             turns_page: 0,
             last_used: tick,
             allowance_opened: false,
+            allowance_provider_filter: None,
             timeline_scene: None,
             timeline_key: None,
         }
@@ -214,6 +216,21 @@ impl UsagePlugin {
                 let remote = self.touch_remote_pane(view_id);
                 remote.overview.project_filter = None;
                 remote.overview.provider_filter = None;
+                host::request_render();
+            }
+            "allow-filter-provider" => {
+                let remote = self.touch_remote_pane(view_id);
+                let next = if remote.allowance_provider_filter.as_deref() == Some(arg) {
+                    None
+                } else {
+                    Some(arg.to_owned())
+                };
+                remote.allowance_provider_filter = next;
+                host::request_render();
+            }
+            "allow-clear-provider-filter" => {
+                let remote = self.touch_remote_pane(view_id);
+                remote.allowance_provider_filter = None;
                 host::request_render();
             }
             "source" => {
@@ -387,49 +404,56 @@ impl UsagePlugin {
 
     // ---- Phone allowance ---------------------------------------------------
 
-    fn phone_allowance_pane(&mut self, view: &ViewInfo, pane_key: &str) -> El {
+    /// Standalone phone/tablet Allowance panel (`hal.usage/allowance`), listed
+    /// as its own drawer entry next to Token usage.
+    pub(crate) fn phone_allowance_panel(&mut self, view: &ViewInfo) -> El {
+        let provider_filter = self.touch_remote_pane(view.id).allowance_provider_filter.clone();
+        let pane_key = format!("allowance-{}", phone_pane_key(view.id));
         let now = host::now();
         let emitted = self.allowance.emitted();
         self.maybe_refresh_phone_open(view.id, &emitted, now);
         self.arm_allowance_timer(&emitted);
 
-        let pane_w = if view.width > 0. { f64::from(view.width) } else { 360. };
-        let wide = pane_w >= WIDE_WIDTH;
-        let pad_x: f32 = if wide { 16. } else { 12. };
+        let wide = is_wide_touch(view);
+        let names = self.allowance.provider_names();
+        let groups = group_by_provider(&emitted, &names);
+        let header = phone_allowance_header(&groups, now, wide);
+        let body = phone_allowance_body(
+            &groups,
+            &self.allowance.unfolded,
+            provider_filter.as_deref(),
+            now,
+            wide,
+        );
 
+        div().size_full().flex_col().child(header).child(
+            div()
+                .id(format!("phone-allowance-panel-{pane_key}"))
+                .flex_1()
+                .min_h_0()
+                .scroll_y()
+                .child(body),
+        )
+    }
+
+    fn phone_allowance_pane(&mut self, view: &ViewInfo, pane_key: &str) -> El {
+        let provider_filter = self.touch_remote_pane(view.id).allowance_provider_filter.clone();
+        let now = host::now();
+        let emitted = self.allowance.emitted();
+        self.maybe_refresh_phone_open(view.id, &emitted, now);
+        self.arm_allowance_timer(&emitted);
+
+        let wide = is_wide_touch(view);
         let names = self.allowance.provider_names();
         let groups = group_by_provider(&emitted, &names);
         let (any_refreshing, _) = groups_status(&groups);
-
-        let empty_keys = AllowanceKeys::default();
-        let ctx = RenderCtx {
-            pane_key,
+        let body = phone_allowance_body(
+            &groups,
+            &self.allowance.unfolded,
+            provider_filter.as_deref(),
             now,
-            phone: true,
-            in_settings: false,
-            focused: None,
-            confirm: None,
-            unfolded: &self.allowance.unfolded,
-            notice: None,
-            keys: &empty_keys,
-        };
-
-        let body = if groups.is_empty() {
-            ui::empty_state("No allowance sources")
-                .icon("sliders")
-                .description(
-                    "Enable a provider plugin or proxy plugin on your Mac to see rate-limit \
-                     windows here.",
-                )
-                .into_el()
-        } else {
-            let pills = build_summary_pills(&groups, now);
-            let mut col = div().flex_col().gap(12.).px(pad_x).py(12.);
-            if !pills.is_empty() {
-                col = col.child(summary_strip(&pills, true));
-            }
-            col.children(groups.iter().map(|g| provider_card(g, &ctx)))
-        };
+            wide,
+        );
 
         div()
             .size_full()

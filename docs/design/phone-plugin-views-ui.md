@@ -498,9 +498,13 @@ flowchart LR
 | **Waiting (restart / reload)** | `MountedViewState.Gone(waiting = true)` | Keep the view handle mounted (do **not** unmount) and preserve the cache; show calm `"Loading <title>…"`. Automatically recovers when `mobile/core` remounts on the next catalog update. |
 | **Gone (final)** | `MountedViewState.Gone(waiting = false)` | Drop cached tree; show calm `"<title> isn't available"`, optional `reason` (max 4 lines), and `"Retry"` `TextButton` to remount from scratch. |
 
-### Token usage phone layout (`plugins/usage`, `FormFactor::Phone | FormFactor::Tablet`)
+### Token usage and Allowance phone layouts (`plugins/usage`, `FormFactor::Phone | FormFactor::Tablet`)
 
-`hal.usage` opts its `"pane"` panel in as an app-wide phone/tablet panel. When `matches!(view.form_factor, FormFactor::Phone | FormFactor::Tablet)`:
+`hal.usage` opts two app-wide panels into the phone drawer (`PanelScope::App`):
+- **`Token usage`** (`hal.usage/pane`, icon `"columns"`): Overview, Thread drill-down, and an in-view `Overview | Allowance` switcher.
+- **`Allowance`** (`hal.usage/allowance`, icon `"sliders"`, T-6h92): dedicated full-screen rate-limit allowance dashboard (`plugins/usage/src/allowance/phone.rs`) with urgent-first summary tiles (tap-to-filter when 2+ providers), 44 dp+ touch targets, stacked bucket/balance rows, read-only grouped reset offers (`"Reset on your Mac"`), `"Reset outcome unclear"` recovery cards with Refresh, error banners preserving cached bars, `"Set up on your Mac"` setup notes, folded `not-applicable` rows, and a two-column layout at Fold inner / tablet widths (`>= 600 dp` or `FormFactor::Tablet`).
+
+When `matches!(view.form_factor, FormFactor::Phone | FormFactor::Tablet)`:
 
 - **Isolated remote state:** Remote phone/tablet views store their state in a dedicated `HashMap<u64, RemotePane>` (capped at 64 entries with LRU eviction that clears uploaded vector scenes) rather than desktop's `Panes` slot map, so desktop `HostEvent::ViewsChanged` never prunes an active phone session, while `forget_threads()` still clears deleted threads from remote views.
 - **In-view navigation (no `hal.layouts`):** A remote view starts on `Source::Overview` regardless of its `panel:hal.usage/pane` reference. Tapping a thread switches `pane.source` to `Source::Thread(id)` directly inside the view; tapping Back returns to `Source::Overview`. Never calls `hal.layouts` `show-instead`, `host::open`, `host::focus_view_itself`, or desktop keyboard claims.

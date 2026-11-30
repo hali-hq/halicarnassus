@@ -1,4 +1,4 @@
-//! Desktop, phone, Settings card, and session-meter view builders for
+//! Desktop, Settings card, and session-meter view builders for
 //! `hal.allowance/v1`.
 
 use std::collections::HashSet;
@@ -11,9 +11,9 @@ use hal_sdk::{
 use super::{
     ConfirmState, SourceKey,
     model::{
-        ProviderGroup, SessionMeter, SummaryPill, balance_row_labels, balance_window_passed,
-        bucket_refill_text, encode_args, level_color, normalize_provider, origin_label, source_key,
-        source_node_id, sources_status,
+        ProviderGroup, SessionMeter, SummaryPill, balance_refill_text, balance_row_labels,
+        balance_window_passed, bucket_refill_text, encode_args, level_color, normalize_provider,
+        origin_label, source_key, source_node_id, sources_status,
     },
     resets::render_resets,
 };
@@ -42,7 +42,6 @@ pub(crate) struct AllowanceKeys {
 pub(crate) struct RenderCtx<'a> {
     pub pane_key: &'a str,
     pub now: u64,
-    pub phone: bool,
     pub in_settings: bool,
     pub focused: Option<&'a SourceKey>,
     pub confirm: Option<&'a ConfirmState>,
@@ -222,7 +221,7 @@ pub(crate) fn allowance_hints(
 }
 
 /// Top summary strip answering "can I keep working?", sorted most urgent first.
-pub(crate) fn summary_strip(pills: &[SummaryPill], phone: bool) -> El {
+pub(crate) fn summary_strip(pills: &[SummaryPill]) -> El {
     div().flex_row().flex_wrap().gap(8.).children(pills.iter().map(|pill| {
         let border = if pill.has_unknown_attempt || pill.color == "warning" {
             faded("warning", 0.4)
@@ -244,14 +243,14 @@ pub(crate) fn summary_strip(pills: &[SummaryPill], phone: bool) -> El {
             .flex_row()
             .items_center()
             .gap(6.)
-            .px(if phone { 12. } else { 10. })
-            .py(if phone { 8. } else { 6. })
-            .when(phone, |d| d.min_h(44.))
+            .px(10.)
+            .py(6.)
             .rounded(ui::CARD_RADIUS)
             .bg(bg)
             .border_1()
             .border_color(border)
-            .when(!phone, |d| d.hover(|s| s.bg("surface-hover")).cursor_pointer())
+            .hover(|s| s.bg("surface-hover"))
+            .cursor_pointer()
             .on_click(jump)
             .child(icon(pill.icon).size(13.).text_color(if pill.urgent {
                 pill.color
@@ -291,65 +290,56 @@ pub(crate) fn provider_card(group: &ProviderGroup, ctx: &RenderCtx<'_>) -> El {
         format!("Refresh {} ({})", group.title, ctx.keys.refresh)
     };
 
-    let header =
-        div()
-            .flex_row()
-            .items_center()
-            .gap(8.)
-            .child(icon(group.icon).size(15.).text_color("accent"))
-            .child(
-                text(group.title.clone())
-                    .when(ctx.phone, |t| t.text_size(15.))
-                    .when(!ctx.phone, Styled::text_sm)
-                    .semibold()
-                    .text_color("text"),
-            )
-            .when(group.live.len() > 1, |d| {
-                d.child(ui::badge(format!("{} accounts", group.live.len())).into_el())
-            })
-            .child(div().flex_1())
-            .when_some(latest_fetched, |d, at| {
-                d.child(
-                    text(format!("Updated {}", allowance::age(at, ctx.now)))
-                        .text_xs()
-                        .text_color("text-faint")
-                        .nowrap(),
-                )
-            })
-            .child(if any_refreshing {
-                div().flex_row().items_center().gap(5.).child(spinner()).when(!ctx.phone, |d| {
-                    d.child(text("Checking…").text_xs().text_color("text-muted"))
-                })
-            } else {
-                let mut btn = div()
-                    .flex_none()
-                    .flex_row()
-                    .items_center()
-                    .gap(4.)
-                    .px(if ctx.phone { 12. } else { 7. })
-                    .py(if ctx.phone { 6. } else { 3. })
-                    .when(ctx.phone, |d| d.min_h(44.))
-                    .rounded(if ctx.phone { ui::CONTROL_RADIUS } else { ui::MENU_ITEM_RADIUS })
-                    .border_1()
-                    .border_color("border")
+    let header = div()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .child(icon(group.icon).size(15.).text_color("accent"))
+        .child(text(group.title.clone()).text_sm().semibold().text_color("text"))
+        .when(group.live.len() > 1, |d| {
+            d.child(ui::badge(format!("{} accounts", group.live.len())).into_el())
+        })
+        .child(div().flex_1())
+        .when_some(latest_fetched, |d, at| {
+            d.child(
+                text(format!("Updated {}", allowance::age(at, ctx.now)))
                     .text_xs()
-                    .text_color("text-muted")
-                    .on_click(action("allow-refresh-provider", &group.provider))
-                    .child(icon("refresh").size(12.))
-                    .child("Refresh");
-                if !ctx.phone {
-                    btn = btn
-                        .hover(|s| s.bg("surface-hover").text_color("text"))
-                        .cursor_pointer()
-                        .tooltip(refresh_tip);
-                }
-                btn
-            });
+                    .text_color("text-faint")
+                    .nowrap(),
+            )
+        })
+        .child(if any_refreshing {
+            div()
+                .flex_row()
+                .items_center()
+                .gap(5.)
+                .child(spinner())
+                .child(text("Checking…").text_xs().text_color("text-muted"))
+        } else {
+            div()
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .gap(4.)
+                .px(7.)
+                .py(3.)
+                .rounded(ui::MENU_ITEM_RADIUS)
+                .border_1()
+                .border_color("border")
+                .text_xs()
+                .text_color("text-muted")
+                .hover(|s| s.bg("surface-hover").text_color("text"))
+                .cursor_pointer()
+                .tooltip(refresh_tip)
+                .on_click(action("allow-refresh-provider", &group.provider))
+                .child(icon("refresh").size(12.))
+                .child("Refresh")
+        });
 
     div()
         .flex_col()
         .gap(10.)
-        .p(if ctx.phone { 12. } else { 14. })
+        .p(14.)
         .rounded(ui::MENU_RADIUS)
         .bg("surface")
         .border_1()
@@ -419,9 +409,7 @@ fn account_header_row(
     }
     for b in &source.badges {
         let mut badge = ui::badge(b.label.clone());
-        if !ctx.phone
-            && let Some(detail) = &b.detail
-        {
+        if let Some(detail) = &b.detail {
             badge = badge.tooltip(detail.clone());
         }
         badges_row = badges_row.child(badge.into_el());
@@ -432,13 +420,7 @@ fn account_header_row(
         .flex_wrap()
         .items_center()
         .gap(6.)
-        .child(
-            text(account_title)
-                .when(ctx.phone, |t| t.text_size(14.))
-                .when(!ctx.phone, Styled::text_xs)
-                .semibold()
-                .text_color("text"),
-        )
+        .child(text(account_title).text_xs().semibold().text_color("text"))
         .child(badges_row)
         .child(div().flex_1())
         .when(source.state == State::Refreshing, |d| {
@@ -466,7 +448,7 @@ fn account_block(
 ) -> El {
     let source = &emitted.source;
     let key = source_key(emitted);
-    let is_focused = !ctx.phone && !ctx.in_settings && ctx.focused == Some(&key);
+    let is_focused = !ctx.in_settings && ctx.focused == Some(&key);
     let node_id = source_node_id(ctx.pane_key, &emitted.plugin, &source.id);
     let bg = if ctx.in_settings { "surface" } else { "app-bg" };
 
@@ -479,34 +461,22 @@ fn account_block(
         .bg(bg)
         .border_1()
         .border_color(if is_focused { "accent" } else { "border" })
-        .when(!ctx.phone && !ctx.in_settings, |d| {
+        .when(!ctx.in_settings, |d| {
             d.on_click(action("allow-focus", encode_args(&[&emitted.plugin, &source.id])))
         })
         .child(account_header_row(source, provider_name, multi_account, ctx));
-
-    // On phone (no hover tooltips), show badge details inline when present.
-    if ctx.phone {
-        let badge_details: Vec<String> = source
-            .badges
-            .iter()
-            .filter_map(|b| b.detail.as_ref().map(|d| format!("{}: {d}", b.label)))
-            .collect();
-        if !badge_details.is_empty() {
-            block = block.child(text(badge_details.join(" · ")).text_xs().text_color("text-faint"));
-        }
-    }
 
     // Inline status banners (error / needs-setup / idle). Always keep cached
     // groups & balances visible beneath error or refreshing banners.
     match &source.state {
         State::Error(msg) => {
-            block = block.child(error_banner(emitted, msg, ctx.phone));
+            block = block.child(error_banner(emitted, msg));
         }
         State::NeedsSetup(msg) => {
             block = block.child(needs_setup_banner(emitted, msg, is_focused, ctx));
         }
         State::Idle if source.groups.is_empty() && source.balances.is_empty() => {
-            block = block.child(never_fetched_row(emitted, ctx.phone));
+            block = block.child(never_fetched_row(emitted));
         }
         _ => {}
     }
@@ -573,7 +543,7 @@ fn account_block(
     block
 }
 
-fn error_banner(emitted: &Emitted, msg: &str, phone: bool) -> El {
+fn error_banner(emitted: &Emitted, msg: &str) -> El {
     let text_msg = if msg.is_empty() { "Couldn't read allowance." } else { msg };
     let retry_act =
         action("allow-refresh-source", encode_args(&[&emitted.plugin, &emitted.source.id]));
@@ -594,15 +564,15 @@ fn error_banner(emitted: &Emitted, msg: &str, phone: bool) -> El {
                 .flex_none()
                 .flex_row()
                 .items_center()
-                .px(if phone { 10. } else { 7. })
-                .py(if phone { 6. } else { 3. })
-                .when(phone, |d| d.min_h(44.))
-                .rounded(if phone { ui::CONTROL_RADIUS } else { ui::MENU_ITEM_RADIUS })
+                .px(7.)
+                .py(3.)
+                .rounded(ui::MENU_ITEM_RADIUS)
                 .border_1()
                 .border_color(faded("danger", 0.4))
                 .text_xs()
                 .text_color("danger")
-                .when(!phone, |d| d.hover(|s| s.bg(faded("danger", 0.14))).cursor_pointer())
+                .hover(|s| s.bg(faded("danger", 0.14)))
+                .cursor_pointer()
                 .on_click(retry_act)
                 .child("Retry"),
         )
@@ -621,18 +591,8 @@ fn needs_setup_banner(emitted: &Emitted, msg: &str, is_focused: bool, ctx: &Rend
         .border_1()
         .border_color(faded("warning", 0.35))
         .child(icon("sliders").size(14.).text_color("warning").flex_none())
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex_col()
-                .gap(2.)
-                .child(text(body.to_owned()).text_xs().text_color("text"))
-                .when(ctx.phone, |d| {
-                    d.child(text("Set up on your Mac").text_xs().medium().text_color("warning"))
-                }),
-        );
-    if !ctx.phone && !ctx.in_settings {
+        .child(text(body.to_owned()).flex_1().min_w_0().text_xs().text_color("text"));
+    if !ctx.in_settings {
         row = row.child(
             div()
                 .flex_none()
@@ -659,7 +619,7 @@ fn needs_setup_banner(emitted: &Emitted, msg: &str, is_focused: bool, ctx: &Rend
     row
 }
 
-fn never_fetched_row(emitted: &Emitted, phone: bool) -> El {
+fn never_fetched_row(emitted: &Emitted) -> El {
     let act = action("allow-refresh-source", encode_args(&[&emitted.plugin, &emitted.source.id]));
     div()
         .flex_row()
@@ -671,17 +631,15 @@ fn never_fetched_row(emitted: &Emitted, phone: bool) -> El {
                 .flex_none()
                 .flex_row()
                 .items_center()
-                .px(if phone { 12. } else { 8. })
-                .py(if phone { 6. } else { 3. })
-                .when(phone, |d| d.min_h(44.))
-                .rounded(if phone { ui::CONTROL_RADIUS } else { ui::MENU_ITEM_RADIUS })
+                .px(8.)
+                .py(3.)
+                .rounded(ui::MENU_ITEM_RADIUS)
                 .border_1()
                 .border_color("border")
                 .text_xs()
                 .text_color("text-muted")
-                .when(!phone, |d| {
-                    d.hover(|s| s.bg("surface-hover").text_color("text")).cursor_pointer()
-                })
+                .hover(|s| s.bg("surface-hover").text_color("text"))
+                .cursor_pointer()
                 .on_click(act)
                 .child("Check now"),
         )
@@ -689,7 +647,7 @@ fn never_fetched_row(emitted: &Emitted, phone: bool) -> El {
 
 fn folded_not_applicable_row(emitted: &Emitted, ctx: &RenderCtx<'_>) -> El {
     let key = source_key(emitted);
-    let is_focused = !ctx.phone && !ctx.in_settings && ctx.focused == Some(&key);
+    let is_focused = !ctx.in_settings && ctx.focused == Some(&key);
     let node_id = source_node_id(ctx.pane_key, &emitted.plugin, &emitted.source.id);
     let origin = origin_label(&emitted.source.origin);
     let reason = match &emitted.source.state {
@@ -704,12 +662,12 @@ fn folded_not_applicable_row(emitted: &Emitted, ctx: &RenderCtx<'_>) -> El {
         .items_center()
         .gap(6.)
         .px(10.)
-        .py(if ctx.phone { 8. } else { 6. })
-        .when(ctx.phone, |d| d.min_h(44.))
+        .py(6.)
         .rounded(ui::CARD_RADIUS)
         .border_1()
         .border_color(if is_focused { "accent" } else { "border" })
-        .when(!ctx.phone, |d| d.hover(|s| s.bg("surface-hover")).cursor_pointer())
+        .hover(|s| s.bg("surface-hover"))
+        .cursor_pointer()
         .on_click(toggle)
         .child(icon("chevron-right").size(12.).text_color("text-faint").flex_none())
         .when(!origin.is_empty(), |d| d.child(ui::badge(origin).into_el()))
@@ -729,7 +687,7 @@ fn folded_not_applicable_row(emitted: &Emitted, ctx: &RenderCtx<'_>) -> El {
 fn expanded_not_applicable_block(emitted: &Emitted, can_fold: bool, ctx: &RenderCtx<'_>) -> El {
     let source = &emitted.source;
     let key = source_key(emitted);
-    let is_focused = !ctx.phone && !ctx.in_settings && ctx.focused == Some(&key);
+    let is_focused = !ctx.in_settings && ctx.focused == Some(&key);
     let node_id = source_node_id(ctx.pane_key, &emitted.plugin, &source.id);
     let origin = origin_label(&source.origin);
     let reason = match &source.state {
@@ -745,8 +703,7 @@ fn expanded_not_applicable_block(emitted: &Emitted, can_fold: bool, ctx: &Render
         .items_center()
         .gap(6.)
         .when(can_fold, |d| {
-            d.when(ctx.phone, |d| d.min_h(44.))
-                .when(!ctx.phone, |d| d.cursor_pointer())
+            d.cursor_pointer()
                 .on_click(toggle)
                 .child(icon("chevron-down").size(12.).text_color("text-faint").flex_none())
         })
@@ -760,17 +717,15 @@ fn expanded_not_applicable_block(emitted: &Emitted, can_fold: bool, ctx: &Render
                 .flex_none()
                 .flex_row()
                 .items_center()
-                .px(if ctx.phone { 10. } else { 7. })
-                .py(if ctx.phone { 6. } else { 2. })
-                .when(ctx.phone, |d| d.min_h(44.))
-                .rounded(if ctx.phone { ui::CONTROL_RADIUS } else { ui::MENU_ITEM_RADIUS })
+                .px(7.)
+                .py(2.)
+                .rounded(ui::MENU_ITEM_RADIUS)
                 .border_1()
                 .border_color("border")
                 .text_xs()
                 .text_color("text-faint")
-                .when(!ctx.phone, |d| {
-                    d.hover(|s| s.bg("surface-hover").text_color("text")).cursor_pointer()
-                })
+                .hover(|s| s.bg("surface-hover").text_color("text"))
+                .cursor_pointer()
                 .on_click(refresh)
                 .child("Refresh"),
         );
@@ -890,13 +845,7 @@ fn render_bucket(bucket: &Bucket, fetched_at: Option<u64>, now: u64) -> El {
 fn render_balance(bal: &Balance, fetched_at: Option<u64>, now: u64) -> El {
     let (spent_note, right_val, right_color) = balance_row_labels(bal);
     let passed = balance_window_passed(bal, fetched_at, now);
-    let refill = if passed {
-        Some(("Window passed: refresh".to_owned(), true))
-    } else {
-        bal.resets_at
-            .and_then(|at| allowance::countdown(at, now))
-            .map(|cd| (format!("Refills in {cd}"), false))
-    };
+    let refill = balance_refill_text(bal, fetched_at, now);
 
     let mut col = div().flex_col().gap(5.).child(
         div()

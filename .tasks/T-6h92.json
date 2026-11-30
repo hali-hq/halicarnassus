@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796069365,
+      "by": "Paulius Imbrasas",
+      "text": "Landed on main (squash of branch allowance-phone, f40a823f), designed and built by a Gemini 4 Neon worker and checked in the Android emulator. A phone-only panel `hal.usage/allowance` (`.phone_only_in(.., PanelScope::App)`, icon `sliders`) lists Allowance in the phone drawer next to Token usage; Token usage keeps its Overview | Allowance switcher. New phone/tablet layout `plugins/usage/src/allowance/phone.rs`: one column on phones, two on the Fold's inner screen; 44 px targets, no hover; urgent-first summary tiles that filter by provider; bars with refill times; resets read-only (\"Reset on your Mac\", grouped counts); unknown attempts, errors with old bars, needs-setup and never-checked states. Shared helpers in `model.rs`; dead phone branches removed from the Mac view. Skipped the optional meter beside conversations (a mostly empty tab on the phone). Reviewed by an independent rust-review agent over three rounds, signed off; the user saw the emulator screenshots. Needed two platform changes: phone-only panels (T-jd8z, landed) and nested panels on the phone (T-dh55, in progress).",
+      "thread": "Usage Dashboard Plugin Design"
+    }
+  ],
   "created": 1796066383,
   "description": "The Allowance tab (T-7idz) has a phone branch in `plugins/usage/src/phone.rs` (an Overview | Allowance switcher inside the Usage drawer entry), but it was only checked with unit tests and the user doesn't see the allowance on the phone. Make it visible and good there. Asked for by the user on 2026-11-30.\n\n**Where:**\n- Its own entry in the phone drawer's Panels section, next to Token usage: a phone-only panel of `hal.usage` (e.g. `hal.usage/allowance`) with `.on_phone_in(.., PanelScope::App)` and a `panel_icon`. Keep the switcher inside Token usage too.\n- Optionally, the one-line meter beside a conversation (Thread scope), if it fits the phone's conversation panels; skip it if it doesn't read well.\n\n**Layout:** designed for the phone, not the Mac view squeezed: one column, rows and buttons at least 44 px, nothing hover-only. A compact summary (most urgent provider first), then provider sections with each account's windows, refill times, plan and origin badges. Resets are read-only on the phone (\"Reset on your Mac\" with what's available, e.g. \"Full reset · 3 left\"); Refresh works. Unknown attempts, errors with old bars, needs-setup (\"Set up on your Mac\") and never-fetched states all read clearly. Tablet and the Fold's inner screen (`FormFactor::Tablet`, wider) can use two columns.\n\n**Check it on a phone rendering:** the Android emulator against a background test instance with canned allowance publications (a test-only plugin in the instance's own plugin folder, never in the repo), per `mobile/android/README.md`; screenshots of phone width and the Fold's inner width, light and dark. Plugin-only: if the phone lacks a node kind or style this needs, say so before changing the Android app.\n\nSpec for the data and states: T-xuwc (closed) and T-7idz's closing comment.",
   "id": "T-6h92",
@@ -9,7 +16,7 @@
   ],
   "priority": 3,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Allowance on the phone: its own drawer entry and a phone layout",
-  "updated": 1796066383
+  "updated": 1796069365
 }
