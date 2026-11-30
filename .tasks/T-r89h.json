@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1796079735,
+  "description": "Remote access refuses to run on a tagged Tailscale device (`src/remote/mod.rs`: \"This Mac is a tagged Tailscale device… needs it signed in as your own user, so only your devices can reach it\"). The server checks that a connecting device belongs to the same Tailscale user as itself, and a tagged node has no user. Cloud VMs are often joined with tagged auth keys, so a headless server (T-m53m) set up that way can't take phones. Options: require the VM to be signed in as the user (documented in docs/linux-server.md today), or accept a tagged server with an allowed-users list in settings. Needs a decision: it changes who can reach the server.",
+  "id": "T-r89h",
+  "labels": [
+    "remote",
+    "linux"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "backlog",
+  "title": "Remote access from a tagged Tailscale device (VM servers)",
+  "updated": 1796079735
+}
