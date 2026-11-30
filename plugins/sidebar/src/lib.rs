@@ -23,6 +23,9 @@ const DEFAULT_LIMIT: usize = 10;
 const LIMITS: [usize; 4] = [5, 10, 20, 50];
 /// `session`: the projects showing all their threads (paths).
 const EXPANDED_KEY: &str = "expanded";
+/// `host::kv_*`: the threads whose subthreads the user folded away, one id
+/// a line. Kept across restarts.
+const FOLDED_KEY: &str = "folded-threads";
 /// The thread list's scrolling box, for `scroll_to_child`.
 const LIST: &str = "sidebar-scroll";
 /// Where plugins add sections of their own above the projects (`extend`),
@@ -41,8 +44,12 @@ const KEYS: [(&str, &str, &[&str]); 12] = [
     ("prev", "Sidebar: Previous row", &["up", "k"]),
     ("open", "Sidebar: Open the thread, or fold the project", &["enter", "o"]),
     ("open-choosing", "Sidebar: Open the thread in a new pane you place", &["cmd-enter"]),
-    ("fold", "Sidebar: Fold the project (from a thread: go to its project)", &["left", "h"]),
-    ("unfold", "Sidebar: Unfold the project", &["right", "l"]),
+    (
+        "fold",
+        "Sidebar: Fold the project or the thread's subthreads (else: go to its project)",
+        &["left", "h"],
+    ),
+    ("unfold", "Sidebar: Unfold the project or the thread's subthreads", &["right", "l"]),
     ("new-in", "Sidebar: New thread in the project", &["n"]),
     ("rename", "Sidebar: Rename the thread", &["r"]),
     ("fork", "Sidebar: Fork the thread", &["f"]),
@@ -78,6 +85,8 @@ struct Sidebar {
     limit: Option<usize>,
     /// Projects showing all their threads past the limit ("Show more").
     expanded: Vec<String>,
+    /// Threads whose subthreads the user folded away ([`FOLDED_KEY`]).
+    folded: Vec<String>,
     /// The thread whose right-click menu is open.
     menu: Option<String>,
     /// The project whose right-click menu is open.
@@ -96,6 +105,9 @@ struct Sidebar {
     /// The list's rows as last drawn, each with its project's index (the
     /// scrolling box's child that holds it).
     entries: Vec<(Entry, usize)>,
+    /// The threads listed with subthreads, and whether those are folded
+    /// away, for the fold keys.
+    thread_folds: Vec<(String, bool)>,
     /// What `KEYS` are bound to (read on first render, again once rebound).
     keys: Option<Vec<(&'static str, Vec<String>)>>,
 }
@@ -176,6 +188,9 @@ impl Plugin for Sidebar {
             self.collapsed = collapsed;
         }
         self.limit = parse_limit(host::kv_get(LIMIT_KEY).as_deref());
+        self.folded = host::kv_get(FOLDED_KEY)
+            .map(|f| f.lines().map(str::to_owned).collect())
+            .unwrap_or_default();
         self.scope.load();
         self.expanded = session::load(EXPANDED_KEY).unwrap_or_default();
         // Every thread's title, status, background tasks and place, the
@@ -273,6 +288,7 @@ impl Plugin for Sidebar {
         let cursor = (host::focused_view() == Some(view.id)).then(|| self.cursor.clone()).flatten();
         let on = |entry: &Entry| cursor.as_ref() == Some(entry);
         let mut entries = Vec::new();
+        let mut thread_folds = Vec::new();
 
         // The header's search: each word in the thread's title or its
         // project's name. Sections (other plugins' lists) can't be
@@ -372,28 +388,35 @@ impl Plugin for Sidebar {
                 };
                 let limit = if expanded || searching { None } else { self.limit };
                 let (nested, pinned) = nest(&rows, &project.pinned);
+                // A search shows every match, folded or not.
+                let folded: &[String] = if searching { &[] } else { &self.folded };
+                let (nested, pinned) = fold(nested, pinned, folded, keep);
                 let (shown, hidden) = limit_rows(nested.clone(), pinned, limit, keep);
                 if pinned > 0 {
-                    group = group.child(pinned_header(&project.path));
+                    group = group.child(section_label(&project.path, true));
                 }
-                for (ix, Row { thread, depth, latest }) in shown.into_iter().enumerate() {
+                for (ix, row) in shown.into_iter().enumerate() {
+                    let thread = row.thread;
+                    if ix == pinned && pinned > 0 {
+                        group = group.child(section_label(&project.path, false));
+                    }
                     let active = active.as_deref() == Some(&thread.id);
                     let location = host::thread_location(&thread.id);
                     let entry = Entry::Thread(thread.id.clone());
                     let shown = Shown::of(&thread.id, &open, &elsewhere);
-                    group = group.child(
-                        self.thread_row(
-                            thread,
-                            Place { depth, pinned: project.pinned.contains(&thread.id), latest },
-                            location.as_ref(),
-                            active,
-                            shown,
-                            on(&entry),
-                            now,
-                        )
-                        // A gap between the pinned threads and the rest.
-                        .when(ix == pinned && pinned > 0, |d| d.mt(6.)),
-                    );
+                    let place = Place { row, pinned: project.pinned.contains(&thread.id) };
+                    if row.subthreads > 0 {
+                        thread_folds.push((thread.id.clone(), place.folded()));
+                    }
+                    group = group.child(self.thread_row(
+                        thread,
+                        place,
+                        location.as_ref(),
+                        active,
+                        shown,
+                        on(&entry),
+                        now,
+                    ));
                     entries.push((entry, group_ix));
                 }
                 // "Show fewer" only where the limit would hide some.
@@ -421,6 +444,7 @@ impl Plugin for Sidebar {
             !entries.iter().any(|(e, _)| matches!(e, Entry::Thread(t) if *t == moving.thread))
         });
         self.entries = entries;
+        self.thread_folds = thread_folds;
 
         div()
             .size_full()
@@ -486,6 +510,10 @@ impl Plugin for Sidebar {
                     } else if let Some(project) = drop.action.strip_prefix("pin-last:") {
                         if in_project(project, dragged) {
                             host::pin_thread(dragged, None);
+                        }
+                    } else if let Some(project) = drop.action.strip_prefix("unpin-on:") {
+                        if in_project(project, dragged) {
+                            host::unpin_thread(dragged);
                         }
                     } else if let Some(project) = drop.action.strip_prefix("thread-to-top:") {
                         // From another project: it moves to this one's folder.
@@ -788,6 +816,10 @@ impl Plugin for Sidebar {
                 self.menu = None;
                 host::unpin_thread(arg);
             }
+            "fold-thread" | "unfold-thread" => {
+                self.menu = None;
+                self.set_folded(arg, name == "fold-thread");
+            }
             "rename-done" => {
                 if let Some(rename) = self.renaming.take_if(|r| r.thread == arg) {
                     host::rename_thread(&rename.thread, &rename.text);
@@ -993,8 +1025,14 @@ impl Sidebar {
             ("open", Entry::More(path)) => action("show-more", path),
             ("open-choosing", Entry::Thread(id)) => action("open-choosing", id),
             ("fold", Entry::Project(path)) if !folded(path) => action("toggle-project", path),
+            ("fold", Entry::Thread(id)) if self.thread_fold(id) == Some(false) => {
+                action("fold-thread", id)
+            }
             ("fold", _) => return self.move_cursor(project.map(Entry::Project)),
             ("unfold", Entry::Project(path)) if folded(path) => action("toggle-project", path),
+            ("unfold", Entry::Thread(id)) if self.thread_fold(id) == Some(true) => {
+                action("unfold-thread", id)
+            }
             ("new-in", _) => match project {
                 Some(path) => action("new-in", &path),
                 None => return,
@@ -1082,6 +1120,38 @@ impl Shown {
 }
 
 impl Sidebar {
+    /// Fold thread `id`'s subthreads away, or bring them back: unfolding
+    /// it unfolds the threads it's under too, since their folds hide its
+    /// subthreads as well. Saved, for threads that are still around.
+    fn set_folded(&mut self, id: &str, fold: bool) {
+        let threads = host::threads();
+        if fold {
+            if !self.folded.iter().any(|f| f == id) {
+                self.folded.push(id.to_owned());
+            }
+        } else {
+            let mut at = Some(id);
+            // A cycle can't come from the host, but don't loop on one.
+            for _ in 0..=threads.len() {
+                let Some(id) = at else { break };
+                self.folded.retain(|f| f != id);
+                at = threads.iter().find(|t| t.id == id).and_then(|t| match &t.parent {
+                    Some(ThreadParent::Thread(parent)) => Some(parent.as_str()),
+                    _ => None,
+                });
+            }
+        }
+        self.folded.retain(|f| threads.iter().any(|t| &t.id == f));
+        let saved = (!self.folded.is_empty()).then(|| self.folded.join("\n"));
+        host::kv_set(FOLDED_KEY, saved.as_deref());
+    }
+
+    /// Whether thread `id`'s subthreads are folded away, if it's listed
+    /// with some.
+    fn thread_fold(&self, id: &str) -> Option<bool> {
+        self.thread_folds.iter().find(|(t, _)| t == id).map(|(_, folded)| *folded)
+    }
+
     /// Show all of a project's threads, or back to the limit.
     fn toggle_more(&mut self, project: &str) {
         if let Some(ix) = self.expanded.iter().position(|p| p == project) {
@@ -1158,7 +1228,7 @@ impl Sidebar {
     ) -> El {
         let open = shown == Shown::Here;
         let hovered = self.hovered.as_deref() == Some(&thread.id);
-        let indent = INDENT * place.depth.min(MAX_DEPTH) as f32;
+        let indent = INDENT * place.row.depth.min(MAX_DEPTH) as f32;
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
         let running = thread.status == ThreadStatus::Running;
         // Idle, but with work still going in the background (commands,
@@ -1193,6 +1263,33 @@ impl Sidebar {
             .when(active, |d| d.bg("surface-raised").text_color("text"))
             .when(!active && open, |d| d.text_color("text"))
             .when(!active && !open, |d| d.text_color("text-muted"))
+            // Fold its subthreads away, or bring them back.
+            .when(place.row.subthreads > 0 && !renaming, |d| {
+                d.child(
+                    // Centered on the row, whatever its text's height.
+                    div()
+                        .absolute()
+                        .left(indent)
+                        .top(0.)
+                        .bottom(0.)
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            icon_button(if place.folded() {
+                                "chevron-right"
+                            } else {
+                                "chevron-down"
+                            })
+                            .size(14.)
+                            .tooltip(if place.folded() {
+                                "Expand subthreads"
+                            } else {
+                                "Collapse subthreads"
+                            })
+                            .on_click(place.fold_action(&thread.id)),
+                        ),
+                )
+            })
             .when(open, |d| {
                 d.child(
                     div()
@@ -1281,6 +1378,25 @@ impl Sidebar {
                         .child(name.to_owned()),
                 )
             })
+            // Folded: how many subthreads it hides.
+            .when(place.row.hidden > 0 && !renaming, |d| {
+                let hidden = place.row.hidden;
+                d.child(
+                    div()
+                        .flex_none()
+                        .px(5.)
+                        .rounded_full()
+                        .bg("surface-raised")
+                        .text_xs()
+                        .text_color("text-faint")
+                        .tooltip(if hidden == 1 {
+                            "1 subthread hidden".to_owned()
+                        } else {
+                            format!("{hidden} subthreads hidden")
+                        })
+                        .child(hidden.to_string()),
+                )
+            })
             .child(if renaming {
                 div()
             } else if thread.needs_input {
@@ -1327,12 +1443,12 @@ impl Sidebar {
                     )
             } else {
                 // Its subthreads' activity counts, as for its place.
-                text(util::short_age(now.saturating_sub(place.latest)))
+                text(util::short_age(now.saturating_sub(place.row.latest)))
                     .text_xs()
                     .text_color("text-faint")
             })
             .when(self.menu.as_deref() == Some(thread.id.as_str()), |d| {
-                d.child(row_menu(thread, place.pinned))
+                d.child(row_menu(thread, place))
             })
             .when_some(self.moving.as_ref().filter(|m| m.thread == thread.id), |d, m| {
                 d.child(move_menu(m))
@@ -1591,6 +1707,70 @@ struct Row<'a> {
     thread: &'a ThreadSummary,
     depth: usize,
     latest: u64,
+    /// How many threads are nested under it ([`fold`] counts them).
+    subthreads: usize,
+    /// How many of those its fold hides.
+    hidden: usize,
+}
+
+impl<'a> Row<'a> {
+    fn new(thread: &'a ThreadSummary, depth: usize, latest: u64) -> Self {
+        Row { thread, depth, latest, subthreads: 0, hidden: 0 }
+    }
+}
+
+/// `rows` (from [`nest`]) without what's nested under the `folded`
+/// threads, but for threads to `keep` in sight, and the ones they're
+/// under. Each row says how many threads are under it and how many of
+/// them went (so a row a fold above it left in sight shows as folded
+/// too). Also how many of the first `pinned` rows are left.
+fn fold<'a>(
+    mut rows: Vec<Row<'a>>,
+    pinned: usize,
+    folded: &[String],
+    keep: impl Fn(&ThreadSummary) -> bool,
+) -> (Vec<Row<'a>>, usize) {
+    let n = rows.len();
+    // Where each row's subtree ends: at the next row no deeper than it.
+    let mut ends = vec![n; n];
+    let mut open: Vec<usize> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        while let Some(&top) = open.last().filter(|&&top| rows[top].depth >= row.depth) {
+            ends[top] = i;
+            open.pop();
+        }
+        open.push(i);
+    }
+    // How many rows to keep come before each: a subtree has one when
+    // the count grows across it.
+    let mut kept = vec![0; n + 1];
+    for (i, row) in rows.iter().enumerate() {
+        kept[i + 1] = kept[i] + usize::from(keep(row.thread));
+    }
+    let mut show = vec![true; n];
+    // The fold that hid each row: always one of the threads it's under.
+    let mut by = vec![usize::MAX; n];
+    for i in 0..n {
+        if show[i] && folded.contains(&rows[i].thread.id) {
+            for k in i + 1..ends[i] {
+                let shown = kept[ends[k]] > kept[k];
+                if !shown && show[k] {
+                    by[k] = i;
+                }
+                show[k] = shown;
+            }
+        }
+    }
+    // Each row says what's under it, and what of that its own fold or one
+    // above it hides (`by[k] <= i`: `i` or a thread `i` is under, since
+    // both are above `k`). A fold further down is that row's to show.
+    for i in 0..n {
+        rows[i].subthreads = ends[i] - i - 1;
+        rows[i].hidden = (i + 1..ends[i]).filter(|&k| !show[k] && by[k] <= i).count();
+    }
+    let pinned = show[..pinned.min(n)].iter().filter(|s| **s).count();
+    let rows = rows.into_iter().zip(show).filter_map(|(row, show)| show.then_some(row)).collect();
+    (rows, pinned)
 }
 
 /// A project's list: `rows` with each thread started by another one right
@@ -1637,7 +1817,7 @@ fn nest<'a>(rows: &[&'a ThreadSummary], pinned: &[String]) -> (Vec<Row<'a>>, usi
             if !seen.insert(thread.id.as_str()) {
                 continue;
             }
-            out.push(Row { thread, depth, latest: at(thread) });
+            out.push(Row::new(thread, depth, at(thread)));
             if let Some(kids) = children.get(thread.id.as_str()) {
                 stack.extend(kids.iter().rev().map(|c| (*c, depth + 1)));
             }
@@ -1653,7 +1833,7 @@ fn nest<'a>(rows: &[&'a ThreadSummary], pinned: &[String]) -> (Vec<Row<'a>>, usi
     // Threads in a cycle have no root: show them anyway.
     for thread in rows {
         if seen.insert(thread.id.as_str()) {
-            out.push(Row { thread, depth: 0, latest: at(thread) });
+            out.push(Row::new(thread, 0, at(thread)));
         }
     }
     (out, pinned_rows)
@@ -1682,33 +1862,60 @@ fn subtree_latest<'a>(
 
 /// Where a thread's row sits in its project's list.
 #[derive(Clone, Copy)]
-struct Place {
-    /// How many parents up (nested rows indent).
-    depth: usize,
+struct Place<'a> {
+    /// Its depth, activity and subthreads.
+    row: Row<'a>,
     /// It's one of the project's pinned threads (not just under one).
     pinned: bool,
-    /// When it or its subthreads last had activity, for its age.
-    latest: u64,
 }
 
-/// Above a project's pinned threads. A thread dropped on it is pinned last.
-fn pinned_header(project: &str) -> El {
+impl Place<'_> {
+    /// Some of its subthreads are folded away.
+    fn folded(&self) -> bool {
+        self.row.hidden > 0
+    }
+
+    /// What its chevron, its menu item or the fold keys do.
+    fn fold_action(&self, id: &str) -> String {
+        action(if self.folded() { "unfold-thread" } else { "fold-thread" }, id)
+    }
+}
+
+/// Above a project's pinned threads ("Pinned"; one dropped on it is pinned
+/// last), or above the rest when some are pinned ("Recent"; a pinned one
+/// dropped on it is unpinned).
+fn section_label(project: &str, pinned: bool) -> El {
+    let (label, drop) = if pinned { ("Pinned", "pin-last") } else { ("Recent", "unpin-on") };
     div()
         .flex_row()
         .items_center()
-        .gap(6.)
+        .relative()
         .pl(28.)
-        .pt(2.)
         .pb(1.)
+        .when(pinned, |d| d.pt(2.))
+        .when(!pinned, |d| d.pt(6.))
         .text_xs()
         .text_color("text-faint")
-        .reference_drop_target(action("pin-last", project))
-        .child(icon("pin").size(10.))
-        .child("Pinned")
+        .reference_drop_target(action(drop, project))
+        // In the gutter, so the label lines up with the titles.
+        .when(pinned, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left(13.)
+                    .top(0.)
+                    .bottom(0.)
+                    .flex_row()
+                    .items_center()
+                    .pt(2.)
+                    .child(icon("pin").size(10.)),
+            )
+        })
+        .child(label)
 }
 
 /// Right-click on a thread: where to open it, and what else to do with it.
-fn row_menu(thread: &ThreadSummary, pinned: bool) -> El {
+fn row_menu(thread: &ThreadSummary, place: Place) -> El {
     let item = |label: &str, hint: &str, act: String| ui::menu_item(label).hint(hint).on_click(act);
     let id = &thread.id;
     ui::menu_frame(OverlayAnchor::BelowLeft, "close-menu")
@@ -1725,7 +1932,11 @@ fn row_menu(thread: &ThreadSummary, pinned: bool) -> El {
         .child(ui::menu_separator())
         .when(thread.title.is_some(), |d| d.child(item("Rename", "", action("rename", id))))
         .when(thread.title.is_some(), |d| d.child(item("Fork", "", action("fork", id))))
-        .child(if pinned {
+        .when(place.row.subthreads > 0, |d| {
+            let label = if place.folded() { "Expand subthreads" } else { "Collapse subthreads" };
+            d.child(item(label, "", place.fold_action(id)))
+        })
+        .child(if place.pinned {
             item("Unpin", "", action("unpin", id))
         } else {
             item("Pin", "", action("pin", id))
@@ -2381,6 +2592,56 @@ mod tests {
         // Pinned ones always show, and don't count.
         assert_eq!(limit(&["e", "d"], Some(1), &|_| false), ("e d d1 a".into(), 3));
         assert_eq!(limit(&["e"], Some(0), &|_| false), ("e".into(), 6));
+    }
+
+    #[test]
+    fn folded_threads_hide_their_subthreads_but_busy_ones() {
+        let child = |p: &str| Some(ThreadParent::Thread(p.into()));
+        let all = [
+            at("p", 9, None),
+            at("a", 8, None),
+            at("a1", 7, child("a")),
+            at("a2", 6, child("a")),
+            at("a21", 5, child("a2")),
+            at("a22", 4, child("a2")),
+            at("b", 3, None),
+            at("b1", 2, child("b")),
+        ];
+        let rows: Vec<&ThreadSummary> = all.iter().collect();
+        let run = |folded: &[&str], keep: &dyn Fn(&ThreadSummary) -> bool| {
+            let folded: Vec<String> = folded.iter().map(|f| (*f).to_owned()).collect();
+            let (rows, pinned) = nest(&rows, &["p".to_owned(), "a".to_owned()]);
+            let (rows, pinned) = fold(rows, pinned, &folded, keep);
+            let rows: Vec<(String, usize, usize)> =
+                rows.iter().map(|r| (r.thread.id.clone(), r.subthreads, r.hidden)).collect();
+            (rows, pinned)
+        };
+        let row = |id: &str, subs, hidden| (id.to_owned(), subs, hidden);
+        // Nothing folded: every row, each knowing how many are under it.
+        assert_eq!(run(&[], &|_| false).0[1], row("a", 4, 0));
+        // Folded: its whole subtree goes, counted.
+        assert_eq!(
+            run(&["a", "b"], &|_| false),
+            (vec![row("p", 0, 0), row("a", 4, 4), row("b", 1, 1)], 2)
+        );
+        // Folded further down: that thread shows it, not the one above.
+        let (rows_a2, _) = run(&["a2"], &|_| false);
+        assert_eq!((&rows_a2[1], &rows_a2[3]), (&row("a", 4, 0), &row("a2", 2, 2)));
+        // Folded inside a fold: the same.
+        assert_eq!(run(&["a", "a2"], &|_| false).0[1], row("a", 4, 4));
+        // One to keep stays in sight, with the thread it's under, which
+        // counts what the fold above it hides under it.
+        assert_eq!(
+            run(&["a"], &|t| t.id == "a21").0,
+            [
+                row("p", 0, 0),
+                row("a", 4, 2),
+                row("a2", 2, 1),
+                row("a21", 0, 0),
+                row("b", 1, 0),
+                row("b1", 0, 0)
+            ]
+        );
     }
 
     #[test]
