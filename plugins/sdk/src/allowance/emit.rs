@@ -16,6 +16,10 @@
 //!    Workers can't commit: an emitter does this from its plugin.
 //! 3. Send it, then [`Emitter::settle`] with the outcome, then refresh.
 //!
+//! Something the emitter does after a spend (a proxy clearing its
+//! cooldown) is a follow-up ([`Emitter::follow_up`]): recorded apart from
+//! the spend, so retrying it never sends the spend again.
+//!
 //! At start-up ([`Emitter::load`]) a `Pending` attempt becomes
 //! [`AttemptState::Unknown`]: it may have been sent. Sending again with its
 //! id ("Check again") resends the request saved for it, to the same
@@ -26,12 +30,12 @@
 //! attempt: the emitter opens the provider's screen and the ledger refuses
 //! it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Attempt, AttemptState, Offer, OfferKind, RESET_CALLER, Source, State};
 use crate::{
     json::{Persist, Value},
-    persist,
+    persist, persist_enum,
 };
 
 /// Storage key of the sources last published, to publish again at start-up.
@@ -83,6 +87,11 @@ pub struct Record {
     /// What was left of each window ([`Bucket::id`](super::Bucket::id))
     /// when it started, to see in a later reading that one refilled.
     pub remaining_before: BTreeMap<String, f64>,
+    /// A local step after the spend went through (a proxy clearing its
+    /// cooldown), kept apart from it: its outcome never changes `state`.
+    pub follow_up: FollowUp,
+    /// More about the follow-up.
+    pub follow_up_message: Option<String>,
 }
 persist!(Record {
     source,
@@ -94,8 +103,26 @@ persist!(Record {
     at,
     message,
     left_before,
-    remaining_before
+    remaining_before,
+    follow_up,
+    follow_up_message
 });
+
+/// Where a spend's follow-up stands ([`Record::follow_up`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FollowUp {
+    /// None is due.
+    #[default]
+    NotDue,
+    /// Under way.
+    Pending,
+    /// Done.
+    Done,
+    /// It failed, or the app stopped before it finished: it may be tried
+    /// again, on its own.
+    Failed,
+}
+persist_enum!(FollowUp { NotDue, Pending, Done, Failed });
 
 impl Record {
     /// As readers see it.
@@ -168,6 +195,11 @@ impl Ledger {
                 record.state = AttemptState::Unknown;
                 record.message =
                     Some("The app stopped before the answer came: check again.".to_owned());
+            }
+            if record.follow_up == FollowUp::Pending {
+                record.follow_up = FollowUp::Failed;
+                record.follow_up_message =
+                    Some("The app stopped before it finished: try it again.".to_owned());
             }
         }
         Ledger { records, unreadable: None }
@@ -261,6 +293,8 @@ impl Ledger {
             message: None,
             left_before: found.left,
             remaining_before: source.buckets().map(|(_, b)| (b.id.clone(), b.remaining)).collect(),
+            follow_up: FollowUp::NotDue,
+            follow_up_message: None,
         };
         self.records.insert(source.id.clone(), record);
         Ok(Begun::New)
@@ -281,6 +315,26 @@ impl Ledger {
                 r.state = state;
                 r.message = message;
                 r.at = now;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The follow-up of attempt `id` on `source` came to `state`. Only a
+    /// settled attempt has one, and it never changes how the attempt went.
+    /// False if that isn't the latest attempt there, or it isn't settled.
+    pub fn follow_up(
+        &mut self,
+        source: &str,
+        id: &str,
+        state: FollowUp,
+        message: Option<String>,
+    ) -> bool {
+        match self.records.get_mut(source) {
+            Some(r) if r.id == id && !r.state.is_open() => {
+                r.follow_up = state;
+                r.follow_up_message = message;
                 true
             }
             _ => false,
@@ -434,6 +488,17 @@ impl Attempts {
         self.ledger.settle(source, id, state, message, now)
     }
 
+    /// [`Ledger::follow_up`].
+    pub fn follow_up(
+        &mut self,
+        source: &str,
+        id: &str,
+        state: FollowUp,
+        message: Option<String>,
+    ) -> bool {
+        self.ledger.follow_up(source, id, state, message)
+    }
+
     /// [`Ledger::observe`].
     pub fn observe(
         &mut self,
@@ -468,6 +533,10 @@ pub enum Saved {
 pub struct Emitter {
     /// What's published now, by source id.
     published: BTreeMap<String, Source>,
+    /// Sources loaded from storage and not sent this run yet: the channel
+    /// forgot them when the app or the plugin restarted, so the first
+    /// [`Emitter::publish`] sends them even if nothing changed.
+    unsent: BTreeSet<String>,
     attempts: Attempts,
 }
 
@@ -489,11 +558,18 @@ impl Emitter {
         if ledger.is_unreadable() {
             crate::host::log("[allowance] the saved reset attempts can't be read; resets wait");
         }
-        let emitter = Emitter { published, attempts: Attempts::new(ledger) };
+        let unsent = published.keys().cloned().collect();
+        let emitter = Emitter { published, unsent, attempts: Attempts::new(ledger) };
         if saved.is_some() {
             emitter.save_ledger();
         }
         emitter
+    }
+
+    /// Everything published now (or saved from last time, before the first
+    /// [`Emitter::publish`]), by id: to see which sources are gone.
+    pub fn sources(&self) -> impl Iterator<Item = &Source> {
+        self.published.values()
     }
 
     /// What's published for `id` now, to build the next reading from.
@@ -522,7 +598,8 @@ impl Emitter {
         if let Some(record) = self.ledger().record(&source.id) {
             source.resets.get_or_insert_with(Default::default).attempt = Some(record.attempt());
         }
-        if !revise(self.published.get(&source.id), &mut source) {
+        let changed = revise(self.published.get(&source.id), &mut source);
+        if !self.must_send(&source.id, changed) {
             return;
         }
         if let Err(err) = crate::channels::publish(super::CHANNEL, &source.id, &source.encode()) {
@@ -532,8 +609,15 @@ impl Emitter {
         self.save_sources();
     }
 
+    /// Whether `id` goes to the channel: it `changed`, or it was loaded
+    /// from storage and not sent this run.
+    fn must_send(&mut self, id: &str, changed: bool) -> bool {
+        self.unsent.remove(id) || changed
+    }
+
     /// Stop publishing `id` (the provider was turned off). Its attempt stays.
     pub fn withdraw(&mut self, id: &str) {
+        self.unsent.remove(id);
         if self.published.remove(id).is_some() {
             if let Err(err) = crate::channels::withdraw(super::CHANNEL, id) {
                 crate::host::log(&format!("[allowance] withdrawing {id}: {err}"));
@@ -613,6 +697,26 @@ impl Emitter {
         account: Option<&str>,
     ) {
         if !self.attempts.settle(source, id, state, message, crate::host::now()) {
+            return;
+        }
+        self.save_ledger();
+        if let Some(current) = self.published.get(source).cloned() {
+            self.publish(current, account, None);
+        }
+    }
+
+    /// The follow-up of the settled attempt `id` on `source` (a proxy
+    /// clearing its cooldown after a spend) came to `state`: save and
+    /// publish it. The spend itself stays as it was.
+    pub fn follow_up(
+        &mut self,
+        source: &str,
+        id: &str,
+        state: FollowUp,
+        message: Option<String>,
+        account: Option<&str>,
+    ) {
+        if !self.attempts.follow_up(source, id, state, message) {
             return;
         }
         self.save_ledger();
@@ -908,5 +1012,54 @@ mod tests {
         ] {
             assert!(authorize_reset(&c).unwrap_err().contains(RESET_CALLER));
         }
+    }
+
+    #[test]
+    fn a_follow_up_is_kept_apart_from_the_spend() {
+        let mut ledger = Ledger::default();
+        let s = source(Some(3), 0.0, 50);
+        begin(&mut ledger, &s, "k1", "acct").unwrap();
+        // Not while the spend is pending, nor for another attempt.
+        assert!(!ledger.follow_up("codex", "k1", FollowUp::Pending, None));
+        assert!(ledger.settle("codex", "k1", AttemptState::Reset, None, 120));
+        assert!(!ledger.follow_up("codex", "k0", FollowUp::Pending, None));
+        assert!(ledger.follow_up("codex", "k1", FollowUp::Pending, None));
+        assert!(ledger.follow_up("codex", "k1", FollowUp::Failed, Some("no".into())));
+        let r = ledger.record("codex").unwrap();
+        assert_eq!((r.state, r.follow_up), (AttemptState::Reset, FollowUp::Failed));
+        // Trying it again never reopens the spend.
+        assert!(ledger.follow_up("codex", "k1", FollowUp::Done, None));
+        assert_eq!(ledger.record("codex").unwrap().state, AttemptState::Reset);
+        assert!(begin(&mut ledger, &s, "k1", "acct").is_err(), "the spend's id stays used");
+    }
+
+    #[test]
+    fn a_follow_up_cut_off_by_a_restart_can_be_tried_again() {
+        let mut ledger = Ledger::default();
+        let s = source(Some(3), 0.0, 50);
+        begin(&mut ledger, &s, "k1", "acct").unwrap();
+        ledger.settle("codex", "k1", AttemptState::Reset, None, 120);
+        ledger.follow_up("codex", "k1", FollowUp::Pending, None);
+        let restored = Ledger::restore(ledger.encode().as_deref());
+        let r = restored.record("codex").unwrap();
+        assert_eq!((r.state, r.follow_up), (AttemptState::Reset, FollowUp::Failed));
+        assert!(r.follow_up_message.is_some());
+        // A ledger saved before follow-ups existed reads as none due.
+        let old = r#"{"codex": {"source": "codex", "offer": "next", "id": "k1", "state": "reset", "at": 5}}"#;
+        let r = Ledger::restore(Some(old)).record("codex").cloned().unwrap();
+        assert_eq!(r.follow_up, FollowUp::NotDue);
+    }
+
+    #[test]
+    fn sources_loaded_from_storage_are_sent_once_even_unchanged() {
+        let mut emitter = Emitter {
+            published: BTreeMap::from([("codex".to_owned(), source(Some(3), 0.0, 50))]),
+            unsent: BTreeSet::from(["codex".to_owned()]),
+            attempts: Attempts::default(),
+        };
+        assert!(emitter.must_send("codex", false), "the channel forgot it");
+        assert!(!emitter.must_send("codex", false), "sent once is enough");
+        assert!(emitter.must_send("codex", true));
+        assert!(emitter.must_send("new", true));
     }
 }

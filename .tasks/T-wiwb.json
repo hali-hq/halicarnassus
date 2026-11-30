@@ -21,6 +21,12 @@
       "by": "Paulius Imbrasas",
       "text": "Decided with the user (2026-11-30): **absorb the existing user plugin `user.cliproxy`** (`~/Library/Application Support/Halicarnassium/plugins/cliproxy/src/lib.rs`, ~1,900 lines, built in an earlier thread). It already reads `/v8/management/credentials` and each Claude account's `/api/oauth/usage` through `/requests/api-call`, and shows per-account status and cooldowns.\n- Port its code into the built-in `hal.cliproxyapi`, and its account/status view where it helps (as the provider's detail in Settings, or what the Usage tab's proxy accounts show).\n- **The management key lives in the macOS Keychain**, as `user.cliproxy` does (`security`, with the key passed on stdin, never in saved state; service `halicarnassus.cliproxy`, account `management-key`, so the user's existing key carries over). This replaces \"saved in the plugin's kv\" above. It needs the `process` capability.\n- Switch its `curl` calls to the host's HTTP (`hal_sdk::http`, `local-network`), and drop its 15 s timer: refresh follows T-xuwc's rules (once each time a view opens, when older than 60 s).\n- Once the built-in covers what `user.cliproxy` shows, retire the user plugin: tell the user, and don't delete their folder yourself.",
       "thread": "Usage Dashboard Plugin Design"
+    },
+    {
+      "at": 1796063395,
+      "by": "Paulius Imbrasas",
+      "text": "Landed on main (squash of branch cliproxyapi-emitter, 0d1d72ce). New built-in `hal.cliproxyapi`, off until turned on in Settings › Providers › CLIProxyAPI. It absorbs `user.cliproxy`: v8 management API over host HTTP, management key in the macOS Keychain (service `halicarnassus.cliproxy`, so the user's key carried over; redacting `Secret`), accounts with plan, status, windows, grants, request counts and activity bars in its Settings section. Publishes `cliproxyapi:<auth_index>` sources on `hal.allowance/v1`: windows, extra usage, grants as spend offers, Clear cooldown as a free offer while cooling down, the subscription_only warning. Resets through the shared `allowance::emit` (attempt saved with kv-commit before the claim, `{program, grant_id, request_id}` through api-call, unknown on any unclear answer, the spend recorded apart from the cooldown clear via the new `FollowUp`). Also fixes `Emitter::load` so stored sources are republished after a restart (affected the merged emitters). No polling; refreshes queue rather than drop. Reviewed by an independent rust-review agent over five rounds, signed off. Not yet: the active fill-first account (the API doesn't say), proxy Codex accounts. `user.cliproxy` can be retired once the Usage tab (T-7idz) lands.",
+      "thread": "Usage Dashboard Plugin Design"
     }
   ],
   "created": 1796053942,
@@ -31,7 +37,7 @@
   ],
   "priority": 3,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "CLIProxyAPI allowance emitter (built-in, off by default)",
-  "updated": 1796057957
+  "updated": 1796063395
 }

@@ -58,6 +58,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cliproxyapi"
+version = "0.1.0"
+dependencies = [
+ "hal-sdk",
+]
+
+[[package]]
 name = "codex"
 version = "0.1.0"
 dependencies = [

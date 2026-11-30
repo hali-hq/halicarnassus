@@ -1,0 +1,15 @@
+[package]
+name = "cliproxyapi"
+description = "The allowance of each account a local CLIProxyAPI pools, published for the Usage pane"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }
+
+[lints]
+workspace = true

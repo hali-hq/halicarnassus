@@ -6,7 +6,7 @@
 //! A file write is quick until the disk or the Mac's file checks
 //! (Endpoint Security, just after waking) are slow, and then every call
 //! waits on it: on 2026-11-24 the window stopped answering for over a
-//! minute (T-y0yc). Now a call only hands over a copy ([`queue`]). The
+//! minute (T-y0yc). Now a call only hands over a copy ([`queue_committing`]). The
 //! writer waits [`SETTLE`] for more, then writes the newest copy of each
 //! plugin's storage. A copy that fails stays queued (unless a newer one
 //! came) and is tried again after a while, as before.
