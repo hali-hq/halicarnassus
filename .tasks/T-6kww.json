@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1796070388,
+  "description": "On the Mac, a plugin view can mount a panel that is already showing further up the chain (a panel mounting itself, or A mounting B mounting A) through `mount(ref, slot_id, props)`; nothing stops it, so it can nest without end. The phone now refuses this (T-dh55: \"“panel:…” can't show inside itself\", plus a depth limit of 4 and child views counting against the 64-view cap), but the Mac window has no such guard. Found by the T-dh55 worker (2026-11-30); the user asked for it to be fixed.\n\n**Where:** the Mac's slot handling in `src/plugins/view.rs` (`build_slot` and how a `Slot` node becomes a mounted child view), and how `src/remote/views.rs` does it for the phone (T-dh55's cycle and depth checks, for the same rules).\n\n**Fix:** when the Mac builds a slot, walk the chain of enclosing mounts; if the same plugin and surface is already showing above it, or the depth passes the same limit as the phone, draw the same refusal line instead of mounting, and log it once under the plugin. Share the rule with the phone side if it can be shared cleanly. No cost on the normal path: the chain is short, nothing extra per frame.\n\n**Tests:** a panel mounting itself, A→B→A, depth past the limit, and a legitimate nested mount still working; then check it on a background test instance with a small test plugin (nothing in front of the user).",
+  "id": "T-6kww",
+  "labels": [
+    "host",
+    "plugins"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Mac: guard against a panel mounting itself (slot cycles)",
+  "updated": 1796070388
+}
