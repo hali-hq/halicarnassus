@@ -155,6 +155,13 @@ fun ProjectHubScreen(
     onRestoreDraft: (NewThreadDraft) -> Unit = {},
     /** Whether the Threads tab is the one showing, as it changes. */
     onThreadsTabShown: (Boolean) -> Unit = {},
+    /**
+     * The tab the last project's hub was on ([THREADS_TAB] or a panel's `show`):
+     * switching projects opens the same tab here, once this project offers it.
+     */
+    carriedTab: String? = null,
+    /** The user picked a tab: the next project's hub opens on it too. */
+    onTabPicked: (String) -> Unit = {},
     showNotices: Boolean = true,
 ) {
     val colors = HalTheme.colors
@@ -178,11 +185,20 @@ fun ProjectHubScreen(
     }
     val split = remember(order) { splitTabs(order) }
     val barVisible = panels.isNotEmpty()
+    // Arriving from another project: its tab, not this hub's last one, set
+    // before the first frame so Threads doesn't flash (the hub is keyed by
+    // project, so this runs once per arrival). A panel that isn't listed yet
+    // shows once the catalog offers it; one this project never offers leaves
+    // it on Threads.
+    remember(project) {
+        if (carriedTab != null) host.selectedShow = carriedTab
+    }
     val selectedTab = host.selectedShow?.takeIf { it in order } ?: THREADS_TAB
     val selectedPanel = panelsByKey[selectedTab]
     val selectTab: (String) -> Unit = { tab ->
         HalHaptics.click(view)
         host.selectedShow = tab
+        onTabPicked(tab)
     }
     val sort = tabPrefs.sort(prefValues)
 

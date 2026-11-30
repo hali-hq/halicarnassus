@@ -647,6 +647,8 @@ private fun HomePane(
     // Tasks, Files and the hub's other tabs take the whole width: the open
     // conversation peeks beside the Threads tab only.
     var hubOnThreads by remember { mutableStateOf(true) }
+    // The hub tab picked last (Threads or a panel), carried to the next project.
+    var hubTab by rememberSaveable { mutableStateOf<String?>(null) }
     // The hub fully revealed (not mid-slide), so a conversation sliding away
     // over another tab finishes its slide before the tab takes the whole width.
     val hubSettledOpen by remember(pane) { derivedStateOf { pane.drawerOpen && pane.drawerOffset >= pane.drawerWidth } }
@@ -711,6 +713,8 @@ private fun HomePane(
                             onDiscardDraft = onDiscardDraft,
                             onRestoreDraft = { draftStore.setNewThreadDraft(it, revive = true) },
                             onThreadsTabShown = { hubOnThreads = it },
+                            carriedTab = hubTab,
+                            onTabPicked = { hubTab = it },
                             showNotices = !showProjects && (!hasContent || pane.drawerOpen),
                         )
                     }

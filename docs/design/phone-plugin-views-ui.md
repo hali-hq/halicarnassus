@@ -662,7 +662,7 @@ Two phone-only panels of `hal.github-pr` (the Mac keeps its own pane and viewer)
 | Panel | Scope | Where | Shows |
 |---|---|---|---|
 | `phone-pr` "Pull request" | thread | the pane beside a conversation | the pull request linked to the thread (its branch's, one it opened, or one it mentions: the conversation drawer's links). Several are listed first ("‹ Linked pull requests" goes back); none: an empty state that says when one will show. |
-| `prs` "Pull requests" | project | a tab in the project hub | Mine / To review / Open, in a repository picked from a sheet under the tabs (this project's, ones picked lately on the Mac or phone, All of GitHub, or one typed as `owner/repo`); a tap opens one ("‹ Pull requests" goes back). Mounted with `props.link` (a pull request link tapped on the phone, `link_on_phone`), it shows that one at once, with no back row. |
+| `prs` "PRs" | project | a tab in the project hub | Mine / To review / Open, in a repository picked from a sheet under the tabs (this project's, ones picked lately on the Mac or phone, All of GitHub, or one typed as `owner/repo`); a tap opens one ("‹ PRs" goes back). Mounted with `props.link` (a pull request link tapped on the phone, `link_on_phone`), it shows that one at once, with no back row. |
 
 **List rows:** the title (wrapped), `#n · author · age` (`owner/repo` too for All of GitHub), a review badge (`Approved` / `Changes`, 4 dp, tinted) and the checks' icon, so the two never read alike.
 

@@ -6,7 +6,7 @@
 //!   linked to that thread (its branch's, one it opened, or one it mentions,
 //!   as the conversation drawer finds them). One shows at once; several are
 //!   listed first.
-//! - [`PROJECT_PANEL`] (`prs`), a tab in the project's hub: Mine, To review
+//! - [`PROJECT_PANEL`] (`prs`, "PRs"), a tab in the project's hub: Mine, To review
 //!   and Open, searched in the project's repository (or all of GitHub), and a
 //!   tap opens one. A link to a pull request tapped on the phone opens this
 //!   panel with `props.link`, which shows that pull request at once.
@@ -707,7 +707,7 @@ pub(crate) fn pr(m: &PrModel<'_>) -> El {
     let back = match m.phone.back {
         Back::None => None,
         // `back`: the phone's own Back gesture sends it too.
-        Back::List => Some(("Pull requests", "back")),
+        Back::List => Some(("PRs", "back")),
         Back::Linked => Some(("Linked pull requests", "back")),
     };
     let tools = || {

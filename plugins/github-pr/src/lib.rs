@@ -434,7 +434,7 @@ impl Plugin for Prs {
             .panel(drawer::SUMMARY, "Pull requests: summary")
             .panel(phone::THREAD_PANEL, "Pull request")
             .phone_only_in(phone::THREAD_PANEL, PanelScope::Thread)
-            .panel(phone::PROJECT_PANEL, "Pull requests")
+            .panel(phone::PROJECT_PANEL, "PRs")
             .phone_only(phone::PROJECT_PANEL)
             .panel_icon(phone::THREAD_PANEL, "git-branch")
             .panel_icon(phone::PROJECT_PANEL, "git-branch")
