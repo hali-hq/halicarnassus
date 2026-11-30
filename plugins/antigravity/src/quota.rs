@@ -175,41 +175,6 @@ pub fn parse_time(s: &str) -> Option<u64> {
     crate::acp::parse_iso_secs(s)
 }
 
-/// When a bucket refills, from `now`: "Refills in 6 d 20 h", "Refills in 2 h",
-/// "Refills in 1 h 58 min".
-pub fn refills(reset: u64, now: u64) -> String {
-    match reset.saturating_sub(now) {
-        0 => "Refilled".to_owned(),
-        s @ 1..60 => format!("Refills in {s} s"),
-        s @ 60..3600 => format!("Refills in {} min", s / 60),
-        s @ 3600..86_400 => match (s / 3600, s % 3600 / 60) {
-            (h, 0) => format!("Refills in {h} h"),
-            (h, m) => format!("Refills in {h} h {m} min"),
-        },
-        s => match (s / 86_400, s % 86_400 / 3600) {
-            (d, 0) => format!("Refills in {d} d"),
-            (d, h) => format!("Refills in {d} d {h} h"),
-        },
-    }
-}
-
-/// What's left, as Settings writes it: "75% left", "<1% left".
-pub fn left(remaining: f64) -> String {
-    let percent = remaining * 100.;
-    if percent > 0. && percent < 1. { "<1% left".to_owned() } else { format!("{percent:.0}% left") }
-}
-
-/// The bar's color: calm while plenty is left, then a warning, then danger.
-pub fn level_color(remaining: f64) -> &'static str {
-    if remaining < 0.1 {
-        "danger"
-    } else if remaining < 0.25 {
-        "warning"
-    } else {
-        "success"
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,16 +194,16 @@ mod tests {
         assert_eq!(gemini.buckets[0].label(), "Weekly");
         assert_eq!(gemini.buckets[1].label(), "5-hour");
         assert_eq!(gemini.buckets[1].reset, parse_time("2026-11-26T03:55:29Z"));
-        assert_eq!(left(gemini.buckets[0].remaining), "75% left");
-        assert_eq!(left(gemini.buckets[1].remaining), "2% left");
+        assert_eq!(allowance::percent(gemini.buckets[0].remaining), "75%");
+        assert_eq!(allowance::percent(gemini.buckets[1].remaining), "2%");
         // An untouched bucket has no refill time.
         assert_eq!(quota.groups[1].buckets[0].reset, None);
-        assert_eq!(left(quota.groups[1].buckets[0].remaining), "100% left");
+        assert_eq!(allowance::percent(quota.groups[1].buckets[0].remaining), "100%");
         assert!(parse("not json\n{\"command\":{\"name\":\"help\"}}").is_none());
     }
 
     #[test]
-    fn times_and_refills() {
+    fn parses_iso_reset_times() {
         assert_eq!(parse_time("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_time("2000-03-01T00:00:00Z"), Some(951_868_800));
         assert_eq!(parse_time("2026-11-26T03:55:29.123Z"), Some(1_795_665_329));
@@ -247,18 +212,6 @@ mod tests {
         assert_eq!(parse_time("2026-11-26T25:00:00Z"), None);
         assert_eq!(parse_time("2026-11-26T03:55:29+02:00"), Some(1_795_665_329 - 7200));
         assert_eq!(parse_time("2026-11-26T03:55:29+99:00"), None);
-        let now = 1_000_000;
-        assert_eq!(refills(now - 5, now), "Refilled");
-        assert_eq!(refills(now + 30, now), "Refills in 30 s");
-        assert_eq!(refills(now + 7200, now), "Refills in 2 h");
-        assert_eq!(refills(now + 7080, now), "Refills in 1 h 58 min");
-        assert_eq!(refills(now + 2 * 86_400, now), "Refills in 2 d");
-        assert_eq!(refills(now + 6 * 86_400 + 20 * 3600 + 59, now), "Refills in 6 d 20 h");
-        assert_eq!(left(0.004), "<1% left");
-        assert_eq!(left(0.), "0% left");
-        assert_eq!(level_color(0.05), "danger");
-        assert_eq!(level_color(0.2), "warning");
-        assert_eq!(level_color(0.9), "success");
     }
 
     #[test]

@@ -32,20 +32,14 @@ const ID: &str = "hal.claude";
 
 /// Session storage key for [`Claude::sessions`].
 const SESSIONS: &str = "sessions";
-/// Mounted inside Settings › Providers › Claude (`hal.claude/settings`).
-const USAGE_PANEL: &str = "usage";
 /// Short-lived usage checks: `usage-<n>`, a new number each, so output from
 /// one that was stopped can't pass for a later one's.
 const USAGE_PROC: &str = "usage-";
-/// Re-check usage when Settings opens again after this many seconds.
-const USAGE_STALE_SECS: u64 = 60;
 /// Timer: `get_usage` took too long; ask `/usage` instead. Followed by the
 /// check's process id.
 const USAGE_TIMEOUT: &str = "usage-timeout:";
 /// How long `get_usage` may take, in milliseconds.
 const USAGE_TIMEOUT_MS: u32 = 30_000;
-/// Timer: check the usage from Settings (it opened), outside `render`.
-const USAGE_CHECK: &str = "usage-check";
 /// `get_usage`'s control request id.
 const GET_USAGE_REQUEST: &str = "get_usage_1";
 /// The allowance source this plugin publishes (`hal_sdk::allowance`).
@@ -100,12 +94,6 @@ struct Claude {
     usage: Option<(usage::Report, u64)>,
     /// Why the last usage check failed.
     usage_error: Option<String>,
-    /// The Settings view that last triggered an automatic usage check.
-    usage_view: Option<u64>,
-    /// Settings asked for a usage check from `render` (where nothing may be
-    /// published), which [`USAGE_CHECK`] runs: `true` to check even if the
-    /// last reading is recent.
-    usage_check: Option<bool>,
     /// The `CLAUDE_CONFIG_DIR` the cached usage belongs to.
     usage_dir: String,
 }
@@ -330,14 +318,6 @@ impl Claude {
     }
 
     // ---- Usage allowance ----------------------------------------------------------
-
-    fn usage_stale(&self) -> bool {
-        self.usage_proc.is_none()
-            && self
-                .usage
-                .as_ref()
-                .is_none_or(|(_, at)| host::now().saturating_sub(*at) >= USAGE_STALE_SECS)
-    }
 
     fn stop_usage(&mut self) {
         if let Some(run) = self.usage_proc.take() {
@@ -578,83 +558,6 @@ impl Claude {
             }
         }
     }
-
-    fn render_usage(&self, highlighted: bool) -> El {
-        let checking = self.usage_proc.is_some();
-        let now = host::now();
-        let updated = self.usage.as_ref().map(|(_, at)| util::ago(*at, now));
-        let header = div()
-            .flex_row()
-            .items_center()
-            .gap(8.)
-            .child(settings_heading("Usage allowance", highlighted))
-            .child(div().flex_1())
-            .when_some(updated, |d, ago| {
-                d.child(text(format!("Updated {ago}")).text_xs().text_color("text-faint"))
-            })
-            .child(if checking {
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(6.)
-                    .child(spinner())
-                    .child(text("Checking…").text_xs().text_color("text-muted"))
-            } else {
-                button("Refresh").on_click("refresh-usage")
-            });
-        let mut col = div().flex_col().gap(8.).child(header);
-        if let Some(err) = &self.usage_error {
-            col = col.child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(8.)
-                    .child(icon("alert").size(14.).text_color("danger"))
-                    .child(text(err.clone()).flex_1().min_w_0().text_xs().text_color("danger")),
-            );
-        }
-        if let Some((report, _)) = &self.usage {
-            if !report.buckets.is_empty() {
-                col = col.child(
-                    div()
-                        .p(12.)
-                        .rounded(8.)
-                        .bg("surface")
-                        .border_1()
-                        .border_color("border")
-                        .flex_col()
-                        .gap(10.)
-                        .children(report.buckets.iter().map(usage_bucket))
-                        .when_some(report.extra.clone(), |d, extra| {
-                            d.child(text(extra).text_xs().text_color("text-muted"))
-                        }),
-                );
-            }
-            if report.non_subscription {
-                let msg = if self.usage_dir.is_empty() {
-                    "Usage allowance is only available for Claude.ai subscriptions (this config \
-                     uses an API token or custom endpoint)."
-                        .to_owned()
-                } else {
-                    format!(
-                        "No subscription allowance for {} — it uses an API token or custom \
-                         endpoint instead of a Claude.ai login.",
-                        self.usage_dir
-                    )
-                };
-                col = col.child(text(msg).text_xs().text_color("text-muted"));
-            } else if let Some(note) = &report.note {
-                col = col.child(text(note.clone()).text_xs().text_color("text-muted"));
-            }
-        } else if !checking && self.usage_error.is_none() {
-            col = col.child(
-                text("Click Refresh to check your remaining allowance.")
-                    .text_xs()
-                    .text_color("text-muted"),
-            );
-        }
-        col
-    }
 }
 
 /// `/usr/bin/env` and its arguments to run `claude /limit-reset` in the
@@ -680,59 +583,13 @@ fn limit_reset_args(chosen: &str, home: &str) -> Vec<String> {
     args
 }
 
-/// When a window refills, as `/usage` wrote it or counted down from
-/// `get_usage`'s time.
-fn reset_label(bucket: &usage::Bucket) -> Option<String> {
-    bucket.reset.clone().or_else(|| {
-        let at = bucket.resets_at?;
-        Some(allowance::countdown(at, host::now()).map_or_else(
-            || "Window passed: refresh".to_owned(),
-            |left| format!("Resets in {left}"),
-        ))
-    })
-}
-
-fn usage_bucket(bucket: &usage::Bucket) -> El {
-    let color = usage::level_color(bucket.remaining);
-    let pct_color = if bucket.remaining < 0.25 { color } else { "text" };
-    #[allow(clippy::cast_possible_truncation, reason = "0..=1 progress bar fraction")]
-    let frac = bucket.remaining as f32;
-    div()
-        .flex_col()
-        .gap(5.)
-        .child(
-            div()
-                .flex_row()
-                .items_center()
-                .gap(8.)
-                .child(text(bucket.label.clone()).text_xs().medium().text_color("text-muted"))
-                .child(div().flex_1())
-                .when_some(reset_label(bucket), |d, r| {
-                    d.child(text(r).text_xs().text_color("text-faint"))
-                })
-                .child(
-                    text(usage::left(bucket.remaining)).text_xs().medium().text_color(pct_color),
-                ),
-        )
-        .child(
-            div()
-                .w_full()
-                .h(6.)
-                .rounded_full()
-                .overflow_hidden()
-                .bg("border")
-                .child(div().h_full().w_frac(frac).rounded_full().bg(color)),
-        )
-}
-
 impl Plugin for Claude {
     fn manifest(&self) -> Manifest {
         settings::manifest(
             manifest(ID, "Claude Code")
                 .description("Runs threads on Claude Code")
                 .capability("agent-provider")
-                .capability("process")
-                .panel(USAGE_PANEL, "Usage allowance"),
+                .capability("process"),
         )
         .build()
     }
@@ -753,6 +610,7 @@ impl Plugin for Claude {
         )]);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
         self.allowance = Emitter::load();
+        self.usage_dir = host::claude_config().current;
         self.init_provider();
         // What happened while no instance was running (a crash, a reload).
         for info in process::list() {
@@ -781,28 +639,6 @@ impl Plugin for Claude {
     fn render(&mut self, view: &ViewInfo) -> El {
         match view.surface.as_str() {
             "settings" => self.settings.render(highlighted_setting(view).as_deref(), self.enabled),
-            USAGE_PANEL => {
-                let dir = prop(view, "config_dir").unwrap_or_default();
-                let check = if self.usage_dir != dir {
-                    self.usage_dir = dir;
-                    self.usage_view = Some(view.id);
-                    self.usage = None;
-                    self.usage_error = None;
-                    Some(true)
-                } else if self.usage_view != Some(view.id) {
-                    self.usage_view = Some(view.id);
-                    Some(false)
-                } else {
-                    None
-                };
-                if let Some(force) = check {
-                    if self.usage_check.is_none() {
-                        host::set_timer(0, USAGE_CHECK);
-                    }
-                    self.usage_check = Some(force || self.usage_check == Some(true));
-                }
-                self.render_usage(highlighted_setting(view).as_deref() == Some("usage"))
-            }
             _ => div(),
         }
     }
@@ -815,14 +651,6 @@ impl Plugin for Claude {
             if let Some(id) = token.strip_prefix(USAGE_TIMEOUT) {
                 return self.usage_timed_out(id);
             }
-            if token == USAGE_CHECK {
-                match self.usage_check.take() {
-                    Some(true) => self.fetch_usage(),
-                    Some(false) if self.usage_stale() => self.fetch_usage(),
-                    _ => {}
-                }
-                return;
-            }
         }
         if let UiEvent::Action(action) = &event
             && let Some(value) = action.strip_prefix("claude-enabled:")
@@ -831,12 +659,13 @@ impl Plugin for Claude {
             return;
         }
         if self.settings.handle(&event) {
-            return;
-        }
-        if let UiEvent::Action(a) = event
-            && a == "refresh-usage"
-        {
-            self.refresh_usage();
+            let current = host::claude_config().current;
+            if self.usage_dir != current {
+                self.usage_dir = current;
+                self.usage = None;
+                self.usage_error = None;
+                self.fetch_usage();
+            }
         }
     }
 

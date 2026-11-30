@@ -848,6 +848,12 @@ pub fn shown(reference: &str) -> bool {
     host::views().iter().any(|v| v.reference == reference)
 }
 
+/// Whether plugin `id` is currently loaded (a mount of a panel from an
+/// unloaded plugin draws an error box). Reads [`interests::Topic::Plugins`].
+pub fn plugin_loaded(id: &str) -> bool {
+    host::plugins().iter().any(|p| p.id == id && p.state == PluginState::Loaded)
+}
+
 /// The thread a conversation-style panel shows: the `thread:` reference it
 /// was mounted for, else its `thread` prop, else the active thread.
 pub fn view_thread(view: &ViewInfo) -> Option<String> {

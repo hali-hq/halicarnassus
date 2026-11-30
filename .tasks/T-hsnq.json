@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1796066109,
+  "description": "Two cosmetic leftovers from T-7idz (2026-11-30):\n- A single grant reads \"Weekly reset · 1/1 left\" while a grouped one reads \"Model reset · 2 left\". Use one format for both (e.g. \"1 left\" / \"2 left\", or left/total for both when total is known).\n- On the phone every offer is a muted row, and the grouping key leaves out `usable_now`/`why_not`, so a group can mix usable and unusable offers and show only the pick's why-not. Add them to the key for muted rows (`plugins/usage/src/allowance/resets.rs` `group_offers`).",
+  "id": "T-hsnq",
+  "labels": [
+    "ui"
+  ],
+  "priority": 4,
+  "size": "xs",
+  "status": "todo",
+  "title": "Allowance: reset button counts read the same, and phone rows group by usability",
+  "updated": 1796066109
+}

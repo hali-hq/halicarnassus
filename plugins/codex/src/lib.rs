@@ -85,6 +85,7 @@ const TOGGLE: &str = "toggle";
 const INSTALL_URL: &str = "https://developers.openai.com/codex";
 /// The composer: its `models` panel lists our models to tick or untick.
 const COMPOSER: &str = "hal.composer";
+const USAGE: &str = "hal.usage";
 
 /// Whether Codex can run threads, as Settings shows it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1577,6 +1578,11 @@ impl Codex {
         match request {
             allowance::Request::Refresh { source } => {
                 if source.is_none_or(|s| s == SOURCE) {
+                    if self.enabled
+                        && let Err(err) = self.queries.start(Query::Account)
+                    {
+                        host::log(&err);
+                    }
                     self.refresh_quota();
                 }
                 Ok(())
@@ -1741,7 +1747,10 @@ impl Plugin for Codex {
     fn init(&mut self, _previous: Option<String>) {
         // Nothing of the app's: its settings draw only what it knows, and it
         // hears about its own processes whatever it lists.
-        interests::subscribe(&[interests::Interest::all(interests::Topic::Views)]);
+        interests::subscribe(&[
+            interests::Interest::all(interests::Topic::Views),
+            interests::Interest::all(interests::Topic::Plugins),
+        ]);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
         Queries::recover_imports();
         host::extend(&[settings_subsection(
@@ -1893,12 +1902,6 @@ impl Plugin for Codex {
                     host::call_plugin("hal.terminal", "run", &args);
                 }
                 "look-again" => self.look(),
-                "refresh-quota" if self.enabled => {
-                    if let Err(err) = self.queries.start(Query::Account) {
-                        host::log(&err);
-                    }
-                    self.refresh_quota();
-                }
                 _ => {}
             },
             _ => {}
@@ -2082,9 +2085,19 @@ impl Codex {
                             .child(button("Use a device code").on_click("device-login")),
                     )
                 })
-                .when(matches!(self.status, Status::Ready(_)), |d| {
-                    d.child(div().h(6.)).child(self.quota_section(hl == Some("usage")))
-                })
+                .when(
+                    plugin_loaded(USAGE) && matches!(self.status, Status::Ready(_)),
+                    |d| {
+                        let props = props(&[
+                            ("plugin", ID),
+                            ("provider", "codex"),
+                            ("setting", hl.unwrap_or_default()),
+                        ]);
+                        let panel = Ref::panel(format!("{USAGE}/card")).as_string();
+                        d.child(div().h(6.))
+                            .child(mount(panel, "allowance", props).h_auto().flex_none())
+                    },
+                )
             })
             // Which models the picker lists: the composer's panel, which
             // keeps that choice for every provider.
@@ -2120,107 +2133,6 @@ impl Codex {
                 d.child(button("Look again").on_click("look-again"))
             })
     }
-
-    /// Each limit bucket's 5-hour and weekly allowance, with a Refresh button.
-    fn quota_section(&self, highlighted: bool) -> El {
-        let checking = self.quota_proc.is_some();
-        let now = host::now();
-        let updated = self.quota.as_ref().map(|(_, at)| util::ago(*at, now));
-        let header = div()
-            .flex_row()
-            .items_center()
-            .gap(8.)
-            .child(settings_heading("Usage allowance", highlighted))
-            .child(div().flex_1())
-            .when_some(updated, |d, ago| {
-                d.child(text(format!("Updated {ago}")).text_xs().text_color("text-faint"))
-            })
-            .child(if checking {
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(6.)
-                    .child(spinner())
-                    .child(text("Checking…").text_xs().text_color("text-muted"))
-            } else {
-                button("Refresh").on_click("refresh-quota")
-            });
-        let mut col = div().flex_col().gap(8.).child(header);
-        if let Some(err) = &self.quota_error {
-            col = col.child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(8.)
-                    .child(icon("alert").size(14.).text_color("danger"))
-                    .child(text(err.clone()).flex_1().min_w_0().text_xs().text_color("danger")),
-            );
-        }
-        if let Some((report, _)) = &self.quota {
-            let show_header = report.groups.len() > 1;
-            col = col.children(report.groups.iter().map(|g| quota_group(g, show_header, now)));
-            match report.reset_credits.as_ref().map(|c| c.available) {
-                Some(0) | None => {}
-                Some(1) => col = col.child(note("1 free rate-limit reset credit available.")),
-                Some(n) => {
-                    col = col.child(note(&format!("{n} free rate-limit reset credits available.")))
-                }
-            }
-        } else if !checking && self.quota_error.is_none() {
-            col = col.child(note("Click Refresh to check your remaining allowance."));
-        }
-        col
-    }
-}
-
-fn quota_group(group: &quota::Group, show_name: bool, now: u64) -> El {
-    div()
-        .p(12.)
-        .rounded(8.)
-        .bg("surface")
-        .border_1()
-        .border_color("border")
-        .flex_col()
-        .gap(10.)
-        .when(show_name, |d| {
-            d.child(text(group.name.clone()).text_sm().semibold().text_color("text"))
-        })
-        .children(group.buckets.iter().map(|b| quota_bucket(b, now)))
-        .when_some(group.credits.clone(), |d, credits| {
-            d.child(text(credits).text_xs().text_color("text-muted"))
-        })
-}
-
-fn quota_bucket(bucket: &quota::Bucket, now: u64) -> El {
-    let color = quota::level_color(bucket.remaining);
-    let pct_color = if bucket.remaining < 0.25 { color } else { "text" };
-    let refill = bucket.reset.map(|r| quota::refills(r, now));
-    #[allow(clippy::cast_possible_truncation, reason = "0..=1 progress bar fraction")]
-    let frac = bucket.remaining as f32;
-    div()
-        .flex_col()
-        .gap(5.)
-        .child(
-            div()
-                .flex_row()
-                .items_center()
-                .gap(8.)
-                .child(text(bucket.label.clone()).text_xs().medium().text_color("text-muted"))
-                .child(div().flex_1())
-                .when_some(refill, |d, r| d.child(text(r).text_xs().text_color("text-faint")))
-                .child(
-                    text(quota::left(bucket.remaining)).text_xs().medium().text_color(pct_color),
-                ),
-        )
-        .child(
-            div()
-                .w_full()
-                .h(6.)
-                .rounded_full()
-                .overflow_hidden()
-                .bg("border")
-                .child(div().h_full().w_frac(frac).rounded_full().bg(color)),
-        )
 }
 
 /// One of a row of options, ticked when `on` (as Settings draws its own).

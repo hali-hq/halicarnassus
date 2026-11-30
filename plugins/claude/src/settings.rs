@@ -9,9 +9,8 @@ const IDLE_COMPACT: &str = "hal.idle-compact";
 /// The composer: its `models` panel, at the top of the Claude section, lists
 /// Claude's models to tick or untick for the picker.
 const COMPOSER: &str = "hal.composer";
-/// The Claude Code provider: its `usage` panel shows the subscription's
-/// remaining session and weekly allowance.
-const CLAUDE: &str = "hal.claude";
+/// The Usage plugin: its `card` panel renders this provider's allowance.
+const USAGE: &str = "hal.usage";
 
 #[derive(Default)]
 pub(super) struct Settings {
@@ -119,15 +118,19 @@ impl Settings {
                 d.child(text(err).text_xs().text_color("warning"))
             })
             .child(div().h(6.))
-            .when(claude_on, |d| {
-                let props =
-                    props(&[("config_dir", &config.current), ("setting", hl.unwrap_or_default())]);
-                let panel = Ref::panel(format!("{CLAUDE}/usage")).as_string();
-                d.child(mount(panel, "claude-usage", props).h_auto().flex_none()).child(div().h(6.))
+            .when(plugin_loaded(USAGE) && claude_on, |d| {
+                let props = props(&[
+                    ("plugin", "hal.claude"),
+                    ("provider", "claude"),
+                    ("setting", hl.unwrap_or_default()),
+                ]);
+                let panel = Ref::panel(format!("{USAGE}/card")).as_string();
+                d.child(mount(panel, "claude-allowance", props).h_auto().flex_none())
+                    .child(div().h(6.))
             })
             // Then where a "new model" notification opens Settings (there's
             // no scrolling to a setting).
-            .when(loaded(COMPOSER) && claude_on, |d| {
+            .when(plugin_loaded(COMPOSER) && claude_on, |d| {
                 let props =
                     props(&[("provider", "hal.claude"), ("setting", hl.unwrap_or_default())]);
                 let panel = Ref::panel(format!("{COMPOSER}/models")).as_string();
@@ -187,7 +190,7 @@ impl Settings {
             .when_some(self.cache_error.clone(), |d, err| {
                 d.child(text(err).text_xs().text_color("danger"))
             })
-            .when(loaded(IDLE_COMPACT), |d| {
+            .when(plugin_loaded(IDLE_COMPACT), |d| {
                 let props = props(&[("setting", hl.unwrap_or_default())]);
                 let panel = Ref::panel(format!("{IDLE_COMPACT}/settings")).as_string();
                 // As tall as its content: a mount fills its box, which here
@@ -213,12 +216,6 @@ impl Settings {
             Err(err) => self.claude_dir_error = Some(err),
         }
     }
-}
-
-/// Whether plugin `id` is running (a mount of a panel it doesn't have draws
-/// an error box).
-fn loaded(id: &str) -> bool {
-    host::plugins().iter().any(|p| p.id == id && p.state == PluginState::Loaded)
 }
 
 /// A selectable row: a check when picked. Add its label.

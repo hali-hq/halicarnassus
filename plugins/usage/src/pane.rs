@@ -30,8 +30,9 @@ use crate::{
 };
 
 const LAUNCHER: &str = "new";
-const OVERVIEW: &str = "overview";
-const FOLLOW: &str = "follow";
+pub(crate) const OVERVIEW: &str = "overview";
+pub(crate) const FOLLOW: &str = "follow";
+pub(crate) const ALLOWANCE: &str = "allowance";
 
 /// Row heights (px).
 const MARK_H: f32 = 18.;
@@ -71,6 +72,8 @@ pub enum Source {
     Launcher,
     /// `overview`: cross-thread cost, tokens and charts across all threads.
     Overview,
+    /// `allowance`: provider rate-limit windows and reset credits.
+    Allowance,
     /// `follow`: the thread you're in, as it changes.
     Follow,
     /// `<thread id>`.
@@ -82,6 +85,7 @@ impl Source {
         match id {
             "" | LAUNCHER => Source::Launcher,
             OVERVIEW => Source::Overview,
+            ALLOWANCE => Source::Allowance,
             FOLLOW => Source::Follow,
             thread => Source::Thread(thread.to_owned()),
         }
@@ -91,6 +95,7 @@ impl Source {
         match self {
             Source::Launcher => LAUNCHER.to_owned(),
             Source::Overview => OVERVIEW.to_owned(),
+            Source::Allowance => ALLOWANCE.to_owned(),
             Source::Follow => FOLLOW.to_owned(),
             Source::Thread(thread) => thread.clone(),
         }
@@ -109,9 +114,47 @@ impl Source {
         match self {
             Source::Thread(thread) => Some(thread.clone()),
             Source::Follow => followed(),
-            Source::Overview | Source::Launcher => None,
+            Source::Overview | Source::Allowance | Source::Launcher => None,
         }
     }
+}
+
+/// Top-level tab active in the desktop Usage pane header.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModeTab {
+    Overview,
+    Thread,
+    Allowance,
+}
+
+/// Segmented `Overview | Thread | Allowance` switcher shared across the
+/// desktop Usage pane headers.
+pub(crate) fn mode_tabs(active: ModeTab) -> El {
+    let tab = |label: &str, target: &str, on: bool| {
+        div()
+            .px(8.)
+            .py(2.)
+            .rounded(5.)
+            .when(on, |d| d.bg("surface-hover").text_color("text").medium())
+            .when(!on, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.text_color("text"))
+                    .on_click(action("source", target))
+            })
+            .child(label.to_owned())
+    };
+    div()
+        .flex_none()
+        .flex_row()
+        .text_xs()
+        .text_color("text-muted")
+        .p(2.)
+        .rounded(6.)
+        .border_1()
+        .border_color("border")
+        .child(tab("Overview", OVERVIEW, active == ModeTab::Overview))
+        .child(tab("Thread", FOLLOW, active == ModeTab::Thread))
+        .child(tab("Allowance", ALLOWANCE, active == ModeTab::Allowance))
 }
 
 /// The thread you're in: the one the workspace on screen shows.
@@ -330,6 +373,9 @@ impl UsagePlugin {
         if source == Source::Overview {
             return self.overview_pane(view, &key, menu, tokens, &labels);
         }
+        if source == Source::Allowance {
+            return self.allowance_pane(view, &key, &labels);
+        }
         let thread = source.thread();
         let header = self.header(view.id, &source, thread.as_deref(), menu, tokens, &labels);
         let moved = self.panes.get(view.id).is_some_and(|p| p.thread != thread);
@@ -456,32 +502,16 @@ impl UsagePlugin {
                 .on_click(action(act, view))
                 .child(label.to_owned())
         };
-        let back = div()
-            .flex_none()
-            .flex_row()
-            .items_center()
-            .gap(4.)
-            .px(7.)
-            .py(3.)
-            .rounded(6.)
-            .text_xs()
-            .text_color("text-muted")
-            .hover(|s| s.bg("surface-hover").text_color("text"))
-            .cursor_pointer()
-            .tooltip(format!("Back to overview ({})", labels.overview))
-            .on_click(action("source", OVERVIEW))
-            .child(icon("arrow-left").size(12.))
-            .child("Overview");
         div()
             .flex_none()
             .flex_row()
             .items_center()
             .gap(6.)
-            .px(6.)
+            .px(8.)
             .py(6.)
             .border_b(1.)
             .border_color("border")
-            .child(back)
+            .child(mode_tabs(ModeTab::Thread))
             .child(div().w(1.).h(14.).bg("border"))
             .child(div().flex_1().min_w_0().flex_row().child(picker))
             .child(
@@ -593,6 +623,9 @@ impl UsagePlugin {
 
     /// The pane's own clicks.
     pub(crate) fn pane_action(&mut self, view: u64, name: &str, arg: &str) {
+        if self.allowance_action(view, false, name, arg) {
+            return;
+        }
         if self.overview_action(view, name, arg) {
             return;
         }
@@ -620,7 +653,7 @@ impl UsagePlugin {
                 let id = BarId { turn, request: req.parse().ok() };
                 let again = self.panes.get(view).is_some_and(|p| p.selected == Some(id));
                 if again {
-                    self.pane_key(view, "expand");
+                    self.pane_key(view, "expand", "");
                 } else if let Some(pane) = self.panes.get_mut(view) {
                     pane.selected = Some(id);
                     pane.marker = None;
@@ -635,19 +668,22 @@ impl UsagePlugin {
                     reveal(&thread, item);
                 }
             }
-            "zoom-in" | "zoom-out" | "fit" | "pan-left" | "pan-right" => self.pane_key(view, name),
+            "zoom-in" | "zoom-out" | "fit" | "pan-left" | "pan-right" => {
+                self.pane_key(view, name, "");
+            }
             _ => {}
         }
     }
 
     /// One of `KEYS` in pane `view`.
-    pub(crate) fn pane_key(&mut self, view: u64, name: &str) {
+    pub(crate) fn pane_key(&mut self, view: u64, name: &str, raw_key: &str) {
         if self.menu_key(view, name) {
             return;
         }
-        if self.panes.get(view).is_some_and(|p| p.source == Source::Overview) {
-            self.overview_key(view, name);
-            return;
+        match self.panes.get(view).map(|p| &p.source) {
+            Some(Source::Allowance) => return self.allowance_key(view, name, raw_key),
+            Some(Source::Overview) => return self.overview_key(view, name),
+            _ => {}
         }
         match name {
             "units" => return self.toggle_tokens(Some(view)),
@@ -746,6 +782,9 @@ impl UsagePlugin {
     /// `false` when the key isn't the menu's (it's closed).
     fn menu_key(&mut self, view: u64, name: &str) -> bool {
         let Some(pane) = self.panes.get_mut(view) else { return false };
+        if pane.source == Source::Allowance {
+            return false;
+        }
         if name == "menu" {
             pane.menu = !pane.menu;
             pane.menu_at = 0;
@@ -831,6 +870,13 @@ pub(crate) fn menu_entries(
             hint: labels.overview.clone(),
             to: Source::Overview,
             checked: *source == Source::Overview,
+            tip: None,
+        },
+        MenuEntry {
+            label: "Allowance (rate limits & resets)".into(),
+            hint: String::new(),
+            to: Source::Allowance,
+            checked: *source == Source::Allowance,
             tip: None,
         },
         MenuEntry {

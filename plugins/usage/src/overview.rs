@@ -14,8 +14,8 @@ use hal_sdk::{
 };
 
 use crate::{
-    PANE_TITLE, UsagePlugin,
-    pane::{Labels, Source, menu_entries, thread_menu},
+    UsagePlugin,
+    pane::{Labels, ModeTab, Source, menu_entries, mode_tabs, thread_menu},
 };
 
 /// Theme series palette (same CVD-safer order as `hal.diagrams`).
@@ -490,19 +490,18 @@ fn overview_header(
     let mut picker = div()
         .flex_row()
         .items_center()
-        .gap(6.)
-        .min_w_0()
-        .px(6.)
+        .gap(5.)
+        .px(7.)
         .py(3.)
         .rounded(6.)
-        .text_color("text")
-        .hover(|s| s.bg("surface-hover"))
+        .text_xs()
+        .text_color("text-muted")
+        .hover(|s| s.bg("surface-hover").text_color("text"))
         .cursor_pointer()
         .on_click(action("menu", ""))
         .tooltip(format!("Switch to a thread ({})", labels.menu))
-        .child(icon("columns").size(14.).text_color("accent"))
-        .child(div().medium().nowrap().child(PANE_TITLE))
-        .child(icon("chevron-down").size(12.).text_color("text-faint"));
+        .child("Threads")
+        .child(icon("chevron-down").size(11.).text_color("text-faint"));
     if let Some(at) = menu {
         picker = picker.child(thread_menu(&menu_entries(&Source::Overview, None, labels), at));
     }
@@ -564,6 +563,7 @@ fn overview_header(
         .py(6.)
         .border_b(1.)
         .border_color("border")
+        .child(mode_tabs(ModeTab::Overview))
         .child(picker)
         .child(range_strip)
         .child(div().flex_1().min_w_0().flex_row().items_center().gap(6.).child(filters))

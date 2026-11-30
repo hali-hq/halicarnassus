@@ -23,6 +23,12 @@
       "by": "Paulius Imbrasas",
       "text": "Split for workers (2026-11-30): T-3xt8 (the `hal_sdk::allowance` module), T-4ytn (native emitters), T-7idz (Usage tab, session meter, Settings card). This issue stays the spec and closes when those three are done; T-wiwb (proxy) is separate.",
       "thread": "Usage Dashboard Plugin Design"
+    },
+    {
+      "at": 1796066131,
+      "by": "Paulius Imbrasas",
+      "text": "Done: all parts landed on main on 2026-11-30. Channels in the host (T-lhnh), the `hal_sdk::allowance` contract (T-3xt8), acknowledged durable plugin storage writes for reset attempts (T-p5y6), the Claude Code, Codex and Antigravity emitters (T-4ytn), the CLIProxyAPI emitter absorbing user.cliproxy (T-wiwb), and the Allowance tab, session meter and shared Settings card (T-7idz). Follow-ups: T-rj6q (move host-stored lists onto channels), T-p5bt, T-j6r4, T-9a7v, T-hsnq.",
+      "thread": "Usage Dashboard Plugin Design"
     }
   ],
   "created": 1796053935,
@@ -33,7 +39,7 @@
   ],
   "priority": 3,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Usage allowance: an Allowance tab in the Usage pane, fed by provider plugins",
-  "updated": 1796056733
+  "updated": 1796066131
 }

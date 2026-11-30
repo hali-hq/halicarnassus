@@ -100,6 +100,7 @@ const INSTALL_URL: &str = "https://antigravity.google";
 pub(crate) const LOG_IN: &str = "Antigravity isn't logged in: run `agy` in a terminal and log in.";
 /// The composer: its `models` panel lists our models to tick or untick.
 const COMPOSER: &str = "hal.composer";
+const USAGE: &str = "hal.usage";
 /// The integrated terminal plugin, used for `agy acp --login`.
 const TERMINAL: &str = "hal.terminal";
 /// The probe's requests: the one whose answer lists the models.
@@ -2302,7 +2303,7 @@ impl Plugin for Antigravity {
     fn init(&mut self, _previous: Option<String>) {
         // Nothing of the app's: its settings draw only what it knows, and it
         // hears about its own processes whatever it lists.
-        interests::subscribe(&[]);
+        interests::subscribe(&[interests::Interest::all(interests::Topic::Plugins)]);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
         host::extend(&[settings_subsection(
             SETTINGS_PROVIDERS,
@@ -2406,7 +2407,6 @@ impl Plugin for Antigravity {
                 "enabled:off" => drop(self.set_enabled(false)),
                 "look-again" => self.look(),
                 "login" => self.open_terminal_login(),
-                "refresh-quota" => self.refresh_quota(),
                 _ if let Some(method) = a.strip_prefix("auth:") => self.set_auth_method(method),
                 _ => {}
             },
@@ -2586,9 +2586,19 @@ impl Antigravity {
             .when(self.enabled, |d| {
                 d.child(div().h(6.)).child(self.auth_section(hl == Some("auth")))
             })
-            .when(self.enabled && matches!(self.status, Status::Ready(_)), |d| {
-                d.child(div().h(6.)).child(self.quota_section(hl == Some("usage")))
-            })
+            .when(
+                plugin_loaded(USAGE) && self.enabled && matches!(self.status, Status::Ready(_)),
+                |d| {
+                    let props = props(&[
+                        ("plugin", ID),
+                        ("provider", "antigravity"),
+                        ("setting", hl.unwrap_or_default()),
+                    ]);
+                    let panel = Ref::panel(format!("{USAGE}/card")).as_string();
+                    d.child(div().h(6.))
+                        .child(mount(panel, "allowance", props).h_auto().flex_none())
+                },
+            )
             // Which models the picker lists: the composer's panel, which
             // keeps that choice for every provider.
             .when(matches!(self.status, Status::Ready(n) if n > 0), |d| {
@@ -2653,108 +2663,6 @@ impl Antigravity {
             .child(note("Choose how Antigravity authenticates new sessions."))
             .children(rows)
     }
-
-    /// Each model group's weekly and 5-hour allowance, with a Refresh button.
-    fn quota_section(&self, highlighted: bool) -> El {
-        let checking = self.quota_proc.is_some();
-        let now = host::now();
-        let updated = self.quota.as_ref().map(|(_, at)| util::ago(*at, now));
-        let header = div()
-            .flex_row()
-            .items_center()
-            .gap(8.)
-            .child(settings_heading("Usage allowance", highlighted))
-            .child(div().flex_1())
-            .when_some(updated, |d, ago| {
-                d.child(text(format!("Updated {ago}")).text_xs().text_color("text-faint"))
-            })
-            .child(if checking {
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(6.)
-                    .child(spinner())
-                    .child(text("Checking…").text_xs().text_color("text-muted"))
-            } else {
-                button("Refresh").on_click("refresh-quota")
-            });
-        let mut col = div().flex_col().gap(8.).child(header);
-        if let Some(err) = &self.quota_error {
-            col = col.child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(8.)
-                    .child(icon("alert").size(14.).text_color("danger"))
-                    .child(text(err.clone()).flex_1().min_w_0().text_xs().text_color("danger")),
-            );
-        }
-        if let Some((report, _)) = &self.quota {
-            if report.groups.is_empty() {
-                col = col.child(note("Antigravity didn't report any quota groups."));
-            } else {
-                col = col.children(report.groups.iter().map(|g| quota_group(g, now)));
-                if !report.about.is_empty() {
-                    col = col.child(note(&report.about));
-                }
-            }
-        } else if !checking && self.quota_error.is_none() {
-            col = col.child(note("Click Refresh to check your remaining allowance."));
-        }
-        col
-    }
-}
-
-/// One model group's card: its models and each limit bucket's remaining bar.
-fn quota_group(group: &quota::Group, now: u64) -> El {
-    div()
-        .p(12.)
-        .rounded(8.)
-        .bg("surface")
-        .border_1()
-        .border_color("border")
-        .flex_col()
-        .gap(10.)
-        .child(
-            div()
-                .flex_col()
-                .gap(2.)
-                .child(text(group.name.clone()).text_sm().semibold().text_color("text"))
-                .when(!group.models.is_empty(), |d| {
-                    d.child(text(group.models.clone()).text_xs().text_color("text-faint"))
-                }),
-        )
-        .children(group.buckets.iter().map(|b| quota_bucket(b, now)))
-}
-
-fn quota_bucket(bucket: &quota::Bucket, now: u64) -> El {
-    let color = quota::level_color(bucket.remaining);
-    let pct_color = if bucket.remaining < 0.25 { color } else { "text" };
-    let refill = bucket.reset.map(|r| quota::refills(r, now));
-    div()
-        .flex_col()
-        .gap(5.)
-        .child(
-            div()
-                .flex_row()
-                .items_center()
-                .gap(8.)
-                .child(text(bucket.label()).text_xs().medium().text_color("text-muted"))
-                .child(div().flex_1())
-                .when_some(refill, |d, r| d.child(text(r).text_xs().text_color("text-faint")))
-                .child(
-                    text(quota::left(bucket.remaining)).text_xs().medium().text_color(pct_color),
-                ),
-        )
-        .child(
-            div()
-                .w_full()
-                .h(6.)
-                .rounded_full()
-                .overflow_hidden()
-                .bg("border")
-                .child(div().h_full().w_frac(bucket.remaining as f32).rounded_full().bg(color)),
-        )
 }
 
 /// One of a row of options, ticked when `on` (as Settings draws its own).

@@ -17,7 +17,12 @@ use std::collections::{HashMap, HashSet};
 use hal_sdk::{util::format_tokens, *};
 
 use crate::{
-    FAKE_NOTE, UsagePlugin, display_cost, display_signed_cost,
+    FAKE_NOTE, UsagePlugin,
+    allowance::{
+        AllowanceKeys, RenderCtx, build_summary_pills, group_by_provider, groups_status,
+        provider_card, summary_strip,
+    },
+    display_cost, display_signed_cost,
     model::{self, Axis, BarId, MarkerKind, Turn, Usage},
     overview::{
         OTHER_COLOR, OverviewCtx, OverviewState, ProviderTotal, Range, SceneKey, bars_scene_name,
@@ -27,8 +32,8 @@ use crate::{
         provider_colors, provider_label, provider_name_map, provider_totals,
     },
     pane::{
-        PART_COLORS, PART_NAMES, Source, Span, bar_tip, clock, note, parts, thin, thin_runs,
-        token_line,
+        ALLOWANCE, OVERVIEW, PART_COLORS, PART_NAMES, Source, Span, bar_tip, clock, note, parts,
+        thin, thin_runs, token_line,
     },
     sub_tokens,
 };
@@ -59,6 +64,7 @@ pub(crate) struct RemotePane {
     pub(crate) expanded: HashSet<usize>,
     pub(crate) turns_page: usize,
     pub(crate) last_used: u64,
+    pub(crate) allowance_opened: bool,
     timeline_scene: Option<String>,
     timeline_key: Option<TimelineSceneKey>,
 }
@@ -72,6 +78,7 @@ impl RemotePane {
             expanded: HashSet::new(),
             turns_page: 0,
             last_used: tick,
+            allowance_opened: false,
             timeline_scene: None,
             timeline_key: None,
         }
@@ -143,7 +150,7 @@ impl UsagePlugin {
         entry
     }
 
-    /// Render the phone/tablet Token usage panel (overview or thread drill-down).
+    /// Render the phone/tablet Token usage panel (overview, allowance, or thread drill-down).
     pub(crate) fn phone_pane(&mut self, view: &ViewInfo) -> El {
         let (source, show_tokens) = {
             let remote = self.touch_remote_pane(view.id);
@@ -152,6 +159,7 @@ impl UsagePlugin {
         let pane_key = phone_pane_key(view.id);
         match source {
             Source::Thread(thread) => self.phone_thread_pane(view, &pane_key, &thread, show_tokens),
+            Source::Allowance => self.phone_allowance_pane(view, &pane_key),
             Source::Overview | Source::Launcher | Source::Follow => {
                 self.phone_overview_pane(view, &pane_key, show_tokens)
             }
@@ -161,6 +169,9 @@ impl UsagePlugin {
     /// Handle tap actions originating from a phone or tablet view.
     pub(crate) fn phone_action(&mut self, view_id: u64, action: &str) {
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
+        if self.allowance_action(view_id, true, name, arg) {
+            return;
+        }
         match name {
             "range" => {
                 if let Some(r) = Range::parse(arg) {
@@ -208,10 +219,14 @@ impl UsagePlugin {
             "source" => {
                 let target = match Source::parse(arg) {
                     Source::Thread(t) => Source::Thread(t),
+                    Source::Allowance => Source::Allowance,
                     Source::Overview | Source::Launcher | Source::Follow => Source::Overview,
                 };
                 let remote = self.touch_remote_pane(view_id);
                 if remote.source != target {
+                    if target != Source::Allowance {
+                        remote.allowance_opened = false;
+                    }
                     remote.source = target;
                     remote.expanded.clear();
                     remote.turns_page = 0;
@@ -355,14 +370,85 @@ impl UsagePlugin {
             }
         };
 
-        div().size_full().flex_col().child(controls).child(
-            div()
-                .id(format!("phone-overview-{pane_key}"))
-                .flex_1()
-                .min_h_0()
-                .scroll_y()
-                .child(body),
-        )
+        div()
+            .size_full()
+            .flex_col()
+            .child(phone_mode_bar(PhoneMode::Overview, wide))
+            .child(controls)
+            .child(
+                div()
+                    .id(format!("phone-overview-{pane_key}"))
+                    .flex_1()
+                    .min_h_0()
+                    .scroll_y()
+                    .child(body),
+            )
+    }
+
+    // ---- Phone allowance ---------------------------------------------------
+
+    fn phone_allowance_pane(&mut self, view: &ViewInfo, pane_key: &str) -> El {
+        let now = host::now();
+        let emitted = self.allowance.emitted();
+        self.maybe_refresh_phone_open(view.id, &emitted, now);
+        self.arm_allowance_timer(&emitted);
+
+        let pane_w = if view.width > 0. { f64::from(view.width) } else { 360. };
+        let wide = pane_w >= WIDE_WIDTH;
+        let pad_x: f32 = if wide { 16. } else { 12. };
+
+        let names = self.allowance.provider_names();
+        let groups = group_by_provider(&emitted, &names);
+        let (any_refreshing, _) = groups_status(&groups);
+
+        let empty_keys = AllowanceKeys::default();
+        let ctx = RenderCtx {
+            pane_key,
+            now,
+            phone: true,
+            in_settings: false,
+            focused: None,
+            confirm: None,
+            unfolded: &self.allowance.unfolded,
+            notice: None,
+            keys: &empty_keys,
+        };
+
+        let body = if groups.is_empty() {
+            ui::empty_state("No allowance sources")
+                .icon("sliders")
+                .description(
+                    "Enable a provider plugin or proxy plugin on your Mac to see rate-limit \
+                     windows here.",
+                )
+                .into_el()
+        } else {
+            let pills = build_summary_pills(&groups, now);
+            let mut col = div().flex_col().gap(12.).px(pad_x).py(12.);
+            if !pills.is_empty() {
+                col = col.child(summary_strip(&pills, true));
+            }
+            col.children(groups.iter().map(|g| provider_card(g, &ctx)))
+        };
+
+        div()
+            .size_full()
+            .flex_col()
+            .child(phone_mode_bar(
+                PhoneMode::Allowance {
+                    refreshing: any_refreshing,
+                    show_refresh: !groups.is_empty(),
+                },
+                wide,
+            ))
+            .child(
+                div()
+                    .id(format!("phone-allowance-{pane_key}"))
+                    .flex_1()
+                    .min_h_0()
+                    .scroll_y()
+                    .child(body),
+            )
     }
 
     fn sync_phone_overview_scenes(
@@ -626,6 +712,82 @@ fn phone_card() -> El {
         .bg("surface")
         .border_1()
         .border_color("border")
+}
+
+#[derive(Clone, Copy)]
+enum PhoneMode {
+    Overview,
+    Allowance { refreshing: bool, show_refresh: bool },
+}
+
+fn phone_mode_bar(mode: PhoneMode, wide: bool) -> El {
+    let allowance_active = matches!(mode, PhoneMode::Allowance { .. });
+    let (refreshing, show_refresh) = match mode {
+        PhoneMode::Overview => (false, false),
+        PhoneMode::Allowance { refreshing, show_refresh } => (refreshing, show_refresh),
+    };
+    let tab = |label: &str, target: &str, active: bool| {
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h(44.)
+            .px(8.)
+            .rounded(ui::MENU_ITEM_RADIUS)
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .text_size(13.)
+            .nowrap()
+            .when(active, |d| d.bg(faded("accent", 0.16)).text_color("accent").semibold())
+            .when(!active, |d| d.text_color("text-muted").medium())
+            .on_click(action("source", target))
+            .child(label.to_owned())
+    };
+    let strip = div()
+        .flex_1()
+        .min_w_0()
+        .flex_row()
+        .p(2.)
+        .rounded(ui::CONTROL_RADIUS)
+        .bg("surface")
+        .border_1()
+        .border_color("border")
+        .child(tab("Overview", OVERVIEW, !allowance_active))
+        .child(tab("Allowance", ALLOWANCE, allowance_active));
+
+    div()
+        .flex_none()
+        .w_full()
+        .px(if wide { 16. } else { 12. })
+        .pt(8.)
+        .pb(if allowance_active { 8. } else { 0. })
+        .when(allowance_active, |d| d.border_b(1.).border_color("border"))
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .child(strip)
+        .when(allowance_active && refreshing, |d| {
+            d.child(div().min_h(44.).px(8.).flex_row().items_center().child(spinner()))
+        })
+        .when(allowance_active && !refreshing && show_refresh, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .min_h(44.)
+                    .px(12.)
+                    .rounded(ui::CONTROL_RADIUS)
+                    .bg("surface")
+                    .border_1()
+                    .border_color("border")
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .text_size(13.)
+                    .text_color("text-muted")
+                    .on_click("allow-refresh-all")
+                    .child(icon("refresh").size(14.)),
+            )
+        })
 }
 
 fn phone_overview_controls(range: Range, show_tokens: bool, refreshing: bool, wide: bool) -> El {

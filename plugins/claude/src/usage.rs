@@ -355,23 +355,6 @@ pub fn failure(output: &str, code: Option<i32>) -> String {
     }
 }
 
-/// What's left, as Settings writes it: "79% left", "<1% left".
-pub fn left(remaining: f64) -> String {
-    let percent = remaining * 100.;
-    if percent > 0. && percent < 1. { "<1% left".to_owned() } else { format!("{percent:.0}% left") }
-}
-
-/// The bar's color: calm while plenty is left, then a warning, then danger.
-pub fn level_color(remaining: f64) -> &'static str {
-    if remaining < 0.1 {
-        "danger"
-    } else if remaining < 0.25 {
-        "warning"
-    } else {
-        "success"
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,13 +370,13 @@ mod tests {
         );
         assert_eq!(report.buckets.len(), 2);
         assert_eq!(report.buckets[0].label, "Current session");
-        assert_eq!(left(report.buckets[0].remaining), "100% left");
+        assert_eq!(allowance::percent(report.buckets[0].remaining), "100%");
         assert_eq!(
             report.buckets[0].reset.as_deref(),
             Some("Resets Nov 26 at 12:29am (America/Edmonton)")
         );
         assert_eq!(report.buckets[1].label, "Current week (all models)");
-        assert_eq!(left(report.buckets[1].remaining), "79% left");
+        assert_eq!(allowance::percent(report.buckets[1].remaining), "79%");
         assert_eq!(
             report.buckets[1].reset.as_deref(),
             Some("Resets Dec 2 at 7:59am (America/Edmonton)")
@@ -407,8 +390,8 @@ mod tests {
             "Current session: 85% used · resets 3pm\nCurrent week (Sonnet only): 95% used\nExtra usage: $4.20 / $50.00 spent",
         );
         assert_eq!(with_extra.buckets.len(), 2);
-        assert_eq!(level_color(with_extra.buckets[0].remaining), "warning");
-        assert_eq!(level_color(with_extra.buckets[1].remaining), "danger");
+        assert_eq!(allowance::percent(with_extra.buckets[0].remaining), "15%");
+        assert_eq!(allowance::percent(with_extra.buckets[1].remaining), "5%");
         assert_eq!(with_extra.buckets[1].reset, None);
         assert_eq!(with_extra.extra.as_deref(), Some("Extra usage: $4.20 / $50.00 spent"));
 
@@ -460,7 +443,7 @@ mod tests {
         let ids: Vec<_> = report.buckets.iter().map(|b| b.id.as_str()).collect();
         // A window with no utilization is unknown, so it isn't drawn as full.
         assert_eq!(ids, ["five_hour", "seven_day", "model:Fable"]);
-        assert_eq!(left(report.buckets[0].remaining), "18% left");
+        assert_eq!(allowance::percent(report.buckets[0].remaining), "18%");
         assert_eq!(report.buckets[0].resets_at, Some(1_796_050_800));
         assert_eq!(report.extra.as_deref(), Some("Extra usage: $4.20 / $50.00 spent"));
 

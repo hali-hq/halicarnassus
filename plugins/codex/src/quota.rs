@@ -430,41 +430,6 @@ pub fn outcome(message: &Value) -> (AttemptState, Option<String>) {
     (AttemptState::Unknown, Some(text))
 }
 
-/// When a bucket refills, from `now`: "Refills in 6 d 20 h", "Refills in 2 h",
-/// "Refills in 1 h 58 min".
-pub fn refills(reset: u64, now: u64) -> String {
-    match reset.saturating_sub(now) {
-        0 => "Refilled".to_owned(),
-        s @ 1..60 => format!("Refills in {s} s"),
-        s @ 60..3600 => format!("Refills in {} min", s / 60),
-        s @ 3600..86_400 => match (s / 3600, s % 3600 / 60) {
-            (h, 0) => format!("Refills in {h} h"),
-            (h, m) => format!("Refills in {h} h {m} min"),
-        },
-        s => match (s / 86_400, s % 86_400 / 3600) {
-            (d, 0) => format!("Refills in {d} d"),
-            (d, h) => format!("Refills in {d} d {h} h"),
-        },
-    }
-}
-
-/// What's left, as Settings writes it: "98% left", "<1% left".
-pub fn left(remaining: f64) -> String {
-    let percent = remaining * 100.;
-    if percent > 0. && percent < 1. { "<1% left".to_owned() } else { format!("{percent:.0}% left") }
-}
-
-/// The bar's color: calm while plenty is left, then a warning, then danger.
-pub fn level_color(remaining: f64) -> &'static str {
-    if remaining < 0.1 {
-        "danger"
-    } else if remaining < 0.25 {
-        "warning"
-    } else {
-        "success"
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,17 +481,16 @@ mod tests {
         assert_eq!(q.groups[0].name, "Codex");
         assert_eq!(q.groups[0].buckets.len(), 2);
         assert_eq!(q.groups[0].buckets[0].label, "5-hour");
-        assert_eq!(left(q.groups[0].buckets[0].remaining), "100% left");
+        assert_eq!(allowance::percent(q.groups[0].buckets[0].remaining), "100%");
         assert_eq!(q.groups[0].buckets[0].reset, None);
         assert_eq!(q.groups[0].buckets[1].label, "Weekly");
-        assert_eq!(left(q.groups[0].buckets[1].remaining), "98% left");
+        assert_eq!(allowance::percent(q.groups[0].buckets[1].remaining), "98%");
         assert_eq!(q.groups[0].buckets[1].reset, Some(1_796_157_442));
         assert_eq!(q.groups[0].credits, None);
         // Extra model bucket follows.
         assert_eq!(q.groups[1].name, "GPT-5.3-Codex-Spark");
         assert_eq!(q.groups[1].buckets.len(), 1);
-        assert_eq!(left(q.groups[1].buckets[0].remaining), "20% left");
-        assert_eq!(level_color(q.groups[1].buckets[0].remaining), "warning");
+        assert_eq!(allowance::percent(q.groups[1].buckets[0].remaining), "20%");
     }
 
     #[test]
@@ -544,10 +508,8 @@ mod tests {
         let q = parse(&result).unwrap();
         assert_eq!(q.plan.as_deref(), Some("Pro"));
         assert_eq!(q.groups[0].buckets[0].label, "Daily");
-        assert_eq!(level_color(q.groups[0].buckets[0].remaining), "danger");
+        assert_eq!(allowance::percent(q.groups[0].buckets[0].remaining), "5%");
         assert_eq!(q.groups[0].credits.as_deref(), Some("Credits balance: $12.50"));
-        assert_eq!(refills(2000, 1000), "Refills in 16 min");
-        assert_eq!(refills(1000, 2000), "Refilled");
     }
 
     #[test]
@@ -642,9 +604,9 @@ mod tests {
                 "secondary": null, "planType": null}"#,
         ));
         let g = &q.groups[0];
-        assert_eq!(left(g.buckets[0].remaining), "40% left");
+        assert_eq!(allowance::percent(g.buckets[0].remaining), "40%");
         assert_eq!(g.buckets[0].reset, Some(5100));
-        assert_eq!(left(g.buckets[1].remaining), "80% left", "null leaves it");
+        assert_eq!(allowance::percent(g.buckets[1].remaining), "80%", "null leaves it");
         assert_eq!(q.plan.as_deref(), Some("Plus"), "null leaves it");
         assert_eq!(q.reset_credits.as_ref().map(|c| c.available), Some(1));
         // Another limit's update adds its group.

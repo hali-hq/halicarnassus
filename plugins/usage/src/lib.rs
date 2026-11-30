@@ -35,6 +35,7 @@ use hal_sdk::{
     *,
 };
 
+mod allowance;
 mod fixture;
 mod model;
 mod overview;
@@ -52,6 +53,7 @@ const ID: &str = "hal.usage";
 const KIND: &str = "hal.usage";
 const PANE: &str = "pane";
 const SUMMARY: &str = "summary";
+pub(crate) const CARD: &str = "card";
 /// The pane's title, and its command's, so ⌘K lists them as one row.
 const PANE_TITLE: &str = "Token usage";
 const LAYOUTS: &str = "hal.layouts";
@@ -68,12 +70,12 @@ const FAKE_NOTE: &str = "Made-up usage (fixture)";
 const GAP_PX: f64 = 28.;
 
 /// Keys taken while a pane has the keyboard: (name, title, defaults).
-const KEYS: [(&str, &str, &[&str]); 27] = [
+const KEYS: [(&str, &str, &[&str]); 33] = [
     ("prev", "Token usage: Previous bar", &["left", "h"]),
     ("next", "Token usage: Next bar", &["right", "l"]),
     ("first", "Token usage: First bar", &["home"]),
     ("last", "Token usage: Last bar", &["end"]),
-    ("expand", "Token usage: Expand turn or open selected thread", &["enter"]),
+    ("expand", "Token usage: Expand turn, open thread or confirm reset", &["enter"]),
     ("goto", "Token usage: Go to the conversation", &["g"]),
     ("zoom-in", "Token usage: Zoom in", &["=", "+"]),
     ("zoom-out", "Token usage: Zoom out", &["-"]),
@@ -88,20 +90,36 @@ const KEYS: [(&str, &str, &[&str]); 27] = [
     ("range-7d", "Token usage: Overview — Last 7 days", &["2"]),
     ("range-30d", "Token usage: Overview — Last 30 days", &["3"]),
     ("range-all", "Token usage: Overview — All time", &["4"]),
-    ("list-up", "Token usage: Previous thread in overview or menu", &["k"]),
-    ("list-down", "Token usage: Next thread in overview or menu", &["j"]),
+    ("list-up", "Token usage: Previous item in list or menu", &["k"]),
+    ("list-down", "Token usage: Next item in list or menu", &["j"]),
     ("prev-marker", "Token usage: Previous marker (message, compaction, model)", &[","]),
     ("next-marker", "Token usage: Next marker (message, compaction, model)", &["."]),
-    ("menu", "Token usage: Pick a thread or overview", &["m"]),
-    // Only while the thread menu is open (or Esc clears a filter): otherwise the arrows
-    // scroll the pane, as in any view.
-    ("menu-up", "Token usage: Previous thread in the menu", &["up"]),
-    ("menu-down", "Token usage: Next thread in the menu", &["down"]),
-    ("close-menu", "Token usage: Close the menu or clear filters", &["escape"]),
+    ("menu", "Token usage: Pick a thread or view", &["m"]),
+    // Only while the thread menu or Allowance tab is open (or Esc clears a
+    // filter / cancels confirm): otherwise the arrows scroll the pane.
+    ("menu-up", "Token usage: Previous item (arrow)", &["up"]),
+    ("menu-down", "Token usage: Next item (arrow)", &["down"]),
+    ("close-menu", "Token usage: Close menu, clear filters or cancel confirm", &["escape"]),
+    // Only while the Allowance tab is active.
+    ("allowance-refresh", "Allowance: Refresh focused provider", &["r"]),
+    ("allowance-refresh-all", "Allowance: Refresh all providers", &["shift-r"]),
+    ("allowance-reset", "Allowance: Reset (confirm, or open the provider's)", &["x"]),
+    ("allowance-clear-cooldown", "Allowance: Clear cooldown", &["c"]),
+    ("allowance-check-again", "Allowance: Check reset attempt again", &["a"]),
+    ("allowance-toggle", "Allowance: Toggle folded row", &["space"]),
 ];
-/// Keys taken only while a pane's thread menu is open (or `close-menu` when
-/// an overview filter is active): otherwise the arrows scroll the pane.
+/// Keys taken only while a pane's thread menu is open (or in Allowance / active
+/// filter / reset confirm): otherwise the arrows scroll the pane.
 const MENU_ONLY: [&str; 3] = ["menu-up", "menu-down", "close-menu"];
+/// Keys taken only while the Allowance tab is shown.
+const ALLOWANCE_ONLY: [&str; 6] = [
+    "allowance-refresh",
+    "allowance-refresh-all",
+    "allowance-reset",
+    "allowance-clear-cooldown",
+    "allowance-check-again",
+    "allowance-toggle",
+];
 
 /// A thread's usage, worked out, and what it was worked out from.
 #[derive(Default)]
@@ -172,12 +190,14 @@ struct UsagePlugin {
     /// Made-up usage for threads the host has none for (`fixture on`): a
     /// dev switch, kept in memory only, so a reload turns it off.
     fixture: bool,
-    /// Last `(menu, filter)` pair used to claim conditional keys (`MENU_ONLY`).
-    claimed_keys: Option<(bool, bool)>,
+    /// Last `(menu, filter, allowance, confirm)` flags used to claim conditional keys.
+    claimed_keys: Option<(bool, bool, bool, bool)>,
     /// Per-view state for remote phone/tablet mounts, isolated from desktop's
     /// `host::views()` / `ViewsChanged` pruning.
     remote_panes: HashMap<u64, phone::RemotePane>,
     remote_tick: u64,
+    /// Shared state for the Allowance tab, Settings card and countdown timer.
+    pub(crate) allowance: allowance::AllowanceState,
 }
 
 /// How often the costly steps ran (`stats`), to check that streaming
@@ -202,11 +222,19 @@ impl Plugin for UsagePlugin {
             .panel_icon(PANE, "columns")
             .viewer(KIND, PANE)
             .panel(SUMMARY, "Token usage: summary")
+            .panel(CARD, "Token usage: allowance card")
             .command("open-pane", PANE_TITLE, Some("alt-cmd-u"))
             .command_keywords(
                 "open-pane",
                 &["usage", "tokens", "cost", "spend", "billing", "charts", "overview"],
-            );
+            )
+            .command("open-allowance", "Usage: Allowance", None)
+            .command_keywords(
+                "open-allowance",
+                &["allowance", "quota", "limits", "rate limit", "reset", "usage"],
+            )
+            .command("refresh-allowance", "Token usage: Refresh allowance", None)
+            .command_on_phone("refresh-allowance");
         for (name, title, defaults) in KEYS {
             m = m.key(name, title, defaults);
         }
@@ -266,11 +294,28 @@ impl Plugin for UsagePlugin {
                 Some(thread) => self.summary(&thread),
                 None => div(),
             },
+            CARD => self.allowance_card(view),
             _ => div(),
         }
     }
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
+        match &event {
+            UiEvent::Timer(token) => {
+                self.on_allowance_timer(token);
+                return;
+            }
+            UiEvent::Command(command) => {
+                match command.as_str() {
+                    "open-pane" => self.open_pane(None, None),
+                    "open-allowance" => self.open_allowance(),
+                    "refresh-allowance" => self.refresh_allowance_all(None),
+                    _ => {}
+                }
+                return;
+            }
+            _ => {}
+        }
         if let Some(view) =
             view.filter(|v| v.surface == PANE && phone::is_touch_form_factor(v.form_factor))
         {
@@ -284,7 +329,6 @@ impl Plugin for UsagePlugin {
             self.view = Some(view.id);
         }
         match event {
-            UiEvent::Command(command) if command == "open-pane" => self.open_pane(None, None),
             UiEvent::Action(action) => self.action(view, &action),
             UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),
             _ => {}
@@ -320,9 +364,16 @@ impl Plugin for UsagePlugin {
                         pane.menu = false;
                     }
                 }
+                self.sync_allowance_views(&views);
                 self.forget_threads();
                 self.publish();
                 self.declare(None);
+            }
+            HostEvent::ChannelChanged(ch) if ch == hal_sdk::allowance::CHANNEL => {
+                self.on_allowance_channel_changed();
+            }
+            HostEvent::PluginsChanged => {
+                self.allowance.invalidate_providers();
             }
             HostEvent::ThreadDeleted(thread) => {
                 self.threads.remove(&thread);
@@ -352,12 +403,15 @@ impl UsagePlugin {
         {
             shown.extend(thread_of(view));
         }
+        let allowance_ch = Interest::channels([hal_sdk::allowance::CHANNEL]);
         interests::subscribe(&[
             Interest::all(Topic::Views),
             Interest::all(Topic::Keybindings),
+            Interest::all(Topic::Plugins),
             Interest::all(Topic::Threads),
             Interest::all(Topic::Models),
             Interest::threads(Topic::ThreadItems, shown.clone()),
+            allowance_ch.clone(),
         ]);
         if let Some(view) = view {
             match view.surface.as_str() {
@@ -374,6 +428,12 @@ impl UsagePlugin {
                                     Interest::threads(Topic::Threads, own.clone()),
                                     Interest::threads(Topic::ThreadItems, own),
                                 ],
+                            );
+                        }
+                        Source::Allowance => {
+                            interests::subscribe_view(
+                                view.id,
+                                &[Interest::all(Topic::Models), allowance_ch],
                             );
                         }
                         Source::Overview | Source::Launcher | Source::Follow => {
@@ -393,6 +453,17 @@ impl UsagePlugin {
                             view_interests.push(Interest::all(Topic::Threads));
                         }
                         interests::subscribe_view(view.id, &view_interests);
+                    }
+                    Source::Allowance => {
+                        interests::subscribe_view(
+                            view.id,
+                            &[
+                                Interest::all(Topic::Views),
+                                Interest::all(Topic::Keybindings),
+                                Interest::all(Topic::Models),
+                                allowance_ch,
+                            ],
+                        );
                     }
                     source => {
                         let own: Vec<String> = source.thread().into_iter().collect();
@@ -418,7 +489,14 @@ impl UsagePlugin {
                             Interest::all(Topic::Models),
                             Interest::threads(Topic::Threads, own.clone()),
                             Interest::threads(Topic::ThreadItems, own),
+                            allowance_ch,
                         ],
+                    );
+                }
+                CARD => {
+                    interests::subscribe_view(
+                        view.id,
+                        &[Interest::all(Topic::Views), Interest::all(Topic::Models), allowance_ch],
                     );
                 }
                 _ => {}
@@ -443,7 +521,7 @@ impl UsagePlugin {
                 match Source::parse(&id) {
                     Source::Thread(thread) => Some(thread),
                     Source::Follow => pane::followed(),
-                    Source::Overview | Source::Launcher => None,
+                    Source::Overview | Source::Allowance | Source::Launcher => None,
                 }
             })
             .collect();
@@ -658,6 +736,7 @@ impl UsagePlugin {
         } else {
             format!("Open the thread's token usage timeline ({key})")
         };
+        let allowance_row = self.session_allowance_row(thread);
         div()
             .flex_col()
             .gap(10.)
@@ -667,6 +746,7 @@ impl UsagePlugin {
             .when_some(sub, |d, sub| {
                 d.child(row("Subagents", div().text_color("text-muted").child(sub)))
             })
+            .when_some(allowance_row, El::child)
             .child(row(
                 "",
                 div().flex_row().child(
@@ -704,6 +784,12 @@ impl UsagePlugin {
         }
     }
 
+    /// Open the Usage pane directly on the Allowance tab.
+    fn open_allowance(&mut self) {
+        self.focus_next = true;
+        host::open(&Source::Allowance.reference(), Placement::Auto);
+    }
+
     /// List the pane's launcher in the catalog, and name the panes open
     /// (their tabs' titles).
     fn publish(&mut self) {
@@ -728,6 +814,10 @@ impl UsagePlugin {
                 Source::Overview => {
                     (PANE_TITLE.to_owned(), "Cost, tokens and cache across threads".to_owned())
                 }
+                Source::Allowance => (
+                    format!("{PANE_TITLE} · Allowance"),
+                    "Provider rate-limit windows and reset credits".to_owned(),
+                ),
                 Source::Follow => {
                     (format!("{PANE_TITLE} · Following"), "Follows the thread you're in".to_owned())
                 }
@@ -771,13 +861,19 @@ impl UsagePlugin {
             .map_or(&[], |(_, k)| k.as_slice())
     }
 
-    /// Read our keys and claim them (the menu's arrows only while a menu is
-    /// open; `escape` also while an overview filter is active).
+    /// Read our keys and claim them (the menu's arrows only while a menu or
+    /// Allowance is open; `escape` also while an overview filter or reset
+    /// confirm is active; Allowance keys only while an Allowance tab is active).
     fn sync_keys(&mut self) {
         let menu = self.panes.values().any(|p| p.menu);
         let filter =
             self.panes.values().any(|p| p.source == Source::Overview && p.overview.has_filter());
-        let state = (menu, filter);
+        let allowance_tab = self.view.and_then(|v| self.panes.get(v)).map_or_else(
+            || self.panes.values().any(|p| p.source == Source::Allowance),
+            |p| p.source == Source::Allowance,
+        );
+        let allowance_confirm = self.allowance.confirm.is_some();
+        let state = (menu, filter, allowance_tab, allowance_confirm);
         if self.keys.is_none() || self.claimed_keys != Some(state) {
             self.claimed_keys = Some(state);
             let keys: Vec<_> =
@@ -787,9 +883,13 @@ impl UsagePlugin {
                     .iter()
                     .filter(|(name, _)| {
                         if *name == "close-menu" {
-                            menu || filter
+                            menu || filter || allowance_confirm
+                        } else if MENU_ONLY.contains(name) {
+                            menu || allowance_tab
+                        } else if ALLOWANCE_ONLY.contains(name) {
+                            allowance_tab
                         } else {
-                            menu || !MENU_ONLY.contains(name)
+                            true
                         }
                     })
                     .flat_map(|(_, k)| k.iter().cloned())
@@ -806,7 +906,7 @@ impl UsagePlugin {
             return;
         };
         if let Some(view) = self.view {
-            self.pane_key(view, name);
+            self.pane_key(view, name, key);
         }
     }
 
@@ -814,13 +914,19 @@ impl UsagePlugin {
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
         match name {
             "open-thread" => self.open_pane(view, Some(arg)),
+            "open-allowance" => self.open_allowance(),
             "units" => {
                 let target = view.map(|v| v.id).or(self.view);
                 self.toggle_tokens(target);
             }
             _ => {
                 if let Some(view) = view {
-                    self.pane_action(view.id, name, arg);
+                    if view.surface == CARD {
+                        let is_phone = phone::is_touch_form_factor(view.form_factor);
+                        self.allowance_action(view.id, is_phone, name, arg);
+                    } else {
+                        self.pane_action(view.id, name, arg);
+                    }
                 }
             }
         }

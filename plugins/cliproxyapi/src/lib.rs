@@ -43,6 +43,7 @@ use proxy::{Cred, Grants, Profile, Relay, Usage};
 const ID: &str = "hal.cliproxyapi";
 const NAME: &str = "CLIProxyAPI";
 const SETTINGS: &str = "settings";
+const USAGE: &str = "hal.usage";
 const API: &str = "/v8/management";
 const DEFAULT_BASE: &str = "http://127.0.0.1:8317";
 const KEYCHAIN_SERVICE: &str = "halicarnassus.cliproxy";
@@ -1330,56 +1331,6 @@ fn pill(label: &str, color: &str, soft: Color) -> El {
         .child(text(label.to_owned()))
 }
 
-/// One window: label, a bar filling to what's left, percent left, reset.
-#[expect(clippy::cast_possible_truncation, reason = "a share 0–1 as an f32 width")]
-fn meter(b: &Bucket, now: u64) -> El {
-    // The bar shows what's left, as its label says.
-    let left = b.remaining.clamp(0., 1.);
-    let fill = match left {
-        l if l <= 0.05 => "danger",
-        l if l <= 0.2 => "warning",
-        _ => "accent",
-    };
-    let reset = b
-        .resets_at
-        .and_then(|t| {
-            Some(format!("refills in {} · {}", allowance::countdown(t, now)?, proxy::local_time(t)))
-        })
-        .unwrap_or_default();
-    div()
-        .flex_col()
-        .gap(4.)
-        .child(
-            div()
-                .flex_row()
-                .items_baseline()
-                .gap(8.)
-                .text_xs()
-                .child(
-                    div()
-                        .w(130.)
-                        .flex_none()
-                        .text_color("text-muted")
-                        .truncate()
-                        .child(text(b.label.clone())),
-                )
-                .child(
-                    div().medium().child(text(format!("{} left", allowance::percent(b.remaining)))),
-                )
-                .child(div().flex_1())
-                .child(div().text_color("text-faint").child(text(reset))),
-        )
-        .child(
-            div()
-                .h(6.)
-                .w_full()
-                .rounded_full()
-                .bg("surface-hover")
-                .overflow_hidden()
-                .child(div().h_full().w_frac(left as f32).rounded_full().bg(fill)),
-        )
-}
-
 /// The last 20 activity buckets: failures stacked above successes.
 #[expect(clippy::cast_precision_loss, reason = "request counts drawn as bar heights")]
 fn activity(key: &str, recent: &[proxy::Activity]) -> El {
@@ -1439,7 +1390,14 @@ impl Cpa {
                 d.child(div().h(6.)).child(self.connection(hl == Some("connection")))
             })
             .when(self.enabled && self.key_state == KeyState::Ready, |d| {
-                d.child(div().h(6.)).child(self.accounts(hl == Some("accounts")))
+                d.when(plugin_loaded(USAGE), |d| {
+                    let props = props(&[("plugin", ID), ("setting", hl.unwrap_or_default())]);
+                    let panel = Ref::panel(format!("{USAGE}/card")).as_string();
+                    d.child(div().h(6.))
+                        .child(mount(panel, "allowance", props).h_auto().flex_none())
+                })
+                .child(div().h(6.))
+                .child(self.accounts(hl == Some("accounts")))
             })
     }
 
@@ -1518,13 +1476,8 @@ impl Cpa {
                 d.child(note("No accounts in the proxy."))
             })
             .children(self.creds.iter().map(|c| self.account(c, now)))
-            .child(note(
-                "Reset credits are spent from the Usage pane (Allowance), which asks you to \
-                 confirm first.",
-            ))
     }
 
-    #[expect(clippy::too_many_lines, reason = "one account's card, top to bottom")]
     fn account(&self, c: &Cred, now: u64) -> El {
         let (status, color, soft) = if c.disabled {
             ("Off", "text-faint", faded("text-faint", 0.15))
@@ -1537,37 +1490,6 @@ impl Cpa {
         } else {
             ("Active", "success", faded("success", 0.15))
         };
-        let reading = self.readings.get(&c.auth_index);
-        let usage = reading.and_then(|r| r.usage.as_ref());
-        let buckets = usage.map_or_else(|| signal_buckets(c), |u| u.buckets.clone());
-        let record = self.emitter.ledger().record(&source_id(&c.auth_index));
-        let attempt = record.map(Record::attempt);
-        let grants: Vec<String> = usage
-            .and_then(|u| u.grants.as_ref())
-            .map(|status| {
-                status
-                    .grants
-                    .iter()
-                    .map(|g| {
-                        let why =
-                            proxy::blocker(status, g, now).unwrap_or_else(|| "usable now".into());
-                        {
-                            let label = if g.label.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" ({})", g.label)
-                            };
-                            format!(
-                                "{}{label}: {} of {} left · {why}",
-                                proxy::grant_kind(g),
-                                g.left,
-                                g.total
-                            )
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
         let total = c.ok + c.failed;
         div()
             .flex_col()
@@ -1623,20 +1545,6 @@ impl Cpa {
                         .text_color("text-faint")
                         .child(sel_text(c.status_message.clone())),
                 )
-            })
-            .children(buckets.iter().map(|b| meter(b, now)))
-            .when(usage.is_none() && !buckets.is_empty(), |el| {
-                el.child(note(
-                    "From the proxy's last request with it; not read from Anthropic yet.",
-                ))
-            })
-            .when_some(reading.and_then(|r| r.error.clone()), |el, err| {
-                el.child(text(format!("Reading it failed: {err}")).text_xs().text_color("danger"))
-            })
-            .children(grants.into_iter().map(note))
-            .when_some(attempt, |el, a| {
-                let message = a.message.unwrap_or_default();
-                el.child(note(format!("Last reset attempt: {} · {message}", a.state.as_str())))
             })
             .child(
                 div()
@@ -1771,7 +1679,7 @@ impl Plugin for Cpa {
     }
 
     fn init(&mut self, _previous: Option<String>) {
-        interests::subscribe(&[]);
+        interests::subscribe(&[interests::Interest::all(interests::Topic::Plugins)]);
         host::extend(&[settings_subsection(SETTINGS_PROVIDERS, SETTINGS, NAME, "gauge", 9)]);
         self.load = host::now();
         if let Some(base) = host::kv_get(BASE_KEY) {
