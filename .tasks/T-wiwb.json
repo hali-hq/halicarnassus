@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-lhnh"
+  ],
+  "comments": [],
+  "created": 1796053942,
+  "description": "A new built-in plugin `hal.cliproxyapi`, off by default, that publishes each CLIProxyAPI account's allowance under the `allowance` topic (T-lhnh, schema in T-xuwc). Why: with Claude Code pointed at the proxy, `claude -p /usage` falls back to `/cost`, so the Claude provider can't show the allowance; the proxy's pooled OAuth accounts are what's actually limited. Decided in thread \"Usage allowance dashboard design\" (2026-11-30).\n\n**Data source (existing management API, no proxy changes):** the same route the management panel uses (`cliproxyapi-panel`, `src/features/quota/providers/claude/data.ts`):\n1. `GET /v0/management/auth-files` lists accounts with their `auth_index`, provider, email and disabled state.\n2. For each Claude account, `POST /v0/management/requests/api-call` with `{authIndex, method: \"GET\", url: \"https://api.anthropic.com/api/oauth/usage\", header: …}`. The proxy adds that account's token, so the plugin never handles a token and only talks to the local server (`local-network` capability).\n- Not `/v0/management/quota/fetch`: it answers only through a proxy quota plugin or a per-auth `quota_probe`, and returns 501 for plain Claude accounts.\n- Other account types (Codex, Gemini…) can follow the panel's other quota providers later.\n\n**Settings section:** base URL (default `http://127.0.0.1:8317`) and the management key, pasted in and saved in the plugin's kv (the proxy keeps only a hash in its config). Show the routing note (e.g. which account fill-first is using) if the API exposes it.\n\n**Refresh:** only when asked (`allowance.refresh` from the dashboard), never on a timer. One source per account; publish `error` with the HTTP status for a 401 or a missing key.",
+  "id": "T-wiwb",
+  "labels": [
+    "plugins"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "CLIProxyAPI allowance emitter (built-in, off by default)",
+  "updated": 1796053942
+}

@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-lhnh"
+  ],
+  "comments": [],
+  "created": 1796053935,
+  "description": "One pane that shows the usage allowance from every emitter. Any plugin can emit. Decided in thread \"Usage allowance dashboard design\" (2026-11-30).\n\n**Contract:** emitters publish under the shared topic `allowance` (T-lhnh), one key per source. The schema lives in a new SDK module `hal_sdk::allowance` (typed JSON, like `sdk::import`), modeled on CLIProxyAPI's normalized quota:\n- source: id, title, provider, account (email/label), plan/tier, fetched-at (unix s), state (`ok` | `refreshing` | `error(msg)` | `not-applicable(msg)`), notes.\n- groups (label) of buckets: label, window (`5h`, `7d`, …), remaining fraction 0–1, resets-at (unix s, optional), description.\n- Refresh: the dashboard sends `call_plugin(<emitter>, \"allowance.refresh\", [source-id])`; the emitter publishes `refreshing`, then the result.\n\n**Dashboard (new built-in `hal.allowance`):** a pane opened from ⌘K (with search keywords: usage, allowance, quota, limits, rate limit), and on the phone in the drawer (`on_phone_in(.., PanelScope::App)`). **One card per emitter** (not merged by provider), each source in it with bars, reset countdowns and the reading's age; per-card Refresh and Refresh all, with keys. `not-applicable` sources fold into a one-liner.\n\n**Refresh policy:** as Settings does now. When the pane comes on screen, ask for a refresh of sources older than 60 s, plus manual refresh. No timers while hidden.\n\n**Emitters:** `hal.claude`, `hal.codex`, `hal.antigravity` publish what they already fetch (`usage.rs`, `quota.rs`). Behind a custom endpoint (e.g. `ANTHROPIC_BASE_URL` pointing at CLIProxyAPI), Claude publishes `not-applicable(\"Using a custom endpoint\")` instead of the `/cost` fallback. CLIProxyAPI is T-wiwb.\n\n**Unchanged:** the providers' own allowance sections in Settings › Providers stay as they are (the user chose to keep them). Token/cost stays in `hal.usage`.\n\n**Later, not now:** notifications at a threshold (e.g. an account at 95%), a compact always-on summary.",
+  "id": "T-xuwc",
+  "labels": [
+    "plugins"
+  ],
+  "priority": 3,
+  "size": "l",
+  "status": "todo",
+  "title": "Usage allowance dashboard (hal.allowance) fed by provider plugins",
+  "updated": 1796053935
+}
