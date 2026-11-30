@@ -29,7 +29,7 @@ class GalleryTest {
     )
 
     private val items = listOf(
-        item(0, ItemBody.User(text = "look", images = listOf("a:1.png"), sender = null)),
+        item(0, ItemBody.User(text = "look", images = listOf("a:1.png"), sender = null, fromOther = false)),
         read(1, "f:shot1"),
         read(2, "f:shot2"),
         item(3, ItemBody.Thinking(text = "hm", streaming = false)),

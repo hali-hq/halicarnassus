@@ -732,8 +732,9 @@ private fun HubChip(
 }
 
 /**
- * A thread in the Project Hub: status, title, how long ago, then a status pill,
- * branch and model, and the unsent [draft] under them when there is one.
+ * A thread in the Project Hub: title and how long ago, then a status pill,
+ * branch and model, the unsent [draft] under them when there is one, and the
+ * activity dot at the bottom right when active.
  */
 @Composable
 private fun HubThreadRow(row: ThreadRow, draft: String?, selected: Boolean = false, onClick: () -> Unit) {
@@ -745,7 +746,10 @@ private fun HubThreadRow(row: ThreadRow, draft: String?, selected: Boolean = fal
         selected -> colors.selection
         else -> Color.Transparent
     }
-    Row(
+    val hasStatus = isActiveThread(thread)
+    val hasMeta = thread.needsInput || thread.running ||
+        !thread.branch.isNullOrBlank() || !thread.modelName.isNullOrBlank()
+    Column(
         Modifier
             .fillMaxWidth()
             .background(rowBg)
@@ -756,39 +760,57 @@ private fun HubThreadRow(row: ThreadRow, draft: String?, selected: Boolean = fal
             .semantics { this.selected = selected }
             .heightIn(min = 64.dp)
             .padding(start = (16 + row.depth * 18).dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        ThreadStatusIcon(thread, size = 20.dp, modifier = Modifier.padding(top = 1.dp))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    thread.title ?: stringResource(R.string.untitled_thread),
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = if (thread.unseen || thread.needsInput) FontWeight.SemiBold else FontWeight.Medium,
-                    color = colors.text,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    shortRelativeTime(thread.updatedAt),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.textFaint,
-                    maxLines = 1,
-                    modifier = Modifier.padding(top = 2.dp),
-                )
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                thread.title ?: stringResource(R.string.untitled_thread),
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = if (thread.unseen || thread.needsInput) FontWeight.SemiBold else FontWeight.Medium,
+                color = colors.text,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                shortRelativeTime(thread.updatedAt),
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.textFaint,
+                maxLines = 1,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+        if (draft != null) {
+            if (hasMeta) HubThreadMeta(thread)
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                DraftLine(draft, Modifier.weight(1f))
+                if (hasStatus) ThreadStatusIcon(thread, size = 10.dp)
             }
-            HubThreadMeta(thread)
-            draft?.let { DraftLine(it) }
+        } else if (hasMeta || hasStatus) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(Modifier.weight(1f)) {
+                    if (hasMeta) HubThreadMeta(thread)
+                }
+                if (hasStatus) ThreadStatusIcon(thread, size = 10.dp)
+            }
         }
     }
 }
 
 /** `Draft` and the draft's first line, under a thread with unsent composer text. */
 @Composable
-private fun DraftLine(text: String) {
+private fun DraftLine(text: String, modifier: Modifier = Modifier) {
     val colors = HalTheme.colors
     Row(
+        modifier,
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {

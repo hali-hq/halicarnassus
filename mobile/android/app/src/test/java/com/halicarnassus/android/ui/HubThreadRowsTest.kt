@@ -37,10 +37,19 @@ class HubThreadRowsTest {
     private val p = project("/p", "a", "b", "d", "e")
 
     @Test
-    fun theDefaultViewKeepsTheMacsOrderWithChildrenIndented() {
+    fun theDefaultViewOrdersByRecentSubtreeActivityWithChildrenIndented() {
         val rows = hubThreadRows(p, all, "", ThreadSort.RECENT, activeOnly = false)
         assertEquals(listOf("a", "b", "c", "d", "e"), rows.map { it.thread.id })
         assertEquals(listOf(0, 0, 1, 0, 0), rows.map { it.depth })
+
+        // New activity in a later thread or a subthread lifts it (and its parent) to the top.
+        val updated = all + mapOf(
+            "d" to all.getValue("d").copy(updatedAt = 60),
+            "c" to all.getValue("c").copy(updatedAt = 70),
+        )
+        val reordered = hubThreadRows(p, updated, "", ThreadSort.RECENT, activeOnly = false)
+        assertEquals(listOf("b", "c", "d", "a", "e"), reordered.map { it.thread.id })
+        assertEquals(listOf(0, 1, 0, 0, 0), reordered.map { it.depth })
     }
 
     @Test

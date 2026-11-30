@@ -248,6 +248,7 @@ fn user_sender_strips_legacy_mobile_app_prefix() {
                 text: "hi".into(),
                 images: vec![],
                 sender: Some("the mobile app · Pixel 9".into()),
+                from_other: None,
             },
         },
         0,
@@ -256,7 +257,12 @@ fn user_sender_strips_legacy_mobile_app_prefix() {
     );
     assert_eq!(
         legacy.body,
-        ItemBody::User { text: "hi".into(), images: vec![], sender: Some("Pixel 9".into()) }
+        ItemBody::User {
+            text: "hi".into(),
+            images: vec![],
+            sender: Some("Pixel 9".into()),
+            from_other: false,
+        }
     );
 
     let clean = item_view(
@@ -268,6 +274,7 @@ fn user_sender_strips_legacy_mobile_app_prefix() {
                 text: "hi".into(),
                 images: vec![],
                 sender: Some("Pixel 9".into()),
+                from_other: Some(false),
             },
         },
         1,
@@ -276,7 +283,64 @@ fn user_sender_strips_legacy_mobile_app_prefix() {
     );
     assert_eq!(
         clean.body,
-        ItemBody::User { text: "hi".into(), images: vec![], sender: Some("Pixel 9".into()) }
+        ItemBody::User {
+            text: "hi".into(),
+            images: vec![],
+            sender: Some("Pixel 9".into()),
+            from_other: false,
+        }
+    );
+
+    let other_thread = item_view(
+        &proto::Item {
+            id: 3,
+            ix: 2,
+            at: None,
+            kind: proto::ItemKind::User {
+                text: "report".into(),
+                images: vec![],
+                sender: Some("“Worker”".into()),
+                from_other: None,
+            },
+        },
+        2,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        other_thread.body,
+        ItemBody::User {
+            text: "report".into(),
+            images: vec![],
+            sender: Some("“Worker”".into()),
+            from_other: true,
+        }
+    );
+
+    let plugin = item_view(
+        &proto::Item {
+            id: 4,
+            ix: 3,
+            at: None,
+            kind: proto::ItemKind::User {
+                text: "scheduled run".into(),
+                images: vec![],
+                sender: Some("Schedules".into()),
+                from_other: Some(true),
+            },
+        },
+        3,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        plugin.body,
+        ItemBody::User {
+            text: "scheduled run".into(),
+            images: vec![],
+            sender: Some("Schedules".into()),
+            from_other: true,
+        }
     );
 }
 

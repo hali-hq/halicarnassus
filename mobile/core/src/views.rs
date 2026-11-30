@@ -162,6 +162,12 @@ fn display_sender_str(sender: &str) -> String {
     sender.strip_prefix(LEGACY_MOBILE_PREFIX).unwrap_or(sender).to_owned()
 }
 
+/// Fallback for older hosts that don't send `from_other`: thread and session
+/// labels are quoted (`“…”`) or start with `"thread "`.
+fn legacy_sender_is_other(sender: &str) -> bool {
+    (sender.starts_with('“') && sender.ends_with('”')) || sender.starts_with("thread ")
+}
+
 impl From<proto::ThreadSummary> for ThreadInfo {
     fn from(t: proto::ThreadSummary) -> Self {
         let effort = pinned_effort(t.effort.as_deref(), &t.effort_levels);
@@ -501,6 +507,9 @@ pub enum ItemBody {
         text: String,
         images: Vec<String>,
         sender: Option<String>,
+        /// True when sent by another thread, a plugin, or an external session
+        /// (not typed by the user on the Mac or on a phone).
+        from_other: bool,
     },
     Assistant {
         blocks: Vec<MdBlock>,
@@ -603,9 +612,11 @@ pub(crate) fn item_view(
     fences: &[proto::FenceClaim],
 ) -> ItemView {
     let body = match &item.kind {
-        proto::ItemKind::User { text, images, sender } => ItemBody::User {
+        proto::ItemKind::User { text, images, sender, from_other } => ItemBody::User {
             text: text.clone(),
             images: images.iter().map(|i| i.0.clone()).collect(),
+            from_other: from_other
+                .unwrap_or_else(|| sender.as_deref().is_some_and(legacy_sender_is_other)),
             sender: sender.as_deref().map(display_sender_str),
         },
         proto::ItemKind::Assistant { text, streaming, images } => {

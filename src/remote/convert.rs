@@ -396,6 +396,7 @@ pub fn item(item: &Item, ix: usize, cwd: &Path, images: &mut Images) -> proto::I
             },
             images: attachments.iter().map(|a| images.attachment(a)).collect(),
             sender: sender.as_ref().map(phone_label),
+            from_other: sender.as_ref().map(|s| !matches!(s, Sender::Mobile { .. })),
         },
         ItemKind::Assistant { text, streaming } => proto::ItemKind::Assistant {
             text: text.clone(),
@@ -964,17 +965,25 @@ mod tests {
             item(&stored, 0, Path::new("/repo"), images)
         };
         let user = |item: proto::Item| match item.kind {
-            proto::ItemKind::User { text, sender, .. } => (text, sender),
+            proto::ItemKind::User { text, sender, from_other, .. } => (text, sender, from_other),
             other => panic!("a user item, not {other:?}"),
         };
         let mut images = Images::default();
         let phone = Sender::Mobile { device: "d1".into(), name: "Pixel 9".into() };
-        let (text, sender) = user(convert(Some(phone), "Run the tests", &mut images));
+        let (text, sender, from_other) = user(convert(Some(phone), "Run the tests", &mut images));
         assert_eq!(text, "Run the tests");
         assert_eq!(sender.as_deref(), Some("Pixel 9"));
+        assert_eq!(from_other, Some(false));
+        // Another thread: marked from_other so the phone aligns and folds it.
+        let other_thread = Sender::Thread { id: "t1".into(), title: Some("Coordinator".into()) };
+        let (text, sender, from_other) =
+            user(convert(Some(other_thread), "Please check the diff", &mut images));
+        assert_eq!(text, "Please check the diff");
+        assert_eq!(sender.as_deref(), Some("“Coordinator”"));
+        assert_eq!(from_other, Some(true));
         // Typed at the Mac: unchanged.
-        let (text, sender) = user(convert(None, "hello", &mut images));
-        assert_eq!((text.as_str(), sender), ("hello", None));
+        let (text, sender, from_other) = user(convert(None, "hello", &mut images));
+        assert_eq!((text.as_str(), sender, from_other), ("hello", None, None));
     }
 
     #[test]

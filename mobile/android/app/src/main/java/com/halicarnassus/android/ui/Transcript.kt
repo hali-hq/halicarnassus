@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Shield
@@ -66,6 +67,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -272,7 +274,7 @@ fun TranscriptItem(
 ) {
     val padded = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
     when (val body = item.body) {
-        is ItemBody.User -> UserMessage(body, padded.padding(top = 6.dp))
+        is ItemBody.User -> UserMessage(item.id, body, padded.padding(top = 6.dp))
         is ItemBody.Assistant -> Column(padded.padding(vertical = 2.dp)) {
             SelectionContainer { Markdown(body.blocks) }
             // The pictures it links to, so they show without tapping each link.
@@ -286,32 +288,118 @@ fun TranscriptItem(
     }
 }
 
+/** Lines shown before a message from another thread, plugin or session folds. */
+private const val FOLDED_MESSAGE_LINES = 6
+
 @Composable
-private fun UserMessage(body: ItemBody.User, modifier: Modifier) {
+private fun UserMessage(itemId: Long, body: ItemBody.User, modifier: Modifier) {
     val colors = HalTheme.colors
-    val fromOther = body.sender != null
-    Column(modifier.padding(start = 48.dp), horizontalAlignment = Alignment.End) {
+    val view = LocalView.current
+    val fromOther = body.fromOther
+    var expanded by rememberSaveable(itemId) { mutableStateOf(false) }
+    var overflows by remember(itemId, body.text) { mutableStateOf(false) }
+    val folded = fromOther && !expanded
+    val canToggle = fromOther && overflows
+    val showAllLabel = stringResource(R.string.action_show_all)
+    val collapseLabel = stringResource(R.string.action_collapse_message)
+
+    Column(
+        modifier
+            .padding(
+                start = if (fromOther) 0.dp else 48.dp,
+                end = if (fromOther) 48.dp else 0.dp,
+            )
+            .animateContentSize(),
+        horizontalAlignment = if (fromOther) Alignment.Start else Alignment.End,
+    ) {
         body.sender?.let {
             Text(
                 it,
                 style = MaterialTheme.typography.labelMedium,
                 color = colors.textMuted,
-                modifier = Modifier.padding(bottom = 4.dp, end = 4.dp),
+                modifier = Modifier.padding(
+                    bottom = 4.dp,
+                    start = if (fromOther) 4.dp else 0.dp,
+                    end = if (fromOther) 0.dp else 4.dp,
+                ),
             )
         }
         if (body.images.isNotEmpty()) ThumbnailStrip(body.images, Modifier.padding(bottom = 6.dp))
         if (body.text.isNotBlank()) {
+            val bubbleBg = if (fromOther) colors.surface else colors.userBubble
             Surface(
-                color = if (fromOther) colors.surface else colors.userBubble,
+                color = bubbleBg,
                 contentColor = colors.text,
                 shape = HalTheme.shapes.bubble,
                 border = BorderStroke(1.dp, if (fromOther) colors.accentSoft else colors.border),
+                modifier = if (folded && canToggle) {
+                    Modifier
+                        .clip(HalTheme.shapes.bubble)
+                        .clickable(onClickLabel = showAllLabel) {
+                            HalHaptics.click(view)
+                            expanded = true
+                        }
+                } else {
+                    Modifier
+                },
             ) {
-                SelectionContainer {
+                Box {
+                    val content: @Composable () -> Unit = {
+                        Text(
+                            body.text,
+                            style = MaterialTheme.typography.bodyLarge,
+                            maxLines = if (folded) FOLDED_MESSAGE_LINES else Int.MAX_VALUE,
+                            overflow = TextOverflow.Clip,
+                            onTextLayout = { result ->
+                                if (!expanded) overflows = result.hasVisualOverflow
+                            },
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        )
+                    }
+                    if (folded && canToggle) {
+                        content()
+                    } else {
+                        SelectionContainer { content() }
+                    }
+                    if (folded && canToggle) {
+                        Box(
+                            Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .height(44.dp)
+                                .background(
+                                    Brush.verticalGradient(listOf(Color.Transparent, bubbleBg)),
+                                ),
+                        )
+                    }
+                }
+            }
+            if (canToggle) {
+                Row(
+                    Modifier
+                        .padding(top = 4.dp)
+                        .clip(HalTheme.shapes.item)
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = if (folded) showAllLabel else collapseLabel,
+                        ) {
+                            HalHaptics.click(view)
+                            expanded = !expanded
+                        }
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        if (folded) Icons.Outlined.KeyboardArrowDown else Icons.Outlined.KeyboardArrowUp,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = colors.textFaint,
+                    )
                     Text(
-                        body.text,
-                        style = MaterialTheme.typography.bodyLarge,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        if (folded) showAllLabel else collapseLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.textFaint,
                     )
                 }
             }

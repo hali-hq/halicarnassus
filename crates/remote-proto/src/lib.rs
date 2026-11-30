@@ -931,6 +931,10 @@ pub enum ItemKind {
         /// name (older hosts sent `"the mobile app · <phone>"`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sender: Option<String>,
+        /// Whether `sender` is another thread, a plugin, or an external session
+        /// (not the user typing on a phone). `None` when omitted by older hosts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_other: Option<bool>,
     },
     /// The agent's reply, in markdown. `streaming`: still coming.
     Assistant {

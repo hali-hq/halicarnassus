@@ -332,6 +332,7 @@ impl World {
                 text: "Check contrast in every panel".into(),
                 images: vec![],
                 sender: Some("Add a dark theme".into()),
+                from_other: Some(true),
             },
         );
         self.thread_mut("t-backoff").unseen = true;
@@ -412,6 +413,7 @@ impl World {
                     text: format!("Step {}: keep going on the backoff", turn + 1),
                     images,
                     sender: None,
+                    from_other: None,
                 },
             );
             self.push(
@@ -457,6 +459,7 @@ impl World {
                     .into(),
                 images: vec![],
                 sender: None,
+                from_other: None,
             },
         );
         let path = |name: &str| format!("{project}/shots/{name}.png");
@@ -520,6 +523,7 @@ impl World {
                 text: "Sketch the signup flow and chart last week's signups".into(),
                 images: vec![],
                 sender: None,
+                from_other: None,
             },
         );
         let reply = "The flow:\n\n```mermaid\ngraph LR\n  Start --> Done\n```\n\nSignups by day:\n\n```vega-lite\n{\"mark\": \"bar\", \"data\": {\"values\": [{\"a\": 1}]}}\n```\n\nThis one has a typo, so it shows as code with the reason:\n\n```mermaid\ngraph LR\n  Start -> Done\n```\n\nAnd the handler, which no plugin draws:\n\n```rust\nfn signup() {}\n```";
@@ -545,6 +549,7 @@ impl World {
                 text: "Hand the open Android tasks to workers and report back".into(),
                 images: vec![],
                 sender: None,
+                from_other: None,
             },
         );
         let calls = [
@@ -616,6 +621,7 @@ impl World {
                 text: "Add a dark theme and run the tests".into(),
                 images: vec![],
                 sender: None,
+                from_other: None,
             },
         );
         self.push(
@@ -650,6 +656,7 @@ impl World {
                 text: "Set up sign-in for the API".into(),
                 images: vec![],
                 sender: None,
+                from_other: None,
             },
         );
         let mut ask = tool("AskUserQuestion", "Auth method", "{}", "");
@@ -1186,7 +1193,10 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 w.thread_mut(&id).mode = Some(mode);
             }
             let images = images.into_iter().map(|u| ImageRef(u.0)).collect();
-            w.push(&id, ItemKind::User { text: prompt.clone(), images, sender: None });
+            w.push(
+                &id,
+                ItemKind::User { text: prompt.clone(), images, sender: None, from_other: None },
+            );
             w.tell_projects();
             w.tell_thread(&id);
             drop(w);
@@ -1206,7 +1216,10 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             let running = w.streams.contains_key(&thread);
             let images = images.into_iter().map(|u: Upload| ImageRef(u.0)).collect();
             let sender = queue.then(|| "Queued".to_owned());
-            w.push_and_tell(&thread, ItemKind::User { text: text.clone(), images, sender });
+            w.push_and_tell(
+                &thread,
+                ItemKind::User { text: text.clone(), images, sender, from_other: Some(false) },
+            );
             drop(w);
             if !running {
                 stream_reply(world.clone(), thread, text);
@@ -1422,7 +1435,12 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                     w.add_thread(&id, &project, &title, None, None);
                     w.push(
                         &id,
-                        ItemKind::User { text: title.clone(), images: vec![], sender: None },
+                        ItemKind::User {
+                            text: title.clone(),
+                            images: vec![],
+                            sender: None,
+                            from_other: None,
+                        },
                     );
                     w.tell_projects();
                     w.tell_thread(&id);

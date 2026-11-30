@@ -3,7 +3,10 @@ package com.halicarnassus.android.ui
 import com.halicarnassus.core.ProjectInfo
 import com.halicarnassus.core.ThreadInfo
 
-/** A project's threads in the user's order, each child under its parent. */
+/**
+ * A project's threads ordered by recent activity (including subthread
+ * activity), each child indented under its parent.
+ */
 data class ThreadRow(val thread: ThreadInfo, val depth: Int)
 
 fun threadRows(project: ProjectInfo, all: Map<String, ThreadInfo>): List<ThreadRow> {
@@ -11,19 +14,35 @@ fun threadRows(project: ProjectInfo, all: Map<String, ThreadInfo>): List<ThreadR
     // from before a reconnect, for a thread that's gone, doesn't show.
     val listed = project.threads.mapNotNull { all[it] }
     val children = all.values.filter { it.parent != null && it.project == project.path }
-        .sortedByDescending { it.updatedAt }
         .groupBy { it.parent }
+    val activityCache = HashMap<String, Long>(listed.size)
+    val visiting = HashSet<String>()
+    fun subtreeActivity(thread: ThreadInfo): Long {
+        activityCache[thread.id]?.let { return it }
+        if (!visiting.add(thread.id)) return thread.updatedAt
+        var latest = thread.updatedAt
+        children[thread.id]?.forEach { child ->
+            val childLatest = subtreeActivity(child)
+            if (childLatest > latest) latest = childLatest
+        }
+        visiting.remove(thread.id)
+        activityCache[thread.id] = latest
+        return latest
+    }
+    val byActivity = compareByDescending<ThreadInfo> { subtreeActivity(it) }
     val rows = ArrayList<ThreadRow>(listed.size)
     val seen = HashSet<String>()
     fun add(thread: ThreadInfo, depth: Int) {
         if (!seen.add(thread.id)) return
         rows += ThreadRow(thread, depth)
-        children[thread.id]?.forEach { add(it, depth + 1) }
+        children[thread.id]?.sortedWith(byActivity)?.forEach { add(it, depth + 1) }
     }
     val ids = listed.map { it.id }.toSet()
-    listed.filter { it.parent == null || it.parent !in ids }.forEach { add(it, 0) }
+    listed.filter { it.parent == null || it.parent !in ids }
+        .sortedWith(byActivity)
+        .forEach { add(it, 0) }
     // A listed child whose parent isn't listed, or a parent loop, still shows.
-    listed.forEach { add(it, 0) }
+    listed.sortedWith(byActivity).forEach { add(it, 0) }
     return rows
 }
 
