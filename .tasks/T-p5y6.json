@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1796059595,
+  "description": "Reset attempts in the allowance emitters (T-4ytn, T-wiwb) must be saved to disk before the request goes out, so a crash can't lose the only retry key. Today `kv_set` only marks storage dirty and a background writer saves it later, with no way to know when. Raised by the T-wiwb worker (2026-11-30).\n\n**API:** WIT `kv-commit(on-saved: string)`: hand the plugin's current storage to the writer now; once that copy (or a newer one) has been written with `write_atomic`, deliver `UiEvent::Action(on-saved)` to the plugin, as `http.rs` delivers its on-change. The write stays off the main thread; the main thread only delivers the event. SDK wrapper `host::kv_commit` (or in `hal_sdk`), documented: \"call `kv_set`, then `kv_commit`, and do the irreversible thing only when the action arrives.\"\n\n**Mind:** a failed write delivers something the plugin can tell apart (an error action or a state to read), never silence; several commits before one write all get answered; a plugin reloaded before the answer still gets it or can ask again; tests for each.",
+  "id": "T-p5y6",
+  "labels": [
+    "host",
+    "plugins"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Plugin storage: acknowledged writes (kv-commit)",
+  "updated": 1796059595
+}
