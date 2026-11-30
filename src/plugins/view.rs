@@ -412,6 +412,15 @@ pub struct PluginView {
     pub surface: String,
     /// What the slot that mounted it asked to show (empty for top-level views).
     pub reference: String,
+    /// The panels it's nested in (plugin, surface), from the top-level view
+    /// down: a slot may not mount one of them again, nor nest too deep.
+    around: Nesting,
+    /// How many panels deep it is, itself included: 1 for a pane's panel or
+    /// a window, 0 for the layout (see [`MAX_SLOT_DEPTH`]).
+    levels: usize,
+    /// The slots refused for nesting (id, the panel it asked for, why): logged
+    /// once, and not worked out again on every frame.
+    refused: Vec<(String, String, String)>,
     /// As tall as its content rather than filling its box (a compact window).
     pub fit_height: bool,
     /// Never takes the keyboard or becomes the focused view, even when
@@ -572,12 +581,55 @@ pub struct Mount {
     pub reference: String,
     pub parent: Option<u64>,
     pub slot: String,
+    /// The panels it's nested in, from the top (see `PluginView::around`).
+    around: Nesting,
+    /// See `PluginView::levels`.
+    levels: usize,
 }
 
 impl Mount {
     /// A top-level view: the layout, or the modal.
     pub fn top(slot: &str, props: String) -> Self {
-        Mount { props, reference: String::new(), parent: None, slot: slot.into() }
+        // The layout holds panes, as the phone's screen does: the panel in a
+        // pane is the phone's top. A window or the toasts are a panel.
+        let levels = usize::from(slot != "layout");
+        let (reference, around) = (String::new(), Nesting::default());
+        Mount { props, reference, parent: None, slot: slot.into(), around, levels }
+    }
+}
+
+/// The panels (plugin, surface) a view is nested in, from the top-level
+/// view down. Made once when it's mounted, shared with nothing per frame.
+type Nesting = Rc<[(SharedString, SharedString)]>;
+
+// How many panels deep a slot may nest below a pane's panel or a window:
+// the phone's own limit, whose top is a pane's panel.
+use hal_remote_proto::MAX_SLOT_DEPTH;
+
+/// How many refused slots a view remembers (`PluginView::refused`).
+const MAX_REFUSED: usize = 32;
+
+/// Why a view of `own` (plugin, surface), `levels` panels deep and nested
+/// in `around` (from the top-level view down), may not mount `plugin`'s
+/// `surface` (`panel`) in a slot: it's one of them (it would mount itself
+/// without end), or it would nest deeper than [`MAX_SLOT_DEPTH`]. The phone
+/// refuses the same (`remote::views`).
+fn nesting_refused(
+    around: &[(SharedString, SharedString)],
+    own: (&str, &str),
+    levels: usize,
+    plugin: &str,
+    surface: &str,
+    panel: &str,
+) -> Option<String> {
+    let mut chain = around.iter().map(|(p, s)| (p.as_ref(), s.as_ref())).chain([own]);
+    if chain.any(|(p, s)| p == plugin && s == surface) {
+        Some(format!("“{panel}” can't show inside itself."))
+    } else if levels > MAX_SLOT_DEPTH {
+        // The panel it mounts would be `levels` below the top one.
+        Some(format!("Panels nest {MAX_SLOT_DEPTH} deep at most."))
+    } else {
+        None
     }
 }
 
@@ -622,6 +674,9 @@ impl PluginView {
             plugin,
             surface,
             reference: mount.reference,
+            around: mount.around,
+            levels: mount.levels,
+            refused: Vec::new(),
             fit_height: false,
             passive: false,
             frozen: false,
@@ -2050,12 +2105,35 @@ impl PluginView {
         let view = match found {
             Some(slot) => slot.view.clone(),
             None => {
+                // Checked only when mounting: the views it keeps passed.
+                let known = self.refused.iter().find(|(id, p, _)| *id == spec.id && *p == panel);
+                if let Some((.., why)) = known {
+                    return unavailable(why);
+                }
+                let own = (&*self.record.plugin, &*self.record.surface);
+                let levels = self.levels;
+                if let Some(why) =
+                    nesting_refused(&self.around, own, levels, plugin, surface, &panel)
+                {
+                    // Bounded, should a plugin keep asking for new things: past
+                    // that, refused again on every frame, but not logged.
+                    if self.refused.len() < MAX_REFUSED {
+                        let (plugin, slot) = (&self.plugin, &spec.id);
+                        plugin_log!(plugin, "[plugin {plugin}] slot {slot:?}: {why}");
+                        self.refused.push((spec.id.clone(), panel.clone(), why.clone()));
+                    }
+                    return unavailable(&why);
+                }
+                let own = (self.record.plugin.clone(), self.record.surface.clone());
+                let around = self.around.iter().cloned().chain([own]);
                 let (plugin, surface) = (plugin.to_owned(), surface.to_owned());
                 let mount = Mount {
                     props: spec.props.clone(),
                     reference: reference.clone(),
                     parent: Some(self.view_id),
                     slot: spec.id.clone(),
+                    around: around.collect(),
+                    levels: levels + 1,
                 };
                 let view = cx.new(|cx| PluginView::new(plugin, surface, mount, cx));
                 let slot = Slot { view: view.clone(), seen: Instant::now() };
@@ -3929,6 +4007,78 @@ mod tests {
             reveal_row(&state, 5, known);
             assert!(!state.is_following_tail());
             assert_eq!(state.logical_scroll_top().item_ix, 5);
+        }
+    }
+
+    mod nesting {
+        use super::super::{MAX_SLOT_DEPTH, SharedString, nesting_refused};
+
+        fn chain(panels: &[&str]) -> Vec<(SharedString, SharedString)> {
+            (panels.iter())
+                .map(|p| p.split_once('/').unwrap())
+                .map(|(p, s)| (p.to_owned().into(), s.to_owned().into()))
+                .collect()
+        }
+
+        /// What `own`, nested in `around`, gets mounting `panel`.
+        fn mount(around: &[&str], own: &str, panel: &str) -> Option<String> {
+            let (plugin, surface) = panel.split_once('/').unwrap();
+            // Every panel counts but the layout.
+            let levels =
+                (around.iter().chain([&own])).filter(|p| !p.starts_with("hal.layouts/")).count();
+            let own = own.split_once('/').unwrap();
+            nesting_refused(&chain(around), own, levels, plugin, surface, panel)
+        }
+
+        #[test]
+        fn a_panel_mounting_itself_is_refused() {
+            let why = mount(&["hal.layouts/tiling"], "t.a/main", "t.a/main");
+            assert_eq!(why.as_deref(), Some("“t.a/main” can't show inside itself."));
+        }
+
+        #[test]
+        fn a_panel_above_it_is_refused() {
+            // A → B → A, and the layout mounting itself further down.
+            let around = ["hal.layouts/tiling", "t.a/main"];
+            assert!(mount(&around, "t.b/main", "t.a/main").is_some());
+            assert!(mount(&around, "t.b/main", "hal.layouts/tiling").is_some());
+            // Another surface of the same plugin is another panel.
+            assert_eq!(mount(&around, "t.b/main", "t.a/other"), None);
+        }
+
+        #[test]
+        fn nesting_past_the_phones_depth_is_refused() {
+            // A pane's panel is the phone's top: MAX_SLOT_DEPTH more below it.
+            let mut around = vec!["hal.layouts/tiling".to_owned()];
+            for depth in 0..MAX_SLOT_DEPTH {
+                around.push(format!("t.p{depth}/main"));
+            }
+            let (own, above) = around.split_last().unwrap();
+            let above: Vec<&str> = above.iter().map(String::as_str).collect();
+            assert_eq!(mount(&above, own, "t.last/main"), None);
+            let above: Vec<&str> = around.iter().map(String::as_str).collect();
+            let why = mount(&above, "t.deeper/main", "t.last/main");
+            assert_eq!(why, Some(format!("Panels nest {MAX_SLOT_DEPTH} deep at most.")));
+        }
+
+        #[test]
+        fn a_window_nests_as_deep_as_a_pane() {
+            // A window's panel is the top, as a pane's is: no layout above it.
+            let chain: Vec<String> = (0..=MAX_SLOT_DEPTH).map(|d| format!("t.w{d}/main")).collect();
+            let chain: Vec<&str> = chain.iter().map(String::as_str).collect();
+            let (own, above) = chain[..MAX_SLOT_DEPTH].split_last().unwrap();
+            assert_eq!(mount(above, own, "t.last/main"), None);
+            let (own, above) = chain.split_last().unwrap();
+            assert!(mount(above, own, "t.last/main").is_some());
+        }
+
+        #[test]
+        fn ordinary_nesting_mounts() {
+            // The conversation header's drawer sections, the composer.
+            let layout = ["hal.layouts/tiling"];
+            assert_eq!(mount(&layout, "hal.conversation/header", "hal.agents/summary"), None);
+            assert_eq!(mount(&layout, "hal.conversation/thread", "hal.composer/composer"), None);
+            assert_eq!(mount(&[], "hal.layouts/tiling", "hal.conversation/thread"), None);
         }
     }
 
