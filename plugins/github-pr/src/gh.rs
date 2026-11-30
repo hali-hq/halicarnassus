@@ -140,9 +140,56 @@ pub struct Check {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct InlineComment {
+    /// GitHub's node id: which [`ReviewThread`] holds it.
+    pub id: String,
     pub path: String,
     pub line: Option<u64>,
     pub body: String,
+}
+
+/// A conversation on a line of the diff: the comment that started it and
+/// its replies, which GitHub keeps out of the timeline when they come on
+/// their own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReviewThread {
+    pub id: String,
+    pub path: String,
+    pub line: Option<u64>,
+    pub resolved: bool,
+    /// Who resolved it, "" when unresolved or unknown.
+    pub resolved_by: String,
+    /// The code it's on has changed since.
+    pub outdated: bool,
+    /// Oldest first.
+    pub comments: Vec<ThreadComment>,
+    /// Comments GitHub has; more than [`ReviewThread::comments`] holds when long.
+    pub comments_total: u64,
+}
+
+impl ReviewThread {
+    /// The id of the review whose comment started it, "" when unknown.
+    pub fn review(&self) -> &str {
+        self.comments.first().map_or("", |c| c.review.as_str())
+    }
+
+    /// `path:line`, or the path for a comment on the whole file.
+    pub fn place(&self) -> String {
+        match self.line {
+            Some(line) => format!("{}:{line}", self.path),
+            None => self.path.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThreadComment {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    pub at: u64,
+    pub url: String,
+    /// The id of the review it was posted in.
+    pub review: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -160,6 +207,8 @@ pub enum Event {
         url: String,
     },
     Review {
+        /// GitHub's node id, which [`ThreadComment::review`] names.
+        id: String,
         author: String,
         verdict: Verdict,
         body: String,
@@ -336,6 +385,10 @@ pub struct Pr {
     pub timeline: Vec<Event>,
     /// Events GitHub has; more than [`Pr::timeline`] holds when it's long.
     pub timeline_total: u64,
+    /// Conversations on the diff, oldest first.
+    pub threads: Vec<ReviewThread>,
+    /// Threads GitHub has; more than [`Pr::threads`] holds when there are many.
+    pub threads_total: u64,
 }
 
 impl Pr {
@@ -366,6 +419,22 @@ impl Pr {
             && self.viewer_can_merge
             && self.mergeable != Mergeable::Conflicting
             && self.merge_methods.any()
+    }
+
+    /// How many of [`Pr::threads`] are still unresolved.
+    pub fn unresolved_threads(&self) -> usize {
+        self.threads.iter().filter(|t| !t.resolved).count()
+    }
+
+    /// The threads the review `review_id` took part in: those it started,
+    /// then those it replied to. None for an unknown ("") review.
+    pub fn threads_of<'a>(&'a self, review_id: &'a str) -> impl Iterator<Item = &'a ReviewThread> {
+        let threads = if review_id.is_empty() { &[][..] } else { &self.threads[..] };
+        let started = threads.iter().filter(move |t| t.review() == review_id);
+        let replied = threads.iter().filter(move |t| {
+            t.review() != review_id && t.comments.iter().any(|c| c.review == review_id)
+        });
+        started.chain(replied)
     }
 
     pub fn has_conflicts(&self) -> bool {
@@ -399,10 +468,16 @@ query($owner: String!, $name: String!, $number: Int!) {
           __typename
           ... on PullRequestCommit { commit { abbreviatedOid messageHeadline committedDate author { name user { login } } } }
           ... on IssueComment { author { login } body createdAt url }
-          ... on PullRequestReview { author { login } state body submittedAt createdAt url
-            comments(first: 50) { nodes { path line originalLine body } } }
+          ... on PullRequestReview { id author { login } state body submittedAt createdAt url
+            comments(first: 50) { nodes { id path line originalLine body } } }
         }
       }
+      reviewThreads(first: 100) { totalCount nodes {
+        id isResolved isOutdated resolvedBy { login } path line originalLine
+        comments(first: 50) { totalCount nodes {
+          id author { login } body createdAt url pullRequestReview { id }
+        } }
+      } }
     }
   }
 }";
@@ -505,6 +580,28 @@ pub fn parse_pr(out: &str) -> Result<Pr, String> {
         .map(|rollup| nodes(rollup, "contexts").filter_map(check).collect())
         .unwrap_or_default();
     let timeline_items = pr.get("timelineItems");
+    let pending: Vec<String> = timeline_items
+        .into_iter()
+        .flat_map(nodes_of)
+        .filter(|n| str_at(n, &["state"]) == "PENDING")
+        .map(|n| str_at(n, &["id"]))
+        .filter(|id| !id.is_empty())
+        .collect();
+    // The viewer's draft review isn't part of the conversation yet: leave
+    // out the threads it started and its replies in others'.
+    let is_pending = |review: &str| pending.iter().any(|p| p == review);
+    let mut fetched = 0;
+    let threads: Vec<ReviewThread> = nodes(pr, "reviewThreads")
+        .map(thread)
+        .inspect(|_| fetched += 1)
+        .filter(|t| !is_pending(t.review()))
+        .map(|mut t| {
+            let before = t.comments.len();
+            t.comments.retain(|c| !is_pending(&c.review));
+            t.comments_total = t.comments_total.saturating_sub((before - t.comments.len()) as u64);
+            t
+        })
+        .collect();
     let mut timeline: Vec<Event> =
         timeline_items.map(|t| nodes_of(t).filter_map(event).collect()).unwrap_or_default();
     // Newest first; the sort is stable, so events of the same second keep
@@ -533,6 +630,11 @@ pub fn parse_pr(out: &str) -> Result<Pr, String> {
         checks,
         timeline,
         timeline_total: timeline_items.map_or(0, |t| num_at(t, "filteredCount")),
+        threads_total: pr
+            .get("reviewThreads")
+            .map_or(0, |t| num_at(t, "totalCount"))
+            .saturating_sub((fetched - threads.len()) as u64),
+        threads,
     })
 }
 
@@ -568,6 +670,42 @@ fn check(node: &Value) -> Option<Check> {
     }
 }
 
+fn thread(node: &Value) -> ReviewThread {
+    let comments = node.get("comments");
+    ReviewThread {
+        id: str_at(node, &["id"]),
+        path: str_at(node, &["path"]),
+        line: line_at(node),
+        resolved: bool_at(node, "isResolved"),
+        resolved_by: str_at(node, &["resolvedBy", "login"]),
+        outdated: bool_at(node, "isOutdated"),
+        comments: comments
+            .map(|c| {
+                nodes_of(c)
+                    .map(|c| ThreadComment {
+                        id: str_at(c, &["id"]),
+                        author: str_at(c, &["author", "login"]),
+                        body: str_at(c, &["body"]).replace("\r\n", "\n"),
+                        at: time_at(c, "createdAt"),
+                        url: str_at(c, &["url"]),
+                        review: str_at(c, &["pullRequestReview", "id"]),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        comments_total: comments.map_or(0, |c| num_at(c, "totalCount")),
+    }
+}
+
+/// A diff comment's line now, or the one it was made on when the code has
+/// moved since.
+fn line_at(node: &Value) -> Option<u64> {
+    node.get("line")
+        .and_then(Value::as_f64)
+        .or_else(|| node.get("originalLine").and_then(Value::as_f64))
+        .map(|l| l as u64)
+}
+
 fn event(node: &Value) -> Option<Event> {
     match str_at(node, &["__typename"]).as_str() {
         "PullRequestCommit" => {
@@ -598,17 +736,15 @@ fn event(node: &Value) -> Option<Event> {
             }
             let comments: Vec<InlineComment> = nodes(node, "comments")
                 .map(|c| InlineComment {
+                    id: str_at(c, &["id"]),
                     path: str_at(c, &["path"]),
-                    line: c
-                        .get("line")
-                        .and_then(Value::as_f64)
-                        .or_else(|| c.get("originalLine").and_then(Value::as_f64))
-                        .map(|l| l as u64),
+                    line: line_at(c),
                     body: str_at(c, &["body"]).replace("\r\n", "\n"),
                 })
                 .collect();
             let body = str_at(node, &["body"]).replace("\r\n", "\n");
             Some(Event::Review {
+                id: str_at(node, &["id"]),
                 author: str_at(node, &["author", "login"]),
                 verdict: Verdict::parse(&str_at(node, &["state"])),
                 body,
@@ -1165,11 +1301,29 @@ mod tests {
             {"__typename":"PullRequestCommit","commit":{"abbreviatedOid":"abc","messageHeadline":"First",
                 "committedDate":"2024-04-25T10:00:00Z","author":{"name":"Ann","user":null}}},
             {"__typename":"IssueComment","author":{"login":"bob"},"body":"Nice","createdAt":"2024-04-25T11:00:00Z","url":"c"},
-            {"__typename":"PullRequestReview","author":{"login":"cy"},"state":"CHANGES_REQUESTED","body":"",
+            {"__typename":"PullRequestReview","id":"R1","author":{"login":"cy"},"state":"CHANGES_REQUESTED","body":"",
                 "submittedAt":"2024-04-25T12:00:00Z","createdAt":"2024-04-25T11:59:00Z","url":"r",
-                "comments":{"nodes":[{"path":"a.rs","line":null,"originalLine":7,"body":"Why?"}]}},
-            {"__typename":"PullRequestReview","author":{"login":"me"},"state":"PENDING","body":"",
+                "comments":{"nodes":[{"id":"C1","path":"a.rs","line":null,"originalLine":7,"body":"Why?"}]}},
+            {"__typename":"PullRequestReview","id":"P1","author":{"login":"me"},"state":"PENDING","body":"",
                 "submittedAt":null,"createdAt":"2024-04-25T13:00:00Z","url":"p","comments":{"nodes":[]}}
+        ]},
+        "reviewThreads":{"totalCount":3,"nodes":[
+            {"id":"T1","isResolved":true,"isOutdated":true,"resolvedBy":{"login":"ann"},
+                "path":"a.rs","line":null,"originalLine":7,"comments":{"totalCount":2,"nodes":[
+                {"id":"C1","author":{"login":"cy"},"body":"Why?","createdAt":"2024-04-25T12:00:00Z",
+                    "url":"r1","pullRequestReview":{"id":"R1"}},
+                {"id":"C2","author":{"login":"ann"},"body":"Fixed\r\nnow","createdAt":"2024-04-25T12:30:00Z",
+                    "url":"r2","pullRequestReview":{"id":"R2"}}]}},
+            {"id":"T2","isResolved":false,"isOutdated":false,"resolvedBy":null,
+                "path":"b.rs","line":3,"originalLine":2,"comments":{"totalCount":2,"nodes":[
+                {"id":"C3","author":{"login":"bob"},"body":"Hm","createdAt":"2024-04-25T12:40:00Z",
+                    "url":"r3","pullRequestReview":{"id":"R3"}},
+                {"id":"C5","author":{"login":"me"},"body":"Draft reply","createdAt":"2024-04-25T13:01:00Z",
+                    "url":"r5","pullRequestReview":{"id":"P1"}}]}},
+            {"id":"T3","isResolved":false,"isOutdated":false,"resolvedBy":null,
+                "path":"c.rs","line":1,"originalLine":1,"comments":{"totalCount":1,"nodes":[
+                {"id":"C4","author":{"login":"me"},"body":"Draft","createdAt":"2024-04-25T13:00:00Z",
+                    "url":"r4","pullRequestReview":{"id":"P1"}}]}}
         ]}}}}}"#;
 
     #[test]
@@ -1209,6 +1363,29 @@ mod tests {
             Event::Commit { author, .. } => assert_eq!(author, "Ann"),
             other => panic!("expected the commit last, got {other:?}"),
         }
+        // Threads, with replies GitHub keeps out of the timeline.
+        // The viewer's draft thread (T3) and draft reply (C5) are left out,
+        // and not counted as threads GitHub has beyond those fetched.
+        assert_eq!(pr.threads.len(), 2);
+        assert_eq!(pr.threads_total, 2);
+        assert_eq!(pr.threads[1].comments.len(), 1);
+        assert_eq!(pr.threads[1].comments_total, 1);
+        assert_eq!(pr.unresolved_threads(), 1);
+        let t1 = &pr.threads[0];
+        assert!(t1.resolved && t1.outdated);
+        assert_eq!(t1.resolved_by, "ann");
+        assert_eq!(t1.place(), "a.rs:7");
+        assert_eq!(t1.review(), "R1");
+        assert_eq!(t1.comments_total, 2);
+        assert_eq!(t1.comments[1].body, "Fixed\nnow");
+        assert_eq!(pr.threads[1].place(), "b.rs:3");
+        let ids = |review| pr.threads_of(review).map(|t| t.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids("R1"), ["T1"]);
+        // A reply's review lists the thread it answered.
+        assert_eq!(ids("R2"), ["T1"]);
+        assert_eq!(ids("R3"), ["T2"]);
+        assert!(ids("R9").is_empty());
+        assert!(ids("").is_empty());
     }
 
     #[test]
@@ -1387,6 +1564,7 @@ mod tests {
         after.timeline.insert(
             0,
             Event::Review {
+                id: String::new(),
                 author: before.viewer.clone(),
                 verdict: Verdict::Commented,
                 body: "self note".into(),
@@ -1401,6 +1579,7 @@ mod tests {
         after.timeline.insert(
             0,
             Event::Review {
+                id: String::new(),
                 author: "reviewer".into(),
                 verdict: Verdict::Approved,
                 body: "Ship it!".into(),

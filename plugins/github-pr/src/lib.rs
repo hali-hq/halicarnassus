@@ -658,7 +658,13 @@ impl Plugin for Prs {
             let Some((ix, expanded)) = view::parse_timeline_row_key(key) else {
                 return div();
             };
-            return pr.timeline.get(ix).map_or_else(div, |e| view::event(pr, e, expanded));
+            let empty = HashSet::new();
+            let flipped = self
+                .panes
+                .get(view.id)
+                .and_then(|p| p.pr.as_ref())
+                .map_or(&empty, |ui| &ui.expanded_comments);
+            return pr.timeline.get(ix).map_or_else(div, |e| view::event(pr, e, expanded, flipped));
         }
         if let Some(rest) = list.strip_prefix("files:") {
             let name = rest.rsplit_once(':').map_or(rest, |(_, n)| n);
@@ -965,6 +971,8 @@ mod tests {
             checks: vec![],
             timeline: vec![],
             timeline_total: 0,
+            threads: vec![],
+            threads_total: 0,
         };
         // Own open PR follows the global setting unless overridden.
         assert!(should_notify(true, None, &pr));

@@ -1,13 +1,15 @@
 //! Drawing a pull request: the header, the tabs and what each shows, and
 //! the box that asks which pull request to show.
 
+use std::collections::HashSet;
+
 use hal_sdk::*;
 
 use crate::{
     Loaded, MutationKind, Overlay, Patch, PrState, PrUi, Tab,
     gh::{
         CheckState, DiffLine, Event, FileChange, InlineComment, Key, LineKind, MergeMethod,
-        Mergeable, Pr, ReviewKind, State, Verdict,
+        Mergeable, Pr, ReviewKind, ReviewThread, State, Verdict,
     },
     keys_of, when,
 };
@@ -791,6 +793,7 @@ pub(crate) fn project_picker_card(
 }
 
 fn tabs(pr: &Pr, ui: &PrUi) -> El {
+    let unresolved = pr.unresolved_threads();
     let segments = Tab::ALL.iter().map(|(tab, label)| {
         let on = *tab == ui.tab;
         div()
@@ -801,7 +804,23 @@ fn tabs(pr: &Pr, ui: &PrUi) -> El {
             .when(on, |d| d.bg("surface-raised").text_color("text").medium())
             .when(!on, |d| d.text_color("text-muted").hover(|s| s.text_color("text")))
             .on_click(format!("tab:{}", tab.name()))
+            .flex_row()
+            .items_center()
+            .gap(5.)
             .child(*label)
+            .when(*tab == Tab::Timeline && unresolved > 0, |d| {
+                // Counted among the threads fetched: more may be unresolved.
+                let partial = pr.threads_total > pr.threads.len() as u64;
+                d.child(
+                    text(format!("{unresolved}{}", if partial { "+" } else { "" }))
+                        .px(5.)
+                        .rounded_full()
+                        .bg(faded("warning", 0.25))
+                        .text_xs()
+                        .text_color("text")
+                        .tooltip(format!("{} unresolved", plural(unresolved as u64, "thread"))),
+                )
+            })
     });
     let segmented =
         div().flex_none().flex_row().gap(2.).p(2.).rounded(8.).bg("surface").children(segments);
@@ -972,8 +991,54 @@ fn summary(pane_key: &str, key: &Key, pr: &Pr, ui: &PrUi) -> El {
         .gap(12.)
         .child(field("Reviewers", reviewers).flex_none())
         .child(field("Labels", labels).flex_none())
+        .when_some(threads_summary(pr), |d, threads| d.child(field("Threads", threads).flex_none()))
         .child(description.flex_none())
         .when(!ui.body_folded, |d| d.child(div().flex_none().child(body)))
+}
+
+/// "2 unresolved · 32 resolved" for the Summary; `None` without threads.
+fn threads_summary(pr: &Pr) -> Option<El> {
+    if pr.threads.is_empty() {
+        return None;
+    }
+    let unresolved = pr.unresolved_threads();
+    let resolved = pr.threads.len() - unresolved;
+    let part = |glyph: &str, color: &str, label: String| {
+        div()
+            .flex_row()
+            .items_center()
+            .gap(5.)
+            .child(icon(glyph).size(12.).text_color(color))
+            .child(label)
+    };
+    Some(
+        div()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(12.)
+            .py(2.)
+            .hover(|s| s.text_color("text"))
+            .on_click("tab:timeline")
+            .tooltip("Show them in the Timeline")
+            .when(unresolved > 0, |d| {
+                d.child(part("message", "warning", format!("{unresolved} unresolved")))
+            })
+            .when(resolved > 0, |d| {
+                d.child(part("circle-check", "success", format!("{resolved} resolved")))
+            })
+            .when(pr.threads_total > pr.threads.len() as u64, |d| {
+                d.child(
+                    text(format!(
+                        "of the first {}; GitHub has {}",
+                        pr.threads.len(),
+                        pr.threads_total
+                    ))
+                    .text_xs()
+                    .text_color("text-faint"),
+                )
+            }),
+    )
 }
 
 /// (icon, color, what it means) for a reviewer's verdict.
@@ -1053,7 +1118,16 @@ fn timeline(pane_key: &str, key: &Key, pr: &Pr, st: &PrState, ui: &PrUi) -> El {
             .map(|(ix, ev)| {
                 let open = any_expanded
                     && comment_key(ev).is_some_and(|k| ui.expanded_comments.contains(k.as_ref()));
-                timeline_row_key(st.timeline_rev, ix, open)
+                // Each thread folded or unfolded in an open card changes this
+                // count by one, so its row is drawn again.
+                let flips = match ev {
+                    Event::Review { id, .. } if open => pr
+                        .threads_of(id)
+                        .filter(|t| ui.expanded_comments.contains(&thread_key(t)))
+                        .count(),
+                    _ => 0,
+                };
+                timeline_row_key(st.timeline_rev, ix, open, flips)
             })
             .collect();
         if pr.timeline_total > pr.timeline.len() as u64 {
@@ -1068,18 +1142,33 @@ fn timeline(pane_key: &str, key: &Key, pr: &Pr, st: &PrState, ui: &PrUi) -> El {
     div().flex_1().min_h_0().flex_col().child(comment_box).child(body)
 }
 
-fn timeline_row_key(rev: u64, ix: usize, expanded: bool) -> String {
-    if expanded { format!("{rev}#{ix}:open") } else { format!("{rev}#{ix}") }
+/// `flips`: how many of an open card's threads are folded or unfolded
+/// against their default.
+fn timeline_row_key(rev: u64, ix: usize, expanded: bool, flips: usize) -> String {
+    match (expanded, flips) {
+        (false, _) => format!("{rev}#{ix}"),
+        (true, 0) => format!("{rev}#{ix}:open"),
+        (true, n) => format!("{rev}#{ix}:open:{n}"),
+    }
 }
 
 /// Parse a row key produced by [`timeline_row_key`] into `(index, expanded)`.
 pub fn parse_timeline_row_key(key: &str) -> Option<(usize, bool)> {
     let row = key.rsplit('#').next()?;
-    let (ix_str, expanded) = match row.strip_suffix(":open") {
-        Some(s) => (s, true),
+    let (ix_str, expanded) = match row.split_once(":open") {
+        Some((ix, _)) => (ix, true),
         None => (row, false),
     };
     Some((ix_str.parse().ok()?, expanded))
+}
+
+/// Kept with the expanded comments, this key folds or unfolds `thread`
+/// against its default: resolved threads start folded, the rest open. It
+/// names the state it was set in, so a thread resolved or reopened since
+/// goes back to its new default rather than to the opposite of it.
+pub fn thread_key(thread: &ReviewThread) -> String {
+    let state = if thread.resolved { "resolved" } else { "open" };
+    format!("thread:{}:{state}", thread.id)
 }
 
 /// Stable, position-independent key for a collapsible timeline card (`Comment`
@@ -1133,7 +1222,9 @@ pub fn older(pr: &Pr) -> El {
 
 /// One row of the timeline. Comments and reviews with a body or inline
 /// comments start collapsed (header only) and expand on click.
-pub fn event(pr: &Pr, event: &Event, expanded: bool) -> El {
+/// `flipped` holds the [`thread_key`]s folded or unfolded against their
+/// default.
+pub fn event(pr: &Pr, event: &Event, expanded: bool, flipped: &HashSet<String>) -> El {
     // A list row isn't bounded in width: give it the list's, so long
     // lines wrap or truncate.
     let padded = |card: El| div().w_full().px(PAD).py(6.).child(card);
@@ -1153,16 +1244,26 @@ pub fn event(pr: &Pr, event: &Event, expanded: bool) -> El {
             })
             .when(open, |d| d.child(card_body(body))),
         ),
-        Event::Review { author, verdict, body, at, url, comments } => {
+        Event::Review { id, author, verdict, body, at, url, comments } => {
             let (glyph, color, _) = verdict_look(*verdict);
+            let threads: Vec<&ReviewThread> = pr.threads_of(id).collect();
+            let started = threads.iter().filter(|t| t.review() == id).count();
+            let replies = threads.len() - started;
             let did = match verdict {
                 Verdict::Approved => "approved",
                 Verdict::ChangesRequested => "requested changes",
                 Verdict::Dismissed => "reviewed (dismissed)",
+                Verdict::Commented if started == 0 && replies > 0 && body.trim().is_empty() => {
+                    "replied"
+                }
                 Verdict::Commented | Verdict::Requested => "reviewed",
             };
-            let extra = (!comments.is_empty())
-                .then(|| format!("· {}", plural(comments.len() as u64, "inline comment")));
+            // Comments no thread holds (GitHub listed only the first threads).
+            let in_threads: HashSet<&str> =
+                threads.iter().flat_map(|t| &t.comments).map(|c| c.id.as_str()).collect();
+            let loose: Vec<&InlineComment> =
+                comments.iter().filter(|c| !in_threads.contains(c.id.as_str())).collect();
+            let extra = review_extra(&threads[..started], replies, loose.len());
             padded(
                 card(CardHead {
                     author,
@@ -1174,7 +1275,15 @@ pub fn event(pr: &Pr, event: &Event, expanded: bool) -> El {
                     toggle: key.as_deref().map(|k| (k, open)),
                 })
                 .when(open && !body.trim().is_empty(), |d| d.child(card_body(body)))
-                .when(open && !comments.is_empty(), |d| d.child(inline_comments(comments))),
+                .when(open && !threads.is_empty(), |d| {
+                    d.child(div().flex_col().border_t(1.).border_color("border").children(
+                        threads.iter().map(|t| {
+                            let folded = t.resolved != flipped.contains(&thread_key(t));
+                            review_thread(t, folded)
+                        }),
+                    ))
+                })
+                .when(open && !loose.is_empty(), |d| d.child(inline_comments(&loose))),
             )
         }
     }
@@ -1260,7 +1369,128 @@ fn card_body(body: &str) -> El {
     div().px(12.).py(8.).text_sm().child(web_markdown(body.to_owned()))
 }
 
-fn inline_comments(comments: &[InlineComment]) -> El {
+/// What a review card's header says about its threads: "· 3 threads, 1
+/// unresolved", "· 2 replies", or the inline comments no thread holds.
+fn review_extra(started: &[&ReviewThread], replies: usize, loose: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    if !started.is_empty() {
+        let unresolved = started.iter().filter(|t| !t.resolved).count();
+        parts.push(match unresolved {
+            0 if started.len() == 1 => "1 thread, resolved".to_owned(),
+            0 => format!("{}, all resolved", plural(started.len() as u64, "thread")),
+            n => format!("{}, {n} unresolved", plural(started.len() as u64, "thread")),
+        });
+    }
+    if replies > 0 {
+        parts.push(if replies == 1 { "1 reply".to_owned() } else { format!("{replies} replies") });
+    }
+    if loose > 0 {
+        parts.push(plural(loose as u64, "inline comment"));
+    }
+    (!parts.is_empty()).then(|| format!("· {}", parts.join(" · ")))
+}
+
+/// One conversation on the diff: where it is and whether it's settled, then
+/// its comments, oldest first. Folded, just the first line.
+fn review_thread(t: &ReviewThread, folded: bool) -> El {
+    let (glyph, color, tip) = if t.resolved {
+        let tip = if t.resolved_by.is_empty() {
+            "Resolved".to_owned()
+        } else {
+            format!("Resolved by {}", t.resolved_by)
+        };
+        ("circle-check", "success", tip)
+    } else {
+        ("message", "warning", "Unresolved".to_owned())
+    };
+    let more = t.comments_total.max(t.comments.len() as u64).saturating_sub(1);
+    let head = div()
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .text_xs()
+        .hover(|s| s.bg("surface-hover"))
+        .on_click(format!("toggle-comment:{}", thread_key(t)))
+        .tooltip(if folded { "Show the conversation" } else { "Fold the conversation" })
+        .px(12.)
+        .py(5.)
+        .child(
+            icon(if folded { "chevron-right" } else { "chevron-down" })
+                .size(11.)
+                .text_color("text-faint")
+                .flex_none(),
+        )
+        .child(icon(glyph).size(12.).text_color(color).flex_none().tooltip(tip.clone()))
+        .child(text(t.place()).mono().text_color("text-muted").truncate().min_w_0())
+        .when(t.outdated, |d| {
+            d.child(
+                text("Outdated")
+                    .px(5.)
+                    .rounded(4.)
+                    .border_1()
+                    .border_color("border-strong")
+                    .text_color("text-faint")
+                    .flex_none()
+                    .tooltip("The code it's on has changed since"),
+            )
+        })
+        .child(div().flex_1())
+        .when(folded && more > 0, |d| {
+            let replies = if more == 1 { "1 reply".to_owned() } else { format!("{more} replies") };
+            d.child(text(replies).text_color("text-faint").flex_none().nowrap())
+        })
+        .when(t.resolved, |d| d.child(text(tip).text_color("text-faint").flex_none().nowrap()));
+    let thread = div().flex_col().child(head);
+    if folded {
+        return thread;
+    }
+    let shown = t.comments.len() as u64;
+    thread
+        .child(div().flex_col().gap(8.).pl(30.).pr(12.).pb(8.).children(
+            t.comments.iter().enumerate().map(|(ix, c)| {
+                let who = div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .text_xs()
+                    .child(avatar(&c.author))
+                    .child(text(c.author.clone()).medium())
+                    .when(ix > 0, |d| d.child(text("replied").text_color("text-muted")))
+                    .child(div().flex_1())
+                    .child(text(when(c.at)).text_color("text-faint").nowrap().when(
+                        !c.url.is_empty(),
+                        |d| {
+                            d.hover(|s| s.text_color("text"))
+                                .on_click(format!("open-url:{}", c.url))
+                                .tooltip("Open on GitHub")
+                        },
+                    ));
+                div()
+                    .flex_col()
+                    .gap(4.)
+                    .pl(10.)
+                    .border_l(2.)
+                    .border_color(if ix == 0 { "border-strong" } else { "border" })
+                    .child(who)
+                    .child(div().text_sm().child(web_markdown(c.body.clone())))
+            }),
+        ))
+        .when(t.comments_total > shown, |d| {
+            let url = t.comments.last().map(|c| c.url.clone()).unwrap_or_default();
+            d.child(
+                text(format!("{} more on GitHub", t.comments_total - shown))
+                    .pl(30.)
+                    .pb(8.)
+                    .text_xs()
+                    .text_color("text-faint")
+                    .when(!url.is_empty(), |d| {
+                        d.hover(|s| s.text_color("text")).on_click(format!("open-url:{url}"))
+                    }),
+            )
+        })
+}
+
+fn inline_comments(comments: &[&InlineComment]) -> El {
     div().flex_col().gap(8.).px(12.).py(8.).border_t(1.).border_color("border").children(
         comments.iter().map(|c| {
             let place = match c.line {
@@ -1631,6 +1861,7 @@ mod tests {
         );
 
         let bare_approval = Event::Review {
+            id: String::new(),
             author: "ada".into(),
             verdict: Verdict::Approved,
             body: "".into(),
@@ -1641,12 +1872,14 @@ mod tests {
         assert_eq!(comment_key(&bare_approval), None);
 
         let inline_review = Event::Review {
+            id: String::new(),
             author: "ada".into(),
             verdict: Verdict::Commented,
             body: "".into(),
             at: 200,
             url: "".into(),
             comments: vec![InlineComment {
+                id: String::new(),
                 path: "src/lib.rs".into(),
                 line: Some(10),
                 body: "nit".into(),
@@ -1654,12 +1887,15 @@ mod tests {
         };
         assert_eq!(comment_key(&inline_review).as_deref(), Some("r:ada@200:0:1"));
 
-        let closed = timeline_row_key(3, 5, false);
-        let open = timeline_row_key(3, 5, true);
+        let closed = timeline_row_key(3, 5, false, 2);
+        let open = timeline_row_key(3, 5, true, 0);
+        let flipped = timeline_row_key(3, 5, true, 2);
         assert_eq!(closed, "3#5");
         assert_eq!(open, "3#5:open");
+        assert_eq!(flipped, "3#5:open:2");
         assert_eq!(parse_timeline_row_key(&closed), Some((5, false)));
         assert_eq!(parse_timeline_row_key(&open), Some((5, true)));
+        assert_eq!(parse_timeline_row_key(&flipped), Some((5, true)));
         assert_eq!(parse_timeline_row_key("3#older"), None);
     }
 }
