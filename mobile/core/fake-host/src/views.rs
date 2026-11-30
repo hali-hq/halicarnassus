@@ -17,8 +17,8 @@ use hal_remote_proto::view::{
     VectorSegment, VectorShape, VectorText, Weight,
 };
 use hal_remote_proto::{
-    Catalog, Event, FenceClaim, ImageRef, InputEvent, MAX_SLOT_DEPTH, MAX_VIEWS, Response,
-    ServerMessage, SlotOf, ViewCommand, ViewNode,
+    Catalog, Event, FenceClaim, ImageRef, InputEvent, LinkOffer, LinkOrigin, MAX_SLOT_DEPTH,
+    MAX_VIEWS, Response, ServerMessage, SlotOf, ViewCommand, ViewNode,
 };
 
 const DIAGRAMS: &str = "hal.diagrams";
@@ -36,7 +36,17 @@ pub fn catalog() -> Catalog {
         plugin: DIAGRAMS.into(),
         panel: "fence".into(),
     };
-    Catalog { fences: vec![claim("mermaid"), claim("vega-lite")], panels: panels::offers() }
+    let notes = LinkOffer {
+        pattern: panels::NOTE_LINKS.into(),
+        plugin: "fake".into(),
+        panel: Some("notes".into()),
+        origin: LinkOrigin::Builtin,
+    };
+    Catalog {
+        fences: vec![claim("mermaid"), claim("vega-lite")],
+        panels: panels::offers(),
+        links: vec![notes],
+    }
 }
 
 struct View {
@@ -291,6 +301,10 @@ impl Views {
             uncopy_later = true;
         } else if action == "card:tap" {
             v.taps += 1;
+        } else if let Some(how) = action.strip_prefix("notes:") {
+            // As a plugin's `open` of a link, and its `open-url`.
+            let url = "https://example.com/notes/7".to_owned();
+            frames.push(event(Event::OpenUrl { url, browser: how == "browser" }));
         } else if action == "kitchen:copy" {
             frames.push(event(Event::CopyText { text: "From the kitchen sink".into() }));
         } else if let Some(id) = action.strip_prefix("open:") {
@@ -424,7 +438,11 @@ impl Views {
             panels::TASKS => {
                 ("fake".to_owned(), panels::tasks(project, v.open.as_deref()).nodes, Vec::new())
             }
-            panels::NOTES => ("fake".to_owned(), panels::notes(project).nodes, Vec::new()),
+            panels::NOTES => {
+                let link = serde_json::from_str::<serde_json::Value>(&v.props).ok();
+                let link = link.as_ref().and_then(|p| p["link"].as_str());
+                ("fake".to_owned(), panels::notes(project, link).nodes, Vec::new())
+            }
             panels::FILES => ("fake".to_owned(), panels::files(project).nodes, Vec::new()),
             panels::GIT => ("fake.site".to_owned(), panels::git().nodes, Vec::new()),
             panels::SITE_CHECKS => {

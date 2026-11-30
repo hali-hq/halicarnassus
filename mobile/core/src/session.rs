@@ -11,7 +11,9 @@ use futures_channel::oneshot;
 use hal_remote_proto::secure::{self, Channel, ClientHandshake};
 use hal_remote_proto::{self as proto, ClientMessage, Event, ReplyResult, Request, Response};
 
-use crate::mounted::{InputEvent, Mounted, PanelInfo, PhoneCatalog, RawViews, UiCommands};
+use crate::mounted::{
+    InputEvent, LinkPanel, Mounted, OpenUrl, PanelInfo, PhoneCatalog, RawViews, UiCommands,
+};
 use crate::transcript::{Applied, RawPatch, Transcript};
 use crate::ui_tree::{Theme, UiRows, UiScene, ViewUpdate};
 use crate::views::{ConnectionState, NotificationInfo, ProjectInfo, ThreadInfo, TranscriptPatch};
@@ -314,6 +316,9 @@ pub struct Changes {
     pub refused: Vec<CapabilityNotice>,
     /// A tap on a view opened this conversation: open it.
     pub open_thread: Option<String>,
+    /// A tap on a view opened this web page: open it in its panel, else
+    /// the browser.
+    pub open_url: Option<OpenUrl>,
     /// Terminals in views with new output: fetch the shown ones' screens
     /// again ([`crate::HalClient::terminal_screen`]).
     pub terminals: Vec<TerminalChanged>,
@@ -400,6 +405,8 @@ pub(crate) struct Session {
     /// What views' taps set off for the app (see [`Changes`]).
     refused: Vec<CapabilityNotice>,
     open_thread: Option<String>,
+    /// A web page a tap opened, and whether the plugin asked for the browser.
+    open_url: Option<(String, bool)>,
     terminals: Vec<TerminalChanged>,
     /// The Mac's plugins' names, from its last Welcome, for `hal call` rows.
     plugins: Arc<[proto::PluginName]>,
@@ -454,6 +461,7 @@ impl Session {
             withdrawn_notifications: Vec::new(),
             refused: Vec::new(),
             open_thread: None,
+            open_url: None,
             terminals: Vec::new(),
             plugins: Arc::default(),
             mounted: Mounted::default(),
@@ -1195,6 +1203,11 @@ impl Session {
         view
     }
 
+    /// The panel a web link opens in (see [`Mounted::link_panel`]).
+    pub(crate) fn link_panel(&self, url: &str) -> Option<LinkPanel> {
+        self.mounted.link_panel(url)
+    }
+
     /// The drawer's panels (see [`Mounted::app_panels`]).
     pub(crate) fn app_panels(&self) -> Vec<PanelInfo> {
         self.mounted.app_panels()
@@ -1512,6 +1525,7 @@ impl Session {
                 self.refused.push(CapabilityNotice { view, plugin, capability, reason });
             }
             Event::OpenThread { thread } => self.open_thread = Some(thread),
+            Event::OpenUrl { url, browser } => self.open_url = Some((url, browser)),
             Event::TerminalOutput { view, process } => {
                 let changed = TerminalChanged { view, process };
                 if !self.terminals.contains(&changed) {
@@ -1612,6 +1626,10 @@ impl Session {
             commands: Vec::new(),
             refused: std::mem::take(&mut self.refused),
             open_thread: self.open_thread.take(),
+            open_url: self.open_url.take().map(|(url, browser)| {
+                let panel = if browser { None } else { self.mounted.link_panel(&url) };
+                OpenUrl { url, panel }
+            }),
             terminals: std::mem::take(&mut self.terminals),
         };
         RawChanges {

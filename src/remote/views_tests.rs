@@ -292,6 +292,93 @@ fn a_phones_copy_reaches_the_phone_and_nothing_lands_on_the_macs_screen() {
 }
 
 #[test]
+fn web_pages_a_phones_tap_opens_go_to_the_phone() {
+    let (app, rx) = app();
+    app.update(|cx| {
+        let kept = phone_effects(
+            PhoneOrigin { conn: 1, view: 5 },
+            vec![
+                Effect::OpenUrl("https://github.com/o/r/pull/7".into()),
+                Effect::Open("https://github.com/o/r/pull/8".into(), t::Placement::Auto),
+                Effect::OpenInTab("HTTP://example.com/a".into()),
+                Effect::OpenChoosing("http://example.com/b".into()),
+                // Not a web page: dropped as before.
+                Effect::OpenUrl("file:///etc/hosts".into()),
+                Effect::Open("httpx://nope".into(), t::Placement::Auto),
+            ],
+            cx,
+        );
+        assert!(kept.is_empty(), "{kept:?}");
+    });
+    let opened: Vec<_> = sent(&rx).into_iter().filter(|m| m["event"] == "open_url").collect();
+    assert_eq!(
+        opened,
+        vec![
+            serde_json::json!({"message": "event", "event": "open_url", "url": "https://github.com/o/r/pull/7", "browser": true}),
+            serde_json::json!({"message": "event", "event": "open_url", "url": "https://github.com/o/r/pull/8"}),
+            serde_json::json!({"message": "event", "event": "open_url", "url": "HTTP://example.com/a"}),
+            serde_json::json!({"message": "event", "event": "open_url", "url": "http://example.com/b"}),
+        ],
+        "`open-url` asks for the browser; `open` follows the phone's link offers"
+    );
+}
+
+#[test]
+fn plugins_list_only_their_own_phone_views_and_hear_when_they_go() {
+    let (app, _rx) = app();
+    app.update(|cx| {
+        let entry = |id: u64, plugin: &str| t::ViewEntry {
+            id,
+            plugin: plugin.into(),
+            surface: "prs".into(),
+            reference: format!("panel:{plugin}/prs"),
+            props: "{\"link\":\"x\"}".into(),
+            parent: None,
+            slot: PHONE_SLOT.into(),
+        };
+        let remote = cx.global_mut::<RemoteViews>();
+        for (key, id, plugin) in
+            [((1, 1), 10, "a"), ((1, 2), 11, "b"), ((2, 1), 12, "a"), ((2, 2), 13, "c")]
+        {
+            remote.views.insert(key, RemoteView { view_id: id, ..view(plugin) });
+            remote.listed.insert(key, entry(id, plugin));
+        }
+        let ids = |plugin: &str, cx: &App| -> Vec<u64> {
+            phone_views(plugin, cx).iter().map(|v| v.id).collect()
+        };
+        assert_eq!(ids("a", cx), [10, 12]);
+        assert_eq!(ids("b", cx), [11]);
+        assert_eq!(phone_views("a", cx)[0].props, "{\"link\":\"x\"}");
+        unmount(1, 2, cx);
+        assert!(ids("b", cx).is_empty());
+        let unheard =
+            |cx: &App| cx.global::<RemoteViews>().unheard.iter().cloned().collect::<Vec<_>>();
+        assert_eq!(unheard(cx), ["b"], "only the plugin whose view went hears it");
+        closed(2, cx);
+        assert_eq!(ids("a", cx), [10]);
+        // "c" never read its phone views: its view going wakes nobody.
+        assert_eq!(unheard(cx), ["a", "b"]);
+    });
+    // Told (after the update that changed them), and the queue is empty again.
+    app.update(|cx| assert!(cx.global::<RemoteViews>().unheard.is_empty()));
+}
+
+#[test]
+fn a_view_that_fails_to_render_isnt_listed() {
+    let (app, _rx) = app();
+    app.update(|cx| {
+        offer_panels(cx);
+        // Offered, then gone at once: no plugin runs here.
+        let m = Mount {
+            props: "{\"link\":\"https://x.y/z\"}".into(),
+            ..mounting("panel:me.tasks/tasks", Some("/other"))
+        };
+        super::mount(1, 1, m, cx).unwrap();
+        assert!(phone_views("me.tasks", cx).is_empty());
+    });
+}
+
+#[test]
 fn closing_or_unmounting_forgets_views() {
     let (app, _rx) = app();
     app.update(|cx| {
@@ -394,6 +481,7 @@ fn offer_panels(cx: &mut App) {
                 scoped("hal.usage", "usage", None, proto::PanelScope::App),
                 scoped("hal.changes", "changes", None, proto::PanelScope::Thread),
             ],
+            links: Vec::new(),
         },
         cx,
     );

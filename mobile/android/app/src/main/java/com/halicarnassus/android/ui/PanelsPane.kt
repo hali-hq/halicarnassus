@@ -181,6 +181,7 @@ class PanelsHost(
         widthDp: Float,
         heightDp: Float,
         threadId: String? = null,
+        props: String = "{}",
     ): StateFlow<MountedViewState>? {
         val key = panelMountKey(show, scope, threadId)
         val existing = live[key]
@@ -195,7 +196,7 @@ class PanelsHost(
         val (mountProject, mountThread) = mountContextForScope(scope, project, threadId)
         val mounted = machine.mountView(
             show,
-            "{}",
+            props,
             widthDp,
             heightDp,
             project = mountProject,
@@ -222,6 +223,7 @@ class PanelsHost(
         widthDp: Float,
         heightDp: Float,
         threadId: String? = null,
+        props: String = "{}",
     ) {
         val key = panelMountKey(show, scope, threadId)
         live.remove(key)?.let { machine.unmountView(it.handle) }
@@ -229,7 +231,7 @@ class PanelsHost(
         liveStates.remove(key)
         cache.remove(key)
         if (widthDp > 0f && heightDp > 0f) {
-            ensureMounted(show, scope, widthDp, heightDp, threadId)
+            ensureMounted(show, scope, widthDp, heightDp, threadId, props)
         }
     }
 
@@ -494,13 +496,15 @@ internal fun MountedPanelView(
     bottomContentPadding: Dp = 0.dp,
     /** Intercept Android system Back when the rendered tree offers a detail back action. */
     handleBack: Boolean = false,
+    /** The props to mount it with (a link panel's `{"link": …}`). */
+    props: String = "{}",
 ) {
     val mountKey = remember(show, scope, threadId) { panelMountKey(show, scope, threadId) }
     var retryToken by remember(mountKey) { mutableIntStateOf(0) }
     key(mountKey, retryToken) {
-        LaunchedEffect(mountKey, show, scope, threadId, widthDp, heightDp, retryToken) {
+        LaunchedEffect(mountKey, show, scope, threadId, widthDp, heightDp, retryToken, props) {
             if (widthDp > 0f && heightDp > 0f) {
-                host.ensureMounted(show, scope, widthDp, heightDp, threadId)
+                host.ensureMounted(show, scope, widthDp, heightDp, threadId, props)
             }
         }
         val mountedFlow = host.liveState(mountKey)
@@ -569,7 +573,7 @@ internal fun MountedPanelView(
                         title = stringResource(R.string.panels_unavailable, title),
                         reason = viewState.reason.takeIf { it.isNotBlank() },
                         onRetry = {
-                            host.remount(show, scope, widthDp, heightDp, threadId)
+                            host.remount(show, scope, widthDp, heightDp, threadId, props)
                             retryToken++
                         },
                     )

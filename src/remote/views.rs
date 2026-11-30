@@ -21,7 +21,7 @@
 //!   lines off the main thread. See "Interactive panels" in
 //!   `docs/design/phone-plugin-views.md`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use gpui::{App, Global, Subscription};
@@ -42,6 +42,16 @@ pub struct RemoteViews {
     /// it may mount. Mirrors `SHARED.catalog`, which connection threads
     /// read for the Welcome: `catalog_changed` sets both.
     catalog: proto::Catalog,
+    /// What `host::phone-views` lists of each view, by the same key: kept
+    /// apart from `views`, which a view leaves while it renders.
+    listed: BTreeMap<(u64, u64), t::ViewEntry>,
+    /// Plugins whose phone views changed and haven't heard
+    /// `phone-views-changed` yet.
+    unheard: BTreeSet<String>,
+    /// Plugins that have read their phone views (`host::phone-views`): only
+    /// they hear `phone-views-changed`, so a code block's view mounting as
+    /// the phone scrolls wakes nobody else. A cell: host calls read the app.
+    listening: std::cell::RefCell<BTreeSet<String>>,
     _epoch: Option<Subscription>,
 }
 
@@ -184,7 +194,14 @@ pub(super) fn init(cx: &mut App) {
         }
     });
     let catalog = catalog(cx);
-    cx.set_global(RemoteViews { views: BTreeMap::new(), catalog, _epoch: Some(epoch) });
+    cx.set_global(RemoteViews {
+        views: BTreeMap::new(),
+        catalog,
+        listed: BTreeMap::new(),
+        unheard: BTreeSet::new(),
+        listening: std::cell::RefCell::default(),
+        _epoch: Some(epoch),
+    });
     crate::processes::on_output(cx, |plugin, process, _end, cx| {
         process_output(plugin, process, cx);
     });
@@ -210,7 +227,7 @@ pub(super) fn set_catalog(catalog: proto::Catalog, cx: &mut App) {
         .collect();
     for key in gone {
         let Some(view) = cx.global_mut::<RemoteViews>().views.remove(&key) else { continue };
-        interests::forget_view(view.view_id, cx);
+        ended(key, view.view_id, cx);
         let reason = "The Mac doesn't offer this panel to the phone any more.";
         send_gone(key, reason, true, cx);
         end_children(key, Some(true), cx);
@@ -256,7 +273,7 @@ fn views_where(pick: impl Fn(&RemoteView) -> bool, cx: &App) -> Vec<(u64, u64)> 
 fn end(keys: Vec<(u64, u64)>, reason: &str, cx: &mut App) {
     for key in keys {
         let Some(view) = cx.global_mut::<RemoteViews>().views.remove(&key) else { continue };
-        interests::forget_view(view.view_id, cx);
+        ended(key, view.view_id, cx);
         send_gone(key, reason, false, cx);
         end_children(key, Some(false), cx);
     }
@@ -285,7 +302,7 @@ fn end_children(parent: (u64, u64), told: Option<bool>, cx: &mut App) {
         .collect();
     for key in children {
         let Some(view) = cx.global_mut::<RemoteViews>().views.remove(&key) else { continue };
-        interests::forget_view(view.view_id, cx);
+        ended(key, view.view_id, cx);
         if let Some(not_offered) = told {
             send_gone(key, "The panel it was in went.", not_offered, cx);
         }
@@ -519,6 +536,26 @@ fn insert(
         registry.next_view_id
     };
     interests::view_mounted(view_id, &plugin, cx);
+    // Only a parent of the same plugin: another plugin's view id is none of
+    // its business (the WIT says so).
+    let parent = slot.as_ref().and_then(|s| {
+        cx.global::<RemoteViews>()
+            .views
+            .get(&(conn, s.parent))
+            .filter(|p| p.plugin == plugin)
+            .map(|p| p.view_id)
+    });
+    let entry = t::ViewEntry {
+        id: view_id,
+        plugin: plugin.clone(),
+        surface: surface.clone(),
+        reference: show.clone(),
+        props: props.clone(),
+        parent,
+        slot: PHONE_SLOT.to_owned(),
+    };
+    cx.global_mut::<RemoteViews>().listed.insert((conn, handle), entry);
+    phone_views_changed(plugin.clone(), cx);
     let view = RemoteView {
         view_id,
         plugin,
@@ -554,6 +591,53 @@ fn insert(
     refresh_view((conn, handle), cx);
 }
 
+/// The `slot` `host::phone-views` gives every phone view.
+const PHONE_SLOT: &str = "phone";
+
+/// `plugin`'s views the phones have mounted (`host::phone-views`).
+pub(crate) fn phone_views(plugin: &str, cx: &App) -> Vec<t::ViewEntry> {
+    let Some(remote) = cx.try_global::<RemoteViews>() else { return Vec::new() };
+    if !remote.listening.borrow().contains(plugin) {
+        remote.listening.borrow_mut().insert(plugin.to_owned());
+    }
+    remote.listed.values().filter(|entry| entry.plugin == plugin).cloned().collect()
+}
+
+/// View `key` (the plugin's `view_id`) went for good: its plugin forgets
+/// it and hears that its phone views changed.
+fn ended(key: (u64, u64), view_id: u64, cx: &mut App) {
+    interests::forget_view(view_id, cx);
+    if let Some(entry) = cx.global_mut::<RemoteViews>().listed.remove(&key) {
+        phone_views_changed(entry.plugin, cx);
+    }
+}
+
+/// Tell `plugin` alone, soon, that its phone views changed
+/// (`phone-views-changed`): once for everything up to then, and never from
+/// inside the mount or render that changed them.
+fn phone_views_changed(plugin: String, cx: &mut App) {
+    let remote = cx.global_mut::<RemoteViews>();
+    if !remote.listening.get_mut().contains(&plugin) {
+        return;
+    }
+    let unheard = &mut remote.unheard;
+    let first = unheard.is_empty();
+    unheard.insert(plugin);
+    if !first {
+        return;
+    }
+    cx.defer(|cx| {
+        if !cx.has_global::<RemoteViews>() {
+            return;
+        }
+        for plugin in std::mem::take(&mut cx.global_mut::<RemoteViews>().unheard) {
+            // A plugin that isn't running has nothing to tell.
+            // It draws again only if it asks to: nothing on screen changed.
+            let _ = registry::deliver(&plugin, &t::HostEvent::PhoneViewsChanged, cx);
+        }
+    });
+}
+
 /// `Request::ResizeView`: renders again at the new size.
 pub(super) fn resize(
     conn: u64,
@@ -571,7 +655,7 @@ pub(super) fn resize(
 /// `Request::UnmountView`, as `forget_view` does for the window's views.
 pub(super) fn unmount(conn: u64, handle: u64, cx: &mut App) {
     if let Some(view) = cx.global_mut::<RemoteViews>().views.remove(&(conn, handle)) {
-        interests::forget_view(view.view_id, cx);
+        ended((conn, handle), view.view_id, cx);
         // The phone forgets the panels in its slots with it.
         end_children((conn, handle), None, cx);
     }
@@ -580,14 +664,14 @@ pub(super) fn unmount(conn: u64, handle: u64, cx: &mut App) {
 /// The connection closed, or its phone was forgotten: its views go.
 pub(super) fn closed(conn: u64, cx: &mut App) {
     let Some(views) = cx.try_global::<RemoteViews>() else { return };
-    let gone: Vec<u64> =
-        views.views.range((conn, 0)..=(conn, u64::MAX)).map(|(_, v)| v.view_id).collect();
+    let gone: Vec<((u64, u64), u64)> =
+        views.views.range((conn, 0)..=(conn, u64::MAX)).map(|(k, v)| (*k, v.view_id)).collect();
     if gone.is_empty() {
         return;
     }
     cx.global_mut::<RemoteViews>().views.retain(|(c, _), _| *c != conn);
-    for view in gone {
-        interests::forget_view(view, cx);
+    for (key, view) in gone {
+        ended(key, view, cx);
     }
 }
 
@@ -912,7 +996,7 @@ fn with_view(
             messages
         }
         Err(reason) => {
-            interests::forget_view(view.view_id, cx);
+            ended(key, view.view_id, cx);
             end_children(key, Some(false), cx);
             let gone = ServerMessage::Event(proto::Event::ViewGone {
                 view: key.1,
@@ -1195,8 +1279,8 @@ fn send_rows(
 }
 
 /// What the Mac does of the effects of handling a tap on a phone
-/// (`origin`): a copy goes to the phone's clipboard, a conversation opened
-/// opens on the phone, and text set in an input is that view's; what would
+/// (`origin`): a copy goes to the phone's clipboard, a conversation or a
+/// web page opened opens on the phone, and text set in an input is that view's; what would
 /// land on the Mac's screen (opening other things, panes, focus, modals,
 /// dialogs, layouts, scrolling, screenshots, pictures on the clipboard) is
 /// dropped, and so is a capability prompt (none is made: see `grants::gate`).
@@ -1217,6 +1301,9 @@ pub fn phone_effects(origin: PhoneOrigin, effects: Vec<Effect>, cx: &mut App) ->
             OnPhone::CopyText(text) => send(proto::Event::CopyText { text: text.to_owned() }, cx),
             OnPhone::OpenThread(thread) => {
                 send(proto::Event::OpenThread { thread: thread.to_owned() }, cx);
+            }
+            OnPhone::OpenUrl(url, browser) => {
+                send(proto::Event::OpenUrl { url: url.to_owned(), browser }, cx);
             }
             OnPhone::SetInput(id, text) => set_input(origin, id, |_| text.to_owned(), cx),
             OnPhone::ReplaceInput(id, start, end, text) => {
@@ -1268,6 +1355,8 @@ enum OnPhone<'e> {
     Drop,
     CopyText(&'e str),
     OpenThread(&'e str),
+    /// A web page, and whether in the browser past any link claim.
+    OpenUrl(&'e str, bool),
     SetInput(&'e str, &'e str),
     ReplaceInput(&'e str, u32, u32, &'e str),
 }
@@ -1279,6 +1368,12 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
     fn thread(reference: &str) -> Option<&str> {
         reference.strip_prefix("thread:").filter(|id| !id.is_empty())
     }
+    /// A web page the phone opens itself (in the panel a link offer names,
+    /// or its browser).
+    fn web(reference: &str) -> bool {
+        let lower = |n: usize| reference.get(..n).map(str::to_ascii_lowercase);
+        lower(8).as_deref() == Some("https://") || lower(7).as_deref() == Some("http://")
+    }
     match effect {
         Effect::Copy(text) => OnPhone::CopyText(text),
         Effect::SelectThread(id) => OnPhone::OpenThread(id),
@@ -1288,6 +1383,14 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
             if thread(reference).is_some() =>
         {
             thread(reference).map_or(Drop, OnPhone::OpenThread)
+        }
+        Effect::OpenUrl(url) if web(url) => OnPhone::OpenUrl(url, true),
+        Effect::Open(reference, _)
+        | Effect::OpenChoosing(reference)
+        | Effect::OpenInTab(reference)
+            if web(reference) =>
+        {
+            OnPhone::OpenUrl(reference, false)
         }
         Effect::SetInputText(id, text) => OnPhone::SetInput(id, text),
         Effect::ReplaceInputRange(id, start, end, text) => {
@@ -1487,7 +1590,8 @@ pub(super) fn catalog(cx: &App) -> proto::Catalog {
             icon: p.icon,
         })
         .collect();
-    proto::Catalog { fences, panels }
+    let links = registry.link_offers(config);
+    proto::Catalog { fences, panels, links }
 }
 
 /// A built-in icon as a vector scene (`Request::Icon`), its strokes and

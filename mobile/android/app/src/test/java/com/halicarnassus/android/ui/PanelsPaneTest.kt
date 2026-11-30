@@ -199,4 +199,18 @@ class PanelsPaneTest {
         )
         assertNull(findPanelBackAction(cyclicTree))
     }
+
+    @Test
+    fun aLinksPanelMountsInTheProjectOnScreenWhenItServesIt() {
+        val projects = listOf("/repo/other", "/repo/hali", "/repo/hali/sub")
+        // Every project's: the one on screen, else the Mac's first.
+        assertEquals("/repo/other", linkPanelProject(notes, "/repo/other", projects))
+        assertEquals("/repo/other", linkPanelProject(notes, null, projects))
+        // A scoped plugin's: only its repo, or a folder in it.
+        assertEquals("/repo/hali/sub", linkPanelProject(tasks, "/repo/hali/sub", projects))
+        assertEquals("/repo/hali", linkPanelProject(tasks, "/repo/other", projects))
+        assertNull(linkPanelProject(tasks, "/repo/halibut", listOf("/repo/halibut")))
+        // An app panel takes none.
+        assertNull(linkPanelProject(notes.copy(scope = PanelScope.APP), "/repo/other", projects))
+    }
 }

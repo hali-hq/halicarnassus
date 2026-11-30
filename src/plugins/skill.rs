@@ -495,7 +495,9 @@ Read these before writing code:
   in the app (there `view.height` is 0 for a view as tall as it draws). On a phone, draw a
   phone layout on purpose: one column, touch targets at least 44 px, nothing that needs hover
   or keys (a tap fires `click`, a long press `right-click`). A copy there reaches the phone's
-  clipboard; opening things, focus and modals don't happen on the Mac. Actions starting with
+  clipboard, and a web page opened opens on the phone (`host::open(url, ..)` in the panel a
+  link claim names, else its browser; `host::open_url` in its browser); other opening, focus
+  and modals don't happen on the Mac. Actions starting with
   `app:` are handled by the app itself and never reach the Mac: `expand_vector_action(name)`
   (`app:expand-vector:<scene name>`) opens this view's vector scene in the phone's full-screen
   viewer.
@@ -513,6 +515,11 @@ Read these before writing code:
   phone. `.phone_only("<panel>")` / `.phone_only_in("<panel>", scope)` instead makes a panel the
   phone's alone (`surface-info.desktop` false): ⌘K, pane pickers, `host::surfaces()` and
   `hal panels` leave it out on the Mac, and opening `panel:<id>` there shows why not.
+  `.link_on_phone("<pattern>", "<panel>")` after `.link(..)` opens such web links on the phone
+  in that `App` or `Project` panel, full screen, with props `{{"link": "<url>"}}` (read it with
+  `prop(view, "link")`); without it the phone's browser. `host::phone_views()` lists your views
+  a phone has mounted (`views()` lists only the Mac's window), and
+  `HostEvent::PhoneViewsChanged` says when that changed: stop work for views that went.
 - Panels in panels on the phone: a `mount(..)` in a phone view works there too, for a panel
   with a phone layout (others show "has no phone layout"). The app mounts that panel as a
   view of its own (its `view.form_factor`, `view.project` and `view.thread` its parent's),

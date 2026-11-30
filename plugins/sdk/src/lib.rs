@@ -595,7 +595,25 @@ impl ManifestBuilder {
     /// path segment; the link may go on past the pattern with `/`, `?` or
     /// `#`. ⌘- and ⌥-clicks still go to the default browser.
     pub fn link(mut self, pattern: &str, kind: &str) -> Self {
-        self.0.links.push(LinkInfo { pattern: pattern.into(), kind: kind.into() });
+        self.0.links.push(LinkInfo {
+            pattern: pattern.into(),
+            kind: kind.into(),
+            phone_panel: None,
+        });
+        self
+    }
+    /// The link `pattern` (declared with [`Self::link`] before this) opens
+    /// your panel `panel` on the phone: a phone panel (see
+    /// [`Self::on_phone_in`] or [`Self::phone_only`]) for the app or a
+    /// project, mounted full screen with props `{"link": "<the link>"}`
+    /// (read it with [`prop`]`(view, "link")`) when
+    /// a link matching it is tapped there, in a message or a panel, or a
+    /// phone tap's `open` names one. Without it the phone opens such links
+    /// in the browser. Ignored for a pattern not declared yet.
+    pub fn link_on_phone(mut self, pattern: &str, panel: &str) -> Self {
+        for link in self.0.links.iter_mut().filter(|l| l.pattern == pattern) {
+            link.phone_panel = Some(panel.into());
+        }
         self
     }
     /// For a plugin in a project's `.halicarnassus/plugins/`: work in every

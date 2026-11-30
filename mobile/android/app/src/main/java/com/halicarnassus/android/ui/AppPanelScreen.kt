@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -62,6 +63,10 @@ internal fun resolveAppPanelTitle(
  * [SlidingPane] so swipe-right and Back open the drawer, rotation and Fold
  * unfold/fold keep the view mounted and resize smoothly, and there is no
  * right-hand project Panels pane.
+ *
+ * Also hosts the panel a tapped web link opens in (a pull request, say): mounted
+ * with [props] (`{"link": …}`) and, for a project panel, [project]; [onClose]
+ * puts a Back arrow where the drawer's menu button is.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -72,12 +77,16 @@ fun AppPanelScreen(
     showMacName: Boolean,
     onOpenDrawer: () -> Unit,
     showNotices: Boolean = true,
+    props: String = "{}",
+    project: String? = null,
+    onClose: (() -> Unit)? = null,
 ) {
+    val scope = if (project != null) PanelScope.PROJECT else PanelScope.APP
     val colors = HalTheme.colors
     val density = LocalDensity.current
     val view = LocalView.current
-    val vm = viewModel(key = "app-panel:${machine.hostId}:${machine.instanceId}:$show") {
-        PanelsViewModel(machine, project = null)
+    val vm = viewModel(key = "app-panel:${machine.hostId}:${machine.instanceId}:$show:${project.orEmpty()}:$props") {
+        PanelsViewModel(machine, project = project)
     }
     val host = vm.host
     val connection by machine.connection.collectAsStateWithLifecycle()
@@ -87,7 +96,7 @@ fun AppPanelScreen(
         resolveAppPanelTitle(appPanels, show, fallbackTitle)
     }
     val macSubtitle = if (showMacName) pairing?.hostName else null
-    val panelHandle = host.liveHandle(panelMountKey(show, PanelScope.APP, null))
+    val panelHandle = host.liveHandle(panelMountKey(show, scope, null))
     val commandsFlow = remember(machine, panelHandle) { panelHandle?.let { machine.commandsFor(it) } }
     val commands = commandsFlow?.collectAsStateWithLifecycle()?.value.orEmpty()
     var showCommands by rememberSaveable { mutableStateOf(false) }
@@ -131,8 +140,14 @@ fun AppPanelScreen(
                             }
                         },
                         navigationIcon = {
-                            IconButton(onClick = onOpenDrawer) {
-                                Icon(Icons.Filled.Menu, stringResource(R.string.action_open_navigation))
+                            if (onClose != null) {
+                                IconButton(onClick = onClose) {
+                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.action_back))
+                                }
+                            } else {
+                                IconButton(onClick = onOpenDrawer) {
+                                    Icon(Icons.Filled.Menu, stringResource(R.string.action_open_navigation))
+                                }
                             }
                         },
                         actions = {
@@ -173,7 +188,7 @@ fun AppPanelScreen(
                 CompositionLocalProvider(LocalPanelVisible provides showNotices) {
                     MountedPanelView(
                         show = show,
-                        scope = PanelScope.APP,
+                        scope = scope,
                         threadId = null,
                         title = title,
                         widthDp = widthDp,
@@ -182,6 +197,7 @@ fun AppPanelScreen(
                         host = host,
                         connection = connection,
                         handleBack = showNotices,
+                        props = props,
                     )
                 }
             }

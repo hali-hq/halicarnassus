@@ -228,9 +228,29 @@ pub fn tasks(project: Option<&str>, open: Option<&str>) -> Tree {
     t
 }
 
-/// The Notes panel: one card.
-pub fn notes(project: Option<&str>) -> Tree {
-    card("Notes", &format!("Scratch notes for {}. Nothing to tap here.", project_name(project)))
+/// Links the Notes panel claims (`Catalog::links`): tapped on the phone,
+/// they open it full screen with props `{"link": …}`.
+pub const NOTE_LINKS: &str = "https://example.com/notes/*";
+
+/// The Notes panel: one card, with the link it was opened for (props
+/// `link`), and two rows that open a note's web page: in this panel (the
+/// phone's link offer) and in the browser (`open-url`).
+pub fn notes(project: Option<&str>, link: Option<&str>) -> Tree {
+    let body = match link {
+        Some(link) => format!("Opened for {link}, in {}.", project_name(project)),
+        None => format!("Scratch notes for {}.", project_name(project)),
+    };
+    let mut t = card("Notes", &body);
+    let root = t.nodes.len() as u32 - 1;
+    for (label, action) in
+        [("Open note 7 here", "notes:open"), ("Open note 7 in the browser", "notes:browser")]
+    {
+        let row =
+            t.text(label, vec![Style::MinH(Length::Px(44.0)), Style::TextColor(token("accent"))]);
+        t.on(row, EventKind::Click, action);
+        t.nodes[root as usize].children.push(row);
+    }
+    t
 }
 
 /// The Files panel: one card.

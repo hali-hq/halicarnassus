@@ -44,6 +44,7 @@ use hal_sdk::{
 mod drawer;
 mod gh;
 mod list;
+mod phone;
 mod threads;
 mod view;
 
@@ -282,6 +283,9 @@ struct PrUi {
     /// The Timeline's comment box draft.
     comment_draft: String,
     merge_method: Option<MergeMethod>,
+    /// Bumped when a comment or review is posted: the phone's boxes are
+    /// named by it, so a new name clears them there.
+    input_gen: u32,
 }
 
 impl PrUi {
@@ -297,6 +301,8 @@ impl PrUi {
 struct PaneState {
     pr: Option<PrUi>,
     ask: Option<Ask>,
+    /// A phone view's own state ([`phone`]).
+    phone: Option<phone::PhoneUi>,
 }
 
 /// A `gh event listen` process following a pull request.
@@ -400,6 +406,13 @@ struct Prs {
     thread_settling: Option<String>,
     /// Whether an open list view has triggered its initial thread scan.
     list_scanned: bool,
+    /// Phone views drawn, and the thread a thread panel shows.
+    phone_mounts: HashMap<u64, Option<String>>,
+    /// Phone views showing the list now (`list_views` is the Mac's).
+    phone_lists: HashSet<u64>,
+    /// The pending timer that reconciles what's shown after a thread
+    /// panel's pull request changed while it drew.
+    phone_syncing: Option<String>,
 }
 
 /// The pull requests `references` show (by name or by link).
@@ -419,6 +432,12 @@ impl Plugin for Prs {
             .panel(PANE, TITLE)
             .panel(drawer::SECTION, "Pull requests")
             .panel(drawer::SUMMARY, "Pull requests: summary")
+            .panel(phone::THREAD_PANEL, "Pull request")
+            .phone_only_in(phone::THREAD_PANEL, PanelScope::Thread)
+            .panel(phone::PROJECT_PANEL, "Pull requests")
+            .phone_only(phone::PROJECT_PANEL)
+            .panel_icon(phone::THREAD_PANEL, "git-branch")
+            .panel_icon(phone::PROJECT_PANEL, "git-branch")
             .settings(SETTINGS, "Pull requests", "git-branch")
             .setting(
                 "review-notifications",
@@ -427,6 +446,7 @@ impl Plugin for Prs {
             )
             .viewer(ID, PANE)
             .link(LINKS, ID)
+            .link_on_phone(LINKS, phone::PROJECT_PANEL)
             .command("open", TITLE, Some("alt-cmd-p"))
             .command_keywords("open", &KEYWORDS)
             .capability("process")
@@ -487,7 +507,10 @@ impl Plugin for Prs {
     fn save_state(&self) -> Option<String> {
         use json::Value;
         let mut panes: std::collections::BTreeMap<String, Value> = Default::default();
-        for (slot, state) in self.panes.iter_slots() {
+        // A phone's views are mounted again after a reload, afresh.
+        let slots =
+            self.panes.iter_slots().filter(|(slot, _)| !slot.starts_with(phone::SLOT_PREFIX));
+        for (slot, state) in slots {
             let mut pane = std::collections::BTreeMap::new();
             if let Some(ui) = &state.pr {
                 pane.insert("pr".to_owned(), Value::String(ui.name.clone()));
@@ -519,6 +542,9 @@ impl Plugin for Prs {
         }
         if view.surface == drawer::SECTION || view.surface == drawer::SUMMARY {
             return self.render_drawer_view(view);
+        }
+        if phone::is_phone(view) {
+            return self.render_phone(view);
         }
         // PR and list panes don't read `Topic::ThreadItems`, so streaming
         // conversations shouldn't redraw them.
@@ -590,37 +616,8 @@ impl Plugin for Prs {
             // may still be going away in it.
             focus_soon(view.id);
         }
-        if !self.prs.contains_key(&name) {
-            self.prs.insert(name.clone(), stored_pr(&name));
-        }
-        let now = host::now();
-        let (revalidate, newly_in_panes) = match self.prs.get_mut(&name) {
-            Some(st) => {
-                st.last_shown = now;
-                let newly = !std::mem::replace(&mut st.on_screen, true);
-                // Shown again: the copy now, GitHub's answer when it comes.
-                // (An open one that has events re-reads anyway when its new
-                // listener attaches; this starts sooner, and covers the rest.)
-                let revalidate = newly
-                    && st.reading.is_none()
-                    && (st.stale || (st.fetched > 0 && now >= st.fetched + REVALIDATE_SECS));
-                (revalidate, !std::mem::replace(&mut st.in_panes, true))
-            }
-            None => (false, false),
-        };
-        if newly_in_panes {
+        if self.prepare_pr(view.id, &key, true) {
             self.publish();
-        }
-        if revalidate {
-            self.fetch(&key);
-        }
-        self.refresh_if_due(&key);
-        let code = self.ui_mut(view.id, &name).tab == Tab::Code;
-        if code && self.prs.get(&name).is_some_and(|st| st.files.is_none() && st.pr.is_some()) {
-            self.fetch_files(&key);
-        }
-        if code && let Some(path) = self.picked_path(view.id, &name) {
-            self.fetch_patch(&key, &path);
         }
         let pane_key = self.panes.key(view.id);
         let needs_projects =
@@ -646,6 +643,21 @@ impl Plugin for Prs {
     }
 
     fn render_item(&mut self, view: &ViewInfo, list: &str, key: &str) -> El {
+        if let Some(rest) = list.strip_prefix(phone::DIFF_LIST) {
+            // `<look>:<pane key>:<rev>`; rows are `<rev>#<ix>`.
+            let look = phone::DiffLook::parse(rest.split(':').next().unwrap_or_default());
+            let Some((rev, ix)) = key.split_once('#') else { return div() };
+            let (Ok(rev), Ok(ix)) = (rev.parse::<u64>(), ix.parse::<usize>()) else {
+                return div();
+            };
+            let Some((name, path)) = self.revs.get(&rev) else { return div() };
+            return match self.prs.get(name).and_then(|st| st.patches.get(path)) {
+                Some(Loaded::Ready(patch)) => {
+                    patch.lines.get(ix).map_or_else(div, |l| phone::diff_row(l, look))
+                }
+                _ => div(),
+            };
+        }
         if let Some(rest) = list.strip_prefix("timeline:") {
             let name = rest.rsplit_once(':').map_or(rest, |(_, n)| n);
             let Some(pr) = self.prs.get(name).and_then(|st| st.pr.as_ref()) else {
@@ -685,11 +697,35 @@ impl Plugin for Prs {
     }
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
+        let on_phone = view.is_some_and(phone::is_phone);
         if let Some(view) = view {
-            self.panes.learn(view.id);
-            let shows =
-                Ref::of(view).and_then(|r| r.id_of(ID).and_then(Key::parse)).map(|k| k.to_string());
+            let shows = if on_phone {
+                self.bind_phone(view.id);
+                self.phone_current(view.id)
+            } else {
+                self.panes.learn(view.id);
+                Ref::of(view).and_then(|r| r.id_of(ID).and_then(Key::parse)).map(|k| k.to_string())
+            };
             self.view = Some((view.id, shows));
+        }
+        if let (Some(view), true) = (view, on_phone) {
+            match &event {
+                UiEvent::Action(action) => {
+                    let (verb, arg) = action.split_once(':').unwrap_or((action, ""));
+                    if self.phone_action(view.id, verb, arg) {
+                        return;
+                    }
+                }
+                UiEvent::InputChanged(input) => {
+                    return self.phone_input(view.id, &input.id, &input.text, false);
+                }
+                UiEvent::InputSubmit(input) => {
+                    return self.phone_input(view.id, &input.id, &input.text, true);
+                }
+                // The Mac's keys aren't the phone's (its timers are shared).
+                UiEvent::InputKey(_) => return,
+                _ => {}
+            }
         }
         match event {
             UiEvent::Timer(token) => {
@@ -700,6 +736,9 @@ impl Plugin for Prs {
                 } else if self.settling.as_ref() == Some(&token) {
                     self.settling = None;
                     self.read_stale();
+                } else if self.phone_syncing.as_ref() == Some(&token) {
+                    self.phone_syncing = None;
+                    self.forget_closed();
                 } else if self.thread_settling.as_ref() == Some(&token) {
                     self.thread_settling = None;
                     self.run_thread_scans();
@@ -791,7 +830,7 @@ impl Plugin for Prs {
                     links.dirty = true;
                 }
                 self.sync_listeners();
-                if !self.thread_links.is_empty() || !self.list_views.is_empty() {
+                if !self.thread_links.is_empty() || self.any_list() {
                     self.schedule_thread_scan(0);
                 }
                 host::request_render();
@@ -800,7 +839,7 @@ impl Plugin for Prs {
                 self.keys = None;
                 host::request_render();
             }
-            HostEvent::ViewsChanged => self.forget_closed(),
+            HostEvent::ViewsChanged | HostEvent::PhoneViewsChanged => self.forget_closed(),
             HostEvent::ThreadItemsChanged((thread, _)) | HostEvent::TurnFinished(thread) => {
                 self.mark_thread_dirty(&thread);
             }
@@ -808,7 +847,7 @@ impl Plugin for Prs {
                 if self.thread_links.contains_key(&id) && self.rebuild_pr_thread_map() {
                     host::request_render();
                 }
-                if !self.list_views.is_empty() {
+                if self.any_list() {
                     self.schedule_thread_scan(drawer::THREAD_SETTLE_MS);
                 }
             }
@@ -1772,6 +1811,53 @@ impl Prs {
         }
     }
 
+    /// A list is shown, on the Mac or a phone: thread scans fill its
+    /// linked-conversation labels.
+    pub(crate) fn any_list(&self) -> bool {
+        !self.list_views.is_empty() || !self.phone_lists.is_empty()
+    }
+
+    /// Pull request `key` is drawn in view `view`: keep its copy, read it
+    /// when it's new or stale, follow it, and read the files and the picked
+    /// file's patch the Code tab shows. `pane`: a pane on the Mac (it's
+    /// named in the catalog). Returns whether it's newly in a pane.
+    fn prepare_pr(&mut self, view: u64, key: &Key, pane: bool) -> bool {
+        let name = key.to_string();
+        if !self.prs.contains_key(&name) {
+            self.prs.insert(name.clone(), stored_pr(&name));
+        }
+        let now = host::now();
+        let (revalidate, newly_in_panes) = match self.prs.get_mut(&name) {
+            Some(st) => {
+                st.last_shown = now;
+                let newly = !std::mem::replace(&mut st.on_screen, true);
+                // Shown again: the copy now, GitHub's answer when it comes.
+                // (An open one that has events re-reads anyway when its new
+                // listener attaches; this starts sooner, and covers the rest.)
+                let revalidate = newly
+                    && st.reading.is_none()
+                    && (st.stale || (st.fetched > 0 && now >= st.fetched + REVALIDATE_SECS));
+                (revalidate, pane && !std::mem::replace(&mut st.in_panes, true))
+            }
+            None => (false, false),
+        };
+        if revalidate {
+            self.fetch(key);
+        }
+        self.refresh_if_due(key);
+        let ui = self.ui_mut(view, &name);
+        let code = ui.tab == Tab::Code;
+        // The phone shows a file's diff only once it's picked.
+        let diff = code && (pane || ui.showing_diff);
+        if code && self.prs.get(&name).is_some_and(|st| st.files.is_none() && st.pr.is_some()) {
+            self.fetch_files(key);
+        }
+        if diff && let Some(path) = self.picked_path(view, &name) {
+            self.fetch_patch(key, &path);
+        }
+        newly_in_panes
+    }
+
     /// How view `view`'s pane shows pull request `name` (afresh for another).
     fn ui_mut(&mut self, view: u64, name: &str) -> &mut PrUi {
         let pane_key = self.panes.key(view);
@@ -1797,8 +1883,9 @@ impl Prs {
     fn forget_closed(&mut self) {
         let views = host::views();
         self.panes.sync_views(&views, ID);
+        self.forget_phone_views();
         self.list_views.retain(|id| views.iter().any(|v| v.id == *id));
-        if self.list_views.is_empty() {
+        if !self.any_list() {
             self.list_scanned = false;
         }
         self.redirected.retain(|id| views.iter().any(|v| v.id == *id));
@@ -1811,24 +1898,27 @@ impl Prs {
                 let thread = json::Value::parse(&v.props)?.get("thread")?.as_str()?.to_owned();
                 (!thread.is_empty()).then_some(thread)
             })
+            .chain(self.phone_threads().cloned())
             .collect();
         if next_drawer != self.drawer_threads {
             self.drawer_threads = next_drawer;
             self.declare();
         }
         let shown = shown_names(views.iter().map(|v| v.reference.as_str()));
+        // On screen counts the phone's; in a pane (the catalog) only the Mac's.
+        let on_phone = self.phone_shown();
         let offscreen = host::offscreen();
         let behind = shown_names(offscreen.iter().map(String::as_str));
         // Panes behind tabs aren't drawn, but the catalog names them (their
         // tabs' titles): their pull requests' stored copies.
-        for name in shown.iter().chain(&behind) {
+        for name in shown.iter().chain(&behind).chain(&on_phone) {
             if !self.prs.contains_key(name) {
                 self.prs.insert(name.clone(), stored_pr(name));
             }
         }
         let mut panes_changed = self.published.is_none();
         for (name, st) in &mut self.prs {
-            if !shown.contains(name) {
+            if !shown.contains(name) && !on_phone.contains(name) {
                 st.on_screen = false;
             }
             let in_panes = shown.contains(name) || behind.contains(name);
@@ -1848,7 +1938,9 @@ impl Prs {
                 .prs
                 .iter()
                 .filter(|(name, st)| {
+                    // Not while shown, on the Mac or a phone.
                     !st.in_panes
+                        && !st.on_screen
                         && st.listener.is_none()
                         && st.reading.is_none()
                         && st.mutating.is_none()
@@ -2645,10 +2737,12 @@ impl Prs {
                 MutationKind::Comment => {
                     host::set_input_text(&view::comment_input_id(&slot), "");
                     ui.comment_draft.clear();
+                    ui.input_gen += 1;
                 }
                 MutationKind::Review(_) => {
                     host::set_input_text(&view::review_input_id(&slot), "");
                     ui.review_draft.clear();
+                    ui.input_gen += 1;
                     if matches!(ui.overlay, Some(Overlay::Review)) {
                         ui.overlay = None;
                     }

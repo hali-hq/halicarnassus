@@ -701,3 +701,58 @@ width (and height unless `fit`) with `resize_view`, draws the child's tree with
 The kitchen sink has a "Panels in slots" section: `panel:fake/card` fitting its content, the
 same card in a 120 dp box (each counts its own taps), and a slot showing the kitchen sink
 itself, which the fake Mac refuses as a cycle. Its older-Mac slot placeholder stays.
+
+## Web links and phone views (GitHub pull requests)
+
+For the GitHub pull request phone view: web pages a phone's tap opens, links a plugin shows
+in its own phone panel, and what a plugin can see of the views phones mounted.
+
+### Opening web pages
+
+During a phone's dispatch, `open-url(url)` and `open`/`open-in-tab`/`open-choosing` of an
+`http(s)://` reference send that phone `Event::OpenUrl { url, browser }` (additive: an
+older phone ignores it). `open-url` sets `browser`: the plugin asked for the browser, as the
+Mac's `open-url` opens it past any link claim (the pull request's "Open on GitHub"). `open`
+of a link leaves it unset, so the phone follows its link offers, as the Mac's `open` does.
+
+### Link offers
+
+`link-info` gains `phone-panel: option<string>`, set with the SDK's
+`.link_on_phone(pattern, panel)` after `.link(pattern, kind)`: one of the plugin's `app` or
+`project` phone panels. The catalog gets `links: Vec<LinkOffer { pattern, plugin, panel,
+origin }>` (left out when empty): every claim the Mac weighs in `link_reference`, in load
+order, whether or not it names a phone panel, with its origin (`builtin`, `user`, else
+`other`). `Catalog::link_for(url)` picks the claim as the Mac does (the first match, unless a
+later user plugin's matches and the first is a built-in's), and `Catalog::link_panel(url)` its
+panel when the catalog offers it for the app or a project; else the link goes to the browser,
+as when the winning claim names none. The pattern matcher (`link_matches`,
+`link_pattern_ok`) moved to the protocol crate, so both sides share it.
+
+The phone mounts the panel full screen with props `{"link": "<url>"}`: an app panel with
+no project, a project panel with the project on screen when the panel serves it, else the
+first project the Mac sent that it serves (none: the browser). Thread panels aren't opened
+for links. The Mac's mount check takes it as any catalog panel; props aren't checked for
+top-level mounts.
+
+The core: `HalClient::link_panel(url) -> Option<LinkPanel { panel, props }>`, and
+`Changes::open_url: Option<OpenUrl { url, panel }>`, with `panel` resolved when the changes
+are taken (none when `browser`).
+
+### What a plugin sees of phone views
+
+`host::views()` lists the Mac's window only. `phone-views: func() -> list<view-entry>` lists
+the calling plugin's views phones have mounted (no other plugin's): `reference` as mounted
+(`panel:<plugin>/<panel>`), `props` as mounted, `slot` `"phone"`, and `parent` the view whose
+slot mounted it. It reads `Topic::Views`. `host-event::phone-views-changed` goes to that plugin
+alone when one of its phone views is mounted or goes (unmounted, its connection closed, the
+catalog stopped offering it, its project or thread removed, it failed): coalesced, delivered
+after the change rather than inside the mount or render. The Mac keeps the list beside
+`RemoteViews::views` (`listed`), because a view leaves that map while it renders. The PR
+plugin uses it to stop following a pull request (`gh event listen`) once no phone shows it.
+
+### The fake host
+
+`panel:fake/notes` claims `https://example.com/notes/*` (`Catalog::links`), shows the link
+it was opened for, and has two rows: one `open`s a note (`OpenUrl` without `browser`: the
+phone opens Notes again for it), one `open-url`s it (`browser`).
+

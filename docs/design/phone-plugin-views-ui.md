@@ -652,3 +652,24 @@ The phone app and every plugin's phone layout share one disciplined corner radiu
 - **Concentric nesting:** When one rounded shape sits inside another with uniform padding `p`, pick the smaller token matching `outer - p` (e.g., `10 dp` popover + `4 dp` padding → `6 dp` menu item; `8 dp` segmented track + `2 dp` padding → `6 dp` segment; `10 dp` callout card → `8 dp` buttons/options; `8 dp` row/card → `6 dp` nested icon tile or preview). Never give a nested element a radius equal to or larger than its container.
 - **Square avatars and app icons:** Use `HalTheme.shapes.iconFor(size)` (`≤ 20 dp` → `badge` `4 dp`, `≤ 36 dp` → `item` `6 dp`, `≤ 56 dp` → `control` `8 dp`, larger hero icons → `composer` `16 dp`) instead of fractional `size * 0.28f` or `size / 4` formulas.
 - **SwiftUI (iOS):** Mirror the same five constants (`4 / 6 / 8 / 10 / 16` + `.capsule`) in a shared `HalRadii` enum alongside the color tokens.
+
+---
+
+## 13. GitHub pull requests (`plugins/github-pr/src/phone.rs`)
+
+Two phone-only panels of `hal.github-pr` (the Mac keeps its own pane and viewer), both with the `git-branch` icon:
+
+| Panel | Scope | Where | Shows |
+|---|---|---|---|
+| `phone-pr` "Pull request" | thread | the pane beside a conversation | the pull request linked to the thread (its branch's, one it opened, or one it mentions: the conversation drawer's links). Several are listed first ("‹ Linked pull requests" goes back); none: an empty state that says when one will show. |
+| `prs` "Pull requests" | project | a tab in the project hub | Mine / To review / Open, in a repository picked from a sheet under the tabs (this project's, ones picked lately on the Mac or phone, All of GitHub, or one typed as `owner/repo`); a tap opens one ("‹ Pull requests" goes back). Mounted with `props.link` (a pull request link tapped on the phone, `link_on_phone`), it shows that one at once, with no back row. |
+
+**List rows:** the title (wrapped), `#n · author · age` (`owner/repo` too for All of GitHub), a review badge (`Approved` / `Changes`, 4 dp, tinted) and the checks' icon, so the two never read alike.
+
+**A pull request** is one scrolling page: with no back row, a row with `owner/repo#n`, Refresh and Open on GitHub (otherwise those two sit in the back row); the title (selectable, full width); the state badge with `#n` and `+adds −dels · N files`; `author · updated …` (and the repository when it isn't the list's); `head → base`; a status card of what holds it up (checks, which expand failed and running first and 10 passed ones before "Show all N checks"; the review verdict; unresolved conversations, with a chevron, which open the Timeline; conflicts, which are resolved on the Mac); a link to its conversation when another thread is linked; errors; **Comment** and **Review** (not on your own) in the page, not a bottom bar, since the hub's floating tabs cover a panel's bottom; then a 44 dp segmented control: **Summary** (reviewers with their verdicts, labels, the description as markdown), **Timeline** (a comment box, then commits, comments and reviews newest first, 40 at a time; a review's code comments fold under it), **Files** (a 52 dp row per file: status letter, name, folder, counts).
+
+**A file's diff** replaces the page: "‹ Files" (the phone's Back too), `‹ 1 / 2 ›`, the path (wrapped, selectable) and counts, a note when the diff was cut short (above the list, never in a footer), then the diff as a lazy list. Lines **wrap** under their text, never scroll sideways; the gutter is sized to the largest line number; under 600 dp one line-number column (the new number, or the old one for a removed line), both from 600 dp; under 380 dp 11.5 sp text. `+`/`−` signs take `success`/`danger`; hunk headers have rules above and below. How rows look goes in the list's id (`DiffLook`), so a change redraws them.
+
+**Review** opens a card in place of the buttons: Approve / Changes / Comment, a box (marked required for Changes and Comment), a compact Cancel and the verdict's button, which takes the rest of the row so "Request changes" fits a 344 dp cover screen. Posting clears the box by giving it a new id (`input_gen`): the phone keeps typed text per input id, and the plugin can't set a phone input outside the phone's own tap. Merging, resolving conflicts and starting a review thread stay on the Mac. `gh` runs only if the Mac already lets the plugin run programs (a phone can't grant it).
+
+**Live updates:** a phone view counts as showing its pull request while the phone has it mounted (`host::phone_views()`, `host-event::phone-views-changed`), so `gh event listen` follows it as it does a Mac pane, and stops when the phone moves on or lets it go. Phone views count as on screen, never as Mac panes: they aren't in the Mac's catalog.

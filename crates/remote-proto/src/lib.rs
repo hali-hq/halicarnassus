@@ -140,7 +140,8 @@
 //! terminals and files their content on request ([`Request::TerminalScreen`],
 //! [`Request::FileLines`]); a view's commands come as [`Event::ViewCommands`]
 //! and run with [`Request::ViewCommand`]. What a phone's tap starts that
-//! belongs on the phone comes back as events: [`Event::OpenThread`], and
+//! belongs on the phone comes back as events: [`Event::OpenThread`],
+//! [`Event::OpenUrl`] for a web page, and
 //! [`Event::CapabilityRefused`] for a capability only the Mac can grant.
 //!
 //! # Compatibility
@@ -156,8 +157,8 @@ pub mod secure;
 pub mod view;
 
 pub use view::{
-    Catalog, FenceClaim, FormFactor, InputEvent, ListRow, PanelOffer, PanelScope, VectorScene,
-    ViewCommand, ViewNode,
+    Catalog, FenceClaim, FormFactor, InputEvent, LinkOffer, LinkOrigin, ListRow, PanelOffer,
+    PanelScope, VectorScene, ViewCommand, ViewNode, link_matches, link_pattern_ok,
 };
 
 /// The protocol version both sides must speak. See "Compatibility" above.
@@ -729,6 +730,16 @@ pub enum Event {
     /// A phone action opened this conversation (a plugin started a thread
     /// and opened it): open it on the phone.
     OpenThread { thread: String },
+    /// A phone action opened this web page: open it on the phone. A link a
+    /// plugin opened (`open`) goes to the panel a catalog link offer names
+    /// ([`Catalog::link_panel`]), else the browser; with `browser`, the
+    /// plugin asked for the browser itself (`open-url`, "Open on GitHub"),
+    /// as the Mac opens it, past any claim.
+    OpenUrl {
+        url: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        browser: bool,
+    },
     /// A terminal in the view's tree has new output: ask for its screen
     /// ([`Request::TerminalScreen`]) if it's shown. Sent once until it's
     /// asked for.

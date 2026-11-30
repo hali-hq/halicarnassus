@@ -94,12 +94,12 @@ pub(crate) fn search_query(tab: ListTab, scope: Option<&str>, words: &str) -> Op
 pub(crate) struct List {
     pub(crate) rows: Vec<gh::Row>,
     /// How many matched in all (more than `rows` holds when it's long).
-    total: u64,
+    pub(crate) total: u64,
     /// The read under way: its process, and when it started.
-    reading: Option<(String, u64)>,
-    error: Option<String>,
+    pub(crate) reading: Option<(String, u64)>,
+    pub(crate) error: Option<String>,
     /// When it was last read (Unix seconds; 0: never).
-    fetched: u64,
+    pub(crate) fetched: u64,
     /// Words typed in the search box: kept in memory only, not in `kv`.
     typed: bool,
 }
@@ -156,7 +156,7 @@ impl Prs {
 
     /// Search `scope` (`None`: all of GitHub) in view `view`'s pane, and in
     /// panes that open a list from now on.
-    fn set_scope(&mut self, view: u64, scope: Option<String>) {
+    pub(crate) fn set_scope(&mut self, view: u64, scope: Option<String>) {
         match &scope {
             Some(repo) => {
                 host::kv_set(SCOPE_KEY, Some(repo));
@@ -183,7 +183,7 @@ impl Prs {
     }
 
     /// Read the list view `view` shows: never read, or `force`d.
-    fn fetch_view_list(&mut self, view: u64, force: bool) {
+    pub(crate) fn fetch_view_list(&mut self, view: u64, force: bool) {
         let typed = self.ask(view).is_some_and(|a| !a.search.is_empty());
         if let Some(query) = self.query_of(view) {
             self.fetch_list(&query, typed, force);
@@ -320,21 +320,8 @@ impl Prs {
     pub(crate) fn render_list(&mut self, view: &ViewInfo, showing: Option<&str>) -> El {
         self.fetch_view_list(view.id, false);
         // The workspace's repository, offered first in the picker.
-        let folder = self.ask(view.id).and_then(|a| a.folder.clone());
-        if let Some(folder) = folder
-            && !self.waiting
-            && !self.repo_folders.contains(&folder)
-        {
-            match self.spawn(gh::repo_args(), &folder, Job::Repo(folder.clone())) {
-                Ok(_) => {
-                    self.repo_folders.insert(folder);
-                }
-                Err(_) if self.waiting => {}
-                Err(err) => {
-                    host::log(&format!("can't tell {folder}'s repository: {err}"));
-                    self.repo_folders.insert(folder);
-                }
-            }
+        if let Some(folder) = self.ask(view.id).and_then(|a| a.folder.clone()) {
+            self.probe_repo(&folder);
         }
         let pane_key = self.panes.key(view.id);
         // Schedule an initial background thread scan once so linked-thread badges populate.
@@ -359,6 +346,23 @@ impl Prs {
             review_projects: &review_projects,
         };
         draw(&pane_key, ask, list, &place, showing, keys)
+    }
+
+    /// Ask `gh` which repository the checkout `folder` is, once.
+    pub(crate) fn probe_repo(&mut self, folder: &str) {
+        if self.waiting || self.repo_folders.contains(folder) {
+            return;
+        }
+        match self.spawn(gh::repo_args(), folder, Job::Repo(folder.to_owned())) {
+            Ok(_) => {
+                self.repo_folders.insert(folder.to_owned());
+            }
+            Err(_) if self.waiting => {}
+            Err(err) => {
+                host::log(&format!("can't tell {folder}'s repository: {err}"));
+                self.repo_folders.insert(folder.to_owned());
+            }
+        }
     }
 
     /// An action from a list view.

@@ -980,6 +980,12 @@ interface types {
         /// again unchanged. You hear it for the channels you list in an
         /// interest in `channels` (see `interest.channels`).
         channel-changed(string),
+        /// A phone mounted or unmounted one of YOUR views, or one went
+        /// (its connection closed, the Mac stopped offering it): read them
+        /// with `phone-views`. Only you hear it, and only once you've called
+        /// `phone-views`. Coalesced: one for everything that changed in the
+        /// same pass of the app's work.
+        phone-views-changed,
     }
 
     /// See `host-event::thread-input`.
@@ -1107,6 +1113,12 @@ interface types {
         pattern: string,
         /// One of your `viewers` kinds.
         kind: string,
+        /// One of your panels with a phone layout (`app` or `project`
+        /// scope) that shows such a link on the phone: a tap there mounts it
+        /// full screen with props `{"link": "<the link>"}` (and the project
+        /// the phone shows, for a project panel). None: the phone opens the
+        /// link in the browser.
+        phone-panel: option<string>,
     }
 
     /// A key your plugin handles itself rather than a command, e.g. the
@@ -2809,6 +2821,12 @@ interface host {
     /// panel mounted in a slot, with what it shows and where. Changes arrive
     /// as `host-event::views-changed`.
     views: func() -> list<view-entry>;
+    /// YOUR views a phone has mounted now (none of other plugins'): each
+    /// with the reference it mounted (`panel:<plugin>/<panel>`), its props,
+    /// `slot` "phone", and `parent` the view whose slot mounted it, if a
+    /// panel of yours mounted it. `views` lists only the Mac's window.
+    /// Changes arrive as `host-event::phone-views-changed`.
+    phone-views: func() -> list<view-entry>;
     /// The view the user last clicked in or typed into (the innermost one).
     /// Changes arrive as `host-event::focus-changed`.
     focused-view: func() -> option<u64>;

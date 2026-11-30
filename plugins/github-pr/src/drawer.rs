@@ -136,6 +136,18 @@ impl Prs {
         let Some(thread) = thread else {
             return div();
         };
+        let (keys, branch_pr, looking) = self.thread_prs(&thread);
+        match view.surface.as_str() {
+            SUMMARY => draw_summary(&keys, &self.prs),
+            _ => draw_section(&thread, &keys, &self.prs, branch_pr.as_ref(), looking),
+        }
+    }
+
+    /// The pull requests linked to `thread` (see [`ThreadLinks::linked_keys`]),
+    /// its branch's, and whether its branch's is being looked up. Schedules
+    /// the scans that find them, and reads those never read.
+    pub(crate) fn thread_prs(&mut self, thread: &str) -> (Vec<Key>, Option<Key>, bool) {
+        let thread = thread.to_owned();
         let now = host::now();
         self.expire_branch_lookup(&thread, now);
         let loc = host::thread_location(&thread);
@@ -197,10 +209,7 @@ impl Prs {
                 self.tick_at(now + GIVE_UP_SECS);
             }
         }
-        match view.surface.as_str() {
-            SUMMARY => draw_summary(&keys, &self.prs),
-            _ => draw_section(&thread, &keys, &self.prs, branch_pr.as_ref(), looking),
-        }
+        (keys, branch_pr, looking)
     }
 
     /// Expire any timed-out branch lookup on `thread`, recording its branch as
@@ -278,7 +287,7 @@ impl Prs {
         if let Some(entry) = self.thread_links.get_mut(thread) {
             entry.dirty = true;
             self.schedule_thread_scan(THREAD_SETTLE_MS);
-        } else if !self.list_views.is_empty() {
+        } else if self.any_list() {
             self.schedule_thread_scan(THREAD_SETTLE_MS);
         }
     }
@@ -292,7 +301,7 @@ impl Prs {
         self.probe_project_repos();
         // When a list view is open, queue an initial incremental scan for live
         // threads so transcript PR links appear in rows.
-        if !self.list_views.is_empty() {
+        if self.any_list() {
             for t in host::threads() {
                 let entry = self.thread_links.entry(t.id).or_default();
                 if !entry.scanned {

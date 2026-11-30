@@ -17,6 +17,7 @@ fn diagrams() -> Catalog {
             panel: "fence".into(),
         }],
         panels: Vec::new(),
+        links: Vec::new(),
     }
 }
 
@@ -802,6 +803,48 @@ fn commands_refusals_threads_and_terminals_reach_the_app() {
     assert_eq!(changes.terminals, vec![TerminalChanged { view, process: "sh".into() }]);
     let again = s.take_changes();
     assert!(again.refused.is_empty() && again.open_thread.is_none() && again.terminals.is_empty());
+}
+
+#[test]
+fn web_pages_a_tap_opens_go_to_their_panel_or_the_browser() {
+    use hal_remote_proto::{LinkOffer, LinkOrigin};
+    let (mut s, mut mac, _view) = mounted_panel();
+    let pr = "https://github.com/*/*/pull/*";
+    let mut catalog = scoped();
+    catalog.links = vec![
+        LinkOffer {
+            pattern: pr.into(),
+            plugin: "me.tasks".into(),
+            panel: Some("tasks".into()),
+            origin: LinkOrigin::Builtin,
+        },
+        LinkOffer {
+            pattern: "https://github.com/*/*/commit/*".into(),
+            plugin: "me.changes".into(),
+            panel: Some("changes".into()),
+            origin: LinkOrigin::Builtin,
+        },
+    ];
+    mac.event(&mut s, Event::Catalog(catalog));
+    let url = "https://github.com/o/r/pull/7";
+    let link = s.link_panel(url).expect("a project panel claims it");
+    assert_eq!(link.panel.show, "panel:me.tasks/tasks");
+    assert_eq!(link.panel.scope, crate::PanelScope::Project);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&link.props).unwrap(),
+        json!({"link": url})
+    );
+    assert!(s.link_panel("https://github.com/o/r/commit/a").is_none(), "a thread panel isn't one");
+    assert!(s.link_panel("https://example.com/").is_none());
+    mac.event(&mut s, Event::OpenUrl { url: url.into(), browser: false });
+    let opened = s.take_changes().open_url.expect("opened");
+    assert_eq!(opened.url, url);
+    assert_eq!(opened.panel, Some(link));
+    // The plugin asked for the browser: past the claim.
+    mac.event(&mut s, Event::OpenUrl { url: url.into(), browser: true });
+    let opened = s.take_changes().open_url.expect("opened");
+    assert_eq!((opened.url.as_str(), opened.panel), (url, None));
+    assert!(s.take_changes().open_url.is_none());
 }
 
 #[test]

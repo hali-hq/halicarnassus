@@ -24,10 +24,12 @@ import com.halicarnassus.core.FileLines
 import com.halicarnassus.core.HalClient
 import com.halicarnassus.core.ImageData
 import com.halicarnassus.core.InputEvent
+import com.halicarnassus.core.LinkPanel
 import com.halicarnassus.core.MacPaths
 import com.halicarnassus.core.ModelInfo
 import com.halicarnassus.core.NewThreadOptions
 import com.halicarnassus.core.NotificationInfo
+import com.halicarnassus.core.OpenUrl
 import com.halicarnassus.core.PairingInfo
 import com.halicarnassus.core.PanelInfo
 import com.halicarnassus.core.Platform
@@ -91,6 +93,12 @@ interface MachineOwner {
 
     /** A plugin panel action asked to open this conversation on the phone. */
     fun openThread(machine: Machine, threadId: String) {}
+
+    /**
+     * A plugin panel action opened this web page on the phone: in [OpenUrl.panel]
+     * (a plugin's phone panel claims the link) or else the browser.
+     */
+    fun openUrl(machine: Machine, open: OpenUrl) {}
 }
 
 /**
@@ -344,6 +352,9 @@ class Machine internal constructor(
         changes.openThread?.let { threadId ->
             owner.openThread(this, threadId)
         }
+        changes.openUrl?.let { open ->
+            owner.openUrl(this, open)
+        }
         if (changes.terminals.isNotEmpty()) {
             val byView = changes.terminals.groupBy { it.view }
             for ((viewId, items) in byView) {
@@ -507,6 +518,12 @@ class Machine internal constructor(
         }
         _appPanels.value = orNull { client.appPanels() }.orEmpty()
     }
+
+    /**
+     * The plugin panel a tapped web link opens in on the phone (a Mac plugin
+     * claims such links and has a phone panel for them), or `null`: the browser.
+     */
+    fun linkPanel(url: String): LinkPanel? = orNull { client.linkPanel(url) }
 
     /**
      * Mount a plugin panel view on the Mac and return its handle plus a

@@ -355,6 +355,57 @@ fn phone_panels_of<'a>(entries: impl Iterator<Item = &'a PluginEntry>) -> Vec<Ph
     out
 }
 
+/// [`PluginRegistry::link_reference`] among these plugins.
+fn link_reference_of<'a>(
+    entries: impl Iterator<Item = &'a PluginEntry>,
+    url: &str,
+) -> Option<String> {
+    let mut found: Option<(&PluginEntry, String)> = None;
+    for entry in entries {
+        let Some(m) = &entry.manifest else { continue };
+        let claim = m.links.iter().find(|l| {
+            link_pattern_ok(&l.pattern)
+                && link_matches(&l.pattern, url)
+                && m.viewers.iter().any(|v| v.kind == l.kind)
+        });
+        let Some(link) = claim else { continue };
+        if found
+            .as_ref()
+            .is_none_or(|(f, _)| f.origin == Origin::Builtin && entry.origin == Origin::User)
+        {
+            found = Some((entry, format!("{}:{url}", link.kind)));
+        }
+    }
+    found.map(|(_, reference)| reference)
+}
+
+/// [`PluginRegistry::link_offers`] of these plugins.
+fn link_offers_of<'a>(
+    entries: impl Iterator<Item = &'a PluginEntry>,
+) -> Vec<hal_remote_proto::LinkOffer> {
+    use hal_remote_proto::{LinkOffer, LinkOrigin};
+    let mut out = Vec::new();
+    for entry in entries {
+        let Some(m) = &entry.manifest else { continue };
+        let origin = match entry.origin {
+            Origin::Builtin => LinkOrigin::Builtin,
+            Origin::User => LinkOrigin::User,
+            Origin::Project => LinkOrigin::Other,
+        };
+        let claims = m
+            .links
+            .iter()
+            .filter(|l| link_pattern_ok(&l.pattern) && m.viewers.iter().any(|v| v.kind == l.kind));
+        out.extend(claims.map(|l| LinkOffer {
+            pattern: l.pattern.clone(),
+            plugin: m.id.clone(),
+            panel: l.phone_panel.clone(),
+            origin,
+        }));
+    }
+    out
+}
+
 /// A node drawn as a slider (`sliders`): see [`PluginRegistry::slider`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Slider {
@@ -645,23 +696,15 @@ impl PluginRegistry {
     /// `kind`. A plugin of the user's wins over a built-in, else the first
     /// loaded.
     pub fn link_reference(&self, url: &str, config: &UiConfig) -> Option<String> {
-        let mut found: Option<(&PluginEntry, String)> = None;
-        for entry in self.active_entries(config) {
-            let Some(m) = &entry.manifest else { continue };
-            let claim = m.links.iter().find(|l| {
-                link_pattern_ok(&l.pattern)
-                    && link_matches(&l.pattern, url)
-                    && m.viewers.iter().any(|v| v.kind == l.kind)
-            });
-            let Some(link) = claim else { continue };
-            if found
-                .as_ref()
-                .is_none_or(|(f, _)| f.origin == Origin::Builtin && entry.origin == Origin::User)
-            {
-                found = Some((entry, format!("{}:{url}", link.kind)));
-            }
-        }
-        found.map(|(_, reference)| reference)
+        link_reference_of(self.active_entries(config), url)
+    }
+
+    /// The web links plugins show themselves, for the phone's catalog: in
+    /// the order [`Self::link_reference`] weighs them, with the phone panel
+    /// a link names (`link-info.phone-panel`), so the phone follows the
+    /// same claim ([`hal_remote_proto::Catalog::link_for`]).
+    pub fn link_offers(&self, config: &UiConfig) -> Vec<hal_remote_proto::LinkOffer> {
+        link_offers_of(self.active_entries(config))
     }
 
     /// The panel ("<plugin-id>/<panel>") that shows references of `kind`:
@@ -1448,41 +1491,7 @@ fn host_caller() -> t::Caller {
 const OPEN_CHOOSING: &str = "open-choosing";
 const OPEN_IN_TAB: &str = "open-in-tab";
 
-/// Whether a `link-info` pattern may claim links: `http(s)://`, a literal
-/// host and some path, so no plugin can take every link of a site, or
-/// every link. Others are ignored.
-pub fn link_pattern_ok(pattern: &str) -> bool {
-    let mut parts = pattern.split('/');
-    let scheme = parts.next().unwrap_or_default();
-    let (empty, host) = (parts.next(), parts.next().unwrap_or_default());
-    (scheme == "https:" || scheme == "http:")
-        && empty == Some("")
-        && !host.is_empty()
-        && !host.contains('*')
-        && parts.any(|segment| !segment.is_empty())
-}
-
-/// Whether `url` matches a `link-info` pattern: a URL whose `*`s each
-/// stand for one non-empty path segment. The link may go on past the
-/// pattern with more segments, a query or a fragment. The scheme and host
-/// match without case.
-pub fn link_matches(pattern: &str, url: &str) -> bool {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    let mut have = path.split('/');
-    for (ix, want) in pattern.split('/').enumerate() {
-        let Some(got) = have.next() else { return false };
-        let ok = match want {
-            "*" => !got.is_empty(),
-            // "https:", "", "github.com"
-            _ if ix < 3 => want.eq_ignore_ascii_case(got),
-            _ => want == got,
-        };
-        if !ok {
-            return false;
-        }
-    }
-    true
-}
+pub use hal_remote_proto::{link_matches, link_pattern_ok};
 
 /// What a web link opens as when a plugin that's loaded shows such links
 /// itself (`manifest.links`), e.g. `hal.github-pr:https://github.com/…`.
@@ -3631,6 +3640,51 @@ pub(crate) mod tests {
         {
             assert!(!link_pattern_ok(greedy), "{greedy}");
         }
+    }
+
+    #[test]
+    fn the_phone_follows_the_same_link_claims_as_the_mac() {
+        let claiming = |key: &str, origin, id: &str, pattern: &str, phone: Option<&str>| {
+            let mut e = entry(key, origin, id);
+            let m = e.manifest.as_mut().expect("a manifest");
+            m.viewers = vec![t::ViewerInfo { kind: id.into(), panel: "pr".into() }];
+            m.links = vec![t::LinkInfo {
+                pattern: pattern.into(),
+                kind: id.into(),
+                phone_panel: phone.map(Into::into),
+            }];
+            e
+        };
+        let pr = "https://github.com/*/*/pull/*";
+        let entries = vec![
+            claiming("github-pr", Origin::Builtin, "hal.github-pr", pr, Some("prs")),
+            claiming(
+                "issues",
+                Origin::Builtin,
+                "hal.issues",
+                "https://github.com/*/*/issues/*",
+                None,
+            ),
+            claiming("mine", Origin::User, "me.pr", pr, None),
+            // Claims nothing: a pattern that takes a whole site.
+            claiming("greedy", Origin::User, "me.all", "https://github.com", Some("x")),
+        ];
+        let catalog = hal_remote_proto::Catalog {
+            links: link_offers_of(entries.iter()),
+            ..Default::default()
+        };
+        assert_eq!(catalog.links.len(), 3, "{:?}", catalog.links);
+        for url in [
+            "https://github.com/o/r/pull/7/files",
+            "https://github.com/o/r/issues/3",
+            "https://github.com/o/r",
+        ] {
+            let phone = catalog.link_for(url).map(|o| format!("{}:{url}", o.plugin));
+            assert_eq!(phone, link_reference_of(entries.iter(), url), "{url}");
+        }
+        // The user's claim wins, and has no phone panel: the browser.
+        let pull = catalog.link_for("https://github.com/o/r/pull/7").expect("claimed");
+        assert_eq!((pull.plugin.as_str(), pull.panel.as_deref()), ("me.pr", None));
     }
 
     #[test]

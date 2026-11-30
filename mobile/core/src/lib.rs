@@ -31,7 +31,8 @@ mod wire;
 
 pub use markdown::{FenceMount, MdAlign, MdBlock, MdCell, MdListItem, MdRow, MdSpan};
 pub use mounted::{
-    FenceClaim, InputEvent, PanelInfo, PanelScope, PhoneCatalog, UiCommand, UiCommands,
+    FenceClaim, InputEvent, LinkPanel, OpenUrl, PanelInfo, PanelScope, PhoneCatalog, UiCommand,
+    UiCommands,
 };
 pub use session::{CapabilityNotice, Changes, Credentials, MacPaths, TerminalChanged};
 pub use ui_tree::*;
@@ -509,6 +510,16 @@ impl HalClient {
         height: f32,
     ) -> u64 {
         self.run(|s| s.mount_slot(parent, slot, show, props, width, height))
+    }
+
+    /// The plugin panel a tapped web link (`url`) opens in, full screen:
+    /// a Mac plugin claims such links and has a phone panel for them (the
+    /// same claim the Mac follows). None: open it in the browser. Mount its
+    /// `panel.show` with its `props`; a [`PanelScope::Project`] panel with
+    /// the project the phone shows (else the first it serves), an
+    /// [`PanelScope::App`] one with none. Changes with the catalog.
+    pub fn link_panel(&self, url: String) -> Option<LinkPanel> {
+        self.lock().session.link_panel(&url)
     }
 
     /// The app-wide plugin panels, for the drawer, in the Mac's order. Empty

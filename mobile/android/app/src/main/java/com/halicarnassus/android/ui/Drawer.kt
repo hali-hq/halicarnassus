@@ -79,8 +79,19 @@ import com.halicarnassus.core.ThreadInfo
 /** The conversation on screen: a thread on one Mac. */
 data class OpenThread(val hostId: String, val thread: String)
 
-/** An app-wide plugin panel open full screen in the conversation's place. */
-data class OpenAppPanel(val hostId: String, val show: String, val title: String)
+/**
+ * A plugin panel open full screen in the conversation's place: an app-wide one from
+ * the drawer, or the panel a tapped web link opens in ([link], mounted with [props]
+ * and, for a project panel, [project]).
+ */
+data class OpenAppPanel(
+    val hostId: String,
+    val show: String,
+    val title: String,
+    val props: String = "{}",
+    val project: String? = null,
+    val link: String? = null,
+)
 
 /** A project's hub on screen: a project on one Mac. */
 data class OpenProject(val hostId: String, val path: String)

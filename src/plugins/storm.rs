@@ -219,6 +219,7 @@ pub fn name(event: &t::HostEvent) -> &'static str {
         H::WorkerMessage(_) => "worker-message",
         H::WorkerError(_) => "worker-error",
         H::ChannelChanged(_) => "channel-changed",
+        H::PhoneViewsChanged => "phone-views-changed",
     }
 }
 

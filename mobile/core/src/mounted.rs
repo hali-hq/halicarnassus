@@ -68,6 +68,25 @@ pub struct PanelInfo {
     pub icon: Option<String>,
 }
 
+/// A web link's panel on the phone ([`crate::HalClient::link_panel`]): mount
+/// `panel.show` with `props`, full screen, with a project when its scope is
+/// [`PanelScope::Project`] (one it serves) and none for [`PanelScope::App`].
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LinkPanel {
+    pub panel: PanelInfo,
+    /// `{"link": "<the link>"}`.
+    pub props: String,
+}
+
+/// A web page a tap on a view opened ([`crate::Changes::open_url`]).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct OpenUrl {
+    pub url: String,
+    /// The panel to open it in; none: the browser (nothing claims it, its
+    /// claim has no phone panel, or the plugin asked for the browser).
+    pub panel: Option<LinkPanel>,
+}
+
 impl PanelInfo {
     /// `None` for a scope the core doesn't know.
     fn of(p: &proto::PanelOffer) -> Option<Self> {
@@ -422,6 +441,14 @@ impl Mounted {
     /// catalog's order ([`proto::Catalog::conversation_panels`]).
     pub(crate) fn panels_for(&self, project: &str) -> Vec<PanelInfo> {
         self.catalog.conversation_panels(project).filter_map(PanelInfo::of).collect()
+    }
+
+    /// The panel a web link opens in on the phone, as the Mac's plugins
+    /// claim it ([`proto::Catalog::link_panel`]); none: the browser.
+    pub(crate) fn link_panel(&self, url: &str) -> Option<LinkPanel> {
+        let panel = PanelInfo::of(self.catalog.link_panel(url)?)?;
+        let props = serde_json::json!({ "link": url }).to_string();
+        Some(LinkPanel { panel, props })
     }
 
     // -----------------------------------------------------------------------

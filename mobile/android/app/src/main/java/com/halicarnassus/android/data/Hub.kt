@@ -1,8 +1,11 @@
 package com.halicarnassus.android.data
 
 import android.app.Application
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.Uri
 import android.net.nsd.NsdManager
 import android.os.Build
 import android.os.Handler
@@ -21,6 +24,7 @@ import com.halicarnassus.android.notifications.summarizeServiceStatus
 import com.halicarnassus.core.ImageData
 import com.halicarnassus.core.MacPaths
 import com.halicarnassus.core.NotificationInfo
+import com.halicarnassus.core.OpenUrl
 import com.halicarnassus.core.PairingInfo
 import com.halicarnassus.core.lanAddrOk
 import com.halicarnassus.core.mdnsIdKey
@@ -151,6 +155,40 @@ class Hub(
 
     fun consumeOpenThread() {
         _pendingOpenThread.value = null
+    }
+
+    /**
+     * A web link to open in a plugin's phone panel ([Machine.linkPanel]): set by a
+     * tapped link or a panel action, taken by the navigation, which shows the panel.
+     */
+    private val _pendingLink = MutableStateFlow<PendingLink?>(null)
+    val pendingLink: StateFlow<PendingLink?> = _pendingLink.asStateFlow()
+
+    fun consumeLink() {
+        _pendingLink.value = null
+    }
+
+    /**
+     * Open [url], tapped while Mac [hostId]'s screens show: in the plugin panel that
+     * claims it there, else the browser.
+     */
+    fun openLink(hostId: String?, url: String) {
+        val machine = hostId?.let { registry[it] } ?: active.value?.let { registry[it] }
+        if (machine?.linkPanel(url) != null) {
+            _pendingLink.value = PendingLink(machine.hostId, url)
+        } else {
+            openInBrowser(url)
+        }
+    }
+
+    /** Open [url] in the phone's browser, past any plugin's claim. */
+    fun openInBrowser(url: String) {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            app.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            // No browser: nothing to open it with.
+        }
     }
 
     /** The phone's networks as last reported (on a LAN, on Tailscale), for new Macs. */
@@ -555,6 +593,15 @@ class Hub(
         requestOpenThread(machine.hostId, threadId)
     }
 
+    override fun openUrl(machine: Machine, open: OpenUrl) {
+        if (registry[machine.hostId] !== machine) return
+        if (open.panel != null) {
+            _pendingLink.value = PendingLink(machine.hostId, open.url)
+        } else {
+            openInBrowser(open.url)
+        }
+    }
+
     /** An image from the Mac `hostId` hands out by ref. */
     suspend fun image(hostId: String, ref: String): ImageData =
         (registry[hostId] ?: throw IOException("Not paired with that Mac")).image(ref)
@@ -568,3 +615,6 @@ class Hub(
                 ?: "${Build.MANUFACTURER} ${Build.MODEL}"
     }
 }
+
+/** A web link waiting to open in Mac [hostId]'s plugin panel for it ([Hub.pendingLink]). */
+data class PendingLink(val hostId: String, val url: String)

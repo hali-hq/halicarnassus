@@ -40,6 +40,11 @@ pub struct Catalog {
     /// from an older Mac.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub panels: Vec<PanelOffer>,
+    /// Web links running plugins show themselves (`manifest.links`), in the
+    /// Mac's load order, each with the phone panel that shows it, if any.
+    /// Empty from an older Mac.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<LinkOffer>,
 }
 
 impl Catalog {
@@ -60,6 +65,35 @@ impl Catalog {
                     && self.fences.iter().any(|f| f.reference() == show)
             }
         }
+    }
+
+    /// The plugin claim a web link follows, as the Mac picks it: the first
+    /// offer whose pattern matches, unless a later one of the user's
+    /// matches and the first is a built-in's. None: nothing claims it.
+    pub fn link_for(&self, url: &str) -> Option<&LinkOffer> {
+        let mut found: Option<&LinkOffer> = None;
+        for offer in self.links.iter().filter(|o| o.matches(url)) {
+            if found
+                .is_none_or(|f| f.origin == LinkOrigin::Builtin && offer.origin == LinkOrigin::User)
+            {
+                found = Some(offer);
+            }
+        }
+        found
+    }
+
+    /// The panel to open a web link in on the phone: the claim
+    /// [`Self::link_for`] picks, when it names a panel this catalog offers
+    /// for the app or a project (mount it with props `{"link": url}`). None:
+    /// open it in the browser, as when the claim has no phone panel.
+    pub fn link_panel(&self, url: &str) -> Option<&PanelOffer> {
+        let offer = self.link_for(url)?;
+        let panel = offer.panel.as_deref()?;
+        self.panels.iter().find(|p| {
+            p.plugin == offer.plugin
+                && p.panel == panel
+                && matches!(p.scope, PanelScope::App | PanelScope::Project)
+        })
     }
 
     /// The app-wide panels (the phone's drawer), in catalog order.
@@ -154,6 +188,85 @@ impl PanelOffer {
             PanelScope::Unknown => false,
         }
     }
+}
+
+/// A web link a plugin shows itself (`link-info`): on the Mac in its
+/// viewer, on the phone in its phone panel when it names one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkOffer {
+    /// A URL whose `*`s each stand for one path segment ([`link_matches`]).
+    pub pattern: String,
+    /// The plugin's id (`hal.github-pr`).
+    pub plugin: String,
+    /// Its panel that shows such a link on the phone (mounted with props
+    /// `{"link": "<url>"}`). None: the phone opens the link in the browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel: Option<String>,
+    /// Where the plugin comes from, which decides between two claims.
+    #[serde(default, skip_serializing_if = "LinkOrigin::is_other")]
+    pub origin: LinkOrigin,
+}
+
+impl LinkOffer {
+    /// Whether `url` is a link it claims.
+    pub fn matches(&self, url: &str) -> bool {
+        link_pattern_ok(&self.pattern) && link_matches(&self.pattern, url)
+    }
+}
+
+/// Where a claiming plugin comes from ([`LinkOffer::origin`]): a user's
+/// plugin wins over a built-in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkOrigin {
+    Builtin,
+    User,
+    /// A project's plugin, or one this peer doesn't know yet.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+impl LinkOrigin {
+    fn is_other(&self) -> bool {
+        *self == LinkOrigin::Other
+    }
+}
+
+/// Whether a `link-info` pattern may claim links: `http(s)://`, a literal
+/// host and some path, so no plugin can take every link of a site, or
+/// every link. Others are ignored.
+pub fn link_pattern_ok(pattern: &str) -> bool {
+    let mut parts = pattern.split('/');
+    let scheme = parts.next().unwrap_or_default();
+    let (empty, host) = (parts.next(), parts.next().unwrap_or_default());
+    (scheme == "https:" || scheme == "http:")
+        && empty == Some("")
+        && !host.is_empty()
+        && !host.contains('*')
+        && parts.any(|segment| !segment.is_empty())
+}
+
+/// Whether `url` matches a `link-info` pattern: a URL whose `*`s each
+/// stand for one non-empty path segment. The link may go on past the
+/// pattern with more segments, a query or a fragment. The scheme and host
+/// match without case.
+pub fn link_matches(pattern: &str, url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let mut have = path.split('/');
+    for (ix, want) in pattern.split('/').enumerate() {
+        let Some(got) = have.next() else { return false };
+        let ok = match want {
+            "*" => !got.is_empty(),
+            // "https:", "", "github.com"
+            _ if ix < 3 => want.eq_ignore_ascii_case(got),
+            _ => want == got,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 /// A fenced block language and the panel that draws it.

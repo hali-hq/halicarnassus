@@ -505,7 +505,8 @@ pub fn event_change(event: &t::HostEvent) -> Change {
         | H::PathChanged(_)
         | H::FileChanged(_)
         | H::WorkerMessage(_)
-        | H::WorkerError(_) => Change::everything(),
+        | H::WorkerError(_)
+        | H::PhoneViewsChanged => Change::everything(),
     }
 }
 

@@ -773,6 +773,7 @@ fn view_events_round_trip() {
             panel: "fence".into(),
         }],
         panels: Vec::new(),
+        links: Vec::new(),
     };
     assert_eq!(catalog.fences[0].reference(), "panel:hal.diagrams/fence");
     assert_eq!(
@@ -800,6 +801,7 @@ fn view_events_round_trip() {
                 icon: None,
             },
         ],
+        links: Vec::new(),
     };
     assert_eq!(panels.panels[0].reference(), "panel:halicarnassus.tasks/tasks");
     assert!(panels.panels[0].serves("/anything"));
@@ -864,6 +866,7 @@ fn panels_mount_and_list_by_scope() {
             offer("site.checks", Some("/site"), PanelScope::Project),
             offer("future", None, PanelScope::Unknown),
         ],
+        links: Vec::new(),
     };
     // App: neither a project nor a thread.
     assert!(catalog.offers("panel:usage/p", None, None));
@@ -1026,6 +1029,8 @@ fn interactive_view_events_round_trip() {
             reason: "m".into(),
         },
         Event::OpenThread { thread: "t-1".into() },
+        Event::OpenUrl { url: "https://example.com/a".into(), browser: false },
+        Event::OpenUrl { url: "https://example.com/b".into(), browser: true },
         Event::TerminalOutput { view: 1, process: "sh".into() },
     ] {
         round_trip(&ServerMessage::Event(event));
@@ -1080,4 +1085,98 @@ fn interactive_nodes_are_optional_fields_and_new_kinds() {
     assert_eq!(json[3]["kind"], json!({"t": "terminal_text", "v": {"process": "sh"}}));
     // Empty props still say the Mac takes slot mounts.
     assert_eq!(json[5]["kind"]["v"]["props"], json!(""));
+}
+
+#[test]
+fn link_offers_round_trip_and_older_catalogs_have_none() {
+    let catalog = Catalog {
+        links: vec![LinkOffer {
+            pattern: "https://github.com/*/*/pull/*".into(),
+            plugin: "hal.github-pr".into(),
+            panel: Some("prs".into()),
+            origin: LinkOrigin::Builtin,
+        }],
+        ..Catalog::default()
+    };
+    let json = serde_json::to_value(&catalog).unwrap();
+    assert_eq!(
+        json,
+        json!({"links": [{"pattern": "https://github.com/*/*/pull/*", "plugin": "hal.github-pr", "panel": "prs", "origin": "builtin"}]})
+    );
+    assert_eq!(serde_json::from_value::<Catalog>(json).unwrap(), catalog);
+    let older: Catalog = serde_json::from_value(json!({"panels": []})).unwrap();
+    assert!(older.links.is_empty());
+    // A newer origin reads as `Other`; a missing panel as none.
+    let newer: LinkOffer = serde_json::from_value(
+        json!({"pattern": "https://a.b/c/*", "plugin": "p", "origin": "team"}),
+    )
+    .unwrap();
+    assert_eq!((newer.origin, newer.panel), (LinkOrigin::Other, None));
+    // Without `browser`: it follows the link offers.
+    let event: Event =
+        serde_json::from_value(json!({"event": "open_url", "url": "https://x.y/"})).unwrap();
+    assert_eq!(event, Event::OpenUrl { url: "https://x.y/".into(), browser: false });
+}
+
+#[test]
+fn links_open_the_panel_the_winning_claim_names() {
+    let offer = |pattern: &str, plugin: &str, panel: Option<&str>, origin| LinkOffer {
+        pattern: pattern.into(),
+        plugin: plugin.into(),
+        panel: panel.map(Into::into),
+        origin,
+    };
+    let panel = |plugin: &str, panel: &str, scope| PanelOffer {
+        plugin: plugin.into(),
+        panel: panel.into(),
+        title: "Pull requests".into(),
+        project: None,
+        scope,
+        icon: None,
+    };
+    let pr = "https://github.com/*/*/pull/*";
+    let mut catalog = Catalog {
+        panels: vec![
+            panel("hal.github-pr", "prs", PanelScope::Project),
+            panel("hal.github-pr", "thread-pr", PanelScope::Thread),
+            panel("hal.issues", "issue", PanelScope::App),
+        ],
+        links: vec![
+            offer(pr, "hal.github-pr", Some("prs"), LinkOrigin::Builtin),
+            offer(
+                "https://github.com/*/*/issues/*",
+                "hal.issues",
+                Some("issue"),
+                LinkOrigin::Builtin,
+            ),
+            offer(
+                "https://github.com/*/*/commit/*",
+                "hal.github-pr",
+                Some("thread-pr"),
+                LinkOrigin::Builtin,
+            ),
+            offer("https://github.com/*/*/wiki/*", "hal.wiki", Some("gone"), LinkOrigin::Builtin),
+        ],
+        ..Catalog::default()
+    };
+    let opens = |c: &Catalog, url: &str| c.link_panel(url).map(PanelOffer::reference);
+    assert_eq!(
+        opens(&catalog, "https://GitHub.com/o/r/pull/7/files?w=1").as_deref(),
+        Some("panel:hal.github-pr/prs")
+    );
+    assert_eq!(
+        opens(&catalog, "https://github.com/o/r/issues/2").as_deref(),
+        Some("panel:hal.issues/issue")
+    );
+    // A thread panel isn't opened for a link, nor a panel the catalog doesn't offer.
+    assert_eq!(opens(&catalog, "https://github.com/o/r/commit/abc"), None);
+    assert_eq!(opens(&catalog, "https://github.com/o/r/wiki/Home"), None);
+    assert_eq!(opens(&catalog, "https://github.com/o/r"), None);
+    // A later project plugin doesn't take it from a built-in; a user's does,
+    // and with no phone panel the link goes to the browser.
+    catalog.links.push(offer(pr, "repo.pr", Some("prs"), LinkOrigin::Other));
+    assert_eq!(catalog.link_for("https://github.com/o/r/pull/7").unwrap().plugin, "hal.github-pr");
+    catalog.links.push(offer(pr, "me.pr", None, LinkOrigin::User));
+    assert_eq!(catalog.link_for("https://github.com/o/r/pull/7").unwrap().plugin, "me.pr");
+    assert_eq!(opens(&catalog, "https://github.com/o/r/pull/7"), None);
 }

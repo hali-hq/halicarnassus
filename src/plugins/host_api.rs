@@ -1052,6 +1052,12 @@ impl Host for HostState {
             .unwrap_or_default()
     }
 
+    fn phone_views(&mut self) -> Vec<t::ViewEntry> {
+        self.reads("phone-views", &[Topic::Views], Read::List);
+        let plugin = self.plugin_id.clone();
+        crate::remote::views::phone_views(&plugin, self.app())
+    }
+
     fn focused_view(&mut self) -> Option<u64> {
         self.reads("focused-view", &[Topic::Views], Read::List);
         self.app().try_global::<super::screen::Screen>().and_then(|s| s.focused)
