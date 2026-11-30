@@ -429,6 +429,13 @@ fun SlidingPane(
     hasDrawer: Boolean = true,
     /** Whether there's a foreground at all; without one [drawer] fills the screen. */
     hasContent: Boolean = true,
+    /**
+     * Draw [drawer] at full screen width even when [hasContent] is true, sliding
+     * the foreground completely off the right edge instead of leaving a peeking
+     * strip. Keeps the drawer (e.g. the Project Hub and its floating bottom bar)
+     * rock-solid across tabs without resizing.
+     */
+    fullWidthDrawer: Boolean = false,
     /** What tapping the foreground's peeking edge does, for the screen reader. */
     showContentLabel: String? = null,
     drawer: @Composable () -> Unit = {},
@@ -443,6 +450,9 @@ fun SlidingPane(
 
     // Read coarse visibility flags only so dragging doesn't recompose.
     val drawerRevealed by remember(state) { derivedStateOf { state.drawerOffset > 0f || state.drawerOpen } }
+    val drawerFullyOpen by remember(state) {
+        derivedStateOf { state.drawerWidth > 0f && state.drawerOffset >= state.drawerWidth }
+    }
     val drawerClosed by remember(state) { derivedStateOf { state.drawerOffset == 0f && !state.drawerOpen } }
     val panelsRevealed by remember(state) { derivedStateOf { state.panelsOffset > 0f || state.panelsOpen } }
     val overlayRevealed by remember(state) {
@@ -544,7 +554,7 @@ fun SlidingPane(
         val sideBySide = isSideBySideWidth(maxWidth)
         val drawerWidth = when {
             !hasDrawer -> 0.dp
-            !hasContent -> maxWidth
+            fullWidthDrawer || !hasContent -> maxWidth
             else -> drawerWidthFor(maxWidth)
         }
         val panelsWidth = if (sideBySide) {
@@ -675,7 +685,10 @@ fun SlidingPane(
                 }
             }
 
-            if (overlayRevealed) {
+            // When the drawer fills the screen and is settled open, the foreground
+            // sits completely off the right edge: omit the scrim so TalkBack doesn't
+            // expose an invisible off-screen button.
+            if (overlayRevealed && !(fullWidthDrawer && drawerRevealed && drawerFullyOpen)) {
                 val closeLabel = if (!sideBySide && panelsRevealed && !drawerRevealed) {
                     closePanelsLabel
                 } else {

@@ -609,6 +609,7 @@ private fun HomePane(
         backOpensDrawer = true,
         canOpenPanels = threadPanels?.panels?.isNotEmpty() == true,
         hasContent = hasContent,
+        fullWidthDrawer = true,
         showContentLabel = stringResource(
             if (foreground is OpenForeground.NewThread) R.string.action_back_to_draft else R.string.action_back_to_thread,
         ),
@@ -623,6 +624,9 @@ private fun HomePane(
                         val hubVm = viewModel(key = hubKey) { PanelsViewModel(machine, path) }
                         val threadDrafts = remember(drafts, machine.hostId) { drafts.threadDrafts(machine.hostId) }
                         val newDrafts = remember(drafts, machine.hostId, path) { drafts.newThreadDrafts(machine.hostId, path) }
+                        val activeThreadId = (foreground as? OpenForeground.Thread)
+                            ?.takeIf { it.hostId == machine.hostId }
+                            ?.threadId
                         ProjectHubScreen(
                             machine = machine,
                             project = path,
@@ -634,6 +638,7 @@ private fun HomePane(
                             onNewThread = {
                                 onOpenForeground(OpenForeground.NewThread(machine.hostId, path, UUID.randomUUID().toString()))
                             },
+                            activeThreadId = activeThreadId,
                             threadDrafts = threadDrafts,
                             newThreadDrafts = newDrafts,
                             onOpenDraft = { id -> onOpenForeground(OpenForeground.NewThread(machine.hostId, path, id)) },

@@ -168,6 +168,14 @@ swipe_right() {
   adb shell input swipe $((width / 8)) $((height / 2)) $((width * 7 / 8)) $((height / 2)) 250
 }
 
+# Swipe left across the middle of the screen.
+swipe_left() {
+  local size width height
+  size=$(adb shell wm size | sed -nE 's/.*: ([0-9]+)x([0-9]+).*/\1 \2/p' | tail -1)
+  read -r width height <<< "$size"
+  adb shell input swipe $((width * 7 / 8)) $((height / 2)) $((width / 8)) $((height / 2)) 250
+}
+
 # Put the keyboard away, if it's up (Back would otherwise leave the screen).
 hide_keyboard() {
   if adb shell dumpsys input_method | grep -q 'mInputShown=true'; then
@@ -437,13 +445,13 @@ tap_when "Stop" 15
 wait_for "Interrupted.*" 15
 
 echo "== the conversation slides over its hub"
-# Back slides the conversation right: its project's hub shows, the
-# conversation only as an edge to tap back to (hidden from the screen reader).
+# Back slides the conversation completely off to the right: its project's hub
+# fills the screen, and swiping left on Threads pulls the conversation back in.
 hide_keyboard
 adb shell input keyevent KEYCODE_BACK
 wait_for "Search threads…" 5
 views | grep -qE '^Message\|' && fail "the conversation still shows over the hub"
-tap "Back to conversation"
+swipe_left
 wait_for "Message" 5
 views | grep -qE '^Search threads…\|' && fail "the hub shows under the conversation"
 # A swipe right anywhere on it shows the hub too, and the hub's menu the Projects drawer.
@@ -463,15 +471,13 @@ type_text "smoke draft"
 hide_keyboard
 swipe_right
 wait_for "Search threads…" 5
-wait_for "Back to conversation" 5       # it peeks beside the Threads tab
 wait_for "smoke draft" 5                # the thread's row says what's unsent
 wait_for "Draft" 5
 tap "Tasks"
 wait_for "All issues|In progress.*|Todo.*" 15
-wait_gone "Back to conversation" 5      # other tabs take the whole width
 tap "Threads.*"
-wait_for "Back to conversation" 5       # and it's still there beside Threads
-tap "Back to conversation"
+wait_for "smoke draft" 5
+swipe_left
 wait_text "smoke draft" 5
 
 echo "== a new thread's draft is listed, kept and discarded"

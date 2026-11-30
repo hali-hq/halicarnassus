@@ -141,6 +141,8 @@ fun ProjectHubScreen(
     onOpenDrawer: () -> Unit,
     onOpenThread: (String) -> Unit,
     onNewThread: () -> Unit,
+    /** Currently open conversation on this Mac, lightly highlighted in Threads. */
+    activeThreadId: String? = null,
     /** Unsent composer text by thread id, for the threads that have some. */
     threadDrafts: Map<String, String> = emptyMap(),
     /** New threads typed but not started in this project, newest first. */
@@ -265,6 +267,7 @@ fun ProjectHubScreen(
                                     showSort = true
                                 },
                                 onOpenThread = onOpenThread,
+                                activeThreadId = activeThreadId,
                                 threadDrafts = threadDrafts,
                                 newThreadDrafts = newThreadDrafts,
                                 onOpenDraft = onOpenDraft,
@@ -497,6 +500,7 @@ private fun ThreadsTab(
     bottomRoom: Dp,
     onOpenSort: () -> Unit,
     onOpenThread: (String) -> Unit,
+    activeThreadId: String?,
     threadDrafts: Map<String, String>,
     newThreadDrafts: List<NewThreadDraft>,
     onOpenDraft: (String) -> Unit,
@@ -564,7 +568,11 @@ private fun ThreadsTab(
             HorizontalDivider(color = colors.border)
         }
         items(rows, key = { it.thread.id }, contentType = { "thread" }) { row ->
-            HubThreadRow(row, draft = threadDrafts[row.thread.id]) { onOpenThread(row.thread.id) }
+            HubThreadRow(
+                row = row,
+                draft = threadDrafts[row.thread.id],
+                selected = row.thread.id == activeThreadId,
+            ) { onOpenThread(row.thread.id) }
             HorizontalDivider(color = colors.border)
         }
         if (rows.isEmpty() && drafts.isEmpty()) {
@@ -685,18 +693,24 @@ private fun HubChip(
  * branch and model, and the unsent [draft] under them when there is one.
  */
 @Composable
-private fun HubThreadRow(row: ThreadRow, draft: String?, onClick: () -> Unit) {
+private fun HubThreadRow(row: ThreadRow, draft: String?, selected: Boolean = false, onClick: () -> Unit) {
     val colors = HalTheme.colors
     val view = LocalView.current
     val thread = row.thread
+    val rowBg = when {
+        thread.needsInput -> colors.warningSoft
+        selected -> colors.selection
+        else -> Color.Transparent
+    }
     Row(
         Modifier
             .fillMaxWidth()
-            .background(if (thread.needsInput) colors.warningSoft else Color.Transparent)
+            .background(rowBg)
             .clickable {
                 HalHaptics.click(view)
                 onClick()
             }
+            .semantics { this.selected = selected }
             .heightIn(min = 64.dp)
             .padding(start = (16 + row.depth * 18).dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
