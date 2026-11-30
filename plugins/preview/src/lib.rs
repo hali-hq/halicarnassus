@@ -8,8 +8,9 @@
 //! conversation, the composer and anything else share one viewer, and a
 //! copy of this plugin can replace it. Claude can too: `hal call preview
 //! show <path>…` (see the skill). It opens with `host::open_fullscreen`;
-//! Esc, Space or a click outside the controls closes it, ← and → step
-//! through the files it was given.
+//! Esc, Space or its close button closes it (a click on the picture or
+//! around it doesn't, so a misclick can't lose it), ← and → step through
+//! the files it was given.
 //!
 //! The panel is also a viewer for `hal.preview:<path>` references, which
 //! keeps it out of pane pickers and lets a pane show one file.
@@ -59,7 +60,7 @@ screenshot, a rendered chart, a recording), or when they ask to see one.
 - `hal call preview show-at <n> <path>…`: start at the n-th (from 0).
 - `hal call preview close`: close it.
 
-The user closes it with Esc, Space or a click outside it. Images you `Read` and images the
+The user closes it with Esc, Space or its close button. Images you `Read` and images the
 user attaches already open this way when clicked in the conversation."#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,7 +215,6 @@ impl Plugin for Preview {
         };
         let total = self.items.len();
         backdrop()
-            .on_click("close")
             .child(self.top_bar(&path))
             .child(
                 div()
@@ -249,7 +249,6 @@ impl Plugin for Preview {
                     PAGE_CHANGED => host::request_render(),
                     // From a pane showing one file (`in_pane`).
                     "show-one" if !arg.is_empty() => self.show(vec![arg.to_owned()], 0),
-                    "noop" => {}
                     name => self.run(name),
                 }
             }
@@ -638,7 +637,6 @@ fn no_preview(path: &str, error: Option<&str>) -> El {
         .p(32.)
         .rounded(12.)
         .bg(rgba(0xffffff0d))
-        .on_click("noop")
         .child(icon(Kind::of(path).icon()).size(32.).text_color(rgba(0xffffff99)))
         .child(text(file_name(path)).text_color(rgba(0xffffffee)).semibold())
         .child(
@@ -688,8 +686,7 @@ fn side_button(action: &str, glyph: &str, side: &str, enabled: bool) -> El {
             .text_color(rgba(0xffffffcc))
             .text_lg()
             .opacity(if enabled { 1. } else { 0.3 })
-            .when(enabled, |d| d.hover(|s| s.bg(rgba(0xffffff2e))))
-            .on_click(if enabled { action } else { "noop" })
+            .when(enabled, |d| d.hover(|s| s.bg(rgba(0xffffff2e))).on_click(action))
             .child(text(glyph)),
     )
 }
