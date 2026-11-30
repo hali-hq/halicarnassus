@@ -98,8 +98,9 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "objc2-core-graphics", "objc2-core-foundation",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSArray", "NSGeometry", "NSObject", "NSString", "NSURL", "NSURLRequest", "NSUUID", "NSError", "NSDictionary", "NSKeyValueObserving", "NSJSONSerialization", "NSValue", "NSBundle", "NSProgress", "NSURLResponse", "NSDate", "NSRunLoop"] }
-# Reading WebKit's snapshots straight from their CGImage (`src/ui/webview.rs`).
-objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGImage", "CGDataProvider", "CGColorSpace"] }
+# Reading WebKit's snapshots straight from their CGImage (`src/ui/webview.rs`), and
+# how long since any input reached the Mac (`screen::mac_input_age`).
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGImage", "CGDataProvider", "CGColorSpace", "CGEventSource", "CGEventTypes"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "objc2-core-graphics"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebView", "WKWebViewConfiguration", "WKNavigationDelegate", "WKNavigation", "WKNavigationAction", "WKUIDelegate", "WKWebsiteDataStore", "WKSnapshotConfiguration", "WKFrameInfo", "WKWindowFeatures", "WKPreferences", "WKFindConfiguration", "WKFindResult", "WKOpenPanelParameters", "WKSecurityOrigin", "WKDownload", "WKDownloadDelegate", "WKNavigationResponse", "objc2-app-kit", "objc2-core-foundation", "block2"] }
 block2 = "0.6"

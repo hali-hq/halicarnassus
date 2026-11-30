@@ -384,6 +384,29 @@ pub fn any_input_age(cx: &App) -> Option<Duration> {
     cx.try_global::<Screen>()?.any_input.map(|at| at.elapsed())
 }
 
+/// How long ago the user last touched the Mac at all: a key, a click, a
+/// scroll or a mouse move, in any app. Unlike [`any_input_age`] this sees
+/// work in other apps beside the window, and reading that only scrolls or
+/// moves the mouse.
+/// One quick call into the window server; it needs no permission.
+pub fn mac_input_age(cx: &App) -> Option<Duration> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
+        // `kCGAnyInputEventType` (`~0`), which the crate doesn't export.
+        const ANY_INPUT: CGEventType = CGEventType(u32::MAX);
+        let _ = cx;
+        let secs = CGEventSource::seconds_since_last_event_type(
+            CGEventSourceStateID::CombinedSessionState,
+            ANY_INPUT,
+        );
+        Duration::try_from_secs_f64(secs).ok()
+    }
+    // Elsewhere, only input in this app counts: close enough off the Mac.
+    #[cfg(not(target_os = "macos"))]
+    any_input_age(cx)
+}
+
 /// Move focus to a view (or none). Plugins hear `focus-changed`, and the
 /// active thread follows: it becomes the first `thread:` reference on the
 /// focused view or its ancestors.

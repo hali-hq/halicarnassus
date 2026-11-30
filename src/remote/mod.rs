@@ -2090,17 +2090,17 @@ fn item_changes(
     out
 }
 
-/// How long after the last Mac click or keystroke the user still counts as
-/// sitting at the focused Mac window (suppressing phone alerts for turns not
-/// sent from the phone).
+/// How long after the last input anywhere on the Mac (a key, a click, a
+/// scroll or a mouse move, in any app) the user still counts as sitting at
+/// it, which keeps phone alerts back for turns not sent from the phone.
 const MAC_ACTIVE_WINDOW: Duration = Duration::from_secs(120);
 
-fn should_notify_phone(mac_focused: bool, input_age: Option<Duration>, from_phone: bool) -> bool {
+fn should_notify_phone(mac_input_age: Option<Duration>, from_phone: bool) -> bool {
     if from_phone {
         return true;
     }
-    let active_at_mac = mac_focused && input_age.is_some_and(|age| age < MAC_ACTIVE_WINDOW);
-    !active_at_mac
+    let at_mac = mac_input_age.is_some_and(|age| age < MAC_ACTIVE_WINDOW);
+    !at_mac
 }
 
 fn broadcast_withdraw(thread_id: &str, cx: &App) {
@@ -2144,10 +2144,9 @@ fn notify(event: &AppEvent, cx: &mut App) {
     };
     let Some(thread) = state.thread(thread_id, cx) else { return };
     let thread = thread.read(cx);
-    let mac_focused = cx.active_window().is_some() || crate::dev::assume_focused();
-    let input_age = crate::plugins::screen::any_input_age(cx);
+    let input_age = crate::plugins::screen::mac_input_age(cx);
     let from_phone = convert::last_turn_from_phone(thread);
-    if !should_notify_phone(mac_focused, input_age, from_phone) {
+    if !should_notify_phone(input_age, from_phone) {
         return;
     }
     let notification = match item {
@@ -3235,16 +3234,14 @@ mod tests {
     fn phone_notifications_suppress_only_active_mac_turns() {
         let recent = Some(Duration::from_secs(30));
         let stale = Some(MAC_ACTIVE_WINDOW);
-        // Active at Mac for a Mac-originated turn: suppressed.
-        assert!(!should_notify_phone(true, recent, false));
-        // Focused Mac but idle past the window: notify.
-        assert!(should_notify_phone(true, stale, false));
-        // Focused Mac with no recorded input yet: notify.
-        assert!(should_notify_phone(true, None, false));
-        // Unfocused Mac even with recent input: notify.
-        assert!(should_notify_phone(false, recent, false));
-        // Turn sent from a phone: always notify, even when Mac is focused and active.
-        assert!(should_notify_phone(true, recent, true));
+        // Input anywhere on the Mac lately, for a Mac-originated turn: suppressed.
+        assert!(!should_notify_phone(recent, false));
+        // The Mac idle past the window: notify.
+        assert!(should_notify_phone(stale, false));
+        // No idle time to go on: notify rather than lose the alert.
+        assert!(should_notify_phone(None, false));
+        // Turn sent from a phone: always notify, even with someone at the Mac.
+        assert!(should_notify_phone(recent, true));
     }
 
     #[test]
