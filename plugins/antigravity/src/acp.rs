@@ -283,78 +283,7 @@ pub fn subagent_description(call: &Value) -> String {
         .unwrap_or_else(|| "Subagent".into())
 }
 
-/// Unix seconds from an RFC 3339 timestamp (`2026-11-27T15:00:37Z`,
-/// `2026-11-27T15:00:37.123Z`, or `2026-11-27T09:00:37-06:00`).
-pub fn parse_iso_secs(text: &str) -> Option<u64> {
-    let text = text.trim();
-    let b = text.as_bytes();
-    if b.len() < 19
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || !matches!(b[10], b'T' | b' ')
-        || b[13] != b':'
-        || b[16] != b':'
-    {
-        return None;
-    }
-    let num = |from: usize, to: usize| -> Option<i64> {
-        let slice = text.get(from..to)?;
-        if !slice.bytes().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        slice.parse::<i64>().ok()
-    };
-    let (year, month, day) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
-    let (hour, minute, second) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&minute)
-        || !(0..=60).contains(&second)
-    {
-        return None;
-    }
-    let mut rest = text.get(19..)?;
-    if let Some(after_dot) = rest.strip_prefix('.') {
-        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
-        if frac_len == 0 {
-            return None;
-        }
-        rest = after_dot.get(frac_len..)?;
-    }
-    let offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
-        0
-    } else {
-        let (sign, tz) = if let Some(tz) = rest.strip_prefix('+') {
-            (1, tz)
-        } else {
-            (-1, rest.strip_prefix('-')?)
-        };
-        let (tz_h, tz_m) = match tz.as_bytes() {
-            [_, _, b':', _, _] if tz.len() == 5 => (tz.get(0..2)?, tz.get(3..5)?),
-            [_, _, _, _] if tz.len() == 4 => (tz.get(0..2)?, tz.get(2..4)?),
-            _ => return None,
-        };
-        if !tz_h.bytes().all(|c| c.is_ascii_digit()) || !tz_m.bytes().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        let oh: i64 = tz_h.parse().ok()?;
-        let om: i64 = tz_m.parse().ok()?;
-        if oh > 23 || om > 59 {
-            return None;
-        }
-        sign * (oh * 3600 + om * 60)
-    };
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let local_secs = days * 86_400 + hour * 3600 + minute * 60 + second;
-    u64::try_from(local_secs - offset_secs).ok()
-}
+pub use hal_sdk::util::parse_iso_secs;
 
 /// `session/set_config_option` params: `model`, `thought_level` or `mode`.
 pub fn set_option(session: &str, option: &str, value: &str) -> Value {

@@ -18,6 +18,10 @@ use std::collections::BTreeMap;
 
 use hal_sdk::{
     agent::{self, Command, Event, ProviderInfo, Request, StartRequest},
+    allowance::{
+        self, OfferKind, Source,
+        emit::{self as allowance_emit, Emitter},
+    },
     json::{Persist, Value},
     process::{self, Output, Spawn},
     *,
@@ -30,10 +34,40 @@ const ID: &str = "hal.claude";
 const SESSIONS: &str = "sessions";
 /// Mounted inside Settings › Providers › Claude (`hal.claude/settings`).
 const USAGE_PANEL: &str = "usage";
-/// Short-lived `claude -p /usage --output-format json --no-session-persistence`.
-const USAGE_PROC: &str = "usage";
+/// Short-lived usage checks: `usage-<n>`, a new number each, so output from
+/// one that was stopped can't pass for a later one's.
+const USAGE_PROC: &str = "usage-";
 /// Re-check usage when Settings opens again after this many seconds.
 const USAGE_STALE_SECS: u64 = 60;
+/// Timer: `get_usage` took too long; ask `/usage` instead. Followed by the
+/// check's process id.
+const USAGE_TIMEOUT: &str = "usage-timeout:";
+/// How long `get_usage` may take, in milliseconds.
+const USAGE_TIMEOUT_MS: u32 = 30_000;
+/// Timer: check the usage from Settings (it opened), outside `render`.
+const USAGE_CHECK: &str = "usage-check";
+/// `get_usage`'s control request id.
+const GET_USAGE_REQUEST: &str = "get_usage_1";
+/// The allowance source this plugin publishes (`hal_sdk::allowance`).
+const SOURCE: &str = "claude";
+/// The terminal tab `/limit-reset` opens in (`hal.terminal` allows only it).
+const LIMIT_RESET_TITLE: &str = "Claude limit reset";
+
+/// A usage check under way.
+enum UsageRun {
+    /// The SDK's `get_usage` control request, over stream-json.
+    Structured { id: String, lines: process::Lines },
+    /// `claude -p /usage`, as text: its output so far.
+    Text { id: String, out: Output, buf: String },
+}
+
+impl UsageRun {
+    fn id(&self) -> &str {
+        match self {
+            UsageRun::Structured { id, .. } | UsageRun::Text { id, .. } => id,
+        }
+    }
+}
 
 /// One agent: the `claude` process whose id is the session id.
 #[derive(Clone, Debug, Default)]
@@ -54,14 +88,24 @@ struct Claude {
     /// Readers of each session's output (a fresh instance starts them at
     /// [`Sess::offset`]).
     lines: BTreeMap<String, process::Lines>,
-    /// The usage check running now: its output reader and buffered stdout/stderr.
-    usage_proc: Option<(Output, String)>,
+    /// The usage check running now.
+    usage_proc: Option<UsageRun>,
+    /// The number of the last usage check's process.
+    usage_seq: u64,
+    /// The config folder the usage was read from, as the app writes it.
+    usage_account: Option<String>,
+    /// The allowance published from `usage`, and the reset attempts.
+    allowance: Emitter,
     /// The last usage report read, and when (Unix seconds).
     usage: Option<(usage::Report, u64)>,
     /// Why the last usage check failed.
     usage_error: Option<String>,
     /// The Settings view that last triggered an automatic usage check.
     usage_view: Option<u64>,
+    /// Settings asked for a usage check from `render` (where nothing may be
+    /// published), which [`USAGE_CHECK`] runs: `true` to check even if the
+    /// last reading is recent.
+    usage_check: Option<bool>,
     /// The `CLAUDE_CONFIG_DIR` the cached usage belongs to.
     usage_dir: String,
 }
@@ -296,54 +340,243 @@ impl Claude {
     }
 
     fn stop_usage(&mut self) {
-        self.usage_proc = None;
-        process::kill(USAGE_PROC);
-        process::forget(USAGE_PROC);
+        if let Some(run) = self.usage_proc.take() {
+            process::kill(run.id());
+            process::forget(run.id());
+        }
     }
 
-    /// Run `claude -p /usage --output-format json --no-session-persistence`
-    /// against `self.usage_dir` (expanding `~/` and unsetting `CLAUDE_CONFIG_DIR`
-    /// for `~/.claude`, as `src/claude/config_dir.rs` does).
+    /// A fresh id for a usage check's process.
+    fn next_usage_id(&mut self) -> String {
+        self.usage_seq += 1;
+        format!("{USAGE_PROC}{}", self.usage_seq)
+    }
+
+    /// Read the allowance again, unless a read is under way already: Settings,
+    /// the Usage pane and the phone share it.
+    fn refresh_usage(&mut self) {
+        if self.usage_proc.is_none() {
+            self.fetch_usage();
+        }
+    }
+
+    /// Ask a short-lived `claude` for `get_usage` (falling back to `/usage`)
+    /// in the chosen config folder (`provider::claude_command` sets
+    /// `CLAUDE_CONFIG_DIR`).
     fn fetch_usage(&mut self) {
         self.stop_usage();
         self.usage_error = None;
-        if !self.enabled {
+        if self.enabled {
+            self.usage_account = Some(host::claude_config().current);
+            self.start_get_usage();
+        }
+        self.publish_allowance();
+    }
+
+    fn start_get_usage(&mut self) {
+        let id = self.next_usage_id();
+        let cmd = provider::claude_command(
+            [
+                "-p",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--no-session-persistence",
+            ]
+            .map(str::to_owned)
+            .into(),
+        );
+        if let Err(err) = Spawn::new(cmd).cwd("/tmp").start(&id) {
+            self.usage_error = Some(format!("Couldn't run Claude Code: {err}"));
             return;
         }
+        let s = |text: &str| Value::String(text.to_owned());
+        let requests = [
+            protocol::control_request("initialize_0", object([("subtype", s("initialize"))])),
+            protocol::control_request(
+                GET_USAGE_REQUEST,
+                object([("subtype", s("get_usage")), ("skip_behaviors", Value::Bool(true))]),
+            ),
+        ];
+        if let Some(err) = requests.iter().find_map(|r| write(&id, r).err()) {
+            host::log(&format!("[claude] get_usage: {err}"));
+            process::kill(&id);
+            process::forget(&id);
+            return self.start_usage_text();
+        }
+        host::set_timer(USAGE_TIMEOUT_MS, &format!("{USAGE_TIMEOUT}{id}"));
+        self.usage_proc =
+            Some(UsageRun::Structured { lines: process::Lines::from_offset(&id, 0), id });
+    }
+
+    /// The fallback: `claude -p /usage --output-format json
+    /// --no-session-persistence`, parsed as text.
+    fn start_usage_text(&mut self) {
+        self.stop_usage();
+        let id = self.next_usage_id();
         let cmd = provider::claude_command(
             ["-p", "/usage", "--output-format", "json", "--no-session-persistence"]
                 .map(str::to_owned)
                 .into(),
         );
-        let start = Spawn::new(cmd).cwd("/tmp").start(USAGE_PROC);
-        if let Err(err) = start {
+        if let Err(err) = Spawn::new(cmd).cwd("/tmp").start(&id) {
             self.usage_error = Some(format!("Couldn't run Claude Code: {err}"));
             return;
         }
-        process::close_stdin(USAGE_PROC);
-        self.usage_proc = Some((Output::new(USAGE_PROC), String::new()));
+        process::close_stdin(&id);
+        self.usage_proc = Some(UsageRun::Text { out: Output::new(&id), id, buf: String::new() });
     }
 
-    fn usage_output(&mut self) {
-        let Some((out, buf)) = &mut self.usage_proc else {
-            return;
+    /// A usage check's process wrote something.
+    fn usage_output(&mut self, id: &str) {
+        let answer = match &mut self.usage_proc {
+            Some(UsageRun::Structured { id: current, lines }) if current == id => {
+                lines.read().iter().filter_map(|l| Value::parse(l.trim())).find_map(|v| {
+                    let response = v.get("response")?;
+                    (v.get("type")?.as_str()? == "control_response"
+                        && response.get("request_id")?.as_str()? == GET_USAGE_REQUEST)
+                        .then(|| {
+                            (response.get("subtype")?.as_str()? == "success")
+                                .then(|| usage::parse_get_usage(response.get("response")?))
+                                .flatten()
+                        })
+                })
+            }
+            Some(UsageRun::Text { id: current, out, buf }) if current == id => {
+                buf.push_str(&out.read_string());
+                return;
+            }
+            _ => return,
         };
-        buf.push_str(&out.read_string());
+        match answer {
+            Some(Some(report)) => self.usage_read(report),
+            // Refused (an older CLI) or not understood: ask `/usage`.
+            Some(None) => self.start_usage_text(),
+            None => return,
+        }
+        self.publish_allowance();
     }
 
-    fn usage_exited(&mut self, code: Option<i32>) {
-        if let Some((mut out, mut buf)) = self.usage_proc.take() {
-            buf.push_str(&out.read_string());
-            match usage::parse(&buf) {
-                Some(Ok(report)) => {
-                    self.usage = Some((report, host::now()));
-                    self.usage_error = None;
+    fn usage_exited(&mut self, id: &str, code: Option<i32>) {
+        self.usage_output(id);
+        match self.usage_proc.take() {
+            Some(UsageRun::Structured { id: current, .. }) if current == id => {
+                self.start_usage_text();
+                self.publish_allowance();
+            }
+            Some(UsageRun::Text { id: current, mut out, mut buf }) if current == id => {
+                buf.push_str(&out.read_string());
+                match usage::parse(&buf) {
+                    Some(Ok(report)) => self.usage_read(report),
+                    Some(Err(err)) => self.usage_error = Some(err),
+                    None => self.usage_error = Some(usage::failure(&buf, code)),
                 }
-                Some(Err(err)) => self.usage_error = Some(err),
-                None => self.usage_error = Some(usage::failure(&buf, code)),
+                self.publish_allowance();
+            }
+            other => self.usage_proc = other,
+        }
+        process::forget(id);
+    }
+
+    /// `get_usage` didn't answer in time: ask `/usage`.
+    fn usage_timed_out(&mut self, id: &str) {
+        if matches!(&self.usage_proc, Some(UsageRun::Structured { id: current, .. }) if current == id)
+        {
+            self.start_usage_text();
+            self.publish_allowance();
+        }
+    }
+
+    fn usage_read(&mut self, report: usage::Report) {
+        self.stop_usage();
+        self.usage = Some((report, host::now()));
+        self.usage_error = None;
+    }
+
+    // ---- The published allowance ----------------------------------------------------
+
+    /// The allowance as readers should see it now; `None` while Claude Code
+    /// is off. Its account is the config folder it was read from.
+    fn allowance_source(&self) -> Option<Source> {
+        if !self.enabled {
+            return None;
+        }
+        let account = self.usage_account.clone();
+        // Another folder's reading isn't this one's.
+        let base = self
+            .allowance
+            .current(SOURCE)
+            .filter(|s| account.is_none() || s.account == account)
+            .cloned()
+            .unwrap_or_else(|| Source::new(SOURCE, "claude", "direct"));
+        let mut source = match &self.usage {
+            Some((report, at)) => report.source(base, *at),
+            None => base,
+        };
+        if account.is_some() {
+            source.account = account;
+        }
+        if self.usage_proc.is_some() {
+            source.state = allowance::State::Refreshing;
+        } else if let Some(err) = &self.usage_error {
+            source.state = allowance::State::Error(err.clone());
+        }
+        Some(source)
+    }
+
+    /// Publish the allowance (or withdraw it while Claude Code is off).
+    fn publish_allowance(&mut self) {
+        let account = self.allowance.current(SOURCE).and_then(|s| s.account.clone());
+        match self.allowance_source() {
+            Some(source) => {
+                let account = source.account.clone().or(account);
+                // Claude tracks no attempts (its offer is external): nothing
+                // for a reading to settle.
+                self.allowance.publish(source, account.as_deref(), None);
+            }
+            None => self.allowance.withdraw(SOURCE),
+        }
+    }
+
+    /// `allowance.refresh` and `allowance.reset` (`hal_sdk::allowance`).
+    fn allowance_call(
+        &mut self,
+        request: allowance::Request,
+        caller: &Caller,
+    ) -> Result<(), String> {
+        match request {
+            allowance::Request::Refresh { source } => {
+                if self.enabled && source.is_none_or(|s| s == SOURCE) {
+                    self.refresh_usage();
+                }
+                Ok(())
+            }
+            // An external offer: open Claude Code's own `/limit-reset`
+            // screen in a terminal, which asks the user before it spends a
+            // grant. Nothing is spent here and no attempt is tracked, so
+            // the attempt id and revision don't matter.
+            allowance::Request::Reset { source, offer, .. } => {
+                allowance_emit::authorize_reset(caller)?;
+                if source != SOURCE {
+                    return Err(format!("There's no allowance {source} here."));
+                }
+                if !self.enabled {
+                    return Err("Claude Code is off.".to_owned());
+                }
+                let offered = self.allowance.current(SOURCE).and_then(|s| s.resets.as_ref());
+                let offered = offered.and_then(|r| r.offers.iter().find(|o| o.id == offer));
+                if !offered.is_some_and(|o| o.kind == OfferKind::External && o.usable_now) {
+                    return Err("There's no such offer now.".to_owned());
+                }
+                let folder = host::kv_get("config-dir").unwrap_or_default();
+                let mut args = vec![LIMIT_RESET_TITLE.to_owned()];
+                args.extend(limit_reset_args(&folder, &host::home_dir()));
+                host::call_plugin("hal.terminal", "run", &args);
+                Ok(())
             }
         }
-        process::forget(USAGE_PROC);
     }
 
     fn render_usage(&self, highlighted: bool) -> El {
@@ -424,6 +657,41 @@ impl Claude {
     }
 }
 
+/// `/usr/bin/env` and its arguments to run `claude /limit-reset` in the
+/// config folder `chosen`, as `provider::claude_command` reads it: empty is
+/// the app's own environment, `~/.claude` the default folder, `~/` the
+/// home folder `home`.
+fn limit_reset_args(chosen: &str, home: &str) -> Vec<String> {
+    let mut args = vec!["/usr/bin/env".to_owned()];
+    let default = format!("{home}/.claude");
+    match chosen {
+        "" => {}
+        "~/.claude" => args.extend(["-u".to_owned(), "CLAUDE_CONFIG_DIR".to_owned()]),
+        dir if dir == default => {
+            args.extend(["-u".to_owned(), "CLAUDE_CONFIG_DIR".to_owned()]);
+        }
+        dir => {
+            let dir =
+                dir.strip_prefix("~/").map_or_else(|| dir.to_owned(), |r| format!("{home}/{r}"));
+            args.push(format!("CLAUDE_CONFIG_DIR={dir}"));
+        }
+    }
+    args.extend(["claude".to_owned(), "/limit-reset".to_owned()]);
+    args
+}
+
+/// When a window refills, as `/usage` wrote it or counted down from
+/// `get_usage`'s time.
+fn reset_label(bucket: &usage::Bucket) -> Option<String> {
+    bucket.reset.clone().or_else(|| {
+        let at = bucket.resets_at?;
+        Some(allowance::countdown(at, host::now()).map_or_else(
+            || "Window passed: refresh".to_owned(),
+            |left| format!("Resets in {left}"),
+        ))
+    })
+}
+
 fn usage_bucket(bucket: &usage::Bucket) -> El {
     let color = usage::level_color(bucket.remaining);
     let pct_color = if bucket.remaining < 0.25 { color } else { "text" };
@@ -439,7 +707,7 @@ fn usage_bucket(bucket: &usage::Bucket) -> El {
                 .gap(8.)
                 .child(text(bucket.label.clone()).text_xs().medium().text_color("text-muted"))
                 .child(div().flex_1())
-                .when_some(bucket.reset.clone(), |d, r| {
+                .when_some(reset_label(bucket), |d, r| {
                     d.child(text(r).text_xs().text_color("text-faint"))
                 })
                 .child(
@@ -484,11 +752,15 @@ impl Plugin for Claude {
             0,
         )]);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
-        self.stop_usage();
+        self.allowance = Emitter::load();
         self.init_provider();
         // What happened while no instance was running (a crash, a reload).
         for info in process::list() {
-            if info.id == USAGE_PROC {
+            // An earlier instance's usage check (`usage` before they were
+            // numbered): its answer is too late.
+            if info.id.starts_with("usage") {
+                process::kill(&info.id);
+                process::forget(&info.id);
                 continue;
             }
             if !self.sessions.contains_key(&info.id) {
@@ -502,6 +774,8 @@ impl Plugin for Claude {
                 emit(&info.id, &[Event::Exited { code: info.exit_code }]);
             }
         }
+        // The last reading (or a stub), so readers list it before it's read.
+        self.publish_allowance();
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -509,17 +783,23 @@ impl Plugin for Claude {
             "settings" => self.settings.render(highlighted_setting(view).as_deref(), self.enabled),
             USAGE_PANEL => {
                 let dir = prop(view, "config_dir").unwrap_or_default();
-                if self.usage_dir != dir {
+                let check = if self.usage_dir != dir {
                     self.usage_dir = dir;
                     self.usage_view = Some(view.id);
                     self.usage = None;
                     self.usage_error = None;
-                    self.fetch_usage();
+                    Some(true)
                 } else if self.usage_view != Some(view.id) {
                     self.usage_view = Some(view.id);
-                    if self.usage_stale() {
-                        self.fetch_usage();
+                    Some(false)
+                } else {
+                    None
+                };
+                if let Some(force) = check {
+                    if self.usage_check.is_none() {
+                        host::set_timer(0, USAGE_CHECK);
                     }
+                    self.usage_check = Some(force || self.usage_check == Some(true));
                 }
                 self.render_usage(highlighted_setting(view).as_deref() == Some("usage"))
             }
@@ -528,11 +808,21 @@ impl Plugin for Claude {
     }
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
-        if let UiEvent::Timer(token) = &event
-            && token.starts_with("provider-probe-")
-        {
-            self.finish_probe(token);
-            return;
+        if let UiEvent::Timer(token) = &event {
+            if token.starts_with("provider-probe-") {
+                return self.finish_probe(token);
+            }
+            if let Some(id) = token.strip_prefix(USAGE_TIMEOUT) {
+                return self.usage_timed_out(id);
+            }
+            if token == USAGE_CHECK {
+                match self.usage_check.take() {
+                    Some(true) => self.fetch_usage(),
+                    Some(false) if self.usage_stale() => self.fetch_usage(),
+                    _ => {}
+                }
+                return;
+            }
         }
         if let UiEvent::Action(action) = &event
             && let Some(value) = action.strip_prefix("claude-enabled:")
@@ -546,7 +836,7 @@ impl Plugin for Claude {
         if let UiEvent::Action(a) = event
             && a == "refresh-usage"
         {
-            self.fetch_usage();
+            self.refresh_usage();
         }
     }
 
@@ -558,8 +848,12 @@ impl Plugin for Claude {
             HostEvent::ProcessExited((id, code)) if id.starts_with("utility-") => {
                 hal_sdk::utility::exited(&id, code, utility_text);
             }
-            HostEvent::ProcessOutput((id, _)) if id == USAGE_PROC => self.usage_output(),
-            HostEvent::ProcessExited((id, code)) if id == USAGE_PROC => self.usage_exited(code),
+            HostEvent::ProcessOutput((id, _)) if id.starts_with(USAGE_PROC) => {
+                self.usage_output(&id);
+            }
+            HostEvent::ProcessExited((id, code)) if id.starts_with(USAGE_PROC) => {
+                self.usage_exited(&id, code);
+            }
             HostEvent::ProcessOutput((id, _)) if self.sessions.contains_key(&id) => self.read(&id),
             HostEvent::ProcessExited((id, code)) if self.sessions.contains_key(&id) => {
                 self.read(&id);
@@ -571,12 +865,11 @@ impl Plugin for Claude {
         }
     }
 
-    fn call(
-        &mut self,
-        method: &str,
-        args: Vec<String>,
-        _caller: &Caller,
-    ) -> Result<String, String> {
+    fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
+        if let Some(request) = allowance::Request::parse(method, &args) {
+            self.allowance_call(request?, caller)?;
+            return Ok(String::new());
+        }
         if method == hal_sdk::subagent::CANCEL {
             return Ok(String::new());
         }
@@ -610,7 +903,7 @@ impl Plugin for Claude {
             }
             request.spawn(
                 provider::claude_command(args.into_iter().map(str::to_owned).collect()),
-                &_caller.cwd,
+                &caller.cwd,
                 request.input,
             )?;
             return Ok(String::new());
@@ -658,6 +951,22 @@ mod tests {
             utility_text(r#"{"type":"result","is_error":true,"result":"Login failed"}"#),
             None
         );
+    }
+
+    #[test]
+    fn limit_reset_runs_in_the_chosen_config_folder() {
+        let args = |chosen: &str| limit_reset_args(chosen, "/Users/me").join(" ");
+        assert_eq!(args(""), "/usr/bin/env claude /limit-reset");
+        assert_eq!(args("~/.claude"), "/usr/bin/env -u CLAUDE_CONFIG_DIR claude /limit-reset");
+        assert_eq!(
+            args("/Users/me/.claude"),
+            "/usr/bin/env -u CLAUDE_CONFIG_DIR claude /limit-reset"
+        );
+        assert_eq!(
+            args("~/.claude work"),
+            "/usr/bin/env CLAUDE_CONFIG_DIR=/Users/me/.claude work claude /limit-reset"
+        );
+        assert_eq!(limit_reset_args("~/.claude work", "/Users/me").len(), 4, "one argument");
     }
 
     #[test]

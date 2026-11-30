@@ -18,7 +18,8 @@
 //!   Both are fire-and-forget: answer at once, do the work afterwards, and
 //!   publish what happened. Share one refresh in flight between callers and
 //!   drop results from older requests.
-//! - Bump [`Source::revision`] whenever what you publish changes.
+//! - Bump [`Source::revision`] whenever what a reset is confirmed against
+//!   changes: the account, the offers or the attempt.
 //!
 //! ```ignore
 //! fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
@@ -49,7 +50,9 @@
 //!
 //! An [`OfferKind::Spend`] offer spends a provider credit, which can't be
 //! undone; an [`OfferKind::Free`] one is a local action such as clearing a
-//! proxy's cooldown. The emitter owns each attempt:
+//! proxy's cooldown. An [`OfferKind::External`] one opens the provider's own
+//! screen, which confirms and spends: the emitter tracks no attempt for it.
+//! For the others the emitter owns each attempt:
 //! - Accept `allowance.reset` only from [`RESET_CALLER`], and call
 //!   `host::refuse_hal_input` too: it returns true (refused) while `hal`
 //!   drives the window or a plugin that isn't built in is asking.
@@ -79,6 +82,11 @@
 //! first, [`Bucket::window_passed`] says a reading is older than its reset,
 //! and [`countdown`], [`age`] and [`percent`] write times and shares the
 //! same way everywhere.
+//!
+//! [`emit`] has what every emitter does the same way: revisions, the
+//! cached reading, and the attempt ledger.
+
+pub mod emit;
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -119,8 +127,10 @@ pub struct Source {
     pub schema_version: u32,
     /// Your id for it, stable across restarts; also its key in [`CHANNEL`].
     pub id: String,
-    /// Bumped whenever what you publish for it changes. A reset confirmed
-    /// against an older revision is refused. Count up from 0 (don't use a
+    /// Bumped whenever what a reset is confirmed against changes: the
+    /// account, the offers or the attempt (not the windows' shares, which a
+    /// running session moves all the time). A reset confirmed against an
+    /// older revision is refused. Count up from 0 (don't use a
     /// time in milliseconds): JSON numbers stay exact only below 2^53.
     pub revision: u64,
     /// Whose allowance: `claude`, `codex`, `antigravity`, …
@@ -497,7 +507,9 @@ impl Resets {
     }
 
     /// The user may be offered `offer`: a new attempt may start
-    /// ([`Resets::can_start`]) and the offer is usable now.
+    /// ([`Resets::can_start`]) and the offer is usable now. An
+    /// [`OfferKind::External`] offer starts no attempt, but an open one on
+    /// the source still holds it back, as for the others.
     pub fn can_reset(&self, offer: &Offer) -> bool {
         self.can_start() && offer.usable_now
     }
@@ -599,6 +611,11 @@ pub enum OfferKind {
     /// A free local action, such as clearing a proxy's cooldown ("Clear
     /// cooldown").
     Free,
+    /// Opens the provider's own screen (Claude Code's `/limit-reset` in a
+    /// terminal), where the provider confirms and spends. No attempt is
+    /// tracked: [`Request::Reset`] only opens it. A reader that predates
+    /// this kind reads it as [`OfferKind::Spend`], the careful side.
+    External,
 }
 
 impl Persist for OfferKind {
@@ -607,13 +624,18 @@ impl Persist for OfferKind {
             match self {
                 OfferKind::Spend => "spend",
                 OfferKind::Free => "free",
+                OfferKind::External => "external",
             }
             .into(),
         )
     }
 
     fn from_json(value: &Value) -> Option<Self> {
-        Some(if value.as_str()? == "free" { OfferKind::Free } else { OfferKind::Spend })
+        Some(match value.as_str()? {
+            "free" => OfferKind::Free,
+            "external" => OfferKind::External,
+            _ => OfferKind::Spend,
+        })
     }
 }
 
@@ -1081,6 +1103,20 @@ mod tests {
         let source = with_resets(Value::String("v3".into()));
         assert_eq!(source.resets, None);
         assert_eq!(source.groups, codex().groups);
+    }
+
+    #[test]
+    fn offer_kinds_round_trip_and_external_reads_as_spend_when_older() {
+        for kind in [OfferKind::Spend, OfferKind::Free, OfferKind::External] {
+            assert_eq!(OfferKind::from_json(&kind.to_json()), Some(kind));
+        }
+        assert_eq!(OfferKind::External.to_json(), Value::String("external".into()));
+        let offer =
+            Offer { id: "limit-reset".into(), kind: OfferKind::External, ..Offer::default() };
+        assert_eq!(Offer::from_json(&offer.to_json()), Some(offer.clone()));
+        // A reader that predates it: anything but "free" was a spend.
+        let older = |v: &Value| if v.as_str() == Some("free") { "free" } else { "spend" };
+        assert_eq!(older(&offer.kind.to_json()), "spend");
     }
 
     #[test]

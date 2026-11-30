@@ -4,13 +4,18 @@
 //! The answer's `command.data` holds them; `reset_time` is UTC, and the
 //! epoch for a bucket that hasn't been used.
 
-use hal_sdk::json::Value;
+use hal_sdk::{
+    allowance::{self, Source, State},
+    json::Value,
+};
 
 use crate::acp::str_field;
 
 /// One limit of a group: what's left of it and when it fills up again.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bucket {
+    /// Antigravity's id for it (`gemini-5h`), when it gives one.
+    pub id: Option<String>,
     /// Its name as Antigravity gives it ("Weekly Limit Remaining").
     pub name: String,
     /// `weekly` or `5h`.
@@ -82,11 +87,63 @@ fn from_value(value: &Value) -> Option<Quota> {
 
 fn bucket(value: &Value) -> Option<Bucket> {
     Some(Bucket {
+        id: str_field(value, "id").filter(|id| !id.is_empty()),
         name: str_field(value, "name").unwrap_or_default(),
         window: str_field(value, "window").unwrap_or_default(),
         remaining: value.get("remaining_fraction")?.as_f64()?.clamp(0., 1.),
         reset: str_field(value, "reset_time").as_deref().and_then(parse_time).filter(|t| *t > 0),
     })
+}
+
+impl Quota {
+    /// This report, read at `fetched_at`, as an allowance source: `base`
+    /// (the one published before) with its groups replaced.
+    pub fn source(&self, mut base: Source, fetched_at: u64) -> Source {
+        base.fetched_at = Some(fetched_at);
+        base.state = State::Ok;
+        base.notes = (!self.about.is_empty()).then(|| self.about.clone()).into_iter().collect();
+        base.groups = self
+            .groups
+            .iter()
+            .map(|g| {
+                let group = slug(&g.name);
+                allowance::Group {
+                    buckets: g
+                        .buckets
+                        .iter()
+                        .map(|b| allowance::Bucket {
+                            id: b.id.clone().unwrap_or_else(|| format!("{group}.{}", b.window)),
+                            label: b.label(),
+                            window: (!b.window.is_empty()).then(|| b.window.clone()),
+                            window_secs: match b.window.as_str() {
+                                "weekly" => Some(7 * 86_400),
+                                "5h" => Some(5 * 3600),
+                                _ => None,
+                            },
+                            remaining: b.remaining,
+                            resets_at: b.reset,
+                            ..allowance::Bucket::default()
+                        })
+                        .collect(),
+                    id: group,
+                    label: g.name.clone(),
+                    subtitle: (!g.models.is_empty()).then(|| g.models.clone()),
+                    description: None,
+                }
+            })
+            .collect();
+        base
+    }
+}
+
+/// A stable id from a group's name: "Gemini Models" → `gemini-models`.
+fn slug(name: &str) -> String {
+    let words: Vec<String> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    words.join("-")
 }
 
 /// Why a check gave no report: the error in `agy`'s JSON, else the last line
@@ -219,5 +276,23 @@ mod tests {
             "Couldn't read the usage allowance: Not signed in"
         );
         assert!(failure("", Some(2)).contains("exited with 2"));
+    }
+
+    #[test]
+    fn a_report_becomes_an_allowance_source() {
+        let source =
+            parse(OUTPUT).unwrap().source(Source::new("antigravity", "antigravity", "direct"), 7);
+        assert_eq!((source.state.clone(), source.fetched_at), (State::Ok, Some(7)));
+        assert!(source.notes[0].starts_with("Within each group"));
+        assert_eq!(source.resets, None, "readings only");
+        let gemini = &source.groups[0];
+        assert_eq!((gemini.id.as_str(), gemini.label.as_str()), ("gemini-models", "Gemini Models"));
+        assert_eq!(gemini.subtitle.as_deref(), Some("Gemini 4 Neon, Gemini 3.8 Flash"));
+        let five = source.tightest().unwrap();
+        assert_eq!((five.id.as_str(), five.window.as_deref()), ("gemini-5h", Some("5h")));
+        assert_eq!(five.window_secs, Some(18_000));
+        assert_eq!(five.resets_at, parse_time("2026-11-26T03:55:29Z"));
+        assert_eq!(source.groups[1].id, "claude-and-gpt-models");
+        assert_eq!(source.groups[1].buckets[0].resets_at, None);
     }
 }

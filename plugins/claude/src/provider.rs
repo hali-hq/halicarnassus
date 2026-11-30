@@ -144,6 +144,7 @@ impl Claude {
             self.stop_usage();
         }
         self.publish();
+        self.publish_allowance();
         Ok(())
     }
 
@@ -151,6 +152,12 @@ impl Claude {
         for id in std::mem::take(&mut self.discovery.probes).into_keys() {
             process::kill(&id);
         }
+        // Another folder: another account, whose allowance isn't read yet.
+        self.stop_usage();
+        self.usage = None;
+        self.usage_error = None;
+        self.usage_account = Some(host::claude_config().current);
+        self.publish_allowance();
         self.discovery.catalog.clear();
         self.discovery.version = None;
         host::kv_set("models", None);
@@ -285,6 +292,7 @@ impl Claude {
                     if *code == Some(0) {
                         self.enabled = true;
                         host::kv_set("enabled", Some("on"));
+                        self.publish_allowance();
                     } else {
                         self.settings.claude_off_error =
                             Some("Install Claude Code and try again.".into());

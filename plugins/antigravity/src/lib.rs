@@ -46,6 +46,7 @@ use hal_sdk::{
         self, BlockKind, Command, CommandInfo, ContentBlock, Delta, Event, ProviderInfo, Request,
         StartRequest,
     },
+    allowance::{self, Source, emit::Emitter},
     import as hal_import,
     json::Value,
     process::{self, Lines, Output, Spawn},
@@ -53,6 +54,10 @@ use hal_sdk::{
 };
 
 const ID: &str = "hal.antigravity";
+/// The allowance source this plugin publishes (`hal_sdk::allowance`).
+const SOURCE: &str = "antigravity";
+/// Timer: Settings opened; read the allowance if it's old (outside `render`).
+const QUOTA_CHECK: &str = "quota-check";
 const NAME: &str = "Antigravity";
 const SESSIONS: &str = "sessions";
 /// Session storage key for cached import offers and in-flight load recovery.
@@ -579,6 +584,9 @@ struct Antigravity {
     quota_error: Option<String>,
     /// The Settings view that last triggered an automatic usage check.
     settings_view: Option<u64>,
+    /// The allowance published from `quota` (readings only: `agy` has no
+    /// reset credits).
+    allowance: Emitter,
     /// The user turned Antigravity on (in Settings).
     enabled: bool,
     status: Status,
@@ -1357,6 +1365,7 @@ impl Antigravity {
             self.quota = None;
             self.quota_error = None;
             self.report(Status::Off, Vec::new());
+            self.publish_allowance();
         }
         Ok(())
     }
@@ -1382,6 +1391,7 @@ impl Antigravity {
             if code == Some(0) {
                 self.enabled = true;
                 host::kv_set(ENABLED_KEY, Some("on"));
+                self.publish_allowance();
                 return self.look();
             }
             self.refused =
@@ -1491,6 +1501,7 @@ impl Antigravity {
                 let models = acp::models(result);
                 self.tier = acp::tier(result);
                 self.report(Status::Ready(models.len()), models);
+                self.publish_allowance();
                 let settings_open =
                     self.settings_view.is_some_and(|id| host::views().iter().any(|v| v.id == id));
                 if settings_open && self.quota_stale() {
@@ -1500,6 +1511,7 @@ impl Antigravity {
             (None, error) => {
                 let err_text = error.map(error_text);
                 self.needs_login = err_text.as_deref() == Some(LOG_IN);
+                self.publish_allowance();
                 let why = match err_text {
                     Some(e) if e == LOG_IN => e,
                     e => format!("{NAME} couldn't list its models: {}", e.unwrap_or_default()),
@@ -2074,6 +2086,14 @@ impl Antigravity {
         process::forget(QUOTA);
     }
 
+    /// Read the allowance again, unless a read is under way already: Settings,
+    /// the Usage pane and the phone share it.
+    fn refresh_quota(&mut self) {
+        if self.enabled && self.quota_proc.is_none() {
+            self.fetch_quota();
+        }
+    }
+
     /// Run `agy --output-format json -p /usage` to read each model group's
     /// remaining allowance.
     fn fetch_quota(&mut self) {
@@ -2082,12 +2102,51 @@ impl Antigravity {
         let start = Spawn::new(["/usr/bin/env", "agy", "--output-format", "json", "-p", "/usage"])
             .cwd("/tmp")
             .start(QUOTA);
-        if let Err(err) = start {
-            self.quota_error = Some(format!("Couldn't run Antigravity: {err}"));
-            return;
+        match start {
+            Ok(()) => {
+                process::close_stdin(QUOTA);
+                self.quota_proc = Some((Output::new(QUOTA), String::new()));
+            }
+            Err(err) => self.quota_error = Some(format!("Couldn't run Antigravity: {err}")),
         }
-        process::close_stdin(QUOTA);
-        self.quota_proc = Some((Output::new(QUOTA), String::new()));
+        self.publish_allowance();
+    }
+
+    /// The allowance as readers should see it now; `None` while Antigravity
+    /// is off.
+    fn allowance_source(&self) -> Option<Source> {
+        if !self.enabled {
+            return None;
+        }
+        let base = self
+            .allowance
+            .current(SOURCE)
+            .cloned()
+            .unwrap_or_else(|| Source::new(SOURCE, "antigravity", "direct"));
+        let mut source = match &self.quota {
+            Some((quota, at)) => quota.source(base, *at),
+            None => base,
+        };
+        if self.tier.is_some() {
+            source.plan = self.tier.clone();
+        }
+        if self.quota_proc.is_some() {
+            source.state = allowance::State::Refreshing;
+        } else if self.needs_login {
+            source.state = allowance::State::NeedsSetup("Log in to Antigravity".to_owned());
+        } else if let Some(err) = &self.quota_error {
+            source.state = allowance::State::Error(err.clone());
+        }
+        Some(source)
+    }
+
+    /// Publish the allowance (or withdraw it while Antigravity is off).
+    fn publish_allowance(&mut self) {
+        match self.allowance_source() {
+            // No resets: nothing for a reading to settle.
+            Some(source) => self.allowance.publish(source, None, None),
+            None => self.allowance.withdraw(SOURCE),
+        }
     }
 
     fn quota_output(&mut self) {
@@ -2107,6 +2166,7 @@ impl Antigravity {
                 }
                 None => self.quota_error = Some(quota::failure(&buf, code)),
             }
+            self.publish_allowance();
         }
         process::forget(QUOTA);
     }
@@ -2158,6 +2218,7 @@ impl Plugin for Antigravity {
             3,
         )]);
         self.stop_quota();
+        self.allowance = Emitter::load();
         self.stop_project_probes();
         self.auth_method = host::kv_get(AUTH_METHOD_KEY)
             .filter(|v| !v.is_empty())
@@ -2198,6 +2259,8 @@ impl Plugin for Antigravity {
                 emit(&info.id, &[Event::Exited { code: info.exit_code }]);
             }
         }
+        // The last reading (or a stub), so readers list it before it's read.
+        self.publish_allowance();
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -2211,7 +2274,8 @@ impl Plugin for Antigravity {
                         && matches!(self.status, Status::Ready(_))
                         && self.quota_stale()
                     {
-                        self.fetch_quota();
+                        // Not from here: `render` can't publish what it finds.
+                        host::set_timer(0, QUOTA_CHECK);
                     }
                 }
                 self.settings(highlighted_setting(view).as_deref())
@@ -2222,6 +2286,11 @@ impl Plugin for Antigravity {
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         match event {
+            UiEvent::Timer(token) if token == QUOTA_CHECK => {
+                if self.quota_stale() {
+                    self.refresh_quota();
+                }
+            }
             UiEvent::Timer(token) => {
                 if let Some(probe_id) = self
                     .project_probes
@@ -2243,7 +2312,7 @@ impl Plugin for Antigravity {
                 "enabled:off" => drop(self.set_enabled(false)),
                 "look-again" => self.look(),
                 "login" => self.open_terminal_login(),
-                "refresh-quota" if self.enabled => self.fetch_quota(),
+                "refresh-quota" => self.refresh_quota(),
                 _ if let Some(method) = a.strip_prefix("auth:") => self.set_auth_method(method),
                 _ => {}
             },
@@ -2296,6 +2365,19 @@ impl Plugin for Antigravity {
         args: Vec<String>,
         _caller: &Caller,
     ) -> Result<String, String> {
+        if let Some(request) = allowance::Request::parse(method, &args) {
+            return match request? {
+                allowance::Request::Refresh { source } => {
+                    if source.is_none_or(|s| s == SOURCE) {
+                        self.refresh_quota();
+                    }
+                    Ok(String::new())
+                }
+                allowance::Request::Reset { .. } => {
+                    Err("Antigravity has no reset credits.".to_owned())
+                }
+            };
+        }
         if method == hal_sdk::subagent::CANCEL {
             return Ok(String::new());
         }

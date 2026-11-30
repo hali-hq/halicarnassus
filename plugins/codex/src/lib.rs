@@ -42,6 +42,10 @@ use std::collections::BTreeMap;
 use hal_sdk::{
     PermissionMode,
     agent::{self, Command, Event, ProviderInfo, Request, StartRequest},
+    allowance::{
+        self, AttemptState, Source,
+        emit::{self as allowance_emit, Begun, Emitter, Record},
+    },
     json::Value,
     process::{self, Lines, Spawn},
     *,
@@ -58,6 +62,20 @@ const DETECT: &str = "detect";
 const QUOTA: &str = "quota";
 /// Re-check the usage allowance when Settings opens again after this many seconds.
 const QUOTA_STALE_SECS: u64 = 60;
+/// Timer: Settings opened; read the allowance if it's old (outside `render`).
+const QUOTA_CHECK: &str = "quota-check";
+/// The allowance source this plugin publishes (`hal_sdk::allowance`).
+const SOURCE: &str = "codex";
+/// The short-lived app-server that spends a reset credit: followed by the
+/// attempt's id, so a stopped one's output and exit can't pass for a later
+/// attempt's.
+const RESET: &str = "allowance-reset:";
+/// Gives up waiting for an attempt's answer (it's unknown then): followed
+/// by the attempt's id. Timers outlive the attempt (and a reload), so the
+/// id says which one it was for.
+const RESET_TIMEOUT: &str = "allowance-reset-timeout:";
+/// How long to wait for it, in milliseconds.
+const RESET_TIMEOUT_MS: u32 = 60_000;
 /// Our Settings section, a tab in Settings › Providers.
 const SETTINGS: &str = "settings";
 /// `host::kv_*`: `on` once the user turned Codex on. Unset: off.
@@ -323,6 +341,28 @@ fn interrupted() -> Event {
     })
 }
 
+/// A reset credit being spent: the attempt, and the app-server's output.
+struct ResetRun {
+    record: Record,
+    /// A new attempt, or "Check again": a refusal of a resend may follow a
+    /// first send that went through, so it stays unknown.
+    begun: Begun,
+    /// The app-server's process id.
+    process: String,
+    lines: Lines,
+    said: Vec<String>,
+}
+
+/// The timer that gives up on attempt `id`.
+fn reset_timeout(id: &str) -> String {
+    format!("{RESET_TIMEOUT}{id}")
+}
+
+/// Whether the timer `token` gives up on the attempt being sent now.
+fn times_out(token: &str, current: Option<&str>) -> bool {
+    token.strip_prefix(RESET_TIMEOUT).is_some_and(|id| current == Some(id))
+}
+
 #[derive(Default)]
 struct Codex {
     queries: Queries,
@@ -339,6 +379,15 @@ struct Codex {
     quota_error: Option<String>,
     /// The Settings view that last triggered an automatic usage check.
     settings_view: Option<u64>,
+    /// When the read under way began.
+    quota_started: u64,
+    /// When the last full read began: its reset credits are that recent.
+    /// A session's `account/rateLimits/updated` leaves them as they were.
+    credits_read_at: Option<u64>,
+    /// The allowance published from `quota`, and the reset attempts.
+    allowance: Emitter,
+    /// The reset being sent now.
+    reset: Option<ResetRun>,
     /// The user turned Codex on (in Settings).
     enabled: bool,
     status: Status,
@@ -1068,6 +1117,13 @@ impl Codex {
     }
 
     fn notification(&mut self, id: &str, method: &str, params: &Value) -> Vec<Event> {
+        // Any session's: they share the account.
+        if method == "account/rateLimits/updated" {
+            if let Some(snapshot) = params.get("rateLimits") {
+                self.rate_limits_updated(snapshot);
+            }
+            return Vec::new();
+        }
         let Some(sess) = self.sessions.get_mut(id) else { return Vec::new() };
         if method == "serverRequest/resolved" {
             let key = params.get("requestId").map(|r| format!("a{}", rpc::id_key(r)));
@@ -1199,7 +1255,9 @@ impl Codex {
             self.stop_quota();
             self.quota = None;
             self.quota_error = None;
+            self.credits_read_at = None;
             self.report(Status::Off, Vec::new());
+            self.publish_allowance();
         }
         Ok(())
     }
@@ -1228,6 +1286,7 @@ impl Codex {
                     host::log(&err);
                 }
                 host::kv_set(ENABLED_KEY, Some("on"));
+                self.publish_allowance();
                 return self.look();
             }
             self.refused =
@@ -1346,13 +1405,23 @@ impl Codex {
         process::forget(QUOTA);
     }
 
+    /// Read the allowance again, unless a read is under way already: Settings,
+    /// the Usage pane and the phone share it.
+    fn refresh_quota(&mut self) {
+        if self.enabled && self.quota_proc.is_none() {
+            self.fetch_quota();
+        }
+    }
+
     /// Ask a short-lived `codex app-server` for `account/rateLimits/read`.
     fn fetch_quota(&mut self) {
         self.stop_quota();
         self.quota_error = None;
+        self.quota_started = host::now();
         let start = Spawn::new(["/usr/bin/env", "codex", "app-server"]).start(QUOTA);
         if let Err(err) = start {
             self.quota_error = Some(format!("Couldn't run Codex: {err}"));
+            self.publish_allowance();
             return;
         }
         self.quota_proc = Some((Lines::from_offset(QUOTA, 0), Vec::new()));
@@ -1372,6 +1441,7 @@ impl Codex {
                 host::log(&format!("[codex] quota: {err}"));
             }
         }
+        self.publish_allowance();
     }
 
     fn quota_output(&mut self) {
@@ -1390,6 +1460,7 @@ impl Codex {
                 Some(result) => match quota::parse(result) {
                     Some(report) => {
                         self.quota = Some((report, host::now()));
+                        self.credits_read_at = Some(self.quota_started);
                         self.quota_error = None;
                     }
                     None => {
@@ -1411,6 +1482,7 @@ impl Codex {
             }
             self.quota_proc = None;
             process::kill(QUOTA);
+            self.publish_allowance();
             return;
         }
     }
@@ -1423,8 +1495,222 @@ impl Codex {
             } else {
                 format!("Couldn't read the usage allowance: {said}")
             });
+            self.publish_allowance();
         }
         process::forget(QUOTA);
+    }
+
+    /// A running session's `account/rateLimits/updated`: merge it into the
+    /// last reading, for free.
+    fn rate_limits_updated(&mut self, snapshot: &Value) {
+        let now = host::now();
+        match &mut self.quota {
+            Some((quota, at)) => {
+                quota.merge(snapshot);
+                *at = now;
+            }
+            None => {
+                let mut map = BTreeMap::new();
+                map.insert("rateLimits".to_owned(), snapshot.clone());
+                match quota::parse(&Value::Object(map)) {
+                    Some(quota) => self.quota = Some((quota, now)),
+                    None => return,
+                }
+            }
+        }
+        self.publish_allowance();
+    }
+
+    // ---- The published allowance ----------------------------------------------------
+
+    /// Who the allowance is for, to tell accounts apart: the backend's
+    /// account id, else the signed-in email.
+    fn allowance_account(&self) -> Option<String> {
+        self.quota
+            .as_ref()
+            .and_then(|(q, _)| q.account_id.clone())
+            .or_else(|| self.queries.account.clone())
+    }
+
+    /// The allowance as readers should see it now; `None` while Codex is off.
+    fn allowance_source(&self) -> Option<Source> {
+        if !self.enabled {
+            return None;
+        }
+        let base = self
+            .allowance
+            .current(SOURCE)
+            .cloned()
+            .unwrap_or_else(|| Source::new(SOURCE, "codex", "direct"));
+        let mut source = match &self.quota {
+            Some((quota, at)) => quota.source(base, *at),
+            None => base,
+        };
+        if let Some(account) = &self.queries.account {
+            source.account = Some(account.clone());
+        }
+        if self.quota_proc.is_some() {
+            source.state = allowance::State::Refreshing;
+        } else if self.queries.login {
+            source.state = allowance::State::NeedsSetup("Log in to Codex".to_owned());
+        } else if let Some(err) = &self.quota_error {
+            source.state = allowance::State::Error(err.clone());
+        }
+        Some(source)
+    }
+
+    /// Publish the allowance (or withdraw it while Codex is off).
+    fn publish_allowance(&mut self) {
+        let account = self.allowance_account();
+        match self.allowance_source() {
+            Some(source) => {
+                self.allowance.publish(source, account.as_deref(), self.credits_read_at)
+            }
+            None => self.allowance.withdraw(SOURCE),
+        }
+    }
+
+    /// `allowance.refresh` and `allowance.reset` (`hal_sdk::allowance`).
+    fn allowance_call(
+        &mut self,
+        request: allowance::Request,
+        caller: &Caller,
+    ) -> Result<(), String> {
+        match request {
+            allowance::Request::Refresh { source } => {
+                if source.is_none_or(|s| s == SOURCE) {
+                    self.refresh_quota();
+                }
+                Ok(())
+            }
+            allowance::Request::Reset { source, offer, attempt, revision } => {
+                allowance_emit::authorize_reset(caller)?;
+                if source != SOURCE {
+                    return Err(format!("There's no allowance {source} here."));
+                }
+                if !self.enabled {
+                    return Err("Codex is off.".to_owned());
+                }
+                if self.reset.is_some() {
+                    return Err("A reset is already under way.".to_owned());
+                }
+                let account = self.allowance_account();
+                self.allowance.begin(
+                    &source,
+                    &offer,
+                    &attempt,
+                    revision,
+                    account.as_deref(),
+                    |o| quota::consume_params(&o.id, &attempt).to_string(),
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// The attempt is on disk: spend the credit, with a short-lived
+    /// app-server, exactly as the saved request says.
+    fn send_reset(&mut self, record: Record, begun: Begun) {
+        let account = self.allowance_account();
+        let not_sent = |this: &mut Self, why: String| {
+            this.allowance.settle(
+                &record.source,
+                &record.id,
+                begun.failed(),
+                Some(why),
+                account.as_deref(),
+            );
+        };
+        if account != record.account {
+            return not_sent(self, "This is another account now.".to_owned());
+        }
+        let Some(params) = Value::parse(&record.request) else {
+            return not_sent(self, "The saved request isn't readable.".to_owned());
+        };
+        let process = format!("{RESET}{}", record.id);
+        process::kill(&process);
+        process::forget(&process);
+        if let Err(err) = Spawn::new(["/usr/bin/env", "codex", "app-server"]).start(&process) {
+            return not_sent(self, format!("Couldn't run Codex: {err}"));
+        }
+        let client = object([
+            ("name", string("halicarnassus")),
+            ("title", Value::Null),
+            ("version", string("0")),
+        ]);
+        let init = rpc::request(
+            1,
+            "initialize",
+            object([("clientInfo", client), ("capabilities", Value::Null)]),
+        );
+        for message in [init, rpc::notification("initialized")] {
+            if let Err(err) = Self::write(&process, &message) {
+                process::kill(&process);
+                return not_sent(self, format!("Couldn't talk to Codex: {err}"));
+            }
+        }
+        let timeout = reset_timeout(&record.id);
+        self.reset = Some(ResetRun {
+            record,
+            begun,
+            lines: Lines::from_offset(&process, 0),
+            process: process.clone(),
+            said: Vec::new(),
+        });
+        // From here on it may have been sent: whatever goes wrong is unknown.
+        let consume = rpc::request(2, "account/rateLimitResetCredit/consume", params);
+        if let Err(err) = Self::write(&process, &consume) {
+            return self
+                .reset_done(AttemptState::Unknown, Some(format!("Couldn't send it: {err}")));
+        }
+        host::set_timer(RESET_TIMEOUT_MS, &timeout);
+    }
+
+    /// The reset app-server `process` wrote something.
+    fn reset_output(&mut self, process: &str) {
+        let Some(run) = self.reset.as_mut().filter(|r| r.process == process) else { return };
+        for line in run.lines.read() {
+            let Some(message) = Value::parse(&line) else {
+                run.said.push(line);
+                continue;
+            };
+            if message.get("id").and_then(Value::as_f64) == Some(2.) {
+                let (state, why) = quota::outcome(&message);
+                return self.reset_done(state, why);
+            }
+        }
+    }
+
+    fn reset_exited(&mut self, process: &str) {
+        self.reset_output(process);
+        if let Some(run) = self.reset.as_ref().filter(|r| r.process == process) {
+            let said = run.said.last().cloned().unwrap_or_default();
+            self.reset_done(
+                AttemptState::Unknown,
+                Some(format!("Codex stopped before answering. {said}").trim_end().to_owned()),
+            );
+        }
+        process::forget(process);
+    }
+
+    /// The reset came to `state`: publish it, then read the allowance again.
+    /// A resend the provider refused unread stays unknown ([`Begun::outcome`]).
+    fn reset_done(&mut self, state: AttemptState, message: Option<String>) {
+        let Some(run) = self.reset.take() else { return };
+        process::kill(&run.process);
+        let account = self.allowance_account();
+        self.allowance.settle(
+            &run.record.source,
+            &run.record.id,
+            run.begun.outcome(state),
+            message,
+            account.as_deref(),
+        );
+        // A fresh read, even if one is under way: one that started before
+        // the attempt can't settle it.
+        if self.enabled {
+            self.fetch_quota();
+        }
     }
 }
 
@@ -1468,6 +1754,7 @@ impl Plugin for Codex {
             1,
         )]);
         self.stop_quota();
+        self.allowance = Emitter::load();
         self.enabled = host::kv_get(ENABLED_KEY).is_some_and(|v| v == "on");
         if self.enabled {
             self.look();
@@ -1478,6 +1765,13 @@ impl Plugin for Codex {
         // What happened while no instance was running (a crash, a reload).
         for info in process::list() {
             if drawer::owns(&info.id) || Queries::owns(&info.id) {
+                process::kill(&info.id);
+                process::forget(&info.id);
+                continue;
+            }
+            // An answer to a reset an earlier instance sent is too late: the
+            // attempt is unknown now (`Emitter::load`).
+            if info.id.starts_with("allowance-reset") {
                 process::kill(&info.id);
                 process::forget(&info.id);
                 continue;
@@ -1524,6 +1818,8 @@ impl Plugin for Codex {
                 emit(&info.id, &[Event::Exited { code: info.exit_code }]);
             }
         }
+        // The last reading (or a stub), so readers list it before it's read.
+        self.publish_allowance();
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -1539,7 +1835,8 @@ impl Plugin for Codex {
                     }
                     if self.enabled && matches!(self.status, Status::Ready(_)) && self.quota_stale()
                     {
-                        self.fetch_quota();
+                        // Not from here: `render` can't publish what it finds.
+                        host::set_timer(0, QUOTA_CHECK);
                     }
                 }
                 self.settings(highlighted_setting(view).as_deref())
@@ -1549,7 +1846,23 @@ impl Plugin for Codex {
     }
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
+        if let Some((record, begun)) = self.allowance.saved(&event) {
+            return self.send_reset(record, begun);
+        }
         match event {
+            UiEvent::Timer(id) if id == QUOTA_CHECK => {
+                if self.quota_stale() {
+                    self.refresh_quota();
+                }
+            }
+            UiEvent::Timer(token)
+                if times_out(&token, self.reset.as_ref().map(|r| r.record.id.as_str())) =>
+            {
+                self.reset_done(
+                    AttemptState::Unknown,
+                    Some("Codex didn't answer in time.".to_owned()),
+                );
+            }
             UiEvent::Timer(id) if Queries::owns(&id) => {
                 self.queries.finish(&id, Err("The Codex query timed out.".into()))
             }
@@ -1586,7 +1899,7 @@ impl Plugin for Codex {
                     if let Err(err) = self.queries.start(Query::Account) {
                         host::log(&err);
                     }
-                    self.fetch_quota();
+                    self.refresh_quota();
                 }
                 _ => {}
             },
@@ -1599,12 +1912,21 @@ impl Plugin for Codex {
             HostEvent::WorkerMessage((name, msg)) if name == "recorded-usage" => {
                 self.drawer.recorded(&msg)
             }
-            HostEvent::ProcessOutput((id, _)) if Queries::owns(&id) => self.queries.output(&id),
+            HostEvent::ProcessOutput((id, _)) if Queries::owns(&id) => {
+                let signed_in = (self.queries.account.clone(), self.queries.login);
+                self.queries.output(&id);
+                // The account it read (or that it needs a login) shows there.
+                if signed_in != (self.queries.account.clone(), self.queries.login) {
+                    self.publish_allowance();
+                }
+            }
             HostEvent::ProcessExited((id, _)) if Queries::owns(&id) => {
                 self.queries.output(&id);
                 self.queries.finish(&id, Err("Codex exited before answering.".into()));
                 process::forget(&id);
             }
+            HostEvent::ProcessOutput((id, _)) if id.starts_with(RESET) => self.reset_output(&id),
+            HostEvent::ProcessExited((id, _)) if id.starts_with(RESET) => self.reset_exited(&id),
             HostEvent::ViewsChanged => self.drawer.forget_closed(),
             HostEvent::ProcessOutput((id, _)) if drawer::owns(&id) => self.drawer.output(&id),
             HostEvent::ProcessExited((id, _)) if drawer::owns(&id) => self.drawer.exited(&id),
@@ -1624,12 +1946,11 @@ impl Plugin for Codex {
         }
     }
 
-    fn call(
-        &mut self,
-        method: &str,
-        args: Vec<String>,
-        _caller: &Caller,
-    ) -> Result<String, String> {
+    fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
+        if let Some(request) = allowance::Request::parse(method, &args) {
+            self.allowance_call(request?, caller)?;
+            return Ok(String::new());
+        }
         if let Some(request) = hal_sdk::import::Request::parse(method, &args) {
             match request? {
                 hal_sdk::import::Request::List if !self.enabled => {
@@ -1840,13 +2161,12 @@ impl Codex {
         if let Some((report, _)) = &self.quota {
             let show_header = report.groups.len() > 1;
             col = col.children(report.groups.iter().map(|g| quota_group(g, show_header, now)));
-            if report.reset_credits > 0 {
-                let label = if report.reset_credits == 1 {
-                    "1 free rate-limit reset credit available.".to_owned()
-                } else {
-                    format!("{} free rate-limit reset credits available.", report.reset_credits)
-                };
-                col = col.child(note(&label));
+            match report.reset_credits.as_ref().map(|c| c.available) {
+                Some(0) | None => {}
+                Some(1) => col = col.child(note("1 free rate-limit reset credit available.")),
+                Some(n) => {
+                    col = col.child(note(&format!("{n} free rate-limit reset credits available.")))
+                }
             }
         } else if !checking && self.quota_error.is_none() {
             col = col.child(note("Click Refresh to check your remaining allowance."));
@@ -1931,6 +2251,16 @@ export_plugin!(Codex, worker: recorded::Recorded);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reset_timeout_gives_up_only_on_its_own_attempt() {
+        let token = reset_timeout("a1");
+        assert!(times_out(&token, Some("a1")));
+        // Attempt a1's timer firing while a2 is being sent.
+        assert!(!times_out(&token, Some("a2")));
+        assert!(!times_out(&token, None));
+        assert!(!times_out("quota-check", Some("a1")));
+    }
 
     #[test]
     fn plan_uses_resolved_model_and_native_mode_instructions() {
