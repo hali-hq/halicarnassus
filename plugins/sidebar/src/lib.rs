@@ -142,8 +142,12 @@ impl Plugin for Sidebar {
             .command("new-thread", "New thread", None)
             .command("open-folder", "Open folder…", Some("cmd-o"))
             .command("archived", "Archived threads", None)
-            .command("thread-up", "Thread: Move up in the list", Some("ctrl-alt-up"))
-            .command("thread-down", "Thread: Move down in the list", Some("ctrl-alt-down"))
+            .command("thread-up", "Thread: Pin, or move up among the pinned", Some("ctrl-alt-up"))
+            .command(
+                "thread-down",
+                "Thread: Move down among the pinned, or unpin",
+                Some("ctrl-alt-down"),
+            )
             .command("project-up", "Project: Move up in the list", Some("ctrl-alt-shift-up"))
             .command("project-down", "Project: Move down in the list", Some("ctrl-alt-shift-down"))
             .command("show-more", "Project: Show all its threads, or fewer again", None)
@@ -292,7 +296,7 @@ impl Plugin for Sidebar {
         // The list's child each project's group is (sections come first).
         let mut group_ix = sections.len();
         for project in &projects {
-            // In the user's order (drag them, or ⌃⌥↑/↓).
+            // Pinned ones first (drag them, or ⌃⌥↑/↓), then by activity.
             let mut rows = project_rows(project, &threads);
             if searching {
                 let name = project.name.to_lowercase();
@@ -333,7 +337,7 @@ impl Plugin for Sidebar {
                         .on_right_click(action("project-menu", &project.path))
                         .tooltip(project.path.clone())
                         // Drag onto another project to reorder; a thread dropped
-                        // here goes to the top of its project.
+                        // here is pinned first in its project.
                         .draggable(action("project", &project.path))
                         .reference_drop_target(action("thread-to-top", &project.path))
                         .child({
@@ -367,25 +371,33 @@ impl Plugin for Sidebar {
                         || t.status == ThreadStatus::Running
                 };
                 let limit = if expanded || searching { None } else { self.limit };
-                let (shown, hidden) = limit_rows(nest(&rows), limit, keep);
-                for (thread, depth) in shown {
+                let (nested, pinned) = nest(&rows, &project.pinned);
+                let (shown, hidden) = limit_rows(nested.clone(), pinned, limit, keep);
+                if pinned > 0 {
+                    group = group.child(pinned_header(&project.path));
+                }
+                for (ix, Row { thread, depth, latest }) in shown.into_iter().enumerate() {
                     let active = active.as_deref() == Some(&thread.id);
                     let location = host::thread_location(&thread.id);
                     let entry = Entry::Thread(thread.id.clone());
                     let shown = Shown::of(&thread.id, &open, &elsewhere);
-                    group = group.child(self.thread_row(
-                        thread,
-                        depth,
-                        location.as_ref(),
-                        active,
-                        shown,
-                        on(&entry),
-                        now,
-                    ));
+                    group = group.child(
+                        self.thread_row(
+                            thread,
+                            Place { depth, pinned: project.pinned.contains(&thread.id), latest },
+                            location.as_ref(),
+                            active,
+                            shown,
+                            on(&entry),
+                            now,
+                        )
+                        // A gap between the pinned threads and the rest.
+                        .when(ix == pinned && pinned > 0, |d| d.mt(6.)),
+                    );
                     entries.push((entry, group_ix));
                 }
                 // "Show fewer" only where the limit would hide some.
-                let fewer = expanded && limit_rows(nest(&rows), self.limit, keep).1 > 0;
+                let fewer = expanded && limit_rows(nested, pinned, self.limit, keep).1 > 0;
                 if hidden > 0 || fewer {
                     let entry = Entry::More(project.path.clone());
                     group = group.child(more_row(&project.path, hidden, on(&entry)));
@@ -471,13 +483,15 @@ impl Plugin for Sidebar {
                 {
                     if let Some(target) = drop.action.strip_prefix("drop-on-thread:") {
                         drop_thread(dragged, target, drop.edge);
+                    } else if let Some(project) = drop.action.strip_prefix("pin-last:") {
+                        if in_project(project, dragged) {
+                            host::pin_thread(dragged, None);
+                        }
                     } else if let Some(project) = drop.action.strip_prefix("thread-to-top:") {
                         // From another project: it moves to this one's folder.
-                        if host::projects()
-                            .iter()
-                            .any(|p| p.path == project && p.threads.iter().any(|t| t == dragged))
-                        {
-                            host::move_thread(dragged, 0);
+                        // From this one: pinned, first.
+                        if in_project(project, dragged) {
+                            host::pin_thread(dragged, Some(0));
                         } else {
                             move_thread(dragged, project);
                         }
@@ -765,6 +779,14 @@ impl Plugin for Sidebar {
             "fork" => {
                 self.menu = None;
                 host::fork_thread(arg);
+            }
+            "pin" => {
+                self.menu = None;
+                host::pin_thread(arg, None);
+            }
+            "unpin" => {
+                self.menu = None;
+                host::unpin_thread(arg);
             }
             "rename-done" => {
                 if let Some(rename) = self.renaming.take_if(|r| r.thread == arg) {
@@ -1117,8 +1139,8 @@ impl Sidebar {
     }
 
     /// `active`: the thread you're in; `shown`: whether a pane shows it.
-    /// `depth`: how many parents up (nested rows indent). `worktree`: its
-    /// folder, when that isn't the project's (a git worktree of it).
+    /// `place`: where it sits in the list. `location`: where it works (its
+    /// branch shows when that's a git worktree).
     /// `cursor`: the keyboard is on it.
     #[expect(
         clippy::too_many_arguments,
@@ -1127,7 +1149,7 @@ impl Sidebar {
     fn thread_row(
         &self,
         thread: &ThreadSummary,
-        depth: usize,
+        place: Place,
         location: Option<&WorkLocation>,
         active: bool,
         shown: Shown,
@@ -1136,7 +1158,7 @@ impl Sidebar {
     ) -> El {
         let open = shown == Shown::Here;
         let hovered = self.hovered.as_deref() == Some(&thread.id);
-        let indent = INDENT * depth.min(MAX_DEPTH) as f32;
+        let indent = INDENT * place.depth.min(MAX_DEPTH) as f32;
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
         let running = thread.status == ThreadStatus::Running;
         // Idle, but with work still going in the background (commands,
@@ -1304,11 +1326,14 @@ impl Sidebar {
                             .on_click(action("archive", &thread.id)),
                     )
             } else {
-                text(util::short_age(now.saturating_sub(thread.updated_at)))
+                // Its subthreads' activity counts, as for its place.
+                text(util::short_age(now.saturating_sub(place.latest)))
                     .text_xs()
                     .text_color("text-faint")
             })
-            .when(self.menu.as_deref() == Some(thread.id.as_str()), |d| d.child(row_menu(thread)))
+            .when(self.menu.as_deref() == Some(thread.id.as_str()), |d| {
+                d.child(row_menu(thread, place.pinned))
+            })
             .when_some(self.moving.as_ref().filter(|m| m.thread == thread.id), |d, m| {
                 d.child(move_menu(m))
             })
@@ -1333,28 +1358,33 @@ fn parse_limit(saved: Option<&str>) -> Option<usize> {
     }
 }
 
-/// The rows of a project to show: the first `limit` top-level threads, each
-/// with its subthreads, and any later family with a thread to `keep` in
-/// sight. Also how many rows are left out.
-fn limit_rows(
-    rows: Vec<(&ThreadSummary, usize)>,
+/// The rows of a project to show: the `pinned` first ones (see [`nest`]),
+/// then the first `limit` top-level threads, each with its subthreads, and
+/// any later family with a thread to `keep` in sight. Also how many rows
+/// are left out.
+fn limit_rows<'a>(
+    rows: Vec<Row<'a>>,
+    pinned: usize,
     limit: Option<usize>,
     keep: impl Fn(&ThreadSummary) -> bool,
-) -> (Vec<(&ThreadSummary, usize)>, usize) {
+) -> (Vec<Row<'a>>, usize) {
     let Some(limit) = limit else {
         return (rows, 0);
     };
+    let mut rows = rows.into_iter();
+    // Pinned threads always show, and don't count.
+    let mut shown: Vec<Row<'a>> = rows.by_ref().take(pinned).collect();
     // Families: a top-level row and the nested rows after it.
-    let mut families: Vec<Vec<(&ThreadSummary, usize)>> = Vec::new();
+    let mut families: Vec<Vec<Row<'a>>> = Vec::new();
     for row in rows {
         match families.last_mut() {
-            Some(family) if row.1 > 0 => family.push(row),
+            Some(family) if row.depth > 0 => family.push(row),
             _ => families.push(vec![row]),
         }
     }
-    let (mut shown, mut hidden) = (Vec::new(), 0);
+    let mut hidden = 0;
     for (ix, family) in families.into_iter().enumerate() {
-        if ix < limit || family.iter().any(|(t, _)| keep(t)) {
+        if ix < limit || family.iter().any(|r| keep(r.thread)) {
             shown.extend(family);
         } else {
             hidden += family.len();
@@ -1400,27 +1430,82 @@ fn project_shown(project: &Project, threads: &[ThreadSummary], sections: &[Exten
             .any(|id| threads.iter().any(|t| &t.id == id && !owned_by_section(t, sections)))
 }
 
-/// A project's threads, in its order.
+/// A project's threads.
 fn project_rows<'a>(project: &Project, threads: &'a [ThreadSummary]) -> Vec<&'a ThreadSummary> {
     project.threads.iter().filter_map(|id| threads.iter().find(|t| &t.id == id)).collect()
 }
 
-/// The project holding thread `id`, and that project's threads in order.
-fn rows_around(id: &str, threads: &[ThreadSummary]) -> Option<Vec<ThreadSummary>> {
-    let project = host::projects().into_iter().find(|p| p.threads.iter().any(|t| t == id))?;
-    Some(project_rows(&project, threads).into_iter().cloned().collect())
+/// Whether thread `id` is in the project at `path`.
+fn in_project(path: &str, id: &str) -> bool {
+    host::projects().iter().any(|p| p.path == path && p.threads.iter().any(|t| t == id))
 }
 
-/// Thread `dragged` was dropped on `target`'s row.
+/// Thread `dragged` was dropped on `target`'s row. On a pinned thread (or
+/// one under it) in its own project, `dragged` is pinned beside it; on one
+/// that isn't, `dragged` is unpinned, and goes back to its place by activity.
 fn drop_thread(dragged: &str, target: &str, edge: DropEdge) {
-    let threads = host::threads();
-    let Some(rows) = rows_around(dragged, &threads) else {
+    let projects = host::projects();
+    let Some(project) = projects.iter().find(|p| p.threads.iter().any(|t| t == dragged)) else {
         return;
     };
-    let rows: Vec<&ThreadSummary> = rows.iter().collect();
-    if let Some(to) = thread_landing(&rows, dragged, target, edge) {
-        host::move_thread(dragged, position(to));
+    if dragged == target || !project.threads.iter().any(|t| t == target) {
+        return;
     }
+    let threads = host::threads();
+    let rows = project_rows(project, &threads);
+    match pin_landing(&rows, &project.pinned, dragged, target, edge) {
+        Some(to) => host::pin_thread(dragged, Some(position(to))),
+        None if project.pinned.iter().any(|p| p == dragged)
+            && pinned_root(&rows, &project.pinned, target).is_none() =>
+        {
+            host::unpin_thread(dragged)
+        }
+        None => {}
+    }
+}
+
+/// The pinned thread `id` is, or is nested under, among `rows` (a
+/// project's threads), as [`nest`] shows them.
+fn pinned_root<'a>(rows: &[&'a ThreadSummary], pinned: &[String], id: &str) -> Option<&'a str> {
+    let mut at: &'a ThreadSummary = rows.iter().find(|t| t.id == id)?;
+    // A cycle can't come from the host, but don't loop on one.
+    for _ in 0..=rows.len() {
+        if pinned.contains(&at.id) {
+            return Some(at.id.as_str());
+        }
+        let Some(ThreadParent::Thread(parent)) = &at.parent else {
+            return None;
+        };
+        at = rows.iter().find(|t| &t.id == parent)?;
+    }
+    None
+}
+
+/// Where among the `pinned` threads `dragged` goes when dropped on
+/// `target`'s row: beside the pinned thread `target` is or is under. `None`
+/// when `target` isn't in the pinned ones, or is `dragged` or under it.
+fn pin_landing(
+    rows: &[&ThreadSummary],
+    pinned: &[String],
+    dragged: &str,
+    target: &str,
+    edge: DropEdge,
+) -> Option<usize> {
+    let anchor = pinned_root(rows, pinned, target)?;
+    // Onto its own subthreads: nowhere.
+    if anchor == dragged {
+        return None;
+    }
+    // Only the pinned threads `host::threads` still lists.
+    let order: Vec<&str> =
+        pinned.iter().map(String::as_str).filter(|p| rows.iter().any(|t| t.id == *p)).collect();
+    let at = order.iter().position(|p| *p == anchor)?;
+    let edge = if anchor == target { edge } else { DropEdge::Bottom };
+    Some(match order.iter().position(|p| *p == dragged) {
+        Some(from) => landing(from, at, edge),
+        // From the unpinned ones: as if it came from below.
+        None => landing(order.len(), at, edge),
+    })
 }
 
 /// Project `dragged` was dropped on `target`'s header.
@@ -1453,29 +1538,25 @@ fn step_project(thread: &str, down: bool) {
     }
 }
 
-/// Thread `id`, one place up or down among the threads shown at its level
-/// (its project's top-level threads, or its parent's children).
+/// Thread `id` one place up or down among its project's pinned threads.
+/// Up from the unpinned ones pins it last; down from the last pinned one
+/// unpins it.
 fn step_thread(id: &str, down: bool) {
-    let threads = host::threads();
-    let Some(rows) = rows_around(id, &threads) else {
+    let projects = host::projects();
+    let Some(project) = projects.iter().find(|p| p.threads.iter().any(|t| t == id)) else {
         return;
     };
-    let rows: Vec<&ThreadSummary> = rows.iter().collect();
-    let parent = parent_in(&rows, id);
-    let siblings: Vec<&str> =
-        rows.iter().map(|t| t.id.as_str()).filter(|t| parent_in(&rows, t) == parent).collect();
-    let Some(at) = siblings.iter().position(|t| *t == id) else {
-        return;
-    };
-    let neighbour =
-        if down { siblings.get(at + 1) } else { at.checked_sub(1).and_then(|i| siblings.get(i)) };
-    let edge = if down { DropEdge::Bottom } else { DropEdge::Top };
-    if let Some(to) = neighbour.and_then(|n| thread_landing(&rows, id, n, edge)) {
-        host::move_thread(id, position(to));
+    let pinned = &project.pinned;
+    match (pinned.iter().position(|p| p == id), down) {
+        (None, false) => host::pin_thread(id, None),
+        (Some(at), false) if at > 0 => host::pin_thread(id, Some(position(at - 1))),
+        (Some(at), true) if at + 1 < pinned.len() => host::pin_thread(id, Some(position(at + 1))),
+        (Some(_), true) => host::unpin_thread(id),
+        (None, true) | (Some(_), false) => {}
     }
 }
 
-/// A list index for `move-project`/`move-thread`. One past `u32` is past
+/// A list index for `move-project`/`pin-thread`. One past `u32` is past
 /// the end anyway, which they take as last.
 fn position(ix: usize) -> u32 {
     u32::try_from(ix).unwrap_or(u32::MAX)
@@ -1498,96 +1579,136 @@ fn landing(from: usize, at: usize, edge: DropEdge) -> usize {
     }
 }
 
-/// The parent `id` is nested under in `rows`, if it's one of them.
-fn parent_in<'a>(rows: &[&'a ThreadSummary], id: &str) -> Option<&'a str> {
-    let thread: &'a ThreadSummary = rows.iter().find(|t| t.id == id)?;
-    match &thread.parent {
-        Some(ThreadParent::Thread(p)) if p != id && rows.iter().any(|t| &t.id == p) => {
-            Some(p.as_str())
-        }
-        _ => None,
-    }
-}
-
-/// Where thread `dragged` goes in `rows` (its project's threads, in order)
-/// when dropped on `target`'s row: a thread moves among the threads at its
-/// own level ([`nest`] keeps children under their parent). Dropped on a
-/// thread nested deeper, it goes after that thread's ancestor at its level.
-/// `None` when it can't land there: on itself or its own subthreads, or
-/// under another parent.
-fn thread_landing(
-    rows: &[&ThreadSummary],
-    dragged: &str,
-    target: &str,
-    edge: DropEdge,
-) -> Option<usize> {
-    let level = parent_in(rows, dragged);
-    // `target`, or its ancestor at `dragged`'s level.
-    let mut anchor = target;
-    let mut steps = 0;
-    while parent_in(rows, anchor) != level {
-        anchor = parent_in(rows, anchor)?;
-        steps += 1;
-        // A cycle: never at that level.
-        if steps > rows.len() {
-            return None;
-        }
-    }
-    if anchor == dragged {
-        return None;
-    }
-    let edge = if anchor == target { edge } else { DropEdge::Bottom };
-    let from = rows.iter().position(|t| t.id == dragged)?;
-    let at = rows.iter().position(|t| t.id == anchor)?;
-    Some(landing(from, at, edge))
-}
-
 /// How far each level of nesting indents a thread row.
 const INDENT: f32 = 14.;
 /// Deeper threads indent no further.
 const MAX_DEPTH: usize = 4;
 
-/// `rows` (already in order) with each thread started by another one moved
-/// right under it, in the same order, with its depth. A parent outside
-/// `rows` (another project, archived) leaves the thread at the top level.
-fn nest<'a>(rows: &[&'a ThreadSummary]) -> Vec<(&'a ThreadSummary, usize)> {
+/// A row of a project's list: a thread, how deep it's nested, and when it
+/// or anything nested under it last had activity (Unix seconds).
+#[derive(Clone, Copy)]
+struct Row<'a> {
+    thread: &'a ThreadSummary,
+    depth: usize,
+    latest: u64,
+}
+
+/// A project's list: `rows` with each thread started by another one right
+/// under it, the `pinned` ones first (in that order), then the rest with
+/// the most recent activity first. Subthreads sort the same way, and a
+/// thread's activity counts theirs. A pinned subthread leaves its parent
+/// for the pinned ones; one whose parent isn't in `rows` (another project,
+/// archived) is at the top level. Also says how many rows the pinned
+/// threads and their subthreads take up, at the start.
+fn nest<'a>(rows: &[&'a ThreadSummary], pinned: &[String]) -> (Vec<Row<'a>>, usize) {
+    use std::cmp::Reverse;
     use std::collections::{HashMap, HashSet};
-    // Runs on every sidebar render: one pass to group, one to walk.
+    // Runs on every sidebar render: one pass to group, one to date, one to walk.
     let ids: HashSet<&str> = rows.iter().map(|t| t.id.as_str()).collect();
+    let is_pinned = |t: &ThreadSummary| pinned.contains(&t.id);
     let mut children: HashMap<&str, Vec<&'a ThreadSummary>> = HashMap::new();
-    let mut roots = Vec::new();
+    let (mut pins, mut roots) = (Vec::new(), Vec::new());
     for thread in rows {
         match &thread.parent {
+            _ if is_pinned(thread) => pins.push(*thread),
             Some(ThreadParent::Thread(id)) if id != &thread.id && ids.contains(id.as_str()) => {
                 children.entry(id.as_str()).or_default().push(thread)
             }
             _ => roots.push(*thread),
         }
     }
+    let mut latest = HashMap::with_capacity(rows.len());
+    for thread in rows {
+        subtree_latest(thread, &children, &mut latest);
+    }
+    let at = |t: &ThreadSummary| latest.get(t.id.as_str()).copied().unwrap_or(t.updated_at);
+    for kids in children.values_mut() {
+        kids.sort_by_key(|t| Reverse(at(t)));
+    }
+    pins.sort_by_key(|t| pinned.iter().position(|p| *p == t.id));
+    roots.sort_by_key(|t| Reverse(at(t)));
+
     let mut out = Vec::with_capacity(rows.len());
     let mut seen: HashSet<&str> = HashSet::new();
-    let mut stack: Vec<(&'a ThreadSummary, usize)> = roots.iter().rev().map(|t| (*t, 0)).collect();
-    while let Some((thread, depth)) = stack.pop() {
-        // A cycle can't come from the host, but don't loop on one.
-        if !seen.insert(thread.id.as_str()) {
-            continue;
+    let mut walk = |top: &'a ThreadSummary, out: &mut Vec<Row<'a>>| {
+        let mut stack = vec![(top, 0)];
+        while let Some((thread, depth)) = stack.pop() {
+            // A cycle can't come from the host, but don't loop on one.
+            if !seen.insert(thread.id.as_str()) {
+                continue;
+            }
+            out.push(Row { thread, depth, latest: at(thread) });
+            if let Some(kids) = children.get(thread.id.as_str()) {
+                stack.extend(kids.iter().rev().map(|c| (*c, depth + 1)));
+            }
         }
-        out.push((thread, depth));
-        if let Some(kids) = children.get(thread.id.as_str()) {
-            stack.extend(kids.iter().rev().map(|c| (*c, depth + 1)));
-        }
+    };
+    for thread in pins {
+        walk(thread, &mut out);
+    }
+    let pinned_rows = out.len();
+    for thread in roots {
+        walk(thread, &mut out);
     }
     // Threads in a cycle have no root: show them anyway.
     for thread in rows {
         if seen.insert(thread.id.as_str()) {
-            out.push((thread, 0));
+            out.push(Row { thread, depth: 0, latest: at(thread) });
         }
     }
-    out
+    (out, pinned_rows)
+}
+
+/// When `thread` or anything nested under it (in `children`) last had
+/// activity, remembered in `latest` for each of them.
+fn subtree_latest<'a>(
+    thread: &'a ThreadSummary,
+    children: &std::collections::HashMap<&str, Vec<&'a ThreadSummary>>,
+    latest: &mut std::collections::HashMap<&'a str, u64>,
+) -> u64 {
+    if let Some(at) = latest.get(thread.id.as_str()) {
+        return *at;
+    }
+    // In first, so a cycle stops here.
+    latest.insert(thread.id.as_str(), thread.updated_at);
+    let at = children
+        .get(thread.id.as_str())
+        .into_iter()
+        .flatten()
+        .fold(thread.updated_at, |at, kid| at.max(subtree_latest(kid, children, latest)));
+    latest.insert(thread.id.as_str(), at);
+    at
+}
+
+/// Where a thread's row sits in its project's list.
+#[derive(Clone, Copy)]
+struct Place {
+    /// How many parents up (nested rows indent).
+    depth: usize,
+    /// It's one of the project's pinned threads (not just under one).
+    pinned: bool,
+    /// When it or its subthreads last had activity, for its age.
+    latest: u64,
+}
+
+/// Above a project's pinned threads. A thread dropped on it is pinned last.
+fn pinned_header(project: &str) -> El {
+    div()
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .pl(28.)
+        .pt(2.)
+        .pb(1.)
+        .text_xs()
+        .text_color("text-faint")
+        .reference_drop_target(action("pin-last", project))
+        .child(icon("pin").size(10.))
+        .child("Pinned")
 }
 
 /// Right-click on a thread: where to open it, and what else to do with it.
-fn row_menu(thread: &ThreadSummary) -> El {
+fn row_menu(thread: &ThreadSummary, pinned: bool) -> El {
     let item = |label: &str, hint: &str, act: String| ui::menu_item(label).hint(hint).on_click(act);
     let id = &thread.id;
     ui::menu_frame(OverlayAnchor::BelowLeft, "close-menu")
@@ -1604,6 +1725,11 @@ fn row_menu(thread: &ThreadSummary) -> El {
         .child(ui::menu_separator())
         .when(thread.title.is_some(), |d| d.child(item("Rename", "", action("rename", id))))
         .when(thread.title.is_some(), |d| d.child(item("Fork", "", action("fork", id))))
+        .child(if pinned {
+            item("Unpin", "", action("unpin", id))
+        } else {
+            item("Pin", "", action("pin", id))
+        })
         .child(item("Move to project…", "", action("move-menu", id)))
         .child(item("Archive", "", action("archive", id)))
 }
@@ -2073,25 +2199,72 @@ mod tests {
         }
     }
 
+    /// `thread`, last active at `at`.
+    fn at(id: &str, at: u64, parent: Option<ThreadParent>) -> ThreadSummary {
+        ThreadSummary { updated_at: at, ..thread(id, parent) }
+    }
+
+    fn order(rows: &[&ThreadSummary], pinned: &[&str]) -> (Vec<(String, usize, u64)>, usize) {
+        let pinned: Vec<String> = pinned.iter().map(|p| (*p).to_owned()).collect();
+        let (rows, pinned) = nest(rows, &pinned);
+        (rows.iter().map(|r| (r.thread.id.clone(), r.depth, r.latest)).collect(), pinned)
+    }
+
     #[test]
-    fn children_follow_their_parent() {
+    fn children_follow_their_parent_by_activity() {
         let child = |p: &str| Some(ThreadParent::Thread(p.into()));
         let all = [
-            thread("w2", child("o")),
-            thread("a", None),
-            thread("o", None),
-            thread("w1", child("o")),
-            thread("sub", child("w1")),
-            thread("elsewhere", child("gone")),
-            thread("p", Some(ThreadParent::Plugin("tasks".into()))),
+            at("w2", 3, child("o")),
+            at("a", 5, None),
+            at("o", 1, None),
+            at("w1", 2, child("o")),
+            // The newest of all: lifts w1, and o with it.
+            at("sub", 9, child("w1")),
+            at("elsewhere", 4, child("gone")),
+            at("p", 0, Some(ThreadParent::Plugin("tasks".into()))),
         ];
         let rows: Vec<&ThreadSummary> = all.iter().collect();
-        let order: Vec<(&str, usize)> =
-            nest(&rows).iter().map(|(t, d)| (t.id.as_str(), *d)).collect();
+        let row = |id: &str, depth, latest| (id.to_owned(), depth, latest);
         assert_eq!(
-            order,
-            [("a", 0), ("o", 0), ("w2", 1), ("w1", 1), ("sub", 2), ("elsewhere", 0), ("p", 0)]
+            order(&rows, &[]),
+            (
+                vec![
+                    row("o", 0, 9),
+                    row("w1", 1, 9),
+                    row("sub", 2, 9),
+                    row("w2", 1, 3),
+                    row("a", 0, 5),
+                    row("elsewhere", 0, 4),
+                    row("p", 0, 0),
+                ],
+                0
+            )
         );
+    }
+
+    #[test]
+    fn pinned_threads_come_first_in_their_order() {
+        let child = |p: &str| Some(ThreadParent::Thread(p.into()));
+        let all = [
+            at("a", 5, None),
+            at("b", 1, None),
+            at("b1", 2, child("b")),
+            at("o", 3, None),
+            // Pinned: out from under o, with its own subthread.
+            at("w", 9, child("o")),
+            at("w1", 4, child("w")),
+            at("gone", 8, None),
+        ];
+        let rows: Vec<&ThreadSummary> = all.iter().collect();
+        let (rows, pinned) = order(&rows, &["w", "missing", "b"]);
+        let ids: Vec<(&str, usize)> = rows.iter().map(|(id, d, _)| (id.as_str(), *d)).collect();
+        assert_eq!(
+            ids,
+            [("w", 0), ("w1", 1), ("b", 0), ("b1", 1), ("gone", 0), ("a", 0), ("o", 0)]
+        );
+        assert_eq!(pinned, 4);
+        // o's activity is its own once w is pinned away.
+        assert_eq!(rows[6].2, 3);
     }
 
     #[test]
@@ -2127,6 +2300,7 @@ mod tests {
             path: "/p".into(),
             name: "p".into(),
             threads: ids.iter().map(|id| (*id).to_owned()).collect(),
+            pinned: Vec::new(),
             icon: None,
             icon_picked: false,
         };
@@ -2149,31 +2323,31 @@ mod tests {
     }
 
     #[test]
-    fn threads_move_within_their_level() {
+    fn drops_pin_beside_a_pinned_thread() {
         let child = |p: &str| Some(ThreadParent::Thread(p.into()));
         let all = [
             thread("a", None),
-            thread("o", None),
-            thread("w1", child("o")),
-            thread("sub", child("w1")),
-            thread("w2", child("o")),
             thread("b", None),
+            thread("b1", child("b")),
+            thread("c", None),
+            thread("d", None),
         ];
         let rows: Vec<&ThreadSummary> = all.iter().collect();
-        let to = |d: &str, t: &str, e: DropEdge| thread_landing(&rows, d, t, e);
-        // Top level among top level.
+        let pinned: Vec<String> = ["a", "b", "gone"].map(String::from).to_vec();
+        let to = |d: &str, t: &str, e: DropEdge| pin_landing(&rows, &pinned, d, t, e);
+        // Among the pinned.
+        assert_eq!(to("a", "b", DropEdge::Bottom), Some(1));
         assert_eq!(to("b", "a", DropEdge::Top), Some(0));
-        assert_eq!(to("a", "b", DropEdge::Center), Some(5));
-        // Onto a nested thread: after its top-level ancestor.
-        assert_eq!(to("b", "sub", DropEdge::Top), Some(2));
-        assert_eq!(to("a", "w2", DropEdge::Top), Some(1));
-        // Siblings.
-        assert_eq!(to("w2", "w1", DropEdge::Top), Some(2));
-        assert_eq!(to("w1", "sub", DropEdge::Center), None);
-        // Not under another parent, nor onto itself.
-        assert_eq!(to("w1", "a", DropEdge::Top), None);
-        assert_eq!(to("o", "o", DropEdge::Center), None);
-        assert_eq!(to("o", "sub", DropEdge::Center), None);
+        // In from the rest.
+        assert_eq!(to("c", "a", DropEdge::Top), Some(0));
+        assert_eq!(to("c", "b", DropEdge::Bottom), Some(2));
+        assert_eq!(to("c", "b", DropEdge::Center), Some(1));
+        // Onto a pinned thread's subthread: after that thread.
+        assert_eq!(to("c", "b1", DropEdge::Top), Some(2));
+        // Onto an unpinned thread, itself or its own subthread: not pinned there.
+        assert_eq!(to("a", "c", DropEdge::Top), None);
+        assert_eq!(to("b", "b1", DropEdge::Top), None);
+        assert_eq!(to("a", "a", DropEdge::Center), None);
     }
 
     #[test]
@@ -2189,18 +2363,24 @@ mod tests {
             thread("e", None),
         ];
         let rows: Vec<&ThreadSummary> = all.iter().collect();
-        let ids = |(shown, hidden): (Vec<(&ThreadSummary, usize)>, usize)| {
-            (shown.iter().map(|(t, _)| t.id.as_str()).collect::<Vec<_>>().join(" "), hidden)
+        let ids = |(shown, hidden): (Vec<Row>, usize)| {
+            let ids: Vec<&str> = shown.iter().map(|r| r.thread.id.as_str()).collect();
+            (ids.join(" "), hidden)
+        };
+        let limit = |pinned: &[&str], limit, keep: &dyn Fn(&ThreadSummary) -> bool| {
+            let pinned: Vec<String> = pinned.iter().map(|p| (*p).to_owned()).collect();
+            let (rows, pinned) = nest(&rows, &pinned);
+            ids(limit_rows(rows, pinned, limit, keep))
         };
         // Subthreads come with their parent.
-        assert_eq!(ids(limit_rows(nest(&rows), Some(2), |_| false)), ("a b b1".into(), 4));
+        assert_eq!(limit(&[], Some(2), &|_| false), ("a b b1".into(), 4));
         // A later family with one to keep shows, whole.
-        assert_eq!(
-            ids(limit_rows(nest(&rows), Some(2), |t| t.id == "d1")),
-            ("a b b1 d d1".into(), 2)
-        );
-        assert_eq!(ids(limit_rows(nest(&rows), None, |_| false)), ("a b b1 c d d1 e".into(), 0));
-        assert_eq!(ids(limit_rows(nest(&rows), Some(9), |_| false)).1, 0);
+        assert_eq!(limit(&[], Some(2), &|t| t.id == "d1"), ("a b b1 d d1".into(), 2));
+        assert_eq!(limit(&[], None, &|_| false), ("a b b1 c d d1 e".into(), 0));
+        assert_eq!(limit(&[], Some(9), &|_| false).1, 0);
+        // Pinned ones always show, and don't count.
+        assert_eq!(limit(&["e", "d"], Some(1), &|_| false), ("e d d1 a".into(), 3));
+        assert_eq!(limit(&["e"], Some(0), &|_| false), ("e".into(), 6));
     }
 
     #[test]
@@ -2218,6 +2398,7 @@ mod tests {
             thread("y", Some(ThreadParent::Thread("x".into()))),
         ];
         let rows: Vec<&ThreadSummary> = all.iter().collect();
-        assert_eq!(nest(&rows).len(), 2);
+        assert_eq!(nest(&rows, &[]).0.len(), 2);
+        assert_eq!(nest(&rows, &["x".to_owned()]).0.len(), 2);
     }
 }

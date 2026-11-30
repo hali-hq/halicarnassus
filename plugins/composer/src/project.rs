@@ -197,6 +197,7 @@ mod tests {
             path: path.into(),
             name: name.into(),
             threads: threads.iter().map(|t| (*t).to_owned()).collect(),
+            pinned: Vec::new(),
             icon: None,
             icon_picked: false,
         }

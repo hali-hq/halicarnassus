@@ -74,12 +74,19 @@ impl Host for HostState {
             .read(cx)
             .projects
             .iter()
-            .map(|p| t::Project {
-                path: p.path.display().to_string(),
-                name: p.name.to_string(),
-                threads: p.threads.iter().map(|t| t.read(cx).id.clone()).collect(),
-                icon: p.icon().map(|icon| icon.display().to_string()),
-                icon_picked: p.picked_icon.is_some(),
+            .map(|p| {
+                let threads: Vec<String> =
+                    p.threads.iter().map(|t| t.read(cx).id.clone()).collect();
+                // A pin left from a thread that moved away isn't one here.
+                let pinned = p.pinned.iter().filter(|id| threads.contains(id)).cloned().collect();
+                t::Project {
+                    path: p.path.display().to_string(),
+                    name: p.name.to_string(),
+                    threads,
+                    pinned,
+                    icon: p.icon().map(|icon| icon.display().to_string()),
+                    icon_picked: p.picked_icon.is_some(),
+                }
             })
             .collect()
     }
@@ -608,6 +615,14 @@ impl Host for HostState {
     }
     fn move_thread(&mut self, id: String, to: u32) {
         self.effects.push(Effect::MoveThread(id, to as usize));
+    }
+
+    fn pin_thread(&mut self, id: String, to: Option<u32>) {
+        self.effects.push(Effect::PinThread(id, to.map(|to| to as usize)));
+    }
+
+    fn unpin_thread(&mut self, id: String) {
+        self.effects.push(Effect::UnpinThread(id));
     }
     fn move_thread_to_folder(&mut self, id: String, folder: String) -> Result<(), String> {
         self.drive_threads("move threads to another folder")?;

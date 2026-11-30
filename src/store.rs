@@ -78,6 +78,9 @@ pub struct ProjectEntry {
     /// [`crate::project_icon`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<PathBuf>,
+    /// The threads the user pinned to the top of its list, in their order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<String>,
 }
 
 /// Everything needed to restore a thread.

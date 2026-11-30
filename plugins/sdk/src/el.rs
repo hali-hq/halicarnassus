@@ -16,7 +16,7 @@
 //! chevron-down, terminal, file, pencil, search, globe, check, x, sparkle,
 //! copy, list, bot, shield, message, tool, alert, paperclip, slash, trash,
 //! help, info, puzzle, layout, refresh, command, sidebar, columns, rows, grip,
-//! fork, code, archive, unarchive, sliders, palette, git-branch, panel-right,
+//! fork, code, archive, unarchive, pin, sliders, palette, git-branch, panel-right,
 //! details (a panel with lines of text), circle, circle-dashed, circle-half,
 //! circle-check, circle-x (statuses), maximize, image, bell, bell-off,
 //! external-link (a box with an arrow out: open in the browser). `glow` is a
@@ -1145,6 +1145,7 @@ mod tests {
             path: "/repo".into(),
             name: "repo".into(),
             threads: Vec::new(),
+            pinned: Vec::new(),
             icon: Some("/repo/icon.png".into()),
             icon_picked: false,
         };

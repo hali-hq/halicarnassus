@@ -39,8 +39,12 @@ const SAVE_FAILED_KEY: &str = "store.save-failed";
 pub struct Project {
     pub path: PathBuf,
     pub name: SharedString,
-    /// In the user's order: new threads go first (see [`AppState::move_thread`]).
+    /// New threads go first; [`AppState::move_thread`] reorders them. The
+    /// sidebar lists them by activity, after the `pinned` ones.
     pub threads: Vec<Entity<Thread>>,
+    /// The ids of the threads pinned to the top of its list, in the user's
+    /// order (see [`AppState::pin_thread`]). The rest list by activity.
+    pub pinned: Vec<String>,
     /// Its threads whose files this build couldn't read (a newer build's,
     /// say). Not shown, but kept in the index, in their places.
     pub unreadable: Vec<Unreadable>,
@@ -61,6 +65,7 @@ impl Project {
             name: display_project_name(&path),
             path,
             threads,
+            pinned: Vec::new(),
             unreadable,
             picked_icon: None,
             found_icon: None,
@@ -370,20 +375,24 @@ impl AppState {
             }
             let unreadable = unreadable_among(&kept);
             match fold_into {
-                Some(main) => folded.push((main, threads, unreadable)),
+                Some(main) => folded.push((main, threads, unreadable, entry.pinned.clone())),
                 None => self.projects.push(Project {
                     picked_icon: entry.icon.clone(),
+                    pinned: entry.pinned.clone(),
                     ..Project::new(entry.path.clone(), threads, unreadable)
                 }),
             }
         }
-        for (main, threads, unreadable) in folded {
+        for (main, threads, unreadable, pinned) in folded {
             match self.projects.iter_mut().find(|p| same_path(&p.path, &main)) {
                 Some(project) => {
                     project.threads.extend(threads);
                     project.unreadable.extend(unreadable);
+                    project.pinned.extend(pinned);
                 }
-                None => self.projects.push(Project::new(main, threads, unreadable)),
+                None => self
+                    .projects
+                    .push(Project { pinned, ..Project::new(main, threads, unreadable) }),
             }
         }
         if !index.manual_order {
@@ -1321,6 +1330,52 @@ impl AppState {
         }
     }
 
+    /// Pin thread `id` at place `to` among its project's pinned threads
+    /// (past the end, or `None`: last), or move it there if it's pinned.
+    pub fn pin_thread(&mut self, id: &str, to: Option<usize>, cx: &mut Context<Self>) {
+        let Some(thread) = self.thread(id, cx) else {
+            return;
+        };
+        let Some(project) = self.projects.iter_mut().find(|p| p.threads.contains(&thread)) else {
+            return;
+        };
+        // Pins of threads no longer here go. Those of threads this build
+        // can't read stay, as they do in the index, but plugins don't see
+        // them, so `to` counts only the others.
+        let live: Vec<String> = project.threads.iter().map(|t| t.read(cx).id.clone()).collect();
+        project
+            .pinned
+            .retain(|p| live.contains(p) || project.unreadable.iter().any(|u| &u.id == p));
+        let before = project.pinned.clone();
+        project.pinned.retain(|p| p != id);
+        let at = project
+            .pinned
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| live.contains(p))
+            .nth(to.unwrap_or(usize::MAX))
+            .map_or(project.pinned.len(), |(ix, _)| ix);
+        project.pinned.insert(at, id.to_owned());
+        if project.pinned != before {
+            self.schedule_save(cx);
+            self.list_changed(cx);
+        }
+    }
+
+    /// Take thread `id` out of its project's pinned threads.
+    pub fn unpin_thread(&mut self, id: &str, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for project in &mut self.projects {
+            let len = project.pinned.len();
+            project.pinned.retain(|p| p != id);
+            changed |= project.pinned.len() != len;
+        }
+        if changed {
+            self.schedule_save(cx);
+            self.list_changed(cx);
+        }
+    }
+
     /// Move thread `id` to work in `folder` (a full path), which puts it in
     /// that folder's project (added if need be), at the top. A folder in
     /// the same project (a worktree of it) leaves it where it is in the
@@ -1419,8 +1474,11 @@ impl AppState {
                     });
                 }
             }
+            let ids: Vec<String> = movers.iter().map(|t| t.read(cx).id.clone()).collect();
             for project in &mut self.projects {
                 project.threads.retain(|t| !movers.contains(t));
+                // A pin stays with the project it was made in.
+                project.pinned.retain(|p| !ids.contains(p));
             }
             self.projects[to].threads.splice(0..0, movers);
         }
@@ -1501,6 +1559,7 @@ impl AppState {
         let thread = self.thread(id, cx)?;
         let pix = self.projects.iter().position(|p| p.threads.contains(&thread))?;
         self.projects[pix].threads.retain(|t| t != &thread);
+        self.projects[pix].pinned.retain(|p| p != id);
         thread.update(cx, |t, cx| t.interrupt(cx));
         self.revs.remove(id);
         cx.emit(AppEvent::ThreadDeleted(id.to_owned()));
@@ -1858,10 +1917,14 @@ impl AppState {
             }
             batch.deleted.extend(orphans);
             place_unreadable(&mut ids, &project.unreadable);
+            // Only pins of threads saved here (a safety net: leaving a
+            // project already takes a thread's pin away).
+            let pinned = project.pinned.iter().filter(|id| ids.contains(id)).cloned().collect();
             index.projects.push(ProjectEntry {
                 path: project.path.clone(),
                 threads: ids,
                 icon: project.picked_icon.clone(),
+                pinned,
             });
         }
         index.active_thread = self.active.as_ref().map(|t| t.read(cx).id.clone());

@@ -66,6 +66,10 @@ pub enum Effect {
     SyncProjectName(PathBuf),
     /// `move-thread`: id, position.
     MoveThread(String, usize),
+    /// `pin-thread`: id, position (none: last).
+    PinThread(String, Option<usize>),
+    /// `unpin-thread`: id.
+    UnpinThread(String),
     /// `move-thread-to-folder`: id, folder.
     MoveThreadToFolder(String, PathBuf),
     OpenFolder,

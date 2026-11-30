@@ -1160,6 +1160,8 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::SetProjectIcon(..)
         | Effect::SyncProjectName(_)
         | Effect::MoveThread(..)
+        | Effect::PinThread(..)
+        | Effect::UnpinThread(..)
         | Effect::MoveThreadToFolder(..)
         | Effect::Send { .. }
         | Effect::Interrupt(_)

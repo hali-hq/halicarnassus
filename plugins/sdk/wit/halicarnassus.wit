@@ -1236,9 +1236,12 @@ interface types {
     record project {
         path: string,
         name: string,
-        /// In the user's order: new threads go first, and `move-thread`
-        /// reorders them.
+        /// New threads go first, and `move-thread` reorders them. The
+        /// sidebar lists them by activity instead, pinned ones first.
         threads: list<string>,
+        /// The threads pinned to the top of its list (some of `threads`),
+        /// in the user's order: `pin-thread` and `unpin-thread` change it.
+        pinned: list<string>,
         /// The image file to draw as its icon (for `image`): the one the
         /// user picked (`set-project-icon`), else a logo found in the
         /// repository. None: draw its initials (the SDK's `project_icon`).
@@ -2444,6 +2447,12 @@ interface host {
     /// Move a thread to position `to` in its project's `threads` (past the
     /// end: last). The order is saved.
     move-thread: func(id: string, to: u32);
+    /// Pin a thread at place `to` among its project's `pinned` threads
+    /// (past the end, or none: last), or move it there if it's pinned
+    /// already. Saved.
+    pin-thread: func(id: string, to: option<u32>);
+    /// Take a thread out of its project's `pinned` threads. Saved.
+    unpin-thread: func(id: string);
     /// Have a thread work in another folder (a full path) from now on, which
     /// puts it in that folder's project (a worktree's is its repository's),
     /// added if need be, at the top; within its own project it keeps its

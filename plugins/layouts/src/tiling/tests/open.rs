@@ -291,6 +291,7 @@ fn a_thread_started_beside_another_goes_in_its_project_not_its_worktree() {
         path: path.into(),
         name: String::new(),
         threads: threads.iter().map(|t| (*t).to_owned()).collect(),
+        pinned: Vec::new(),
         icon: None,
         icon_picked: false,
     };

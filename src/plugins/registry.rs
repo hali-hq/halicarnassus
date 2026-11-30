@@ -2227,6 +2227,8 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::MergePluginUpdate(..)
         | Effect::MoveProject(..)
         | Effect::MoveThread(..)
+        | Effect::PinThread(..)
+        | Effect::UnpinThread(..)
         | Effect::MoveThreadToFolder(..)
         | Effect::RemoveProject(..)
         | Effect::SetProjectIcon(..)
@@ -2365,6 +2367,8 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 state.update(cx, |s, cx| s.sync_project_name(&path, cx))
             }
             Effect::MoveThread(id, to) => state.update(cx, |s, cx| s.move_thread(&id, to, cx)),
+            Effect::PinThread(id, to) => state.update(cx, |s, cx| s.pin_thread(&id, to, cx)),
+            Effect::UnpinThread(id) => state.update(cx, |s, cx| s.unpin_thread(&id, cx)),
             Effect::MoveThreadToFolder(id, folder) => {
                 if let Err(err) =
                     state.update(cx, |s, cx| s.move_thread_to_folder(&id, &folder, cx))

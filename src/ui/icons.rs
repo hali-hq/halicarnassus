@@ -329,6 +329,7 @@ pub enum Icon {
     Code,
     Archive,
     Unarchive,
+    Pin,
     Sliders,
     Palette,
     Branch,
@@ -398,6 +399,7 @@ impl Icon {
             Icon::Code => "code",
             Icon::Archive => "archive",
             Icon::Unarchive => "unarchive",
+            Icon::Pin => "pin",
             Icon::Sliders => "sliders",
             Icon::Palette => "palette",
             Icon::Branch => "git-branch",
@@ -517,6 +519,7 @@ impl Icon {
             Icon::Unarchive => {
                 r#"<rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M12 18v-6M9.5 14.5L12 12l2.5 2.5"/>"#
             }
+            Icon::Pin => r#"<path d="M12 17v5M9 4h6M10 4v6l-3 4v3h10v-3l-3-4V4"/>"#,
             Icon::Sliders => {
                 r#"<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>"#
             }
@@ -575,7 +578,7 @@ impl Icon {
         Icon::ALL.iter().copied().find(|i| i.name() == name)
     }
 
-    const ALL: [Icon; 60] = [
+    const ALL: [Icon; 61] = [
         Icon::Plus,
         Icon::ArrowUp,
         Icon::Stop,
@@ -621,6 +624,7 @@ impl Icon {
         Icon::Code,
         Icon::Archive,
         Icon::Unarchive,
+        Icon::Pin,
         Icon::Sliders,
         Icon::Palette,
         Icon::Branch,
