@@ -27,6 +27,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use anyhow::Context as _;
+
 use super::{manager, toolchain::Toolchain};
 use crate::store;
 
@@ -296,8 +298,9 @@ pub fn sync_sdk() -> anyhow::Result<()> {
         files.insert(manifest, text.into_bytes());
     }
     if read_files(&to) != files {
-        std::fs::create_dir_all(&to)?;
-        write_files(&to, &files)?;
+        std::fs::create_dir_all(&to)
+            .with_context(|| format!("couldn't create {}", to.display()))?;
+        write_files(&to, &files).with_context(|| format!("couldn't write {}", to.display()))?;
         log!("[plugins] refreshed the plugin SDK in {}", to.display());
     }
     Ok(())
@@ -480,12 +483,16 @@ pub fn hand_off(key: &str, ours_dir: &Path, builtin_dir: &Path) -> anyhow::Resul
     let backup = backups_dir().join(format!("{key}-{}", store::now_unix()));
     let yours = backup.join("yours");
     let old = backup.join("old-builtin");
-    std::fs::create_dir_all(&yours)?;
-    std::fs::create_dir_all(&old)?;
-    write_files(&yours, &plan.ours)?;
-    write_files(&old, &plan.base)?;
-    write_files(ours_dir, &plan.merged.files)?;
-    set_base(key, &plan.theirs_raw)?;
+    let write = |dir: &Path, files: &Files| {
+        std::fs::create_dir_all(dir)
+            .and_then(|()| write_files(dir, files))
+            .with_context(|| format!("couldn't write {}", dir.display()))
+    };
+    write(&yours, &plan.ours)?;
+    write(&old, &plan.base)?;
+    write(ours_dir, &plan.merged.files)?;
+    set_base(key, &plan.theirs_raw)
+        .with_context(|| format!("couldn't write {}", base_dir(key).display()))?;
     Ok(Handoff { conflicts: plan.merged.conflicts, backup })
 }
 
@@ -508,9 +515,11 @@ pub fn set_base_aside(key: &str) -> std::io::Result<Option<PathBuf>> {
 /// Returns where the copy went.
 pub fn retire(key: &str, ours_dir: &Path) -> anyhow::Result<PathBuf> {
     let backup = backups_dir().join(format!("{key}-{}", store::now_unix()));
-    std::fs::create_dir_all(&backup)?;
+    std::fs::create_dir_all(&backup)
+        .with_context(|| format!("couldn't create {}", backup.display()))?;
     let dest = backup.join("yours");
-    std::fs::rename(ours_dir, &dest)?;
+    std::fs::rename(ours_dir, &dest)
+        .with_context(|| format!("couldn't move {} to {}", ours_dir.display(), dest.display()))?;
     let _ = std::fs::remove_dir_all(base_dir(key));
     Ok(dest)
 }

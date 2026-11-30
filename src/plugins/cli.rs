@@ -498,16 +498,15 @@ async fn run(
         (Some("panels"), _) => cx.update(panels),
         (Some("new"), Some(name)) => {
             // Run by a thread: its panel opens in that thread's workspace.
-            let created = cx.update(|cx| {
-                let created = manager::create_files(name, &rest(2), thread.is_none(), cx);
-                if let (Ok((id, _)), Some(thread)) = (&created, thread.as_deref()) {
+            let created = manager::create_files(name, &rest(2), thread.is_none(), cx).await;
+            if let (Ok((id, _)), Some(thread)) = (&created, thread.as_deref()) {
+                cx.update(|cx| {
                     let panel = format!("panel:{id}/main");
                     if registry::open_near(&panel, None, thread, false, cx).is_err() {
                         registry::open(panel, t::Placement::Beside, "hal", cx);
                     }
-                }
-                created
-            });
+                });
+            }
             match created {
                 Ok((id, dir)) => {
                     let key = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();

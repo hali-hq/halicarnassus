@@ -1,5 +1,6 @@
 //! GPUI keystrokes to the bytes an xterm-compatible terminal sends. Modeled on
-//! Zed's `terminal/src/mappings/keys.rs` (itself read off Alacritty).
+//! Zed's `keys.rs`, in `crates/terminal/src/mappings` (itself read off
+//! Alacritty).
 //!
 //! Only keys that need translating are handled here: special keys, ctrl
 //! combinations and option-as-meta. Plain typing returns `None` and arrives

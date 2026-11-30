@@ -305,12 +305,11 @@ pub enum Effect {
         thread: String,
         text: String,
     },
-    /// `new-worktree-thread`: a thread with this id in a new worktree
-    /// `name` of `cwd`'s repository, made active, and its first message.
+    /// `new-worktree-thread`: a thread with this id in the new worktree
+    /// (checked already), made active, and its first message.
     WorktreeThread {
         id: String,
-        cwd: PathBuf,
-        name: String,
+        worktree: crate::git::NewWorktree,
         prompt: String,
         sender: Option<crate::thread::Sender>,
     },

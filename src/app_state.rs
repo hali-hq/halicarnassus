@@ -923,32 +923,22 @@ impl AppState {
         self.start_thread_at(ix, cwd, id, setup, cx)
     }
 
-    /// Start a thread in a new git worktree called `name` of the repository
-    /// `from` is in (see [`Thread::move_to_new_worktree`]), in the main
-    /// checkout's project. The thread is there at once; messages sent to it
-    /// wait until git has made the worktree. Errors (without making a thread)
-    /// if `from` isn't in a git repository with a main checkout, or the name
-    /// won't do.
+    /// Start a thread in the new git worktree `worktree` (see
+    /// [`Thread::move_to_new_worktree`]), checked off the main thread with
+    /// [`git::new_worktree`], in the main checkout's project. The thread is
+    /// there at once; messages sent to it wait until git has made the
+    /// worktree.
     pub fn start_in_worktree(
         &mut self,
-        from: &Path,
-        name: &str,
+        worktree: git::NewWorktree,
         id: Option<String>,
         setup: NewThread,
         cx: &mut Context<Self>,
     ) -> Result<Entity<Thread>, String> {
-        let name = name.trim();
-        git::check_worktree_name(name)?;
-        let main = git::checkout(from).and_then(|c| c.main).ok_or_else(|| {
-            format!("{} isn't in a git repository with a main checkout.", from.display())
-        })?;
-        let path = git::worktree_path(&main, name);
-        if path.exists() {
-            return Err(format!("{} already exists.", path.display()));
-        }
+        let main = worktree.main.clone();
         let ix = self.ensure_project(main.clone());
         let thread = self.start_thread_at(ix, main, id, setup, cx);
-        thread.update(cx, |t, cx| t.move_to_new_worktree(name, cx))?;
+        thread.update(cx, |t, cx| t.move_to_new_worktree(worktree, cx))?;
         Ok(thread)
     }
 
@@ -1101,44 +1091,24 @@ impl AppState {
     }
 
     /// A thread from a conversation an importer delivered (see
-    /// `crate::import`), in its folder's project. It's old work, so it goes
-    /// where its last activity puts it among the project's threads rather
-    /// than on top. Returns its id.
+    /// `crate::import`), in `folder`'s project, which [`import_folder`]
+    /// found for it. It's old work, so it goes where its last activity puts
+    /// it among the project's threads rather than on top. Returns its id.
     pub fn import_thread(
         &mut self,
         origin: ImportOrigin,
         conversation: import::Conversation,
+        folder: ImportFolder,
         cx: &mut Context<Self>,
-    ) -> Result<String, String> {
-        let mut notes = Vec::new();
-        let cwd = if conversation.cwd.is_dir() {
-            conversation.cwd.clone()
-        } else {
-            let instead = conversation
-                .project
-                .clone()
-                .filter(|p| p.is_dir())
-                .unwrap_or_else(|| self.live_folder(conversation.cwd.clone()));
-            if !instead.is_dir() {
-                return Err(format!(
-                    "{} is gone, and there's no folder to carry on in.",
-                    conversation.cwd.display()
-                ));
-            }
-            notes.push(format!(
-                "This conversation ran in {}, which is gone, so it carries on in {}.",
-                conversation.cwd.display(),
-                instead.display()
-            ));
-            instead
-        };
+    ) -> String {
+        let ImportFolder { cwd, note } = folder;
         let ix = self.ensure_project(cwd.clone());
         let mode = self.default_mode();
         let now = store::now_unix();
         let created_at = conversation.created.filter(|t| *t > 0).unwrap_or(now);
         let updated_at = conversation.updated.filter(|t| *t > 0).unwrap_or(created_at);
         let mut items = import::items(conversation.items, &cwd);
-        items.extend(notes.into_iter().map(|text| ItemKind::Notice { text, error: false }));
+        items.extend(note.map(|text| ItemKind::Notice { text, error: false }));
         let thread = cx.new(|_| {
             Thread::imported(ImportedThread {
                 title: conversation.title.filter(|t| !t.trim().is_empty()),
@@ -1166,7 +1136,7 @@ impl AppState {
         cx.emit(AppEvent::ThreadCreated(id.clone()));
         self.schedule_save(cx);
         self.list_changed(cx);
-        Ok(id)
+        id
     }
 
     /// Delete a thread for good, live or archived: its file goes too.
@@ -1376,12 +1346,12 @@ impl AppState {
         }
     }
 
-    /// Move thread `id` to work in `folder` (a full path), which puts it in
-    /// that folder's project (added if need be), at the top. A folder in
-    /// the same project (a worktree of it) leaves it where it is in the
-    /// list. The subthreads it started that work where it did go with it.
-    /// See [`Thread::move_to_folder`]. Errors, moving nothing, if any of
-    /// them can't move now.
+    /// Move thread `id` to work in `folder` (a full path, tidied with
+    /// [`move_folder`]), which puts it in that folder's project (added if
+    /// need be), at the top. A folder in the same project (a worktree of it)
+    /// leaves it where it is in the list. The subthreads it started that
+    /// work where it did go with it. See [`Thread::move_to_folder`]. Errors,
+    /// moving nothing, if any of them can't move now.
     pub fn move_thread_to_folder(
         &mut self,
         id: &str,
@@ -1489,24 +1459,22 @@ impl AppState {
 
     /// What [`AppState::move_thread_to_folder`] would move (the thread, then
     /// its subthreads in its folder, in list order), and the folder, or why
-    /// it can't. Changes nothing.
+    /// it can't. `folder` is tidied with [`move_folder`] already. Changes
+    /// nothing.
     pub fn check_move(
         &self,
         id: &str,
         folder: &Path,
         cx: &App,
     ) -> Result<(Vec<Entity<Thread>>, PathBuf), String> {
-        if !folder.is_absolute() {
-            return Err(format!("Use a full path ({} isn't one).", folder.display()));
-        }
-        // Tidy (`/a/./b/` is `/a/b`); `..` needs the file system.
-        let folder: PathBuf = match folder
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
-        {
-            true => folder.canonicalize().map_err(|err| format!("{}: {err}", folder.display()))?,
-            false => folder.components().collect(),
-        };
+        // Callers tidy it first, off the main thread where they can.
+        debug_assert!(
+            folder.is_absolute()
+                && !folder.components().any(|c| c == std::path::Component::ParentDir),
+            "{} isn't tidied with `move_folder`",
+            folder.display()
+        );
+        let folder = folder.to_path_buf();
         let thread = self.thread(id, cx).ok_or_else(|| format!("No thread {id}."))?;
         let project = self
             .projects
@@ -2200,6 +2168,55 @@ fn live_folder(path: PathBuf, fallback: Option<&Path>) -> PathBuf {
         .unwrap_or(path)
 }
 
+/// `folder`, a full path, tidied for [`AppState::move_thread_to_folder`]:
+/// `/a/./b/` is `/a/b`. A `..` needs the file system, so a path with one
+/// is resolved off the main thread where the caller can wait.
+pub fn move_folder(folder: &Path) -> Result<PathBuf, String> {
+    if !folder.is_absolute() {
+        return Err(format!("Use a full path ({} isn't one).", folder.display()));
+    }
+    if folder.components().any(|c| c == std::path::Component::ParentDir) {
+        folder.canonicalize().map_err(|err| format!("{}: {err}", folder.display()))
+    } else {
+        Ok(folder.components().collect())
+    }
+}
+
+/// Where an imported conversation carries on (see [`import_folder`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct ImportFolder {
+    /// The folder.
+    pub cwd: PathBuf,
+    /// Why it isn't the one the conversation ran in, when it isn't.
+    pub note: Option<String>,
+}
+
+/// The folder a conversation that ran in `cwd` carries on in once imported:
+/// `cwd` if it's still there, else its `project`'s folder, else
+/// [`live_folder`]'s (with `fallback`, the first project). Errors if none is
+/// there. Reads the disk: not on the main thread.
+pub fn import_folder(
+    cwd: &Path,
+    project: Option<&Path>,
+    fallback: Option<&Path>,
+) -> Result<ImportFolder, String> {
+    if cwd.is_dir() {
+        return Ok(ImportFolder { cwd: cwd.to_path_buf(), note: None });
+    }
+    let instead = project
+        .filter(|p| p.is_dir())
+        .map_or_else(|| live_folder(cwd.to_path_buf(), fallback), Path::to_path_buf);
+    if !instead.is_dir() {
+        return Err(format!("{} is gone, and there's no folder to carry on in.", cwd.display()));
+    }
+    let note = format!(
+        "This conversation ran in {}, which is gone, so it carries on in {}.",
+        cwd.display(),
+        instead.display()
+    );
+    Ok(ImportFolder { cwd: instead, note: Some(note) })
+}
+
 /// The main checkout of the repository a gone folder was a worktree of:
 /// `path` was in a current or legacy worktree folder, and `main` is still a main
 /// checkout.
@@ -2589,6 +2606,49 @@ mod tests {
         assert_eq!(gone_worktree_main(&main.join(".hal/worktrees/merged/sub")), Some(main.clone()));
         assert_eq!(gone_worktree_main(&main.join("gone")), None);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn an_import_from_a_gone_folder_carries_on_elsewhere() {
+        let tmp = std::env::temp_dir().join(format!("hal-import-{}", uuid::Uuid::new_v4()));
+        let here = tmp.join("here");
+        let project = tmp.join("project");
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let gone = tmp.join("gone");
+
+        // Still there: no note.
+        assert_eq!(
+            import_folder(&here, Some(&project), None),
+            Ok(ImportFolder { cwd: here.clone(), note: None })
+        );
+        // Gone: its project, then the fallback, saying so.
+        let moved = import_folder(&gone, Some(&project), Some(&here)).unwrap();
+        assert_eq!(moved.cwd, project);
+        assert!(moved.note.is_some_and(|n| n.contains(&*gone.to_string_lossy())));
+        assert_eq!(import_folder(&gone, Some(&gone), Some(&here)).unwrap().cwd, here);
+        // Nothing left to carry on in.
+        assert_eq!(
+            import_folder(&gone, None, Some(&tmp.join("also-gone"))),
+            Err(format!("{} is gone, and there's no folder to carry on in.", gone.display()))
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_move_folder_is_tidied() {
+        assert_eq!(
+            move_folder(Path::new("rel/dir")),
+            Err("Use a full path (rel/dir isn't one).".to_owned())
+        );
+        assert_eq!(move_folder(Path::new("/a/./b/")), Ok(PathBuf::from("/a/b")));
+        // `..` is resolved on the disk, so the folder before it must be there.
+        let tmp = std::env::temp_dir().canonicalize().unwrap();
+        let dir = tmp.join(format!("hal-move-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        assert_eq!(move_folder(&dir.join("sub/..")), Ok(dir.clone()));
+        assert!(move_folder(&dir.join("gone/..")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn test_resolve(

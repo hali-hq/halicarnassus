@@ -110,6 +110,32 @@ pub fn worktrees_folder(main: &Path) -> PathBuf {
     main.join(".hal/worktrees")
 }
 
+/// A new worktree to make: checked, not made yet (see [`new_worktree`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewWorktree {
+    /// The main checkout of the repository it's a worktree of.
+    pub main: PathBuf,
+    /// Its name, for the branch and the folder.
+    pub name: String,
+}
+
+/// The new worktree `name` (trimmed) of the repository `from` is in. Errors
+/// if the name won't do, `from` isn't in a git repository with a main
+/// checkout, or [`worktree_path`] is taken. Reads the disk, so not on the
+/// main thread.
+pub fn new_worktree(from: &Path, name: &str) -> Result<NewWorktree, String> {
+    let name = name.trim();
+    check_worktree_name(name)?;
+    let main = checkout(from).and_then(|c| c.main).ok_or_else(|| {
+        format!("{} isn't in a git repository with a main checkout.", from.display())
+    })?;
+    let path = worktree_path(&main, name);
+    if path.exists() {
+        return Err(format!("{} already exists.", path.display()));
+    }
+    Ok(NewWorktree { main, name: name.to_owned() })
+}
+
 /// Whether `name` will do as a branch and a folder name: what
 /// `git check-ref-format --branch` takes, kept to one path component.
 pub fn check_worktree_name(name: &str) -> Result<(), String> {
@@ -371,6 +397,30 @@ mod tests {
         let co = checkout(&wt).unwrap();
         assert_eq!(co.branch, None);
         assert_eq!(co.commit.as_ref().map(String::len), Some(7));
+    }
+
+    #[test]
+    fn a_new_worktree_is_checked_before_it_is_made() {
+        let (tmp, main) = repo();
+        std::fs::create_dir_all(main.join("sub")).unwrap();
+        // From anywhere in the repository, with the name trimmed.
+        assert_eq!(
+            new_worktree(&main.join("sub"), " feature "),
+            Ok(NewWorktree { main: main.clone(), name: "feature".to_owned() })
+        );
+        // From a worktree: the main checkout's.
+        let wt = add_worktree(&main, "feature").unwrap();
+        assert_eq!(new_worktree(&wt, "other").map(|n| n.main), Ok(main.clone()));
+        // Taken, a bad name, or not in a repository.
+        assert_eq!(
+            new_worktree(&main, "feature"),
+            Err(format!("{} already exists.", wt.display()))
+        );
+        assert!(new_worktree(&main, "a/b").is_err());
+        assert_eq!(
+            new_worktree(&tmp.0, "x"),
+            Err(format!("{} isn't in a git repository with a main checkout.", tmp.0.display()))
+        );
     }
 
     #[test]

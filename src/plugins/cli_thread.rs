@@ -224,13 +224,22 @@ pub async fn run(
                 return fail("Which folder? `hal thread move <id> <folder>`");
             }
             let folder = cwd.join(folder.trim());
+            let tidy = {
+                let folder = folder.clone();
+                cx.background_executor().spawn(async move { app_state::move_folder(&folder) })
+            };
+            let tidy = tidy.await;
             cx.update(|cx| {
                 let id = match find(&id, cx) {
                     Ok(thread) => thread.read(cx).id.clone(),
                     Err(err) => return fail(err),
                 };
+                let tidy = match tidy {
+                    Ok(tidy) => tidy,
+                    Err(err) => return fail(err),
+                };
                 match app_state::get(cx)
-                    .update(cx, |state, cx| state.move_thread_to_folder(&id, &folder, cx))
+                    .update(cx, |state, cx| state.move_thread_to_folder(&id, &tidy, cx))
                 {
                     Ok(()) => ok(format!("Moved {id} to {}.", folder.display())),
                     Err(err) => fail(err),
@@ -639,21 +648,34 @@ async fn new(
     cx: &mut AsyncApp,
 ) -> Reply {
     let dir = opts.cwd.as_deref().map_or_else(|| cwd.to_path_buf(), |d| cwd.join(d));
-    let dir = match dir.canonicalize() {
-        Ok(dir) if dir.is_dir() => dir,
-        _ => return fail(format!("{} isn't a folder.", dir.display())),
-    };
     let worktree = opts.worktree.take();
-    let instructions = match (opts.instructions.take(), opts.instructions_file.take()) {
-        (Some(_), Some(_)) => return fail("Give --instructions or --instructions-file, not both."),
-        (Some(text), None) => Some(text),
-        (None, Some(path)) => match super::fs::open_regular_file(&cwd.join(&path))
-            .and_then(|(file, _)| std::io::read_to_string(file))
-        {
-            Ok(text) => Some(text),
-            Err(err) => return fail(format!("Couldn't read {path}: {err}")),
-        },
-        (None, None) => None,
+    let given = (opts.instructions.take(), opts.instructions_file.take());
+    // The folder and the instructions file are on the disk: not on the main
+    // thread.
+    let base = cwd.to_path_buf();
+    let read = cx.background_executor().spawn(async move {
+        let dir = match dir.canonicalize() {
+            Ok(dir) if dir.is_dir() => dir,
+            _ => return Err(format!("{} isn't a folder.", dir.display())),
+        };
+        let instructions = match given {
+            (Some(_), Some(_)) => {
+                return Err("Give --instructions or --instructions-file, not both.".to_owned());
+            }
+            (Some(text), None) => Some(text),
+            (None, Some(path)) => match super::fs::open_regular_file(&base.join(&path))
+                .and_then(|(file, _)| std::io::read_to_string(file))
+            {
+                Ok(text) => Some(text),
+                Err(err) => return Err(format!("Couldn't read {path}: {err}")),
+            },
+            (None, None) => None,
+        };
+        Ok((dir, instructions))
+    });
+    let (dir, instructions) = match read.await {
+        Ok(read) => read,
+        Err(err) => return fail(err),
     };
     // What the prompt is from: the thread running `hal` (see `caller_sender`).
     let sender = cx.update(|cx| caller_sender(caller, cx));
@@ -710,15 +732,28 @@ async fn new(
     if let Err(err) = cx.update(|cx| super::cli::check_target(&show, cx)) {
         return fail(err);
     }
+    let worktree = match worktree {
+        Some(name) => {
+            let from = dir.clone();
+            let checked = cx
+                .background_executor()
+                .spawn(async move { crate::git::new_worktree(&from, &name) });
+            match checked.await {
+                Ok(worktree) => Some(worktree),
+                Err(err) => return fail(err),
+            }
+        }
+        None => None,
+    };
     let thread = cx.update(|cx| {
         let state = app_state::get(cx);
-        let thread = match &worktree {
-            Some(name) => state
-                .update(cx, |state, cx| state.start_in_worktree(&dir, name, None, setup, cx))?,
-            None => {
-                state.update(cx, |state, cx| state.start_thread_with(dir.clone(), None, setup, cx))
-            }
-        };
+        let thread =
+            match worktree {
+                Some(worktree) => state
+                    .update(cx, |state, cx| state.start_in_worktree(worktree, None, setup, cx))?,
+                None => state
+                    .update(cx, |state, cx| state.start_thread_with(dir.clone(), None, setup, cx)),
+            };
         if !prompt.trim().is_empty() {
             thread.update(cx, |t, cx| t.send_from(prompt.clone(), Vec::new(), sender, cx));
         }

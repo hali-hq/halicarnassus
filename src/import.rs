@@ -31,7 +31,7 @@ use std::{
     sync::{LazyLock, Mutex, MutexGuard},
 };
 
-use gpui::App;
+use gpui::{App, AppContext as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -285,8 +285,19 @@ struct Offered {
 /// How an import is going.
 #[derive(Clone, Debug)]
 enum Load {
+    /// Asked for (`import.load`), waiting for the importer to deliver it.
     Importing,
+    /// Delivered, becoming a thread (see [`create`]): a second delivery
+    /// isn't taken, so one offer makes one thread.
+    Creating,
     Failed(String),
+}
+
+impl Load {
+    /// Under way, as the importers' list shows it.
+    fn under_way(&self) -> bool {
+        matches!(self, Load::Importing | Load::Creating)
+    }
 }
 
 static OFFERED: LazyLock<Mutex<BTreeMap<String, Offered>>> = LazyLock::new(Default::default);
@@ -380,7 +391,9 @@ pub fn deliver(
             }
             _ => Ok(c),
         });
-    conversation.map(Some).inspect_err(|err| fail(plugin, id, err.clone()))
+    let conversation = conversation.inspect_err(|err| fail(plugin, id, err.clone()))?;
+    lock(&LOADS).insert((plugin.to_owned(), id.to_owned()), Load::Creating);
+    Ok(Some(conversation))
 }
 
 fn fail(plugin: &str, id: &str, error: String) {
@@ -449,8 +462,7 @@ pub fn importable(cx: &App) -> String {
                             let load = loads.get(&(plugin.clone(), offer.id.clone()));
                             Listed {
                                 offer,
-                                importing: thread.is_none()
-                                    && matches!(load, Some(Load::Importing)),
+                                importing: thread.is_none() && load.is_some_and(Load::under_way),
                                 failed: match load {
                                     Some(Load::Failed(err)) if thread.is_none() => {
                                         Some(err.clone())
@@ -507,7 +519,7 @@ pub fn refresh(cx: &mut App) {
 /// Ask `plugin` for its offer `id`.
 pub fn load(plugin: &str, id: &str, cx: &mut App) {
     let key = (plugin.to_owned(), id.to_owned());
-    if matches!(lock(&LOADS).get(&key), Some(Load::Importing)) {
+    if lock(&LOADS).get(&key).is_some_and(Load::under_way) {
         return;
     }
     lock(&LOADS).insert(key, Load::Importing);
@@ -518,22 +530,38 @@ pub fn load(plugin: &str, id: &str, cx: &mut App) {
     }
 }
 
-/// Make `plugin`'s delivered offer `id` a thread.
+/// Make `plugin`'s delivered offer `id` a thread, once the folder it carries
+/// on in is found off the main thread (see [`app_state::import_folder`]).
 pub fn create(plugin: &str, id: &str, conversation: Conversation, cx: &mut App) {
     let origin = ImportOrigin {
         plugin: plugin.to_owned(),
         id: id.to_owned(),
         session: conversation.session.clone(),
     };
-    let state = app_state::get(cx);
-    match state.update(cx, |state, cx| state.import_thread(origin, conversation, cx)) {
-        Ok(thread) => {
-            plugin_log!(plugin, "[import] {plugin} {id} is thread {thread}");
-            lock(&LOADS).remove(&(plugin.to_owned(), id.to_owned()));
-        }
-        Err(err) => fail(plugin, id, err),
-    }
-    registry::bump_epoch(cx);
+    let fallback = app_state::get(cx).read(cx).projects.first().map(|p| p.path.clone());
+    let (cwd, project) = (conversation.cwd.clone(), conversation.project.clone());
+    let folder = cx.background_spawn(async move {
+        app_state::import_folder(&cwd, project.as_deref(), fallback.as_deref())
+    });
+    cx.spawn(async move |cx| {
+        let folder = folder.await;
+        cx.update(|cx| {
+            let (plugin, id) = (origin.plugin.clone(), origin.id.clone());
+            match folder {
+                Ok(folder) => {
+                    let state = app_state::get(cx);
+                    let thread = state.update(cx, |state, cx| {
+                        state.import_thread(origin, conversation, folder, cx)
+                    });
+                    plugin_log!(plugin, "[import] {plugin} {id} is thread {thread}");
+                    lock(&LOADS).remove(&(plugin, id));
+                }
+                Err(err) => fail(&plugin, &id, err),
+            }
+            registry::bump_epoch(cx);
+        });
+    })
+    .detach();
 }
 
 #[cfg(test)]
@@ -642,5 +670,8 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(conversation.cwd, Path::new("/tmp"));
+        // Delivered: on its way to a thread, so a second delivery isn't taken.
+        assert!(lock(&LOADS).get(&key("y")).is_some_and(Load::under_way));
+        assert!(deliver("test.deliver", "y", Ok(r#"{"cwd": "/tmp"}"#.into())).is_err());
     }
 }

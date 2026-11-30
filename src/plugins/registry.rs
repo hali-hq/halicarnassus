@@ -2926,10 +2926,9 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                     plugin_log!(plugin_id, "[plugins] move-to-new-worktree: {err}");
                 }
             }
-            Effect::WorktreeThread { id, cwd, name, prompt, sender } => {
+            Effect::WorktreeThread { id, worktree, prompt, sender } => {
                 let made = state.update(cx, |s, cx| {
-                    let thread =
-                        s.start_in_worktree(&cwd, &name, Some(id), Default::default(), cx)?;
+                    let thread = s.start_in_worktree(worktree, Some(id), Default::default(), cx)?;
                     s.activate(thread.clone(), cx);
                     Ok::<_, String>(thread)
                 });

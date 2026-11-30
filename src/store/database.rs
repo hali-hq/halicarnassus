@@ -101,7 +101,7 @@ async fn writer(db: &Database) -> Result<Connection> {
 }
 
 async fn open(dir: &Path) -> Result<(Database, Index, bool)> {
-    fs::create_dir_all(dir)?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(NAME);
     let db = Builder::new_local(path.to_str().context("invalid database path")?).build().await?;
     let mut conn = writer(&db).await?;
@@ -176,8 +176,11 @@ async fn open(dir: &Path) -> Result<(Database, Index, bool)> {
         let backup = dir.join("conversations.imported.sqlite");
         let temporary = dir.join("conversations.imported.sqlite.tmp");
         fs::copy(&path, &temporary).context("backing up the imported conversations")?;
-        fs::File::open(&temporary)?.sync_all()?;
-        fs::rename(&temporary, backup)?;
+        fs::File::open(&temporary)
+            .and_then(|file| file.sync_all())
+            .with_context(|| format!("syncing {}", temporary.display()))?;
+        fs::rename(&temporary, &backup)
+            .with_context(|| format!("renaming {} to {}", temporary.display(), backup.display()))?;
         conn.execute("DELETE FROM settings WHERE key='import_backup_pending'", ()).await?;
     }
     let index = index_text(&conn).await?;
@@ -205,13 +208,14 @@ async fn import(c: &Connection, dir: &Path) -> Result<bool> {
     c.execute("INSERT INTO settings VALUES ('index',?)", [index.as_str()]).await?;
     ensure!(index_text(c).await? == index, "project index verification failed");
 
-    let entries = match fs::read_dir(dir.join("threads")) {
+    let threads = dir.join("threads");
+    let entries = match fs::read_dir(&threads) {
         Ok(entries) => Some(entries),
         Err(err) if err.kind() == ErrorKind::NotFound => None,
-        Err(err) => return Err(err.into()),
+        Err(err) => return Err(err).with_context(|| format!("reading {}", threads.display())),
     };
     for entry in entries.into_iter().flatten() {
-        let path = entry?.path();
+        let path = entry.with_context(|| format!("reading {}", threads.display()))?.path();
         if path.extension().is_none_or(|ext| ext != "json") {
             continue;
         }

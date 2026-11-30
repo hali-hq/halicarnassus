@@ -4,7 +4,7 @@
 //! while.
 //!
 //! ```sh
-//! HAL_DATA_DIR=/tmp/hal-remote HAL_REMOTE_TCP=47490 HAL_BACKGROUND=1 ./target/debug/halicarnassus &
+//! HAL_DATA_DIR=/tmp/hal-remote HAL_REMOTE_TCP=47490 HAL_BACKGROUND=1 target/debug/halicarnassus &
 //! # Settings → Mobile → Pair a phone → Copy link; then Allow on the Mac when it asks.
 //! cargo run --example remote_client -- pair 'HAL-PAIR-3 id=<mac id> code=<code> lan=<ip>:<port>'
 //! cargo run --example remote_client -- watch 10

@@ -228,7 +228,7 @@ fn copy_session(source: &Path, transcript: &Path, session_id: &str, target: &Pat
     let to = target_project.join(format!("{session_id}.jsonl"));
     let tmp = to.with_extension("jsonl.hal-tmp");
     std::fs::copy(transcript, &tmp).with_context(|| format!("copying {}", transcript.display()))?;
-    std::fs::rename(&tmp, &to)?;
+    std::fs::rename(&tmp, &to).with_context(|| format!("moving {} into place", to.display()))?;
     Ok(())
 }
 

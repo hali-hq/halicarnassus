@@ -21,6 +21,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use anyhow::Context as _;
 use futures::{
     StreamExt as _,
     channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
@@ -279,11 +280,11 @@ fn find_plugins(projects: &[PathBuf]) -> Vec<Found> {
 // checked into its repository. They load once the user trusts the project
 // (asked once per folder, the answer kept with capability approvals under
 // the project's path), and work only for threads inside that project
-// unless their manifest says `app-wide`. The crate's `Cargo.toml` says
-// `hal-sdk = { path = "../../sdk" }` on every machine. The app builds it
-// through a tree of its own ([`project_build_tree`]) where that path leads
-// to its SDK copy, and links `<project>/.halicarnassus/sdk` there too (and
-// gitignores it) for editors.
+// unless their manifest says `app-wide`. The crate's `Cargo.toml` gives
+// `hal-sdk` the same relative path on every machine, two folders up to
+// `.halicarnassus/sdk`. The app builds it through a tree of its own
+// ([`project_build_tree`]) where that path leads to its SDK copy, and links
+// `<project>/.halicarnassus/sdk` there too (and gitignores it) for editors.
 
 /// What the user is asked to allow for a project's plugins.
 pub const TRUST: &str = "project-plugins";
@@ -1835,9 +1836,12 @@ fn eject(key: &str, source: &Path) -> anyhow::Result<PathBuf> {
             *manifest = upstream::standalone_manifest(&String::from_utf8_lossy(manifest), &sdk)
                 .into_bytes();
         }
-        std::fs::create_dir_all(&dest)?;
-        upstream::write_files(&dest, &files)?;
-        upstream::record_base(key, source)?;
+        std::fs::create_dir_all(&dest)
+            .with_context(|| format!("couldn't create {}", dest.display()))?;
+        upstream::write_files(&dest, &files)
+            .with_context(|| format!("couldn't write {}", dest.display()))?;
+        upstream::record_base(key, source)
+            .with_context(|| format!("couldn't write {}", upstream::base_dir(key).display()))?;
     }
     Ok(dest)
 }
@@ -2069,68 +2073,133 @@ pub fn reset(id: &str, cx: &mut App) -> Result<PathBuf, String> {
 
 /// Scaffold a new plugin in the user's plugin folder and start building it.
 /// With `show`, its panel opens in a pane (showing a placeholder until the
-/// first build loads). Returns its id and folder.
-pub fn create_files(
+/// first build loads). The files are written off the main thread. Returns
+/// its id and folder.
+pub async fn create_files(
     name: &str,
     idea: &str,
     show: bool,
-    cx: &mut App,
+    cx: &mut AsyncApp,
 ) -> Result<(String, PathBuf), String> {
-    let name = if name.trim().is_empty() { "My plugin" } else { name.trim() };
-    let slug = {
-        let s: String = name
-            .to_lowercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
-        let s = s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
-        if s.is_empty() { "plugin".to_owned() } else { s }
-    };
-    let mut dir = user_dir().join(&slug);
-    let mut n = 2;
-    while dir.exists() {
-        dir = user_dir().join(format!("{slug}-{n}"));
-        n += 1;
-    }
+    let (name, idea) = (plugin_name(name).to_owned(), idea.to_owned());
+    let (crate_name, dir) =
+        cx.background_executor().spawn(async move { scaffold_new(&name, &idea) }).await?;
+    let id = format!("user.{crate_name}");
+    cx.update(|cx| {
+        let wasm = wasm_path(&user_target_dir(), &crate_name);
+        cx.update_global::<PluginRegistry, _>(|r, _| {
+            r.entries.push(PluginEntry::new(
+                crate_name.clone(),
+                Origin::User,
+                Some(dir.clone()),
+                wasm,
+            ));
+        });
+        reload(crate_name, Origin::User, cx);
+        if show {
+            registry::open(
+                format!("panel:{id}/main"),
+                super::runtime::t::Placement::Beside,
+                "hal",
+                cx,
+            );
+        }
+    });
+    Ok((id, dir))
+}
+
+/// The name a new plugin goes by: `name`, or a stand-in when it's blank.
+fn plugin_name(name: &str) -> &str {
+    if name.trim().is_empty() { "My plugin" } else { name.trim() }
+}
+
+/// The crate name for a new plugin called `name`: its letters and digits in
+/// lower case, the rest made hyphens.
+fn plugin_slug(name: &str) -> String {
+    let s: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let s = s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+    if s.is_empty() { "plugin".to_owned() } else { s }
+}
+
+/// Write a new plugin called `name` into the first free folder of the
+/// user's plugin folder named after it ([`plugin_slug`], then `-2`, `-3`..).
+/// Returns its crate name and folder. Touches the disk: not on the main
+/// thread.
+fn scaffold_new(name: &str, idea: &str) -> Result<(String, PathBuf), String> {
+    let slug = plugin_slug(name);
+    let dir = claim_folder(&user_dir(), &slug)
+        .map_err(|e| format!("Couldn't create the plugin: {e:#}"))?;
     let crate_name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let id = format!("user.{crate_name}");
-    scaffold(&dir, &crate_name, &id, name, idea)
-        .map_err(|e| format!("Couldn't create the plugin: {e:#}"))?;
-    let wasm = wasm_path(&user_target_dir(), &crate_name);
-    cx.update_global::<PluginRegistry, _>(|r, _| {
-        r.entries.push(PluginEntry::new(crate_name.clone(), Origin::User, Some(dir.clone()), wasm));
-    });
-    reload(crate_name, Origin::User, cx);
-    if show {
-        registry::open(format!("panel:{id}/main"), super::runtime::t::Placement::Beside, "hal", cx);
+    if let Err(err) = scaffold(&dir, &crate_name, &id, name, idea) {
+        // The folder is new (`claim_folder` made it), so nothing else is in
+        // it: gone, the next try gets the same name.
+        if let Err(cleanup) = std::fs::remove_dir_all(&dir) {
+            log!("[plugins] couldn't remove {}: {cleanup}", dir.display());
+        }
+        return Err(format!("Couldn't create the plugin: {err:#}"));
     }
-    Ok((id, dir))
+    Ok((crate_name, dir))
+}
+
+/// Make the first of `<parent>/<slug>`, `<slug>-2`, `<slug>-3`.. that isn't
+/// there yet. Made, not just looked for, so two plugins created at once
+/// each get a folder of their own.
+fn claim_folder(parent: &Path, slug: &str) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("couldn't create {}", parent.display()))?;
+    let mut dir = parent.join(slug);
+    let mut n = 2;
+    loop {
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                dir = parent.join(format!("{slug}-{n}"));
+                n += 1;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("couldn't create {}", dir.display()));
+            }
+        }
+    }
 }
 
 /// Scaffold a new plugin, open its panel in a pane, and ask the agent to build it.
 pub fn create(name: &str, idea: &str, cx: &mut App) {
-    let (id, dir) = match create_files(name, idea, true, cx) {
-        Ok(created) => created,
-        Err(err) => {
-            log!("[plugins] {err}");
-            return;
-        }
-    };
-    let message = format!(
-        "Build this plugin: {idea}\n\n(This folder has a skeleton that already builds and is \
-         showing in the app as the panel “{id}/main”, in a pane of its own.)"
-    );
-    let title = if name.trim().is_empty() { "My plugin" } else { name.trim() };
-    let state = app_state::get(cx);
-    state.update(cx, |s, cx| s.open_plugin_thread(&id, dir, title.to_owned(), Some(message), cx));
+    let (name, idea) = (name.to_owned(), idea.to_owned());
+    cx.spawn(async move |cx| {
+        let (id, dir) = match create_files(&name, &idea, true, cx).await {
+            Ok(created) => created,
+            Err(err) => {
+                log!("[plugins] {err}");
+                return;
+            }
+        };
+        let message = format!(
+            "Build this plugin: {idea}\n\n(This folder has a skeleton that already builds and \
+             is showing in the app as the panel “{id}/main”, in a pane of its own.)"
+        );
+        let title = plugin_name(&name).to_owned();
+        cx.update(|cx| {
+            let state = app_state::get(cx);
+            state.update(cx, |s, cx| s.open_plugin_thread(&id, dir, title, Some(message), cx));
+        });
+    })
+    .detach();
 }
 
 fn scaffold(dir: &Path, crate_name: &str, id: &str, name: &str, idea: &str) -> anyhow::Result<()> {
     let sdk = upstream::user_sdk_dir()
         .ok_or_else(|| anyhow::anyhow!("the plugin SDK isn't available"))?;
-    std::fs::create_dir_all(dir.join("src"))?;
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).with_context(|| format!("couldn't create {}", src.display()))?;
+    let manifest = dir.join("Cargo.toml");
     std::fs::write(
-        dir.join("Cargo.toml"),
+        &manifest,
         format!(
             r#"[package]
 name = "{crate_name}"
@@ -2154,15 +2223,17 @@ panic = "abort"
 "#,
             sdk = sdk.display().to_string()
         ),
-    )?;
+    )
+    .with_context(|| format!("couldn't write {}", manifest.display()))?;
     let doc = idea.lines().fold(String::new(), |mut doc, l| {
         doc.push_str("//! ");
         doc.push_str(l);
         doc.push('\n');
         doc
     });
+    let lib = src.join("lib.rs");
     std::fs::write(
-        dir.join("src/lib.rs"),
+        &lib,
         format!(
             r#"//! {name}
 //!
@@ -2197,7 +2268,8 @@ export_plugin!(Plugin_);
 "#,
             idea_short = idea.lines().next().unwrap_or_default(),
         ),
-    )?;
+    )
+    .with_context(|| format!("couldn't write {}", lib.display()))?;
     Ok(())
 }
 
@@ -2220,6 +2292,25 @@ pub fn plugin_thread_prompt(plugin_id: &str, dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_plugin_is_named_for_its_folder() {
+        assert_eq!(plugin_name("  "), "My plugin");
+        assert_eq!(plugin_name(" Clock "), "Clock");
+        assert_eq!(plugin_slug("My plugin"), "my-plugin");
+        assert_eq!(plugin_slug("Git — log!  2"), "git-log-2");
+        assert_eq!(plugin_slug("✨"), "plugin");
+    }
+
+    #[test]
+    fn a_new_plugin_gets_a_folder_of_its_own() {
+        let parent = std::env::temp_dir().join(format!("hal-claim-{}", uuid::Uuid::new_v4()));
+        assert_eq!(claim_folder(&parent, "clock").unwrap(), parent.join("clock"));
+        assert_eq!(claim_folder(&parent, "clock").unwrap(), parent.join("clock-2"));
+        std::fs::write(parent.join("clock-3"), "").unwrap();
+        assert_eq!(claim_folder(&parent, "clock").unwrap(), parent.join("clock-4"));
+        let _ = std::fs::remove_dir_all(&parent);
+    }
 
     #[test]
     fn only_a_project_said_no_to_loses_its_plugins() {

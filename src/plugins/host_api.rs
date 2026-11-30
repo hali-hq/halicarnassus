@@ -626,8 +626,12 @@ impl Host for HostState {
     }
     fn move_thread_to_folder(&mut self, id: String, folder: String) -> Result<(), String> {
         self.drive_threads("move threads to another folder")?;
+        // The plugin waits for the answer, so a `..` in the path is resolved
+        // here, on the main thread; a full path without one doesn't touch
+        // the disk.
+        let folder = app_state::move_folder(Path::new(&folder))?;
         let cx = self.app();
-        let (_, folder) = app_state::get(cx).read(cx).check_move(&id, Path::new(&folder), cx)?;
+        let (_, folder) = app_state::get(cx).read(cx).check_move(&id, &folder, cx)?;
         self.effects.push(Effect::MoveThreadToFolder(id, folder));
         Ok(())
     }
@@ -682,19 +686,10 @@ impl Host for HostState {
         if !prompt.trim().is_empty() {
             self.drive_threads("send messages to threads")?;
         }
-        let cwd = PathBuf::from(cwd);
-        let name = name.trim().to_owned();
-        git::check_worktree_name(&name)?;
-        let main = git::checkout(&cwd).and_then(|c| c.main).ok_or_else(|| {
-            format!("{} isn't in a git repository with a main checkout.", cwd.display())
-        })?;
-        let path = git::worktree_path(&main, &name);
-        if path.exists() {
-            return Err(format!("{} already exists.", path.display()));
-        }
+        let worktree = git::new_worktree(Path::new(&cwd), &name)?;
         let id = uuid::Uuid::new_v4().to_string();
         let sender = self.sender();
-        self.effects.push(Effect::WorktreeThread { id: id.clone(), cwd, name, prompt, sender });
+        self.effects.push(Effect::WorktreeThread { id: id.clone(), worktree, prompt, sender });
         Ok(id)
     }
     fn send(&mut self, thread: String, text: String, attachments: Vec<t::Attachment>) {

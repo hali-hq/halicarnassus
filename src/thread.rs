@@ -2124,23 +2124,18 @@ impl Thread {
         cx.notify();
     }
 
-    /// Before its first message, have the thread work in a new git worktree
-    /// of its repository, `<main checkout>/.hal/worktrees/<name>` (see
-    /// [`Thread::make_worktree`] for who makes it). Returns its folder.
+    /// Before its first message, have the thread work in the new git
+    /// worktree `worktree`, `<main checkout>/.hal/worktrees/<name>` (see
+    /// [`Thread::make_worktree`] for who makes it). [`git::new_worktree`]
+    /// checks it first, off the main thread.
     pub fn move_to_new_worktree(
         &mut self,
-        name: &str,
+        worktree: git::NewWorktree,
         cx: &mut Context<Self>,
-    ) -> Result<PathBuf, String> {
-        let main = self.worktree_main()?;
-        let name = name.trim();
-        git::check_worktree_name(name)?;
-        let path = git::worktree_path(&main, name);
-        if path.exists() {
-            return Err(format!("{} already exists.", path.display()));
-        }
-        self.make_worktree(main, name.to_owned(), cx);
-        Ok(path)
+    ) -> Result<(), String> {
+        self.ensure_fresh_for_worktree()?;
+        self.make_worktree(worktree.main, worktree.name, cx);
+        Ok(())
     }
 
     /// [`Thread::move_to_new_worktree`] for a thread about to send `text`,
@@ -2212,7 +2207,7 @@ impl Thread {
     }
 
     /// The main checkout of the repository an untouched thread is in, for
-    /// [`Thread::move_to_new_worktree`].
+    /// [`Thread::move_to_titled_worktree`].
     fn worktree_main(&self) -> Result<PathBuf, String> {
         self.ensure_fresh_for_worktree()?;
         git::checkout(&self.cwd).and_then(|c| c.main).ok_or_else(|| {

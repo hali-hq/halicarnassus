@@ -23,6 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
 /// A running session's process.
@@ -112,7 +113,8 @@ fn save(mine: &[Entry], on_disk: impl IntoIterator<Item = Entry>) {
     }
     let result = serde_json::to_vec(&entries).map_err(anyhow::Error::from).and_then(|bytes| {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("couldn't create {}", dir.display()))?;
         }
         crate::store::write_atomic(&path, &bytes)
     });

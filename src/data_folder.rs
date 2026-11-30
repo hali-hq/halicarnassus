@@ -15,6 +15,7 @@ use std::{
     process::{Command, Stdio},
 };
 
+use anyhow::Context as _;
 use gpui::App;
 
 use crate::locations::{self, DataChoice, OTHER_APP_NAME};
@@ -166,22 +167,27 @@ fn prepare_reset(dir: &Path) -> anyhow::Result<()> {
     let token = uuid::Uuid::new_v4();
     let marker = dir.join(format!(".reset-{token}"));
     use std::io::Write as _;
-    std::fs::File::create_new(&marker)?.write_all(profile_id(&dir.metadata()?).as_bytes())?;
+    let id = profile_id(&metadata(dir)?);
+    std::fs::File::create_new(&marker)
+        .and_then(|mut file| file.write_all(id.as_bytes()))
+        .with_context(|| format!("Writing {}", marker.display()))?;
     if let Err(err) = spawn_relaunch(&[RESET_ARG, &token.to_string()]) {
-        std::fs::remove_file(marker)?;
+        std::fs::remove_file(&marker).with_context(|| format!("Removing {}", marker.display()))?;
         return Err(err.into());
     }
     Ok(())
 }
 
 fn validate_reset_dir(dir: &Path) -> anyhow::Result<()> {
+    let own = |path: &Path| {
+        path.symlink_metadata().with_context(|| format!("Reading {}", path.display()))
+    };
     anyhow::ensure!(
-        dir.symlink_metadata()?.is_dir()
-            && dir.join(crate::store::database::NAME).symlink_metadata()?.is_file(),
+        own(dir)?.is_dir() && own(&dir.join(crate::store::database::NAME))?.is_file(),
         "Expected an app data directory with its own conversation database."
     );
     if !managed_profile(dir) {
-        let id = profile_id(&dir.metadata()?);
+        let id = profile_id(&metadata(dir)?);
         anyhow::ensure!(
             std::fs::read_to_string(dir.join(DEDICATED)).is_ok_and(|saved| saved == id),
             "This custom folder wasn't created as an empty app profile. For reset testing, start with an empty data folder."
@@ -200,21 +206,30 @@ fn profile_id(meta: &std::fs::Metadata) -> String {
     format!("{}:{}", meta.dev(), meta.ino())
 }
 
+/// `path`'s metadata, through symlinks, saying which path failed.
+fn metadata(path: &Path) -> anyhow::Result<std::fs::Metadata> {
+    path.metadata().with_context(|| format!("Reading {}", path.display()))
+}
+
 /// Lock the directory itself, before either a new database or socket exists.
 /// Mark an empty custom profile so a later reset can distinguish it from
 /// an arbitrary existing directory supplied via HAL_DATA_DIR.
 pub fn lock_profile(dir: &Path) -> anyhow::Result<std::fs::File> {
-    std::fs::create_dir_all(dir)?;
-    let file = std::fs::File::open(dir)?;
+    std::fs::create_dir_all(dir).with_context(|| format!("Creating {}", dir.display()))?;
+    let file = std::fs::File::open(dir).with_context(|| format!("Opening {}", dir.display()))?;
     file.try_lock().map_err(|e| anyhow::anyhow!("Could not lock {}: {e}", dir.display()))?;
-    let opened = file.metadata()?;
-    let current = dir.metadata()?;
+    let opened = file.metadata().with_context(|| format!("Reading {}", dir.display()))?;
+    let current = metadata(dir)?;
     anyhow::ensure!(
         (current.dev(), current.ino()) == (opened.dev(), opened.ino()),
         "Another launch replaced the data folder."
     );
-    if !managed_profile(dir) && dir.read_dir()?.next().is_none() {
-        std::fs::write(dir.join(DEDICATED), profile_id(&opened))?;
+    if !managed_profile(dir)
+        && dir.read_dir().with_context(|| format!("Reading {}", dir.display()))?.next().is_none()
+    {
+        let marker = dir.join(DEDICATED);
+        std::fs::write(&marker, profile_id(&opened))
+            .with_context(|| format!("Writing {}", marker.display()))?;
     }
     Ok(file)
 }
@@ -222,7 +237,6 @@ pub fn lock_profile(dir: &Path) -> anyhow::Result<std::fs::File> {
 /// Called only at cold launch, with exclusive access and before opening the
 /// store. Detach the whole old profile at once, including legacy imports.
 pub fn finish_reset(dir: &Path, token: &str) -> anyhow::Result<std::fs::File> {
-    use anyhow::Context as _;
     validate_reset_dir(dir)?;
     let token = confirmed_token(dir, token)?;
     crate::live::stop_leftovers();
@@ -245,16 +259,18 @@ fn confirmed_token(dir: &Path, token: &str) -> anyhow::Result<uuid::Uuid> {
     let marker = dir.join(format!(".reset-{token}"));
     anyhow::ensure!(
         marker.symlink_metadata().is_ok_and(|m| m.is_file())
-            && std::fs::read_to_string(marker)? == profile_id(&dir.metadata()?),
+            && std::fs::read_to_string(&marker)
+                .with_context(|| format!("Reading {}", marker.display()))?
+                == profile_id(&metadata(dir)?),
         "This profile has no matching reset confirmation."
     );
     Ok(token)
 }
 
 fn replace_profile(dir: &Path, token: uuid::Uuid) -> anyhow::Result<std::fs::File> {
-    use anyhow::Context as _;
     let old = dir.with_file_name(format!(".erased-profile-{token}"));
-    anyhow::ensure!(!old.try_exists()?, "Reset folder {} already exists.", old.display());
+    let taken = old.try_exists().with_context(|| format!("Checking {}", old.display()))?;
+    anyhow::ensure!(!taken, "Reset folder {} already exists.", old.display());
     std::fs::rename(dir, &old).context("Moving the old profile aside")?;
     // Even if another launch acquires the new folder first, the retired
     // profile is ours alone. Never delete from the active path.

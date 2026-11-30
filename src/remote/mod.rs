@@ -2797,10 +2797,12 @@ async fn new_thread(
     let mode = new_thread_mode(mode)?;
     let projects = project_paths(cx);
     let auto_worktree = worktree.is_none() && new_worktree;
-    let (dir, auto_main) = cx
+    let (dir, named, auto_main) = cx
         .background_executor()
         .spawn(async move {
             let dir = project_folder(&cwd, &projects)?;
+            // Reported below, once the device is known to be allowed.
+            let named = worktree.map(|name| crate::git::new_worktree(&dir, &name));
             let auto_main = if auto_worktree {
                 let main = crate::git::checkout(&dir).and_then(|c| c.main).ok_or_else(|| {
                     format!("{} isn't in a git repository with a main checkout.", dir.display())
@@ -2809,7 +2811,7 @@ async fn new_thread(
             } else {
                 None
             };
-            Ok::<_, String>((dir, auto_main))
+            Ok::<_, String>((dir, named, auto_main))
         })
         .await?;
     cx.update(|cx| {
@@ -2817,9 +2819,10 @@ async fn new_thread(
         let attachments = take_uploads(device, &images, cx)?;
         let setup = app_state::NewThread { model, effort, mode, title, ..Default::default() };
         let state = app_state::get(cx);
-        let thread = match (&worktree, auto_main) {
-            (Some(name), _) => {
-                state.update(cx, |s, cx| s.start_in_worktree(&dir, name, None, setup, cx))?
+        let thread = match (named, auto_main) {
+            (Some(named), _) => {
+                let named = named?;
+                state.update(cx, |s, cx| s.start_in_worktree(named, None, setup, cx))?
             }
             (None, Some(main)) => {
                 let thread =

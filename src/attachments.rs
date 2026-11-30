@@ -73,9 +73,9 @@ pub fn import_file(path: &Path) -> Result<Attachment> {
 pub fn store_bytes(bytes: Vec<u8>, media_type: &str, name: String) -> Result<Attachment> {
     let (bytes, media_type) = fit_for_api(bytes, media_type)?;
     let dir = store::attachments_dir();
-    std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("couldn't create {}", dir.display()))?;
     let path = dir.join(format!("{}.{}", uuid::Uuid::new_v4(), extension_for(&media_type)));
-    std::fs::write(&path, bytes)?;
+    std::fs::write(&path, bytes).with_context(|| format!("couldn't write {}", path.display()))?;
     Ok(Attachment { path, media_type, name })
 }
 

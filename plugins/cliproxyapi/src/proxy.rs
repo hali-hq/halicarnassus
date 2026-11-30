@@ -7,7 +7,8 @@
 //!
 //! No I/O here: `lib.rs` sends the requests and hands the answers over.
 //! Ported from the user plugin `user.cliproxy`; the grant rules follow the
-//! proxy's own panel (`cliproxyapi-panel/src/services/api/claudeResetGrants.ts`).
+//! proxy's own panel (`claudeResetGrants.ts`, in `src/services/api` of the
+//! `cliproxyapi-panel` repository).
 
 use hal_sdk::allowance::{AttemptState, Balance, Bucket};
 use hal_sdk::json::Value;

@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
+use anyhow::Context as _;
 use gpui::{
     App, AppContext as _, Context, ImageCacheError, ImageCacheProvider, Img, RenderImage, Resource,
     SharedString, Task, Window, img,
@@ -67,7 +68,10 @@ impl Thumbnail {
 }
 
 fn decode(path: &Path) -> anyhow::Result<RenderImage> {
-    let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
+    let mut decoder = image::ImageReader::open(path)
+        .and_then(image::ImageReader::with_guessed_format)
+        .with_context(|| format!("couldn't open {}", path.display()))?
+        .into_decoder()?;
     let orientation = decoder.orientation()?;
     let mut source = image::DynamicImage::from_decoder(decoder)?;
     source.apply_orientation(orientation);
