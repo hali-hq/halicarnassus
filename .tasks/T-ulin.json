@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1796060073,
+  "description": "The desktop sidebar now lists a project's threads by activity (a thread's activity counts its subthreads'), with pinned threads first in the user's order (`project.pinned`, `pin-thread`/`unpin-thread`). The phone drawer (`src/remote/convert.rs` ~103, `mobile/core/src/views.rs` ~65) still sends and shows `project.threads` in creation order, with no pins, and its doc comment still says \"in the user's order\". Bring it in line: send `pinned` and each row's subtree activity (or the order the sidebar computes), and show pinned threads first.",
+  "id": "T-ulin",
+  "labels": [
+    "mobile"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Phone drawer: list threads by activity, with pins, like the desktop sidebar",
+  "updated": 1796060073
+}
