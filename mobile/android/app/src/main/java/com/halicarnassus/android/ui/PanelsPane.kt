@@ -1,5 +1,6 @@
 package com.halicarnassus.android.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -63,10 +64,49 @@ import com.halicarnassus.core.ConnectionState
 import com.halicarnassus.core.PanelInfo
 import com.halicarnassus.core.PanelScope
 import com.halicarnassus.core.ProjectInfo
+import com.halicarnassus.core.UiKind
 import com.halicarnassus.core.UiScroll
 import com.halicarnassus.core.UiTree
 import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.StateFlow
+
+/** Known in-panel back action names across built-in and project phone plugins. */
+private val PANEL_BACK_ACTIONS = setOf("back", "phone:back", "source:overview")
+
+/**
+ * Finds the in-panel back action of a mounted plugin detail view (e.g. Tasks'
+ * `"back"`, Agents/Background's `"phone:back"`, Token usage's `"source:overview"`,
+ * or any clickable control containing an `"arrow-left"` icon), so Android system
+ * Back steps back to the panel's list instead of closing the screen or app.
+ */
+internal fun findPanelBackAction(tree: UiTree): String? {
+    val nodes = tree.nodes
+    if (nodes.isEmpty()) return null
+    val visited = BooleanArray(nodes.size)
+    // Prefer an explicit known back action in the reachable tree; otherwise fall
+    // back to the innermost clickable non-`app:` control wrapping `arrow-left`.
+    var arrowFallback: String? = null
+    fun dfs(idx: Int): Pair<Boolean, String?> {
+        if (idx !in nodes.indices || visited[idx]) return false to null
+        visited[idx] = true
+        val node = nodes[idx]
+        val tap = node.onTap
+        if (tap != null && tap in PANEL_BACK_ACTIONS) return true to tap
+        var hasArrow = (node.kind as? UiKind.Icon)?.name == "arrow-left"
+        for (child in node.children) {
+            val childIdx = child.toInt()
+            val (childArrow, known) = dfs(childIdx)
+            if (known != null) return true to known
+            if (childArrow) hasArrow = true
+        }
+        if (arrowFallback == null && hasArrow && tap != null && !tap.startsWith("app:")) {
+            arrowFallback = tap
+        }
+        return hasArrow to null
+    }
+    val (_, known) = dfs(tree.root.toInt())
+    return known ?: arrowFallback
+}
 
 /** Picks the active panel for a project: [selectedShow] if still present, else the first panel. */
 internal fun resolveSelectedPanel(panels: List<PanelInfo>, selectedShow: String?): PanelInfo? {
@@ -249,6 +289,8 @@ fun PanelsPane(
     host: PanelsHost,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    /** Whether Android system Back should step back inside a detail view of this pane. */
+    handleBack: Boolean = false,
 ) {
     val colors = HalTheme.colors
     val density = LocalDensity.current
@@ -362,6 +404,7 @@ fun PanelsPane(
                     machine = machine,
                     host = host,
                     connection = connection,
+                    handleBack = handleBack,
                 )
             }
         }
@@ -396,6 +439,8 @@ internal fun MountedPanelView(
     connection: ConnectionState,
     /** Room below the panel's scrolling content, to scroll clear of a bar floating over it. */
     bottomContentPadding: Dp = 0.dp,
+    /** Intercept Android system Back when the rendered tree offers a detail back action. */
+    handleBack: Boolean = false,
 ) {
     val mountKey = remember(show, scope, threadId) { panelMountKey(show, scope, threadId) }
     var retryToken by remember(mountKey) { mutableIntStateOf(0) }
@@ -410,6 +455,15 @@ internal fun MountedPanelView(
         val viewState = mountedFlow?.collectAsStateWithLifecycle()?.value ?: MountedViewState.Loading
         val cached = host.cached(mountKey)
         val isOffline = connection !is ConnectionState.Connected
+        val readyTree = (viewState as? MountedViewState.Ready)?.tree
+        val backAction = remember(readyTree) { readyTree?.let(::findPanelBackAction) }
+        BackHandler(
+            enabled = handleBack && !isOffline && readyTree != null && backAction != null && host.expanded == null,
+        ) {
+            if (readyTree != null && backAction != null) {
+                machine.viewAction(readyTree.view, backAction)
+            }
+        }
 
         when (viewState) {
             is MountedViewState.Ready -> {

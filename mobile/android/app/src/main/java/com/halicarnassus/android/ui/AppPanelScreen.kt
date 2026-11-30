@@ -148,6 +148,7 @@ fun AppPanelScreen(
                     machine = machine,
                     host = host,
                     connection = connection,
+                    handleBack = showNotices,
                 )
             }
         }

@@ -299,6 +299,7 @@ fun ProjectHubScreen(
                                 host = host,
                                 connection = connection,
                                 bottomContentPadding = if (barVisible) PanelBottomRoom else 0.dp,
+                                handleBack = showNotices,
                             )
                         }
                     }

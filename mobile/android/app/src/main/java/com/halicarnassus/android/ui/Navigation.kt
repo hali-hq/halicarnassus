@@ -452,6 +452,10 @@ private fun PairedNav(
                     Box(Modifier.fillMaxSize().then(if (showProjects) Hidden else Modifier)) {
                         if (appPanel != null) {
                             val (machine, open) = appPanel
+                            // Registered before AppPanelScreen so an in-panel detail back
+                            // button wins over closing the panel, and ProjectsOverlay wins
+                            // over both when open.
+                            BackHandler(enabled = !showProjects, onBack = closePanel)
                             key(panelKey) {
                                 CompositionLocalProvider(
                                     LocalViewModelStoreOwner provides panelStore,
@@ -467,8 +471,6 @@ private fun PairedNav(
                                     )
                                 }
                             }
-                            // Back from an app panel: the hub it was opened over.
-                            BackHandler(onBack = closePanel)
                         } else {
                             saveable.SaveableStateProvider("home") {
                                 HomePane(
@@ -672,6 +674,7 @@ private fun HomePane(
                             catalogLoaded = tp.catalogLoaded,
                             host = panelsVm.host,
                             onClose = { pane.animatePanels(false) },
+                            handleBack = !showProjects && !pane.sideBySide && pane.panelsOpen && !pane.drawerOpen,
                         )
                     }
                 }

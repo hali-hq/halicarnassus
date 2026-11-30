@@ -3,6 +3,17 @@ package com.halicarnassus.android.ui
 import com.halicarnassus.android.data.MountedViewState
 import com.halicarnassus.core.PanelInfo
 import com.halicarnassus.core.PanelScope
+import com.halicarnassus.core.UiDirection
+import com.halicarnassus.core.UiKind
+import com.halicarnassus.core.UiNode
+import com.halicarnassus.core.UiPosition
+import com.halicarnassus.core.UiScroll
+import com.halicarnassus.core.UiSides
+import com.halicarnassus.core.UiStyle
+import com.halicarnassus.core.UiText
+import com.halicarnassus.core.UiTextAlign
+import com.halicarnassus.core.UiTree
+import com.halicarnassus.core.UiWeight
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -86,5 +97,106 @@ class PanelsPaneTest {
         assertEquals("panel:a/b", panelMountKey("panel:a/b", PanelScope.PROJECT, "t-1"))
         assertEquals("panel:a/b@t-1", panelMountKey("panel:a/b", PanelScope.THREAD, "t-1"))
         assertEquals("panel:a/b@t-2", panelMountKey("panel:a/b", PanelScope.THREAD, "t-2"))
+    }
+
+    private fun emptyStyle(): UiStyle = UiStyle(
+        direction = UiDirection.COLUMN,
+        wrap = false,
+        grow = 0f,
+        shrink = 1f,
+        gap = 0f,
+        alignItems = null,
+        justify = null,
+        alignSelf = null,
+        width = null,
+        height = null,
+        minWidth = null,
+        minHeight = null,
+        maxWidth = null,
+        maxHeight = null,
+        aspectRatio = null,
+        padding = UiSides(0f, 0f, 0f, 0f),
+        margin = UiSides(0f, 0f, 0f, 0f),
+        position = UiPosition.RELATIVE,
+        top = null,
+        right = null,
+        bottom = null,
+        left = null,
+        overflowHidden = false,
+        scroll = UiScroll.NONE,
+        background = null,
+        border = UiSides(0f, 0f, 0f, 0f),
+        borderColor = null,
+        radius = 0f,
+        shadow = false,
+        opacity = 1f,
+        objectCover = false,
+        panZoom = false,
+        text = UiText(
+            color = 0xFFFFFFFFu,
+            size = null,
+            weight = UiWeight.NORMAL,
+            mono = false,
+            italic = false,
+            lineHeight = null,
+            truncate = false,
+            align = UiTextAlign.START,
+            nowrap = false,
+            underline = false,
+            strikethrough = false,
+        ),
+    )
+
+    private fun node(
+        key: String,
+        kind: UiKind = UiKind.Container,
+        children: List<UInt> = emptyList(),
+        onTap: String? = null,
+    ): UiNode = UiNode(
+        kind = kind,
+        key = key,
+        style = emptyStyle(),
+        children = children,
+        onTap = onTap,
+        onLongPress = null,
+        tooltip = null,
+    )
+
+    private fun tree(vararg nodes: UiNode, root: UInt = 0u): UiTree = UiTree(
+        view = 1uL,
+        rev = 1uL,
+        root = root,
+        nodes = nodes.toList(),
+    )
+
+    @Test
+    fun findPanelBackActionFindsKnownAndArrowLeftBackButtons() {
+        assertNull(findPanelBackAction(tree()))
+        assertNull(findPanelBackAction(tree(node("open", onTap = "open:T-1"))))
+        assertEquals("back", findPanelBackAction(tree(node("b", onTap = "back"))))
+        assertEquals("phone:back", findPanelBackAction(tree(node("b", onTap = "phone:back"))))
+        assertEquals("source:overview", findPanelBackAction(tree(node("b", onTap = "source:overview"))))
+
+        // Realistic top-down pre-order tree (root = 0, parent before children) with nested clickables:
+        // picks the innermost clickable control wrapping arrow-left.
+        val genericTree = tree(
+            node("root", children = listOf(1u), onTap = "outer:ignored"),
+            node("btn", children = listOf(2u), onTap = "custom:list"),
+            node("ic", kind = UiKind.Icon("arrow-left")),
+        )
+        assertEquals("custom:list", findPanelBackAction(genericTree))
+
+        // Local app: actions are never treated as plugin back actions.
+        val appActionTree = tree(
+            node("btn", children = listOf(1u), onTap = "app:expand-vector:x"),
+            node("ic", kind = UiKind.Icon("arrow-left")),
+        )
+        assertNull(findPanelBackAction(appActionTree))
+
+        // Malformed OOB, UInt.MAX_VALUE, and cyclic indices do not crash or loop.
+        val cyclicTree = tree(
+            node("root", children = listOf(0u, 99u, UInt.MAX_VALUE)),
+        )
+        assertNull(findPanelBackAction(cyclicTree))
     }
 }
