@@ -13,9 +13,11 @@
 //! - **Sessions:** `agent.start` spawns `agy acp`, logs in (`authenticate`)
 //!   and opens a session (`session/new`) or picks one up
 //!   (`session/resume`); its id is the session id the app resumes by. A
-//!   message starts a turn (`session/prompt`). ACP can't add to a running
-//!   turn, so a message sent meanwhile waits for it to end and starts the
-//!   next; the agent's echo says when it was read. Model, thinking level
+//!   message starts a turn (`session/prompt`). One sent while a turn runs
+//!   steers it: it's another `session/prompt`, which `agy` reads at the
+//!   turn's next step. `agy` then answers the earlier request at once and
+//!   the newest one carries the rest of the turn, so only the newest ends
+//!   it ([`Sess::steer`]). Model, thinking level
 //!   and mode are session config options. Approvals are permission cards, and
 //!   `ask_question` form elicitations (`elicitation/create`) are `AskUserQuestion`
 //!   cards.
@@ -156,16 +158,20 @@ struct Sess {
     config_queue: Vec<(String, String)>,
     /// A `session/prompt` is running: a turn.
     prompting: bool,
+    /// The running turn was told to stop (`session/cancel`) and hasn't
+    /// ended: messages wait for the next turn rather than steer this one.
+    cancelling: bool,
     cwd: String,
     mode: Option<PermissionMode>,
     model: Option<String>,
     effort: Option<String>,
     /// The model the session runs on, as Antigravity names it (for usage).
     current_model: Option<String>,
-    /// Requests waiting for an answer: id → what for (`session`, `prompt`, …).
+    /// Requests waiting for an answer: id → what for (`session`, `prompt`,
+    /// `steered` for a prompt a later one took over, …).
     pending: BTreeMap<String, String>,
-    /// Messages (the app's content blocks) waiting for the session, or for
-    /// the running turn to end.
+    /// Messages (the app's content blocks) waiting for the session or for
+    /// config options to apply.
     queued: Vec<Vec<Value>>,
     /// Approvals waiting for the user: our request id → (the agent's
     /// request id, its params).
@@ -197,6 +203,9 @@ struct Sess {
     hal_asks: bool,
     /// The last context-window report.
     usage: Option<agent::ContextUsage>,
+    /// Tokens of the prompts steers took over this turn: they add to the
+    /// turn's own when it ends, as the app keeps one report per turn.
+    steered_usage: Vec<agent::ModelUsage>,
 }
 persist!(Sess {
     offset,
@@ -206,6 +215,7 @@ persist!(Sess {
     open_steps,
     config_queue,
     prompting,
+    cancelling,
     cwd,
     mode,
     model,
@@ -224,7 +234,8 @@ persist!(Sess {
     messages,
     hal,
     hal_asks,
-    usage
+    usage,
+    steered_usage
 });
 
 impl Sess {
@@ -274,10 +285,24 @@ impl Sess {
         ]
     }
 
+    /// The `session/prompt` with request id `newest` steers the running
+    /// turn: the earlier ones are answered without ending it.
+    fn steer(&mut self, newest: &str) {
+        for (_, purpose) in
+            self.pending.iter_mut().filter(|(id, p)| id.as_str() != newest && *p == "prompt")
+        {
+            "steered".clone_into(purpose);
+        }
+    }
+
     /// The turn is over, however it ended: what streamed is complete, active
     /// subagent tasks close, and whatever it still asked about is withdrawn.
     fn end_turn(&mut self, child_status: &str) -> Vec<Event> {
         self.prompting = false;
+        self.cancelling = false;
+        self.steered_usage.clear();
+        // Answers still due to prompts a steer took over count for nothing now.
+        self.pending.retain(|_, p| p != "steered");
         self.tools.clear();
         self.deferred_questions.clear();
         self.denied.clear();
@@ -483,6 +508,21 @@ enum StopPlan {
     Nothing,
 }
 
+/// Add `usage` to the turn's tokens for its model.
+fn add_usage(models: &mut Vec<agent::ModelUsage>, usage: agent::ModelUsage) {
+    let Some(same) = models.iter_mut().find(|m| m.model == usage.model) else {
+        models.push(usage);
+        return;
+    };
+    let (sum, add) = (&mut same.tokens, usage.tokens);
+    sum.input += add.input;
+    sum.output += add.output;
+    sum.cache_read += add.cache_read;
+    sum.written_5m += add.written_5m;
+    sum.written_1h += add.written_1h;
+    same.cost_usd = same.cost_usd.zip(usage.cost_usd).map(|(a, b)| a + b);
+}
+
 /// A turn that can't run: says why, and ends it.
 fn failed_turn(command: &str, error: String) -> Vec<Event> {
     vec![
@@ -637,14 +677,14 @@ impl Antigravity {
         process::write(id, &format!("{message}\n"))
     }
 
-    /// Send a request, remembering what it's for.
+    /// Send a request, remembering what it's for. Returns its id.
     fn request(
         &mut self,
         id: &str,
         purpose: &str,
         method: &str,
         params: Value,
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         let n = {
             let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
             sess.next_id += 1;
@@ -654,7 +694,7 @@ impl Antigravity {
         if let Some(sess) = self.sessions.get_mut(id) {
             sess.pending.insert(n.to_string(), purpose.to_owned());
         }
-        Ok(())
+        Ok(n)
     }
 
     fn start(&mut self, id: &str, config: &StartRequest) -> Result<(), String> {
@@ -728,7 +768,7 @@ impl Antigravity {
                 },
             ];
         }
-        self.request(id, "initialize", "initialize", acp::initialize())
+        self.request(id, "initialize", "initialize", acp::initialize()).map(drop)
     }
 
     /// Send the next queued startup step (`authenticate`, then `session/new` or
@@ -771,6 +811,7 @@ impl Antigravity {
             "session/set_config_option",
             acp::set_option(&session, option, value),
         )
+        .map(drop)
     }
 
     /// Whether the session's model takes `effort` (unknown models: try it).
@@ -844,7 +885,8 @@ impl Antigravity {
         events
     }
 
-    /// Start a turn with these messages (the app's content blocks each).
+    /// Start a turn with these messages (the app's content blocks each), or
+    /// steer the one running.
     fn prompt(&mut self, id: &str, messages: &[Vec<Value>]) -> Result<Vec<Event>, String> {
         let session = self
             .sessions
@@ -854,15 +896,18 @@ impl Antigravity {
         let blocks: Vec<Value> = messages.iter().flat_map(|m| acp::prompt(m)).collect();
         let echo: Vec<String> = messages.iter().map(|m| acp::text_of(m)).collect();
         let params = object([("sessionId", string(&session)), ("prompt", Value::Array(blocks))]);
-        self.request(id, "prompt", "session/prompt", params)?;
+        let newest = self.request(id, "prompt", "session/prompt", params)?;
         if let Some(sess) = self.sessions.get_mut(id) {
+            sess.steer(&newest.to_string());
             sess.prompting = true;
         }
-        // The agent has read them now: they join the transcript here.
+        // They join the transcript here: a new turn reads them now, and a
+        // steered one at its next step, which `agy` doesn't report.
         Ok(vec![Event::UserEcho { text: echo.join("\n") }])
     }
 
-    /// Start a turn, or wait for the session, pending config, or running turn.
+    /// Start a turn or steer the running one, or wait for the session or
+    /// pending config.
     fn send(&mut self, id: &str, content: Vec<Value>) -> Result<Vec<Event>, String> {
         let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
         if sess.session.is_none() {
@@ -875,24 +920,32 @@ impl Antigravity {
             sess.queued.push(content);
             return Ok(Vec::new());
         }
-        if sess.prompting || sess.configuring() {
+        if sess.configuring() || sess.cancelling {
             sess.queued.push(content);
             return Ok(Vec::new());
         }
         self.prompt(id, &[content])
     }
 
-    /// Everything that waited, as the next turn.
+    /// Everything that waited, as the next turn or a steer.
     fn flush(&mut self, id: &str) -> Vec<Event> {
         let Some(sess) = self.sessions.get_mut(id) else {
             return Vec::new();
         };
-        if sess.session.is_none() || sess.prompting || sess.configuring() || sess.queued.is_empty()
+        if sess.session.is_none() || sess.configuring() || sess.cancelling || sess.queued.is_empty()
         {
             return Vec::new();
         }
+        let steering = sess.prompting;
         let messages = std::mem::take(&mut sess.queued);
-        self.prompt(id, &messages).unwrap_or_else(|err| failed_turn("send", err))
+        self.prompt(id, &messages).unwrap_or_else(|error| {
+            if steering {
+                // The running turn goes on: only this send failed.
+                vec![Event::CommandFailed { command: "send".into(), error }]
+            } else {
+                failed_turn("send", error)
+            }
+        })
     }
 
     fn command(&mut self, id: &str, command: Command) -> Result<Vec<Event>, String> {
@@ -905,6 +958,7 @@ impl Antigravity {
                     let session = sess.session.clone().unwrap_or_default();
                     let params = object([("sessionId", string(&session))]);
                     Self::write(id, &acp::notification("session/cancel", params))?;
+                    sess.cancelling = true;
                     // The agent needs the requests it's waiting on answered.
                     for (ours, (theirs, _)) in std::mem::take(&mut sess.approvals) {
                         Self::write(id, &acp::response(theirs, acp::permission_answer(None)))?;
@@ -1064,6 +1118,26 @@ impl Antigravity {
                     process::kill(id);
                     events
                 }
+                // The turn goes on under the steer that took it over.
+                "steered" => {
+                    host::log(&format!("[antigravity] steered prompt: {error}"));
+                    Vec::new()
+                }
+                // A steer refused: the turn goes on under the earlier
+                // prompt, if it hasn't been answered.
+                "prompt" if sess.pending.values().any(|p| p == "steered") => {
+                    let earlier = sess
+                        .pending
+                        .iter_mut()
+                        .filter(|(_, p)| *p == "steered")
+                        .max_by_key(|(n, _)| n.parse::<u64>().unwrap_or(0));
+                    if let Some((_, purpose)) = earlier {
+                        "prompt".clone_into(purpose);
+                    }
+                    let error =
+                        format!("{error} The message didn't reach the agent: send it again.");
+                    vec![Event::CommandFailed { command: "send".into(), error }]
+                }
                 "prompt" => {
                     let mut events = sess.end_turn("failed");
                     events.extend(failed_turn("send", error));
@@ -1144,6 +1218,15 @@ impl Antigravity {
                 events.extend(self.flush(id));
                 events
             }
+            // A prompt a steer took over: `agy` answers it at once, and the
+            // turn goes on under the steer. Only its tokens count.
+            "steered" => {
+                let model = sess.current_model.clone().unwrap_or_else(|| NAME.to_owned());
+                if let Some(usage) = acp::turn_usage(&result, &model) {
+                    add_usage(&mut sess.steered_usage, usage);
+                }
+                Vec::new()
+            }
             "prompt" => {
                 let turn_result = acp::turn_result(&result);
                 let child_status = match turn_result.subtype.as_str() {
@@ -1151,13 +1234,18 @@ impl Antigravity {
                     "error_during_execution" => "stopped",
                     _ => "failed",
                 };
+                let mut models = std::mem::take(&mut sess.steered_usage);
                 let mut events = sess.end_turn(child_status);
                 let model = sess.current_model.clone().unwrap_or_else(|| NAME.to_owned());
                 if let Some(usage) = acp::turn_usage(&result, &model) {
-                    events.push(Event::TurnUsage { models: vec![usage] });
+                    add_usage(&mut models, usage);
+                }
+                if !models.is_empty() {
+                    events.push(Event::TurnUsage { models });
                 }
                 events.push(Event::Result(turn_result));
-                // Messages that waited for the turn to end start the next.
+                // Messages held back (sent after a Stop, or while config
+                // applied) start the next turn.
                 events.extend(self.flush(id));
                 events
             }
@@ -3145,5 +3233,124 @@ mod tests {
                 if session_id == "acp-1" && m == "gemini-4-carbon"
         ));
         assert_eq!(plugin.sessions["s1"].current_model.as_deref(), Some("gemini-4-carbon"));
+    }
+
+    #[test]
+    fn a_steer_takes_the_turn_over_from_earlier_prompts() {
+        let mut s = sess();
+        s.pending.insert("4".into(), "prompt".into());
+        s.pending.insert("5".into(), "config".into());
+        s.pending.insert("6".into(), "prompt".into());
+        s.steer("6");
+        assert_eq!(s.pending["4"], "steered");
+        assert_eq!(s.pending["5"], "config");
+        assert_eq!(s.pending["6"], "prompt");
+    }
+
+    /// A plugin with session `s1` running a turn its prompt `4` started,
+    /// which prompt `5` steered.
+    fn steered_plugin() -> Antigravity {
+        let mut plugin = Antigravity::default();
+        let mut s = sess();
+        s.session = Some("acp-1".into());
+        s.current_model = Some("gemini-4-neon".into());
+        s.prompting = true;
+        s.pending.insert("4".into(), "steered".into());
+        s.pending.insert("5".into(), "prompt".into());
+        plugin.sessions.insert("s1".into(), s);
+        plugin
+    }
+
+    #[test]
+    fn only_the_newest_prompt_ends_a_steered_turn() {
+        let mut plugin = steered_plugin();
+        // `agy` answers the earlier prompt as soon as the steer arrives.
+        let first = parse(
+            r#"{"id":4,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":10,"cachedReadTokens":0}}}"#,
+        );
+        assert!(plugin.response("s1", &Value::Number(4.), &first).is_empty());
+        assert!(plugin.sessions["s1"].prompting);
+        let last = parse(
+            r#"{"id":5,"result":{"stopReason":"end_turn","usage":{"inputTokens":20,"outputTokens":2,"cachedReadTokens":90}}}"#,
+        );
+        let events = plugin.response("s1", &Value::Number(5.), &last);
+        let usage = events.iter().find_map(|e| match e {
+            Event::TurnUsage { models } => Some(models.clone()),
+            _ => None,
+        });
+        let usage = usage.expect("the turn's usage");
+        assert_eq!(usage.len(), 1);
+        assert_eq!((usage[0].tokens.input, usage[0].tokens.output), (120, 12));
+        assert_eq!(usage[0].tokens.cache_read, 90);
+        assert!(matches!(events.last(), Some(Event::Result(r)) if !r.is_error));
+        let s = &plugin.sessions["s1"];
+        assert!(!s.prompting && s.steered_usage.is_empty() && s.pending.is_empty());
+    }
+
+    #[test]
+    fn a_refused_steer_leaves_the_turn_running() {
+        let mut plugin = steered_plugin();
+        let refused = parse(r#"{"id":5,"error":{"code":-32000,"message":"busy"}}"#);
+        let events = plugin.response("s1", &Value::Number(5.), &refused);
+        assert!(matches!(&events[..], [Event::CommandFailed { command, .. }] if command == "send"));
+        let s = &plugin.sessions["s1"];
+        assert!(s.prompting);
+        assert_eq!(s.pending.get("4").map(String::as_str), Some("prompt"));
+    }
+
+    #[test]
+    fn usage_adds_up_per_model() {
+        let usage = |model: &str, input| agent::ModelUsage {
+            model: model.into(),
+            tokens: agent::TokenCounts { input, ..Default::default() },
+            cost_usd: None,
+        };
+        let mut models = Vec::new();
+        add_usage(&mut models, usage("a", 1));
+        add_usage(&mut models, usage("b", 2));
+        add_usage(&mut models, usage("a", 3));
+        let inputs: Vec<_> = models.iter().map(|m| (m.model.as_str(), m.tokens.input)).collect();
+        assert_eq!(inputs, [("a", 4), ("b", 2)]);
+    }
+
+    #[test]
+    fn answers_due_after_the_turn_ends_count_for_nothing() {
+        let mut plugin = steered_plugin();
+        // After a Stop, `agy` may answer the newest prompt first.
+        let last = parse(r#"{"id":5,"result":{"stopReason":"cancelled"}}"#);
+        plugin.response("s1", &Value::Number(5.), &last);
+        let first = parse(
+            r#"{"id":4,"result":{"stopReason":"cancelled","usage":{"inputTokens":100,"outputTokens":10}}}"#,
+        );
+        assert!(plugin.response("s1", &Value::Number(4.), &first).is_empty());
+        let s = &plugin.sessions["s1"];
+        assert!(s.steered_usage.is_empty() && s.pending.is_empty());
+    }
+
+    #[test]
+    fn messages_wait_while_a_stop_or_config_is_in_progress() {
+        let text = || vec![parse(r#"{"type":"text","text":"hi"}"#)];
+        let mut plugin = steered_plugin();
+        plugin.sessions.get_mut("s1").unwrap().cancelling = true;
+        assert!(plugin.send("s1", text()).unwrap().is_empty());
+        assert_eq!(plugin.sessions["s1"].queued.len(), 1);
+        // Held for the next turn: the cancelled one ends without starting it.
+        assert!(plugin.flush("s1").is_empty());
+
+        let mut plugin = steered_plugin();
+        plugin.sessions.get_mut("s1").unwrap().config_queue.push(("mode".into(), "auto".into()));
+        assert!(plugin.send("s1", text()).unwrap().is_empty());
+        assert_eq!(plugin.sessions["s1"].queued.len(), 1);
+    }
+
+    #[test]
+    fn a_stop_in_progress_ends_with_the_turn() {
+        let mut s = sess();
+        s.prompting = true;
+        s.cancelling = true;
+        s.pending.insert("4".into(), "steered".into());
+        s.steered_usage.push(agent::ModelUsage::default());
+        s.end_turn("stopped");
+        assert!(!s.cancelling && s.pending.is_empty() && s.steered_usage.is_empty());
     }
 }

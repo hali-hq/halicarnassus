@@ -23,8 +23,8 @@
 //! A `*` right after a word lets that word go on: `hal(thread se*)` covers
 //! `thread send`, as `Bash(hal thread se*)` does in Claude Code.
 //!
-//! `thread ls`/`rm`/`mv` count as `thread list`/`delete`/`move`, and a plugin in `call`
-//! counts by its full id, so a rule can't be dodged by another spelling.
+//! `thread ls`/`rm`/`mv`/`stop` count as `thread list`/`delete`/`move`/`interrupt`, and a
+//! plugin in `call` counts by its full id, so a rule can't be dodged by another spelling.
 
 use crate::thread::PermissionRules;
 

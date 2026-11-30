@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796063813,
+      "by": "Paulius Imbrasas",
+      "text": "Fixed. `agy acp` steers: a second `session/prompt` mid-turn is read at the next step (live-tested during thinking and during a tool call); agy answers the earlier request at once and the newest carries the turn. `hal.antigravity` now sends steers straight away instead of queueing them: earlier prompts are relabelled `steered`, their usage is added into the turn's, a refused steer hands the turn back, and messages sent after a Stop wait for the next turn (`cancelling`). `hal.local` already steered (messages join at the model's next step), so it needed nothing, and no `steers: false` flag was needed. New `hal thread interrupt <id>` (alias `stop`, src/plugins/cli_thread.rs) stops another thread's turn. Reviewed by a rust-review subagent; signed off.",
+      "thread": "T-36vc: Steering for Antigravity and Local threads"
+    }
+  ],
   "created": 1796062488,
   "description": "A message sent to a running Antigravity thread (composer while it works, or `hal thread send` without `--queue`) is shown and documented as steering, but it isn't delivered until the turn ends. The user saw coordinator steers to a Neon worker wait ~100 tool calls, until they interrupted it (2026-11-30, T-7idz). Workers then build on stale instructions.\n\n**Cause:** `hal.antigravity`'s `send` (`plugins/antigravity/src/lib.rs:861-877`) pushes content to `sess.queued` while `sess.prompting`, and sends it as the next `session/prompt` after the turn ends. ACP has no mid-turn input. `hal.local` does the same (`plugins/local/src/turns.rs` `next_turn`). `hal.codex` steers for real (`turn/steer`).\n\n**Fix, in order:**\n1. **Find out whether `agy` can steer over ACP.** Its binary has `sendMessageOrSteer`, `TaskService/SteerTask` and `WaitForSteer`, so a second `session/prompt` during a running turn may be taken as a steer. Test it live on a scratch session (a short prompt that runs a few tool calls, then a second `session/prompt` mid-turn), and check for a `_meta` or extension method. If it works, send instead of queueing.\n2. **Otherwise, say so honestly:** the provider declares it can't steer (a field on `ProviderInfo`, e.g. `steers: false`). The composer's outbox and the transcript then say \"waits for the turn to end\" instead of \"steering\", and `hal thread send` (without `--queue`) says the same in its output, suggesting an interrupt. Do this for `hal.local` too.\n3. **Give coordinators an interrupt:** `hal thread interrupt <id>` (the host already has `interrupt` in the WIT), so a coordinator can interrupt and then send to a provider that can't steer, without the user having to step in.\n\nCompare end to end with the Claude path (AGENTS.md: shared UI, providers supply data and what they support).",
   "id": "T-36vc",
@@ -9,7 +16,7 @@
   ],
   "priority": 2,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Steering doesn't reach Antigravity (or Local) threads mid-turn",
-  "updated": 1796062488
+  "updated": 1796063813
 }

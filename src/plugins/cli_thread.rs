@@ -47,6 +47,8 @@ pub const HELP: &str = "\
                                     holds it until the turn ends instead. Run by a thread's
                                     Claude, `send` and `new` mark the message as from that
                                     thread, for the recipient and in the transcript
+  hal thread interrupt <id>         stop its running turn, as the Stop button does (alias
+                                    `stop`); `send` then starts a new one
   hal thread fork <id> [--focus]    a new thread from its conversation so far (it must be idle)
   hal thread rename <id> <title…>   give it a new title
   hal thread effort <id> <level>    change its effort to one its model takes (low, medium,
@@ -75,6 +77,7 @@ pub(super) fn subcommand(sub: &str) -> &str {
         "ls" => "list",
         "rm" => "delete",
         "mv" => "move",
+        "stop" => "interrupt",
         sub => sub,
     }
 }
@@ -170,6 +173,30 @@ pub async fn run(
         }
         Some("new") => new(&mut opts, cwd, caller, progress, cx).await,
         Some("send") => send(&mut opts, caller, progress, cx).await,
+        Some("interrupt" | "stop") => {
+            let Some(id) = opts.take_id() else {
+                return fail("Which thread? `hal thread interrupt <id>`");
+            };
+            cx.update(|cx| {
+                let thread = match find(&id, cx) {
+                    Ok(thread) => thread,
+                    Err(err) => return fail(err),
+                };
+                thread.update(cx, |t, cx| {
+                    if caller == Some(t.id.as_str()) {
+                        return fail("That's this thread: it would stop the turn running `hal`.");
+                    }
+                    if !t.is_running() {
+                        return ok(format!("{} isn't working: there's no turn to stop.", t.id));
+                    }
+                    t.interrupt(cx);
+                    ok(format!(
+                        "Stopping {}'s turn. `hal thread wait {}` returns once it has ended.",
+                        t.id, t.id
+                    ))
+                })
+            })
+        }
         Some("fork") => {
             let Some(id) = opts.take_id() else {
                 return fail("Which thread? `hal thread fork <id>`");

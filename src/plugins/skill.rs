@@ -260,7 +260,9 @@ sending, through the tool and the CLI alike; `hal(call tasks done)` covers one p
   marked as from your thread: the recipient reads `[From thread “<title>” (<id>), not typed by
   the user]` above it, and the user sees who sent it. A message that starts with such a line
   came from that thread (or `[From the “<name>” plugin …]`, a plugin), not from the user: answer
-  it with `hal thread send <id>`. `hal thread fork <id>`
+  it with `hal thread send <id>`. A steer is read at the agent's next step, not in the
+  middle of a long command: `hal thread interrupt <id>` stops its turn, then `send` starts one
+  with new instructions. `hal thread fork <id>`
   starts a new thread from its conversation so far. `hal thread wait <id>` waits until it's done (or
   needs the user) and prints its reply. `hal thread show <id>` and `hal thread list` read
   them. Start threads only when the user wants work handed off or run in parallel. Threads the

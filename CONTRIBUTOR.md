@@ -238,7 +238,7 @@ export_plugin!(Counter);
 hal whoami                         version, build, app path, data dir, host staleness
 hal restart                        restart in place on the current binary
 hal query [--format json|csv] '<SELECT …>'  query saved conversation history
-hal thread new|send|show|wait|list start threads, message them, inspect replies
+hal thread new|send|interrupt|show|wait|list  start, message, stop and inspect threads
 hal status [id]                    plugin state, source, build commit/worktree, errors
 hal panels                         layouts, panels, and reference kinds
 hal new <name> [idea…]             scaffold a plugin and open it in a pane
