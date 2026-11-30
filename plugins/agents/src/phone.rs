@@ -358,7 +358,7 @@ fn list_view(view_id: u64, pane: &RemotePane, agents: &[Agent], now: u64) -> El 
         .border_color("border")
         .child(summary);
     if show_filter {
-        bar = bar.child(touch_pill("Active", active_filter, "phone:toggle-running"));
+        bar = bar.child(touch_chip("Active", active_filter, "phone:toggle-running"));
     }
 
     let visible: Vec<&Agent> = if active_filter {
@@ -477,19 +477,19 @@ fn detail_bar(status: Status) -> El {
         .items_center()
         .gap(6.)
         .px(8.)
-        .rounded(8.)
+        .rounded(ui::CONTROL_RADIUS)
         .on_click("phone:back")
         .child(icon("arrow-left").size(16.).text_color("accent"))
         .child(text("All agents").text_size(14.).medium().text_color("accent"));
 
-    let status_pill = div()
+    let status_badge = div()
         .flex_none()
         .flex_row()
         .items_center()
         .gap(6.)
         .px(10.)
         .py(4.)
-        .rounded_full()
+        .rounded(ui::BADGE_RADIUS)
         .bg(match status {
             Status::Running => "accent-soft",
             Status::Failed => "danger-soft",
@@ -520,7 +520,7 @@ fn detail_bar(status: Status) -> El {
         .border_b(1.)
         .border_color("border")
         .child(back)
-        .child(status_pill)
+        .child(status_badge)
 }
 
 fn detail_view(
@@ -584,7 +584,7 @@ fn detail_view(
                     .flex_col()
                     .gap(6.)
                     .p(12.)
-                    .rounded(8.)
+                    .rounded(ui::CARD_RADIUS)
                     .bg("surface")
                     .border(1.)
                     .border_color("border")
@@ -684,7 +684,7 @@ fn steps_section(agent: &Agent, steps_limit: usize) -> El {
 
     let mut card = div()
         .flex_col()
-        .rounded(8.)
+        .rounded(ui::CARD_RADIUS)
         .bg("surface")
         .border(1.)
         .border_color("border")
@@ -732,16 +732,19 @@ fn prompt_section(prompt: &str, expanded: bool) -> El {
     let limit = if expanded { PROMPT_MAX_CHARS } else { PROMPT_PREVIEW_CHARS };
     let shown = clip(prompt, limit);
 
-    let mut section =
-        div()
-            .flex_col()
-            .gap(6.)
-            .child(text("Prompt").text_size(12.).semibold().text_color("text-faint"))
-            .child(
-                div().p(12.).rounded(8.).bg("surface").border(1.).border_color("border").child(
-                    sel_text(shown).text_size(13.5).line_height(1.45).text_color("text-muted"),
-                ),
-            );
+    let mut section = div()
+        .flex_col()
+        .gap(6.)
+        .child(text("Prompt").text_size(12.).semibold().text_color("text-faint"))
+        .child(
+            div()
+                .p(12.)
+                .rounded(ui::CARD_RADIUS)
+                .bg("surface")
+                .border(1.)
+                .border_color("border")
+                .child(sel_text(shown).text_size(13.5).line_height(1.45).text_color("text-muted")),
+        );
     if exceeds_max {
         section = section.child(
             text("Truncated to 4,000 characters for display.")
@@ -767,7 +770,7 @@ fn result_section(status: Status, full: &str, copied: bool) -> El {
         .items_center()
         .gap(6.)
         .px(10.)
-        .rounded(8.)
+        .rounded(ui::CONTROL_RADIUS)
         .on_click("phone:copy-result")
         .child(icon(if copied { "check" } else { "copy" }).size(15.).text_color(if copied {
             "success"
@@ -796,7 +799,7 @@ fn result_section(status: Status, full: &str, copied: bool) -> El {
 
     let card = div()
         .p(12.)
-        .rounded(8.)
+        .rounded(ui::CARD_RADIUS)
         .bg(if failed { "danger-soft" } else { "surface" })
         .border(1.)
         .border_color(if failed { "danger" } else { "border" })
@@ -822,7 +825,7 @@ fn stop_button(stopping: bool) -> El {
         .justify_center()
         .gap(8.)
         .px(14.)
-        .rounded(8.)
+        .rounded(ui::CONTROL_RADIUS)
         .border(1.)
         .border_color("danger")
         .bg("danger-soft");
@@ -843,7 +846,7 @@ fn chip_badge(label: &str) -> El {
         .flex_none()
         .px(7.)
         .py(2.)
-        .rounded(5.)
+        .rounded(ui::BADGE_RADIUS)
         .bg("surface")
         .border(1.)
         .border_color("border")
@@ -852,7 +855,7 @@ fn chip_badge(label: &str) -> El {
         .child(label.to_owned())
 }
 
-fn touch_pill(label: &str, active: bool, action: &str) -> El {
+fn touch_chip(label: &str, active: bool, action: &str) -> El {
     div().min_h(44.).flex_row().items_center().justify_center().on_click(action.to_owned()).child(
         div()
             .flex_row()
@@ -860,7 +863,7 @@ fn touch_pill(label: &str, active: bool, action: &str) -> El {
             .gap(5.)
             .px(12.)
             .py(6.)
-            .rounded_full()
+            .rounded(ui::CONTROL_RADIUS)
             .bg(if active { "accent-soft" } else { "surface" })
             .border(1.)
             .border_color(if active { "accent" } else { "border" })
@@ -880,7 +883,7 @@ fn load_more_row(label: String, action: &str) -> El {
         .justify_center()
         .px(14.)
         .py(8.)
-        .rounded(8.)
+        .rounded(ui::CONTROL_RADIUS)
         .bg("surface")
         .border(1.)
         .border_color("border")

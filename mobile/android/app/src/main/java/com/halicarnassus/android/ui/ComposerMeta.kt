@@ -25,8 +25,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -49,6 +47,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
@@ -168,7 +167,7 @@ fun ModelChip(name: String?, effort: String?, onClick: () -> Unit, modifier: Mod
     val full = modelChipLabel(name, effort, fallback)
     val short = modelChipLabel(name, null, fallback)
     val cd = stringResource(R.string.composer_model_cd, full)
-    val shape = RoundedCornerShape(10.dp)
+    val shape = HalTheme.shapes.item
     val style = MaterialTheme.typography.labelLarge
     val measurer = rememberTextMeasurer()
     BoxWithConstraints(modifier) {
@@ -183,7 +182,7 @@ fun ModelChip(name: String?, effort: String?, onClick: () -> Unit, modifier: Mod
 private fun ModelChipBody(
     label: String,
     cd: String,
-    shape: RoundedCornerShape,
+    shape: Shape,
     style: TextStyle,
     textColor: Color,
     arrowColor: Color,
@@ -232,7 +231,7 @@ fun ContextRing(context: ContextInfo, onClick: () -> Unit) {
     Box(
         Modifier
             .size(40.dp)
-            .clip(CircleShape)
+            .clip(HalTheme.shapes.pill)
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { contentDescription = cd },
         contentAlignment = Alignment.Center,
@@ -287,7 +286,7 @@ internal fun HalSheet(
         sheetState = sheetState,
         containerColor = colors.menuBg,
         contentColor = colors.text,
-        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+        shape = HalTheme.shapes.sheetTop,
         dragHandle = { BottomSheetDefaults.DragHandle(color = colors.borderStrong) },
     ) {
         Column(
@@ -487,7 +486,7 @@ internal fun SheetOptionRow(
     titleColor: Color = HalTheme.colors.text,
 ) {
     val colors = HalTheme.colors
-    val shape = RoundedCornerShape(12.dp)
+    val shape = HalTheme.shapes.control
     Row(
         Modifier
             .fillMaxWidth()
@@ -526,7 +525,7 @@ internal fun SheetOptionRow(
 @Composable
 private fun EffortChip(label: String, selected: Boolean, onClick: () -> Unit) {
     val colors = HalTheme.colors
-    val shape = RoundedCornerShape(10.dp)
+    val shape = HalTheme.shapes.control
     Surface(
         color = if (selected) colors.accentSoft else Color.Transparent,
         shape = shape,
@@ -574,7 +573,7 @@ fun ContextSheet(context: ContextInfo, onDismiss: () -> Unit) {
             Modifier
                 .fillMaxWidth()
                 .height(10.dp)
-                .clip(CircleShape)
+                .clip(HalTheme.shapes.pill)
                 .background(colors.surfaceHover),
         ) {
             parts.forEach { (w, color) -> Box(Modifier.fillMaxHeight().weight(w).background(color)) }
@@ -628,7 +627,7 @@ private fun ContextRow(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         if (swatch != null) {
-            val shape = RoundedCornerShape(3.dp)
+            val shape = HalTheme.shapes.badge
             Box(
                 Modifier
                     .size(12.dp)

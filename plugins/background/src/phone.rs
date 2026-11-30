@@ -589,7 +589,7 @@ fn list_view(view_id: u64, pane: &RemotePane, tasks: &[BackgroundTask], now: u64
         .border_color("border")
         .child(summary);
     if show_filter {
-        bar = bar.child(touch_pill("Running", active_filter, "phone:toggle-running"));
+        bar = bar.child(touch_chip("Running", active_filter, "phone:toggle-running"));
     }
 
     let visible: Vec<&BackgroundTask> = if active_filter {
@@ -697,19 +697,19 @@ fn detail_bar(status: &str, running: bool) -> El {
         .items_center()
         .gap(6.)
         .px(8.)
-        .rounded(8.)
+        .rounded(ui::CONTROL_RADIUS)
         .on_click("phone:back")
         .child(icon("arrow-left").size(16.).text_color("accent"))
         .child(text("All tasks").text_size(14.).medium().text_color("accent"));
 
-    let status_pill = div()
+    let status_badge = div()
         .flex_none()
         .flex_row()
         .items_center()
         .gap(6.)
         .px(10.)
         .py(4.)
-        .rounded_full()
+        .rounded(ui::BADGE_RADIUS)
         .bg(match status {
             "running" => "accent-soft",
             "failed" => "danger-soft",
@@ -740,7 +740,7 @@ fn detail_bar(status: &str, running: bool) -> El {
         .border_b(1.)
         .border_color("border")
         .child(back)
-        .child(status_pill)
+        .child(status_badge)
 }
 
 fn detail_view(
@@ -797,7 +797,7 @@ fn detail_view(
         body = body.child(
             div()
                 .p(11.)
-                .rounded(8.)
+                .rounded(ui::CARD_RADIUS)
                 .bg(if failed { "danger-soft" } else { "surface" })
                 .border(1.)
                 .border_color(if failed { "danger" } else { "border" })
@@ -822,7 +822,7 @@ fn command_card(cmd: &str) -> El {
         .child(
             div()
                 .p(12.)
-                .rounded(8.)
+                .rounded(ui::CARD_RADIUS)
                 .bg("code-bg")
                 .border(1.)
                 .border_color("border")
@@ -956,7 +956,7 @@ fn file_output_section(pane: &RemotePane, running: bool, file: &OutputFile, copi
 fn loading_output_card() -> El {
     div()
         .p(16.)
-        .rounded(8.)
+        .rounded(ui::CARD_RADIUS)
         .bg("surface")
         .border(1.)
         .border_color("border")
@@ -989,7 +989,7 @@ fn output_header(meta: &str, can_copy: bool, copied: bool) -> El {
                     .items_center()
                     .gap(6.)
                     .px(10.)
-                    .rounded(8.)
+                    .rounded(ui::CONTROL_RADIUS)
                     .on_click("phone:copy-output")
                     .child(
                         icon(if copied { "check" } else { "copy" })
@@ -1008,14 +1008,21 @@ fn output_header(meta: &str, can_copy: bool, copied: bool) -> El {
 }
 
 fn code_output_box(content: &str) -> El {
-    div().p(12.).rounded(8.).bg("code-bg").border(1.).border_color("border").scroll_x().child(
-        sel_text(content.to_owned())
-            .text_size(12.5)
-            .mono()
-            .line_height(1.45)
-            .nowrap()
-            .text_color("text"),
-    )
+    div()
+        .p(12.)
+        .rounded(ui::CARD_RADIUS)
+        .bg("code-bg")
+        .border(1.)
+        .border_color("border")
+        .scroll_x()
+        .child(
+            sel_text(content.to_owned())
+                .text_size(12.5)
+                .mono()
+                .line_height(1.45)
+                .nowrap()
+                .text_color("text"),
+        )
 }
 
 fn notice_card(message: &str, retry: Option<(&str, &str)>) -> El {
@@ -1023,7 +1030,7 @@ fn notice_card(message: &str, retry: Option<(&str, &str)>) -> El {
         .flex_col()
         .gap(10.)
         .p(12.)
-        .rounded(8.)
+        .rounded(if retry.is_some() { ui::MENU_RADIUS } else { ui::CARD_RADIUS })
         .bg("surface")
         .border(1.)
         .border_color("border")
@@ -1094,7 +1101,7 @@ fn stop_button(stopping: bool) -> El {
         .justify_center()
         .gap(8.)
         .px(14.)
-        .rounded(8.)
+        .rounded(ui::CONTROL_RADIUS)
         .border(1.)
         .border_color("danger")
         .bg("danger-soft");
@@ -1115,7 +1122,7 @@ fn chip_badge(label: &str) -> El {
         .flex_none()
         .px(7.)
         .py(2.)
-        .rounded(5.)
+        .rounded(ui::BADGE_RADIUS)
         .bg("surface")
         .border(1.)
         .border_color("border")
@@ -1129,7 +1136,7 @@ fn danger_badge(label: &str) -> El {
         .flex_none()
         .px(7.)
         .py(2.)
-        .rounded(5.)
+        .rounded(ui::BADGE_RADIUS)
         .bg("danger-soft")
         .border(1.)
         .border_color("danger")
@@ -1138,7 +1145,7 @@ fn danger_badge(label: &str) -> El {
         .child(label.to_owned())
 }
 
-fn touch_pill(label: &str, active: bool, action: &str) -> El {
+fn touch_chip(label: &str, active: bool, action: &str) -> El {
     div().min_h(44.).flex_row().items_center().justify_center().on_click(action.to_owned()).child(
         div()
             .flex_row()
@@ -1146,7 +1153,7 @@ fn touch_pill(label: &str, active: bool, action: &str) -> El {
             .gap(5.)
             .px(12.)
             .py(6.)
-            .rounded_full()
+            .rounded(ui::CONTROL_RADIUS)
             .bg(if active { "accent-soft" } else { "surface" })
             .border(1.)
             .border_color(if active { "accent" } else { "border" })
@@ -1166,7 +1173,7 @@ fn load_more_row(label: String, action: &str) -> El {
         .justify_center()
         .px(14.)
         .py(8.)
-        .rounded(8.)
+        .rounded(ui::CONTROL_RADIUS)
         .bg("surface")
         .border(1.)
         .border_color("border")

@@ -35,8 +35,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.KeyboardActionHandler
@@ -500,7 +498,10 @@ internal fun PluginTextInputNode(
         style.border.right > 0f || style.border.bottom > 0f || style.border.left > 0f
     val hasExplicitPadding = style.padding.top > 0f || style.padding.right > 0f ||
         style.padding.bottom > 0f || style.padding.left > 0f
-    val defaultShape = RoundedCornerShape(10.dp)
+    val defaultShape = HalTheme.shapes.control
+    val focusShape = remember(hasExplicitChrome, style.radius) {
+        if (hasExplicitChrome) uiNodeShape(style.radius) else defaultShape
+    }
 
     val fieldModifier = modifier
         .heightIn(min = 44.dp)
@@ -515,12 +516,7 @@ internal fun PluginTextInputNode(
                         shape = defaultShape,
                     )
             } else if (focused) {
-                val r = when {
-                    style.radius >= 9999f -> CircleShape
-                    style.radius > 0f -> RoundedCornerShape(style.radius.dp)
-                    else -> defaultShape
-                }
-                Modifier.border(1.5.dp, colors.accent, r)
+                Modifier.border(1.5.dp, colors.accent, focusShape)
             } else {
                 Modifier
             },
@@ -698,7 +694,7 @@ internal fun PluginOverlayNode(
         ) {
             Surface(
                 color = colors.menuBg,
-                shape = RoundedCornerShape(10.dp),
+                shape = HalTheme.shapes.menu,
                 border = BorderStroke(1.dp, colors.borderStrong),
                 shadowElevation = 8.dp,
                 modifier = Modifier
@@ -816,7 +812,7 @@ internal fun PluginLazyListNode(
                             Modifier
                                 .fillMaxWidth(0.55f)
                                 .height(12.dp)
-                                .clip(RoundedCornerShape(4.dp))
+                                .clip(HalTheme.shapes.badge)
                                 .background(colors.surfaceHover),
                         )
                     }
@@ -883,7 +879,7 @@ internal fun PluginSplitNode(
                             Modifier
                                 .width(IntrinsicSize.Max)
                                 .heightIn(min = 44.dp)
-                                .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
+                                .clip(HalTheme.shapes.tabTop)
                                 .clickable(role = Role.Tab) {
                                     HalHaptics.click(view)
                                     selectedTab = idx
@@ -907,7 +903,7 @@ internal fun PluginSplitNode(
                                         .fillMaxWidth()
                                         .padding(horizontal = 10.dp)
                                         .height(2.dp)
-                                        .clip(RoundedCornerShape(1.dp))
+                                        .clip(HalTheme.shapes.pill)
                                         .background(colors.accent),
                                 )
                             }
@@ -1014,7 +1010,7 @@ internal fun PluginTerminalNode(
 
     val hasExplicitChrome = style.background != null || style.border.top > 0f ||
         style.border.right > 0f || style.border.bottom > 0f || style.border.left > 0f
-    val frameShape = RoundedCornerShape(8.dp)
+    val frameShape = HalTheme.shapes.card
     val frameBg = colors.codeBg.compositeOver(colors.appBg)
     val vScroll = rememberScrollState()
     val hScroll = rememberScrollState()
@@ -1191,7 +1187,7 @@ internal fun PluginFileViewNode(
 
     val hasExplicitChrome = style.background != null || style.border.top > 0f ||
         style.border.right > 0f || style.border.bottom > 0f || style.border.left > 0f
-    val frameShape = RoundedCornerShape(8.dp)
+    val frameShape = HalTheme.shapes.card
     val frameBg = colors.codeBg.compositeOver(colors.appBg)
     val gutterDigits = remember(totalLines) { totalLines.coerceAtLeast(1L).toString().length.coerceAtLeast(3) }
     val gutterWidth = remember(gutterDigits) { (gutterDigits * 8 + 14).dp }
@@ -1375,7 +1371,7 @@ internal fun PanelCommandsSheet(
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(HalTheme.shapes.control)
                     .background(if (isOn) colors.selection else Color.Transparent)
                     .clickable(role = Role.Button) {
                         HalHaptics.click(view)

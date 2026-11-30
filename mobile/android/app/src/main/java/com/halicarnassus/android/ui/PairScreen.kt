@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
@@ -172,7 +171,6 @@ fun PairScreen(
                         HalAppIconArtwork(
                             icon = appIcon,
                             size = 92.dp,
-                            cornerRadius = 22.dp,
                         )
                     }
                     Text(
@@ -193,7 +191,7 @@ fun PairScreen(
                         BackHandler(onBack = hub::cancelPairing)
                         Pairing(trying.label(), connection, onConfirm = hub::confirmPairing, onCancel = hub::cancelPairing)
                     } else {
-                        val buttonShape = RoundedCornerShape(8.dp)
+                        val buttonShape = HalTheme.shapes.control
                         Button(
                             onClick = {
                                 scanError = null
@@ -349,7 +347,7 @@ private fun Pairing(
     }
     Surface(
         color = if (refused) colors.dangerCardBg else colors.surface,
-        shape = RoundedCornerShape(12.dp),
+        shape = HalTheme.shapes.menu,
         border = BorderStroke(1.dp, if (refused) colors.danger.copy(alpha = 0.35f) else colors.border),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -392,10 +390,10 @@ private fun Pairing(
 @Composable
 private fun ConfirmCode(code: String, confirmed: Boolean, onConfirm: (Boolean) -> Unit, onCancel: () -> Unit) {
     val colors = HalTheme.colors
-    val buttonShape = RoundedCornerShape(8.dp)
+    val buttonShape = HalTheme.shapes.control
     Surface(
         color = colors.surface,
-        shape = RoundedCornerShape(12.dp),
+        shape = HalTheme.shapes.menu,
         border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
         modifier = Modifier.fillMaxWidth(),
     ) {

@@ -35,8 +35,6 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
@@ -471,7 +469,7 @@ private fun HubTopBar(
                 val switchLabel = stringResource(R.string.hub_switch_project)
                 Row(
                     Modifier
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(HalTheme.shapes.control)
                         .clickable(role = Role.Button, onClickLabel = switchLabel, onClick = onOpenDrawer)
                         .padding(vertical = 4.dp, horizontal = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -647,7 +645,7 @@ private fun sortLabel(sort: ThreadSort): String = stringResource(
 private fun SearchField(state: TextFieldState, modifier: Modifier = Modifier) {
     val query = state.text
     val colors = HalTheme.colors
-    val shape = RoundedCornerShape(14.dp)
+    val shape = HalTheme.shapes.control
     Row(
         modifier
             .fillMaxWidth()
@@ -704,7 +702,7 @@ private fun HubChip(
 ) {
     val colors = HalTheme.colors
     val view = LocalView.current
-    val shape = RoundedCornerShape(10.dp)
+    val shape = HalTheme.shapes.control
     val tint = if (selected) (if (colors.isLight) colors.text else colors.accent) else colors.textMuted
     Row(
         modifier
@@ -815,7 +813,7 @@ private fun DraftBadge() {
         color = if (colors.isLight) colors.text else colors.accent,
         maxLines = 1,
         modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(HalTheme.shapes.badge)
             .background(colors.accentSoft)
             .padding(horizontal = 7.dp, vertical = 2.dp),
     )
@@ -919,7 +917,7 @@ private fun HubThreadMeta(thread: ThreadInfo) {
                 color = color,
                 maxLines = 1,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(HalTheme.shapes.badge)
                     .background(color.copy(alpha = 0.16f))
                     .padding(horizontal = 7.dp, vertical = 2.dp),
             )
@@ -957,7 +955,7 @@ private fun HubThreadMeta(thread: ThreadInfo) {
 @Composable
 private fun NewThreadButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
     val colors = HalTheme.colors
-    val shape = RoundedCornerShape(999.dp)
+    val shape = HalTheme.shapes.pill
     Row(
         modifier
             .shadow(elevation = 10.dp, shape = shape)
@@ -1001,7 +999,7 @@ private fun FloatingTabBar(
     onCustomize: () -> Unit,
 ) {
     val colors = HalTheme.colors
-    val shape = RoundedCornerShape(999.dp)
+    val shape = HalTheme.shapes.pill
     val tabsLabel = stringResource(R.string.hub_tabs)
     Row(
         Modifier
@@ -1079,7 +1077,7 @@ private fun androidx.compose.foundation.layout.RowScope.TabSlot(
         Modifier
             .weight(1f)
             .fillMaxHeight()
-            .clip(RoundedCornerShape(999.dp))
+            .clip(HalTheme.shapes.pill)
             .background(if (selected) colors.accentSoft else Color.Transparent)
             .combinedClickable(
                 role = Role.Tab,
@@ -1104,10 +1102,10 @@ private fun androidx.compose.foundation.layout.RowScope.TabSlot(
                         .align(Alignment.TopEnd)
                         .offset(x = 5.5.dp, y = (-3.5).dp)
                         .size(11.dp)
-                        .clip(CircleShape)
+                        .clip(HalTheme.shapes.pill)
                         .background(behind)
                         .padding(1.5.dp)
-                        .clip(CircleShape)
+                        .clip(HalTheme.shapes.pill)
                         .background(if (attention == Attention.NEEDS_INPUT) colors.warning else colors.success),
                 )
             }
@@ -1186,7 +1184,7 @@ private fun SheetRow(
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(HalTheme.shapes.control)
             .background(if (selected) colors.selection else Color.Transparent)
             .clickable(role = Role.Button) {
                 HalHaptics.click(view)
@@ -1201,7 +1199,7 @@ private fun SheetRow(
         Box(
             Modifier
                 .size(34.dp)
-                .clip(RoundedCornerShape(9.dp))
+                .clip(HalTheme.shapes.item)
                 .background(if (selected) colors.accentSoft else colors.surfaceHover),
             contentAlignment = Alignment.Center,
         ) { icon(tint) }
@@ -1272,7 +1270,7 @@ private fun CustomizeTabsSheet(
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(HalTheme.shapes.control)
                     .background(colors.surfaceHover.copy(alpha = 0.5f))
                     .heightIn(min = 52.dp)
                     .padding(start = 10.dp, end = 2.dp),
@@ -1280,7 +1278,7 @@ private fun CustomizeTabsSheet(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Box(
-                    Modifier.size(34.dp).clip(RoundedCornerShape(9.dp)).background(colors.surfaceHover),
+                    Modifier.size(34.dp).clip(HalTheme.shapes.item).background(colors.surfaceHover),
                     contentAlignment = Alignment.Center,
                 ) { TabIcon(tab, panel, machine, colors.textMuted, 18.dp) }
                 Text(

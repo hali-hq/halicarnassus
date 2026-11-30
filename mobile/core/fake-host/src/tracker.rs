@@ -416,7 +416,7 @@ fn button() -> Vec<Style> {
         Style::Items(Align::Center),
         Style::Px(14.0),
         Style::MinH(Length::Px(44.0)),
-        Style::Rounded(10.0),
+        Style::Rounded(8.0),
         Style::Bg(token("surface-raised")),
         Style::SelfAlign(Align::Start),
     ]

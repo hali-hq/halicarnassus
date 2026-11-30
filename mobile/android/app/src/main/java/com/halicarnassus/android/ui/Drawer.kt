@@ -23,8 +23,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -208,7 +206,7 @@ private fun MacSwitcherHeader(
             Row(
                 Modifier
                     .weight(1f)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(HalTheme.shapes.control)
                     .clickable(role = Role.Button) {
                         HalHaptics.click(view)
                         expanded = !expanded
@@ -241,7 +239,7 @@ private fun MacSwitcherHeader(
                             Box(
                                 Modifier
                                     .size(7.dp)
-                                    .clip(CircleShape)
+                                    .clip(HalTheme.shapes.pill)
                                     .background(if (otherNeedsInput) colors.warning else colors.success),
                             )
                         }
@@ -317,7 +315,7 @@ private fun MacSwitcherHeader(
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(HalTheme.shapes.control)
                             .clickable(role = Role.Button) {
                                 HalHaptics.click(view)
                                 expanded = false
@@ -331,7 +329,7 @@ private fun MacSwitcherHeader(
                         Box(
                             Modifier
                                 .size(26.dp)
-                                .clip(RoundedCornerShape(7.dp))
+                                .clip(HalTheme.shapes.item)
                                 .background(colors.surfaceHover),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -377,7 +375,7 @@ private fun DropdownMacRow(
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
+            .clip(HalTheme.shapes.control)
             .background(if (selected) colors.selection else Color.Transparent)
             .clickable(role = Role.Button, onClick = onClick)
             .heightIn(min = 46.dp)
@@ -434,7 +432,7 @@ private fun MacBadge(
     val colors = HalTheme.colors
     val density = LocalDensity.current
     val series = colors.series[projectSeriesIndex(name)]
-    val shape = RoundedCornerShape(size * 0.28f)
+    val shape = HalTheme.shapes.iconFor(size)
     Box(Modifier.size(size)) {
         Box(
             Modifier
@@ -458,10 +456,10 @@ private fun MacBadge(
                 .align(Alignment.BottomEnd)
                 .offset(x = 2.dp, y = 2.dp)
                 .size(11.dp)
-                .clip(CircleShape)
+                .clip(HalTheme.shapes.pill)
                 .background(cutoutBg)
                 .padding(2.dp)
-                .clip(CircleShape)
+                .clip(HalTheme.shapes.pill)
                 .background(connectionColor(connection)),
         )
     }
@@ -474,7 +472,7 @@ internal fun AttentionCountPill(count: Int, color: Color) {
     Box(
         Modifier
             .heightIn(min = 16.dp)
-            .clip(CircleShape)
+            .clip(HalTheme.shapes.pill)
             .background(color)
             .padding(horizontal = 5.dp),
         contentAlignment = Alignment.Center,
@@ -619,7 +617,7 @@ private fun DrawerDivider() {
 private fun NeedsInputRow(thread: ThreadInfo, project: ProjectInfo, onClick: () -> Unit) {
     val colors = HalTheme.colors
     val view = LocalView.current
-    val shape = RoundedCornerShape(10.dp)
+    val shape = HalTheme.shapes.control
     Row(
         Modifier
             .fillMaxWidth()
@@ -636,7 +634,7 @@ private fun NeedsInputRow(thread: ThreadInfo, project: ProjectInfo, onClick: () 
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Box(Modifier.size(8.dp).clip(CircleShape).background(colors.warning))
+        Box(Modifier.size(8.dp).clip(HalTheme.shapes.pill).background(colors.warning))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(
                 thread.title ?: stringResource(R.string.untitled_thread),
@@ -671,7 +669,7 @@ private fun DrawerPanelRow(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 1.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(HalTheme.shapes.control)
             .background(if (selected) colors.selection else Color.Transparent)
             .clickable(role = Role.Button) {
                 HalHaptics.click(view)
@@ -737,7 +735,7 @@ private fun PanelIconBadge(
     Box(
         Modifier
             .size(32.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(HalTheme.shapes.item)
             .background(if (selected) colors.accentSoft else colors.surfaceHover),
         contentAlignment = Alignment.Center,
     ) {
@@ -768,7 +766,7 @@ private fun DrawerProjectRow(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 2.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(HalTheme.shapes.control)
             .background(if (selected) colors.selection else Color.Transparent)
             .clickable(role = Role.Button) {
                 HalHaptics.click(view)
@@ -805,7 +803,7 @@ private fun DrawerProjectRow(
             if (running > 0) PulsingDot(size = 7.dp)
             when {
                 needsInput > 0 -> AttentionCountPill(count = needsInput, color = colors.warning)
-                unseen > 0 -> Box(Modifier.size(7.dp).clip(CircleShape).background(colors.success))
+                unseen > 0 -> Box(Modifier.size(7.dp).clip(HalTheme.shapes.pill).background(colors.success))
             }
         }
     }

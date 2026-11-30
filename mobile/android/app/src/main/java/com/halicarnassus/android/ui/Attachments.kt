@@ -10,8 +10,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
@@ -77,7 +75,7 @@ class Attachments(private val machine: Machine, private val scope: CoroutineScop
 @Composable
 fun AttachmentRow(attachments: List<Attachment>, onRemove: (Attachment) -> Unit, modifier: Modifier = Modifier) {
     val colors = HalTheme.colors
-    val shape = RoundedCornerShape(8.dp)
+    val shape = HalTheme.shapes.card
     Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         attachments.forEach { attachment ->
             Box(Modifier.size(84.dp)) {
@@ -102,7 +100,7 @@ fun AttachmentRow(attachments: List<Attachment>, onRemove: (Attachment) -> Unit,
                         .align(Alignment.TopEnd)
                         .size(32.dp)
                         .padding(2.dp)
-                        .clip(CircleShape)
+                        .clip(HalTheme.shapes.pill)
                         .background(colors.menuBg.copy(alpha = 0.9f)),
                 ) {
                     Icon(

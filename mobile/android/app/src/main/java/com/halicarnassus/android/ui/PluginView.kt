@@ -30,7 +30,6 @@ import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -64,6 +63,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
@@ -698,6 +699,21 @@ fun PluginViewTree(
     }
 }
 
+/**
+ * Maps a plugin node's `style.radius` (in dp) to a Compose [Shape], reusing the
+ * pre-allocated [HalTheme.shapes] tokens for canonical scale values and pills.
+ */
+internal fun uiNodeShape(radius: Float): Shape = when {
+    radius >= 9999f -> HalTheme.shapes.pill
+    radius <= 0f -> RectangleShape
+    radius == 4f -> HalTheme.shapes.badge
+    radius == 6f -> HalTheme.shapes.item
+    radius == 8f -> HalTheme.shapes.control
+    radius == 10f -> HalTheme.shapes.menu
+    radius == 16f -> HalTheme.shapes.composer
+    else -> RoundedCornerShape(radius.dp)
+}
+
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun RenderUiNode(
@@ -722,13 +738,7 @@ private fun RenderUiNode(
     val uriHandler = LocalUriHandler.current
     val scopedKey = if (keyScope.isEmpty()) node.key else "$keyScope${node.key}"
 
-    val shape = remember(style.radius) {
-        when {
-            style.radius >= 9999f -> CircleShape
-            style.radius > 0f -> RoundedCornerShape(style.radius.dp)
-            else -> RoundedCornerShape(0.dp)
-        }
-    }
+    val shape = remember(style.radius) { uiNodeShape(style.radius) }
 
     val isInteractive = node.onTap != null || node.onLongPress != null
     val interactionSource = remember(scopedKey) { MutableInteractionSource() }
@@ -1302,7 +1312,7 @@ private fun RenderUiNode(
         is UiKind.Unsupported -> {
             Surface(
                 color = colors.surfaceOpaque,
-                shape = RoundedCornerShape(6.dp),
+                shape = HalTheme.shapes.item,
                 border = BorderStroke(1.dp, colors.border),
                 modifier = mod,
             ) {
@@ -1322,7 +1332,7 @@ private fun NodeTooltipPopup(text: String, onDismiss: () -> Unit) {
     val colors = HalTheme.colors
     val density = LocalDensity.current
     val yOffset = with(density) { (-36).dp.roundToPx() }
-    val shape = RoundedCornerShape(6.dp)
+    val shape = HalTheme.shapes.item
     Popup(
         alignment = Alignment.TopCenter,
         offset = IntOffset(0, yOffset),

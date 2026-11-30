@@ -30,8 +30,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Schedule
@@ -179,7 +177,7 @@ fun PulsingDot(
             .then(semantic)
             .size(size)
             .then(alphaModifier)
-            .clip(CircleShape)
+            .clip(HalTheme.shapes.pill)
             .background(color),
     )
 }
@@ -201,7 +199,7 @@ fun HalPill(
 ) {
     Box(
         modifier
-            .clip(RoundedCornerShape(4.dp))
+            .clip(HalTheme.shapes.badge)
             .background(bg)
             .padding(horizontal = 7.dp, vertical = 3.dp),
     ) {
@@ -245,7 +243,7 @@ fun ConnectionBanner(machine: Machine, modifier: Modifier = Modifier) {
             containerColor = colors.menuBg,
             titleContentColor = colors.text,
             textContentColor = colors.textMuted,
-            shape = RoundedCornerShape(12.dp),
+            shape = HalTheme.shapes.menu,
             title = { Text(stringResource(R.string.unpair_title)) },
             text = { Text(stringResource(R.string.unpair_body, pairing?.hostName ?: "")) },
             confirmButton = {
@@ -358,7 +356,7 @@ fun ThreadStatusIcon(thread: ThreadInfo, modifier: Modifier = Modifier, size: Dp
                     Modifier
                         .semantics { contentDescription = cd }
                         .size(dotSize)
-                        .clip(CircleShape)
+                        .clip(HalTheme.shapes.pill)
                         .background(colors.warning),
                 )
             }
@@ -373,7 +371,7 @@ fun ThreadStatusIcon(thread: ThreadInfo, modifier: Modifier = Modifier, size: Dp
                     Modifier
                         .semantics { contentDescription = cd }
                         .size(dotSize)
-                        .clip(CircleShape)
+                        .clip(HalTheme.shapes.pill)
                         .background(colors.success),
                 )
             }
@@ -434,7 +432,7 @@ val LocalHostId = staticCompositionLocalOf { "" }
 @Composable
 fun ProjectAvatar(project: ProjectInfo, size: Dp = 40.dp) {
     val colors = HalTheme.colors
-    val shape = RoundedCornerShape(size / 4)
+    val shape = HalTheme.shapes.iconFor(size)
     val icon = project.icon
     if (icon != null) {
         AsyncImage(
@@ -506,7 +504,7 @@ fun shortRelativeTime(seconds: Long): String {
 @Composable
 fun HalThumbnail(ref: String, size: Dp, modifier: Modifier = Modifier) {
     val colors = HalTheme.colors
-    val shape = RoundedCornerShape(8.dp)
+    val shape = HalTheme.shapes.card
     val gallery = LocalGallery.current
     var viewing by remember { mutableStateOf(false) }
     AsyncImage(

@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -72,7 +71,7 @@ fun FenceLoadingCard(
     Surface(
         color = colors.codeBg,
         contentColor = colors.text,
-        shape = RoundedCornerShape(8.dp),
+        shape = HalTheme.shapes.card,
         border = BorderStroke(1.dp, colors.border),
         modifier = modifier.fillMaxWidth(),
     ) {
@@ -93,7 +92,7 @@ fun FenceLoadingCard(
                 Row(
                     Modifier
                         .heightIn(min = 44.dp)
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(HalTheme.shapes.item)
                         .clickable {
                             HalHaptics.confirm(view)
                             val clip = context.getSystemService(ClipboardManager::class.java)
@@ -161,7 +160,7 @@ fun ExpandVectorFooter(
         Row(
             Modifier
                 .heightIn(min = 44.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .clip(HalTheme.shapes.item)
                 .clickable(role = Role.Button) {
                     HalHaptics.click(view)
                     onClick()

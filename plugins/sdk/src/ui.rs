@@ -27,12 +27,27 @@ use crate::{
     El, InputState, OverlayAnchor, Styled, div, host, icon, overlay, sel_text, text, text_input,
 };
 
-/// Standard corner radius (px) for floating menu overlays.
-pub const MENU_RADIUS: f32 = 10.;
+/// Standard corner radius (px) for compact status/metadata badges and tags
+/// (matching [`badge`]).
+pub const BADGE_RADIUS: f32 = 4.;
 
 /// Standard inner corner radius (px) for rows inside a [`menu_frame`]
-/// (concentric with [`MENU_RADIUS`] and `p(4.)`).
+/// (concentric with [`MENU_RADIUS`] and `p(4.)`), segmented-control items
+/// inside a [`CONTROL_RADIUS`] track with `p(2.)`, icon buttons, and compact
+/// borderless triggers.
 pub const MENU_ITEM_RADIUS: f32 = 6.;
+
+/// Standard corner radius (px) for buttons, text inputs, choice/filter chips,
+/// segmented-control tracks, and bordered select triggers.
+pub const CONTROL_RADIUS: f32 = 8.;
+
+/// Standard corner radius (px) for leaf content cards (same step as
+/// [`CONTROL_RADIUS`]).
+pub const CARD_RADIUS: f32 = 8.;
+
+/// Standard corner radius (px) for floating menu overlays and container cards
+/// that hold [`CONTROL_RADIUS`] controls.
+pub const MENU_RADIUS: f32 = 10.;
 
 /// Base keys intercepted by [`FilterMenu`]'s filter input.
 const FILTER_BASE_KEYS: [&str; 4] = ["up", "down", "enter", "escape"];
@@ -887,7 +902,7 @@ impl MenuTrigger {
                 .gap(8.)
                 .px(10.)
                 .py(4.)
-                .rounded(8.)
+                .rounded(CONTROL_RADIUS)
                 .bg("surface")
                 .border_1()
                 .border_color(if self.open { "accent" } else { "border" })
@@ -899,7 +914,7 @@ impl MenuTrigger {
                 .gap(2.)
                 .px(5.)
                 .py(1.)
-                .rounded(4.)
+                .rounded(BADGE_RADIUS)
                 .text_xs()
                 .text_color(text_color.clone())
                 .when(self.open, |d| d.bg("surface-hover").text_color("text"))
@@ -909,7 +924,7 @@ impl MenuTrigger {
                 .gap(6.)
                 .px(8.)
                 .py(4.)
-                .rounded(6.)
+                .rounded(MENU_ITEM_RADIUS)
                 .text_xs()
                 .text_color(text_color.clone())
                 .when(self.open, |d| d.bg("surface-hover"))
@@ -1083,7 +1098,7 @@ impl Chip {
             .gap(6.)
             .px(10.)
             .py(5.)
-            .rounded(8.)
+            .rounded(CONTROL_RADIUS)
             .border_1()
             .text_sm()
             .border_color(if self.selected { "accent" } else { "border" })
@@ -1115,7 +1130,7 @@ pub fn badge(label: impl Into<String>) -> Badge {
     Badge::new(label)
 }
 
-/// A compact status or metadata badge (`text_xs`, `rounded(4.)`).
+/// A compact status or metadata badge (`text_xs`, [`BADGE_RADIUS`]).
 #[derive(Clone, Debug)]
 pub struct Badge {
     label: String,
@@ -1182,7 +1197,7 @@ impl Badge {
             .gap(4.)
             .px(6.)
             .py(2.)
-            .rounded(4.)
+            .rounded(BADGE_RADIUS)
             .bg(self.bg)
             .when(clickable, |d| d.hover(|s| s.bg("surface-hover")))
             .text_xs()
@@ -1519,5 +1534,16 @@ mod tests {
             .into_el()
             .into_nodes();
         assert!(emp.iter().any(|n| matches!(&n.kind, NodeKind::Text(t) if t.selectable)));
+    }
+
+    #[test]
+    fn radius_scale_is_ordered_and_concentric() {
+        assert_eq!(BADGE_RADIUS, 4.);
+        assert_eq!(MENU_ITEM_RADIUS, 6.);
+        assert_eq!(CONTROL_RADIUS, 8.);
+        assert_eq!(CARD_RADIUS, 8.);
+        assert_eq!(MENU_RADIUS, 10.);
+        assert_eq!(MENU_RADIUS - 4., MENU_ITEM_RADIUS);
+        assert_eq!(CONTROL_RADIUS - 2., MENU_ITEM_RADIUS);
     }
 }

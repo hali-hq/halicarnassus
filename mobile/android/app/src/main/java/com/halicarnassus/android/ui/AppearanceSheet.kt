@@ -19,8 +19,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
@@ -120,7 +118,7 @@ fun AppearanceSheet(
         sheetState = sheetState,
         containerColor = colors.menuBg,
         contentColor = colors.text,
-        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+        shape = HalTheme.shapes.sheetTop,
         dragHandle = {
             BottomSheetDefaults.DragHandle(color = colors.borderStrong)
         },
@@ -271,7 +269,7 @@ private fun FontSizePicker(
         }
         Surface(
             color = colors.surfaceOpaque,
-            shape = RoundedCornerShape(10.dp),
+            shape = HalTheme.shapes.control,
             border = BorderStroke(1.dp, colors.border),
             modifier = Modifier.fillMaxWidth(),
         ) {
@@ -279,12 +277,12 @@ private fun FontSizePicker(
                 Modifier
                     .fillMaxWidth()
                     .selectableGroup()
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    .padding(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 HalFontScale.entries.forEachIndexed { index, preset ->
                     val isSelected = preset == selected
-                    val shape = RoundedCornerShape(7.dp)
+                    val shape = HalTheme.shapes.item
                     val fullName = fontScaleName(preset)
                     val stepDp = (11.5f + index * 1.1f).dp
                     Box(
@@ -316,7 +314,7 @@ private fun FontSizePicker(
         // Live preview card so the user sees the chosen text size immediately.
         Surface(
             color = colors.surfaceOpaque,
-            shape = RoundedCornerShape(10.dp),
+            shape = HalTheme.shapes.card,
             border = BorderStroke(1.dp, colors.border),
             modifier = Modifier.fillMaxWidth(),
         ) {
@@ -417,7 +415,7 @@ private fun AppIconTile(
     modifier: Modifier = Modifier,
 ) {
     val colors = HalTheme.colors
-    val shape = RoundedCornerShape(8.dp)
+    val shape = HalTheme.shapes.card
     Surface(
         color = if (selected) colors.accentSoft else Color.Transparent,
         shape = shape,
@@ -434,7 +432,7 @@ private fun AppIconTile(
             HalAppIconArtwork(
                 icon = icon,
                 size = 50.dp,
-                cornerRadius = 12.dp,
+                shape = HalTheme.shapes.item,
             )
             Text(
                 stringResource(icon.labelRes),
@@ -459,11 +457,11 @@ private fun ThemeOptionCard(
     val colors = HalTheme.colors
     Surface(
         color = if (selected) colors.accentSoft else Color.Transparent,
-        shape = RoundedCornerShape(8.dp),
+        shape = HalTheme.shapes.card,
         border = BorderStroke(1.dp, if (selected) colors.accent else colors.border),
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
+            .clip(HalTheme.shapes.card)
             .selectable(selected = selected, role = Role.RadioButton, onClick = onClick),
     ) {
         Row(
@@ -495,9 +493,9 @@ private fun ThemeMiniPreview(p: ThemePreviewPalette) {
         Modifier
             .width(76.dp)
             .height(50.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .clip(HalTheme.shapes.item)
             .background(p.appBg)
-            .border(1.dp, colors.borderStrong, RoundedCornerShape(6.dp)),
+            .border(1.dp, colors.borderStrong, HalTheme.shapes.item),
     ) {
         Column(
             Modifier
@@ -507,28 +505,28 @@ private fun ThemeMiniPreview(p: ThemePreviewPalette) {
                 .padding(5.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Box(Modifier.width(10.dp).height(3.dp).clip(RoundedCornerShape(2.dp)).background(p.textMuted))
-            Box(Modifier.width(8.dp).height(3.dp).clip(RoundedCornerShape(2.dp)).background(p.textMuted.copy(alpha = 0.6f)))
+            Box(Modifier.width(10.dp).height(3.dp).clip(HalTheme.shapes.pill).background(p.textMuted))
+            Box(Modifier.width(8.dp).height(3.dp).clip(HalTheme.shapes.pill).background(p.textMuted.copy(alpha = 0.6f)))
         }
         Box(Modifier.width(1.dp).fillMaxHeight().background(p.border))
         Column(
             Modifier.weight(1f).fillMaxHeight().padding(5.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Box(Modifier.width(34.dp).height(3.5.dp).clip(RoundedCornerShape(2.dp)).background(p.text))
-            Box(Modifier.width(24.dp).height(3.dp).clip(RoundedCornerShape(2.dp)).background(p.textMuted))
+            Box(Modifier.width(34.dp).height(3.5.dp).clip(HalTheme.shapes.pill).background(p.text))
+            Box(Modifier.width(24.dp).height(3.dp).clip(HalTheme.shapes.pill).background(p.textMuted))
             Spacer(Modifier.weight(1f))
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(3.dp))
+                    .clip(HalTheme.shapes.badge)
                     .background(p.surface)
-                    .border(0.75.dp, p.border, RoundedCornerShape(3.dp))
+                    .border(0.75.dp, p.border, HalTheme.shapes.badge)
                     .padding(horizontal = 3.dp, vertical = 2.5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Spacer(Modifier.weight(1f))
-                Box(Modifier.size(5.dp).clip(CircleShape).background(p.accent))
+                Box(Modifier.size(5.dp).clip(HalTheme.shapes.pill).background(p.accent))
             }
         }
     }
@@ -542,27 +540,27 @@ private fun SystemMiniPreview() {
         Modifier
             .width(76.dp)
             .height(50.dp)
-            .clip(RoundedCornerShape(6.dp))
-            .border(1.dp, colors.borderStrong, RoundedCornerShape(6.dp)),
+            .clip(HalTheme.shapes.item)
+            .border(1.dp, colors.borderStrong, HalTheme.shapes.item),
     ) {
         Column(
             Modifier.weight(1f).fillMaxHeight().background(LightPreview.appBg).padding(6.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Box(Modifier.width(22.dp).height(3.5.dp).clip(RoundedCornerShape(2.dp)).background(LightPreview.text))
-            Box(Modifier.width(16.dp).height(3.dp).clip(RoundedCornerShape(2.dp)).background(LightPreview.textMuted))
+            Box(Modifier.width(22.dp).height(3.5.dp).clip(HalTheme.shapes.pill).background(LightPreview.text))
+            Box(Modifier.width(16.dp).height(3.dp).clip(HalTheme.shapes.pill).background(LightPreview.textMuted))
             Spacer(Modifier.weight(1f))
-            Box(Modifier.size(6.dp).clip(CircleShape).background(LightPreview.accent))
+            Box(Modifier.size(6.dp).clip(HalTheme.shapes.pill).background(LightPreview.accent))
         }
         Box(Modifier.width(1.dp).fillMaxHeight().background(colors.borderStrong))
         Column(
             Modifier.weight(1f).fillMaxHeight().background(DarkPreview.appBg).padding(6.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Box(Modifier.width(22.dp).height(3.5.dp).clip(RoundedCornerShape(2.dp)).background(DarkPreview.text))
-            Box(Modifier.width(16.dp).height(3.dp).clip(RoundedCornerShape(2.dp)).background(DarkPreview.textMuted))
+            Box(Modifier.width(22.dp).height(3.5.dp).clip(HalTheme.shapes.pill).background(DarkPreview.text))
+            Box(Modifier.width(16.dp).height(3.dp).clip(HalTheme.shapes.pill).background(DarkPreview.textMuted))
             Spacer(Modifier.weight(1f))
-            Box(Modifier.size(6.dp).clip(CircleShape).background(DarkPreview.accent))
+            Box(Modifier.size(6.dp).clip(HalTheme.shapes.pill).background(DarkPreview.accent))
         }
     }
 }

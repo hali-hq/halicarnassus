@@ -21,8 +21,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BrokenImage
 import androidx.compose.material.icons.outlined.Close
@@ -193,7 +191,7 @@ fun ImageViewer(images: List<String>, start: Int, onDismiss: () -> Unit, onPage:
                             color = Color.White,
                             modifier = Modifier
                                 .align(Alignment.Center)
-                                .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(50))
+                                .background(Color.Black.copy(alpha = 0.55f), HalTheme.shapes.pill)
                                 .padding(horizontal = 12.dp, vertical = 6.dp),
                         )
                     }
@@ -206,7 +204,7 @@ fun ImageViewer(images: List<String>, start: Int, onDismiss: () -> Unit, onPage:
                             containerColor = Color.Black.copy(alpha = 0.55f),
                             contentColor = Color.White,
                         ),
-                        shape = CircleShape,
+                        shape = HalTheme.shapes.pill,
                         modifier = Modifier.align(Alignment.CenterEnd),
                     ) {
                         Icon(Icons.Outlined.Close, stringResource(R.string.action_close))

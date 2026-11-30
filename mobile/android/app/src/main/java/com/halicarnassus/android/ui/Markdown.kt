@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -228,7 +227,7 @@ fun CodeBlock(
     Surface(
         color = colors.codeBg,
         contentColor = if (error) colors.danger else colors.text,
-        shape = RoundedCornerShape(8.dp),
+        shape = HalTheme.shapes.card,
         border = BorderStroke(1.dp, borderColor),
         modifier = modifier.fillMaxWidth(),
     ) {
@@ -247,7 +246,7 @@ fun CodeBlock(
                 )
                 Row(
                     Modifier
-                        .clip(RoundedCornerShape(4.dp))
+                        .clip(HalTheme.shapes.item)
                         .clickable {
                             HalHaptics.confirm(view)
                             val clip = context.getSystemService(ClipboardManager::class.java)
@@ -318,7 +317,7 @@ private fun Table(table: MdBlock.Table) {
     val rows = remember(table) { listOf(table.header) + table.rows.map { it.cells } }
     val columns = rows.maxOf { it.size }
     if (columns == 0) return
-    val shape = RoundedCornerShape(8.dp)
+    val shape = HalTheme.shapes.card
     Box(
         Modifier
             .clip(shape)

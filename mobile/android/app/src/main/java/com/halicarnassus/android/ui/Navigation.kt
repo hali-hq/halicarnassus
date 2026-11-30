@@ -48,7 +48,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -830,7 +829,7 @@ private fun KeyProblem(message: String, onRetry: () -> Unit, onForget: () -> Uni
             containerColor = colors.menuBg,
             titleContentColor = colors.text,
             textContentColor = colors.textMuted,
-            shape = RoundedCornerShape(12.dp),
+            shape = HalTheme.shapes.menu,
             title = { Text(stringResource(R.string.key_problem_forget_title)) },
             text = { Text(stringResource(R.string.key_problem_forget_body)) },
             confirmButton = {
@@ -863,7 +862,7 @@ private fun KeyProblem(message: String, onRetry: () -> Unit, onForget: () -> Uni
                 color = colors.textMuted,
                 textAlign = TextAlign.Center,
             )
-            Button(onClick = onRetry, shape = RoundedCornerShape(8.dp)) {
+            Button(onClick = onRetry, shape = HalTheme.shapes.control) {
                 Text(stringResource(R.string.action_retry))
             }
             TextButton(onClick = { confirm = true }) {

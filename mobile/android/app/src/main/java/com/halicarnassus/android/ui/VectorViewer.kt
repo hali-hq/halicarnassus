@@ -15,8 +15,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
@@ -124,7 +122,7 @@ fun VectorViewer(
                         if (!title.isNullOrBlank()) {
                             Surface(
                                 color = pillBg,
-                                shape = RoundedCornerShape(50),
+                                shape = HalTheme.shapes.pill,
                                 border = BorderStroke(1.dp, colors.borderStrong),
                             ) {
                                 Text(
@@ -146,10 +144,10 @@ fun VectorViewer(
                         if (!vectorView.isDefault) {
                             Surface(
                                 color = pillBg,
-                                shape = RoundedCornerShape(50),
+                                shape = HalTheme.shapes.pill,
                                 border = BorderStroke(1.dp, colors.borderStrong),
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
+                                    .clip(HalTheme.shapes.pill)
                                     .clickable {
                                         HalHaptics.click(hostView)
                                         vectorView = VectorView()
@@ -193,7 +191,7 @@ fun VectorViewer(
                                     containerColor = pillBg,
                                     contentColor = if (copied) colors.success else colors.text,
                                 ),
-                                shape = CircleShape,
+                                shape = HalTheme.shapes.pill,
                             ) {
                                 Icon(
                                     if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
@@ -214,7 +212,7 @@ fun VectorViewer(
                                 containerColor = pillBg,
                                 contentColor = colors.text,
                             ),
-                            shape = CircleShape,
+                            shape = HalTheme.shapes.pill,
                         ) {
                             Icon(
                                 Icons.Outlined.Close,

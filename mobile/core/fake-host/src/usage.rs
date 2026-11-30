@@ -70,7 +70,7 @@ pub fn usage(range: &str, open: Option<&str>) -> (Tree, Vec<(String, VectorScene
                 Style::MinH(Length::Px(32.0)),
                 Style::FlexRow,
                 Style::Items(Align::Center),
-                Style::Rounded(16.0),
+                Style::Rounded(8.0),
                 Style::TextSize(13.0),
             ];
             if on {
@@ -156,7 +156,7 @@ pub fn usage(range: &str, open: Option<&str>) -> (Tree, Vec<(String, VectorScene
                     vec![
                         Style::W(Length::Px(10.0)),
                         Style::H(Length::Px(10.0)),
-                        Style::Rounded(5.0),
+                        Style::Rounded(9999.0),
                         Style::Bg(token(series)),
                     ],
                     vec![],

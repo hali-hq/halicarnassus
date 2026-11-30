@@ -440,8 +440,8 @@ All panel scope filtering comes from `mobile/core` (`HalClient::app_panels()` an
 - **Hidden while empty:** When `machine.appPanels` is empty (no opted-in app-wide panels in the catalog, or older Mac), the section renders **nothing** — no heading, no divider, no extra vertical spacing.
 - **Row anatomy (icon + title):**
   - Eyebrow heading: `"PANELS"` (`labelSmall`, uppercase, `colors.textFaint`, `padding(start = 16.dp, top = 10.dp, bottom = 4.dp)`), matching `"PROJECTS"`.
-  - Each panel row matches the drawer's rounded pill geometry (`padding(horizontal = 8.dp, vertical = 1.dp)`, `RoundedCornerShape(8.dp)`, **`heightIn(min = 44.dp)`**):
-    - **Leading icon badge (`28.dp`, `RoundedCornerShape(7.dp)`):** Renders the panel's Mac icon (`panel.icon`, fetched via `machine.requestIcon(name)` and drawn with `VectorSceneCanvas` at `16.dp`) when supplied by the catalog, falling back cleanly to a generic neutral icon (`Icons.Outlined.GridView`, `16.dp`) when `icon` is absent or loading. Background is `colors.accentSoft` with `colors.accent` tint when selected, else `colors.surfaceHover` with `colors.textMuted` tint.
+  - Each panel row matches the drawer's rounded row geometry (`padding(horizontal = 8.dp, vertical = 1.dp)`, `HalTheme.shapes.control` / `8.dp`, **`heightIn(min = 44.dp)`**):
+    - **Leading icon badge (`32.dp`, `HalTheme.shapes.item` / `6.dp`):** Renders the panel's Mac icon (`panel.icon`, fetched via `machine.requestIcon(name)` and drawn with `VectorSceneCanvas` at `17.dp`) when supplied by the catalog, falling back cleanly to a generic neutral icon (`Icons.Outlined.GridView`, `17.dp`) when `icon` is absent or loading. Background is `colors.accentSoft` with `colors.accent` tint when selected, else `colors.surfaceHover` with `colors.textMuted` tint.
     - **Title:** `panel.title` (`bodyMedium`, `SemiBold` when selected else `Medium`, `colors.text`, single-line ellipsis).
     - **Selected state:** `colors.selection` row background and `semantics { selected = true }` whenever `(machine.hostId, panel.show)` is the active full-screen panel (mutually exclusive with a selected thread row).
     - **Feedback:** `HalHaptics.click(view)` on tap. Tapping the already-open app-wide panel simply closes the drawer without remounting.
@@ -626,3 +626,24 @@ Tasks upgrades from read-only to full one-handed phone editing while keeping `Re
   - One-handed action row: `"Start a thread"` (creates a thread, claims the issue, and opens the new conversation on the phone via `open_thread`), `"Mark done"` / `"Reopen"`, and `"Claim"` when mounted with a thread context.
   - Claim banner with `"Open thread"` (or `"Restore & open"`) and `"Unclaim"` buttons.
   - Activity section with multiline `"Add a comment…"` `text_input` and `"Comment"` button at the bottom.
+
+---
+
+## 12. Corner radius scale
+
+The phone app and every plugin's phone layout share one disciplined corner radius scale matching the Mac app (`plugins/sdk/src/ui.rs`, `plugins/sdk/src/el.rs`, `plugins/conversation`, `plugins/composer`, `plugins/themes`). **No hard-coded `RoundedCornerShape(N.dp)` or ad-hoc `.rounded(N.)` literals** outside these tokens:
+
+| Token | Value (`px` = `dp`) | Android (`Theme.kt`) | Rust SDK (`hal_sdk::ui`) | Surfaces |
+|---|---|---|---|---|
+| **Badge** | `4` | `HalTheme.radii.badge` / `HalTheme.shapes.badge` | `ui::BADGE_RADIUS` | Compact status/metadata badges (`HalPill`, `Draft`, `Waiting`, `Running`, issue size & label tags), skeleton bars, color swatches. |
+| **Item** | `6` | `HalTheme.radii.item` / `HalTheme.shapes.item` | `ui::MENU_ITEM_RADIUS` | Menu rows inside a `10 dp` popover (`10 - 4 = 6`), segmented-control segments inside an `8 dp` track (`8 - 2 = 6`), compact borderless triggers/buttons (`Copy`, `Expand`, `ModelChip`, `ModeChip`, collapsible transcript rows), tooltips, nested icon tiles/thumbnails (`≤ 36 dp` avatars, `PanelIconBadge`, `ThemeMiniPreview`, comment images). |
+| **Control / Card** | `8` | `HalTheme.radii.control` / `HalTheme.shapes.control` & `.card` (`.tabTop` for top-only tab corners) | `ui::CONTROL_RADIUS` & `ui::CARD_RADIUS` | Workhorse radius: every rectangular button, text input, search field, filter/choice/picker chip, selectable drawer/sheet/list row, segmented-control track, and standard content card (code blocks, fences, tables, notices, thumbnails, Settings cards, plugin cards, `Terminal`/`FileView` frames). |
+| **Menu / Overlay** | `10` | `HalTheme.radii.menu` / `HalTheme.shapes.menu` | `ui::MENU_RADIUS` | Floating elevated surfaces and container cards that wrap `6 dp` menu items (with `4 dp` padding) or `8 dp` controls: anchored popovers, `AlertDialog`, floating outbox card, callout/action container cards (`PermissionCard`, `QuestionCard`, `ConfirmCode`, Tasks claim banner). |
+| **Sheet / Composer / Bubble** | `16` | `HalTheme.radii.sheet` / `HalTheme.shapes.sheetTop` (top corners), `.composer`, `.bubble` | — (host/composer) | Bottom sheets (`HalSheet`, `AppearanceSheet` top corners), floating composer card, and user message bubbles — matching desktop `plugins/composer` (`16 px`) and `plugins/conversation` (`16 px`). |
+| **Pill** | Full (`50%`) | `HalTheme.shapes.pill` (`CircleShape`) | `.rounded_full()` | **True pills, circles, status dots, switches, and circular buttons only:** status/activity dots, `AttentionCountPill`, circular icon buttons (`Send`, `Stop`, `Start`, `ContextRing`, scroll-to-end, viewer close/copy), stacked progress bars, active tab underline indicator, viewer overlay pills, `FloatingTabBar` capsule + active slot, and the stadium `+ New thread` FAB. |
+
+### Nesting and icon-tile rules
+
+- **Concentric nesting:** When one rounded shape sits inside another with uniform padding `p`, pick the smaller token matching `outer - p` (e.g., `10 dp` popover + `4 dp` padding → `6 dp` menu item; `8 dp` segmented track + `2 dp` padding → `6 dp` segment; `10 dp` callout card → `8 dp` buttons/options; `8 dp` row/card → `6 dp` nested icon tile or preview). Never give a nested element a radius equal to or larger than its container.
+- **Square avatars and app icons:** Use `HalTheme.shapes.iconFor(size)` (`≤ 20 dp` → `badge` `4 dp`, `≤ 36 dp` → `item` `6 dp`, `≤ 56 dp` → `control` `8 dp`, larger hero icons → `composer` `16 dp`) instead of fractional `size * 0.28f` or `size / 4` formulas.
+- **SwiftUI (iOS):** Mirror the same five constants (`4 / 6 / 8 / 10 / 16` + `.capsule`) in a shared `HalRadii` enum alongside the color tokens.

@@ -801,7 +801,7 @@ fn kitchen_sink(width: f32) -> (Vec<ViewNode>, Vec<(String, VectorScene)>) {
             Style::W(Length::Px(64.0)),
             Style::H(Length::Px(64.0)),
             Style::ObjectCover,
-            Style::Rounded(12.0),
+            Style::Rounded(8.0),
         ],
         vec![],
     );

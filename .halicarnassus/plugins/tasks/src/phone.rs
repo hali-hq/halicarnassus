@@ -119,7 +119,7 @@ pub(crate) fn new_issue_view(view_id: u64, title_draft: &str, notice: Option<&st
         .gap(6.)
         .min_h(44.)
         .px(8.)
-        .rounded(8.)
+        .rounded(ui::CONTROL_RADIUS)
         .on_click("new-cancel")
         .child(icon("arrow-left").size(18.).text_color("accent").flex_none())
         .child(text("Cancel").text_size(15.5).medium().text_color("accent").flex_none());
@@ -180,7 +180,7 @@ pub(crate) fn new_issue_view(view_id: u64, title_draft: &str, notice: Option<&st
             .gap(8.)
             .min_h(48.)
             .px(16.)
-            .rounded(10.)
+            .rounded(ui::CONTROL_RADIUS)
             .bg(if can_submit { "accent-soft" } else { "surface" })
             .border_1()
             .border_color(if can_submit { "accent" } else { "border" })
@@ -265,7 +265,7 @@ fn list_search_row(view_id: u64, pane: &PaneUi) -> El {
                 .items_center()
                 .justify_center()
                 .size(44.)
-                .rounded(10.)
+                .rounded(ui::CONTROL_RADIUS)
                 .bg("surface")
                 .border_1()
                 .border_color("border")
@@ -282,7 +282,7 @@ fn list_search_row(view_id: u64, pane: &PaneUi) -> El {
             .gap(5.)
             .min_h(44.)
             .px(12.)
-            .rounded(10.)
+            .rounded(ui::CONTROL_RADIUS)
             .bg("accent-soft")
             .border_1()
             .border_color("accent")
@@ -302,7 +302,7 @@ fn list_summary_bar(pane: &PaneUi, repo: &RepoData, picker: Option<PhonePicker>)
         format!("{open_count} open")
     };
 
-    let sort_trigger = touch_pill(
+    let sort_trigger = touch_chip(
         "sliders",
         &format!("{} ▾", sort_label(pane.sort)),
         picker == Some(PhonePicker::Sort),
@@ -313,7 +313,7 @@ fn list_summary_bar(pane: &PaneUi, repo: &RepoData, picker: Option<PhonePicker>)
         sort_box = sort_box.child(sort_overlay(pane.sort));
     }
 
-    let done_pill = touch_pill(
+    let done_pill = touch_chip(
         if pane.show_closed { "check" } else { "archive" },
         "Done",
         pane.show_closed,
@@ -414,7 +414,7 @@ fn load_more_row(label: String, action: &str) -> El {
         .mx(16.)
         .my(10.)
         .px(12.)
-        .rounded(8.)
+        .rounded(ui::CONTROL_RADIUS)
         .bg("surface")
         .border_1()
         .border_color("border")
@@ -428,7 +428,7 @@ fn phone_input(id: String, placeholder: &str, max_lines: u32) -> El {
         .min_h(44.)
         .px(12.)
         .py(10.)
-        .rounded(10.)
+        .rounded(ui::CONTROL_RADIUS)
         .bg("surface")
         .border_1()
         .border_color("border")
@@ -438,32 +438,39 @@ fn phone_input(id: String, placeholder: &str, max_lines: u32) -> El {
 fn notice_row(msg: &str) -> El {
     div()
         .p(12.)
-        .rounded(8.)
+        .rounded(ui::CARD_RADIUS)
         .bg("danger-soft")
         .border_1()
         .border_color("danger")
         .child(text(msg.to_owned()).text_size(14.).text_color("danger").line_height(1.38))
 }
 
-/// A compact visual pill centered inside a ≥ 44 px touch target.
-fn touch_pill(icon_name: &str, label: &str, active: bool, action: String) -> El {
+/// A compact visual chip centered inside a ≥ 44 px touch target.
+fn touch_chip(icon_name: &str, label: &str, active: bool, action: String) -> El {
     let fg = if active { "accent" } else { "text-muted" };
     let bg = if active { "accent-soft" } else { "surface" };
     let border = if active { "accent" } else { "border" };
-    div().flex_row().items_center().justify_center().min_h(44.).rounded(8.).on_click(action).child(
-        div()
-            .flex_row()
-            .items_center()
-            .gap(6.)
-            .px(11.)
-            .py(7.)
-            .rounded(10.)
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .child(icon(icon_name).size(15.).text_color(fg).flex_none())
-            .child(text(label).text_size(14.).medium().text_color(fg).flex_none()),
-    )
+    div()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .min_h(44.)
+        .rounded(ui::CONTROL_RADIUS)
+        .on_click(action)
+        .child(
+            div()
+                .flex_row()
+                .items_center()
+                .gap(6.)
+                .px(11.)
+                .py(7.)
+                .rounded(ui::CONTROL_RADIUS)
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .child(icon(icon_name).size(15.).text_color(fg).flex_none())
+                .child(text(label).text_size(14.).medium().text_color(fg).flex_none()),
+        )
 }
 
 fn accent_button(icon_name: &str, label: &str, action: String, primary: bool) -> El {
@@ -477,7 +484,7 @@ fn accent_button(icon_name: &str, label: &str, action: String, primary: bool) ->
         .gap(7.)
         .min_h(44.)
         .px(14.)
-        .rounded(10.)
+        .rounded(ui::CONTROL_RADIUS)
         .bg(bg)
         .border_1()
         .border_color(border)
@@ -507,7 +514,7 @@ fn phone_size_badge(size: u8) -> El {
         .text_color("text-muted")
         .px(6.)
         .py(1.)
-        .rounded(5.)
+        .rounded(ui::BADGE_RADIUS)
         .border_1()
         .border_color("border-strong")
         .flex_none()
@@ -520,7 +527,7 @@ fn phone_chip(label: &str) -> El {
         .text_color("text-muted")
         .px(7.)
         .py(2.)
-        .rounded(6.)
+        .rounded(ui::BADGE_RADIUS)
         .bg("surface")
         .border_1()
         .border_color("border")
@@ -774,7 +781,7 @@ fn detail_activity(
                     .gap(6.)
                     .min_h(44.)
                     .px(16.)
-                    .rounded(10.)
+                    .rounded(ui::CONTROL_RADIUS)
                     .bg(if can_post { "accent-soft" } else { "surface" })
                     .border_1()
                     .border_color(if can_post { "accent" } else { "border" })
@@ -796,7 +803,7 @@ fn detail_header(id: &str, show_edit: bool) -> El {
         .gap(6.)
         .min_h(44.)
         .px(8.)
-        .rounded(8.)
+        .rounded(ui::CONTROL_RADIUS)
         .on_click("back")
         .child(icon("arrow-left").size(18.).text_color("accent").flex_none())
         .child(text("All issues").text_size(15.5).medium().text_color("accent").flex_none());
@@ -814,7 +821,7 @@ fn detail_header(id: &str, show_edit: bool) -> El {
                 .items_center()
                 .justify_center()
                 .size(44.)
-                .rounded(8.)
+                .rounded(ui::CONTROL_RADIUS)
                 .on_click("edit")
                 .child(icon("pencil").size(18.).text_color("text-muted")),
         );
@@ -834,7 +841,7 @@ fn detail_header(id: &str, show_edit: bool) -> El {
 }
 
 fn phone_pickers(issue: &Issue, status: Status, picker: Option<PhonePicker>) -> El {
-    let mut status_box = div().relative().flex_none().child(picker_pill(
+    let mut status_box = div().relative().flex_none().child(picker_chip(
         status_dot(status),
         status.title(),
         "text",
@@ -845,7 +852,7 @@ fn phone_pickers(issue: &Issue, status: Status, picker: Option<PhonePicker>) -> 
         status_box = status_box.child(status_overlay(status));
     }
 
-    let mut priority_box = div().relative().flex_none().child(picker_pill(
+    let mut priority_box = div().relative().flex_none().child(picker_chip(
         phone_priority_icon(issue.priority),
         store::priority_title(issue.priority),
         "text-muted",
@@ -861,7 +868,7 @@ fn phone_pickers(issue: &Issue, status: Status, picker: Option<PhonePicker>) -> 
     } else {
         format!("Size {}", store::size_title(issue.size))
     };
-    let mut size_box = div().relative().flex_none().child(picker_pill(
+    let mut size_box = div().relative().flex_none().child(picker_chip(
         icon("sliders").size(14.).text_color("text-muted").flex_none(),
         &size_label,
         "text-muted",
@@ -882,14 +889,14 @@ fn phone_pickers(issue: &Issue, status: Status, picker: Option<PhonePicker>) -> 
         .child(size_box)
 }
 
-fn picker_pill(leading: El, label: &str, text_color: &str, active: bool, action: &str) -> El {
+fn picker_chip(leading: El, label: &str, text_color: &str, active: bool, action: &str) -> El {
     div()
         .flex_row()
         .items_center()
         .gap(6.)
         .min_h(44.)
         .px(12.)
-        .rounded_full()
+        .rounded(ui::CONTROL_RADIUS)
         .bg(if active { "accent-soft" } else { "surface" })
         .border_1()
         .border_color(if active { "accent" } else { "border" })
@@ -924,7 +931,7 @@ fn picker_row(
         .min_h(48.)
         .px(12.)
         .py(8.)
-        .rounded(10.)
+        .rounded(ui::MENU_ITEM_RADIUS)
         .when(selected, |d| d.bg("selection"))
         .on_click(action);
     if let Some(el) = leading {
@@ -1002,7 +1009,7 @@ fn phone_claim_banner(claim: &store::Claim, issue_id: &str) -> El {
         .flex_col()
         .gap(10.)
         .p(12.)
-        .rounded(10.)
+        .rounded(ui::MENU_RADIUS)
         .bg("surface")
         .border_1()
         .border_color("border")
@@ -1059,7 +1066,7 @@ fn phone_link_row(repo: &RepoData, id: &str) -> El {
                 .px(12.)
                 .py(10.)
                 .min_h(48.)
-                .rounded(8.)
+                .rounded(ui::CARD_RADIUS)
                 .bg("surface")
                 .border_1()
                 .border_color("border")
@@ -1086,7 +1093,7 @@ fn phone_link_row(repo: &RepoData, id: &str) -> El {
             .gap(2.)
             .px(12.)
             .py(10.)
-            .rounded(8.)
+            .rounded(ui::CARD_RADIUS)
             .bg("surface")
             .border_1()
             .border_color("border")
@@ -1116,7 +1123,7 @@ fn phone_comment(c: &Comment, tasks_dir: &str, fmt_date_time: fn(u64) -> String)
         .flex_col()
         .gap(8.)
         .p(12.)
-        .rounded(8.)
+        .rounded(ui::CARD_RADIUS)
         .bg("surface")
         .border_1()
         .border_color("border")
@@ -1128,7 +1135,7 @@ fn phone_comment(c: &Comment, tasks_dir: &str, fmt_date_time: fn(u64) -> String)
         let path = format!("{tasks_dir}/{f}");
         out = out.child(
             div()
-                .rounded(6.)
+                .rounded(ui::MENU_ITEM_RADIUS)
                 .overflow_hidden()
                 .border_1()
                 .border_color("border")

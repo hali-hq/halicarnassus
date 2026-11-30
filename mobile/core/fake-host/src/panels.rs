@@ -255,7 +255,7 @@ fn card(title: &str, body: &str) -> Tree {
             Style::Gap(8.0),
             Style::M(16.0),
             Style::P(16.0),
-            Style::Rounded(10.0),
+            Style::Rounded(8.0),
             Style::Bg(token("surface-raised")),
         ],
         vec![title, text],

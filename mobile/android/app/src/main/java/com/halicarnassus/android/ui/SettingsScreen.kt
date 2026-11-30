@@ -21,8 +21,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -178,7 +176,7 @@ fun SettingsScreen(
             containerColor = colors.menuBg,
             titleContentColor = colors.text,
             textContentColor = colors.textMuted,
-            shape = RoundedCornerShape(12.dp),
+            shape = HalTheme.shapes.menu,
             title = { Text(stringResource(R.string.unpair_title)) },
             text = { Text(stringResource(R.string.unpair_body, name)) },
             confirmButton = {
@@ -207,7 +205,7 @@ private fun PairedMacCard(
     val connected = connection is ConnectionState.Connected
     Surface(
         color = colors.surfaceOpaque,
-        shape = RoundedCornerShape(10.dp),
+        shape = HalTheme.shapes.card,
         border = BorderStroke(1.dp, colors.border),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -222,7 +220,7 @@ private fun PairedMacCard(
                 Box(
                     Modifier
                         .size(36.dp)
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(HalTheme.shapes.item)
                         .background(colors.surfaceHover),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -248,7 +246,7 @@ private fun PairedMacCard(
                         Box(
                             Modifier
                                 .size(7.dp)
-                                .clip(CircleShape)
+                                .clip(HalTheme.shapes.pill)
                                 .background(connectionColor(connection)),
                         )
                         Text(
@@ -395,7 +393,7 @@ private fun NotificationsSection(
         )
         Surface(
             color = colors.surfaceOpaque,
-            shape = RoundedCornerShape(10.dp),
+            shape = HalTheme.shapes.card,
             border = BorderStroke(1.dp, colors.border),
             modifier = Modifier.fillMaxWidth(),
         ) {
@@ -409,7 +407,7 @@ private fun NotificationsSection(
                         Box(
                             Modifier
                                 .size(36.dp)
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(HalTheme.shapes.item)
                                 .background(colors.surfaceHover),
                             contentAlignment = Alignment.Center,
                         ) {

@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.core.content.edit
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.LocalContentColor
@@ -27,6 +28,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -415,13 +417,70 @@ val HalTypography = Typography(
     ),
 )
 
+/**
+ * Corner radius scale matching desktop `plugins/sdk/src/ui.rs` (`1 px` = `1.dp`).
+ *
+ * Five numeric steps cover every rectangular surface in the app, plus full-round
+ * (`CircleShape`) reserved for true pills, circles, status dots, switches, and
+ * floating capsules:
+ * - [badge] (`4.dp`): compact status/metadata badges, inline tags, skeleton bars, swatches.
+ * - [item] (`6.dp`): menu items inside [menu] (`10 - 4 = 6`), segmented-control segments
+ *   inside [control] (`8 - 2 = 6`), compact borderless triggers, tooltips, nested icon tiles.
+ * - [control] / [card] (`8.dp`): workhorse radius for buttons, inputs, search fields,
+ *   filter/choice/picker chips, selectable rows, segmented tracks, and leaf content cards.
+ * - [menu] (`10.dp`): floating popovers, dialogs, and container/callout cards wrapping
+ *   [control] buttons/options (`PermissionCard`, `QuestionCard`, `ConfirmCode`, outbox card).
+ * - [sheet] (`16.dp`): bottom-sheet top corners, floating composer card, and user message
+ *   bubbles (matching desktop `plugins/composer` and `plugins/conversation`).
+ */
+@Immutable
+object HalRadii {
+    val badge: Dp = 4.dp
+    val item: Dp = 6.dp
+    val control: Dp = 8.dp
+    val card: Dp = 8.dp
+    val menu: Dp = 10.dp
+    val sheet: Dp = 16.dp
+
+    /** Radius for square icon/avatar tiles snapped to the scale. */
+    fun iconFor(size: Dp): Dp = when {
+        size <= 20.dp -> badge
+        size <= 36.dp -> item
+        size <= 56.dp -> control
+        else -> sheet
+    }
+}
+
+/** Pre-allocated shapes built strictly from [HalRadii] so composables never hard-code radii. */
+@Immutable
+object HalShapeTokens {
+    val badge: RoundedCornerShape = RoundedCornerShape(HalRadii.badge)
+    val item: RoundedCornerShape = RoundedCornerShape(HalRadii.item)
+    val control: RoundedCornerShape = RoundedCornerShape(HalRadii.control)
+    val card: RoundedCornerShape = control
+    val tabTop: RoundedCornerShape = RoundedCornerShape(topStart = HalRadii.control, topEnd = HalRadii.control)
+    val menu: RoundedCornerShape = RoundedCornerShape(HalRadii.menu)
+    val sheetTop: RoundedCornerShape = RoundedCornerShape(topStart = HalRadii.sheet, topEnd = HalRadii.sheet)
+    val composer: RoundedCornerShape = RoundedCornerShape(HalRadii.sheet)
+    val bubble: RoundedCornerShape = composer
+    val pill: RoundedCornerShape = CircleShape
+
+    /** Rounded square shape for avatars and app-icon tiles snapped to [HalRadii]. */
+    fun iconFor(size: Dp): RoundedCornerShape = when (HalRadii.iconFor(size)) {
+        HalRadii.badge -> badge
+        HalRadii.item -> item
+        HalRadii.control -> control
+        else -> composer
+    }
+}
+
 /** Disciplined radius ladder matching desktop `plugins/sdk/src/ui.rs` and `conversation`. */
 val HalShapes = Shapes(
-    extraSmall = RoundedCornerShape(4.dp),
-    small = RoundedCornerShape(6.dp),
-    medium = RoundedCornerShape(8.dp),
-    large = RoundedCornerShape(12.dp),
-    extraLarge = RoundedCornerShape(16.dp),
+    extraSmall = HalShapeTokens.badge,
+    small = HalShapeTokens.item,
+    medium = HalShapeTokens.control,
+    large = HalShapeTokens.menu,
+    extraLarge = HalShapeTokens.composer,
 )
 
 val LocalHalColors = staticCompositionLocalOf { DarkHalColors }
@@ -431,6 +490,9 @@ object HalTheme {
         @Composable
         @ReadOnlyComposable
         get() = LocalHalColors.current
+
+    val radii: HalRadii = HalRadii
+    val shapes: HalShapeTokens = HalShapeTokens
 }
 
 /** Root canvas background: solid `app-bg` on standard themes, frosted slate gradient on Glass. */

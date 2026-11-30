@@ -10,10 +10,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
@@ -166,11 +166,10 @@ private class PackageManagerAliases(private val context: Context) : LauncherAlia
 fun HalAppIconArtwork(
     icon: HalAppIcon,
     size: Dp,
-    cornerRadius: Dp,
     modifier: Modifier = Modifier,
+    shape: Shape = HalTheme.shapes.iconFor(size),
 ) {
     val colors = HalTheme.colors
-    val shape = RoundedCornerShape(cornerRadius)
     Box(
         modifier
             .size(size)

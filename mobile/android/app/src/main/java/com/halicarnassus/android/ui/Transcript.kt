@@ -25,7 +25,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -156,7 +155,7 @@ private fun ToolGroupHeaderRow(
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(6.dp))
+            .clip(HalTheme.shapes.item)
             .clickable(
                 onClickLabel = stringResource(
                     if (folded) R.string.action_expand_calls else R.string.action_collapse_calls,
@@ -305,7 +304,7 @@ private fun UserMessage(body: ItemBody.User, modifier: Modifier) {
             Surface(
                 color = if (fromOther) colors.surface else colors.userBubble,
                 contentColor = colors.text,
-                shape = RoundedCornerShape(16.dp),
+                shape = HalTheme.shapes.bubble,
                 border = BorderStroke(1.dp, if (fromOther) colors.accentSoft else colors.border),
             ) {
                 SelectionContainer {
@@ -327,7 +326,7 @@ private fun Thinking(body: ItemBody.Thinking, modifier: Modifier) {
     Column(modifier.animateContentSize()) {
         Row(
             Modifier
-                .clip(RoundedCornerShape(6.dp))
+                .clip(HalTheme.shapes.item)
                 .clickable(
                     onClickLabel = stringResource(if (open) R.string.action_collapse else R.string.action_expand),
                 ) { open = !open }
@@ -421,7 +420,7 @@ private fun ToolRow(
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(HalTheme.shapes.item)
                     .clickable(
                         onClickLabel = stringResource(if (open) R.string.action_collapse else R.string.action_expand),
                     ) { open = !open }
@@ -521,7 +520,7 @@ private fun ToolRow(
     if (permission is PermissionState.Pending) {
         Surface(
             color = colors.warningCardBg,
-            shape = RoundedCornerShape(12.dp),
+            shape = HalTheme.shapes.menu,
             border = BorderStroke(1.dp, colors.warning.copy(alpha = 0.35f)),
             modifier = modifier,
         ) {
@@ -610,7 +609,7 @@ private fun PermissionButtons(
     val view = LocalView.current
     // Disabled once answered, until the Mac's update replaces this row.
     var answered by remember(permission, failures) { mutableStateOf(false) }
-    val shape = RoundedCornerShape(8.dp)
+    val shape = HalTheme.shapes.control
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -686,7 +685,7 @@ private fun QuestionCard(
     val otherHint = stringResource(R.string.question_other_hint)
     Surface(
         color = colors.accentCardBg,
-        shape = RoundedCornerShape(12.dp),
+        shape = HalTheme.shapes.menu,
         border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.40f)),
         modifier = modifier,
     ) {
@@ -694,7 +693,7 @@ private fun QuestionCard(
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(HalTheme.shapes.item)
                     .let { base ->
                         if (hasDetails) {
                             base.clickable(
@@ -801,7 +800,7 @@ private fun QuestionCard(
                     if (writing) {
                         Surface(
                             color = colors.appBg,
-                            shape = RoundedCornerShape(8.dp),
+                            shape = HalTheme.shapes.control,
                             border = BorderStroke(1.dp, colors.borderStrong),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -833,7 +832,7 @@ private fun QuestionCard(
             }
             Button(
                 enabled = !sent && answers.all { it.answer.isNotEmpty() },
-                shape = RoundedCornerShape(8.dp),
+                shape = HalTheme.shapes.control,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = colors.accent,
                     contentColor = colors.appBg,
@@ -855,7 +854,7 @@ private fun QuestionCard(
 private fun OptionRow(label: String, description: String, selected: Boolean, multi: Boolean, onClick: () -> Unit) {
     val colors = HalTheme.colors
     val view = LocalView.current
-    val shape = RoundedCornerShape(8.dp)
+    val shape = HalTheme.shapes.control
     val rowModifier = if (multi) {
         Modifier.toggleable(
             value = selected,
@@ -926,7 +925,7 @@ private fun AnsweredQuestions(tool: ToolView, modifier: Modifier) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(6.dp))
+                .clip(HalTheme.shapes.item)
                 .let { base ->
                     if (hasDetails) {
                         base.clickable(
@@ -1027,7 +1026,7 @@ private fun Notice(body: ItemBody.Notice, modifier: Modifier) {
     val iconTint = if (body.error) colors.danger else colors.textMuted
     Surface(
         color = if (body.error) colors.dangerCardBg else colors.surface,
-        shape = RoundedCornerShape(8.dp),
+        shape = HalTheme.shapes.card,
         border = BorderStroke(
             1.dp,
             if (body.error) colors.danger.copy(alpha = 0.30f) else colors.border,

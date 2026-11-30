@@ -24,8 +24,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
@@ -561,7 +559,7 @@ private fun WorktreeRow(vm: NewThreadViewModel) {
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         val on = vm.useWorktree
-        val shape = RoundedCornerShape(10.dp)
+        val shape = HalTheme.shapes.control
         val cd = stringResource(R.string.new_thread_worktree_cd)
         Surface(
             color = if (on) colors.accentSoft else Color.Transparent,
@@ -610,7 +608,7 @@ private fun NewThreadComposer(
     val colors = HalTheme.colors
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val cardShape = RoundedCornerShape(22.dp)
+    val cardShape = HalTheme.shapes.composer
     Surface(
         color = colors.menuBg,
         shape = cardShape,
@@ -719,7 +717,7 @@ private fun ModeChip(mode: PermissionMode, compact: Boolean, onClick: () -> Unit
     val tint = if (mode == PermissionMode.FULL_ACCESS) colors.warning else colors.textMuted
     Row(
         Modifier
-            .clip(RoundedCornerShape(10.dp))
+            .clip(HalTheme.shapes.item)
             .clickable(role = Role.Button, onClick = onClick)
             .semantics(mergeDescendants = true) { contentDescription = cd }
             .heightIn(min = 40.dp)
@@ -746,7 +744,7 @@ private fun StartButton(enabled: Boolean, starting: Boolean, onClick: () -> Unit
     Box(
         Modifier
             .size(40.dp)
-            .clip(CircleShape)
+            .clip(HalTheme.shapes.pill)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = cd },
         contentAlignment = Alignment.Center,
@@ -754,7 +752,7 @@ private fun StartButton(enabled: Boolean, starting: Boolean, onClick: () -> Unit
         Box(
             Modifier
                 .size(32.dp)
-                .clip(CircleShape)
+                .clip(HalTheme.shapes.pill)
                 .background(if (enabled || starting) colors.accent else colors.surfaceHover),
             contentAlignment = Alignment.Center,
         ) {

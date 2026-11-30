@@ -32,8 +32,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
@@ -483,10 +481,10 @@ fun ThreadScreen(
                                                     .align(Alignment.TopEnd)
                                                     .offset(x = 3.dp, y = (-3).dp)
                                                     .size(9.dp)
-                                                    .clip(CircleShape)
+                                                    .clip(HalTheme.shapes.pill)
                                                     .background(colors.sidebarBg)
                                                     .padding(1.5.dp)
-                                                    .clip(CircleShape)
+                                                    .clip(HalTheme.shapes.pill)
                                                     .background(colors.accent),
                                             )
                                         }
@@ -646,10 +644,10 @@ fun ThreadScreen(
                             HalHaptics.click(view)
                             scope.launch { listState.animateScrollToItem(0) }
                         },
-                        shape = CircleShape,
+                        shape = HalTheme.shapes.pill,
                         containerColor = colors.menuBg,
                         contentColor = colors.text,
-                        modifier = Modifier.border(1.dp, colors.borderStrong, CircleShape),
+                        modifier = Modifier.border(1.dp, colors.borderStrong, HalTheme.shapes.pill),
                     ) {
                         Icon(Icons.Filled.KeyboardArrowDown, stringResource(R.string.action_scroll_to_end))
                     }
@@ -707,7 +705,7 @@ private fun Composer(
     val canSend = (draft.text.isNotBlank() || attachments.items.isNotEmpty()) && !attachments.uploading
     val outbox = thread?.outbox.orEmpty()
     val waiting = if (offline) pending else emptyList()
-    val cardShape = RoundedCornerShape(22.dp)
+    val cardShape = HalTheme.shapes.composer
     Column(
         modifier
             .fillMaxWidth()
@@ -718,7 +716,7 @@ private fun Composer(
     ) {
         // What's on its way (and any warning), in a floating card of its own above the composer.
         if (warning != null || outbox.isNotEmpty() || waiting.isNotEmpty()) {
-            val shape = RoundedCornerShape(16.dp)
+            val shape = HalTheme.shapes.menu
             Column(
                 Modifier
                     .fillMaxWidth()
@@ -826,7 +824,7 @@ private fun Composer(
                         Box(
                             Modifier
                                 .size(40.dp)
-                                .clip(CircleShape)
+                                .clip(HalTheme.shapes.pill)
                                 .clickable(role = Role.Button, onClick = onStop)
                                 .semantics { contentDescription = stopCd },
                             contentAlignment = Alignment.Center,
@@ -834,9 +832,9 @@ private fun Composer(
                             Box(
                                 Modifier
                                     .size(32.dp)
-                                    .clip(CircleShape)
+                                    .clip(HalTheme.shapes.pill)
                                     .background(colors.surfaceHover)
-                                    .border(1.dp, colors.borderStrong, CircleShape),
+                                    .border(1.dp, colors.borderStrong, HalTheme.shapes.pill),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
@@ -852,7 +850,7 @@ private fun Composer(
                     Box(
                         Modifier
                             .size(40.dp)
-                            .clip(CircleShape)
+                            .clip(HalTheme.shapes.pill)
                             .clickable(enabled = canSend, role = Role.Button, onClick = onSend)
                             .semantics { contentDescription = sendCd },
                         contentAlignment = Alignment.Center,
@@ -860,7 +858,7 @@ private fun Composer(
                         Box(
                             Modifier
                                 .size(32.dp)
-                                .clip(CircleShape)
+                                .clip(HalTheme.shapes.pill)
                                 .background(if (canSend) colors.accent else colors.surfaceHover),
                             contentAlignment = Alignment.Center,
                         ) {

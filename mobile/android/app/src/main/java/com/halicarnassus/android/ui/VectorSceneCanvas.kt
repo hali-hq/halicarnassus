@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -735,7 +734,7 @@ private fun HotspotTooltipCallout(
     val maxY = (boxSize.height - tipSize.height - marginPx.roundToInt()).coerceAtLeast(0)
     val y = if (aboveY >= marginPx) aboveY else belowY.coerceIn(0, maxY)
 
-    val shape = RoundedCornerShape(6.dp)
+    val shape = HalTheme.shapes.item
     Box(
         Modifier
             .offset { IntOffset(x, y) }

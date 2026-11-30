@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
@@ -691,7 +690,7 @@ private fun MultiPanelHeader(
                         Modifier
                             .width(IntrinsicSize.Max)
                             .heightIn(min = 44.dp)
-                            .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
+                            .clip(HalTheme.shapes.tabTop)
                             .clickable(role = Role.Tab) { onSelect(panel) }
                             .semantics { selected = isSelected },
                         contentAlignment = Alignment.Center,
@@ -712,7 +711,7 @@ private fun MultiPanelHeader(
                                     .fillMaxWidth()
                                     .padding(horizontal = 10.dp)
                                     .height(2.dp)
-                                    .clip(RoundedCornerShape(1.dp))
+                                    .clip(HalTheme.shapes.pill)
                                     .background(colors.accent),
                             )
                         }
