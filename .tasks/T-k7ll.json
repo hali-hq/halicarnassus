@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1796060972,
+  "description": "The sidebar's new Pinned/Recent labels, the collapse chevron on threads with subthreads, and the folded count badge (see `section_label`, `thread_row` in `plugins/sidebar/src/lib.rs`) work but look rough to the user (\"quite ugly but fine for now\"). Give them a proper visual design: label weight and spacing, the chevron's look and how it shares the left gutter with the open-in-pane dot, and a badge that doesn't crowd short titles. Hand to a Neon design thread that can see the app.",
+  "id": "T-k7ll",
+  "labels": [
+    "design"
+  ],
+  "priority": 4,
+  "size": "s",
+  "status": "todo",
+  "title": "Sidebar: design pass on Pinned/Recent labels, fold chevrons and the hidden-count badge",
+  "updated": 1796060972
+}
