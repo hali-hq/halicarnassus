@@ -1,6 +1,7 @@
 {
   "blocked-by": [
-    "T-lhnh"
+    "T-lhnh",
+    "T-3xt8"
   ],
   "comments": [
     {
@@ -26,5 +27,5 @@
   "size": "m",
   "status": "todo",
   "title": "CLIProxyAPI allowance emitter (built-in, off by default)",
-  "updated": 1796056523
+  "updated": 1796056731
 }

@@ -1,6 +1,9 @@
 {
   "blocked-by": [
-    "T-lhnh"
+    "T-lhnh",
+    "T-3xt8",
+    "T-4ytn",
+    "T-7idz"
   ],
   "comments": [
     {
@@ -14,6 +17,12 @@
       "by": "Paulius Imbrasas",
       "text": "Review round (Neon + Astra, 2026-11-30); additions decided with the user. **These override the earlier reset comment where they differ.**\n\n**Consent, replacing \"caller.plugin must be set\"** (that check alone protects nothing: an agent can `hal click` the dashboard's Reset, and the call then arrives from `hal.allowance`):\n- `hal.allowance` calls `host::refuse_hal_input(\"spend a reset credit\")` in its confirm handler. It refuses while `hal` drives the window, or while a non-built-in plugin is the one asking (`grants.rs:94`, `host_api.rs:1537`).\n- Emitters accept `allowance.reset` only when `caller.plugin == Some(\"hal.allowance\")`, and call `refuse_hal_input` too.\n- The key that opens a confirm is never the one that confirms it (`x` opens, `Enter` confirms, `Esc` cancels).\n\n**The emitter owns the attempt:**\n- Before any I/O, lock (source, offer), saving the attempt id, account identity, offer and the exact request.\n- Send only once that save is on disk: `kv_set` saves in the background (`host_api.rs:1511`, `runtime.rs:498`), so this needs a write that's acknowledged, or a check after the save.\n- Reject a new attempt while one is `pending` or `unknown`, and reject a confirm made against an older version of the source.\n- At start-up, a `pending` attempt becomes `unknown`.\n- `unknown` shows a warning row with **Check again (same id)**, which resends the identical request and key, and **Refresh**. A fresh read that shows the credit spent or the window refilled clears it.\n- Check the account is still the same one (a different login, or the proxy pointing at another account) before reusing a key.\n\n**Codex details (schema `codex app-server generate-json-schema`, 0.172.0):**\n- `credits: null` means only the count is known; `[]` means details were fetched and none are available; the list may be shorter than `availableCount`.\n- Keep `status`, `grantedAt`, `expiresAt`, `description`, and `resetType` (may be `unknown`).\n- `alreadyRedeemed` means this key already succeeded: show it as a success.\n- The confirm says \"Resets the eligible windows\", not specific windows, unless the backend says which.\n- Don't turn an unknown count into 0 (`quota.rs:72` does today).\n\n**Schema additions:**\n- Stable ids for groups and buckets; optional window length.\n- `resets_label` text next to `resets_at`: Claude's `/usage` gives the reset time as text.\n- Group subtitle and description (Antigravity model lists); source badges and bucket detail (Claude extra spend, dollar pools).\n- Credit-only readings.\n- `schema_version` in every value. The topic is named `hal.allowance/v1`.\n\n**Discovery and refresh:**\n- Every enabled emitter publishes a stub in `init` (`idle`, or \"needs setup\"), so the dashboard sees it before its first reading.\n- Emitters share one refresh in flight between Settings, the pane and the phone, and drop late results from older requests.\n- The 60 s check runs once each time a view opens (first render of a new `view.id`, or a desktop view coming back on screen). Not on `ViewsChanged`, which doesn't include phone views, and not on every render.\n\n**UI states:**\n- No emitters; never fetched.\n- Refreshing and error both keep the previous bars, with a spinner or an inline banner.\n- Grants that are paused, ineligible or usable only at the limit show as muted information.\n- Readings older than their reset show \"Window passed: refresh\", not \"Refilled\".\n- Ages and countdowns in minutes, redrawn by at most one 60 s timer started from `render` while the pane is shown.\n- `not-applicable` sources fold into one row that opens.\n\n**Keys (rebindable):** `j`/`k` or `↑`/`↓` move between sources (`scroll_to_node`), `r` refreshes the focused emitter, `⇧R` refreshes all, `x` starts a Reset, `c` clears a cooldown, `Space` opens folded rows.\n\n**Phone is read-only for resets** (user's choice): the phone shows readings, credits left and attempt states, but no Reset or Clear cooldown. One column, rows at least 44 px, no hover. Setup errors say \"Set up on your Mac\". Refresh is allowed.\n\n**Layout:** use Neon's sketch in its review thread (\"Review: allowance dashboard design (Neon)\"), minus the specific \"Clears 5h + weekly\" wording.",
       "thread": "Usage Dashboard Plugin Design"
+    },
+    {
+      "at": 1796056733,
+      "by": "Paulius Imbrasas",
+      "text": "Split for workers (2026-11-30): T-3xt8 (the `hal_sdk::allowance` module), T-4ytn (native emitters), T-7idz (Usage tab, session meter, Settings card). This issue stays the spec and closes when those three are done; T-wiwb (proxy) is separate.",
+      "thread": "Usage Dashboard Plugin Design"
     }
   ],
   "created": 1796053935,
@@ -26,5 +35,5 @@
   "size": "l",
   "status": "todo",
   "title": "Usage allowance: an Allowance tab in the Usage pane, fed by provider plugins",
-  "updated": 1796056511
+  "updated": 1796056733
 }

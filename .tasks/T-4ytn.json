@@ -1,0 +1,18 @@
+{
+  "blocked-by": [
+    "T-lhnh",
+    "T-3xt8"
+  ],
+  "comments": [],
+  "created": 1796056723,
+  "description": "The three native providers publish their allowance readings and reset offers under `hal.allowance/v1`. Spec: T-xuwc's \"Contract\", \"Refresh\", \"Resets\" and \"Emitters\" sections (`hal call tasks show T-xuwc`). Uses shared topics (T-lhnh) and the contract module (T-3xt8).\n\n- Publish in `init` (cached reading or a stub); answer `allowance.refresh` and `allowance.reset`; share one refresh in flight with their Settings sections; drop late results.\n- `hal.codex`: full reset-credit details; `account/rateLimitResetCredit/consume`; `AccountRateLimitsUpdated` from running sessions updates the reading for free.\n- `hal.claude`: SDK `get_usage` control request with the `/usage` text parser as fallback; `not-applicable` behind a custom endpoint; Reset opens a terminal pane running `claude /limit-reset` (Mac only; verify it on an account with no grants, and never spend a real grant while testing).\n- `hal.antigravity`: readings only.\n- Reset safety exactly as T-xuwc says: `refuse_hal_input`, `caller.plugin == hal.usage`, the attempt saved to disk before any I/O, `pending` becomes `unknown` at start-up.\n- Their Settings sections keep drawing for now; T-xuwc's UI issue replaces them with the shared card.",
+  "id": "T-4ytn",
+  "labels": [
+    "plugins"
+  ],
+  "priority": 3,
+  "size": "l",
+  "status": "todo",
+  "title": "Allowance emitters in hal.claude, hal.codex and hal.antigravity",
+  "updated": 1796056723
+}

@@ -1,0 +1,19 @@
+{
+  "blocked-by": [
+    "T-lhnh",
+    "T-3xt8"
+  ],
+  "comments": [],
+  "created": 1796056728,
+  "description": "The reading side in `hal.usage`. Spec: T-xuwc's \"Where it shows\", \"Refresh\", \"Resets\" (consent, confirm, phone), \"Keys\" and \"States to draw\" sections (`hal call tasks show T-xuwc`). Uses shared topics (T-lhnh) and the contract module (T-3xt8).\n\n- Allowance tab next to Overview and Thread, on the Mac and on the phone (one column, 44 px targets, resets read-only on the phone); ⌘K command and keywords.\n- Summary strip plus provider cards listing accounts with origin badges; folded `not-applicable` lines.\n- Refresh once per view open when older than 60 s; at most one 60 s timer from `render` for countdowns.\n- Reset confirm in place with `refuse_hal_input`; Clear cooldown; `unknown` attempts with Check again and Refresh.\n- Session meter in `hal.conversation/session`.\n- A per-provider allowance card panel that Settings › Providers mounts, replacing the hand-written sections in `hal.claude`, `hal.codex` and `hal.antigravity` (remove those renderers here, once the emitters issue has landed).\n- Visual pass afterwards by a Neon thread (the project's habit for UI polish).",
+  "id": "T-7idz",
+  "labels": [
+    "plugins",
+    "ui"
+  ],
+  "priority": 3,
+  "size": "l",
+  "status": "todo",
+  "title": "Allowance tab in the Usage pane, session meter and Settings card",
+  "updated": 1796056728
+}
