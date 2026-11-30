@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1796010250,
+  "description": "`remote::server::tests::a_stopped_local_network_listener_lets_go_of_its_port` (src/remote/server/tests.rs:707) fails about 1 run in 25 of the full `cargo test --bin halicarnassus` (seen 2026-11-29 on branch phone-interactive-plumbing, which doesn't touch src/remote/server). It panics at line 717: `Server::start(Listen::Lan(addr), ..).expect(\"the port is free right after stop\")`. So rebinding the same port right after `lan.stop()` sometimes fails.\n\nLikely causes: a test running alongside takes the freed ephemeral port meanwhile (the test's own comment mentions this for the connect check, but the rebind has the same race), or the port isn't free yet on macOS (a connection in TIME_WAIT, or a listener fd not yet closed when `stop` returns). To fix: find out which (log the bind error), then either retry the bind briefly or bind a port this test reserves, or make sure `stop` closes the listener before it returns.",
+  "id": "T-ysv8",
+  "labels": [
+    "tests"
+  ],
+  "priority": 4,
+  "size": "s",
+  "status": "todo",
+  "title": "Flaky host test: a_stopped_local_network_listener_lets_go_of_its_port",
+  "updated": 1796010250
+}
