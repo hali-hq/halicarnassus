@@ -2033,6 +2033,20 @@ interface types {
         model: option<string>,
         /// Default reasoning effort for new parentless threads.
         effort: option<string>,
+        /// Archive the project's inactive threads after this many hours,
+        /// whatever `get-auto-archive` says. 0: never. None: follow
+        /// `get-auto-archive`. Saved clamped to 8760 (a year).
+        auto-archive-hours: option<u32>,
+    }
+
+    /// Archiving threads nothing has happened in for a while (Settings →
+    /// Sessions). A project can override it (`project-settings`).
+    record auto-archive {
+        /// Off by default.
+        enabled: bool,
+        /// How long a thread goes without a message, either way, before
+        /// it's archived. Kept while it's off. A week by default.
+        hours: u32,
     }
 
     record claude-config-info {
@@ -2317,7 +2331,7 @@ interface host {
         thread-options,
         slash-command, permission-mode, plugin-status, plugin-update, plugin-build, plugin-source, source-git, surface-ref, command-ref, command-state,
         settings-section, settings-item, keybinding,
-        toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults, project-settings,
+        toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults, project-settings, auto-archive,
         file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, workspace-context, catalog-entry, catalog-item, backdrop-spec,
         input-span, input-chip, message-sender, work-location, mention-source, send-options,
         background-task, extension, extension-ref, axis, drag-state, drag-card, reference-hover,
@@ -3079,6 +3093,15 @@ interface host {
     idle-session-minutes: func() -> u32;
     /// Change it (0 turns it off). Checked once a minute.
     set-idle-session-minutes: func(minutes: u32) -> result<_, string>;
+    /// Archive threads that have gone this long without activity. Checked
+    /// once a minute; it skips the active thread, pinned ones, ones a view
+    /// shows and ones not idle (a turn running, a message queued, a
+    /// question or permission card waiting, a result not seen yet,
+    /// something scheduled), and a thread brought back from Archived this
+    /// session. A few threads per minute, oldest first.
+    get-auto-archive: func() -> auto-archive;
+    /// Change it. `hours` must be 1 to 8760 (a year).
+    set-auto-archive: func(settings: auto-archive) -> result<_, string>;
     /// Saved mini-agent model choice and the model available for this provider.
     /// An absent choice means the provider's fast model. Background jobs use this too.
     mini-agent-model: func(provider: option<string>) -> tuple<option<string>, option<string>>;
@@ -3833,7 +3856,7 @@ interface host {
         /// `search-files`. Event: `files-changed`.
         files,
         /// App-wide settings and status. Reads: `claude-config`,
-        /// `prompt-cache-1h`, `idle-session-minutes`, `new-thread-defaults`,
+        /// `prompt-cache-1h`, `idle-session-minutes`, `get-auto-archive`, `new-thread-defaults`,
         /// `toolchain`, `log-to-disk`, `app-info`, `update-status`.
         settings,
         /// Values plugins publish on channels (`publish`). Reads:

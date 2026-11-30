@@ -1451,6 +1451,25 @@ impl Host for HostState {
         self.effects.push(Effect::Changed(Topics::of(Topic::Settings)));
         crate::settings::update(|s| s.idle_session_minutes = minutes)
     }
+    fn get_auto_archive(&mut self) -> t::AutoArchive {
+        self.reads("get-auto-archive", &[Topic::Settings], Read::List);
+        crate::settings::get(|s| t::AutoArchive {
+            enabled: s.auto_archive,
+            // A hand-edited file may hold one `set-auto-archive` refuses.
+            hours: s.auto_archive_hours.clamp(1, crate::settings::MAX_AUTO_ARCHIVE_HOURS),
+        })
+    }
+    fn set_auto_archive(&mut self, settings: t::AutoArchive) -> Result<(), String> {
+        let max = crate::settings::MAX_AUTO_ARCHIVE_HOURS;
+        if !(1..=max).contains(&settings.hours) {
+            return Err(format!("Pick 1 to {max} hours."));
+        }
+        self.effects.push(Effect::Changed(Topics::of(Topic::Settings)));
+        crate::settings::update(|s| {
+            s.auto_archive = settings.enabled;
+            s.auto_archive_hours = settings.hours;
+        })
+    }
     fn mini_agent_model(&mut self, provider: Option<String>) -> (Option<String>, Option<String>) {
         self.reads("mini-agent-model", &[Topic::Models, Topic::Settings], Read::List);
         let choice = crate::settings::get(|s| s.mini_agent_model.clone());
@@ -1538,6 +1557,7 @@ impl Host for HostState {
             provider: settings.provider,
             model: settings.model,
             effort: settings.effort,
+            auto_archive_hours: settings.auto_archive_hours,
         };
         crate::settings::set_project_settings(&path_buf, next)?;
         self.effects.push(Effect::Changed(Topics::of(Topic::Settings)));
@@ -2352,6 +2372,7 @@ fn to_wit_project_settings(s: crate::settings::ProjectSettings) -> t::ProjectSet
         provider: s.provider,
         model: s.model,
         effort: s.effort,
+        auto_archive_hours: s.auto_archive_hours,
     }
 }
 

@@ -17,6 +17,7 @@
 //! (`.setting(id, title, keywords)`); picking one opens its section with
 //! `{"setting": "<id>"}` in the section's props, so it can highlight it.
 
+mod auto_archive;
 mod keys;
 mod projects;
 
@@ -53,6 +54,8 @@ const IDLE_CUSTOM: u32 = 0;
 const IDLE_INPUT: &str = "idle-minutes";
 /// `set-timer` token: put the timeout in [`IDLE_INPUT`] once it's drawn.
 const SYNC_IDLE: &str = "sync-idle-minutes";
+/// The field for a custom auto-archive delay (see `auto_archive::parse`).
+const ARCHIVE_INPUT: &str = "auto-archive-delay";
 
 /// A search result: a section, or a setting in one.
 struct Hit {
@@ -94,6 +97,10 @@ struct Settings {
     /// What's typed in [`IDLE_INPUT`] since it was last filled in, if
     /// anything: applied on Enter or when it loses the keyboard.
     idle_typed: Option<String>,
+    /// Why the last auto-archive change wasn't saved.
+    archive_error: Option<String>,
+    /// What's typed in [`ARCHIVE_INPUT`] since it was last filled in.
+    archive_typed: Option<String>,
     /// The Sessions section's view, to fill its fields in when it's new.
     sessions_view: Option<u64>,
     /// What's typed in the search box, and the highlighted result.
@@ -120,6 +127,11 @@ impl Plugin for Settings {
                 "End idle sessions",
                 "process memory timeout quit stop agent codex",
             )
+            .setting(
+                "auto-archive",
+                "Archive inactive threads",
+                "auto archive inactive old stale threads tidy clean up sidebar",
+            )
             .settings("projects", "Projects", "folder")
             .setting(
                 "project-name",
@@ -130,6 +142,11 @@ impl Plugin for Settings {
                 "project-icon",
                 "Project icon and initials",
                 "project icon logo image initials badge avatar",
+            )
+            .setting(
+                "project-auto-archive",
+                "Project auto-archive",
+                "project auto archive inactive old stale threads tidy clean up",
             )
             .setting(
                 "project-defaults",
@@ -230,6 +247,21 @@ impl Plugin for Settings {
             UiEvent::Timer(t) if t == SYNC_IDLE => {
                 fill_idle_input(host::idle_session_minutes());
                 self.idle_typed = None;
+                fill_archive_input(host::get_auto_archive().hours);
+                self.archive_typed = None;
+                return;
+            }
+            UiEvent::InputChanged(state) if state.id == ARCHIVE_INPUT => {
+                self.archive_typed = Some(state.text);
+                self.archive_error = None;
+                return;
+            }
+            UiEvent::InputSubmit(state) if state.id == ARCHIVE_INPUT => {
+                self.apply_typed_archive();
+                return;
+            }
+            UiEvent::InputFocus((id, false)) if id == ARCHIVE_INPUT => {
+                self.apply_typed_archive();
                 return;
             }
             UiEvent::InputChanged(state) if state.id == SEARCH_INPUT => {
@@ -307,6 +339,15 @@ impl Plugin for Settings {
                 } else if let Some(&(minutes, _)) = IDLE_STOPS.get((stop - 1) as usize) {
                     self.idle_custom = false;
                     self.set_idle_minutes(minutes);
+                }
+            }
+            "auto-archive-toggle" => {
+                let now = host::get_auto_archive();
+                self.set_auto_archive(AutoArchive { enabled: !now.enabled, ..now });
+            }
+            "auto-archive-after" => {
+                if let Ok(hours) = arg.parse() {
+                    self.set_auto_archive(AutoArchive { enabled: true, hours });
                 }
             }
             _ => {}
@@ -638,6 +679,76 @@ impl Settings {
             .when_some(self.idle_error.clone(), |d, err| {
                 d.child(text(err).text_xs().text_color("danger"))
             })
+            .child(div().h(1.).bg("border").my(8.))
+            .child(self.archive_section(hl))
+    }
+
+    /// Settings → Sessions → Archive inactive threads: on or off, and after
+    /// how long (a preset, or typed in [`ARCHIVE_INPUT`]).
+    fn archive_section(&self, hl: Option<&str>) -> El {
+        let AutoArchive { enabled, hours } = host::get_auto_archive();
+        let presets = auto_archive::PRESETS.iter().map(|&preset| {
+            ui::chip(auto_archive::label(preset))
+                .selected(enabled && preset == hours)
+                .dimmed(!enabled)
+                .on_click(format!("auto-archive-after:{preset}"))
+        });
+        div()
+            .flex_col()
+            .gap(10.)
+            .child(settings_heading("Archive inactive threads", hl == Some("auto-archive")))
+            .child(note(
+                "Threads nothing has happened in for this long, no message either way, move to \
+                 Archived, where you can bring them back. Pinned threads, threads on screen and \
+                 ones with something running or waiting on you stay. A project can set its own \
+                 in Settings → Projects.",
+            ))
+            .child(ui::toggle(
+                if enabled {
+                    format!("Archive threads after {}", auto_archive::label(hours))
+                } else {
+                    "Archive inactive threads".to_owned()
+                },
+                enabled,
+                "auto-archive-toggle",
+            ))
+            .child(
+                div().flex_row().flex_wrap().items_center().gap(6.).children(presets).child(
+                    number_field(text_input(ARCHIVE_INPUT, "or type").max_lines(1), "days")
+                        .ml(6.)
+                        .when(!enabled, |d| d.opacity(0.5)),
+                ),
+            )
+            .child(note("Type a number of days, or add h or w for hours or weeks: 12h, 2w."))
+            .when_some(self.archive_error.clone(), |d, err| {
+                d.child(text(err).text_xs().text_color("danger"))
+            })
+    }
+
+    /// Save the auto-archive setting, and show its delay in its field.
+    fn set_auto_archive(&mut self, next: AutoArchive) {
+        self.archive_error = host::set_auto_archive(next).err();
+        fill_archive_input(host::get_auto_archive().hours);
+        self.archive_typed = None;
+    }
+
+    /// Apply what's typed in the auto-archive field, if anything was: it
+    /// turns auto-archive on at that delay.
+    fn apply_typed_archive(&mut self) {
+        let Some(typed) = self.archive_typed.take() else { return };
+        if typed.trim().is_empty() {
+            fill_archive_input(host::get_auto_archive().hours);
+            return;
+        }
+        match auto_archive::parse(&typed) {
+            Some(hours) => self.set_auto_archive(AutoArchive { enabled: true, hours }),
+            None => {
+                self.archive_error =
+                    Some("Type a number of days (up to 365), or hours or weeks: 12h, 2w.".into());
+                // Still unapplied: try again on Enter.
+                self.archive_typed = Some(typed);
+            }
+        }
     }
 
     /// Save the idle-session timeout, and show it in its field.
@@ -830,6 +941,11 @@ fn idle_label(minutes: u32, custom: bool) -> String {
 /// partway back, as it still takes a press or a drag.
 fn dimmed_when(slider: El, custom: bool) -> El {
     slider.when(custom, |d| d.opacity(0.35).hover(|s| s.opacity(0.7)))
+}
+
+/// Put the auto-archive delay in its field.
+fn fill_archive_input(hours: u32) {
+    host::set_input_text(ARCHIVE_INPUT, &auto_archive::field_text(hours));
 }
 
 /// Put the idle-session timeout in its field (empty: never).

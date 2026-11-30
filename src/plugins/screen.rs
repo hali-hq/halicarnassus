@@ -701,6 +701,12 @@ fn current_layout_plugin(cx: &App) -> Option<String> {
     )
 }
 
+/// Whether a view on screen shows thread `id` (as of the last frame drawn).
+pub fn shows_thread(id: &str, cx: &App) -> bool {
+    cx.try_global::<Screen>()
+        .is_some_and(|s| s.views.iter().any(|v| v.reference.strip_prefix("thread:") == Some(id)))
+}
+
 /// The threads views show, or the layout keeps off screen: the ones that
 /// count as shown when keeping empty threads or picking one to reuse.
 pub fn shown_threads(cx: &App) -> Vec<String> {

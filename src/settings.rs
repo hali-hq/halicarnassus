@@ -32,6 +32,11 @@ pub struct ProjectSettings {
     /// Default reasoning effort for new parentless threads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Archive this project's threads after this many hours without
+    /// activity, whatever the app-wide setting says. `Some(0)`: never.
+    /// `None`: the app-wide setting (see [`auto_archive_after`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_archive_hours: Option<u32>,
 }
 
 impl ProjectSettings {
@@ -41,6 +46,7 @@ impl ProjectSettings {
             && self.provider.is_none()
             && self.model.is_none()
             && self.effort.is_none()
+            && self.auto_archive_hours.is_none()
     }
 
     pub fn has_thread_defaults(&self) -> bool {
@@ -63,6 +69,7 @@ impl ProjectSettings {
             self.provider = Some(provider);
         }
         self.effort = blank(self.effort);
+        self.auto_archive_hours = self.auto_archive_hours.map(|h| h.min(MAX_AUTO_ARCHIVE_HOURS));
         self
     }
 }
@@ -81,6 +88,15 @@ pub struct Settings {
     /// never.
     #[serde(default = "idle_session_minutes")]
     pub idle_session_minutes: u32,
+    /// Archive threads nothing has happened in for `auto_archive_hours`
+    /// (see `AppState::auto_archive`). Off by default; a project can
+    /// override it ([`ProjectSettings::auto_archive_hours`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_archive: bool,
+    /// How long, in hours. Kept while `auto_archive` is off, so turning it
+    /// back on brings back the same delay.
+    #[serde(default = "auto_archive_hours")]
+    pub auto_archive_hours: u32,
     /// Shared selection for the mini-agent and background completions. None follows the thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mini_agent_model: Option<String>,
@@ -205,12 +221,42 @@ fn idle_session_minutes() -> u32 {
     60
 }
 
+fn auto_archive_hours() -> u32 {
+    24 * 7
+}
+
+/// The longest auto-archive delay: a year.
+pub const MAX_AUTO_ARCHIVE_HOURS: u32 = 24 * 365;
+
+/// How long (in seconds) the threads of the project at `path` may go
+/// without activity before they're archived: its own setting, else the
+/// app-wide one. `None`: never.
+pub fn auto_archive_after(path: &Path) -> Option<u64> {
+    let (on, global, has_projects) =
+        get(|s| (s.auto_archive, s.auto_archive_hours, !s.projects.is_empty()));
+    let own = if has_projects { project_settings(path).auto_archive_hours } else { None };
+    archive_after(own, on, global)
+}
+
+/// [`auto_archive_after`] from a project's own setting (`own`) and the
+/// app-wide one (`on`, `global` hours).
+fn archive_after(own: Option<u32>, on: bool, global: u32) -> Option<u64> {
+    let hours = match own {
+        Some(hours) => hours,
+        None if on => global,
+        None => 0,
+    };
+    (hours > 0).then(|| u64::from(hours) * 3600)
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             claude_config_dir: None,
             prompt_cache_1h: true,
             idle_session_minutes: idle_session_minutes(),
+            auto_archive: false,
+            auto_archive_hours: auto_archive_hours(),
             mini_agent_model: None,
             new_thread_model: None,
             new_thread_effort: None,
@@ -402,6 +448,37 @@ mod tests {
     }
 
     #[test]
+    fn auto_archive_is_off_with_a_week_kept_unless_set() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!s.auto_archive);
+        assert_eq!(s.auto_archive_hours, 168);
+        let s: Settings =
+            serde_json::from_str(r#"{"auto_archive":true,"auto_archive_hours":12}"#).unwrap();
+        assert!(s.auto_archive);
+        assert_eq!(s.auto_archive_hours, 12);
+        // Only a project's own `Some(0)` says never; unset keeps it out of the file.
+        assert!(
+            ProjectSettings { auto_archive_hours: Some(0), ..Default::default() }
+                .normalized()
+                .auto_archive_hours
+                .is_some()
+        );
+        assert!(ProjectSettings::default().is_empty());
+    }
+
+    #[test]
+    fn a_projects_own_auto_archive_wins() {
+        // Unset: the app-wide setting, when it's on.
+        assert_eq!(archive_after(None, false, 24), None);
+        assert_eq!(archive_after(None, true, 24), Some(24 * 3600));
+        // Its own delay, even with the app-wide one off.
+        assert_eq!(archive_after(Some(2), false, 24), Some(2 * 3600));
+        // Never, even with it on.
+        assert_eq!(archive_after(Some(0), true, 24), None);
+        assert_eq!(archive_after(None, true, 0), None);
+    }
+
+    #[test]
     fn project_settings_normalize_and_prune_empty() {
         let mut map = BTreeMap::new();
         let path = PathBuf::from("/nonexistent/hal-proj-a");
@@ -414,6 +491,7 @@ mod tests {
                 provider: Some("hal.claude".into()),
                 model: Some("hal.codex:gpt-5.4".into()),
                 effort: Some(" high ".into()),
+                auto_archive_hours: Some(u32::MAX),
             },
         );
         let got = project_settings_in(&map, &path);
@@ -423,6 +501,7 @@ mod tests {
         assert_eq!(got.provider.as_deref(), Some("hal.codex"));
         assert_eq!(got.model.as_deref(), Some("hal.codex:gpt-5.4"));
         assert_eq!(got.effort.as_deref(), Some("high"));
+        assert_eq!(got.auto_archive_hours, Some(MAX_AUTO_ARCHIVE_HOURS));
 
         // Clearing every field removes the entry.
         set_project_settings_in(&mut map, &path, ProjectSettings::default());

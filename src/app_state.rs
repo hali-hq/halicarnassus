@@ -3,7 +3,7 @@
 //! host API (see `plugins::host_api`).
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -27,6 +27,8 @@ use crate::{
 
 /// How often idle sessions are looked for.
 const IDLE_SWEEP_EVERY: Duration = Duration::from_secs(60);
+/// The most threads one sweep auto-archives (see `AppState::auto_archive`).
+const AUTO_ARCHIVE_PER_SWEEP: usize = 3;
 /// How long after a change it's saved (more changes in the meantime join it).
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
 /// How long after a failed save it's first tried again; it doubles after
@@ -249,7 +251,13 @@ pub struct AppState {
     /// What changed since observers last took it ([`AppState::take_changes`]).
     changes: StateChanges,
     _subscriptions: Vec<Subscription>,
-    /// Ends idle sessions (see [`AppState::end_idle_sessions`]).
+    /// Threads auto-archive leaves alone this session: ones the user brought
+    /// back from Archived (archiving them again a minute after they look
+    /// away would undo that), and ones it failed to archive (so it doesn't
+    /// retry and log every minute).
+    auto_archive_spared: HashSet<String>,
+    /// Ends idle sessions and archives inactive threads (see
+    /// [`AppState::end_idle_sessions`], [`AppState::auto_archive`]).
     _idle_sweep: Task<()>,
 }
 
@@ -299,10 +307,15 @@ impl AppState {
             next_rev: 1,
             changes: StateChanges::default(),
             _subscriptions: Vec::new(),
+            auto_archive_spared: HashSet::new(),
             _idle_sweep: cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(IDLE_SWEEP_EVERY).await;
-                    if this.update(cx, |this, cx| this.end_idle_sessions(cx)).is_err() {
+                    let swept = this.update(cx, |this, cx| {
+                        this.end_idle_sessions(cx);
+                        this.auto_archive(cx);
+                    });
+                    if swept.is_err() {
                         break;
                     }
                 }
@@ -1209,6 +1222,7 @@ impl AppState {
         };
         // Live again: saved from what it holds from now on.
         self.archived_writes.retain(|w| w.id != id);
+        self.auto_archive_spared.insert(id.to_owned());
         let entry = self.archived.remove(ix);
         let thread = cx.new(|_| Thread::from_snapshot(snapshot));
         self.register_thread(&thread, cx);
@@ -1618,6 +1632,59 @@ impl AppState {
         }
         if ended {
             self.schedule_save(cx);
+        }
+    }
+
+    // ---- Auto-archive ----------------------------------------------------------
+
+    /// Archive the threads nothing has happened in for longer than their
+    /// project allows (`settings::auto_archive_after`), as the user would
+    /// (see [`Self::archive_thread`]). It leaves alone a thread that's
+    /// pinned, the active one, shown in a view, brought back from Archived
+    /// this session, or not idle (`Thread::may_auto_archive`): one with a
+    /// turn running, a message queued, a question or permission card
+    /// waiting, a result not seen yet, or something scheduled.
+    ///
+    /// Archiving a thread not opened this session reads and re-encodes its
+    /// file on the main thread, so each sweep takes the
+    /// [`AUTO_ARCHIVE_PER_SWEEP`] oldest; the rest wait for later sweeps.
+    /// The view checks only the views drawn: a thread in a layout's hidden
+    /// tab can go, as the user chose.
+    fn auto_archive(&mut self, cx: &mut Context<Self>) {
+        let wanted = crate::settings::get(|s| {
+            s.auto_archive || s.projects.values().any(|p| p.auto_archive_hours.is_some())
+        });
+        if !wanted {
+            return;
+        }
+        let now = store::now_unix();
+        let mut due = Vec::new();
+        for project in &self.projects {
+            let Some(after) = crate::settings::auto_archive_after(&project.path) else {
+                continue;
+            };
+            for thread in &project.threads {
+                if self.active.as_ref() == Some(thread) {
+                    continue;
+                }
+                let t = thread.read(cx);
+                if t.may_auto_archive(after, now)
+                    && !project.pinned.contains(&t.id)
+                    && !self.auto_archive_spared.contains(&t.id)
+                    && !crate::plugins::screen::shows_thread(&t.id, cx)
+                {
+                    due.push((t.updated_at, t.id.clone()));
+                }
+            }
+        }
+        due.sort_unstable();
+        for (updated_at, id) in due.into_iter().take(AUTO_ARCHIVE_PER_SWEEP) {
+            let hours = now.saturating_sub(updated_at) / 3600;
+            log!("[thread {id}] archiving it, inactive for {hours} h");
+            if let Err(err) = self.archive_thread(&id, cx) {
+                log!("[thread {id}] couldn't archive it, leaving it this session: {err}");
+                self.auto_archive_spared.insert(id);
+            }
         }
     }
 

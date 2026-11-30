@@ -1386,6 +1386,17 @@ impl Thread {
         true
     }
 
+    /// Whether auto-archive may put it away at `now`: it has a conversation
+    /// to keep, nothing happened in it (no message either way, see
+    /// `updated_at`) for `after` seconds, no result waits to be seen, and
+    /// it's idle ([`Self::is_idle`]).
+    pub fn may_auto_archive(&self, after: u64, now: u64) -> bool {
+        self.item_count() > 0
+            && !self.finished_unseen
+            && now.saturating_sub(self.updated_at) >= after
+            && self.is_idle(now)
+    }
+
     /// Nothing is running in the session or waiting on it or the user: no
     /// turn, background task, message on its way, permission card or
     /// question, nor anything scheduled to run later.
@@ -4227,6 +4238,26 @@ mod tests {
         let back: Outgoing =
             serde_json::from_str(&serde_json::to_string(&queued).unwrap()).unwrap();
         assert_eq!(back.envelope, envelope);
+    }
+
+    #[test]
+    fn auto_archive_waits_for_a_conversation_gone_quiet() {
+        let week = 7 * 24 * 3600;
+        let mut thread = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        // An untouched thread has nothing to archive.
+        thread.updated_at = 0;
+        assert!(!thread.may_auto_archive(week, week));
+        thread.push(ItemKind::Assistant { text: "Done.".into(), streaming: false });
+        thread.updated_at = 1000;
+        assert!(!thread.may_auto_archive(week, 1000 + week - 1));
+        assert!(thread.may_auto_archive(week, 1000 + week));
+        // Not while a result waits to be seen.
+        thread.finished_unseen = true;
+        assert!(!thread.may_auto_archive(week, u64::MAX));
+        thread.finished_unseen = false;
+        // Not while anything runs or waits, however long it's been.
+        thread.status = ThreadStatus::Running;
+        assert!(!thread.may_auto_archive(week, u64::MAX));
     }
 
     #[test]

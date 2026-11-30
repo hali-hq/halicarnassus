@@ -1,5 +1,6 @@
-//! Settings → Projects: per-project display name, icon & initials, and default
-//! provider, model, and reasoning effort for new parentless threads.
+//! Settings → Projects: per-project display name, icon & initials, default
+//! provider, model, and reasoning effort for new parentless threads, and
+//! when its inactive threads are archived.
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
@@ -7,7 +8,7 @@ use hal_sdk::{
     *,
 };
 
-use super::{field, note};
+use super::{auto_archive, field, note};
 
 pub(crate) const NAME_INPUT: &str = "project-name-input";
 pub(crate) const INITIALS_INPUT: &str = "project-initials-input";
@@ -101,6 +102,7 @@ impl ProjectsUi {
         let icon_section = render_icon_section(project, &saved, hl);
         let defaults_section =
             render_defaults(&saved, &providers_list, &providers, &all_models, hl);
+        let auto_archive_section = render_auto_archive(&saved, hl);
         let archive_section = render_archive(project, self.confirm_archive);
 
         div()
@@ -118,6 +120,8 @@ impl ProjectsUi {
             .child(icon_section)
             .child(div().h(1.).bg("border"))
             .child(defaults_section)
+            .child(div().h(1.).bg("border"))
+            .child(auto_archive_section)
             .child(div().h(1.).bg("border"))
             .child(archive_section)
     }
@@ -245,6 +249,10 @@ impl ProjectsUi {
             "proj-effort" => {
                 let next = (!arg.is_empty()).then(|| arg.to_owned());
                 self.update_selected(|s| s.effort = next);
+            }
+            "proj-auto-archive" => {
+                let next = if arg.is_empty() { None } else { arg.parse().ok() };
+                self.update_selected(|s| s.auto_archive_hours = next);
             }
             "proj-archive" => {
                 let empty = host::projects()
@@ -630,6 +638,41 @@ fn render_effort_section(
         })
 }
 
+/// When the project's inactive threads are archived: as Settings → Sessions
+/// says, never, or after a delay of its own.
+fn render_auto_archive(saved: &ProjectSettings, hl: Option<&str>) -> El {
+    let global = host::get_auto_archive();
+    let inherited = if global.enabled {
+        format!("Global default (after {})", auto_archive::label(global.hours))
+    } else {
+        "Global default (off)".to_owned()
+    };
+    let own = saved.auto_archive_hours;
+    let mut options: Vec<(Option<u32>, String)> =
+        vec![(None, inherited), (Some(0), "Never".to_owned())];
+    options.extend(auto_archive::PRESETS.iter().map(|&h| (Some(h), auto_archive::label(h))));
+    // One set elsewhere (by hand, or an older list) still shows as picked.
+    if let Some(h) = own.filter(|h| *h > 0 && !auto_archive::PRESETS.contains(h)) {
+        options.push((Some(h), auto_archive::label(h)));
+    }
+    div()
+        .flex_col()
+        .gap(12.)
+        .child(settings_heading("Archive inactive threads", hl == Some("project-auto-archive")))
+        .child(note(
+            "After this long with nothing happening in them, this project's threads move to \
+             Archived. Pinned threads, threads on screen and ones with something running or \
+             waiting on you stay.",
+        ))
+        .child(div().flex_row().flex_wrap().gap(6.).children(options.into_iter().map(
+            |(value, label)| {
+                let arg = value.map(|h| h.to_string()).unwrap_or_default();
+                let act = action("proj-auto-archive", &arg);
+                chip(&label, None, value == own, false, act)
+            },
+        )))
+}
+
 fn render_archive(project: &Project, confirm_archive: bool) -> El {
     if !confirm_archive {
         return div()
@@ -639,6 +682,8 @@ fn render_archive(project: &Project, confirm_archive: bool) -> El {
             .gap(12.)
             .child(
                 div()
+                    .flex_1()
+                    .min_w(0.)
                     .flex_col()
                     .gap(2.)
                     .child(text("Archive project").text_sm().text_color("text"))
@@ -647,7 +692,7 @@ fn render_archive(project: &Project, confirm_archive: bool) -> El {
                          Saved project settings are kept if you open it again.",
                     )),
             )
-            .child(subtle_button("Archive project", "proj-archive"));
+            .child(subtle_button("Archive project", "proj-archive").flex_none());
     }
     let count = project.threads.len();
     let detail = if count == 0 {
@@ -763,6 +808,7 @@ fn is_empty_settings(s: &ProjectSettings) -> bool {
         && s.provider.is_none()
         && s.model.is_none()
         && s.effort.is_none()
+        && s.auto_archive_hours.is_none()
 }
 
 fn chip(label: &str, glyph: Option<&str>, on: bool, dimmed: bool, act: String) -> El {
