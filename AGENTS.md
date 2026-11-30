@@ -26,11 +26,14 @@ piece of guidance they all read. Claude's skills and memory don't reach the othe
   Rust change that reaches `main` gets a review by an agent that didn't write it, plugin-only
   commits made straight on `main` included. A subagent of your own counts when its brief is
   that skill. No change is too small for it, and a coordinator reading the diff isn't the
-  review either.
+  review either. A review covers the diff it saw: after fixing its must or should findings,
+  or resolving a merge conflict in reviewed code, get the reviewer's sign-off on the new
+  commit, and read its result, before merging. That goes for coordinators too.
 - **Sandboxed shells.** A command that fails with a sandbox or permission error has told you
-  nothing: rerun it outside the sandbox before reporting a result. Git writes from a worktree,
-  cargo, `hal` on a test instance's socket and launching the app usually need that, so ask for
-  it on the first call rather than retrying. A test that fails only inside the sandbox isn't
+  nothing: rerun it outside the sandbox before reporting a result. Git writes from a worktree
+  (`git worktree add`, `git merge-tree` included), cargo, gradle, `rg`, adb, `hal` on a test
+  instance's socket and launching the app usually need that, so ask for it on the first call
+  rather than retrying. A test that fails only inside the sandbox isn't
   a flake: rerun it outside before calling it one.
 
 ## Vague feature requests: ask first
@@ -239,9 +242,13 @@ So waste turns into lag, not just into heat.
     main checkout. Don't copy wasm or sources into a data dir, and don't merge just to test.
   - Start it as a background command with its output in a log, not as a blocking one, and
     wait until `whoami` answers on its data dir (not until a socket file appears).
-  - `HAL_GRANT_ALL=1` skips capability prompts. A fresh data dir opens on the welcome screen:
-    `hal click key:skip hal.onboarding` gets past it.
-  - To seed real conversations, copy the database with `sqlite3 <db> ".backup <copy>"`, not `cp`.
+  - `HAL_GRANT_ALL=1` skips capability prompts. A fresh data dir opens on the welcome screen.
+    It has three steps, and only the last has `key:skip`: wait until `hal ui hal.onboarding`
+    shows it, then `hal click key:next hal.onboarding` until `key:skip` is there, and click that.
+  - To seed real conversations, clone the database and its WAL together into a fresh folder,
+    then check the copy: `cp -c <data>/conversations.sqlite <data>/conversations.sqlite-wal
+    /tmp/<name>/` and `sqlite3 /tmp/<name>/conversations.sqlite 'pragma quick_check'`. The
+    running app keeps the file locked, so `sqlite3 ".backup"` fails with "database is locked".
 - **Tests and scratch scripts never touch the real data dir.** Before calling a helper from a
   test, check whether it saves anything. A test once overwrote the user's `ui.json` and lost
   their plugin grants.
@@ -249,7 +256,9 @@ So waste turns into lag, not just into heat.
   its overflow case, like a list that now has to scroll) and show it in the conversation with
   `hal call preview show <png>`, not as a path. Reading the PNG yourself shows it to you, not
   the user. A worker's screenshots count only once the user has seen them: a coordinator
-  shows them (or asks the worker to) before merging. Before telling the user how to try something,
+  shows them (or asks the worker to) before merging. If `preview show` says the user isn't
+  looking at the thread, they haven't seen it: wait for their reply before merging. Fix
+  rounds after the user tried it count as visible changes too. Before telling the user how to try something,
   run that exact path yourself. A new pane or command needs search keywords, so ⌘K finds it.
 - **Clean up after yourself.** Remove the `/tmp` copies, target dirs, data dirs and app copies
   you made. Scratch files go in `/tmp`, never in the checkout.
@@ -275,12 +284,18 @@ So waste turns into lag, not just into heat.
   tree the app runs from (the main checkout, for the installed app) and hot-swaps it.
   `hal whoami`'s `host:` line says whether the host is behind that tree, and so whether a
   rebuild and restart would change anything.
+- **Installing on the user's phone:** always run `mobile/android/install-phone.sh`, outside
+  the sandbox. It builds the debug APK, finds the phone over wireless debugging, installs it
+  and opens the app. Don't call adb on the phone yourself: the default adb server can't reach
+  it ("No route to host"). `--find` only checks that the phone is reachable, and an `ip:port`
+  argument skips the search. If it finds no phone, ask the user to turn on Wireless debugging.
 
 ## Repo facts
 
 - Check `hal help` or `hal <cmd> --help` before a subcommand or flag you haven't used. Built-in
   plugin ids are `hal.<name>`. Project plugins take their project's prefix (the Tasks plugin
-  is `halicarnassus.tasks`), and `hal status` lists them all.
+  is `halicarnassus.tasks`), and `hal status` lists them all. `help` is a Tasks method, not
+  one every plugin has.
 - Plugin crates are named after their folder (`-p conversation`). The host has no lib target:
   `cargo test --bin halicarnassus`.
 - `plugins/sdk/src/bindings.rs` is generated. On a conflict, resolve the WIT and regenerate it
@@ -294,7 +309,8 @@ Restarting in place keeps every conversation and terminal running, so it needs n
 
 1. Review the Rust changes with the `rust-review` skill (it runs `rust-lint` too), over the
    branch's diff from where it left `main`. Fix the "must fix" and "should fix" findings, or
-   tell the user why one stays, then run the tests again. Sloppy code shouldn't reach `main`.
+   tell the user why one stays, then run the tests again, and have the reviewer check the
+   fixes before you merge. Sloppy code shouldn't reach `main`.
    While the work is still on its branch and changing, the review can wait. If the change is
    visible, the user has seen a screenshot of it in this thread (`hal call preview show`).
    A worker reading its own PNGs doesn't count (see "Show visible changes before merging them").

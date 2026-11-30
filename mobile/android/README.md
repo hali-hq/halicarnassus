@@ -166,6 +166,18 @@ pair the emulator with a test instance. Same rule: emulator only, with
 5. **Shut it down:** kill the instance by the pid `whoami` gives (check the data
    dir is yours), stop the emulator, remove `/tmp/hal-e2e*`.
 
+## Installing on a phone
+
+```sh
+mobile/android/install-phone.sh            # build, find the phone, install, open
+mobile/android/install-phone.sh --find     # only check the phone is reachable
+```
+
+It builds the debug APK, finds a paired phone with Wireless debugging on (over
+mDNS, or USB if one is plugged in) and installs it, through its own adb server
+on port 5039. The long-running default server can get "No route to host" from
+the phone, because macOS keeps it off the local network.
+
 ## Smoke test
 
 ```sh
