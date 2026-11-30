@@ -319,6 +319,12 @@ panel has a layout for. Empty (every panel today) means desktop only; `desktop` 
 changes nothing. The SDK's builder takes `.on_phone("<panel>")` after `.panel(..)`. Layouts and
 window panels are never offered, whatever they say.
 
+A panel the Mac shouldn't offer at all sets `desktop: false` on `surface-info` (the SDK's
+`.phone_only(..)`/`.phone_only_in(..)`; true for every other panel, T-jd8z): the Mac's catalog,
+pane pickers, `host::surfaces()` and `hal panels` leave it out and `open(panel:…)` there refuses
+it, while the phone lists it as before. A field rather than reading `desktop` in `form-factors`,
+because an empty list already means the Mac and `[phone]` means both.
+
 ### The catalog
 
 `Catalog.panels: Vec<PanelOffer { plugin, panel, title, project: Option<String> }>`, beside

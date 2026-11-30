@@ -85,6 +85,11 @@ pub fn open_blocking(panel: String, props: String, cx: &mut App) {
 
 /// Show `opened`, unless a blocking modal of another panel is up.
 fn open(opened: Opened, cx: &mut App) {
+    if registry::phone_only(&opened.panel, cx) {
+        let plugin = registry::split_qualified(&opened.panel).map_or("", |(plugin, _)| plugin);
+        plugin_log!(plugin, "[modal] not opening {}: it's for the phone only", opened.panel);
+        return;
+    }
     if let Some(panel) = blocking_panel(cx)
         && panel != opened.panel
     {

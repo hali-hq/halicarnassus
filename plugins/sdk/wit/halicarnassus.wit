@@ -1035,6 +1035,13 @@ interface types {
         /// A built-in icon's name (as `node-kind::icon` takes) to list the
         /// panel with, e.g. in the phone's drawer. None: the app's own.
         icon: option<string>,
+        /// Whether the Mac's window offers the panel: true for every panel
+        /// and layout but a phone-only one. False: ⌘K, the pane pickers,
+        /// `surfaces()` and `hal panels` leave it out, `open(panel:…)` on
+        /// the Mac refuses it, and only the phone shows it. Read only for
+        /// panels with `phone` in `form-factors`; windows, layouts and
+        /// other panels are always the Mac's, whatever it says.
+        desktop: bool,
     }
 
     /// Where the mobile app shows a panel (`surface-info.phone-scope`), and
@@ -2957,6 +2964,8 @@ interface host {
     // ---- Layout & plugins -----------------------------------------------------
     current-layout: func() -> string;
     set-layout: func(layout: string);
+    /// The Mac's panels and layouts; phone-only panels
+    /// (`surface-info.desktop` false) are left out.
     surfaces: func() -> list<surface-ref>;
     /// Every plugin's Settings sections, in load order.
     settings-sections: func() -> list<settings-section>;

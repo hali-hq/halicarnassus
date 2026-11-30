@@ -346,6 +346,7 @@ impl ManifestBuilder {
             form_factors: Vec::new(),
             phone_scope: PanelScope::Project,
             icon: None,
+            desktop: true,
         });
         self
     }
@@ -376,6 +377,27 @@ impl ManifestBuilder {
         }
         self
     }
+    /// Your panel `panel` (declared with [`Self::panel`] before this) is
+    /// for the phone only, for a project: [`Self::phone_only_in`] with
+    /// [`PanelScope::Project`].
+    pub fn phone_only(self, panel: &str) -> Self {
+        self.phone_only_in(panel, PanelScope::Project)
+    }
+    /// Your panel `panel` (declared with [`Self::panel`] before this) is
+    /// for the phone only: [`Self::on_phone_in`] with `scope`, and the Mac
+    /// doesn't offer it (⌘K, pane pickers, `host::surfaces` and `hal panels`
+    /// leave it out, and opening `panel:<plugin-id>/<name>` there shows why
+    /// not). For a panel with nothing to show on the Mac, such as a phone
+    /// summary of a Mac panel. Ignored for windows and for panels not
+    /// declared yet. A later [`Self::on_phone_in`] changes only its scope:
+    /// it stays phone-only.
+    pub fn phone_only_in(mut self, panel: &str, scope: PanelScope) -> Self {
+        self = self.on_phone_in(panel, scope);
+        if let Some(p) = self.0.panels.iter_mut().find(|p| p.name == panel && p.window.is_none()) {
+            p.desktop = false;
+        }
+        self
+    }
     /// The built-in icon (a name as [`NodeKind::Icon`] takes) to list your
     /// panel `panel` with, declared before this: the phone's drawer shows it
     /// beside the title. Without it, the app picks its own.
@@ -399,6 +421,7 @@ impl ManifestBuilder {
             form_factors: Vec::new(),
             phone_scope: PanelScope::Project,
             icon: None,
+            desktop: true,
         });
         self
     }
@@ -450,6 +473,7 @@ impl ManifestBuilder {
             form_factors: Vec::new(),
             phone_scope: PanelScope::Project,
             icon: None,
+            desktop: true,
         });
         self
     }
@@ -909,6 +933,28 @@ mod tests {
         assert_eq!(panel("changes").form_factors, [FormFactor::Phone], "once");
         assert_eq!(panel("usage").icon.as_deref(), Some("cpu"));
         assert_eq!(panel("tasks").icon, None);
+    }
+
+    #[test]
+    fn phone_only_in_takes_a_pane_panel_off_the_mac() {
+        let m = manifest("me.t", "T")
+            .panel("allowance", "Allowance")
+            .panel("usage", "Usage")
+            .window("pick", "Pick", WindowSize::Compact)
+            .on_phone_in("usage", PanelScope::App)
+            .phone_only("allowance")
+            .on_phone_in("allowance", PanelScope::App)
+            .phone_only_in("pick", PanelScope::App)
+            .phone_only_in("missing", PanelScope::App)
+            .layout("tiles", "Tiles", "")
+            .build();
+        let panel = |name: &str| m.panels.iter().find(|p| p.name == name).unwrap();
+        assert!(!panel("allowance").desktop, "on_phone_in after keeps it phone-only");
+        assert_eq!(panel("allowance").form_factors, [FormFactor::Phone]);
+        assert_eq!(panel("allowance").phone_scope, PanelScope::App);
+        assert!(panel("usage").desktop, "on_phone keeps the Mac's");
+        assert!(panel("pick").desktop && panel("pick").form_factors.is_empty(), "windows stay");
+        assert!(m.layouts[0].desktop);
     }
 
     #[test]

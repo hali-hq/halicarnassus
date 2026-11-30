@@ -583,16 +583,17 @@ impl PluginRegistry {
         !entry.scoped() || self.active_cwd.as_deref().is_some_and(|cwd| entry.serves(cwd))
     }
 
-    /// The active surface `qualified` ("<plugin-id>/<name>") names: whether
-    /// it's a layout, and how a panel opens if it's a window. The same as
-    /// finding it in `surfaces_with`, without building that list: views look
+    /// The active surface `qualified` ("<plugin-id>/<name>") names, and
+    /// whether it's a layout. The same as finding it in `surfaces_with`,
+    /// without building that list, except that this finds phone-only panels
+    /// too (`surfaces_with` leaves them out): views look
     /// surfaces up for every pane on every frame, so this allocates nothing:
     /// it looks up the plugin each '/' could end the id of.
-    fn find_surface(
-        &self,
+    fn find_surface<'a>(
+        &'a self,
         config: &UiConfig,
         qualified: &str,
-    ) -> Option<(bool, Option<t::WindowSize>)> {
+    ) -> Option<(bool, &'a t::SurfaceInfo)> {
         qualified.match_indices('/').find_map(|(at, _)| {
             let entry = self.active(&qualified[..at], config).filter(|e| self.in_scope(e))?;
             surface_in(entry.manifest.as_ref()?, qualified)
@@ -602,17 +603,8 @@ impl PluginRegistry {
     pub fn surfaces_with(&self, config: &UiConfig) -> Vec<t::SurfaceRef> {
         let mut out = Vec::new();
         for entry in self.active_entries(config).filter(|e| self.in_scope(e)) {
-            let Some(m) = &entry.manifest else { continue };
-            for (list, is_layout) in [(&m.layouts, true), (&m.panels, false)] {
-                for s in list {
-                    out.push(t::SurfaceRef {
-                        id: format!("{}/{}", m.id, s.name),
-                        title: s.title.clone(),
-                        description: s.description.clone(),
-                        is_layout,
-                        window: if is_layout { None } else { s.window },
-                    });
-                }
+            if let Some(m) = &entry.manifest {
+                out.extend(mac_surfaces(m));
             }
         }
         out
@@ -653,7 +645,12 @@ impl PluginRegistry {
         let mut found: Option<(&PluginEntry, String)> = None;
         for entry in self.active_entries(config) {
             let Some(m) = &entry.manifest else { continue };
-            let Some(viewer) = m.viewers.iter().find(|v| v.kind == kind) else { continue };
+            // A phone-only panel can't show it on the Mac: as if it weren't there.
+            let shows = |v: &&t::ViewerInfo| {
+                v.kind == kind
+                    && m.panels.iter().find(|p| p.name == v.panel).is_none_or(|p| on_mac(false, p))
+            };
+            let Some(viewer) = m.viewers.iter().find(shows) else { continue };
             if found
                 .as_ref()
                 .is_none_or(|(f, _)| f.origin == Origin::Builtin && entry.origin == Origin::User)
@@ -669,14 +666,21 @@ impl PluginRegistry {
     /// user's wins over a built-in, else the first loaded.
     /// Plugins that have crashed, and claims naming a panel the plugin
     /// doesn't have, are passed over: the block shows as code instead.
+    /// A phone-only panel is passed over too: the Mac shows the block as code.
     pub fn fence_for(&self, language: &str, config: &UiConfig) -> Option<String> {
-        fn claim<'m>(m: &'m t::Manifest, language: &str) -> Option<&'m t::FenceInfo> {
+        self.fence_on(language, config, true)
+    }
+
+    /// [`Self::fence_for`], on the Mac (`mac`) or on the phone, where a
+    /// phone-only panel draws it too.
+    fn fence_on(&self, language: &str, config: &UiConfig, mac: bool) -> Option<String> {
+        fn claim<'m>(m: &'m t::Manifest, language: &str, mac: bool) -> Option<&'m t::FenceInfo> {
             m.fences.iter().find(|f| {
                 f.language.eq_ignore_ascii_case(language)
-                    && m.panels.iter().any(|p| p.name == f.panel)
+                    && m.panels.iter().any(|p| p.name == f.panel && (!mac || on_mac(false, p)))
             })
         }
-        let claims = |m| claim(m, language);
+        let claims = |m| claim(m, language, mac);
         // Asked for every code block on every frame: most languages nobody
         // claims, and this finds that out without the full search.
         if !self.entries.iter().any(|e| e.manifest.as_ref().is_some_and(|m| claims(m).is_some())) {
@@ -698,7 +702,7 @@ impl PluginRegistry {
 
     /// Every fenced block language a running plugin draws, and the panel
     /// ("<plugin-id>/<panel>") that does, as [`Self::fence_for`] resolves
-    /// it: what the phone's catalog offers. Sorted by language, lowercased.
+    /// it for the phone (phone-only panels count): what the phone's catalog offers. Sorted by language, lowercased.
     pub fn fence_claims(&self, config: &UiConfig) -> Vec<(String, String)> {
         let mut languages: Vec<String> = self
             .entries
@@ -711,7 +715,7 @@ impl PluginRegistry {
         languages
             .into_iter()
             .filter_map(|language| {
-                let panel = self.fence_for(&language, config)?;
+                let panel = self.fence_on(&language, config, false)?;
                 Some((language, panel))
             })
             .collect()
@@ -1127,15 +1131,48 @@ fn unix_secs(time: std::time::SystemTime) -> Option<u64> {
     time.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
 
-/// The surface `qualified` names in `m`, if it's one of its: whether it's a
-/// layout, and how a panel opens if it's a window. `qualified` is
-/// "<plugin-id>/<name>", as `surfaces_with` writes the ids.
-fn surface_in(m: &t::Manifest, qualified: &str) -> Option<(bool, Option<t::WindowSize>)> {
-    let name = qualified.strip_prefix(m.id.as_str())?.strip_prefix('/')?;
-    [(&m.layouts, true), (&m.panels, false)].into_iter().find_map(|(list, is_layout)| {
-        let s = list.iter().find(|s| s.name == name)?;
-        Some((is_layout, if is_layout { None } else { s.window }))
+/// The layouts and panels of `m` the Mac offers: all but phone-only panels.
+fn mac_surfaces(m: &t::Manifest) -> impl Iterator<Item = t::SurfaceRef> + '_ {
+    [(&m.layouts, true), (&m.panels, false)].into_iter().flat_map(move |(list, is_layout)| {
+        list.iter().filter(move |s| on_mac(is_layout, s)).map(move |s| t::SurfaceRef {
+            id: format!("{}/{}", m.id, s.name),
+            title: s.title.clone(),
+            description: s.description.clone(),
+            is_layout,
+            window: if is_layout { None } else { s.window },
+        })
     })
+}
+
+/// Whether the Mac's window offers a surface: all but a phone-only panel,
+/// one the phone lists (as `phone_panels_of` reads it) with
+/// `surface-info.desktop` false. A manifest's `desktop: false` on a layout,
+/// a window or a panel the phone doesn't list is ignored: it would leave the
+/// surface nowhere.
+fn on_mac(is_layout: bool, s: &t::SurfaceInfo) -> bool {
+    is_layout || s.desktop || s.window.is_some() || !s.form_factors.contains(&t::FormFactor::Phone)
+}
+
+/// `panel:<id>` on the Mac: the panel, or why not, given what
+/// `find_surface` found for `id`.
+fn mac_panel(id: &str, found: Option<(bool, &t::SurfaceInfo)>) -> Result<String, String> {
+    match found {
+        None => Err(format!("No panel “{id}”.")),
+        Some((is_layout, s)) if !on_mac(is_layout, s) => {
+            Err(format!("“{id}” is for the phone only: the Mac doesn't show it."))
+        }
+        Some(_) => Ok(id.to_owned()),
+    }
+}
+
+/// The surface `qualified` names in `m`, if it's one of its, and whether
+/// it's a layout. `qualified` is "<plugin-id>/<name>", as `surfaces_with`
+/// writes the ids.
+fn surface_in<'m>(m: &'m t::Manifest, qualified: &str) -> Option<(bool, &'m t::SurfaceInfo)> {
+    let name = qualified.strip_prefix(m.id.as_str())?.strip_prefix('/')?;
+    [(&m.layouts, true), (&m.panels, false)]
+        .into_iter()
+        .find_map(|(list, is_layout)| Some((is_layout, list.iter().find(|s| s.name == name)?)))
 }
 
 /// The layout to show: the user's pick if it's available, else the first one.
@@ -1160,7 +1197,18 @@ pub fn has_surface(qualified: &str, cx: &App) -> bool {
 
 /// How a panel ("<plugin-id>/<panel>") opens if it's a window.
 pub fn window_of(qualified: &str, cx: &App) -> Option<t::WindowSize> {
-    cx.global::<PluginRegistry>().find_surface(cx.global::<UiConfig>(), qualified)?.1
+    match cx.global::<PluginRegistry>().find_surface(cx.global::<UiConfig>(), qualified)? {
+        (false, s) => s.window,
+        (true, _) => None,
+    }
+}
+
+/// Whether a panel ("<plugin-id>/<panel>") is for the phone only
+/// (`surface-info.desktop` false): the Mac neither lists nor shows it.
+pub(crate) fn phone_only(qualified: &str, cx: &App) -> bool {
+    cx.global::<PluginRegistry>()
+        .find_surface(cx.global::<UiConfig>(), qualified)
+        .is_some_and(|(is_layout, s)| !on_mac(is_layout, s))
 }
 
 /// The window panel a reference names, if it is one: `panel:<id>` of a
@@ -1178,11 +1226,10 @@ pub fn resolve_reference(reference: &str, cx: &App) -> Result<String, String> {
         return Err(format!("“{reference}” isn't a reference (kind:id)."));
     };
     if kind == "panel" {
-        return if has_surface(id, cx) {
-            Ok(id.to_owned())
-        } else {
-            Err(format!("No panel “{id}”."))
-        };
+        return mac_panel(
+            id,
+            cx.global::<PluginRegistry>().find_surface(cx.global::<UiConfig>(), id),
+        );
     }
     cx.global::<PluginRegistry>()
         .viewer_for(kind, cx.global::<UiConfig>())
@@ -1190,8 +1237,21 @@ pub fn resolve_reference(reference: &str, cx: &App) -> Result<String, String> {
         .ok_or_else(|| format!("No plugin shows “{kind}:” references."))
 }
 
+/// Whether `reference` is a phone-only panel the Mac won't open (said in
+/// `from`'s log), rather than leave a pane that only says so.
+fn refuse_phone_only(reference: &str, from: &str, cx: &App) -> bool {
+    let Some(panel) = reference.strip_prefix("panel:").filter(|p| phone_only(p, cx)) else {
+        return false;
+    };
+    plugin_log!(from, "[plugins] not opening {panel}: it's for the phone only");
+    true
+}
+
 /// Hand an `open` request to the current layout, which decides where it goes.
 pub fn open(reference: String, placement: t::Placement, from: &str, cx: &mut App) {
+    if refuse_phone_only(&reference, from, cx) {
+        return;
+    }
     // Windows open over everything, not in the layout.
     if let Some(panel) = window_panel(&reference, cx) {
         super::root::open_modal(panel, "{}".into(), cx);
@@ -1218,6 +1278,9 @@ pub fn open_in_tab(reference: String, from: &str, cx: &mut App) {
 /// the method answers) gets `open(reference, beside)` instead. A panel
 /// that's a window opens over everything.
 fn open_through_layout(reference: String, method: &str, from: &str, cx: &mut App) {
+    if refuse_phone_only(&reference, from, cx) {
+        return;
+    }
     if let Some(panel) = window_panel(&reference, cx) {
         super::root::open_modal(panel, "{}".into(), cx);
         return;
@@ -3215,6 +3278,7 @@ pub(crate) mod tests {
             form_factors: if phone { vec![t::FormFactor::Phone] } else { Vec::new() },
             phone_scope: t::PanelScope::Project,
             icon: None,
+            desktop: true,
         };
         let with = |mut e: PluginEntry, panels| {
             e.manifest.as_mut().expect("a manifest").panels = panels;
@@ -3263,6 +3327,7 @@ pub(crate) mod tests {
             form_factors: vec![t::FormFactor::Phone],
             phone_scope: scope,
             icon: icon.map(Into::into),
+            desktop: true,
         };
         let with = |mut e: PluginEntry, panels| {
             e.manifest.as_mut().expect("a manifest").panels = panels;
@@ -3303,17 +3368,67 @@ pub(crate) mod tests {
             form_factors: Vec::new(),
             phone_scope: t::PanelScope::Project,
             icon: None,
+            desktop: true,
         };
         let mut m = project_entry(false).manifest.expect("a manifest");
         m.id = "hal.a".into();
         m.layouts = vec![surface("tiling", None)];
         m.panels = vec![surface("list", None), surface("palette", Some(t::WindowSize::Compact))];
-        assert_eq!(surface_in(&m, "hal.a/tiling"), Some((true, None)));
-        assert_eq!(surface_in(&m, "hal.a/list"), Some((false, None)));
-        assert_eq!(surface_in(&m, "hal.a/palette"), Some((false, Some(t::WindowSize::Compact))));
+        let found = |id| surface_in(&m, id).map(|(layout, s)| (layout, s.name.as_str(), s.window));
+        assert_eq!(found("hal.a/tiling"), Some((true, "tiling", None)));
+        assert_eq!(found("hal.a/list"), Some((false, "list", None)));
+        assert_eq!(found("hal.a/palette"), Some((false, "palette", Some(t::WindowSize::Compact))));
         for missing in ["hal.a/other", "hal.ab/list", "hal/list", "hal.a/", "hal.a", "list"] {
-            assert_eq!(surface_in(&m, missing), None, "{missing}");
+            assert_eq!(found(missing), None, "{missing}");
         }
+    }
+
+    #[test]
+    fn a_phone_only_panel_is_the_phones_and_not_the_macs() {
+        let panel = |name: &str, desktop: bool| t::SurfaceInfo {
+            name: name.into(),
+            title: name.into(),
+            description: String::new(),
+            window: None,
+            form_factors: vec![t::FormFactor::Phone],
+            phone_scope: t::PanelScope::App,
+            icon: None,
+            desktop,
+        };
+        let mut usage = entry("usage", Origin::Builtin, "hal.usage");
+        let m = usage.manifest.as_mut().expect("a manifest");
+        m.panels = vec![
+            panel("usage", true),
+            panel("allowance", false),
+            // `desktop: false` where it would leave the surface nowhere:
+            // ignored.
+            t::SurfaceInfo { window: Some(t::WindowSize::Compact), ..panel("pick", false) },
+            t::SurfaceInfo { form_factors: Vec::new(), ..panel("mac", false) },
+        ];
+        m.layouts = vec![panel("tiles", false)];
+        let mac: Vec<String> = mac_surfaces(m).map(|s| s.id).collect();
+        assert_eq!(
+            mac,
+            ["hal.usage/tiles", "hal.usage/usage", "hal.usage/pick", "hal.usage/mac"],
+            "the Mac's catalog leaves it out; a layout, a window and a Mac-only panel stay"
+        );
+        // What `resolve_reference` answers for `panel:<id>`, from what
+        // `find_surface` (and so `has_surface`) finds.
+        let open = |id| mac_panel(id, surface_in(m, id));
+        assert!(
+            ["hal.usage/usage", "hal.usage/allowance"].iter().all(|id| surface_in(m, id).is_some())
+        );
+        assert_eq!(open("hal.usage/usage"), Ok("hal.usage/usage".into()));
+        assert_eq!(open("hal.usage/pick"), Ok("hal.usage/pick".into()));
+        assert_eq!(open("hal.usage/mac"), Ok("hal.usage/mac".into()));
+        assert_eq!(
+            open("hal.usage/allowance"),
+            Err("“hal.usage/allowance” is for the phone only: the Mac doesn't show it.".into())
+        );
+        assert_eq!(open("hal.usage/none"), Err("No panel “hal.usage/none”.".into()));
+        let phone: Vec<String> =
+            phone_panels_of([&usage].into_iter()).into_iter().map(|p| p.panel).collect();
+        assert_eq!(phone, ["allowance", "usage"], "the phone lists both");
     }
 
     #[test]
@@ -3634,6 +3749,7 @@ pub(crate) mod tests {
             form_factors: Vec::new(),
             phone_scope: t::PanelScope::Project,
             icon: None,
+            desktop: true,
         };
         let mut builtin = entry("github-pr", Origin::Builtin, "hal.github-pr");
         builtin.manifest.as_mut().unwrap().panels = vec![panel("pr", "PR")];

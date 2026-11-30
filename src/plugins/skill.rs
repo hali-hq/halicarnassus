@@ -510,7 +510,9 @@ Read these before writing code:
   Show what they name, ahead of the workspace (Tasks uses `view.project` as its repo); both are
   `None` in the Mac's window. `.panel_icon("<panel>", "<icon>")` names the built-in icon it's
   listed with (`surface-info.icon`). Windows and panels without a phone layout never reach the
-  phone.
+  phone. `.phone_only("<panel>")` / `.phone_only_in("<panel>", scope)` instead makes a panel the
+  phone's alone (`surface-info.desktop` false): ⌘K, pane pickers, `host::surfaces()` and
+  `hal panels` leave it out on the Mac, and opening `panel:<id>` there shows why not.
 - Terminals: with `"process"` in the manifest's `capabilities`, spawn a process with
   `host::process_spawn(id, &SpawnOptions {{ pty: Some((24, 80)), .. }})` (an empty `command` is
   the user's login shell) and show it with `terminal(id)`. The host does the emulation, keys,
