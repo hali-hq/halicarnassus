@@ -1,0 +1,173 @@
+warning: unhandled call to `non_local_effect_deref_assign`, which performs a non-local effect before returning an error
+  --> $DIR/non_local_effect_before_unhandled_error.rs:36:13
+   |
+LL |     let _ = non_local_effect_deref_assign(flag);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: non-local effect: assignment to dereference
+  --> $DIR/non_local_effect_before_unhandled_error.rs:14:5
+   |
+LL |     *flag = true;
+   |     ^^^^^^^^^^^^
+note: error is determined here
+  --> $DIR/non_local_effect_before_unhandled_error.rs:15:5
+   |
+LL |     Err(VarError::NotPresent)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: `#[warn(non_local_effect_before_unhandled_error)]` on by default
+
+warning: unhandled call to `non_local_effect_call_with_mut_ref`, which performs a non-local effect before returning an error
+  --> $DIR/non_local_effect_before_unhandled_error.rs:41:5
+   |
+LL |     non_local_effect_call_with_mut_ref(xs);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: non-local effect: call to `std::vec::Vec::<u32>::push`
+  --> $DIR/non_local_effect_before_unhandled_error.rs:19:8
+   |
+LL |     xs.push(0);
+   |        ^^^^^^^
+note: error is determined here
+  --> $DIR/non_local_effect_before_unhandled_error.rs:20:5
+   |
+LL |     Err(VarError::NotPresent)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unhandled call to `non_local_effect_deref_assign`, which performs a non-local effect before returning an error
+  --> $DIR/non_local_effect_before_unhandled_error.rs:45:18
+   |
+LL |     let result = non_local_effect_deref_assign(flag);
+   |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: non-local effect: assignment to dereference
+  --> $DIR/non_local_effect_before_unhandled_error.rs:14:5
+   |
+LL |     *flag = true;
+   |     ^^^^^^^^^^^^
+note: error is determined here
+  --> $DIR/non_local_effect_before_unhandled_error.rs:15:5
+   |
+LL |     Err(VarError::NotPresent)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unhandled call to `non_local_effect_deref_assign`, which performs a non-local effect before returning an error
+  --> $DIR/non_local_effect_before_unhandled_error.rs:100:21
+   |
+LL |     if let Ok(()) = non_local_effect_deref_assign(flag) {
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: non-local effect: assignment to dereference
+  --> $DIR/non_local_effect_before_unhandled_error.rs:14:5
+   |
+LL |     *flag = true;
+   |     ^^^^^^^^^^^^
+note: error is determined here
+  --> $DIR/non_local_effect_before_unhandled_error.rs:15:5
+   |
+LL |     Err(VarError::NotPresent)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unhandled call to `non_local_effect_call_with_mut_ref`, which performs a non-local effect before returning an error
+  --> $DIR/non_local_effect_before_unhandled_error.rs:106:11
+   |
+LL |     match non_local_effect_call_with_mut_ref(xs) {
+   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: non-local effect: call to `std::vec::Vec::<u32>::push`
+  --> $DIR/non_local_effect_before_unhandled_error.rs:19:8
+   |
+LL |     xs.push(0);
+   |        ^^^^^^^
+note: error is determined here
+  --> $DIR/non_local_effect_before_unhandled_error.rs:20:5
+   |
+LL |     Err(VarError::NotPresent)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unhandled call to `non_local_effect_call_with_mut_ref`, which performs a non-local effect before returning an error
+  --> $DIR/non_local_effect_before_unhandled_error.rs:113:18
+   |
+LL |     let Ok(()) = non_local_effect_call_with_mut_ref(xs) else {
+   |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: non-local effect: call to `std::vec::Vec::<u32>::push`
+  --> $DIR/non_local_effect_before_unhandled_error.rs:19:8
+   |
+LL |     xs.push(0);
+   |        ^^^^^^^
+note: error is determined here
+  --> $DIR/non_local_effect_before_unhandled_error.rs:20:5
+   |
+LL |     Err(VarError::NotPresent)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unhandled call to `non_local_effect_deref_assign`, which performs a non-local effect before returning an error
+  --> $DIR/non_local_effect_before_unhandled_error.rs:173:5
+   |
+LL |     non_local_effect_deref_assign(flag).ok();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: non-local effect: assignment to dereference
+  --> $DIR/non_local_effect_before_unhandled_error.rs:14:5
+   |
+LL |     *flag = true;
+   |     ^^^^^^^^^^^^
+note: error is determined here
+  --> $DIR/non_local_effect_before_unhandled_error.rs:15:5
+   |
+LL |     Err(VarError::NotPresent)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unhandled call to `non_local_effect_call_with_mut_ref`, which performs a non-local effect before returning an error
+  --> $DIR/non_local_effect_before_unhandled_error.rs:177:10
+   |
+LL |     drop(non_local_effect_call_with_mut_ref(xs));
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: non-local effect: call to `std::vec::Vec::<u32>::push`
+  --> $DIR/non_local_effect_before_unhandled_error.rs:19:8
+   |
+LL |     xs.push(0);
+   |        ^^^^^^^
+note: error is determined here
+  --> $DIR/non_local_effect_before_unhandled_error.rs:20:5
+   |
+LL |     Err(VarError::NotPresent)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unhandled call to `non_local_effect_deref_assign`, which performs a non-local effect before returning an error
+  --> $DIR/non_local_effect_before_unhandled_error.rs:197:19
+   |
+LL |     let _result = non_local_effect_deref_assign(flag);
+   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: non-local effect: assignment to dereference
+  --> $DIR/non_local_effect_before_unhandled_error.rs:14:5
+   |
+LL |     *flag = true;
+   |     ^^^^^^^^^^^^
+note: error is determined here
+  --> $DIR/non_local_effect_before_unhandled_error.rs:15:5
+   |
+LL |     Err(VarError::NotPresent)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unhandled call to `non_local_effect_deref_assign`, which performs a non-local effect before returning an error
+  --> $DIR/non_local_effect_before_unhandled_error.rs:203:19
+   |
+LL |     let _result = non_local_effect_deref_assign(flag);
+   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: non-local effect: assignment to dereference
+  --> $DIR/non_local_effect_before_unhandled_error.rs:14:5
+   |
+LL |     *flag = true;
+   |     ^^^^^^^^^^^^
+note: error is determined here
+  --> $DIR/non_local_effect_before_unhandled_error.rs:15:5
+   |
+LL |     Err(VarError::NotPresent)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: 10 warnings emitted
+

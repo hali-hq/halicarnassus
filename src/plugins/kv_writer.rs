@@ -409,6 +409,10 @@ fn write_due(now: Instant, on_writer: bool) {
     let _writing = writing();
     let due: Vec<(String, Copy, bool)> = {
         let mut queue = queue_lock();
+        #[expect(
+            clippy::needless_collect,
+            reason = "the ids are taken first: `copies` is removed from while going through them"
+        )]
         let ids: Vec<String> = queue
             .copies
             .keys()

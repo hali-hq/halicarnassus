@@ -57,6 +57,10 @@ pub fn import_file(path: &Path) -> Result<Attachment> {
     let (mut file, meta) = crate::plugins::fs::open_regular_file(path)
         .with_context(|| format!("couldn't read {}", path.display()))?;
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len().min(64 << 20)).unwrap_or(0));
+    #[expect(
+        clippy::verbose_file_reads,
+        reason = "`fs::read` would open a FIFO or device; `open_regular_file` refuses them"
+    )]
     file.read_to_end(&mut bytes).with_context(|| format!("couldn't read {}", path.display()))?;
     let name = path
         .file_name()

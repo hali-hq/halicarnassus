@@ -1370,6 +1370,11 @@ fn modal_layer(
 
 /// The modal layer (`layer`, dimmed `dim`) with its window (`frame`), as
 /// `motion` moves them: the window rising `rise` px as it comes in.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "one-shot transitions, `motion::WINDOW_OPEN`/`WINDOW_CLOSE` long, as a modal opens \
+              or closes: a finished one asks for no more frames"
+)]
 fn moving(
     layer: gpui::Stateful<gpui::Div>,
     frame: gpui::Stateful<gpui::Div>,

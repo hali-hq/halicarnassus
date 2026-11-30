@@ -184,7 +184,7 @@ enum Change {
 #[derive(Default)]
 struct BlockCache {
     /// (block number, lines), most recently used last.
-    blocks: Vec<(u64, Arc<Vec<String>>)>,
+    blocks: Vec<(u64, Arc<[String]>)>,
 }
 
 /// A snapshot of a file's indexing progress.
@@ -456,6 +456,10 @@ impl TextFile {
                 // The line a pass resumes at may have matched already.
                 let repeat = progress.lines.last().is_some_and(|l| found.first() == Some(l));
                 let room = MAX_FIND_LINES - progress.lines.len();
+                #[expect(
+                    clippy::iter_with_drain,
+                    reason = "`found` is refilled every chunk: draining it keeps its allocation"
+                )]
                 let fresh = found.drain(..).skip(usize::from(repeat));
                 if fresh.len() > room {
                     progress.capped = true;
@@ -730,7 +734,7 @@ impl TextFile {
     /// Block `n` (lines `n * STRIDE ..`) decoded for display, cached. Only
     /// complete blocks are cached, so a block at the indexing frontier is
     /// read again once more of it is known.
-    pub fn block(&self, n: u64) -> Arc<Vec<String>> {
+    pub fn block(&self, n: u64) -> Arc<[String]> {
         let mut cache = self.cache.lock().unwrap();
         if let Some(ix) = cache.blocks.iter().position(|(b, _)| *b == n) {
             let entry = cache.blocks.remove(ix);
@@ -740,7 +744,7 @@ impl TextFile {
         }
         drop(cache);
         let generation = self.generation.load(Ordering::Relaxed);
-        let lines = Arc::new(self.lines(n * STRIDE, STRIDE as usize, VIEW_LINE_BYTES));
+        let lines = Arc::from(self.lines(n * STRIDE, STRIDE as usize, VIEW_LINE_BYTES));
         let (available, done) = {
             let index = self.index.lock().unwrap();
             (index.lines, index.done)

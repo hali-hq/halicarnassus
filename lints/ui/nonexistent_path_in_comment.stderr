@@ -1,0 +1,59 @@
+warning: referenced path does not exist
+  --> $DIR/nonexistent_path_in_comment.rs:6:8
+   |
+LL | // See ../nonexistent/path/file.rs
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: verify the path is correct or remove the reference
+   = note: `#[warn(nonexistent_path_in_comment)]` on by default
+
+warning: referenced path does not exist
+  --> $DIR/nonexistent_path_in_comment.rs:12:8
+   |
+LL |    See ../another/nonexistent/path/file.go
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: verify the path is correct or remove the reference
+
+warning: referenced path does not exist
+  --> $DIR/nonexistent_path_in_comment.rs:19:13
+   |
+LL | // The span ./ido/not/exist.rs only points to the path
+   |             ^^^^^^^^^^^^^^^^^^
+   |
+   = help: verify the path is correct or remove the reference
+
+warning: referenced path does not exist
+  --> $DIR/nonexistent_path_in_comment.rs:28:8
+   |
+LL | // See ../nonexistent/path/file.rs:1:1
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: verify the path is correct or remove the reference
+
+warning: referenced path does not exist
+  --> $DIR/nonexistent_path_in_comment.rs:31:8
+   |
+LL | // See ../nonexistent:directory:with:colons/file.rs:1:1
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: verify the path is correct or remove the reference
+
+warning: referenced path does not exist
+  --> $DIR/nonexistent_path_in_comment.rs:43:8
+   |
+LL | // See missing/folder/file.rs.
+   |        ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: verify the path is correct or remove the reference
+
+warning: referenced path does not exist
+  --> $DIR/nonexistent_path_in_comment.rs:45:77
+   |
+LL | // Halicarnassus: still flagged, and only the part after the prefix: FILE=3:missing/dir/b.rs
+   |                                                                             ^^^^^^^^^^^^^^^^
+   |
+   = help: verify the path is correct or remove the reference
+
+warning: 7 warnings emitted
+

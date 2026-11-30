@@ -517,7 +517,7 @@ impl Palette {
             .into_iter()
             .filter_map(|item| {
                 let r = Ref::parse(&item.entry.reference)?;
-                (r.kind == Ref::FILE).then(|| r.id.to_owned())
+                (r.kind == Ref::FILE).then_some(r.id)
             })
             .collect();
         let empty_limit = u32::try_from(MAX_ROWS).unwrap_or(u32::MAX);

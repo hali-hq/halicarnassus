@@ -733,7 +733,7 @@ fn pick_files(multiple: bool, directories: bool, reply: FilesReply, cx: &mut App
         files: !directories,
         directories,
         multiple,
-        prompt: Some("Choose".into()),
+        prompt: Some(gpui::SharedString::new_static("Choose")),
     });
     cx.spawn(async move |_| {
         let paths = match picked.await {

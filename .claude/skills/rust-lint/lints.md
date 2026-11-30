@@ -31,7 +31,7 @@ Every tier turns off `needless_pass_by_ref_mut` and `future_not_send`:
   - **Not fine:** dropping the error from anything that persists user data or reports status.
     Log it with the module's `log!("[tag] …: {err}")` (or `plugin_log!`), or return it.
 - **`unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `dbg_macro`:** tests are
-  exempt (through this skill's `clippy.toml`).
+  exempt (through the root `clippy.toml`).
   - **Host:** a panic takes down the whole window and every running thread.
   - **Plugin:** a panic kills the panel until it's reloaded. Cheaper, but still a bug.
   - **Accepted:** `mutex.lock().unwrap()`, since poisoning means a panic has already happened,
@@ -89,15 +89,16 @@ or change.
 - **`unnecessary_wraps`:** an `Option` or `Result` that's always `Some`/`Ok`.
 - **`option_option`, `struct_excessive_bools`, `fn_params_excessive_bools`:** a state an enum
   would name.
-- **`manual_let_else`, `redundant_clone`, `needless_collect`, `format_push_string`,
-  `rc_buffer`:** small cleanups.
+- **`manual_let_else`, `format_push_string`:** small cleanups. (`redundant_clone`,
+  `needless_collect` and `rc_buffer` are on everywhere now: see below.)
 
 ## On everywhere: the `[lints]` tables
 
 Since 2026-11-30 both workspaces turn on a few clippy lints for every `cargo clippy` and
 editor (`[lints.clippy]` in `Cargo.toml`, `[workspace.lints.clippy]` in `plugins/Cargo.toml`,
 which each plugin inherits). Both were brought to zero warnings when they went in; keep them
-there. These are performance lints blaze found the patterns of in this code:
+there. These are performance lints: blaze found the patterns of the first group in this code,
+and the copy and allocation lints after `trivially_copy_pass_by_ref` joined them the same day.
 
 | Lint | What it catches |
 | --- | --- |
@@ -109,17 +110,44 @@ there. These are performance lints blaze found the patterns of in this code:
 | `mutex_integer`, `mutex_atomic` | a `Mutex` around a number or bool. Fine when the lock guards more than the number (say, a file write it orders); keep it with an `#[expect]` saying so. |
 | `stable_sort_primitive` | `sort()` on primitives: `sort_unstable()` is faster and the same for them. |
 | `trivially_copy_pass_by_ref` | `&u64` and other small `Copy` types by reference. Serde's `skip_serializing_if` needs a reference: `#[expect]` it there. |
+| `redundant_clone` | a clone of a value that's dropped right after: move it instead. |
+| `needless_collect` | `collect` only to iterate, count or check emptiness again. Many false positives: a collect that ends a borrow before the map changes (`retain`, `remove`), or takes every item before something checks, is needed. `#[expect]` those. |
+| `implicit_clone` | `to_string()`/`to_owned()`/`to_vec()` on what's already owned: it's a clone, so say `clone()` (or move it). |
+| `cloned_instead_of_copied` | `cloned()` on `Copy` items: `copied()` can't turn into a deep clone when the type changes. |
+| `iter_with_drain` | `v.drain(..)` on a `Vec` that's dropped after: `into_iter()`. Fine when the `Vec` is refilled (a buffer kept across a loop keeps its allocation). |
+| `rc_buffer` | `Arc<Vec<T>>`, `Rc<String>`: two hops to the data. `Arc<[T]>`/`Arc<str>`, built with `Arc::from(vec)`, when it isn't changed after. |
+| `verbose_file_reads` | `File::open` plus `read_to_end`: `fs::read` sizes the buffer once. Fine after a seek, or on a file opened with `open_regular_file` (`fs::read` would block on a FIFO). |
+| `manual_string_new` | `"".to_string()`, `"".into()`: `String::new()` doesn't allocate or go through `From`. |
+| `mem_forget` | `mem::forget` leaks: the destructor (lock, file, buffer) never runs. Only where ownership really passes elsewhere, with an `#[expect]` saying where. |
 
 Plugin manifests inherit with `[lints] workspace = true`. A user's copy of a plugin has no
 workspace to inherit from, so `upstream::inline_workspace_fields` drops that table when it
 makes one. `plugins/sdk/hal-call`'s manifest is copied as it is, so it has an empty `[lints]`.
 
+### Banned methods (`clippy.toml`)
+
+The root `clippy.toml` lists `disallowed-methods`, warned about by clippy's
+`disallowed_methods` (on by default). Clippy looks for the file from each crate's folder up,
+so the plugins workspace reads it too.
+
+| Method | Why |
+| --- | --- |
+| `serde_json::from_reader` | slower than reading into a buffer and `from_slice` (serde-rs/json#160). |
+| `gpui::Window::request_animation_frame`, `gpui::AnimationExt::with_animation` and `with_animations` | redraw the window every frame while on screen (AGENTS.md, "Performance"). Use a GPU scene animation: `svg().with_timed_transformation(..)`, as `ui::spinner()` does. |
+
+The two animation uses kept are bounded, each with an `#[expect]` saying how:
+`src/plugins/glide.rs` asks for frames only while a glide moves, and `moving` in
+`src/plugins/root.rs` runs one-shot modal open/close transitions. `clippy.toml` also holds
+the test allowances (`allow-unwrap-in-tests` and the like), which only matter to the review
+tier's lints.
+
 ## Our own lints (`lints/`, Dylint)
 
 What clippy has no rule for, written as compiler lints (`lints/README.md` says how to run,
-test and change them). `lint.py` runs them in the review and pedantic tiers and reports them
-on changed lines, like the review lints. Existing hits were calibrated on 2026-11-30: the
-worthwhile ones were fixed, the rest (mostly `hash_twice` on cold paths) left.
+test and change them, and credits the ported ones). `lint.py` runs them in the review and
+pedantic tiers and reports them on changed lines, like the review lints. Existing hits were
+calibrated on 2026-11-30: the worthwhile ones were fixed, the rest (cold paths, deliberate
+cases) left.
 
 | Lint | Hits left on `main` | Real in new code when… |
 | --- | --- | --- |
@@ -128,6 +156,12 @@ worthwhile ones were fixed, the rest (mostly `hash_twice` on cold paths) left.
 | `vec_front_ops` | 0 | always: a `VecDeque`, or one `drain(..n)` after the loop. |
 | `stdout_lock_in_loop` | 0 | the loop prints many lines (the `hal` CLI listing things). |
 | `dyn_fn_in_loop` | ~9 | the loop is long and the function isn't `dyn` on purpose (recursion, one copy instead of one per closure). Callbacks into layout and filter code are fine as they are. |
+| `blocking_io_on_foreground` (Zed) | 16, cold or deliberate | always on a path that repeats (every event, plugin change or host call): move the I/O to `cx.background_spawn`, as `plugins::skill::write` does. Startup, one-off user actions and the restart path (`handoff.rs`) were left. Brief locks aren't flagged. |
+| `notify_in_render`, `entity_update_in_render` (Zed) | 0 | always: render reads state, it doesn't change it. |
+| `shared_string_from_str_literal`, `owned_string_into_shared` (Zed) | 0 | always: `SharedString::new_static("..")` doesn't allocate. |
+| `try_io_result` (Trail of Bits) | ~46 | the error reaches the user or the log without its path. Many existing sites are cold, or their caller adds the context. |
+| `non_local_effect_before_unhandled_error` (Trail of Bits) | ~16, deliberate | a dropped `Result` (`let _ =`, `Err(_) => {}`, `if let Ok` with no `else`) leaves state half-changed. Existing sites are fallbacks, or `let _ = registry::call(..)`, which reports failures elsewhere. |
+| `nonexistent_path_in_comment` (Trail of Bits) | ~4, false | a comment names a file that moved: fix the comment. Remaining hits point into other repos or build output. |
 
 The lints already leave out the shapes where one lookup can't do the job: the key made owned
 for the change, the map or its owner used in between (an `entry` held across it wouldn't

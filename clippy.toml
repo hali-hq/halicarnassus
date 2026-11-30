@@ -1,0 +1,21 @@
+# Clippy's settings for both workspaces (clippy looks for this file from each crate's folder
+# up, so the plugins in plugins/ find it too). The lints themselves are turned on in the
+# `[lints]` tables of Cargo.toml and plugins/Cargo.toml; the rust-lint skill's lints.md says
+# why each is here. Add to this file only when the user asks.
+
+# Methods to avoid. Keeping a call on purpose takes a narrow
+# `#[expect(clippy::disallowed_methods, reason = "..")]` saying why it's fine there.
+disallowed-methods = [
+    { path = "serde_json::from_reader", reason = "slower than reading into a buffer and parsing it with `serde_json::from_slice` (serde-rs/json#160)" },
+    { path = "gpui::Window::request_animation_frame", reason = "redraws the whole window every frame for as long as it's asked (AGENTS.md, Performance); use a GPU scene animation, `svg().with_timed_transformation(..)` as `ui::spinner()` does" },
+    { path = "gpui::AnimationExt::with_animation", reason = "redraws the whole window every frame while the element is on screen (AGENTS.md, Performance); use a GPU scene animation, `svg().with_timed_transformation(..)` as `ui::spinner()` does" },
+    { path = "gpui::AnimationExt::with_animations", reason = "redraws the whole window every frame while the element is on screen (AGENTS.md, Performance); use a GPU scene animation, `svg().with_timed_transformation(..)` as `ui::spinner()` does" },
+]
+
+# These only affect lints that are off by default (the rust-lint skill's review tier turns
+# them on): tests may unwrap, expect, panic, index and dbg! freely.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-dbg-in-tests = true

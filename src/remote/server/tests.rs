@@ -1040,6 +1040,10 @@ fn many_big_image_replies_at_once_all_get_through() {
     let budget = Arc::new(Budget::default());
     let queued = budget.acquire().unwrap();
     queued.charge_reply(MAX_IN_FLIGHT_BYTES - 1024);
+    #[expect(
+        clippy::needless_collect,
+        reason = "every permit is taken before the assert below, not as the threads start"
+    )]
     let images: Vec<Permit> = (1..MAX_IN_FLIGHT).map(|_| budget.acquire().unwrap()).collect();
     assert_eq!(budget.used().requests, MAX_IN_FLIGHT);
     // The writer: a moment per reply, then it's given back.

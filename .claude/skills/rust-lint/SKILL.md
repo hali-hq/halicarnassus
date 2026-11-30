@@ -55,10 +55,11 @@ reliable until it does.
   script lists files, run `cargo fmt` at the root and `cargo fmt --all` in `plugins/`; for a
   project plugin outside both workspaces, `rustfmt --edition 2024 <file>`. Don't change
   `rustfmt.toml` unless the user asks: a new style reformats every branch in flight.
-- **Add lints to the `[lints]` tables, or a `clippy.toml`,** unless the user asks. The tables
-  hold the performance lints in lints.md, at zero warnings; the review tier's lints stay
-  out of them (task T-tvex in `.tasks/`). The `clippy.toml` in this skill only applies to the
-  script's runs: it lets tests unwrap, expect and panic.
+- **Add lints to the `[lints]` tables, or to the root `clippy.toml`,** unless the user asks.
+  The tables hold the performance lints in lints.md, at zero warnings; the review tier's lints
+  stay out of them (task T-tvex in `.tasks/`). The root `clippy.toml` holds the banned methods
+  (`disallowed-methods`) and the test allowances that let the review tier's tests unwrap,
+  expect and panic; both workspaces read it.
 - **Run `cargo clippy --fix`** over the tree. It touches code outside the change.
 - **Install extra cargo tools** (cargo-deny, cargo-udeps, cargo-machete, cargo-audit) without
   asking. lints.md says what each would add.

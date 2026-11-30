@@ -2437,9 +2437,9 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                     directories: false,
                     multiple: true,
                     prompt: Some(if images_only {
-                        "Attach images".into()
+                        gpui::SharedString::new_static("Attach images")
                     } else {
-                        "Choose files".into()
+                        gpui::SharedString::new_static("Choose files")
                     }),
                 });
                 let id = plugin_id.to_owned();

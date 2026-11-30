@@ -66,6 +66,10 @@ impl Cleanup {
         (ptr.as_ptr(), Some(Cleanup { ptr, layout }))
     }
 
+    #[expect(
+        clippy::mem_forget,
+        reason = "the allocation passed to the host (canonical ABI): it must not be freed here"
+    )]
     pub fn forget(self) {
         core::mem::forget(self);
     }

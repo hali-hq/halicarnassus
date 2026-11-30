@@ -7,6 +7,7 @@
 //! this wrong may quit or rebuild the app it's running in.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use gpui::{App, AppContext as _, AsyncApp};
 
@@ -145,22 +146,31 @@ impl gpui::Global for HostChanges {}
 /// Ask git again at most this often while something reads `host-changes`.
 const HOST_CHANGES_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The app's icon file. Looked for once: `app-info` asks on every call, on the
+/// main thread, and neither the bundle nor the tree it came from moves.
+fn app_icon() -> &'static Option<PathBuf> {
+    static ICON: OnceLock<Option<PathBuf>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        let icon = app_path().join("Contents/Resources/icon.png");
+        match (icon.is_file(), source_repo()) {
+            (true, _) => Some(icon),
+            // This copy's own icon, in the tree it was built from.
+            (false, Some(repo)) => {
+                Some(repo.join("assets").join(match crate::settings::AppIcon::for_this_build() {
+                    crate::settings::AppIcon::PaleBlue => "icon-pale-blue.png",
+                    _ => "icon.png",
+                }))
+                .filter(|p| p.is_file())
+            }
+            (false, None) => None,
+        }
+    })
+}
+
 /// `app-info` for plugins. `host-changes` is what git said last; whether
 /// it's time to ask again is `host_changes_stale`.
 pub fn details(cx: &App) -> h::AppDetails {
-    let icon = app_path().join("Contents/Resources/icon.png");
-    let icon = match (icon.is_file(), source_repo()) {
-        (true, _) => Some(icon),
-        // This copy's own icon, in the tree it was built from.
-        (false, Some(repo)) => {
-            Some(repo.join("assets").join(match crate::settings::AppIcon::for_this_build() {
-                crate::settings::AppIcon::PaleBlue => "icon-pale-blue.png",
-                _ => "icon.png",
-            }))
-            .filter(|p| p.is_file())
-        }
-        (false, None) => None,
-    };
+    let icon = app_icon().clone();
     h::AppDetails {
         version: VERSION.to_owned(),
         commit: COMMIT.to_owned(),

@@ -373,7 +373,7 @@ fn curve(mut path: VectorPath, pts: &[(f32, f32)], interp: Interp, swap: bool) -
                     swap,
                 );
             }
-            let mut ascending = pts.clone();
+            let mut ascending = pts;
             if decreasing {
                 ascending.reverse();
             }

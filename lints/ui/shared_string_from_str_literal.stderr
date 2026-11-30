@@ -1,0 +1,57 @@
+warning: this `SharedString` construction copies the literal on every call
+  --> $DIR/shared_string_from_str_literal.rs:12:5
+   |
+LL |     SharedString::from("Favorites")
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: use the zero-cost static constructor: `SharedString::new_static("Favorites")`
+   |
+   = note: the literal is 9 bytes (≤ 23) so it stays inline, but the copy is still avoidable
+   = note: `SharedString::new_static` stores the `'static` pointer directly and performs no allocation or copy
+   = note: `#[warn(shared_string_from_str_literal)]` on by default
+
+warning: this `SharedString` construction heap-allocates on every call
+  --> $DIR/shared_string_from_str_literal.rs:17:5
+   |
+LL |     SharedString::from("Right-click for more options")
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: use the zero-cost static constructor: `SharedString::new_static("Right-click for more options")`
+   |
+   = note: the literal is 28 bytes, which exceeds `SmolStr`'s 23-byte inline capacity, so `SmolStr::from` allocates an `Arc<str>` here
+   = note: `SharedString::new_static` stores the `'static` pointer directly and performs no allocation or copy
+
+warning: this `SharedString` construction copies the literal on every call
+  --> $DIR/shared_string_from_str_literal.rs:22:5
+   |
+LL |     "hello".into()
+   |     ^^^^^^^^^^^^^^ help: use the zero-cost static constructor: `SharedString::new_static("hello")`
+   |
+   = note: the literal is 5 bytes (≤ 23) so it stays inline, but the copy is still avoidable
+   = note: `SharedString::new_static` stores the `'static` pointer directly and performs no allocation or copy
+
+warning: this `SharedString` construction copies the literal on every call
+  --> $DIR/shared_string_from_str_literal.rs:27:5
+   |
+LL |     SharedString::new("hi")
+   |     ^^^^^^^^^^^^^^^^^^^^^^^ help: use the zero-cost static constructor: `SharedString::new_static("hi")`
+   |
+   = note: the literal is 2 bytes (≤ 23) so it stays inline, but the copy is still avoidable
+   = note: `SharedString::new_static` stores the `'static` pointer directly and performs no allocation or copy
+
+warning: this `SharedString` construction heap-allocates on every call
+  --> $DIR/shared_string_from_str_literal.rs:32:5
+   |
+LL |     "this literal is definitely longer than twenty three bytes".into()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: use the zero-cost static constructor: `SharedString::new_static("this literal is definitely longer than twenty three bytes")`
+   |
+   = note: the literal is 57 bytes, which exceeds `SmolStr`'s 23-byte inline capacity, so `SmolStr::from` allocates an `Arc<str>` here
+   = note: `SharedString::new_static` stores the `'static` pointer directly and performs no allocation or copy
+
+warning: this `SharedString` construction copies the literal on every call
+  --> $DIR/shared_string_from_str_literal.rs:37:5
+   |
+LL |     SharedString::from(r#"say "hi""#)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: use the zero-cost static constructor: `SharedString::new_static(r#"say "hi""#)`
+   |
+   = note: the literal is 8 bytes (≤ 23) so it stays inline, but the copy is still avoidable
+   = note: `SharedString::new_static` stores the `'static` pointer directly and performs no allocation or copy
+
+warning: 6 warnings emitted
+

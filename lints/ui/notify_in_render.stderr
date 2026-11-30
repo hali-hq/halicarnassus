@@ -1,0 +1,10 @@
+warning: `cx.notify()` called during render schedules a re-render every render pass
+  --> $DIR/notify_in_render.rs:22:9
+   |
+LL |         cx.notify();
+   |         ^^^^^^^^^^^
+   |
+   = note: `#[warn(notify_in_render)]` on by default
+
+warning: 1 warning emitted
+

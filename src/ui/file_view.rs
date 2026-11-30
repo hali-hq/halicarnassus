@@ -1004,7 +1004,7 @@ impl Render for FileView {
         let want = usize::try_from(self.page() + 2).unwrap_or(usize::MAX);
         let mut lines = Vec::with_capacity(want);
         let mut drawn = Vec::with_capacity(want);
-        type Block = (u64, Arc<Vec<String>>, Option<Arc<Vec<Spans>>>);
+        type Block = (u64, Arc<[String]>, Option<Arc<[Spans]>>);
         let mut block: Option<Block> = None;
         let (mut line, mut skip) = (self.top, self.row);
         while lines.len() < want && line < total {

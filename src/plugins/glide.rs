@@ -168,6 +168,10 @@ impl Element for Glide {
         if !offset.is_zero() {
             // The next frame draws it further along; the last one, at rest,
             // asks for none.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "only while the glide moves: at rest (offset zero) it asks for no frame"
+            )]
             window.request_animation_frame();
         }
         window.with_element_offset(offset, |window| self.child.prepaint(window, cx));

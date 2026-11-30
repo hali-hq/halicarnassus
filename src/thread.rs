@@ -34,7 +34,7 @@ use crate::{
 
 pub fn model_label(value: Option<&str>) -> SharedString {
     let Some(value) = value else {
-        return "Default model".into();
+        return SharedString::new_static("Default model");
     };
     agent::plugins::model(value)
         .map(|m| m.display_name.into())

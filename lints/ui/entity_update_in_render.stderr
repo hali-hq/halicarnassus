@@ -1,0 +1,29 @@
+warning: entity `.update()` called during render mutates state in the render pass
+  --> $DIR/entity_update_in_render.rs:24:9
+   |
+LL | /         self.counter.update(cx, |counter, _cx| {
+LL | |             counter.value += 1;
+LL | |         });
+   | |__________^
+   |
+   = note: `#[warn(entity_update_in_render)]` on by default
+
+warning: entity `.update()` called during render mutates state in the render pass
+  --> $DIR/entity_update_in_render.rs:38:17
+   |
+LL |           let _ = self.counter.update(cx, |counter, _cx| {
+   |  _________________^
+LL | |             counter.value += 1;
+LL | |         });
+   | |__________^
+
+warning: entity `.update()` called during render mutates state in the render pass
+  --> $DIR/entity_update_in_render.rs:52:9
+   |
+LL | /         self.counter.update(cx, |counter, _cx| {
+LL | |             counter.value += 1;
+LL | |         });
+   | |__________^
+
+warning: 3 warnings emitted
+

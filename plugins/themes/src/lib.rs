@@ -630,7 +630,7 @@ impl Themes {
             .overflow_hidden()
             .border(1.)
             .border_color("border-strong")
-            .bg(app.clone())
+            .bg(app)
             .child(
                 div()
                     .w(24.)

@@ -104,6 +104,7 @@
     clippy::all,
     clippy::pedantic,
     clippy::nursery,
+    clippy::restriction,
     dead_code,
     unused_imports,
     missing_docs,

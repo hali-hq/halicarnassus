@@ -635,7 +635,7 @@ fn summarize_errors(stderr: &str) -> String {
         })
         .collect();
     let start = lines.iter().position(|l| l.starts_with("error")).unwrap_or(0);
-    lines[start..].iter().take(80).cloned().collect::<Vec<_>>().join("\n")
+    lines[start..].iter().take(80).copied().collect::<Vec<_>>().join("\n")
 }
 
 /// A build job's crate and where it's from, and how building it went.
@@ -2027,6 +2027,10 @@ pub fn reset(id: &str, cx: &mut App) -> Result<PathBuf, String> {
     let backup = upstream::retire(&key, &ours)
         .map_err(|e| format!("Couldn't move your copy aside: {e:#}"))?;
     let plugin_ids: Vec<(String, bool)> = cx.update_global::<PluginRegistry, _>(|r, _| {
+        #[expect(
+            clippy::needless_collect,
+            reason = "the ids are taken before `retain` removes their entries"
+        )]
         let ids: Vec<String> = r
             .entries
             .iter()

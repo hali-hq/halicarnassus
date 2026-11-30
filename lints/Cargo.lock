@@ -394,9 +394,12 @@ dependencies = [
 name = "hal_lints"
 version = "0.1.0"
 dependencies = [
+ "cargo_metadata",
  "clippy_utils",
  "dylint_linting",
  "dylint_testing",
+ "regex",
+ "serde",
 ]
 
 [[package]]

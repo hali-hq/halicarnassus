@@ -580,7 +580,7 @@ impl Plugin for Prs {
             // once to show it by its name, so every pane of it is the same
             // thing. If the layout can't (another pane shows it, another
             // layout), this view goes on showing it, by the same state.
-            let link = Ref::new(ID, shows.clone()).as_string();
+            let link = Ref::new(ID, shows).as_string();
             let named = Ref::new(ID, name.clone()).as_string();
             host::call_plugin("hal.layouts", "show-instead", &[link, named]);
         }

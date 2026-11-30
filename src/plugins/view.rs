@@ -1915,7 +1915,10 @@ impl PluginView {
                     .position(point(px(0.), px(0.)))
                     .child(
                         div()
-                            .id(ElementId::NamedInteger("backdrop".into(), ix as u64))
+                            .id(ElementId::NamedInteger(
+                                SharedString::new_static("backdrop"),
+                                ix as u64,
+                            ))
                             .w(viewport.width)
                             .h(viewport.height)
                             .occlude()
@@ -2190,7 +2193,7 @@ impl PluginView {
             let named = format!("{}:{ix}", spec.id);
             let handle =
                 div()
-                    .id(ElementId::NamedInteger("divider".into(), ix as u64))
+                    .id(ElementId::NamedInteger(SharedString::new_static("divider"), ix as u64))
                     .absolute()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // GPUI sends no click once the pointer has moved far
@@ -3311,8 +3314,8 @@ impl NodeDrag {
             {
                 format!("@{tag}").into()
             }
-            None if self.reference() => "Open".into(),
-            None => "Move".into(),
+            None if self.reference() => SharedString::new_static("Open"),
+            None => SharedString::new_static("Move"),
         }
     }
 }

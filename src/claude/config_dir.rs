@@ -153,6 +153,7 @@ pub fn transcript_cwd(transcript: &Path) -> Option<PathBuf> {
     let len = file.metadata().ok()?.len();
     file.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
     let mut tail = Vec::new();
+    #[expect(clippy::verbose_file_reads, reason = "reads from the seek on, not the whole file")]
     file.read_to_end(&mut tail).ok()?;
     // The first line may be cut off; it just won't parse.
     tail.split(|b| *b == b'\n').rev().find_map(|line| {

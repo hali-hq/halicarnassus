@@ -31,8 +31,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-SKILL_DIR = Path(__file__).resolve().parent.parent
-
 # Lints on top of clippy's defaults that have earned their place in this repo.
 # Each says why; lints.md has the longer story and the ones left out.
 REVIEW = {
@@ -75,8 +73,9 @@ REVIEW = {
     "clippy::rc_buffer": "Rc<String>/Arc<Vec<_>>: Rc<str>/Arc<[T]> saves an indirection",
 }
 
-# Our own lints (lints/, a Dylint library): performance patterns clippy has no rule
-# for, found by blaze's lints. Reported on changed lines in the review tier; existing
+# Our own lints (lints/, a Dylint library): what clippy has no rule for. Performance
+# patterns blaze's lints found, GPUI rules ported from Zed, and three of Trail of Bits'
+# Dylint examples. Reported on changed lines in the review tier; existing
 # hits on cold paths are left alone (lints.md).
 OWN = {
     "hash_twice": "a map or set looked up, then changed with the same key: entry, or what insert/remove return, does it once",
@@ -84,6 +83,16 @@ OWN = {
     "vec_front_ops": "remove(0)/insert(0, ..) on a Vec that outlives the loop: quadratic, use a VecDeque",
     "stdout_lock_in_loop": "print!/println!/stdout() in a loop: lock once, write through a BufWriter",
     "dyn_fn_in_loop": "a dyn Fn parameter called in a for/while loop: vtable call per item, take impl Fn",
+    # Ported from Zed's tooling/lints: GPUI rules from AGENTS.md "Performance".
+    "blocking_io_on_foreground": "blocking I/O, sleep, join or a process on the main thread (a fn taking App/Context/Window, or render): move it to a background task",
+    "notify_in_render": "cx.notify() in render schedules another render every frame",
+    "entity_update_in_render": "an entity changed during render: render should only read state",
+    "shared_string_from_str_literal": "a SharedString from a literal allocates: SharedString::new_static",
+    "owned_string_into_shared": "an owned String made from a literal, then turned into SharedString/Arc<str>: two copies",
+    # Ported from Trail of Bits' Dylint examples.
+    "non_local_effect_before_unhandled_error": "a dropped Result from a call that changed outside state before failing: handle or report the error",
+    "try_io_result": "`?` on an io::Result: the error won't say which file; add the path as context",
+    "nonexistent_path_in_comment": "a comment names a file that isn't there (moved or renamed?)",
 }
 
 # Off even in the pedantic tier: GPUI conventions make these noise.
@@ -174,9 +183,9 @@ def run_clippy(root: Path, name: str, tier: str):
     else:
         cwd, target_dir = root / "plugins", root / "target/clippy-plugins"
         cmd = ["cargo", "clippy", "--workspace", "--all-targets", "--target", "wasm32-wasip2"]
+    # Clippy finds the root clippy.toml (banned methods; tests may unwrap, expect and panic)
+    # from each crate's folder up, so it needs no CLIPPY_CONF_DIR.
     env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir))
-    if not any((root / f).exists() for f in ("clippy.toml", ".clippy.toml")):
-        env["CLIPPY_CONF_DIR"] = str(SKILL_DIR)  # unwrap/expect/panic are fine in tests
     print(f"[{name}] {' '.join(cmd)} ({tier} tier) …", file=sys.stderr, flush=True)
     cmd += ["--message-format=json", "--", *lint_flags(tier)]
     out = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)

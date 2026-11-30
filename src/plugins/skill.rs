@@ -1,8 +1,10 @@
 //! Hal skills available to agent providers, generated for the current install.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
-use gpui::App;
+use gpui::{App, AppContext as _};
 
 use super::{cli, manager, toolchain, upstream};
 use crate::store;
@@ -28,27 +30,71 @@ project in the current folder). Also for fixing or updating Halicarnassus plugin
 panels, panes, themes, toasts and status bars are Halicarnassus plugins: use this skill for them, \
 not plugin-authoring (Claude Code mods don't draw in this window).";
 
-/// (Re)write the plugin folder if anything in it changed.
+/// (Re)write the plugin folder if anything in it changed. What it should hold
+/// comes from app state, here; the files are compared and written off the main
+/// thread (they're rewritten on every plugin change), one write at a time.
 pub fn write(cx: &App) {
-    let dir = plugin_dir();
-    let files = [
-        (dir.join(".claude-plugin/plugin.json"), crate::claude::integration::manifest()),
-        (dir.join("skills/ui-plugins/SKILL.md"), skill_markdown(cx)),
-    ];
-    for (path, contents) in files {
-        if std::fs::read_to_string(&path).is_ok_and(|old| old == contents) {
-            continue;
+    let plan = Plan {
+        dir: plugin_dir(),
+        manifest: crate::claude::integration::manifest(),
+        skill: skill_markdown(cx),
+        plugin_skills: plugin_skills(cx),
+    };
+    let generation = PLANNED.fetch_add(1, Ordering::Relaxed) + 1;
+    cx.background_spawn(async move {
+        // A newer plan is waiting: it writes instead. Asked again under the
+        // lock, so this older one can't land after it.
+        if !is_latest(generation) {
+            return;
         }
-        let written = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&path, contents));
-        if let Err(err) = written {
-            log!("[skill] couldn't write {}: {err}", path.display());
+        let _one_at_a_time = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+        if is_latest(generation) {
+            plan.apply();
         }
+    })
+    .detach();
+}
+
+/// Plans made so far, and the lock the writes take turns on.
+static PLANNED: AtomicU64 = AtomicU64::new(0);
+static WRITING: Mutex<()> = Mutex::new(());
+
+/// Whether plan `generation` is the newest one made.
+fn is_latest(generation: u64) -> bool {
+    PLANNED.load(Ordering::Relaxed) == generation
+}
+
+/// The plugin folder's contents, made from app state on the main thread.
+struct Plan {
+    dir: PathBuf,
+    manifest: String,
+    skill: String,
+    /// The skills loaded plugins declare: folder name and `SKILL.md`.
+    plugin_skills: Vec<(String, String)>,
+}
+
+impl Plan {
+    fn apply(self) {
+        let dir = self.dir;
+        let files = [
+            (dir.join(".claude-plugin/plugin.json"), self.manifest),
+            (dir.join("skills/ui-plugins/SKILL.md"), self.skill),
+        ];
+        for (path, contents) in files {
+            if std::fs::read_to_string(&path).is_ok_and(|old| old == contents) {
+                continue;
+            }
+            let written = path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&path, contents));
+            if let Err(err) = written {
+                log!("[skill] couldn't write {}: {err}", path.display());
+            }
+        }
+        write_plugin_skills(&dir, &self.plugin_skills);
+        ensure_agents_skills_link(&dir);
     }
-    write_plugin_skills(&dir, cx);
-    ensure_agents_skills_link(&dir);
 }
 
 /// Expose `<dir>/skills` at `<dir>/.agents/skills` so agents that discover
@@ -91,10 +137,9 @@ fn ensure_agents_skills_link(dir: &Path) {
 /// when the plugin stops declaring it.
 const FROM_PLUGIN: &str = ".from-plugin";
 
-/// Write the skills loaded plugins declare (`manifest.skills`) as
-/// `skills/<name>/SKILL.md`, and remove those no plugin declares any more.
-fn write_plugin_skills(dir: &Path, cx: &App) {
-    let skills_dir = dir.join("skills");
+/// The skills loaded plugins declare (`manifest.skills`), as folder names and
+/// `SKILL.md` contents.
+fn plugin_skills(cx: &App) -> Vec<(String, String)> {
     let hal = quote(&cli_path());
     let mut wanted: Vec<(String, String)> = Vec::new();
     for (manifest, root) in super::registry::loaded_manifests(cx) {
@@ -132,7 +177,14 @@ fn write_plugin_skills(dir: &Path, cx: &App) {
             wanted.push((name, markdown));
         }
     }
-    for (name, markdown) in &wanted {
+    wanted
+}
+
+/// Write `wanted` as `skills/<name>/SKILL.md`, and remove the skills no plugin
+/// declares any more.
+fn write_plugin_skills(dir: &Path, wanted: &[(String, String)]) {
+    let skills_dir = dir.join("skills");
+    for (name, markdown) in wanted {
         let folder = skills_dir.join(name);
         let path = folder.join("SKILL.md");
         if std::fs::read_to_string(&path).is_ok_and(|old| old == *markdown) {
@@ -886,6 +938,41 @@ mod tests {
         assert_eq!(server.args, ["mcp"]);
         assert_eq!(server.env["HAL_THREAD"], "t-1");
         assert!(server.command.ends_with("/hal"));
+    }
+
+    #[test]
+    fn only_the_newest_plan_is_latest() {
+        let first = super::PLANNED.fetch_add(1, super::Ordering::Relaxed) + 1;
+        assert!(super::is_latest(first));
+        super::PLANNED.fetch_add(1, super::Ordering::Relaxed);
+        assert!(!super::is_latest(first));
+    }
+
+    #[test]
+    fn a_plan_writes_its_skills_and_removes_only_dropped_plugin_ones() {
+        let dir = std::env::temp_dir().join(format!("hal-skill-plan-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let plan = |skills: &[&str]| super::Plan {
+            dir: dir.clone(),
+            manifest: "{}".into(),
+            skill: "ui".into(),
+            plugin_skills: skills.iter().map(|n| ((*n).to_owned(), format!("{n}!"))).collect(),
+        };
+        plan(&["one", "two"]).apply();
+        assert_eq!(std::fs::read_to_string(dir.join(".claude-plugin/plugin.json")).unwrap(), "{}");
+        assert_eq!(std::fs::read_to_string(dir.join("skills/ui-plugins/SKILL.md")).unwrap(), "ui");
+        assert_eq!(std::fs::read_to_string(dir.join("skills/two/SKILL.md")).unwrap(), "two!");
+        assert!(dir.join("skills/two").join(super::FROM_PLUGIN).exists());
+
+        // A folder someone made by hand has no marker: it stays.
+        std::fs::create_dir_all(dir.join("skills/mine")).unwrap();
+        plan(&["one"]).apply();
+        assert!(dir.join("skills/one/SKILL.md").exists());
+        assert!(!dir.join("skills/two").exists());
+        assert!(dir.join("skills/mine").exists());
+        assert!(dir.join("skills/ui-plugins/SKILL.md").exists());
+
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[cfg(unix)]

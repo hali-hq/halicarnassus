@@ -1900,7 +1900,7 @@ mod tests {
             segs: vec![Seg::Line((0., 10.)), Seg::Cubic((0., 20.), (5., 20.), (5., 30.))],
             label: None,
         };
-        let back = route.clone().reversed();
+        let back = route.reversed();
         assert_eq!(back.start, (5., 30.));
         assert_eq!(back.segs.last().map(Seg::end), Some((0., 0.)));
         assert!(matches!(back.segs[0], Seg::Cubic((5., 20.), (0., 20.), (0., 10.))));

@@ -531,7 +531,7 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>, web: 
                     } else {
                         title.to_string()
                     };
-                    link_stack.push((start, dest_url.to_string(), title));
+                    link_stack.push((start, dest_url, title));
                 }
                 // Other pictures read as their alt text.
                 Tag::Image { dest_url, .. } => {

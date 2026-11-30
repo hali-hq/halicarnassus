@@ -790,6 +790,10 @@ pub fn adopt_legacy(id: &str, origin: Origin, key: &str, cx: &mut App) {
     };
     let config_key = grantee.config_key();
     let have = cx.global::<UiConfig>().grants.get(&config_key);
+    #[expect(
+        clippy::needless_collect,
+        reason = "`missing` is used after the check, in `config::update`, once `have`'s borrow of `cx` ends"
+    )]
     let missing: Vec<(String, bool)> =
         old.into_iter().filter(|(c, _)| have.is_none_or(|have| !have.contains_key(c))).collect();
     if missing.is_empty() {

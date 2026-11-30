@@ -1,0 +1,6 @@
+# Stand-ins for the real `gpui` and `gpui_shared_string`, which the UI tests in ../ui
+# compile against (lib.rs builds them). Adapted from Zed's tooling/lints/test_fixture
+# (Apache-2.0, see ../README.md). Not part of any other workspace.
+[workspace]
+resolver = "2"
+members = ["gpui", "gpui_shared_string"]

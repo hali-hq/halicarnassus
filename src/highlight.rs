@@ -402,7 +402,7 @@ struct Inner {
     states: BTreeMap<u64, Lines>,
     /// Highlighted blocks: spans per line, and how many lines the block had
     /// (a block at the end of a growing file is done again once it has more).
-    blocks: HashMap<u64, (usize, Arc<Vec<Spans>>)>,
+    blocks: HashMap<u64, (usize, Arc<[Spans]>)>,
     /// Least recently used first, for evicting.
     order: VecDeque<u64>,
     /// Blocks asked for and not done yet, the latest last; only the last
@@ -437,7 +437,7 @@ impl FileHighlights {
 
     /// Spans for each line of block `n`, if they're ready; if not, they're
     /// asked for (see [`Self::pending`]).
-    pub fn block(&self, n: u64) -> Option<Arc<Vec<Spans>>> {
+    pub fn block(&self, n: u64) -> Option<Arc<[Spans]>> {
         let mut inner = self.inner.lock().unwrap();
         self.forget_stale(&mut inner);
         let have = self.file.line_count().saturating_sub(n * STRIDE).min(STRIDE);
@@ -543,7 +543,7 @@ fn work(language: Language, file: &TextFile, shared: &Mutex<Inner>) {
                 trim_states(&mut inner.states, n);
             }
             inner.covered = inner.covered.max(b * STRIDE + texts.len() as u64);
-            inner.blocks.insert(b, (texts.len(), Arc::new(spans)));
+            inner.blocks.insert(b, (texts.len(), Arc::from(spans)));
             inner.order.retain(|x| *x != b);
             inner.order.push_back(b);
             while inner.order.len() > CACHED_BLOCKS {

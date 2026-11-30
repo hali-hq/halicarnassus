@@ -35,7 +35,7 @@ const REINDEX_AFTER: Duration = Duration::from_secs(15);
 #[derive(Default)]
 pub struct ProjectInfo {
     /// Paths relative to the project root, `/`-separated, sorted.
-    pub files: Arc<Vec<String>>,
+    pub files: Arc<[String]>,
     providers: HashMap<String, Completions>,
     indexed_at: Option<Instant>,
     /// The index is being built or updated (off the main thread).
@@ -355,7 +355,7 @@ fn indexed(root: &Path, outcome: Outcome, cx: &mut App) {
         if let Some(files) = outcome.files {
             announce |= info.indexed_at.is_none() || *info.files != files;
             info.capped = files.len() >= MAX_FILES;
-            info.files = Arc::new(files);
+            info.files = Arc::from(files);
         }
         if outcome.canonical.is_some() {
             info.canonical = outcome.canonical;

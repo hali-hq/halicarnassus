@@ -1016,6 +1016,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let handed = old.handoff(&dir).unwrap();
         // The old build is gone without closing anything (`exec` runs no destructors).
+        #[expect(clippy::mem_forget, reason = "stands in for `exec`, which runs no destructors")]
         std::mem::forget(old);
 
         let (new, _) = registry();
