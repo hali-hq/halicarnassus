@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1796074760,
+  "description": "The phone PR diff screen draws its previous/next-file buttons as text glyphs (‹ ›) because the built-in icon set (`src/ui/icons.rs`) has chevron-right and chevron-down but no chevron-left or chevron-up. Text glyphs sit thinner and higher than the 18 dp vector icons beside them. Add both icons (and arrow-down while there), then switch `plugins/github-pr/src/phone.rs` `diff_screen` to them. Raised by the Neon design review of the phone PR view (2026-11-30).",
+  "id": "T-edv6",
+  "labels": [
+    "mobile",
+    "plugins"
+  ],
+  "priority": 4,
+  "size": "s",
+  "status": "todo",
+  "title": "Built-in icons: chevron-left and chevron-up",
+  "updated": 1796074760
+}
