@@ -200,7 +200,7 @@ fn rects_and_boxes_tint_with_their_colors() {
             _ => None,
         })
         .collect();
-    tints.sort();
+    tints.sort_unstable();
     assert_eq!(tints, [0xbfdfff00 | TINT_ALPHA, 0xc8dcff00 | TINT_ALPHA]);
     assert_eq!(texts(&s, "Backend").len(), 1);
     // A translucent color stays as it was.
@@ -416,7 +416,7 @@ fn to_svg(s: &VectorScene) -> String {
         }
     };
     let paint = |p: &hal_sdk::VectorPaint| {
-        let mut out = format!("fill=\"{}\" ", p.fill.as_ref().map_or("none".into(), color));
+        let mut out = format!("fill=\"{}\" ", p.fill.as_ref().map_or_else(|| "none".into(), color));
         if let Some(stroke) = &p.stroke {
             let _ =
                 write!(out, "stroke=\"{}\" stroke-width=\"{}\" ", color(stroke), p.stroke_width);

@@ -184,8 +184,9 @@ fn skill_markdown(cx: &App) -> String {
     let hal = quote(&cli_path());
     let sdk = upstream::user_sdk_dir()
         .or_else(manager::sdk_dir)
-        .map_or("<sdk>".into(), |d| d.display().to_string());
-    let builtins = manager::builtin_root().map_or("<plugins>".into(), |d| d.display().to_string());
+        .map_or_else(|| "<sdk>".into(), |d| d.display().to_string());
+    let builtins =
+        manager::builtin_root().map_or_else(|| "<plugins>".into(), |d| d.display().to_string());
     let user_dir = manager::user_dir().display().to_string();
     let cargo = toolchain::current(cx).map_or_else(|| "cargo".to_owned(), |t| t.shell_prefix());
     let user_target = quote(&manager::user_target_dir());

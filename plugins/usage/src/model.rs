@@ -296,7 +296,7 @@ fn to_reconcile_input(input: &Input) -> hal_sdk::usage::ReconcileInput {
         })
         .collect();
     let mut summaries = Vec::new();
-    let mut turn_ends = Vec::new();
+    let mut turn_ends = Vec::with_capacity(input.turns.len());
     for t in &input.turns {
         if t.has_summary || !t.models.is_empty() {
             summaries.push(TurnSummaryInput {

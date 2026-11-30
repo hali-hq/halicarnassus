@@ -281,7 +281,7 @@ fn kind_of(layers: &[Prepared], polar: bool) -> String {
     let main = layers
         .iter()
         .find(|p| !matches!(p.layer.mark.kind, MarkKind::Rule | MarkKind::Text))
-        .or(layers.first());
+        .or_else(|| layers.first());
     let Some(p) = main else { return "chart".into() };
     // Stacked: colored by something other than what the bars stand on.
     let field = |ch| p.layer.enc.data(ch).and_then(|d| d.field.as_deref());
@@ -530,7 +530,7 @@ fn stack_layer(p: &mut Prepared, colors: &[Datum]) {
     let mark = p.layer.mark.kind;
     let measure = p.measure();
     let Some(def) = p.layer.enc.data(measure) else { return };
-    let mode = def.stack.unwrap_or(if mark.stacks() { Stack::Zero } else { Stack::Off });
+    let mode = def.stack.unwrap_or_else(|| if mark.stacks() { Stack::Zero } else { Stack::Off });
     let other = if measure == Ch::X { Ch::X2 } else { Ch::Y2 };
     if mode == Stack::Off
         || def.ty != Ty::Quantitative
@@ -641,11 +641,11 @@ fn continuous_domain(
     if !lo.is_finite() {
         return if kind == Kind::Log { (1., 10.) } else { (0., 1.) };
     }
-    let zero = def.scale.zero.unwrap_or(
+    let zero = def.scale.zero.unwrap_or_else(|| {
         def.ty == Ty::Quantitative
             && def.bin.is_none()
-            && matches!(kind, Kind::Linear | Kind::Pow(_)),
-    );
+            && matches!(kind, Kind::Linear | Kind::Pow(_))
+    });
     if zero {
         lo = lo.min(0.);
         hi = hi.max(0.);
@@ -696,7 +696,7 @@ fn categorical(def: &Def, domain: Vec<Datum>) -> ColorScale {
         domain
             .iter()
             .enumerate()
-            .map(|(i, _)| SERIES.get(i).map_or(token(OTHER), |s| token(s)))
+            .map(|(i, _)| SERIES.get(i).map_or_else(|| token(OTHER), |s| token(s)))
             .collect()
     } else {
         (0..domain.len()).map(|i| given[i % given.len()].clone()).collect()
@@ -790,7 +790,7 @@ fn wrap(text: &str, width: f32, max: f32, lines: usize) -> String {
         if len > budget || (over && i + 1 == n) {
             let keep = if len < budget { len } else { budget.saturating_sub(1).max(1) };
             let mut cut: String = l.chars().take(keep).collect();
-            cut = cut.trim_end().to_owned();
+            cut.truncate(cut.trim_end().len());
             cut.push('…');
             *l = cut;
         }
@@ -1084,9 +1084,10 @@ fn draw_xy(
     let mut out = Out::default();
     // Gridlines and baselines, behind the marks.
     let x_grid = x_def.as_ref().is_some_and(|d| {
-        d.axis.grid.unwrap_or(d.ty == Ty::Quantitative && d.bin.is_none()) && x_axis
+        d.axis.grid.unwrap_or_else(|| d.ty == Ty::Quantitative && d.bin.is_none()) && x_axis
     });
-    let y_grid = y_def.as_ref().is_some_and(|d| d.axis.grid.unwrap_or(!is_discrete(d)) && y_axis);
+    let y_grid =
+        y_def.as_ref().is_some_and(|d| d.axis.grid.unwrap_or_else(|| !is_discrete(d)) && y_axis);
     if let Pos::Cont(_) = frame.y
         && y_grid
     {
@@ -1283,7 +1284,8 @@ pub enum Swatch {
 }
 
 fn swatch_of(layers: &[Prepared]) -> Swatch {
-    let colored = layers.iter().find(|p| p.layer.enc.data(Ch::Color).is_some()).or(layers.first());
+    let colored =
+        layers.iter().find(|p| p.layer.enc.data(Ch::Color).is_some()).or_else(|| layers.first());
     match colored.map(|p| p.layer.mark.kind) {
         Some(MarkKind::Line | MarkKind::Rule) => Swatch::Line,
         Some(MarkKind::Point | MarkKind::Circle) => Swatch::Dot,
@@ -1375,7 +1377,7 @@ impl Legend {
         });
         let mut x = title.as_ref().map_or(0., |(_, w)| w + 12.);
         let mut row = 0;
-        let mut items = Vec::new();
+        let mut items = Vec::with_capacity(entries.len());
         for (c, text) in entries {
             let w = widths.next().unwrap_or(0.);
             let item = SWATCH + 6. + w;

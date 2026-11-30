@@ -71,7 +71,7 @@ impl Tiling {
         if self.moving.take().is_some() {
             self.ghost = None;
         }
-        self.ghost_shows = reference.to_owned();
+        reference.clone_into(&mut self.ghost_shows);
         self.resize = None;
         if self.ghost.is_none() {
             let target = self.command_pane();

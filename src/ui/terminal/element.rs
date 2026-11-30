@@ -189,9 +189,8 @@ pub fn layout_grid(term: &Term<Listener>, focused: bool) -> GridLayout {
             flush(&mut current, &mut layout.runs);
         }
 
-        let mut fg = colors::resolve(&cell.fg, overrides);
-        let mut bg =
-            (!colors::is_default_bg(&cell.bg)).then(|| colors::resolve(&cell.bg, overrides));
+        let mut fg = colors::resolve(cell.fg, overrides);
+        let mut bg = (!colors::is_default_bg(cell.bg)).then(|| colors::resolve(cell.bg, overrides));
         if cell.flags.contains(Flags::INVERSE) {
             let old_fg = fg;
             fg = bg.unwrap_or_else(colors::background);

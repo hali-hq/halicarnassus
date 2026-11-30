@@ -621,7 +621,7 @@ impl Root {
             .children(fatal.map(|f| {
                 div().max_w(px(640.)).p_3().rounded_lg().bg(theme::danger_soft()).text_sm().child(f)
             }))
-            .child(native_button("reload-all", "Reload all plugins", |cx| manager::reload_all(cx)))
+            .child(native_button("reload-all", "Reload all plugins", manager::reload_all))
             .child(list)
             .into_any_element()
     }
@@ -672,7 +672,7 @@ impl Root {
             .iter()
             .filter_map(|e| {
                 let err = e.problem()?;
-                let name = e.manifest.as_ref().map_or(e.key.clone(), |m| m.name.clone());
+                let name = e.manifest.as_ref().map_or_else(|| e.key.clone(), |m| m.name.clone());
                 (!self.dismissed.contains(&(e.key.clone(), err.clone())))
                     .then(|| (e.key.clone(), e.origin, name, err))
             })

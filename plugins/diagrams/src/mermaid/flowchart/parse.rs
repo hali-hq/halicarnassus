@@ -616,14 +616,14 @@ impl Scan<'_> {
                 .filter_map(|e| rest.find(e).map(|at| (at, *e)))
                 .min_by_key(|(at, _)| *at)
             {
-                label = rest[..at].trim().to_owned();
+                rest[..at].trim().clone_into(&mut label);
                 // The arrow may run on: `-- text --->`.
                 let tail_len: usize = rest[at + end.len()..]
                     .chars()
                     .take_while(|c| matches!(c, '-' | '=' | '.' | '>'))
                     .map(char::len_utf8)
                     .sum();
-                op = rest[at..at + end.len() + tail_len].to_owned();
+                rest[at..at + end.len() + tail_len].clone_into(&mut op);
                 self.at += at + end.len() + tail_len;
                 head = match op.chars().last() {
                     Some('>') => Tip::Arrow,
@@ -637,7 +637,7 @@ impl Scan<'_> {
         if self.eat("|") {
             let rest = self.rest();
             let end = rest.find('|').unwrap_or(rest.len());
-            label = rest[..end].to_owned();
+            rest[..end].clone_into(&mut label);
             self.at += (end + 1).min(rest.len());
         }
         let line = if op.contains('~') {

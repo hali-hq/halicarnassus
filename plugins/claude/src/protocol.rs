@@ -242,15 +242,15 @@ fn with_unsplit(written_5m: u64, written_1h: u64, total: u64) -> (u64, u64, bool
 
 fn parse_message(msg: &Value) -> Option<Event> {
     let ty = msg.get("type")?.as_str()?;
-    let parent = str_field(&msg, "parent_tool_use_id");
+    let parent = str_field(msg, "parent_tool_use_id");
 
     match ty {
         "system" => match msg.get("subtype").and_then(Value::as_str) {
             Some("init") => Some(Event::SessionInfo {
-                session_id: str_field(&msg, "session_id")?,
-                cwd: str_field(&msg, "cwd"),
-                model: str_field(&msg, "model"),
-                permission_mode: str_field(&msg, "permissionMode").as_deref().and_then(parse_mode),
+                session_id: str_field(msg, "session_id")?,
+                cwd: str_field(msg, "cwd"),
+                model: str_field(msg, "model"),
+                permission_mode: str_field(msg, "permissionMode").as_deref().and_then(parse_mode),
                 skills: names(msg.get("skills")),
             }),
             Some("compact_boundary") => {
@@ -261,7 +261,7 @@ fn parse_message(msg: &Value) -> Option<Event> {
                     post_tokens: meta.and_then(|m| u64_field(m, "post_tokens")),
                 })
             }
-            Some(subtype) => parse_task(subtype, &msg).map(Event::Task),
+            Some(subtype) => parse_task(subtype, msg).map(Event::Task),
             None => None,
         },
 
@@ -293,7 +293,7 @@ fn parse_message(msg: &Value) -> Option<Event> {
                 && msg.get("origin").and_then(|o| o.get("kind")).and_then(Value::as_str)
                     == Some("peer") =>
         {
-            parse_peer(&msg).map(Event::PeerMessage)
+            parse_peer(msg).map(Event::PeerMessage)
         }
 
         // One of our messages, echoed as the CLI reads it (`--replay-user-messages`).
@@ -324,7 +324,7 @@ fn parse_message(msg: &Value) -> Option<Event> {
                 return None;
             }
             Some(Event::PermissionRequest(PermissionRequest {
-                request_id: str_field(&msg, "request_id")?,
+                request_id: str_field(msg, "request_id")?,
                 tool_name: str_field(request, "tool_name").unwrap_or_else(|| "tool".into()),
                 input: request.get("input").cloned().unwrap_or(Value::Null),
                 description: str_field(request, "description"),
@@ -338,17 +338,17 @@ fn parse_message(msg: &Value) -> Option<Event> {
         }
 
         "control_cancel_request" => {
-            Some(Event::PermissionWithdrawn { request_id: str_field(&msg, "request_id")? })
+            Some(Event::PermissionWithdrawn { request_id: str_field(msg, "request_id")? })
         }
 
         "control_response" => parse_control_response(msg.get("response")?),
 
         "result" => Some(Event::Result(TurnResult {
-            is_error: bool_field(&msg, "is_error").unwrap_or(false),
-            subtype: str_field(&msg, "subtype").unwrap_or_default(),
-            result: str_field(&msg, "result"),
+            is_error: bool_field(msg, "is_error").unwrap_or(false),
+            subtype: str_field(msg, "subtype").unwrap_or_default(),
+            result: str_field(msg, "result"),
             cost_usd: msg.get("total_cost_usd").and_then(Value::as_f64),
-            duration_ms: u64_field(&msg, "duration_ms"),
+            duration_ms: u64_field(msg, "duration_ms"),
             output_tokens: msg.get("usage").and_then(|u| u64_field(u, "output_tokens")),
         })),
 

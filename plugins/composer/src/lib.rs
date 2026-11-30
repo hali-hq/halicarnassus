@@ -1720,7 +1720,7 @@ fn thread_items(query: &str, current: &str) -> Vec<CompletionItem> {
             query.split_whitespace().all(|word| lower.contains(word) || slugged.contains(word))
         })
         .collect();
-    threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
     threads
         .into_iter()
         .take(MAX_THREAD_ITEMS)

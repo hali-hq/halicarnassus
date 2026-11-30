@@ -172,7 +172,7 @@ impl Report {
     /// allowance: not applicable.
     pub fn source(&self, mut base: Source, fetched_at: u64) -> Source {
         base.fetched_at = Some(fetched_at);
-        base.plan = self.plan.clone();
+        base.plan.clone_from(&self.plan);
         if self.non_subscription {
             base.state = State::NotApplicable("Using an API key or a custom endpoint".to_owned());
             base.groups.clear();

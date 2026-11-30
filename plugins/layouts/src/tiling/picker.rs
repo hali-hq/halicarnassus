@@ -398,10 +398,13 @@ pub(super) fn is_place(reference: &str) -> bool {
 /// How many of the project's files a search lists.
 pub(super) const SHOWN_FILES: u32 = 12;
 
+/// A file search: (folder, query) and what it found.
+type FileSearch = ((String, String), Vec<String>);
+
 thread_local! {
-    /// The last file search: (folder, query) and what it found. The layout
-    /// renders often (on every change anywhere), the query rarely changes.
-    static FILE_SEARCH: std::cell::RefCell<Option<((String, String), Vec<String>)>> =
+    /// The last file search. The layout renders often (on every change
+    /// anywhere), the query rarely changes.
+    static FILE_SEARCH: std::cell::RefCell<Option<FileSearch>> =
         const { std::cell::RefCell::new(None) };
 }
 

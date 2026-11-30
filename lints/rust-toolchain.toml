@@ -1,0 +1,7 @@
+# Dylint lints link against the compiler's own crates, so they pin a nightly, paired with
+# the clippy_utils commit in Cargo.toml. Move them together (README.md). It must be at or
+# after our crates' rust-version: Dylint checks them with it.
+[toolchain]
+channel = "nightly-2026-10-01"
+components = ["llvm-tools-preview", "rustc-dev", "rust-src"]
+targets = ["wasm32-wasip2"]

@@ -563,7 +563,7 @@ pub struct Thread {
     block_items: HashMap<usize, usize>,
     /// Items created by streaming, per message id, so the authoritative
     /// `assistant` message can be matched back to them.
-    streamed: HashMap<String, Vec<(StreamedKind, usize, bool)>>,
+    streamed: HashMap<String, StreamedItems>,
 
     _events: Option<Task<()>>,
     _ticker: Option<Task<()>>,
@@ -621,7 +621,7 @@ pub struct ThreadHandoff {
     stderr_tail: Vec<String>,
     current_message: String,
     block_items: Vec<(usize, usize)>,
-    streamed: Vec<(String, Vec<(StreamedKind, usize, bool)>)>,
+    streamed: Vec<(String, StreamedItems)>,
     /// Tool input JSON still streaming in, by item index.
     partial_inputs: Vec<(usize, String)>,
     resolved_model: Option<String>,
@@ -686,6 +686,10 @@ pub enum StreamedKind {
     Text,
     Thinking,
 }
+
+/// The items one message streamed: their kind, their index in the
+/// transcript, and whether the complete message has been matched to them.
+type StreamedItems = Vec<(StreamedKind, usize, bool)>;
 
 pub type HistoryLoad = Shared<Task<Result<(), String>>>;
 
@@ -2238,7 +2242,7 @@ impl Thread {
         if self.worktree_pending.is_none() {
             self.worktree_pending = Some(self.cwd.clone());
         }
-        self.cwd = path.clone();
+        self.cwd.clone_from(&path);
         self.work_dir = None;
         self.persist_dirty = true;
         // What it will be, so the branch shows while git works.
@@ -3069,7 +3073,7 @@ impl Thread {
                 self.session_id = Some(session_id);
                 let mut meta_changed = false;
                 if self.resolved_model != model {
-                    self.resolved_model = model.clone();
+                    self.resolved_model.clone_from(&model);
                     meta_changed = true;
                 }
                 if let Some(model) = model.filter(|m| !m.is_empty())
@@ -3921,6 +3925,30 @@ fn make_title(text: &str) -> String {
         title.push('…');
     }
     title
+}
+
+/// The newest tool call with this id (see [`Thread::find_tool`]).
+fn find_tool_in(items: &[Item], id: &str) -> Option<usize> {
+    if id.is_empty() {
+        return None;
+    }
+    items.iter().rposition(|item| matches!(&item.kind, ItemKind::Tool(t) if t.id == id))
+}
+
+/// Forget handed-over places in the transcript (`block_items`, `streamed`)
+/// past its first `len` items. The file the new build loaded can be shorter
+/// than the transcript the old one had, when the old one's last save didn't
+/// make it; streaming into those places would index past the end.
+fn drop_missing_items(
+    len: usize,
+    block_items: &mut HashMap<usize, usize>,
+    streamed: &mut HashMap<String, StreamedItems>,
+) {
+    block_items.retain(|_, ix| *ix < len);
+    for entries in streamed.values_mut() {
+        entries.retain(|(_, ix, _)| *ix < len);
+    }
+    streamed.retain(|_, entries| !entries.is_empty());
 }
 
 #[cfg(test)]
@@ -4808,28 +4836,4 @@ mod tests {
             });
         });
     }
-}
-
-/// The newest tool call with this id (see [`Thread::find_tool`]).
-fn find_tool_in(items: &[Item], id: &str) -> Option<usize> {
-    if id.is_empty() {
-        return None;
-    }
-    items.iter().rposition(|item| matches!(&item.kind, ItemKind::Tool(t) if t.id == id))
-}
-
-/// Forget handed-over places in the transcript (`block_items`, `streamed`)
-/// past its first `len` items. The file the new build loaded can be shorter
-/// than the transcript the old one had, when the old one's last save didn't
-/// make it; streaming into those places would index past the end.
-fn drop_missing_items(
-    len: usize,
-    block_items: &mut HashMap<usize, usize>,
-    streamed: &mut HashMap<String, Vec<(StreamedKind, usize, bool)>>,
-) {
-    block_items.retain(|_, ix| *ix < len);
-    for entries in streamed.values_mut() {
-        entries.retain(|(_, ix, _)| *ix < len);
-    }
-    streamed.retain(|_, entries| !entries.is_empty());
 }

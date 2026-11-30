@@ -405,7 +405,7 @@ impl Plugin for History {
                     pane.selected =
                         value.get("selected").and_then(json::Value::as_str).map(str::to_owned);
                     if let Some(search) = value.get("search").and_then(json::Value::as_str) {
-                        pane.query.search = search.to_owned();
+                        search.clone_into(&mut pane.query.search);
                     }
                     self.panes.insert_slot(slot.clone(), pane);
                 }
@@ -595,12 +595,12 @@ impl Plugin for History {
             }
             UiEvent::SplitResized((id, sizes)) => {
                 if let Some(pane_key) = id.strip_prefix("split:") {
-                    self.split = sizes.clone();
+                    self.split.clone_from(&sizes);
                     if let Some(pane) = self.panes.by_key_mut(pane_key) {
                         pane.split = sizes;
                     }
                 } else if let Some(pane_key) = id.strip_prefix("detail-split:") {
-                    self.detail_split = sizes.clone();
+                    self.detail_split.clone_from(&sizes);
                     if let Some(pane) = self.panes.by_key_mut(pane_key) {
                         pane.detail_split = sizes;
                     }
@@ -1194,7 +1194,7 @@ impl History {
         if pane.query.search == text {
             return;
         }
-        pane.query.search = text.to_owned();
+        text.clone_into(&mut pane.query.search);
         pane.restart();
         // Cleared by the ✕ or Esc; typed text is already there.
         if text.is_empty() {

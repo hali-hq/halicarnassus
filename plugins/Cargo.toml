@@ -10,6 +10,26 @@ resolver = "3"
 exclude = ["sdk/gen"]
 members = ["sdk", "claude", "codex", "antigravity", "layouts", "sidebar", "conversation", "composer", "palette", "plugin-manager", "terminal", "files", "viewer", "themes", "settings", "key-helper", "idle-compact", "background", "browser", "task-manager", "changes", "agents", "notifications", "import", "preview", "git-history", "about", "menu-bar", "mini-agent", "local", "usage", "diagrams", "onboarding", "github-pr", "schedules", "remote"]
 
+[workspace.lints.clippy]
+# Clippy lints on top of its defaults, for every `cargo clippy` and editor (the rust-lint
+# skill's lints.md says why each is here). Performance first: blaze's lints found these
+# patterns in this code (2026-11-30). Our own lints, which clippy has no rule for, are in
+# lints/ (Dylint).
+format_collect = "warn"
+or_fun_call = "warn"
+set_contains_or_insert = "warn"
+collection_is_never_read = "warn"
+mutex_integer = "warn"
+mutex_atomic = "warn"
+stable_sort_primitive = "warn"
+assigning_clones = "warn"
+trivially_copy_pass_by_ref = "warn"
+
+[workspace.lints.rust]
+# `#[cfg_attr(dylint_lib = "hal_lints", expect(<lint>, reason = ".."))]` silences one of our
+# own lints (lints/) at a site; the cfg is only set under `cargo dylint`.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dylint_lib, values(any()))'] }
+
 [workspace.package]
 edition = "2024"
 version = "0.1.0"

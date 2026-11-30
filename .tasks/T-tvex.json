@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "rustfmt half done on worktree-code-cleanup-and-review: root `rustfmt.toml` (max_width 100, use_small_heuristics = \"Max\", picked by the user as closest to how the code was written), whole repo formatted in its own commit 06a6718 and listed in `.git-blame-ignore-revs`. The rust-lint skill and AGENTS.md now say the repo is rustfmt-clean. The clippy `[workspace.lints]` policy is still open: a full review-tier run finds 655 warnings, mostly let_underscore_must_use, unwrap_used, casts and string_slice.",
       "thread": "Code Cleanup and Review"
+    },
+    {
+      "at": 1796061978,
+      "by": "Paulius Imbrasas",
+      "text": "Partly settled on branch test-blaze-repo-impact: both workspaces now have [lints] tables (host [lints.clippy], plugins [workspace.lints.clippy] inherited by every plugin) holding only performance lints (format_collect, or_fun_call, assigning_clones, set_contains_or_insert, collection_is_never_read, mutex_integer/atomic, stable_sort_primitive, trivially_copy_pass_by_ref), at zero warnings. Our own Dylint lints live in lints/ and run from lint.py. The review-tier lints (unwrap_used, casts, let_underscore_must_use…) are still not in the tables: that part stays open.",
+      "thread": "Test blaze repo impact"
     }
   ],
   "created": 1795311135,
@@ -17,5 +23,5 @@
   "size": "m",
   "status": "backlog",
   "title": "Adopt a clippy lint policy (rustfmt done)",
-  "updated": 1795488474
+  "updated": 1796061978
 }

@@ -73,7 +73,7 @@ pub async fn describe(cx: &mut AsyncApp) -> String {
     };
     let app = app_path();
     let plugins =
-        manager::builtin_root().map_or("(none found)".into(), |p| p.display().to_string());
+        manager::builtin_root().map_or_else(|| "(none found)".into(), |p| p.display().to_string());
     format!(
         "{name} {VERSION} ({})\n\
          app:       {}\n\

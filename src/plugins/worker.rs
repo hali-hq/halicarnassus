@@ -585,6 +585,10 @@ mod tests {
             pending: Some(pending.clone()),
         };
         drop(delivery(&pending));
+        #[expect(
+            clippy::collection_is_never_read,
+            reason = "the test is that clearing a queue counts its deliveries down"
+        )]
         let mut queue = VecDeque::from([delivery(&pending)]);
         queue.clear();
         assert_eq!(pending.load(Ordering::Acquire), 0);

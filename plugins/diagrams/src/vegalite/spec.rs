@@ -699,7 +699,7 @@ fn merge(parent: &Encoding, child: &Encoding) -> Encoding {
         out.defs.insert(*ch, def.clone());
     }
     if child.defs.contains_key(&Ch::Detail) {
-        out.more_detail = child.more_detail.clone();
+        out.more_detail.clone_from(&child.more_detail);
     }
     if !matches!(child.tooltip, Tooltip::Default) {
         out.tooltip = child.tooltip.clone();

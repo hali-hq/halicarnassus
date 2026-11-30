@@ -286,7 +286,7 @@ impl Plugin for Settings {
             "section" => {
                 self.kb.cancel();
                 self.projects_ui.flush_inputs();
-                self.section = arg.to_owned();
+                arg.clone_into(&mut self.section);
                 self.highlight = None;
                 if !self.query.is_empty() {
                     self.query.clear();

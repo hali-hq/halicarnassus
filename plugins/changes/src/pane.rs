@@ -172,7 +172,7 @@ impl Changes {
                 pane.split = default_split;
             }
             if pane.reference != reference {
-                pane.reference = reference.clone();
+                pane.reference.clone_from(&reference);
                 pane.launched = None;
                 pane.menu = false;
             }

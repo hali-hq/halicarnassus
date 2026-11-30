@@ -845,7 +845,11 @@ fn model(id: &str, default: bool) -> agent::Model {
     };
     let (quants, words): (Vec<&str>, Vec<&str>) =
         tag.split('-').filter(|w| !w.is_empty() && *w != "latest").partition(|w| quant(w));
-    let words: String = words.iter().map(|w| format!(" {}", w.to_uppercase())).collect();
+    let words = words.iter().fold(String::new(), |mut out, w| {
+        out.push(' ');
+        out.push_str(&w.to_uppercase());
+        out
+    });
     let quants = if quants.is_empty() {
         String::new()
     } else {

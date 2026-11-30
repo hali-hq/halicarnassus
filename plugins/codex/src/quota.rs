@@ -286,7 +286,7 @@ impl Quota {
     /// `base` (the one published before) with its windows, credits and
     /// reset offers replaced.
     pub fn source(&self, mut base: Source, fetched_at: u64) -> Source {
-        base.plan = self.plan.clone();
+        base.plan.clone_from(&self.plan);
         base.fetched_at = Some(fetched_at);
         base.state = State::Ok;
         base.groups = self

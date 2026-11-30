@@ -209,7 +209,7 @@ fn arm_auto_timer(cx: &mut App) {
     let wait = Duration::from_secs(AppIcon::seconds_until_next_boundary(h, m, s) + 1);
     let task = cx.spawn(async move |cx| {
         cx.background_executor().timer(wait).await;
-        let _ = cx.update(apply_auto_tick);
+        cx.update(apply_auto_tick);
     });
     if cx.has_global::<AutoIconState>() {
         cx.update_global::<AutoIconState, _>(|state, _| state.timer = Some(task));

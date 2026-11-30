@@ -41,8 +41,8 @@ pub fn svg(scene: &VectorScene) -> String {
         |fill: &Option<Color>, stroke: &Option<Color>, width: f32, dash: Option<(f32, f32)>| {
             format!(
                 "fill='{}' stroke='{}' stroke-width='{}' {}",
-                fill.as_ref().map_or("none".into(), color),
-                stroke.as_ref().map_or("none".into(), color),
+                fill.as_ref().map_or_else(|| "none".into(), color),
+                stroke.as_ref().map_or_else(|| "none".into(), color),
                 width,
                 dash.map_or(String::new(), |(d, g)| format!("stroke-dasharray='{d} {g}'"))
             )

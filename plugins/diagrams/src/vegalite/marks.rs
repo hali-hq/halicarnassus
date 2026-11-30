@@ -185,7 +185,9 @@ fn bars(p: &Prepared, f: &Frame, out: &mut Out) {
                         continue;
                     };
                     let n = offsets.len() as f32;
-                    let w = explicit.unwrap_or(((bw - (n - 1.) * GAP) / n).min(BAR_MAX)).max(0.5);
+                    let w = explicit
+                        .unwrap_or_else(|| ((bw - (n - 1.) * GAP) / n).min(BAR_MAX))
+                        .max(0.5);
                     let group = n * w + (n - 1.) * GAP;
                     let d0 = start + (bw - group) / 2. + ix as f32 * (w + GAP);
                     (d0, d0 + w)
@@ -194,7 +196,7 @@ fn bars(p: &Prepared, f: &Frame, out: &mut Out) {
                         .width_band
                         .map(|b| b * bw)
                         .or(explicit)
-                        .unwrap_or(bw.min(BAR_MAX))
+                        .unwrap_or_else(|| bw.min(BAR_MAX))
                         .max(0.5);
                     (start + (bw - w) / 2., start + (bw + w) / 2.)
                 }
@@ -206,7 +208,8 @@ fn bars(p: &Prepared, f: &Frame, out: &mut Out) {
                     Some(b) if p.layer.enc.get(d_end).is_some() => (a.min(b), a.max(b)),
                     Some(b) => {
                         // A time unit's span: a thin bar in its middle.
-                        let w = explicit.unwrap_or(((a - b).abs() - GAP).clamp(1., BAR_MAX));
+                        let w =
+                            explicit.unwrap_or_else(|| ((a - b).abs() - GAP).clamp(1., BAR_MAX));
                         let mid = (a + b) / 2.;
                         (mid - w / 2., mid + w / 2.)
                     }

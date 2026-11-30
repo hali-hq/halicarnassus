@@ -424,7 +424,7 @@ fn covers_thread_new(rule: &str) -> bool {
         inner
     } else if let Some(inner) = rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')) {
         // The program first: `hal`, or the CLI by its path.
-        let (program, rest) = inner.trim().split_once(' ').unwrap_or((inner.trim(), ""));
+        let (program, rest) = inner.trim().split_once(' ').unwrap_or_else(|| (inner.trim(), ""));
         let program = program.trim_end_matches(":*").trim_end_matches('*');
         if program != "hal" && !program.ends_with("/hal") {
             return false;

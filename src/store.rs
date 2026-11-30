@@ -630,7 +630,8 @@ pub fn write_durable(path: &Path, bytes: &[u8]) -> Result<()> {
         std::fs::remove_file(&tmp).ok();
     }
     written.with_context(|| format!("couldn't write {}", path.display()))?;
-    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let folder =
+        path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     std::fs::File::open(folder)
         .and_then(|dir| dir.sync_all())
         .with_context(|| format!("couldn't sync {}", folder.display()))

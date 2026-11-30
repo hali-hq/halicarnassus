@@ -318,6 +318,9 @@ pub fn zoom(plugin: &str, name: &str, op: t::VectorZoomOp, cx: &mut App) {
     }
 }
 
+/// Runs a hotspot's action.
+pub type ActionHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+
 /// What a node showing a scene does besides drawing it.
 pub struct Behavior {
     /// `pan-zoom`: the pointer moves about it.
@@ -325,7 +328,7 @@ pub struct Behavior {
     /// The view it's in, redrawn when the pointer changes what it shows.
     pub view: EntityId,
     /// A click on a hotspot whose action isn't a link the app opens.
-    pub on_action: Rc<dyn Fn(&str, &mut Window, &mut App)>,
+    pub on_action: ActionHandler,
 }
 
 /// How far the pointer moves before a press is a drag, in px.

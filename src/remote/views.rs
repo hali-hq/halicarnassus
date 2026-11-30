@@ -947,7 +947,7 @@ fn send_rows(
     cx: &mut App,
 ) -> Result<Vec<String>, String> {
     let info = view.info();
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(keys.len());
     for key in keys {
         let rendered =
             registry::rendering_for_phone(|| render_item(&view.plugin, &info, list, key, cx));

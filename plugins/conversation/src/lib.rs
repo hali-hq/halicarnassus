@@ -1028,7 +1028,7 @@ impl Conversation {
         let Some(draft) = self.drafts.get_mut(&slot) else { return };
         let Some(other) = draft.other.get_mut(qi) else { return };
         let was_empty = other.trim().is_empty();
-        *other = text.to_owned();
+        text.clone_into(other);
         // Only readiness (the Submit button) depends on the text.
         if was_empty != text.trim().is_empty() {
             self.bump(&slot);
@@ -3006,7 +3006,7 @@ fn clean_agent_output(content: &str) -> String {
         .unwrap_or(0);
     lines
         .iter()
-        .map(|l| l.get(indent..).unwrap_or(l.trim_start()))
+        .map(|l| l.get(indent..).unwrap_or_else(|| l.trim_start()))
         .collect::<Vec<_>>()
         .join("\n")
         .trim()

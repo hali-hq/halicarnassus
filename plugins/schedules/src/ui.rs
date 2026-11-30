@@ -190,10 +190,10 @@ impl Draft {
             u => Some(cron::parse_date_end(u, host::utc_offset())?),
         };
         let mut s = base.cloned().unwrap_or_default();
-        s.name = self.name.trim().to_owned();
-        s.when = self.when.trim().to_owned();
-        s.cwd = self.cwd.trim().to_owned();
-        s.prompt = self.prompt.trim().to_owned();
+        self.name.trim().clone_into(&mut s.name);
+        self.when.trim().clone_into(&mut s.when);
+        self.cwd.trim().clone_into(&mut s.cwd);
+        self.prompt.trim().clone_into(&mut s.prompt);
         s.model = Some(self.model.trim().to_owned()).filter(|m| !m.is_empty());
         s.effort = Some(self.effort.trim().to_owned()).filter(|e| !e.is_empty());
         s.mode = self.mode;
@@ -354,7 +354,7 @@ fn act(p: &mut Schedules, action: &str) {
         }
         "preset" => {
             if let Some(d) = &mut p.ui.draft {
-                d.when = arg.to_owned();
+                arg.clone_into(&mut d.when);
                 d.error = None;
                 host::set_input_text(WHEN, arg);
             }
@@ -362,7 +362,7 @@ fn act(p: &mut Schedules, action: &str) {
         }
         "model" => {
             if let Some(d) = &mut p.ui.draft {
-                d.model = arg.to_owned();
+                arg.clone_into(&mut d.model);
                 host::set_input_text(MODEL, arg);
             }
             return;

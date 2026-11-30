@@ -725,7 +725,7 @@ impl Schedules {
         let (status, note) = outcome(&thread);
         let run = &mut self.runs[ix];
         run.status = status;
-        run.note = note.clone();
+        run.note.clone_from(&note);
         run.ended = Some(host::now());
         host::withdraw_notification(&format!("schedules:input:{thread}"));
         let schedule = run.schedule.clone();

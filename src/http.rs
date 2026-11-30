@@ -559,8 +559,9 @@ impl Resolver for LocalOnly {
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
         let host = uri.host().unwrap_or_default();
-        let port =
-            uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
+        let port = uri
+            .port_u16()
+            .unwrap_or_else(|| if uri.scheme_str() == Some("https") { 443 } else { 80 });
         let mut local = self.empty();
         match classify(host) {
             HostKind::Ip(ip) if is_local(ip) => local.push(SocketAddr::new(ip, port)),
@@ -601,7 +602,8 @@ impl Resolver for LocalOnly {
 fn system_lookup(uri: &Uri) -> Result<ResolvedSocketAddrs, ureq::Error> {
     let host = uri.host().unwrap_or_default();
     let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
-    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
+    let port =
+        uri.port_u16().unwrap_or_else(|| if uri.scheme_str() == Some("https") { 443 } else { 80 });
     let mut addrs = ResolvedSocketAddrs::from_fn(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
     for addr in (host, port).to_socket_addrs()? {
         if addrs.try_push(addr).is_err() {

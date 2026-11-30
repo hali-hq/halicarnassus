@@ -306,7 +306,7 @@ impl Sse {
                     self.data.push_str(value);
                     self.has_data = true;
                 }
-                "event" => self.event = value.to_owned(),
+                "event" => value.clone_into(&mut self.event),
                 // Comments (an empty field), `id`, `retry`.
                 _ => {}
             }

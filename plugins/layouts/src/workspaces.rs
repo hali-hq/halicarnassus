@@ -1136,7 +1136,7 @@ impl Persist for Workspaces {
             let mut ws = Workspace::new(id, tiling);
             ws.name = item.get("name").and_then(Option::<String>::from_json).flatten();
             ws.project = item.get("project").and_then(Option::<String>::from_json).flatten();
-            ws.tiling.project = ws.project.clone();
+            ws.tiling.project.clone_from(&ws.project);
             list.push(ws);
         }
         if list.is_empty() {

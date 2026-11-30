@@ -101,7 +101,8 @@ fn read_day(saved: &Value) -> Option<Day> {
     for (asked, saved) in day.asked.iter_mut().zip(asked.into_iter().flatten()) {
         if asked.provider.is_empty() {
             let claude = saved.get("claude").and_then(Value::as_bool).unwrap_or(false);
-            asked.provider = if claude { CLAUDE } else { LOCAL }.to_owned();
+            let provider = if claude { CLAUDE } else { LOCAL };
+            provider.clone_into(&mut asked.provider);
         }
     }
     Some(day)

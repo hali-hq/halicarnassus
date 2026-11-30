@@ -201,10 +201,14 @@ impl EditHistory {
         if !carries_on {
             self.undo.push(before());
             let mut bytes: usize = self.undo.iter().map(|s| s.content.len()).sum();
-            // The latest step stays, however large.
-            while self.undo.len() > 1 && (self.undo.len() > MAX_UNDO || bytes > MAX_UNDO_BYTES) {
-                bytes -= self.undo.remove(0).content.len();
+            // Drop the oldest steps while over either limit; the latest
+            // stays, however large.
+            let mut left = self.undo.len();
+            while left > 1 && (left > MAX_UNDO || bytes > MAX_UNDO_BYTES) {
+                bytes -= self.undo[self.undo.len() - left].content.len();
+                left -= 1;
             }
+            self.undo.drain(..self.undo.len() - left);
         }
         self.redo.clear();
         self.last = Some((kind, range.start + inserted));
@@ -388,7 +392,7 @@ impl InputLayout {
 
     fn display_offset_for_position(&self, position: Point<Pixels>) -> usize {
         let Some(line) =
-            self.lines.iter().find(|l| position.y < l.top + l.height).or(self.lines.last())
+            self.lines.iter().find(|l| position.y < l.top + l.height).or_else(|| self.lines.last())
         else {
             return 0;
         };
@@ -1303,8 +1307,8 @@ impl EntityInputHandler for TextInput {
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .or(self.marked_range.clone())
-            .unwrap_or(self.selected_range.clone());
+            .or_else(|| self.marked_range.clone())
+            .unwrap_or_else(|| self.selected_range.clone());
 
         if self.marked_range.is_some() {
             // Committing a composition: its step began with it.
@@ -1336,8 +1340,8 @@ impl EntityInputHandler for TextInput {
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .or(self.marked_range.clone())
-            .unwrap_or(self.selected_range.clone());
+            .or_else(|| self.marked_range.clone())
+            .unwrap_or_else(|| self.selected_range.clone());
 
         // A composition starting is a step; its updates aren't.
         if self.marked_range.is_none() {

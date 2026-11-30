@@ -334,10 +334,10 @@ fn parse_message(msg: &Value) -> Option<AgentEvent> {
     match ty {
         "system" => match msg.get("subtype").and_then(Value::as_str) {
             Some("init") => Some(AgentEvent::SessionInfo {
-                session_id: str_field(&msg, "session_id")?,
-                cwd: str_field(&msg, "cwd"),
-                model: str_field(&msg, "model"),
-                permission_mode: str_field(&msg, "permissionMode").as_deref().and_then(parse_mode),
+                session_id: str_field(msg, "session_id")?,
+                cwd: str_field(msg, "cwd"),
+                model: str_field(msg, "model"),
+                permission_mode: str_field(msg, "permissionMode").as_deref().and_then(parse_mode),
                 skills: names(msg.get("skills")),
             }),
             Some("compact_boundary") => {
@@ -349,7 +349,7 @@ fn parse_message(msg: &Value) -> Option<AgentEvent> {
                     post_tokens: n("post_tokens"),
                 })
             }
-            Some(subtype) => parse_task(subtype, &msg).map(AgentEvent::Task),
+            Some(subtype) => parse_task(subtype, msg).map(AgentEvent::Task),
             None => None,
         },
 
@@ -381,7 +381,7 @@ fn parse_message(msg: &Value) -> Option<AgentEvent> {
                 && msg.get("origin").and_then(|o| o.get("kind")).and_then(Value::as_str)
                     == Some("peer") =>
         {
-            parse_peer(&msg).map(AgentEvent::PeerMessage)
+            parse_peer(msg).map(AgentEvent::PeerMessage)
         }
 
         // A message the CLI made itself (a task notification, a hook's
@@ -444,7 +444,7 @@ fn parse_message(msg: &Value) -> Option<AgentEvent> {
                 return None;
             }
             Some(AgentEvent::PermissionRequest(PermissionRequest {
-                request_id: str_field(&msg, "request_id")?,
+                request_id: str_field(msg, "request_id")?,
                 tool_name: str_field(request, "tool_name").unwrap_or_else(|| "tool".into()),
                 input: request.get("input").cloned().unwrap_or(Value::Null),
                 description: str_field(request, "description"),
@@ -458,7 +458,7 @@ fn parse_message(msg: &Value) -> Option<AgentEvent> {
         }
 
         "control_cancel_request" => {
-            Some(AgentEvent::PermissionWithdrawn { request_id: str_field(&msg, "request_id")? })
+            Some(AgentEvent::PermissionWithdrawn { request_id: str_field(msg, "request_id")? })
         }
 
         "control_response" => {
@@ -535,8 +535,8 @@ fn parse_message(msg: &Value) -> Option<AgentEvent> {
             let usage = msg.get("usage");
             Some(AgentEvent::Result(TurnResult {
                 is_error: msg.get("is_error").and_then(Value::as_bool).unwrap_or(false),
-                subtype: str_field(&msg, "subtype").unwrap_or_default(),
-                result: str_field(&msg, "result"),
+                subtype: str_field(msg, "subtype").unwrap_or_default(),
+                result: str_field(msg, "result"),
                 cost_usd: msg.get("total_cost_usd").and_then(Value::as_f64),
                 duration_ms: msg.get("duration_ms").and_then(Value::as_u64),
                 output_tokens: usage.and_then(|u| u.get("output_tokens")).and_then(Value::as_u64),

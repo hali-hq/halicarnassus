@@ -485,7 +485,7 @@ impl FilterMenu {
             return (false, None);
         }
         if text != self.query {
-            self.query = text.to_owned();
+            text.clone_into(&mut self.query);
             self.picked = 0;
             self.moved = true;
             return (true, Some(0));

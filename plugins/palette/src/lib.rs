@@ -894,8 +894,10 @@ fn build_file_entries(
     };
 
     if query.is_empty() {
-        let mut out = Vec::new();
-        let mut seen: Vec<String> = Vec::new();
+        // Every recent path, then the project files it doesn't already list.
+        let most = recent_paths.len() + project_files.len();
+        let mut out = Vec::with_capacity(most);
+        let mut seen: Vec<String> = Vec::with_capacity(most);
         for (ix, path) in recent_paths.into_iter().enumerate() {
             let mut entry = file_entry(&path, cwd);
             entry.recent = ix < util::SHOWN_RECENT;
@@ -991,7 +993,7 @@ fn settings_entry(section: &SettingsSection, group: Option<&str>) -> Entry {
         && !section.plugin_name.eq_ignore_ascii_case(&section.title)
         && !section.plugin_name.eq_ignore_ascii_case("Settings")
     {
-        entry.keywords = section.plugin_name.clone();
+        entry.keywords.clone_from(&section.plugin_name);
     }
     entry
 }

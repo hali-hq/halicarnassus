@@ -1230,7 +1230,7 @@ impl PluginView {
                 None => {
                     let restore =
                         scrolls::take_box(&self.plugin, &self.surface, &self.reference, id);
-                    self.scrolls.entry(id.clone()).or_insert(ScrollBox {
+                    self.scrolls.entry(id.clone()).or_insert_with(|| ScrollBox {
                         handle: ScrollHandle::default(),
                         drawn: false,
                         restore,
@@ -2183,8 +2183,8 @@ impl PluginView {
         let dragging = self.split_drag.contains_key(&spec.id);
         let gapped = gapped();
         let mut edge = 0.;
-        for ix in 0..count.saturating_sub(1) {
-            edge += sizes[ix];
+        for (ix, size) in sizes.iter().enumerate().take(count.saturating_sub(1)) {
+            edge += size;
             let drag = DividerDrag { view: self.view_id, dividers: vec![(spec.id.clone(), ix)] };
             let lit = self.divider_lit(&spec.id, ix);
             let named = format!("{}:{ix}", spec.id);
@@ -3038,10 +3038,10 @@ pub fn resolve_color(color: &t::Color) -> Hsla {
     }
 }
 
-fn length(l: &t::Length) -> gpui::Length {
+fn length(l: t::Length) -> gpui::Length {
     match l {
-        t::Length::Px(v) => px(*v).into(),
-        t::Length::Fraction(f) => relative(*f).into(),
+        t::Length::Px(v) => px(v).into(),
+        t::Length::Fraction(f) => relative(f).into(),
         t::Length::Auto => gpui::Length::Auto,
     }
 }
@@ -3099,12 +3099,12 @@ fn apply_styles<E: Styled>(mut e: E, styles: &[t::Style]) -> E {
                 t::Align::Stretch => e.self_stretch(),
                 t::Align::Baseline => e.self_baseline(),
             },
-            S::W(l) => e.w(length(l)),
-            S::H(l) => e.h(length(l)),
-            S::MinW(l) => e.min_w(length(l)),
-            S::MinH(l) => e.min_h(length(l)),
-            S::MaxW(l) => e.max_w(length(l)),
-            S::MaxH(l) => e.max_h(length(l)),
+            S::W(l) => e.w(length(*l)),
+            S::H(l) => e.h(length(*l)),
+            S::MinW(l) => e.min_w(length(*l)),
+            S::MinH(l) => e.min_h(length(*l)),
+            S::MaxW(l) => e.max_w(length(*l)),
+            S::MaxH(l) => e.max_h(length(*l)),
             S::P(v) => e.p(px(*v)),
             S::Px(v) => e.px(px(*v)),
             S::Py(v) => e.py(px(*v)),

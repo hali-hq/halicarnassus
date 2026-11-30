@@ -2151,7 +2151,12 @@ panic = "abort"
             sdk = sdk.display().to_string()
         ),
     )?;
-    let doc = idea.lines().map(|l| format!("//! {l}\n")).collect::<String>();
+    let doc = idea.lines().fold(String::new(), |mut doc, l| {
+        doc.push_str("//! ");
+        doc.push_str(l);
+        doc.push('\n');
+        doc
+    });
     std::fs::write(
         dir.join("src/lib.rs"),
         format!(

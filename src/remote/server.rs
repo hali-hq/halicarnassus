@@ -1070,6 +1070,10 @@ fn serve<S: Socket>(
         .max_frame_size(Some(secure::MAX_OPENING));
     // The Mac's login it was let in under, on the Tailscale path.
     let mut login = None;
+    #[expect(
+        clippy::result_large_err,
+        reason = "tungstenite's handshake callback fixes the error type"
+    )]
     let check = |request: &HttpRequest, response: HttpResponse| {
         login = check_request(request, gate, tx)?;
         Ok(response)
@@ -1122,6 +1126,10 @@ fn serve<S: Socket>(
 /// The handshake: only [`WS_PATH`], and behind `tailscale serve` only the
 /// Mac's own Tailscale user's devices. The Mac's login it lets the
 /// connection in under, when it checks one.
+#[expect(
+    clippy::result_large_err,
+    reason = "the error is tungstenite's refusal, handed straight back to its handshake"
+)]
 fn check_request(
     request: &HttpRequest,
     gate: &Gate,

@@ -1,0 +1,27 @@
+# Our own lints, for what clippy has no rule for (performance patterns blaze's lints
+# found in this code). A Dylint library: run through `cargo dylint` (the rust-lint
+# skill's lint.py does), never built into the app. See README.md.
+[package]
+name = "hal_lints"
+version = "0.1.0"
+description = "Halicarnassus's own lints (Dylint)"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# clippy_utils has no releases. This commit and the nightly in rust-toolchain.toml are the
+# pair Dylint's examples/general is tested with; move them together (README.md).
+clippy_utils = { git = "https://github.com/rust-lang/rust-clippy", rev = "a6bca75bd8554dc1072dab93bc3d1d11c991cfb3" }
+dylint_linting = "6.4"
+
+[dev-dependencies]
+dylint_testing = "6.4"
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+# Not part of any other workspace.
+[workspace]

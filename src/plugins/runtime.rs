@@ -653,9 +653,9 @@ impl Runtime {
         let manifest = instance
             .call_with_budget(cx, INIT_BUDGET_TICKS, |p, s| p.call_manifest(s))
             .map_err(anyhow::Error::msg)?;
-        instance.store.data_mut().plugin_id = manifest.id.clone();
-        instance.store.data_mut().plugin_name = manifest.name.clone();
-        instance.store.data_mut().capabilities = manifest.capabilities.clone();
+        instance.store.data_mut().plugin_id.clone_from(&manifest.id);
+        instance.store.data_mut().plugin_name.clone_from(&manifest.name);
+        instance.store.data_mut().capabilities.clone_from(&manifest.capabilities);
         // What it printed before it said who it is.
         instance.flush_output(false);
         Ok((instance, manifest))

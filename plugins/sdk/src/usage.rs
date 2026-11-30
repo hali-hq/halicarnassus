@@ -776,7 +776,7 @@ fn build_slots<'a>(input: &'a ReconcileInput) -> Vec<TurnSlot<'a>> {
 
     let mut used_summaries: HashSet<usize> = HashSet::new();
     let mut used_meta: HashSet<usize> = HashSet::new();
-    let mut slots: Vec<TurnSlot<'a>> = Vec::new();
+    let mut slots: Vec<TurnSlot<'a>> = Vec::with_capacity(input.turn_ends.len());
     let mut seq = 0usize;
 
     let mut ends: Vec<&TurnEndInput> = input.turn_ends.iter().collect();
@@ -792,7 +792,7 @@ fn build_slots<'a>(input: &'a ReconcileInput) -> Vec<TurnSlot<'a>> {
         let resolved_id = meta
             .map(|m| m.id.as_str())
             .filter(|id| !id.is_empty())
-            .or(end.turn_id.as_deref().filter(|id| !id.is_empty()));
+            .or_else(|| end.turn_id.as_deref().filter(|id| !id.is_empty()));
         let summary = resolved_id
             .and_then(|id| summary_by_turn.get(id).copied())
             .or_else(|| summary_by_item.get(&end.item).copied())
@@ -820,7 +820,7 @@ fn build_slots<'a>(input: &'a ReconcileInput) -> Vec<TurnSlot<'a>> {
         let turn_id = meta
             .map(|m| m.id.as_str())
             .filter(|id| !id.is_empty())
-            .or(summary.turn_id.as_deref().filter(|id| !id.is_empty()))
+            .or_else(|| summary.turn_id.as_deref().filter(|id| !id.is_empty()))
             .map(str::to_owned);
         slots.push(TurnSlot::new(summary.item, seq, turn_id, meta, None, Some(summary)));
         seq += 1;

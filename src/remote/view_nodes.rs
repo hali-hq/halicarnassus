@@ -146,10 +146,10 @@ pub fn color(color: &t::Color) -> wire::Color {
     }
 }
 
-fn length(length: &t::Length) -> wire::Length {
+fn length(length: t::Length) -> wire::Length {
     match length {
-        t::Length::Px(v) => wire::Length::Px(*v),
-        t::Length::Fraction(v) => wire::Length::Fraction(*v),
+        t::Length::Px(v) => wire::Length::Px(v),
+        t::Length::Fraction(v) => wire::Length::Fraction(v),
         t::Length::Auto => wire::Length::Auto,
     }
 }
@@ -195,12 +195,12 @@ fn style(style: &t::Style) -> Option<wire::Style> {
             t::Justify::Around => wire::Justify::Around,
         }),
         S::SelfAlign(a) => W::SelfAlign(align(*a)),
-        S::W(l) => W::W(length(l)),
-        S::H(l) => W::H(length(l)),
-        S::MinW(l) => W::MinW(length(l)),
-        S::MinH(l) => W::MinH(length(l)),
-        S::MaxW(l) => W::MaxW(length(l)),
-        S::MaxH(l) => W::MaxH(length(l)),
+        S::W(l) => W::W(length(*l)),
+        S::H(l) => W::H(length(*l)),
+        S::MinW(l) => W::MinW(length(*l)),
+        S::MinH(l) => W::MinH(length(*l)),
+        S::MaxW(l) => W::MaxW(length(*l)),
+        S::MaxH(l) => W::MaxH(length(*l)),
         S::AspectRatio(v) => W::AspectRatio(*v),
         S::P(v) => W::P(*v),
         S::Px(v) => W::Px(*v),

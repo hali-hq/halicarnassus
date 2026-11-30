@@ -1,0 +1,19 @@
+warning: `println!` inside a loop locks stdout, and writes it out, once per line
+  --> $DIR/stdout_lock_in_loop.rs:5:9
+   |
+LL |         println!("{line}"); // lint
+   |         ^^^^^^^^^^^^^^^^^^
+   |
+   = help: lock it once before the loop (`let mut out = std::io::stdout().lock();`, in a `BufWriter` for many lines) and `writeln!(out, ..)` inside it
+   = note: `#[warn(stdout_lock_in_loop)]` on by default
+
+warning: `io::stdout()` inside a loop locks stdout, and writes it out, once per line
+  --> $DIR/stdout_lock_in_loop.rs:11:26
+   |
+LL |         let _ = writeln!(std::io::stdout(), "{line}"); // lint
+   |                          ^^^^^^^^^^^^^^^^^
+   |
+   = help: lock it once before the loop (`let mut out = std::io::stdout().lock();`, in a `BufWriter` for many lines) and `writeln!(out, ..)` inside it
+
+warning: 2 warnings emitted
+

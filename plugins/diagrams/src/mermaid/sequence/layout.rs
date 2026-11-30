@@ -112,17 +112,20 @@ impl Canvas {
     }
 }
 
+/// A condition and its measured size.
+type Condition = (String, (f32, f32));
+
 /// A fragment being laid out.
 struct Frame {
     kind: Fragment,
     /// Its condition's size, measured.
-    label: Option<(String, (f32, f32))>,
+    label: Option<Condition>,
     color: Option<Color>,
     top: f32,
     /// The tab's height (its keyword's and condition's), none for `rect`.
     tab_h: f32,
     /// `else` / `and` / `option`: where, and their conditions.
-    sections: Vec<(f32, Option<(String, (f32, f32))>)>,
+    sections: Vec<(f32, Option<Condition>)>,
     /// Across what's been drawn inside it.
     ink: Option<(f32, f32)>,
 }
@@ -265,7 +268,7 @@ pub(super) fn layout(seq: &Sequence, m: &mut dyn Measure) -> VectorScene {
     }
 
     // The title, centred over it all.
-    let extent = canvas.extent.unwrap_or(Span::new(0., 0., 1., 1.));
+    let extent = canvas.extent.unwrap_or_else(|| Span::new(0., 0., 1., 1.));
     let mut extent = extent;
     if !seq.title.is_empty() {
         let (tw, th) = sizes.title;

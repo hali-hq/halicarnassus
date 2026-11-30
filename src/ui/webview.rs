@@ -1682,7 +1682,7 @@ pub fn default_page() -> Option<u32> {
         .iter()
         .find(|(_, web, _)| has_keyboard(web))
         .or_else(|| pages.iter().rev().find(|(_, _, shown)| *shown))
-        .or(pages.last())
+        .or_else(|| pages.last())
         .map(|(number, _, _)| *number)
 }
 

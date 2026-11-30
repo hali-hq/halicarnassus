@@ -536,8 +536,7 @@ mod tests {
 
     #[test]
     fn t3_rows() {
-        let mut scanner = Scanner::default();
-        scanner.t3_running = true;
+        let mut scanner = Scanner { t3_running: true, ..Scanner::default() };
         scanner.t3_rows(
             r#"[{"thread_id":"abc","title":"Mine","created_at":"2026-11-02T16:54:41.449Z","updated_at":"2026-11-05T20:16:20.298Z","archived_at":null,"deleted_at":null,"workspace_root":"/p","native":"s1"},
                 {"thread_id":"import:claudeAgent:s2","title":"Theirs","native":"s2"}]"#,

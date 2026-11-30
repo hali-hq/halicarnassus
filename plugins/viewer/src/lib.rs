@@ -646,7 +646,7 @@ impl Viewer {
     fn search(&mut self, id: u64, query: &str) {
         let case_sensitive = {
             let pane = self.panes.get_or_default(id);
-            pane.find_query = query.to_owned();
+            query.clone_into(&mut pane.find_query);
             pane.find_jump = !query.is_empty();
             pane.case_sensitive
         };

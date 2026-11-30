@@ -402,7 +402,7 @@ impl TaskManager {
     fn select(&mut self, view: u64, key: &str) {
         let pane = self.panes.get_or_default(view);
         if pane.saved.selected != key {
-            pane.saved.selected = key.to_owned();
+            key.clone_into(&mut pane.saved.selected);
             pane.confirm_end = None;
             self.save();
         }
@@ -883,7 +883,7 @@ fn tree(
                 format!("{name}: {}", root.name),
                 "terminal",
             );
-            g.detail = id.clone();
+            g.detail.clone_from(id);
             g.target = Target::Process(root.pid);
             g
         } else {
@@ -965,7 +965,7 @@ fn plugins_node(
     plugins.detail = "inside the app".into();
     for p in plugins_now {
         let mut node = Node::new(format!("plugin:{}", p.id), p.name.clone(), "puzzle");
-        node.detail = p.id.clone();
+        node.detail.clone_from(&p.id);
         node.memory = Some(p.memory);
         node.cpu = rate(p.busy_ns, busy_before.get(p.id.as_str()).copied(), elapsed);
         node.target = Target::Plugin(p.id.clone());

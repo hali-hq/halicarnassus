@@ -481,7 +481,7 @@ impl Prs {
         }
         let key = ok.then(|| out.lines().rev().find_map(Key::parse)).flatten();
         entry.checked_branch = Some((dir.to_owned(), branch.to_owned()));
-        entry.branch_pr = key.clone();
+        entry.branch_pr.clone_from(&key);
         if let Some(key) = key {
             let name = key.to_string();
             if !self.prs.contains_key(&name) {
@@ -877,8 +877,7 @@ mod tests {
 
     #[test]
     fn linked_keys_orders_branch_then_newest_transcript_deduped() {
-        let mut links = ThreadLinks::default();
-        links.branch_pr = Key::parse("o/r#10");
+        let mut links = ThreadLinks { branch_pr: Key::parse("o/r#10"), ..ThreadLinks::default() };
         links
             .transcript
             .scan_user_text_for_test("https://github.com/o/r/pull/1 https://github.com/o/r/pull/2");

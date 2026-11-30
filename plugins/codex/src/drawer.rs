@@ -310,7 +310,7 @@ impl Read {
         {
             self.details.profile = str_field(thread, "model").map(|model| {
                 str_field(thread, "reasoningEffort")
-                    .map_or(model.clone(), |effort| format!("{model} · {effort}"))
+                    .map_or_else(|| model.clone(), |effort| format!("{model} · {effort}"))
             });
             if let Some(path) = str_field(thread, "path") {
                 let request = object([

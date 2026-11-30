@@ -525,9 +525,9 @@ mod tests {
     fn a_failed_disk_write_turns_it_off_and_says_why() {
         let blocker = std::env::temp_dir().join(format!("hal-log-test-{}", std::process::id()));
         std::fs::write(&blocker, "").unwrap();
-        let mut log = Log::default();
         // A folder can't be made inside a file.
-        log.disk = Some(disk(u64::MAX, blocker.join("logs/app.log")));
+        let mut log =
+            Log { disk: Some(disk(u64::MAX, blocker.join("logs/app.log"))), ..Default::default() };
         log.push(None, true, "first".into(), 1);
         std::fs::remove_file(&blocker).unwrap();
         assert!(log.disk.is_none());
@@ -542,8 +542,8 @@ mod tests {
 
     #[test]
     fn expired_disk_logging_turns_itself_off() {
-        let mut log = Log::default();
-        log.disk = Some(disk(10, PathBuf::from("/nowhere/app.log")));
+        let mut log =
+            Log { disk: Some(disk(10, PathBuf::from("/nowhere/app.log"))), ..Default::default() };
         log.expire(5);
         assert!(log.disk.is_some());
         log.expire(10);

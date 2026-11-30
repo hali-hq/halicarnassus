@@ -53,7 +53,7 @@ impl Settings {
     pub(super) fn handle(&mut self, event: &UiEvent) -> bool {
         let a = match event {
             UiEvent::InputChanged(state) if state.id == CLAUDE_DIR_INPUT => {
-                self.claude_dir = state.text.clone();
+                self.claude_dir.clone_from(&state.text);
                 self.claude_dir_error = None;
                 return true;
             }

@@ -147,7 +147,11 @@ fn details_text(name: &str, info: &AppDetails, providers: &str) -> String {
             None => format!("Source: {tree}"),
         });
     }
-    lines.iter().map(|l| format!("{l}\n")).collect()
+    lines.iter().fold(String::new(), |mut text, l| {
+        text.push_str(l);
+        text.push('\n');
+        text
+    })
 }
 
 /// What the updater is up to, in words, and whether that's news (a newer

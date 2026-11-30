@@ -1,0 +1,19 @@
+warning: `remove(0)` on a `Vec` inside a loop moves every other element each time
+  --> $DIR/vec_front_ops.rs:3:17
+   |
+LL |         let _ = queue.remove(0); // lint
+   |                 ^^^^^^^^^^^^^^^
+   |
+   = help: a `VecDeque` adds to and takes from the front in constant time (`push_front`, `pop_front`)
+   = note: `#[warn(vec_front_ops)]` on by default
+
+warning: `insert(0, ..)` on a `Vec` inside a loop moves every other element each time
+  --> $DIR/vec_front_ops.rs:10:9
+   |
+LL |         out.insert(0, *x); // lint
+   |         ^^^^^^^^^^^^^^^^^
+   |
+   = help: a `VecDeque` adds to and takes from the front in constant time (`push_front`, `pop_front`)
+
+warning: 2 warnings emitted
+

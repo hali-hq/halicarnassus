@@ -48,6 +48,9 @@ struct Term {
 }
 persist!(Term { id, title, cwd });
 
+/// A terminal as the catalog lists it: id, title and exit state.
+type Published = (String, String, Option<Option<i32>>);
+
 #[derive(Default)]
 struct Terminal {
     /// The terminals, oldest first (saved as `tabs`, their name from when
@@ -67,10 +70,10 @@ struct Terminal {
     /// Processes closed while still running, forgotten once they exit.
     closing: Vec<String>,
     attached: bool,
-    /// What we last put in the catalog: (id, title, exit state as in
-    /// `Term::exited`). `None` until the first publish, which must happen even
-    /// with no terminals: the catalog always has the launcher.
-    published: Option<Vec<(String, String, Option<Option<i32>>)>>,
+    /// What we last put in the catalog (exit state as in `Term::exited`). `None` until
+    /// the first publish, which must happen even with no terminals: the catalog always
+    /// has the launcher.
+    published: Option<Vec<Published>>,
     /// Views showing the launcher, and the terminal each started ("" while
     /// it couldn't start one).
     launched: BTreeMap<u64, String>,
@@ -259,7 +262,7 @@ impl Terminal {
                     host::set_input_text(SHELL_INPUT, &self.shell);
                     return;
                 }
-                self.shell = shell.to_owned();
+                shell.clone_into(&mut self.shell);
                 host::kv_set(
                     SHELL_KEY,
                     Some(&self.shell).filter(|s| !s.is_empty()).map(String::as_str),
@@ -373,7 +376,7 @@ impl Terminal {
     /// Put each terminal in the catalog, so a pane can show it. Only when
     /// they changed (never from `render`: publishing re-renders).
     fn publish(&mut self) {
-        let now: Vec<(String, String, Option<Option<i32>>)> = self
+        let now: Vec<Published> = self
             .tabs
             .iter()
             .map(|t| {
@@ -455,7 +458,7 @@ impl Terminal {
         let Some(id) = self.open_term(cwd) else { return };
         match self.launched.iter_mut().find(|(_, launched)| launched.is_empty()) {
             Some((_, launched)) => {
-                *launched = id.clone();
+                launched.clone_from(&id);
                 self.show_launched(&id);
             }
             None => {

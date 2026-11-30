@@ -11,3 +11,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+
+# Not the workspace's: the app copies this manifest as it is (the SDK copy), where
+# there is no workspace to inherit from.
+[lints]

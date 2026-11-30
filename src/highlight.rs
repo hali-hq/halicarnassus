@@ -375,7 +375,7 @@ pub fn code(language: &str, text: &str) -> Option<Arc<Spans>> {
         }
         at = end + 1;
     }
-    entry.text = text.to_owned();
+    text.clone_into(&mut entry.text);
     entry.spans = Arc::new(spans);
     let result = entry.spans.clone();
     texts.push_back(entry);

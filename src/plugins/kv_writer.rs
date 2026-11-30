@@ -241,12 +241,13 @@ fn send(plugin_id: &str, actions: Vec<String>) {
 }
 
 /// Save `kv` as plugin `plugin_id`'s storage, soon, off this thread. Replaces
-/// a copy still waiting.
+/// a copy still waiting. Only tests queue without commits now.
+#[cfg(test)]
 pub fn queue(plugin_id: &str, kv: Kv) {
     queue_committing(plugin_id, kv, Vec::new());
 }
 
-/// [`queue`], and answer `commits` (their `on-saved` actions) once this copy
+/// Queue `kv` like `queue`, and answer `commits` (their `on-saved` actions) once this copy
 /// or a newer one is written.
 pub fn queue_committing(plugin_id: &str, kv: Kv, commits: Vec<String>) {
     let mut queue = queue_lock();
@@ -329,7 +330,7 @@ fn flush_inner(plugin_id: &str, kv: Option<&Kv>, commits: Vec<String>) -> anyhow
         drop(queue);
         (queued, seq)
     };
-    let Some(kv) = kv.or(queued.as_ref().map(|copy| &copy.kv)) else { return Ok(()) };
+    let Some(kv) = kv.or_else(|| queued.as_ref().map(|copy| &copy.kv)) else { return Ok(()) };
     let written = super::config::save_kv(plugin_id, kv);
     let mut queue = queue_lock();
     if written.is_ok() {

@@ -11,6 +11,7 @@
 //! 2. the user's Rust, if it has the wasm target.
 
 use std::{
+    collections::VecDeque,
     ffi::OsString,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
@@ -278,7 +279,9 @@ fn run_install(progress: &std::sync::mpsc::Sender<Result<String, String>>) -> Re
         command.env(key, value);
     }
     let mut child = command.spawn().map_err(|e| format!("couldn't run rustup-init: {e}"))?;
-    let mut tail = Vec::new();
+    // The last lines of rustup's output, for the error if it fails.
+    const TAIL_LINES: usize = 12;
+    let mut tail = VecDeque::with_capacity(TAIL_LINES + 1);
     if let Some(stderr) = child.stderr.take() {
         // rustup redraws progress with carriage returns; report whole steps.
         for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
@@ -288,16 +291,19 @@ fn run_install(progress: &std::sync::mpsc::Sender<Result<String, String>>) -> Re
                 continue;
             }
             let _ = progress.send(Ok(line.trim_start_matches("info: ").to_owned()));
-            tail.push(line);
-            if tail.len() > 12 {
-                tail.remove(0);
+            tail.push_back(line);
+            if tail.len() > TAIL_LINES {
+                tail.pop_front();
             }
         }
     }
     let status = child.wait().map_err(|e| format!("rustup-init: {e}"))?;
     let _ = std::fs::remove_file(&init);
     if !status.success() {
-        return Err(format!("rustup-init failed ({status}):\n{}", tail.join("\n")));
+        return Err(format!(
+            "rustup-init failed ({status}):\n{}",
+            tail.make_contiguous().join("\n")
+        ));
     }
     // The Mac's own standard library (~160 MB) is only needed to compile code
     // for the Mac, which plugin builds never do.

@@ -9,6 +9,7 @@
 //! see `src/updater.rs`). It also names the app (`HAL_APP_NAME`): Halicarnassus
 //! for a release, Halicarnassium for a copy built from source.
 
+use std::io::Write as _;
 use std::process::Command;
 
 fn git(args: &[&str]) -> Option<String> {
@@ -16,12 +17,14 @@ fn git(args: &[&str]) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-fn main() {
+fn main() -> std::io::Result<()> {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         cc::Build::new().file("src/ui/wallpaper.m").flag("-fobjc-arc").compile("wallpaper");
         println!("cargo:rustc-link-lib=framework=CoreImage");
         println!("cargo:rustc-link-lib=framework=ImageIO");
     }
+    // One lock for the directives below (after `cc`, which prints its own).
+    let mut out = std::io::stdout().lock();
     let commit = git(&["rev-parse", "--short=10", "HEAD"]).unwrap_or_else(|| "unknown".into());
     let dirty =
         git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
@@ -32,8 +35,8 @@ fn main() {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .unwrap_or_default();
-    println!("cargo:rustc-env=HAL_BUILD_COMMIT={commit}");
-    println!("cargo:rustc-env=HAL_BUILD_TIME={time}");
+    writeln!(out, "cargo:rustc-env=HAL_BUILD_COMMIT={commit}")?;
+    writeln!(out, "cargo:rustc-env=HAL_BUILD_TIME={time}")?;
 
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
     let release = env("HAL_RELEASE_VERSION").unwrap_or_default();
@@ -49,26 +52,27 @@ fn main() {
     // bundle id and data folder, so it can be installed beside a release
     // (Halicarnassus) and run at the same time.
     let name = if release.is_empty() { "Halicarnassium" } else { "Halicarnassus" };
-    println!("cargo:rustc-env=HAL_APP_NAME={name}");
-    println!("cargo:rustc-env=HAL_VERSION={version}");
-    println!("cargo:rustc-env=HAL_RELEASE_VERSION={release}");
-    println!("cargo:rustc-env=HAL_RELEASE_REPO={repo}");
+    writeln!(out, "cargo:rustc-env=HAL_APP_NAME={name}")?;
+    writeln!(out, "cargo:rustc-env=HAL_VERSION={version}")?;
+    writeln!(out, "cargo:rustc-env=HAL_RELEASE_VERSION={release}")?;
+    writeln!(out, "cargo:rustc-env=HAL_RELEASE_REPO={repo}")?;
     for name in ["HAL_RELEASE_VERSION", "HAL_RELEASE_REPO", "GITHUB_REPOSITORY"] {
-        println!("cargo:rerun-if-env-changed={name}");
+        writeln!(out, "cargo:rerun-if-env-changed={name}")?;
     }
 
     // Re-stamp on a new commit, a branch switch, or a source change (for -dirty).
     for (flag, file) in [("--git-dir", "HEAD"), ("--git-common-dir", "packed-refs")] {
         if let Some(dir) = git(&["rev-parse", flag]) {
-            println!("cargo:rerun-if-changed={dir}/{file}");
+            writeln!(out, "cargo:rerun-if-changed={dir}/{file}")?;
         }
     }
     if let Some(head) = git(&["symbolic-ref", "-q", "HEAD"])
         && let Some(dir) = git(&["rev-parse", "--git-common-dir"])
     {
-        println!("cargo:rerun-if-changed={dir}/{head}");
+        writeln!(out, "cargo:rerun-if-changed={dir}/{head}")?;
     }
     for dir in ["src", "plugins/sdk/wit", "Cargo.toml"] {
-        println!("cargo:rerun-if-changed={dir}");
+        writeln!(out, "cargo:rerun-if-changed={dir}")?;
     }
+    Ok(())
 }

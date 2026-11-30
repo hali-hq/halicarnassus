@@ -1467,7 +1467,7 @@ fn arrange(
     start: usize,
     mut lists: BTreeMap<String, (usize, Vec<Exchange>)>,
 ) -> Vec<Exchange> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(day.asked.len().saturating_sub(start));
     for ix in start..day.asked.len() {
         let asked = &day.asked[ix];
         let found = lists.get_mut(&asked.provider).and_then(|(from, list)| {

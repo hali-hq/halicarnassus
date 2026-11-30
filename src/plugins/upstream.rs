@@ -182,11 +182,43 @@ pub fn standalone_manifest(text: &str, sdk: &Path) -> String {
     out
 }
 
-/// Replace `field.workspace = true` lines with the workspace's values.
+/// Replace `field.workspace = true` lines with the workspace's values, and drop
+/// a `[lints]` table that only inherits the workspace's (a copy has no
+/// workspace lints to inherit, and cargo refuses the manifest without them).
 fn inline_workspace_fields(text: &str, mut replace: impl FnMut(&str) -> Option<String>) -> String {
     let mut out = String::new();
+    // Inside `[lints]`: whether its header has been written yet (it's held
+    // back until the table turns out to hold more than `workspace = true`).
+    let mut lints: Option<bool> = None;
+    // The blank line before a held-back `[lints]`, taken back out so a dropped
+    // table doesn't leave it behind.
+    let mut gap = false;
     for line in text.lines() {
         let trimmed = line.trim_start();
+        // Without a trailing `# comment`, for recognising the header and entry.
+        let bare = trimmed.split('#').next().unwrap_or_default().trim_end();
+        if trimmed.starts_with('[') {
+            // A dropped table between two others: the next one keeps its blank line.
+            if lints == Some(false) && gap {
+                out.push('\n');
+            }
+            lints = (bare == "[lints]").then_some(false);
+            if lints.is_some() {
+                gap = out.ends_with("\n\n");
+                if gap {
+                    out.pop();
+                }
+                continue;
+            }
+        } else if let Some(written) = lints {
+            if bare.is_empty() || bare.replace(' ', "") == "workspace=true" {
+                continue;
+            }
+            if !written {
+                out.push_str(if gap { "\n[lints]\n" } else { "[lints]\n" });
+                lints = Some(true);
+            }
+        }
         if let Some(new) = replace(line) {
             out.push_str(&new);
             out.push('\n');
@@ -545,6 +577,31 @@ mod tests {
         assert!(out.contains("[workspace]") && out.contains("[profile.release]"));
         // Idempotent on the SDK line, so copies compare equal across runs.
         assert_eq!(standalone_manifest(&out, Path::new("/data/sdk")), out);
+    }
+
+    #[test]
+    fn inherited_lints_are_dropped_and_own_lints_kept() {
+        let text = "[package]\nname = \"x\"\n\n[lints]\nworkspace = true\n\n[dependencies]\nhal-sdk = { path = \"../sdk\" }\n";
+        let out = inline_workspace_fields(text, |_| None);
+        assert_eq!(
+            out,
+            "[package]\nname = \"x\"\n\n[dependencies]\nhal-sdk = { path = \"../sdk\" }\n"
+        );
+        let own = "[lints]\nworkspace = true\nrust.unsafe_code = \"deny\"\n";
+        assert_eq!(
+            inline_workspace_fields(own, |_| None),
+            "[lints]\nrust.unsafe_code = \"deny\"\n"
+        );
+        // Last in the file, as in the built-ins, with comments: no blank line left behind.
+        let last = "[dependencies]\nhal-sdk = { path = \"../sdk\" }\n\n[lints] # inherit\nworkspace = true # all\n";
+        let out = inline_workspace_fields(last, |_| None);
+        assert_eq!(out, "[dependencies]\nhal-sdk = { path = \"../sdk\" }\n");
+        let built_in = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/about/Cargo.toml"),
+        )
+        .unwrap();
+        let copy = standalone_manifest(&built_in, Path::new("/data/sdk"));
+        assert!(!copy.contains("[lints]") && !copy.contains("\n\n\n"), "{copy}");
     }
 
     #[test]

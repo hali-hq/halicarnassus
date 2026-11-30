@@ -40,7 +40,7 @@ impl History {
             let entry = &mut self.entries[pos];
             let mut changed = false;
             if !title.is_empty() && entry.title != title {
-                entry.title = title.to_owned();
+                title.clone_into(&mut entry.title);
                 changed = true;
             }
             if is_new_visit {

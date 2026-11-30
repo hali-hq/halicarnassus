@@ -296,7 +296,7 @@ impl UsagePlugin {
                 if pane.source == Source::Overview {
                     pane.overview.clear_scenes();
                 }
-                pane.reference = reference.clone();
+                pane.reference.clone_from(&reference);
                 pane.launched = false;
                 pane.menu = false;
                 pane.menu_at = 0;
@@ -674,10 +674,13 @@ impl UsagePlugin {
             }
         };
         match name {
-            "prev" => pick(pane, at.map_or(bars.len().saturating_sub(1), |a| a.saturating_sub(1))),
-            "next" => {
-                pick(pane, at.map_or(bars.len().saturating_sub(1), |a| (a + 1).min(bars.len() - 1)))
+            "prev" => {
+                pick(pane, at.map_or_else(|| bars.len().saturating_sub(1), |a| a.saturating_sub(1)))
             }
+            "next" => pick(
+                pane,
+                at.map_or_else(|| bars.len().saturating_sub(1), |a| (a + 1).min(bars.len() - 1)),
+            ),
             "first" => pick(pane, 0),
             "last" => pick(pane, bars.len().saturating_sub(1)),
             "expand" => {

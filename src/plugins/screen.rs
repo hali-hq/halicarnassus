@@ -810,19 +810,21 @@ fn newest_first<P: Copy, T>(
 pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
     let host = |entry| t::CatalogItem { plugin: "hal".into(), entry };
     let state = app_state::get(cx).read(cx);
-    let mut out = Vec::new();
     let projects = state.projects.iter().map(|p| (&p.name, p.threads.iter().map(|t| t.read(cx))));
-    for (project, thread) in newest_first(projects, |t| t.updated_at) {
-        out.push(host(t::CatalogEntry {
-            reference: format!("thread:{}", thread.id),
-            title: thread.title.as_ref().map_or_else(|| "New thread".into(), |s| s.to_string()),
-            icon: Some("message".into()),
-            detail: Some(project.to_string()),
-            busy: thread.is_running(),
-            status: thread_status(thread),
-            keywords: Vec::new(),
-        }));
-    }
+    let mut out: Vec<_> = newest_first(projects, |t| t.updated_at)
+        .into_iter()
+        .map(|(project, thread)| {
+            host(t::CatalogEntry {
+                reference: format!("thread:{}", thread.id),
+                title: thread.title.as_ref().map_or_else(|| "New thread".into(), |s| s.to_string()),
+                icon: Some("message".into()),
+                detail: Some(project.to_string()),
+                busy: thread.is_running(),
+                status: thread_status(thread),
+                keywords: Vec::new(),
+            })
+        })
+        .collect();
     let registry = cx.global::<PluginRegistry>();
     let config = cx.global::<super::config::UiConfig>();
     // Viewers need a reference, and Settings sections live in Settings.

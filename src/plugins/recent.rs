@@ -44,6 +44,10 @@ impl Global for Recent {}
 /// Writes go one at a time, and an older list never replaces a newer one:
 /// a background write can still be running when quitting saves the latest.
 /// Holds the generation last written.
+#[expect(
+    clippy::mutex_integer,
+    reason = "the lock is held across the file write, so writes go one at a time"
+)]
 static WRITTEN: Mutex<u64> = Mutex::new(0);
 
 fn path() -> std::path::PathBuf {

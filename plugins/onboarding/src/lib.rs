@@ -235,7 +235,7 @@ fn to_settle(providers: &[ProviderInfo], settled: &BTreeSet<String>) -> Vec<(Str
 /// The lines the cursor walks: each provider, then the models of its
 /// checklist while that's open (and the provider is on).
 fn rows(snap: &Snapshot, expanded: &BTreeSet<String>) -> Vec<Row> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(snap.providers.len());
     for (ix, p) in snap.providers.iter().enumerate() {
         out.push(Row::Provider(ix));
         if p.enabled && expanded.contains(&p.id) {

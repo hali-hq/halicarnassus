@@ -289,7 +289,7 @@ impl ProjectsUi {
         let Some(typed) = self.initials_typed.take() else { return };
         let cleaned: String = typed.trim().chars().take(3).collect::<String>().to_uppercase();
         let next = (!cleaned.is_empty()).then_some(cleaned);
-        self.update_selected(|s| s.initials = next.clone());
+        self.update_selected(|s| s.initials.clone_from(&next));
         host::set_input_text(INITIALS_INPUT, next.as_deref().unwrap_or(""));
     }
 
@@ -487,7 +487,7 @@ fn render_defaults(
         false,
         action("proj-provider", ""),
     )];
-    let mut listed_ids: Vec<&str> = Vec::new();
+    let mut listed_ids: Vec<&str> = Vec::with_capacity(providers_list.len());
     for p in providers_list {
         listed_ids.push(p.id.as_str());
         let usable = p.enabled && p.available;

@@ -12,6 +12,7 @@
 //! means the app went away before the command finished.
 
 use std::{
+    fmt::Write as _,
     io::{BufRead as _, BufReader, Write as _},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
@@ -1164,7 +1165,7 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
     };
     let now = unix_now();
     let Some(id) = id else {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(statuses.len());
         let mut warnings = Vec::new();
         for p in &statuses {
             let mut line = format!("{}  {}  [{}]  {}", p.id, p.name, kind(p), state_name(p));
@@ -1194,8 +1195,13 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
             }
             out.push(line);
         }
-        let warnings: String = warnings.iter().map(|w| format!("⚠ {w}\n\n")).collect();
-        return ok(warnings + &out.join("\n"));
+        let mut text = String::new();
+        for w in &warnings {
+            // Writing to a String can't fail.
+            let _ = write!(text, "⚠ {w}\n\n");
+        }
+        text.push_str(&out.join("\n"));
+        return ok(text);
     };
     let Some(p) = statuses.iter().find(|p| p.id == id) else {
         return fail(format!("There's no plugin {id}. `hal status` lists them."));
@@ -1385,7 +1391,11 @@ fn build_details(build: &t::PluginBuild, now: u64) -> String {
     if let Some(warning) = off_main_warning(build) {
         out.push(format!("    ⚠ {warning}"));
     }
-    out.iter().map(|line| format!("{line}\n")).collect()
+    out.iter().fold(String::new(), |mut text, line| {
+        text.push_str(line);
+        text.push('\n');
+        text
+    })
 }
 
 fn panels(cx: &mut App) -> Reply {

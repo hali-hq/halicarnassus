@@ -86,7 +86,7 @@ pub fn tool_summary(name: &str, input: &Value, cwd: &Path) -> String {
         "TodoWrite" => {
             input.get("todos").and_then(Value::as_array).map(|t| format!("{} items", t.len()))
         }
-        "Skill" => s("skill").or(s("command")).map(str::to_owned),
+        "Skill" => s("skill").or_else(|| s("command")).map(str::to_owned),
         "ExitPlanMode" => Some("Plan ready for review".to_owned()),
         "mcp__hal__hal" => hal_command_line(input),
         _ => input.as_object().and_then(|o| {

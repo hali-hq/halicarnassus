@@ -315,7 +315,7 @@ impl Parser {
             .iter()
             .find(|f| self.ids.contains_key(head[..f.0].trim()))
             .or_else(|| found.iter().find(|f| head[f.0..f.1].contains('>')))
-            .or(found.first())?;
+            .or_else(|| found.first())?;
         let &(start, end, dotted, head_kind, both) = pick;
         let from = head[..start].trim();
         let mut to = head[end..].trim();

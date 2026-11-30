@@ -790,15 +790,13 @@ impl Codex {
             if let Some((source, request_id)) = self.sessions.iter().find_map(|(source, s)| {
                 let key = s.pending.iter().find(|(_, p)| p.as_str() == id)?.0;
                 Some((source.clone(), Value::parse(key)?))
-            }) {
-                if let Err(error) = self.request(
-                    &source,
-                    "cancel-sample",
-                    "thread/sample/cancel",
-                    object([("requestId", request_id)]),
-                ) {
-                    host::log(&format!("[codex] cancelling sample for {source}: {error}"));
-                }
+            }) && let Err(error) = self.request(
+                &source,
+                "cancel-sample",
+                "thread/sample/cancel",
+                object([("requestId", request_id)]),
+            ) {
+                host::log(&format!("[codex] cancelling sample for {source}: {error}"));
             }
             return;
         }

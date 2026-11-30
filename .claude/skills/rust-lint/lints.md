@@ -92,6 +92,48 @@ or change.
 - **`manual_let_else`, `redundant_clone`, `needless_collect`, `format_push_string`,
   `rc_buffer`:** small cleanups.
 
+## On everywhere: the `[lints]` tables
+
+Since 2026-11-30 both workspaces turn on a few clippy lints for every `cargo clippy` and
+editor (`[lints.clippy]` in `Cargo.toml`, `[workspace.lints.clippy]` in `plugins/Cargo.toml`,
+which each plugin inherits). Both were brought to zero warnings when they went in; keep them
+there. These are performance lints blaze found the patterns of in this code:
+
+| Lint | What it catches |
+| --- | --- |
+| `format_collect` | `format!` per item, then `collect` into a `String`: one allocation per item. Use `fold` with `write!`. |
+| `or_fun_call` | `unwrap_or(x.clone())`, `map_or(String::new(), ..)`: the default is built even when unused. |
+| `assigning_clones` | `a = b.clone()`: `a.clone_from(&b)` reuses `a`'s allocation. |
+| `set_contains_or_insert` | `if !set.contains(&k) { set.insert(k) }`: `insert` returns whether it was new. |
+| `collection_is_never_read` | a collection filled and never read. Has false positives; check before deleting. |
+| `mutex_integer`, `mutex_atomic` | a `Mutex` around a number or bool. Fine when the lock guards more than the number (say, a file write it orders); keep it with an `#[expect]` saying so. |
+| `stable_sort_primitive` | `sort()` on primitives: `sort_unstable()` is faster and the same for them. |
+| `trivially_copy_pass_by_ref` | `&u64` and other small `Copy` types by reference. Serde's `skip_serializing_if` needs a reference: `#[expect]` it there. |
+
+Plugin manifests inherit with `[lints] workspace = true`. A user's copy of a plugin has no
+workspace to inherit from, so `upstream::inline_workspace_fields` drops that table when it
+makes one. `plugins/sdk/hal-call`'s manifest is copied as it is, so it has an empty `[lints]`.
+
+## Our own lints (`lints/`, Dylint)
+
+What clippy has no rule for, written as compiler lints (`lints/README.md` says how to run,
+test and change them). `lint.py` runs them in the review and pedantic tiers and reports them
+on changed lines, like the review lints. Existing hits were calibrated on 2026-11-30: the
+worthwhile ones were fixed, the rest (mostly `hash_twice` on cold paths) left.
+
+| Lint | Hits left on `main` | Real in new code when… |
+| --- | --- | --- |
+| `hash_twice` | ~38 | the path is warm (per item, per frame, per event) and `entry`, or what `insert`/`remove` return, reads as clearly. Several existing sites look up first on purpose: the `insert` clones the value or key, and a hit skips that. |
+| `push_without_reserve` | 0 | almost always: `with_capacity`, or `collect` instead of the loop. |
+| `vec_front_ops` | 0 | always: a `VecDeque`, or one `drain(..n)` after the loop. |
+| `stdout_lock_in_loop` | 0 | the loop prints many lines (the `hal` CLI listing things). |
+| `dyn_fn_in_loop` | ~9 | the loop is long and the function isn't `dyn` on purpose (recursion, one copy instead of one per closure). Callbacks into layout and filter code are fine as they are. |
+
+The lints already leave out the shapes where one lookup can't do the job: the key made owned
+for the change, the map or its owner used in between (an `entry` held across it wouldn't
+borrow-check), and `get_mut` then removing what it emptied. Keeping a hit on purpose:
+`#[cfg_attr(dylint_lib = "hal_lints", expect(<lint>, reason = ".."))]`.
+
 ## Measured as noise here (pedantic tier)
 
 These are the top pedantic and nursery counts on `main`, and why they aren't in the review tier:

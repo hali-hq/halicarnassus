@@ -1,0 +1,42 @@
+warning: `price` is a `dyn Fn` parameter called inside a loop: every call goes through the vtable
+  --> $DIR/dyn_fn_in_loop.rs:4:16
+   |
+LL |         sum += price(*p); // lint
+   |                ^^^^^^^^^
+   |
+note: the parameter
+  --> $DIR/dyn_fn_in_loop.rs:1:26
+   |
+LL | fn total(prices: &[u32], price: &dyn Fn(u32) -> u32) -> u32 {
+   |                          ^^^^^
+   = help: take it as `impl Fn(..)` (a generic), unless `dyn` is on purpose (recursion, code size)
+   = note: `#[warn(dyn_fn_in_loop)]` on by default
+
+warning: `f` is a `dyn Fn` parameter called inside a loop: every call goes through the vtable
+  --> $DIR/dyn_fn_in_loop.rs:11:9
+   |
+LL |         f(i); // lint
+   |         ^^^^
+   |
+note: the parameter
+  --> $DIR/dyn_fn_in_loop.rs:9:18
+   |
+LL | fn boxed(n: u32, mut f: Box<dyn FnMut(u32)>) {
+   |                  ^^^^^
+   = help: take it as `impl Fn(..)` (a generic), unless `dyn` is on purpose (recursion, code size)
+
+warning: `f` is a `dyn Fn` parameter called inside a loop: every call goes through the vtable
+  --> $DIR/dyn_fn_in_loop.rs:44:13
+   |
+LL |             f(*i); // lint
+   |             ^^^^^
+   |
+note: the parameter
+  --> $DIR/dyn_fn_in_loop.rs:42:39
+   |
+LL |     fn inherent(&self, items: &[u32], f: &dyn Fn(u32)) {
+   |                                       ^
+   = help: take it as `impl Fn(..)` (a generic), unless `dyn` is on purpose (recursion, code size)
+
+warning: 3 warnings emitted
+

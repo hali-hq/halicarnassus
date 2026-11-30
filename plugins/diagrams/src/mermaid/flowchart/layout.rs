@@ -629,7 +629,7 @@ fn place(
         chain.reverse();
         chain
     };
-    lay.group = clusters.clone();
+    lay.group.clone_from(&clusters);
     lay.cchain = clusters.iter().map(|&h| local_chain(t.up[h].clone())).collect();
     for (c, chain) in lay.cchain.iter_mut().enumerate() {
         chain.push(c);
@@ -1259,7 +1259,7 @@ impl<'a> Lay<'a> {
             let crossings = self.crossings(&pos);
             if crossings < fewest {
                 fewest = crossings;
-                best = self.layers.clone();
+                best.clone_from(&self.layers);
             }
         }
         self.layers = best;
@@ -1274,8 +1274,8 @@ impl<'a> Lay<'a> {
         let at = |i: usize| (pos[i] as f32 + 0.5) / lens[rank[i]].max(1) as f32;
         let nc = self.group.len();
         let mut sum = vec![(0f32, 0usize); nc];
-        for i in 0..self.kind.len() {
-            for &c in &self.chain[i] {
+        for (i, chain) in self.chain.iter().enumerate() {
+            for &c in chain {
                 sum[c].0 += at(i);
                 sum[c].1 += 1;
             }

@@ -380,7 +380,7 @@ fn apply_motion(level: usize) {
 impl Themes {
     fn apply(&mut self, id: &str) {
         let Some(theme) = find(id) else { return };
-        self.current = theme.id.to_owned();
+        theme.id.clone_into(&mut self.current);
         self.see_through = saved_transparency(theme.id);
         let alpha = (u32::from(100 - self.see_through) * 255 + 50) / 100;
         let mut tokens: Vec<(String, u32)> =
@@ -753,7 +753,7 @@ impl Plugin for Themes {
         let saved = |slot: Slot| {
             host::kv_get(slot.size_key())
                 .and_then(|s| parse_size(&s))
-                .unwrap_or(slot.default_size())
+                .unwrap_or_else(|| slot.default_size())
         };
         self.ui_size = saved(Slot::Ui);
         self.mono_size = saved(Slot::Mono);

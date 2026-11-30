@@ -391,7 +391,7 @@ impl Plugin for Changes {
                 self.key(view.map(|v| v.id), &key);
             }
             UiEvent::SplitResized((id, sizes)) => {
-                self.split = sizes.clone();
+                self.split.clone_from(&sizes);
                 if let Some(key) = id.strip_prefix("split:")
                     && let Some(pane) = self.panes.by_key_mut(key)
                 {

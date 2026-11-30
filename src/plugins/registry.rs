@@ -953,8 +953,9 @@ impl PluginRegistry {
     /// the copy doesn't load (`paused`).
     pub fn statuses(&self, cx: &App) -> Vec<t::PluginStatus> {
         let config = cx.global::<UiConfig>();
-        let mut out = Vec::new();
-        for Row { first, builtin, user, paused, running, main, id } in self.rows() {
+        let rows = self.rows();
+        let mut out = Vec::with_capacity(rows.len());
+        for Row { first, builtin, user, paused, running, main, id } in rows {
             let manifest = main.manifest.as_ref().or(running.manifest.as_ref());
             let state = if main.building {
                 t::PluginState::Building
@@ -1935,7 +1936,7 @@ fn set_mentionables(plugin_id: &str, mut source: t::MentionSource, cx: &mut App)
         );
         return;
     }
-    source.plugin = plugin_id.to_owned();
+    plugin_id.clone_into(&mut source.plugin);
     source.items.retain(|i| mention_token_ok(&i.token));
     let changed = cx.update_global::<PluginRegistry, _>(|registry, _| {
         let mut changed = false;

@@ -454,15 +454,13 @@ impl TextFile {
                 offset += chunk as u64;
                 let mut progress = find.progress.lock().unwrap();
                 // The line a pass resumes at may have matched already.
-                if progress.lines.last().is_some_and(|l| found.first() == Some(l)) {
-                    found.remove(0);
-                }
+                let repeat = progress.lines.last().is_some_and(|l| found.first() == Some(l));
                 let room = MAX_FIND_LINES - progress.lines.len();
-                if found.len() > room {
-                    found.truncate(room);
+                let fresh = found.drain(..).skip(usize::from(repeat));
+                if fresh.len() > room {
                     progress.capped = true;
                 }
-                progress.lines.append(&mut found);
+                progress.lines.extend(fresh.take(room));
                 progress.scanned = progress.scanned.max(offset);
                 if progress.capped {
                     progress.done = true;
@@ -1165,7 +1163,7 @@ pub fn close(host: &mut HostState, handle: u32) {
 
 #[cfg(test)]
 mod tests {
-    use std::{io::Write as _, time::Duration};
+    use std::{fmt::Write as _, io::Write as _, time::Duration};
 
     use super::*;
 
@@ -1343,7 +1341,10 @@ mod tests {
 
     #[test]
     fn copies_a_range_within_a_budget() {
-        let text: String = (0..600).map(|i| format!("line {i}\r\n")).collect();
+        let text = (0..600).fold(String::new(), |mut text, i| {
+            let _ = write!(text, "line {i}\r\n");
+            text
+        });
         let file = indexed(&temp("copy.txt", text.as_bytes()));
         assert_eq!(file.copy_range(299, 301, 100, 1 << 20), "line 299\nline 300\nline 301");
         // Cut lines, and a budget that stops partway.
@@ -1367,7 +1368,10 @@ mod tests {
 
     #[test]
     fn reads_lines_across_checkpoints() {
-        let text: String = (0..1000).map(|i| format!("line {i}\n")).collect();
+        let text = (0..1000).fold(String::new(), |mut text, i| {
+            let _ = writeln!(text, "line {i}");
+            text
+        });
         let file = indexed(&temp("many.txt", text.as_bytes()));
         assert_eq!(file.line_count(), 1000);
         assert_eq!(file.lines(0, 2, 100), ["line 0", "line 1"]);

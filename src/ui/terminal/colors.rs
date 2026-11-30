@@ -108,16 +108,16 @@ fn dim(color: Hsla) -> Hsla {
 }
 
 /// Resolve a cell color.
-pub fn resolve(color: &Color, overrides: &Colors) -> Hsla {
+pub fn resolve(color: Color, overrides: &Colors) -> Hsla {
     match color {
-        Color::Spec(c) => from_rgb(*c),
-        Color::Indexed(i) => table(*i as usize, overrides),
-        Color::Named(named) => table(*named as usize, overrides),
+        Color::Spec(c) => from_rgb(c),
+        Color::Indexed(i) => table(i as usize, overrides),
+        Color::Named(named) => table(named as usize, overrides),
     }
 }
 
 /// Whether a cell's background is the default (left unpainted).
-pub fn is_default_bg(color: &Color) -> bool {
+pub fn is_default_bg(color: Color) -> bool {
     matches!(color, Color::Named(NamedColor::Background))
 }
 
@@ -139,25 +139,25 @@ mod tests {
     fn overrides_win() {
         let mut colors = Colors::default();
         assert_eq!(
-            to_rgb(resolve(&Color::Named(NamedColor::Red), &colors)),
+            to_rgb(resolve(Color::Named(NamedColor::Red), &colors)),
             Rgb { r: 0xf8, g: 0x71, b: 0x71 }
         );
         colors[1] = Some(Rgb { r: 1, g: 2, b: 3 });
         assert_eq!(
-            to_rgb(resolve(&Color::Named(NamedColor::Red), &colors)),
+            to_rgb(resolve(Color::Named(NamedColor::Red), &colors)),
             Rgb { r: 1, g: 2, b: 3 }
         );
         assert_eq!(
-            to_rgb(resolve(&Color::Spec(Rgb { r: 9, g: 8, b: 7 }), &colors)),
+            to_rgb(resolve(Color::Spec(Rgb { r: 9, g: 8, b: 7 }), &colors)),
             Rgb { r: 9, g: 8, b: 7 }
         );
-        assert_eq!(resolve(&Color::Named(NamedColor::Foreground), &colors), foreground());
+        assert_eq!(resolve(Color::Named(NamedColor::Foreground), &colors), foreground());
     }
 
     #[test]
     fn ansi_follows_the_theme() {
         let colors = Colors::default();
-        let red = || to_rgb(resolve(&Color::Named(NamedColor::Red), &colors));
+        let red = || to_rgb(resolve(Color::Named(NamedColor::Red), &colors));
         assert_eq!(red(), Rgb { r: 0xf8, g: 0x71, b: 0x71 });
         theme::set_overrides(vec![("ansi-1".into(), 0xdc2626ff)]);
         assert_eq!(red(), Rgb { r: 0xdc, g: 0x26, b: 0x26 });

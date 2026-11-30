@@ -245,7 +245,7 @@ pub fn parse_detail(out: &str) -> Option<Detail> {
     let mut numstat = "";
     for section in sections {
         if let Some(b) = section.strip_prefix("BASE ") {
-            base = b.trim().to_owned();
+            b.trim().clone_into(&mut base);
         } else if let Some(r) = section.strip_prefix("RAW\n") {
             raw = r;
         } else if let Some(n) = section.strip_prefix("NUMSTAT\n") {

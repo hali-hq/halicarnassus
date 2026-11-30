@@ -178,7 +178,7 @@ mod tests {
         assert!(
             sent.contains("\n<file name=\"Screen 'Shot'.png\">/data/attachments/7c06.png</file>\n")
         );
-        assert_eq!(split(&sent).1, [copy.clone()]);
+        assert_eq!(split(&sent).1, std::slice::from_ref(&copy));
         assert!(copy.renamed() && !File::at("/a/folder/").renamed());
         // No name: the path's own.
         assert_eq!(File::named("/a/b.log", " "), Some(File::at("/a/b.log")));

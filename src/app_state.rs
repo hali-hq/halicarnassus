@@ -1930,7 +1930,7 @@ impl AppState {
         index.active_thread = self.active.as_ref().map(|t| t.read(cx).id.clone());
         index.manual_order = true;
         index.last_mode = Some(self.last_mode);
-        index.archived = self.archived.clone();
+        index.archived.clone_from(&self.archived);
         match store::encode_index(&index) {
             Ok(index) => batch.index = Some(index),
             Err(err) => batch.encoding_error = Some(err.context("encoding the project index")),

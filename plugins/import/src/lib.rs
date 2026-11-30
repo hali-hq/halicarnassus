@@ -275,10 +275,10 @@ impl Import {
                 }
             }
             Err(err) => {
-                if let Some(loading) = self.loads.pop_front() {
-                    if let Err(err) = import::deliver(&loading.id, Err(err)) {
-                        host::log(&format!("[import] deliver {}: {err}", loading.id));
-                    }
+                if let Some(loading) = self.loads.pop_front()
+                    && let Err(err) = import::deliver(&loading.id, Err(err))
+                {
+                    host::log(&format!("[import] deliver {}: {err}", loading.id));
                 }
             }
         }
@@ -451,7 +451,7 @@ impl Import {
         } else {
             (at + choices.len() - 1) % choices.len()
         };
-        self.source = choices[next].clone();
+        self.source.clone_from(&choices[next]);
         self.highlighted = 0;
         host::scroll_to_child(LIST, 0);
     }

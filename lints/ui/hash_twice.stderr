@@ -1,0 +1,42 @@
+warning: `m` hashes and looks up `k` twice: `get` here, then `insert`
+  --> $DIR/hash_twice.rs:4:8
+   |
+LL |     if m.get(&k).is_none() {
+   |        ^^^^^^^^^
+   |
+note: the second lookup
+  --> $DIR/hash_twice.rs:5:9
+   |
+LL |         m.insert(k, 1); // lint
+   |         ^^^^^^^^^^^^^^
+   = help: use the `entry` API, or what `insert` returns, to look up once
+   = note: `#[warn(hash_twice)]` on by default
+
+warning: `m` hashes and looks up `k` twice: `contains_key` here, then `remove`
+  --> $DIR/hash_twice.rs:10:8
+   |
+LL |     if m.contains_key(&k) {
+   |        ^^^^^^^^^^^^^^^^^^
+   |
+note: the second lookup
+  --> $DIR/hash_twice.rs:11:16
+   |
+LL |         return m.remove(&k); // lint
+   |                ^^^^^^^^^^^^
+   = help: use what `remove` returns instead of looking first
+
+warning: `s` hashes and looks up `k` twice: `contains` here, then `remove`
+  --> $DIR/hash_twice.rs:17:16
+   |
+LL |     let seen = s.contains(k);
+   |                ^^^^^^^^^^^^^
+   |
+note: the second lookup
+  --> $DIR/hash_twice.rs:19:5
+   |
+LL |     s.remove(k); // lint
+   |     ^^^^^^^^^^^
+   = help: use what `remove` returns instead of looking first
+
+warning: 3 warnings emitted
+

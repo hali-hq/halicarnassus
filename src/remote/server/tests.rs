@@ -217,6 +217,7 @@ impl std::fmt::Debug for Client {
 
 /// What came back to an opening.
 #[derive(Debug)]
+#[expect(clippy::large_enum_variant, reason = "a test's short-lived result, made once per opening")]
 enum Opened {
     Channel(Client),
     Refused(Refusal),

@@ -772,7 +772,7 @@ mod tests {
         std::fs::create_dir_all(root.join("out")).unwrap();
         let mut sub = Sub::new(&root, Scope::Project).unwrap();
         let file = root.join("out/a");
-        assert_eq!(sub.filter(&pending(&[(&file, false)])).paths, [file.clone()]);
+        assert_eq!(sub.filter(&pending(&[(&file, false)])).paths, std::slice::from_ref(&file));
         std::fs::write(root.join(".gitignore"), "out/\n").unwrap();
         let change = sub.filter(&pending(&[(&root.join(".gitignore"), true), (&file, false)]));
         assert_eq!(change.paths, [root.join(".gitignore")]);
@@ -850,14 +850,14 @@ mod tests {
         let dir = scratch("path");
         let watched = dir.join("data/state.json");
         let mut sub = Sub::new(&watched, Scope::Path).unwrap();
-        assert_eq!(sub.roots, [dir.clone()], "the nearest folder that exists");
+        assert_eq!(sub.roots, std::slice::from_ref(&dir), "the nearest folder that exists");
         let change = sub.filter(&pending(&[
             (&dir.join("data/state.json"), true),
             (&dir.join("data/other.json"), true),
             (&dir, false),
         ]));
-        assert_eq!(change.paths, [watched.clone()]);
-        assert_eq!(sub.filter(&pending(&[(&dir, true)])).paths, [dir.clone()]);
+        assert_eq!(change.paths, std::slice::from_ref(&watched));
+        assert_eq!(sub.filter(&pending(&[(&dir, true)])).paths, std::slice::from_ref(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

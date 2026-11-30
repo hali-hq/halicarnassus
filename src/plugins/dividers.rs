@@ -127,7 +127,7 @@ mod tests {
 
     fn keys(j: &Junction) -> Vec<(&str, usize)> {
         let mut keys: Vec<_> = j.dividers.iter().map(|(s, i)| (s.as_str(), *i)).collect();
-        keys.sort();
+        keys.sort_unstable();
         keys
     }
 

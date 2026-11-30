@@ -646,7 +646,9 @@ impl FileView {
     /// [`COPY_LINE_LIMIT`], stopping at [`COPY_LIMIT`] bytes. Read on a
     /// background thread: a big selection is a lot of disk.
     fn copy(&self, cx: &mut Context<Self>) {
-        let Some((first, last)) = self.selection().or(self.cursor.map(|c| (c, c))) else { return };
+        let Some((first, last)) = self.selection().or_else(|| self.cursor.map(|c| (c, c))) else {
+            return;
+        };
         let file = self.file.clone();
         let read = cx
             .background_executor()
@@ -698,7 +700,7 @@ impl FileView {
         let line = if ix < 0. {
             self.top
         } else {
-            self.drawn.get(ix as usize).or(self.drawn.last()).copied().unwrap_or(self.top)
+            self.drawn.get(ix as usize).or_else(|| self.drawn.last()).copied().unwrap_or(self.top)
         };
         line.min(self.last_line())
     }
@@ -1017,7 +1019,11 @@ impl Render for FileView {
             );
             let spans = block.as_ref().and_then(|(_, _, s)| s.as_ref()?.get(ix));
             let matches = finder.as_ref().map(|f| f.matches_in(&text)).unwrap_or_default();
-            let ranges = if self.wrap { wrap_rows(&text, self.cols) } else { vec![0..text.len()] };
+            let ranges = if self.wrap {
+                wrap_rows(&text, self.cols)
+            } else {
+                std::iter::once(0..text.len()).collect()
+            };
             for range in ranges.into_iter().skip(usize::try_from(skip).unwrap_or(usize::MAX)) {
                 if lines.len() >= want {
                     break;

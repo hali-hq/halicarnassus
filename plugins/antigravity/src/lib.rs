@@ -37,7 +37,7 @@ mod children;
 mod import;
 mod quota;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use acp::{object, str_field, string};
 use hal_sdk::{
@@ -561,7 +561,7 @@ struct Antigravity {
     /// Cached offers from the last `import.list`, keyed by session id.
     import_offers: BTreeMap<String, hal_import::Offer>,
     /// Queued offer ids waiting for `import.load`.
-    import_load_queue: Vec<String>,
+    import_load_queue: VecDeque<String>,
     /// Active `import.load` (`session/load`) process.
     import_load: Option<ImportLoad>,
     /// The models the probe found, for which effort levels each takes.
@@ -815,26 +815,31 @@ impl Antigravity {
     /// `mode` and `thought_level` take effect before `session/prompt` runs.
     fn pump_config(&mut self, id: &str) -> Vec<Event> {
         let mut events = Vec::new();
+        // How many options from the front of the queue were tried: the ones
+        // that failed, and the one that went out. They leave it together.
+        let mut taken = 0;
         loop {
-            let next = match self.sessions.get_mut(id) {
+            let next = match self.sessions.get(id) {
                 Some(sess)
-                    if sess.session.is_some()
-                        && !sess.pending.values().any(|p| p == "config")
-                        && !sess.config_queue.is_empty() =>
+                    if sess.session.is_some() && !sess.pending.values().any(|p| p == "config") =>
                 {
-                    Some(sess.config_queue.remove(0))
+                    sess.config_queue.get(taken).cloned()
                 }
                 _ => None,
             };
             let Some((option, value)) = next else {
                 break;
             };
+            taken += 1;
             match self.set_option(id, &option, &value) {
                 Ok(()) => break,
                 Err(error) => {
                     events.push(Event::CommandFailed { command: "set_config".into(), error });
                 }
             }
+        }
+        if let Some(sess) = self.sessions.get_mut(id) {
+            sess.config_queue.drain(..taken);
         }
         events
     }
@@ -1089,7 +1094,7 @@ impl Antigravity {
             "authenticate" => self.advance_open(id),
             "session" => {
                 let session = str_field(&result, "sessionId").or_else(|| sess.resume.take());
-                sess.session = session.clone();
+                sess.session.clone_from(&session);
                 sess.current_model = acp::option_value(&result, "model");
                 let need_model = sess
                     .model
@@ -1249,7 +1254,7 @@ impl Antigravity {
                 }
                 let skills = acp::skill_names(&commands);
                 let skills_changed = skills != sess.skills;
-                sess.commands = commands.clone();
+                sess.commands.clone_from(&commands);
                 sess.skills = skills;
                 let mut events = vec![Event::Initialized { models, commands, version }];
                 if skills_changed && let Some(info) = sess.session_info() {
@@ -1876,14 +1881,15 @@ impl Antigravity {
         {
             return Ok(());
         }
-        self.import_load_queue.push(id);
+        self.import_load_queue.push_back(id);
         self.pump_import_load();
         Ok(())
     }
 
     fn pump_import_load(&mut self) {
-        while self.import_load.is_none() && !self.import_load_queue.is_empty() {
-            let id = self.import_load_queue.remove(0);
+        while self.import_load.is_none()
+            && let Some(id) = self.import_load_queue.pop_front()
+        {
             let Some(offer) = self.import_offers.get(&id).cloned() else {
                 Self::deliver_import(&id, Err("That Antigravity session wasn't found.".into()));
                 continue;
@@ -2022,7 +2028,7 @@ impl Antigravity {
         if self.auth_method == method {
             return;
         }
-        self.auth_method = method.to_owned();
+        method.clone_into(&mut self.auth_method);
         let store = (method != acp::DEFAULT_AUTH_METHOD).then_some(method);
         host::kv_set(AUTH_METHOD_KEY, store);
         if self.enabled {
@@ -2128,7 +2134,7 @@ impl Antigravity {
             None => base,
         };
         if self.tier.is_some() {
-            source.plan = self.tier.clone();
+            source.plan.clone_from(&self.tier);
         }
         if self.quota_proc.is_some() {
             source.state = allowance::State::Refreshing;

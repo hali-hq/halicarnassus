@@ -2044,7 +2044,7 @@ fn flush(cx: &mut App) {
             if new.is_empty() && sent.len() == revs.len() {
                 continue;
             }
-            *sent = revs.clone();
+            sent.clone_from(revs);
             let len = revs.len() as u64;
             let event = proto::Event::Items { thread: thread.clone(), items: new, len };
             conn.out.send(&ServerMessage::Event(event));

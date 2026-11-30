@@ -44,7 +44,7 @@ impl Lanes {
             Some(&lane) => lane,
             None => self.free(),
         };
-        let mut joins = Vec::new();
+        let mut joins = Vec::with_capacity(waiting.len().saturating_sub(1));
         for &other in waiting.iter().skip(1) {
             self.slots[other] = None;
             joins.push(other);

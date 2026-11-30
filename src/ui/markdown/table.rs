@@ -916,6 +916,8 @@ impl Element for HeaderPainter {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
     use crate::ui::markdown::{Block, parse};
 
@@ -1218,7 +1220,10 @@ mod tests {
 
     #[test]
     fn draws_rows_sorted_and_the_header_pinned_while_scrolled_past() {
-        let rows: String = (1..=30).map(|n| format!("| item {n} | {} |\n", n * 7 % 31)).collect();
+        let rows = (1..=30).fold(String::new(), |mut rows, n| {
+            let _ = writeln!(rows, "| item {n} | {} |", n * 7 % 31);
+            rows
+        });
         let markdown = format!("Intro\n\n| name | n |\n|---|---|\n{rows}");
         // The first three rows' names, top to bottom.
         let first_rows = |cells: &[(String, Bounds<Pixels>)]| {

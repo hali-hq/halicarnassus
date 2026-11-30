@@ -130,10 +130,10 @@ impl Style {
             let value = value.trim().trim_end_matches("!important").trim();
             match key.trim() {
                 "fill" | "background" | "background-color" => {
-                    self.fill = css_color(value).or(self.fill.take())
+                    self.fill = css_color(value).or_else(|| self.fill.take())
                 }
-                "stroke" => self.stroke = css_color(value).or(self.stroke.take()),
-                "color" => self.color = css_color(value).or(self.color.take()),
+                "stroke" => self.stroke = css_color(value).or_else(|| self.stroke.take()),
+                "color" => self.color = css_color(value).or_else(|| self.color.take()),
                 "stroke-width" => {
                     self.stroke_width = value
                         .trim_end_matches("px")

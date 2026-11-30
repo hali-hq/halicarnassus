@@ -1,0 +1,29 @@
+warning: `out` is made empty, then pushed to once per item of `items`, whose length is known before the loop starts: it reallocates as it grows
+  --> $DIR/push_without_reserve.rs:2:5
+   |
+LL |     let mut out = Vec::new(); // lint
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: pushed here, once per iteration
+  --> $DIR/push_without_reserve.rs:4:9
+   |
+LL |         out.push(x * 2);
+   |         ^^^^^^^^^^^^^^^
+   = help: make it with `Vec::with_capacity(..)` of the loop's length, or `collect` instead of the loop
+   = note: `#[warn(push_without_reserve)]` on by default
+
+warning: `out` is made empty, then pushed to once per item of `0..n`, whose length is known before the loop starts: it reallocates as it grows
+  --> $DIR/push_without_reserve.rs:10:5
+   |
+LL |     let mut out = vec![]; // lint
+   |     ^^^^^^^^^^^^^^^^^^^^^
+   |
+note: pushed here, once per iteration
+  --> $DIR/push_without_reserve.rs:12:9
+   |
+LL |         out.push(i);
+   |         ^^^^^^^^^^^
+   = help: make it with `Vec::with_capacity(..)` of the loop's length, or `collect` instead of the loop
+
+warning: 2 warnings emitted
+

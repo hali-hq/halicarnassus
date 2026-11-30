@@ -9,3 +9,6 @@ publish.workspace = true
 # see "Building anywhere" in src/lib.rs.
 [dependencies]
 hal-call = { path = "hal-call" }
+
+[lints]
+workspace = true

@@ -419,7 +419,8 @@ fn a_moving_pane_comes_back_where_it_started() {
 fn every_arrow_and_its_opposite_come_back_to_the_start() {
     let opposite = Dir::opposite;
     // Each layout, its panes, and whether they're all side by side.
-    let layouts: [(fn() -> Tiling, &[u32], bool); 3] = [
+    type Case = (fn() -> Tiling, &'static [u32], bool);
+    let layouts: [Case; 3] = [
         (
             || {
                 let mut t = two_panes_and_a_ghost();

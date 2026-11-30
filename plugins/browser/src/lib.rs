@@ -386,7 +386,7 @@ impl Plugin for Browser {
                 if dialog.kind == "prompt" {
                     let input = input_id(DIALOG, &key);
                     host::set_input_text(&input, &dialog.default_text);
-                    pane.dialog_text = dialog.default_text.clone();
+                    pane.dialog_text.clone_from(&dialog.default_text);
                     host::select_input(&input);
                 } else {
                     // For Enter and Escape (see `claim_dialog_keys`).
@@ -630,7 +630,7 @@ impl Browser {
         }
         if let Some(engine) = action.strip_prefix("settings-engine:") {
             if SEARCH_ENGINES.iter().any(|(id, ..)| *id == engine) {
-                self.search_engine = engine.to_owned();
+                engine.clone_into(&mut self.search_engine);
                 host::kv_set(SEARCH_ENGINE_KEY, Some(engine));
             }
             return;
@@ -742,7 +742,7 @@ impl Browser {
                 });
                 if let Some(url) = picked {
                     if let Some(pane) = self.panes.get_mut(id) {
-                        pane.addr_text = url.clone();
+                        pane.addr_text.clone_from(&url);
                         pane.ac.dirty = true;
                         pane.ac.selected = None;
                     }
@@ -948,7 +948,7 @@ impl Browser {
         };
         if let Some(handle) = self.handle_of(id) {
             if let Some(page) = self.pages.get_mut(&reference) {
-                page.url = url.to_owned();
+                url.clone_into(&mut page.url);
                 page.forward_from_start = None;
                 session::save(PAGES_KEY, &self.pages);
             }
@@ -1093,7 +1093,7 @@ impl Browser {
             }
             if let Some(info) = host::webview_state(page.handle) {
                 if !info.url.is_empty() && info.url != page.url {
-                    page.url = info.url.clone();
+                    page.url.clone_from(&info.url);
                     dirty = true;
                 }
                 if recordable(&info.url) {
@@ -1293,7 +1293,7 @@ impl Browser {
         let input = input_id(ADDR, key);
         if pane.addr_synced.as_ref().is_none_or(|(id, text)| id != &input || text != &shown) {
             if pane.editing {
-                pane.addr_text = shown.clone();
+                pane.addr_text.clone_from(&shown);
             }
             host::set_input_text(&input, &shown);
             pane.addr_synced = Some((input, shown));
@@ -1343,7 +1343,7 @@ impl Browser {
         if self.default_page == trimmed {
             return;
         }
-        self.default_page = trimmed.to_owned();
+        trimmed.clone_into(&mut self.default_page);
         if trimmed.is_empty() {
             host::kv_set(DEFAULT_PAGE_KEY, None);
         } else {

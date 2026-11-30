@@ -307,7 +307,7 @@ impl Sess {
             return self.end(env, id, Some(text), false);
         }
         // Messages sent meanwhile join here, before the model's next step.
-        let mut echoes = Vec::new();
+        let mut echoes = Vec::with_capacity(self.queued.len());
         for text in self.queued.drain(..) {
             turn.messages.push(message("user", &text));
             echoes.push(Event::UserEcho { text });
@@ -319,7 +319,7 @@ impl Sess {
         match env.transport().start(&url, Some(&body), &format!("chat:{id}")) {
             Ok(handle) => {
                 turn.request = Some(handle);
-                turn.message_id = message_id.clone();
+                turn.message_id.clone_from(&message_id);
                 turn.stream = Some((Stream::new(message_id), Sse::default()));
                 turn.error_body.clear();
             }

@@ -582,11 +582,11 @@ impl TimeUnit {
         let c = civil(ms);
         let small = |bit, step: f64| self.has(bit).then_some(ms + step);
         small(Self::MILLISECONDS, 1.)
-            .or(small(Self::SECONDS, 1000.))
-            .or(small(Self::MINUTES, 60_000.))
-            .or(small(Self::HOURS, 3_600_000.))
-            .or(small(Self::DATE | Self::DAY | Self::DAYOFYEAR, DAY_MS))
-            .or(small(Self::WEEK, 7. * DAY_MS))
+            .or_else(|| small(Self::SECONDS, 1000.))
+            .or_else(|| small(Self::MINUTES, 60_000.))
+            .or_else(|| small(Self::HOURS, 3_600_000.))
+            .or_else(|| small(Self::DATE | Self::DAY | Self::DAYOFYEAR, DAY_MS))
+            .or_else(|| small(Self::WEEK, 7. * DAY_MS))
             .unwrap_or_else(|| {
                 let months = if self.has(Self::MONTH) {
                     1
