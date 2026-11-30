@@ -424,3 +424,32 @@ fn lists_splits_terminals_and_files_from_a_newer_mac() {
     assert_eq!(at(&tree, &[2]).kind, UiKind::Terminal { process: "sh".into() });
     assert_eq!(at(&tree, &[3]).kind, UiKind::FileView { file: 2, line_numbers: false });
 }
+
+#[test]
+fn slots_carry_what_to_mount_and_whether_they_fit_their_content() {
+    let slot = |props: Option<&str>| NodeKind::Slot {
+        show: "panel:hal.usage/card".into(),
+        id: "usage".into(),
+        props: props.map(Into::into),
+    };
+    let tree = build(&[
+        node(text("inside"), vec![], vec![]),
+        node(slot(Some("{}")), vec![Style::H(Length::Auto)], vec![0]),
+        node(slot(Some("")), vec![Style::H(Length::Px(120.0))], vec![]),
+        // An older Mac's: it takes no mounts into slots.
+        node(slot(None), vec![], vec![]),
+        node(NodeKind::Container, vec![], vec![1, 2, 3]),
+    ]);
+    assert_eq!(
+        at(&tree, &[0]).kind,
+        UiKind::Slot {
+            id: "usage".into(),
+            show: "panel:hal.usage/card".into(),
+            props: "{}".into(),
+            fit: true,
+        }
+    );
+    assert!(at(&tree, &[0]).children.is_empty(), "the panel draws what's in it");
+    assert!(matches!(at(&tree, &[1]).kind, UiKind::Slot { fit: false, .. }));
+    assert_eq!(at(&tree, &[2]).kind, UiKind::Unsupported { what: "slot".into() });
+}

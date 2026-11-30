@@ -311,10 +311,15 @@ pub enum NodeKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         rows: bool,
     },
-    /// Another panel mounted here (not drawn on the phone yet).
+    /// Another panel mounted here: the phone mounts `show` with `props` as a
+    /// view of its own ([`crate::Request::MountView`]'s `slot`) and draws it
+    /// in this node's box. `props` is None from an older Mac, which takes no
+    /// such mounts.
     Slot {
         show: String,
         id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        props: Option<String>,
     },
     Overlay(OverlayAnchor),
     Terminal,

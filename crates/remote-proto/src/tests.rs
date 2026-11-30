@@ -627,6 +627,7 @@ fn view_requests_round_trip() {
             form_factor: FormFactor::Phone,
             project: None,
             thread: None,
+            slot: None,
         },
     };
     assert_eq!(
@@ -645,10 +646,26 @@ fn view_requests_round_trip() {
             form_factor: FormFactor::Phone,
             project: Some("/Users/me/site".into()),
             thread: Some("t-1".into()),
+            slot: None,
         },
     };
     assert_eq!(round_trip(&panel)["project"], json!("/Users/me/site"));
     assert_eq!(round_trip(&panel)["thread"], json!("t-1"));
+    let child = ClientMessage {
+        id: 2,
+        request: Request::MountView {
+            view: 5,
+            show: "panel:hal.usage/card".into(),
+            props: "{\"compact\":true}".into(),
+            width: 320.0,
+            height: 0.0,
+            form_factor: FormFactor::Phone,
+            project: None,
+            thread: None,
+            slot: Some(SlotOf { parent: 4, id: "usage".into() }),
+        },
+    };
+    assert_eq!(round_trip(&child)["slot"], json!({"parent": 4, "id": "usage"}));
     let action = ClientMessage {
         id: 2,
         request: Request::ViewAction { view: 3, rev: 4, action: "copy".into() },
@@ -1023,8 +1040,10 @@ fn interactive_nodes_are_optional_fields_and_new_kinds() {
         {"kind": {"t": "text_input", "v": {"id": "i", "placeholder": "", "max_lines": 1}}},
         {"kind": {"t": "list", "v": {"id": "l", "items": ["a"], "follow_tail": false}}},
         {"kind": {"t": "split", "v": {"id": "s", "horizontal": true, "sizes": []}}},
+        {"kind": {"t": "slot", "v": {"show": "panel:a/b", "id": "x"}}},
     ]))
     .unwrap();
+    assert!(matches!(&old[3].kind, NodeKind::Slot { props: None, .. }));
     assert!(matches!(&old[0].kind, NodeKind::TextInput { value: None, edit: 0, reset: 0, .. }));
     assert!(matches!(&old[1].kind, NodeKind::List { rows: false, .. }));
     assert!(matches!(&old[2].kind, NodeKind::Split { titles, .. } if titles.is_empty()));
@@ -1051,7 +1070,14 @@ fn interactive_nodes_are_optional_fields_and_new_kinds() {
         }),
         ViewNode::new(NodeKind::TerminalText { process: "sh".into() }),
         ViewNode::new(NodeKind::FileText { file: 3, line_numbers: true }),
+        ViewNode::new(NodeKind::Slot {
+            show: "panel:a/b".into(),
+            id: "x".into(),
+            props: Some(String::new()),
+        }),
     ];
     let json = round_trip(&new);
     assert_eq!(json[3]["kind"], json!({"t": "terminal_text", "v": {"process": "sh"}}));
+    // Empty props still say the Mac takes slot mounts.
+    assert_eq!(json[5]["kind"]["v"]["props"], json!(""));
 }

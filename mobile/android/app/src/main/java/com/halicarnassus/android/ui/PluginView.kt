@@ -1287,6 +1287,16 @@ private fun RenderUiNode(
             }
         }
 
+        is UiKind.Slot -> {
+            PluginSlotNode(
+                parentView = tree.view,
+                kind = kind,
+                machine = state.machine,
+                modifier = mod,
+                onExpandVector = state.onExpandVector,
+            )
+        }
+
         is UiKind.Terminal -> {
             PluginTerminalNode(
                 treeView = tree.view,

@@ -377,6 +377,16 @@ impl ManifestBuilder {
         }
         self
     }
+    /// Your panel `panel` (declared with [`Self::panel`] before this) has a
+    /// phone layout, but the mobile app doesn't list it: it's shown there
+    /// only inside another phone panel that mounts it (`mount(..)`), with
+    /// `view.form_factor` the phone's and that panel's `view.project` and
+    /// `view.thread`. [`Self::on_phone_in`] with [`PanelScope::Nested`]. A
+    /// phone's slot shows only panels with a phone layout; others show why
+    /// not. Ignored for windows and for panels not declared yet.
+    pub fn phone_layout(self, panel: &str) -> Self {
+        self.on_phone_in(panel, PanelScope::Nested)
+    }
     /// Your panel `panel` (declared with [`Self::panel`] before this) is
     /// for the phone only, for a project: [`Self::phone_only_in`] with
     /// [`PanelScope::Project`].
@@ -955,6 +965,21 @@ mod tests {
         assert!(panel("usage").desktop, "on_phone keeps the Mac's");
         assert!(panel("pick").desktop && panel("pick").form_factors.is_empty(), "windows stay");
         assert!(m.layouts[0].desktop);
+    }
+
+    #[test]
+    fn phone_layout_gives_a_panel_a_phone_layout_without_listing_it() {
+        let m = manifest("me.t", "T")
+            .panel("card", "Card")
+            .window("pick", "Pick", WindowSize::Compact)
+            .phone_layout("card")
+            .phone_layout("pick")
+            .build();
+        let panel = |name: &str| m.panels.iter().find(|p| p.name == name).unwrap();
+        assert_eq!(panel("card").form_factors, [FormFactor::Phone]);
+        assert_eq!(panel("card").phone_scope, PanelScope::Nested);
+        assert!(panel("card").desktop, "still the Mac's");
+        assert!(panel("pick").form_factors.is_empty(), "windows stay");
     }
 
     #[test]

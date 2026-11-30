@@ -183,7 +183,14 @@ pub enum UiKind {
     /// A file, read only: its lines come from
     /// [`crate::HalClient::file_lines`].
     FileView { file: u32, line_numbers: bool },
-    /// Something the phone doesn't draw yet (`what`: a slot…), or that an
+    /// Another panel shown here, as a view of its own: mount it with
+    /// [`crate::HalClient::mount_slot`] (this tree's view, `id`, `show`,
+    /// `props`) at this node's width, and draw its trees in this node's box.
+    /// `fit` (the plugin's `h_auto`): as tall as it draws itself (mount it
+    /// with height 0); else it fills the box, sized to it. Mount it again
+    /// when `show` or `props` change under the same key.
+    Slot { id: String, show: String, props: String, fit: bool },
+    /// Something the phone doesn't draw yet, or that an
     /// older Mac sends without what the phone needs (an input, a list):
     /// a small placeholder. Its children are left out.
     Unsupported { what: String },
@@ -740,6 +747,9 @@ impl Builder<'_, '_> {
             node.on.iter().find(|h| h.event == event).map(|h| h.action.clone())
         };
         let (mut kind, leaf) = self.kind(&node.kind, action(wire::EventKind::Link));
+        if let UiKind::Slot { fit, .. } = &mut kind {
+            *fit = style.height == Some(UiLength::Auto);
+        }
         if let UiKind::Overlay { anchor_node, dismiss, .. } = &mut kind {
             *anchor_node = parent;
             // On it, or (as the SDK's docs put it) on the box it floats.
@@ -825,7 +835,17 @@ impl Builder<'_, '_> {
                 };
                 (list, true)
             }
-            wire::NodeKind::Slot { .. } => unsupported("slot"),
+            // An older Mac takes no mounts into slots.
+            wire::NodeKind::Slot { props: None, .. } => unsupported("slot"),
+            wire::NodeKind::Slot { show, id, props: Some(props) } => {
+                let slot = UiKind::Slot {
+                    id: id.clone(),
+                    show: show.clone(),
+                    props: props.clone(),
+                    fit: false,
+                };
+                (slot, true)
+            }
             wire::NodeKind::Overlay(anchor) => {
                 let anchor = match anchor {
                     wire::OverlayAnchor::BelowRight => UiOverlayAnchor::BelowRight,

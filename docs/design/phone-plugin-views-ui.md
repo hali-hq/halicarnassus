@@ -157,6 +157,7 @@ Compose applies modifiers outer-to-inner; every `UiNode` builds its modifier cha
 | `Image { image }` | Coil `AsyncImage` with `HalImage(image, LocalHostId.current)` and `ContentScale.Crop` (`object_cover`) or `ContentScale.Fit`. |
 | `Vector { scene }` | Looks up `UiScene` in `Machine`'s scene map by key and paints it on Compose `Canvas` (`VectorSceneCanvas`). Supports hotspots and `pan_zoom` (or tap-to-expand when inline). |
 | `Spinner` | `PulsingDot(color = HalTheme.colors.accent, size = 8.dp)` (honors Android's animator-duration scale). |
+| `Slot { id, show, props, fit }` | `PluginSlotNode`: another panel, mounted as its own view (`mount_slot`, T-dh55) once the box has a width. Sized from the box's constraints (`BoxWithConstraints`), not its content: its max width, and its max height unless `fit` or the height is unbounded (a scrolling column), which mount at height 0 and `fillMaxWidth`; else `fillMaxSize`. Its tree draws with `PluginViewTree`, so taps go to its own handle. Loading: an 8 dp `PulsingDot` in a 48 dp box. Refused: the reason in `labelSmall` `textFaint`. |
 | `Unsupported { what }` | Quiet muted placeholder pill (`surface` background, `1.dp` `border`, `textFaint` `labelSmall`: `"Update the app to show <what>"`), never crashing or blanking sibling nodes. |
 
 ### Vector scene painter (`Canvas`)

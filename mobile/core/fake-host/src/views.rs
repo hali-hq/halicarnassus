@@ -4,7 +4,8 @@
 //! the drawing as a vector scene with a hotspot; an error card for a block it
 //! can't draw), `panel:fake/kitchen-sink` with every kind and style in the
 //! schema, the panels of `panels.rs` and the interactive ones of
-//! `tracker.rs`, and icons for the names those trees use.
+//! `tracker.rs`, `panel:fake/card` (shown in the kitchen sink's slots), and
+//! icons for the names those trees use.
 
 use std::collections::{HashMap, HashSet};
 
@@ -16,13 +17,17 @@ use hal_remote_proto::view::{
     VectorSegment, VectorShape, VectorText, Weight,
 };
 use hal_remote_proto::{
-    Catalog, Event, FenceClaim, ImageRef, InputEvent, MAX_VIEWS, Response, ServerMessage,
-    ViewCommand, ViewNode,
+    Catalog, Event, FenceClaim, ImageRef, InputEvent, MAX_SLOT_DEPTH, MAX_VIEWS, Response,
+    ServerMessage, SlotOf, ViewCommand, ViewNode,
 };
 
 const DIAGRAMS: &str = "hal.diagrams";
 const FENCE: &str = "panel:hal.diagrams/fence";
 const KITCHEN_SINK: &str = "panel:fake/kitchen-sink";
+/// A small card the kitchen sink shows in its slots, not in the catalog.
+const CARD: &str = "panel:fake/card";
+/// A panel without a phone layout, which a phone's slot refuses.
+const MAC_ONLY: &str = "panel:fake/mac-only";
 
 /// What the Welcome and `Event::Catalog` say when everything has loaded.
 pub fn catalog() -> Catalog {
@@ -64,6 +69,12 @@ struct View {
     /// The phone was told the console's terminal has new output and hasn't
     /// asked for its screen since.
     told: bool,
+    /// The slot of another view it fills.
+    slot: Option<SlotOf>,
+    /// Its last tree's slots: id, reference, props.
+    slots: HashSet<(String, String, String)>,
+    /// Taps on a card.
+    taps: u32,
 }
 
 /// Every connection's mounted views.
@@ -136,6 +147,69 @@ impl Views {
         eprintln!(
             "conn {conn}: mounted view {view} ({show}, {width} wide, {project:?}, {thread:?})"
         );
+        Ok(self.insert(conn, view, show, props, width, project, thread, None))
+    }
+
+    /// A `MountView` into a slot of another view, as the Mac answers it:
+    /// only what that view's last tree shows there, not inside itself, not
+    /// too deep; with its parent's project and thread.
+    pub fn mount_slot(
+        &mut self,
+        conn: u64,
+        view: u64,
+        slot: SlotOf,
+        show: String,
+        props: String,
+        width: f32,
+    ) -> Result<Vec<String>, String> {
+        if self.views.contains_key(&(conn, view)) {
+            return Err("That view is already mounted".into());
+        }
+        if self.views.keys().filter(|(c, _)| *c == conn).count() >= MAX_VIEWS {
+            return Err("Too many views".into());
+        }
+        let Some(parent) = self.views.get(&(conn, slot.parent)) else {
+            let reason = "The panel it's in isn't shown.".to_owned();
+            return Ok(vec![event(Event::ViewGone { view, reason, not_offered: true })]);
+        };
+        if !parent.slots.contains(&(slot.id.clone(), show.clone(), props.clone())) {
+            return Err(format!("That view has no slot “{}” showing “{show}”.", slot.id));
+        }
+        let mut around = Some(parent);
+        let mut depth = 0;
+        while let Some(v) = around {
+            if v.show == show {
+                return Err(format!("“{show}” can't show inside itself."));
+            }
+            depth += 1;
+            if depth > MAX_SLOT_DEPTH {
+                return Err(format!("Panels nest {MAX_SLOT_DEPTH} deep at most on the phone."));
+            }
+            around = v.slot.as_ref().and_then(|s| self.views.get(&(conn, s.parent)));
+        }
+        if show == MAC_ONLY {
+            return Err("“fake/mac-only” has no phone layout.".into());
+        }
+        if show != CARD && show != KITCHEN_SINK {
+            return Err(format!("No panel “{show}”."));
+        }
+        let (project, thread) = (parent.project.clone(), parent.thread.clone());
+        eprintln!("conn {conn}: mounted view {view} ({show}, {width} wide) in slot {slot:?}");
+        Ok(self.insert(conn, view, show, props, width, project, thread, Some(slot)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert(
+        &mut self,
+        conn: u64,
+        view: u64,
+        show: String,
+        props: String,
+        width: f32,
+        project: Option<String>,
+        thread: Option<String>,
+        slot: Option<SlotOf>,
+    ) -> Vec<String> {
         let v_show = show.clone();
         let v = View {
             show,
@@ -154,9 +228,12 @@ impl Views {
             commands: None,
             mounted_at: std::time::Instant::now(),
             told: false,
+            slot,
+            slots: HashSet::new(),
+            taps: 0,
         };
         self.views.insert((conn, view), v);
-        Ok(self.render(conn, view))
+        self.render(conn, view)
     }
 
     pub fn resize(&mut self, conn: u64, view: u64, width: f32) -> Result<Vec<String>, String> {
@@ -165,9 +242,17 @@ impl Views {
         Ok(self.render(conn, view))
     }
 
+    /// The views in its slots go with it.
     pub fn unmount(&mut self, conn: u64, view: u64) {
         self.views.remove(&(conn, view));
         self.sent.retain(|(c, v, _, _)| (*c, *v) != (conn, view));
+        let children: Vec<u64> = (self.views.iter())
+            .filter(|((c, _), v)| *c == conn && v.slot.as_ref().is_some_and(|s| s.parent == view))
+            .map(|((_, child), _)| *child)
+            .collect();
+        for child in children {
+            self.unmount(conn, child);
+        }
     }
 
     pub fn closed(&mut self, conn: u64) {
@@ -204,6 +289,8 @@ impl Views {
             frames.push(event(Event::CopyText { text: source }));
             v.copied = true;
             uncopy_later = true;
+        } else if action == "card:tap" {
+            v.taps += 1;
         } else if action == "kitchen:copy" {
             frames.push(event(Event::CopyText { text: "From the kitchen sink".into() }));
         } else if let Some(id) = action.strip_prefix("open:") {
@@ -333,6 +420,7 @@ impl Views {
                 let (nodes, scenes) = kitchen_sink(v.width);
                 ("fake".to_owned(), nodes, scenes)
             }
+            CARD => ("fake".to_owned(), card(&v.props, v.width, v.taps), Vec::new()),
             panels::TASKS => {
                 ("fake".to_owned(), panels::tasks(project, v.open.as_deref()).nodes, Vec::new())
             }
@@ -360,6 +448,14 @@ impl Views {
             }
         };
         v.rev += 1;
+        v.slots = (nodes.iter())
+            .filter_map(|n| match &n.kind {
+                NodeKind::Slot { show, id, props } => {
+                    Some((id.clone(), show.clone(), props.clone().unwrap_or_default()))
+                }
+                _ => None,
+            })
+            .collect();
         v.actions = nodes.iter().flat_map(|n| n.on.iter().map(|h| h.action.clone())).collect();
         v.link = nodes
             .iter()
@@ -978,6 +1074,30 @@ fn kitchen_sink(width: f32) -> (Vec<ViewNode>, Vec<(String, VectorScene)>) {
     t.id(scroll_y, "lines");
     sections.extend([h, gradient, edges, shadow, scroll_x, scroll_y]);
 
+    // Panels in slots: each a view of its own, mounted by the phone. One as
+    // tall as it draws itself, one in a fixed box, and one that would show
+    // the kitchen sink inside itself and one without a phone layout (both
+    // refused).
+    let h = heading(&mut t, "Panels in slots");
+    let slot = |t: &mut Tree, id: &str, show: &str, props: &str, style: Vec<Style>| {
+        let kind = NodeKind::Slot { show: show.into(), id: id.into(), props: Some(props.into()) };
+        let n = t.add(kind, style, vec![]);
+        t.id(n, &format!("slot-{id}"));
+        n
+    };
+    let fit =
+        slot(&mut t, "fit", CARD, r#"{"title":"Fits its content"}"#, vec![Style::H(Length::Auto)]);
+    let fixed = slot(
+        &mut t,
+        "fixed",
+        CARD,
+        r#"{"title":"In a 120 dp box"}"#,
+        vec![Style::H(Length::Px(120.0)), Style::W(Length::Fraction(1.0))],
+    );
+    let recursive = slot(&mut t, "self", KITCHEN_SINK, "", vec![Style::H(Length::Auto)]);
+    let mac_only = slot(&mut t, "mac", MAC_ONLY, "", vec![Style::H(Length::Auto)]);
+    sections.extend([h, fit, fixed, recursive, mac_only]);
+
     // Kinds the phone doesn't draw (yet), and what an older Mac sends for
     // the interactive ones (inputs without a value, lists without rows, the
     // old terminal and file kinds): placeholders. The interactive kinds
@@ -999,7 +1119,7 @@ fn kitchen_sink(width: f32) -> (Vec<ViewNode>, Vec<(String, VectorScene)>) {
             follow_tail: false,
             rows: false,
         },
-        NodeKind::Slot { show: "panel:fake/other".into(), id: "s".into() },
+        NodeKind::Slot { show: "panel:fake/other".into(), id: "s".into(), props: None },
         NodeKind::Terminal,
         NodeKind::FileView,
         NodeKind::Unknown(hal_remote_proto::view::Other),
@@ -1015,6 +1135,54 @@ fn kitchen_sink(width: f32) -> (Vec<ViewNode>, Vec<(String, VectorScene)>) {
         t.add(NodeKind::Container, vec![Style::FlexCol, Style::Gap(8.0), Style::P(12.0)], sections);
     t.id(root, "kitchen-sink");
     (t.nodes, vec![(flow_name, flow)])
+}
+
+/// `panel:fake/card`: its props' title, the width it's drawn at, and a
+/// button counting taps (its own actions, not its parent's).
+fn card(props: &str, width: f32, taps: u32) -> Vec<ViewNode> {
+    let props: serde_json::Value = serde_json::from_str(props).unwrap_or_default();
+    let title = props["title"].as_str().unwrap_or("A card");
+    let mut t = Tree::default();
+    let icon =
+        t.add(NodeKind::Icon("list".into()), vec![Style::TextColor(token("accent"))], vec![]);
+    let name = t.text(title, vec![Style::FontWeight(Weight::Semibold)]);
+    let head = t.add(
+        NodeKind::Container,
+        vec![Style::FlexRow, Style::Gap(6.0), Style::Items(Align::Center)],
+        vec![icon, name],
+    );
+    let size = t.text(
+        &format!("panel:fake/card, mounted {width} wide"),
+        vec![Style::TextSize(12.0), Style::TextColor(token("text-muted"))],
+    );
+    let label = t.text(&format!("Tapped {taps} times"), vec![]);
+    let button = t.add(
+        NodeKind::Container,
+        vec![
+            Style::Px(10.0),
+            Style::Py(6.0),
+            Style::Rounded(6.0),
+            Style::Bg(token("accent-soft")),
+            Style::SelfAlign(Align::Start),
+        ],
+        vec![label],
+    );
+    t.on(button, EventKind::Click, "card:tap");
+    t.add(
+        NodeKind::Container,
+        vec![
+            Style::FlexCol,
+            Style::Gap(6.0),
+            Style::P(10.0),
+            Style::Rounded(8.0),
+            Style::Border(1.0),
+            Style::BorderColor(token("border")),
+            Style::Bg(token("surface")),
+            Style::W(Length::Fraction(1.0)),
+        ],
+        vec![head, size, button],
+    );
+    t.nodes
 }
 
 // ---------------------------------------------------------------------------
@@ -1155,6 +1323,31 @@ mod tests {
         assert!(views.uncopy(1, 7).last().unwrap().contains("\"copy\""));
         // The hotspot's action is taken.
         assert!(views.action(1, 7, "node:A").is_ok());
+    }
+
+    #[test]
+    fn the_kitchen_sinks_slots_mount_cards_and_not_itself() {
+        let mut views = Views::default();
+        views.mount(1, 1, KITCHEN_SINK.into(), String::new(), 360.0, None, None).unwrap();
+        let slot = |id: &str| SlotOf { parent: 1, id: id.into() };
+        let props = r#"{"title":"Fits its content"}"#.to_owned();
+        let frames =
+            views.mount_slot(1, 2, slot("fit"), CARD.into(), props.clone(), 300.0).unwrap();
+        assert!(frames[0].contains("Fits its content"), "{frames:?}");
+        assert!(views.action(1, 2, "card:tap").unwrap().frames[0].contains("Tapped 1 times"));
+        assert!(views.action(1, 1, "card:tap").is_err(), "the card's, not its parent's");
+        let other = views.mount_slot(1, 3, slot("fit"), CARD.into(), "{}".into(), 300.0);
+        assert!(other.unwrap_err().contains("no slot"));
+        let itself =
+            views.mount_slot(1, 3, slot("self"), KITCHEN_SINK.into(), String::new(), 300.0);
+        assert!(itself.unwrap_err().contains("inside itself"));
+        let mac = views.mount_slot(1, 3, slot("mac"), MAC_ONLY.into(), String::new(), 300.0);
+        assert!(mac.unwrap_err().contains("no phone layout"));
+        let orphan =
+            views.mount_slot(1, 4, SlotOf { parent: 9, id: "fit".into() }, CARD.into(), props, 1.0);
+        assert!(orphan.unwrap()[0].contains("not_offered"));
+        views.unmount(1, 1);
+        assert!(views.action(1, 2, "card:tap").is_err(), "gone with its parent");
     }
 
     #[test]

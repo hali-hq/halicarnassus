@@ -1169,7 +1169,26 @@ impl Session {
         project: Option<String>,
         thread: Option<String>,
     ) -> u64 {
-        let (view, request) = self.mounted.mount(show, props, width, height, project, thread);
+        let (view, request) = self.mounted.mount(show, props, width, height, project, thread, None);
+        if self.ready() {
+            self.send(request, Pending::Mount { view });
+        }
+        view
+    }
+
+    /// Mount the panel in slot `slot` of view `parent`; returns its
+    /// handle. It goes with its parent.
+    pub(crate) fn mount_slot(
+        &mut self,
+        parent: u64,
+        slot: String,
+        show: String,
+        props: String,
+        width: f32,
+        height: f32,
+    ) -> u64 {
+        let slot = Some(hal_remote_proto::SlotOf { parent, id: slot });
+        let (view, request) = self.mounted.mount(show, props, width, height, None, None, slot);
         if self.ready() {
             self.send(request, Pending::Mount { view });
         }

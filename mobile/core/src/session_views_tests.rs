@@ -803,3 +803,71 @@ fn commands_refusals_threads_and_terminals_reach_the_app() {
     let again = s.take_changes();
     assert!(again.refused.is_empty() && again.open_thread.is_none() && again.terminals.is_empty());
 }
+
+#[test]
+fn a_panel_in_a_slot_mounts_with_its_parent_and_goes_with_it() {
+    let mut s = session();
+    let mut mac = connected(&mut s);
+    let tasks = s.mount_view(
+        "panel:me.tasks/tasks".into(),
+        String::new(),
+        360.0,
+        0.0,
+        Some("/site".into()),
+        None,
+    );
+    let card =
+        s.mount_slot(tasks, "usage".into(), "panel:hal.usage/card".into(), "{}".into(), 320.0, 0.0);
+    let inner = s.mount_slot(card, "x".into(), "panel:a/b".into(), String::new(), 300.0, 80.0);
+    let sent = mac.read(&s.take_effects());
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[1].1["slot"], json!({"parent": tasks, "id": "usage"}));
+    assert_eq!(sent[1].1["props"], "{}");
+    assert!(sent[1].1.get("project").is_none(), "the Mac gives it its parent's: {:?}", sent[1].1);
+    assert_eq!(sent[2].1["height"], 80.0);
+    for (id, _) in &sent {
+        mac.reply(&mut s, *id, Response::Done);
+    }
+
+    // After a reconnect, each mounts again after the one it's in.
+    let conn = reconnect(&mut s, mac.conn);
+    let (mut mac, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
+    let views: Vec<_> = mac.read(&effects).iter().map(|m| m.1["view"].as_u64().unwrap()).collect();
+    assert_eq!(views, [tasks, card, inner]);
+
+    // Its parent waits for the catalog (the Mac ends its slots' views with
+    // it, alike): they mount again with it, in order.
+    for view in [tasks, card, inner] {
+        mac.event(
+            &mut s,
+            Event::ViewGone { view, reason: "Not offered".into(), not_offered: true },
+        );
+    }
+    mac.event(&mut s, Event::Catalog(panels()));
+    let views: Vec<_> =
+        mac.read(&s.take_effects()).iter().map(|m| m.1["view"].as_u64().unwrap()).collect();
+    assert_eq!(views, [tasks, card, inner], "the card isn't in the catalog, but its parent is");
+
+    // A reconnect while its parent waits leaves it waiting too.
+    mac.event(
+        &mut s,
+        Event::ViewGone { view: tasks, reason: "Not offered".into(), not_offered: true },
+    );
+    let conn = reconnect(&mut s, mac.conn);
+    let (mut mac, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
+    assert!(mac.read(&effects).is_empty(), "no catalog offers Tasks");
+    mac.event(&mut s, Event::Catalog(panels()));
+    let views: Vec<_> =
+        mac.read(&s.take_effects()).iter().map(|m| m.1["view"].as_u64().unwrap()).collect();
+    assert_eq!(views, [tasks, card, inner]);
+
+    // Unmounting the parent unmounts what's in its slots: one request, the
+    // Mac drops them with it.
+    s.unmount_view(tasks);
+    let sent = mac.read(&s.take_effects());
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].1["request"], "unmount_view");
+    s.unmount_view(card);
+    s.resize_view(inner, 10.0, 0.0);
+    assert!(mac.read(&s.take_effects()).is_empty(), "gone with it");
+}

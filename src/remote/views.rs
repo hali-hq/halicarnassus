@@ -61,6 +61,11 @@ struct RemoteView {
     /// `view-info.thread`).
     project: Option<String>,
     thread: Option<String>,
+    /// The parent view's slot it fills, for a panel another one mounts.
+    slot: Option<proto::SlotOf>,
+    /// A panel in a slot mounted before the plugins loaded (after a
+    /// restart in place): checked, and drawn, once they have.
+    pending: bool,
     /// The epoch, plugin generation and size of its last render.
     rendered: Option<(u64, u64, (f32, f32))>,
     /// The tree the phone has, as the plugin rendered it, as converted
@@ -114,9 +119,20 @@ struct SentRow {
     actions: Actions,
     /// The scenes it shows.
     scenes: Vec<String>,
+    /// Its slots: id, what each shows and with what props.
+    slots: Vec<(String, String, String)>,
 }
 
 impl RemoteView {
+    /// Whether its tree, the one before or a row it was sent has slot `id`
+    /// showing `show` with `props`.
+    fn shows_slot(&self, id: &str, show: &str, props: &str) -> bool {
+        self.named.shows_slot(id, show, props)
+            || self.named_before.shows_slot(id, show, props)
+            || (self.rows.values().flat_map(HashMap::values))
+                .any(|r| r.slots.iter().any(|(i, s, p)| i == id && s == show && p == props))
+    }
+
     /// Whether the phone may fire `action`: the tree (or the one before)
     /// offered it, or a row it was sent did.
     fn allows(&self, action: &str) -> bool {
@@ -184,21 +200,25 @@ pub(super) fn set_catalog(catalog: proto::Catalog, cx: &mut App) {
     }
     let views = cx.global_mut::<RemoteViews>();
     views.catalog = catalog;
+    // A panel in a slot isn't in the catalog: it goes with its parent.
     let gone: Vec<(u64, u64)> = (views.views.iter())
         .filter(|(_, v)| {
-            !views.catalog.offers(&v.reference, v.project.as_deref(), v.thread.as_deref())
+            v.slot.is_none()
+                && !views.catalog.offers(&v.reference, v.project.as_deref(), v.thread.as_deref())
         })
         .map(|(key, _)| *key)
         .collect();
     for key in gone {
         let Some(view) = cx.global_mut::<RemoteViews>().views.remove(&key) else { continue };
         interests::forget_view(view.view_id, cx);
-        let reason = "The Mac doesn't offer this panel to the phone any more.".to_owned();
-        let gone =
-            ServerMessage::Event(proto::Event::ViewGone { view: key.1, reason, not_offered: true });
-        if let (Some(conn), Ok(json)) = (cx.global::<Remote>().conns.get(&key.0), encode(&gone)) {
-            conn.out.send_json(json);
-        }
+        let reason = "The Mac doesn't offer this panel to the phone any more.";
+        send_gone(key, reason, true, cx);
+        end_children(key, Some(true), cx);
+    }
+    // The plugins changed: panels in slots that waited for them may draw.
+    if cx.global::<RemoteViews>().views.values().any(|v| v.pending) {
+        cx.global_mut::<Remote>().dirty.views = true;
+        arm_flush(cx);
     }
 }
 
@@ -237,15 +257,57 @@ fn end(keys: Vec<(u64, u64)>, reason: &str, cx: &mut App) {
     for key in keys {
         let Some(view) = cx.global_mut::<RemoteViews>().views.remove(&key) else { continue };
         interests::forget_view(view.view_id, cx);
-        let gone = ServerMessage::Event(proto::Event::ViewGone {
-            view: key.1,
-            reason: reason.to_owned(),
-            not_offered: false,
-        });
-        if let (Some(conn), Ok(json)) = (cx.global::<Remote>().conns.get(&key.0), encode(&gone)) {
-            conn.out.send_json(json);
-        }
+        send_gone(key, reason, false, cx);
+        end_children(key, Some(false), cx);
     }
+}
+
+/// Tell view `key`'s phone it went.
+fn send_gone(key: (u64, u64), reason: &str, not_offered: bool, cx: &App) {
+    let gone = ServerMessage::Event(proto::Event::ViewGone {
+        view: key.1,
+        reason: reason.to_owned(),
+        not_offered,
+    });
+    if let (Some(conn), Ok(json)) = (cx.global::<Remote>().conns.get(&key.0), encode(&gone)) {
+        conn.out.send_json(json);
+    }
+}
+
+/// The views in `parent`'s slots (and theirs) go with it: told so with
+/// `not_offered` as `told` says (it waits for its parent to come back), or
+/// not told when the phone unmounted the parent (`None`: it drops them too).
+fn end_children(parent: (u64, u64), told: Option<bool>, cx: &mut App) {
+    let children: Vec<(u64, u64)> = (cx.global::<RemoteViews>().views)
+        .range((parent.0, 0)..=(parent.0, u64::MAX))
+        .filter(|(_, v)| v.slot.as_ref().is_some_and(|s| s.parent == parent.1))
+        .map(|(key, _)| *key)
+        .collect();
+    for key in children {
+        let Some(view) = cx.global_mut::<RemoteViews>().views.remove(&key) else { continue };
+        interests::forget_view(view.view_id, cx);
+        if let Some(not_offered) = told {
+            send_gone(key, "The panel it was in went.", not_offered, cx);
+        }
+        end_children(key, told, cx);
+    }
+}
+
+/// The views in `parent`'s slots that neither its tree, the one before nor
+/// a row it was sent shows any more go, told for good: the phone drops them with the tree
+/// it was sent, and they'd count against [`proto::MAX_VIEWS`] meanwhile.
+fn prune_children(parent: (u64, u64), cx: &mut App) {
+    let views = cx.global::<RemoteViews>();
+    let Some(view) = views.views.get(&parent) else { return };
+    let shown = |v: &RemoteView| {
+        let slot = v.slot.as_ref().map_or("", |s| s.id.as_str());
+        view.shows_slot(slot, &v.reference, &v.props)
+    };
+    let gone: Vec<(u64, u64)> = (views.views.range((parent.0, 0)..=(parent.0, u64::MAX)))
+        .filter(|(_, v)| v.slot.as_ref().is_some_and(|s| s.parent == parent.1) && !shown(v))
+        .map(|(key, _)| *key)
+        .collect();
+    end(gone, "The panel it was in doesn't show it any more.", cx);
 }
 
 fn form_factor(form_factor: proto::FormFactor) -> t::FormFactor {
@@ -281,6 +343,9 @@ pub(super) struct Mount {
     /// The project and thread it's shown for: ones the Mac sent the phone.
     pub project: Option<String>,
     pub thread: Option<String>,
+    /// The slot of another of its views it fills (`Request::MountView`'s
+    /// `slot`).
+    pub slot: Option<proto::SlotOf>,
 }
 
 /// `Request::MountView`: check `show` is something the catalog offers the
@@ -288,8 +353,27 @@ pub(super) struct Mount {
 /// render it and send its tree. A thread's view gets the thread's own
 /// project. A listed panel with a project or thread its scope doesn't take
 /// is a [`Refused::Error`]; one the catalog doesn't list now (its plugin may
-/// not have loaded) is [`Refused::NotOffered`].
+/// not have loaded) is [`Refused::NotOffered`]. A panel in a slot goes by
+/// its parent's tree instead ([`mount_slot`]).
 pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Result<(), Refused> {
+    let views = &cx.global::<RemoteViews>().views;
+    if views.contains_key(&(conn, handle)) {
+        return Err(Refused::Error("That view is mounted already.".into()));
+    }
+    if views.range((conn, 0)..=(conn, u64::MAX)).count() >= proto::MAX_VIEWS {
+        let many = format!("A phone may show {} plugin views at once.", proto::MAX_VIEWS);
+        return Err(Refused::Error(many));
+    }
+    // A phone's view gets a phone's layout: never one meant for the Mac's
+    // window, which may take what a phone shouldn't.
+    if m.form_factor == proto::FormFactor::Desktop {
+        return Err(Refused::Error("A phone can't mount a view as the Mac's.".into()));
+    }
+    if let Some(slot) = m.slot.take() {
+        let child = mount_slot(conn, &mut m, &slot, cx)?;
+        insert(conn, handle, child, m, Some(slot), cx);
+        return Ok(());
+    }
     if let Some(project) = &m.project
         && !cx.global::<Remote>().sent_projects.iter().any(|p| p.path == *project)
     {
@@ -307,14 +391,6 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
         m.project = Some(summary.project.clone());
     }
     let remote = cx.global::<RemoteViews>();
-    let views = &remote.views;
-    if views.contains_key(&(conn, handle)) {
-        return Err(Refused::Error("That view is mounted already.".into()));
-    }
-    if views.range((conn, 0)..=(conn, u64::MAX)).count() >= proto::MAX_VIEWS {
-        let many = format!("A phone may show {} plugin views at once.", proto::MAX_VIEWS);
-        return Err(Refused::Error(many));
-    }
     // By the catalog, not `resolve_reference`, which goes by the Mac's
     // active thread for scoped plugins: the phone says which project.
     let catalog = &remote.catalog;
@@ -341,7 +417,102 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
             (claim.plugin.clone(), claim.panel.clone())
         }
     };
-    let Mount { show, props, size: (width, height), form_factor: form, project, thread } = m;
+    let form = form_factor(m.form_factor);
+    insert(conn, handle, Child { plugin, surface, form, pending: false }, m, None, cx);
+    Ok(())
+}
+
+/// What a mount shows: the plugin's surface, the form factor it's told,
+/// and whether it waits for the plugins to load.
+struct Child {
+    plugin: String,
+    surface: String,
+    form: t::FormFactor,
+    pending: bool,
+}
+
+/// Whether `panel` ("<plugin-id>/<panel>") may show in a phone's slot, for
+/// `project`: a panel with a phone layout (`on_phone`, `phone_layout`) that
+/// isn't a window. Others were written for the Mac's window, where taps and
+/// what they may do differ.
+fn slot_panel(panel: &str, project: Option<&str>, cx: &App) -> Result<(), String> {
+    let config = cx.global::<crate::plugins::config::UiConfig>();
+    let project = project.map(std::path::Path::new);
+    let registry = cx.global::<registry::PluginRegistry>();
+    let Some(surface) = registry.panel_for_project(config, panel, project) else {
+        return Err(format!("No panel “{panel}” here."));
+    };
+    if surface.window.is_some() {
+        return Err(format!("“{panel}” opens as a window, not in a pane."));
+    }
+    let touch = [t::FormFactor::Phone, t::FormFactor::Tablet];
+    if !surface.form_factors.iter().any(|f| touch.contains(f)) {
+        return Err(format!("“{panel}” has no phone layout."));
+    }
+    Ok(())
+}
+
+/// A mount into `slot` of another view: what it shows must be what that
+/// slot shows in the parent's tree (or the one before), the parent's
+/// project and thread are its, and it may not show a panel around it (a
+/// panel mounting itself would never end) nor nest deeper than
+/// [`proto::MAX_SLOT_DEPTH`]. The parent not being mounted (it waits for a
+/// catalog) is [`Refused::NotOffered`]: the phone mounts it again with it.
+fn mount_slot(conn: u64, m: &mut Mount, slot: &proto::SlotOf, cx: &App) -> Result<Child, Refused> {
+    let views = &cx.global::<RemoteViews>().views;
+    let Some(parent) = views.get(&(conn, slot.parent)) else {
+        return Err(Refused::NotOffered("The panel it's in isn't shown.".into()));
+    };
+    if !parent.shows_slot(&slot.id, &m.show, &m.props) {
+        let id = &slot.id;
+        return Err(Refused::Error(format!("That view has no slot “{id}” showing “{}”.", m.show)));
+    }
+    let panel = match m.show.strip_prefix("panel:") {
+        Some(panel) => panel.to_owned(),
+        None => registry::resolve_reference(&m.show, cx).map_err(Refused::Error)?,
+    };
+    let (plugin, surface) = registry::split_qualified(&panel)
+        .ok_or_else(|| Refused::Error(format!("No panel “{panel}”.")))?;
+    let mut around = Some(parent);
+    let mut depth = 0;
+    while let Some(view) = around {
+        if view.plugin == plugin && view.surface == surface {
+            return Err(Refused::Error(format!("“{panel}” can't show inside itself.")));
+        }
+        depth += 1;
+        if depth > proto::MAX_SLOT_DEPTH {
+            let deep = proto::MAX_SLOT_DEPTH;
+            return Err(Refused::Error(format!("Panels nest {deep} deep at most on the phone.")));
+        }
+        around = view.slot.as_ref().and_then(|s| views.get(&(conn, s.parent)));
+    }
+    // By the parent's project, not the Mac's active thread, as the catalog
+    // goes for the parent. Before the plugins have loaded (a restart in
+    // place) it waits for them, drawing nothing yet.
+    let checked = slot_panel(&panel, parent.project.as_deref(), cx);
+    let pending = checked.is_err() && !cx.global::<registry::PluginRegistry>().ready;
+    if !pending {
+        checked.map_err(Refused::Error)?;
+    }
+    m.project.clone_from(&parent.project);
+    m.thread.clone_from(&parent.thread);
+    // As its parent is shown, whatever the phone says.
+    let form = parent.form_factor;
+    Ok(Child { plugin: plugin.to_owned(), surface: surface.to_owned(), form, pending })
+}
+
+/// Mount `plugin`'s `surface` as the phone's view `handle`, render it and
+/// send its tree.
+fn insert(
+    conn: u64,
+    handle: u64,
+    child: Child,
+    m: Mount,
+    slot: Option<proto::SlotOf>,
+    cx: &mut App,
+) {
+    let Child { plugin, surface, form, pending } = child;
+    let Mount { show, props, size: (width, height), project, thread, .. } = m;
     let view_id = {
         let registry = cx.default_global::<registry::PluginRegistry>();
         registry.next_view_id += 1;
@@ -356,9 +527,11 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
         props,
         width: size(width),
         height: size(height),
-        form_factor: form_factor(form),
+        form_factor: form,
         project,
         thread,
+        slot,
+        pending,
         rendered: None,
         nodes: None,
         base: None,
@@ -379,7 +552,6 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
     };
     cx.global_mut::<RemoteViews>().views.insert((conn, handle), view);
     refresh_view((conn, handle), cx);
-    Ok(())
 }
 
 /// `Request::ResizeView`: renders again at the new size.
@@ -400,6 +572,8 @@ pub(super) fn resize(
 pub(super) fn unmount(conn: u64, handle: u64, cx: &mut App) {
     if let Some(view) = cx.global_mut::<RemoteViews>().views.remove(&(conn, handle)) {
         interests::forget_view(view.view_id, cx);
+        // The phone forgets the panels in its slots with it.
+        end_children((conn, handle), None, cx);
     }
 }
 
@@ -720,6 +894,7 @@ pub(super) fn refresh(cx: &mut App) {
 /// tree, or `ViewGone` if it can't be shown any more.
 fn refresh_view(key: (u64, u64), cx: &mut App) {
     with_view(key, cx, |view, cx| render(view, key.1, cx));
+    prune_children(key, cx);
 }
 
 /// Run `f` on view `key` out of the map (nothing the plugin does meanwhile
@@ -738,6 +913,7 @@ fn with_view(
         }
         Err(reason) => {
             interests::forget_view(view.view_id, cx);
+            end_children(key, Some(false), cx);
             let gone = ServerMessage::Event(proto::Event::ViewGone {
                 view: key.1,
                 reason,
@@ -767,6 +943,14 @@ fn encode(message: &ServerMessage) -> Result<String, String> {
 /// What to send for `view` (the phone's `handle`) now, as JSON; an error
 /// ends it, saying why.
 fn render(view: &mut RemoteView, handle: u64, cx: &mut App) -> Result<Vec<String>, String> {
+    if view.pending {
+        if !cx.global::<registry::PluginRegistry>().ready {
+            return Ok(Vec::new());
+        }
+        let panel = format!("{}/{}", view.plugin, view.surface);
+        slot_panel(&panel, view.project.as_deref(), cx)?;
+        view.pending = false;
+    }
     if registry::generation(&view.plugin, cx) == 0 {
         return Err(format!("The plugin “{}” isn't running.", view.plugin));
     }
@@ -986,7 +1170,9 @@ fn send_rows(
     };
     for (key, row) in rows {
         let hotspots = row.scenes.iter().filter_map(|n| view.hotspots.get(n)).flatten();
-        let sent = SentRow { actions: Actions::of(&row.nodes, hotspots), scenes: row.scenes };
+        let slots = Named::of(&row.nodes).slots;
+        let actions = Actions::of(&row.nodes, hotspots);
+        let sent = SentRow { actions, scenes: row.scenes, slots };
         let mut row = wire::ListRow { key: key.clone(), nodes: row.nodes };
         let mut bytes = serde_json::to_string(&row).map_or(usize::MAX, |json| json.len());
         // Room for the event around it.
@@ -1295,6 +1481,8 @@ pub(super) fn catalog(cx: &App) -> proto::Catalog {
                 t::PanelScope::App => proto::PanelScope::App,
                 t::PanelScope::Project => proto::PanelScope::Project,
                 t::PanelScope::Thread => proto::PanelScope::Thread,
+                // Never listed (`phone_panels` leaves them out).
+                t::PanelScope::Nested => proto::PanelScope::Unknown,
             },
             icon: p.icon,
         })

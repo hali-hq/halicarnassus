@@ -491,6 +491,26 @@ impl HalClient {
         self.run(|s| s.mount_view(show, props, width, height, project, thread))
     }
 
+    /// Mount the panel a view's [`UiKind::Slot`] shows: `parent` is the
+    /// view whose tree has it, `slot`, `show` and `props` are the slot's.
+    /// Size it as [`HalClient::mount_view`] (height 0 when the slot's `fit`).
+    /// Draw its trees in the slot's box; its taps go to its own handle. It
+    /// takes its parent's project and thread, remounts with it after a
+    /// reconnect, and goes with it: unmounting the parent unmounts it.
+    /// Unmount it when the slot leaves the parent's tree, or shows
+    /// something else.
+    pub fn mount_slot(
+        &self,
+        parent: u64,
+        slot: String,
+        show: String,
+        props: String,
+        width: f32,
+        height: f32,
+    ) -> u64 {
+        self.run(|s| s.mount_slot(parent, slot, show, props, width, height))
+    }
+
     /// The app-wide plugin panels, for the drawer, in the Mac's order. Empty
     /// until the catalog arrives (and while none has a phone layout);
     /// [`Changes::catalog`] says when it changes.

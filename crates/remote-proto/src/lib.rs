@@ -166,6 +166,19 @@ pub const PROTOCOL: u32 = 2;
 /// The most views one connection may mount at once.
 pub const MAX_VIEWS: usize = 64;
 
+/// How deep panels may mount panels on a phone ([`SlotOf`]): a view in a
+/// slot has this many views around it at most.
+pub const MAX_SLOT_DEPTH: usize = 4;
+
+/// Which slot of which view a mounted view fills ([`Request::MountView`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotOf {
+    /// The parent view's handle on this connection.
+    pub parent: u64,
+    /// The slot's id in the parent's tree.
+    pub id: String,
+}
+
 /// The largest view tree the Mac sends, as the JSON of the [`Event::View`]
 /// message: a bigger one ends the view with [`Event::ViewGone`].
 pub const MAX_TREE_BYTES: usize = 1 << 20;
@@ -343,6 +356,14 @@ pub enum Request {
         /// `view-info.thread`. Absent from an older phone.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread: Option<String>,
+        /// A panel another view of this connection mounts (a
+        /// [`view::NodeKind::Slot`] of its tree): `show` and `props` are
+        /// that slot's, the catalog needn't offer it, and it takes its
+        /// parent's project and thread. It goes when its parent does, or
+        /// when its parent's trees stop showing the slot. Absent from an
+        /// older phone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot: Option<SlotOf>,
     },
     /// A mounted view's box changed. Answered with [`Response::Done`].
     ResizeView {

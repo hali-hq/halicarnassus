@@ -332,7 +332,12 @@ fn phone_panels_of<'a>(entries: impl Iterator<Item = &'a PluginEntry>) -> Vec<Ph
                 .flatten();
             m.panels
                 .iter()
-                .filter(|p| p.window.is_none() && p.form_factors.contains(&t::FormFactor::Phone))
+                // `nested` ones show only inside another panel: not listed.
+                .filter(|p| {
+                    p.window.is_none()
+                        && p.form_factors.contains(&t::FormFactor::Phone)
+                        && p.phone_scope != t::PanelScope::Nested
+                })
                 .map(move |p| PhonePanel {
                     plugin: m.id.clone(),
                     panel: p.name.clone(),
@@ -597,6 +602,26 @@ impl PluginRegistry {
         qualified.match_indices('/').find_map(|(at, _)| {
             let entry = self.active(&qualified[..at], config).filter(|e| self.in_scope(e))?;
             surface_in(entry.manifest.as_ref()?, qualified)
+        })
+    }
+
+    /// The panel `qualified` ("<plugin-id>/<panel>") names, for a view shown
+    /// for `project` (a phone's) rather than the Mac's active thread: a
+    /// scoped project plugin's only there, and none without a project.
+    /// Phone-only panels count: it's for the phone. Layouts don't.
+    pub fn panel_for_project(
+        &self,
+        config: &UiConfig,
+        qualified: &str,
+        project: Option<&Path>,
+    ) -> Option<&t::SurfaceInfo> {
+        qualified.match_indices('/').find_map(|(at, _)| {
+            let entry = (self.active(qualified.get(..at)?, config))
+                .filter(|e| project.map_or_else(|| !e.scoped(), |p| e.serves(p)))?;
+            match surface_in(entry.manifest.as_ref()?, qualified)? {
+                (false, surface) => Some(surface),
+                (true, _) => None,
+            }
         })
     }
 
@@ -1150,7 +1175,12 @@ fn mac_surfaces(m: &t::Manifest) -> impl Iterator<Item = t::SurfaceRef> + '_ {
 /// a window or a panel the phone doesn't list is ignored: it would leave the
 /// surface nowhere.
 fn on_mac(is_layout: bool, s: &t::SurfaceInfo) -> bool {
-    is_layout || s.desktop || s.window.is_some() || !s.form_factors.contains(&t::FormFactor::Phone)
+    is_layout
+        || s.desktop
+        || s.window.is_some()
+        || !s.form_factors.contains(&t::FormFactor::Phone)
+        // The phone doesn't list it, so it would be nowhere.
+        || s.phone_scope == t::PanelScope::Nested
 }
 
 /// `panel:<id>` on the Mac: the panel, or why not, given what
@@ -3337,8 +3367,12 @@ pub(crate) mod tests {
             vec![
                 panel("a-usage", t::PanelScope::App, Some("cpu")),
                 panel("b-changes", t::PanelScope::Thread, None),
+                // Shown only in other panels' slots: not listed.
+                panel("card", t::PanelScope::Nested, None),
             ],
         );
+        let nested = panel("card", t::PanelScope::Nested, None);
+        assert!(on_mac(false, &t::SurfaceInfo { desktop: false, ..nested }), "else nowhere");
         let scoped = with(
             entry("checks", Origin::Project, "site.checks"),
             vec![panel("c-site", t::PanelScope::App, None)],

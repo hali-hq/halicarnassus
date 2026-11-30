@@ -58,6 +58,8 @@ fn view(plugin: &str) -> RemoteView {
         form_factor: t::FormFactor::Phone,
         project: None,
         thread: None,
+        slot: None,
+        pending: false,
         rendered: None,
         nodes: None,
         base: None,
@@ -360,6 +362,7 @@ fn mounting(show: &str, project: Option<&str>) -> Mount {
         form_factor: proto::FormFactor::Phone,
         project: project.map(Into::into),
         thread: None,
+        slot: None,
     }
 }
 
@@ -802,4 +805,274 @@ fn replacing_a_range_stays_on_character_boundaries() {
     assert_eq!(replace_range("héllo", 1, 2, "e"), "heéllo");
     assert_eq!(replace_range("abc", 5, 1, "X"), "aX");
     assert_eq!(replace_range("", 0, 0, "x"), "x");
+}
+
+// ---------------------------------------------------------------------------
+// Panels in slots
+
+/// A view of `plugin`'s `surface`, in `slot` of view `parent` when given,
+/// whose tree shows `slots` (id, reference, props).
+fn slotted(
+    plugin: &str,
+    surface: &str,
+    parent: Option<(u64, &str)>,
+    slots: &[(&str, &str, &str)],
+) -> RemoteView {
+    let mut named = Named::default();
+    for (id, show, props) in slots {
+        named.slots.push(((*id).into(), (*show).into(), (*props).into()));
+    }
+    RemoteView {
+        surface: surface.into(),
+        reference: format!("panel:{plugin}/{surface}"),
+        props: String::new(),
+        project: Some("/site".into()),
+        thread: Some("t-1".into()),
+        slot: parent.map(|(parent, id)| proto::SlotOf { parent, id: id.into() }),
+        named,
+        ..view(plugin)
+    }
+}
+
+fn into_slot(show: &str, props: &str, parent: u64, id: &str) -> Mount {
+    Mount {
+        props: props.into(),
+        slot: Some(proto::SlotOf { parent, id: id.into() }),
+        ..mounting(show, None)
+    }
+}
+
+/// Mount `m` as view 99 of connection 1: why it's refused. No plugin runs
+/// in tests, so one the parent does show is refused last, for that.
+fn refused(m: Mount, cx: &mut App) -> Refused {
+    cx.global_mut::<registry::PluginRegistry>().ready = true;
+    super::mount(1, 99, m, cx).expect_err("no plugin runs")
+}
+
+#[test]
+fn a_slot_mount_is_refused_unless_the_parent_shows_it() {
+    let (app, _rx) = app();
+    app.update(|cx| {
+        // No parent (yet): mounted again once it's back.
+        let m = into_slot("panel:a.card/card", "", 1, "usage");
+        assert!(matches!(refused(m, cx), Refused::NotOffered(_)));
+        let slots = [("usage", "panel:a.card/card", "{\"compact\":true}")];
+        let outer = slotted("a.outer", "outer", None, &slots);
+        cx.global_mut::<RemoteViews>().views.insert((1, 1), outer);
+        for (show, props, id) in [
+            ("panel:a.card/card", "{\"compact\":true}", "other"),
+            ("panel:a.card/card", "{}", "usage"),
+            ("panel:a.other/card", "{\"compact\":true}", "usage"),
+        ] {
+            let err = refused(into_slot(show, props, 1, id), cx);
+            assert!(matches!(&err, Refused::Error(e) if e.contains("no slot")), "{err:?}");
+        }
+        // What the tree shows gets as far as looking the panel up (by the
+        // parent's project), without the catalog offering it.
+        let err = refused(into_slot("panel:a.card/card", "{\"compact\":true}", 1, "usage"), cx);
+        assert_eq!(err, Refused::Error("No panel “a.card/card” here.".into()));
+    });
+}
+
+#[test]
+fn a_panel_cant_show_inside_itself() {
+    let (app, _rx) = app();
+    app.update(|cx| {
+        let outer = slotted("a.outer", "outer", None, &[("self", "panel:a.outer/outer", "")]);
+        cx.global_mut::<RemoteViews>().views.insert((1, 1), outer);
+        let err = refused(into_slot("panel:a.outer/outer", "", 1, "self"), cx);
+        assert!(matches!(&err, Refused::Error(e) if e.contains("inside itself")), "{err:?}");
+        // Nor around its parent: no cycle through a grandparent either.
+        let card =
+            slotted("a.card", "card", Some((1, "usage")), &[("x", "panel:a.outer/outer", "")]);
+        cx.global_mut::<RemoteViews>().views.insert((1, 2), card);
+        let err = refused(into_slot("panel:a.outer/outer", "", 2, "x"), cx);
+        assert!(matches!(&err, Refused::Error(e) if e.contains("inside itself")), "{err:?}");
+    });
+}
+
+#[test]
+fn slots_nest_only_so_deep_and_count_against_the_views_limit() {
+    let (app, _rx) = app();
+    app.update(|cx| {
+        // A chain of views, each showing the next in a slot.
+        let deep = proto::MAX_SLOT_DEPTH as u64;
+        for handle in 1..=deep + 1 {
+            let parent = (handle > 1).then_some((handle - 1, "next"));
+            let v = slotted("chain", &format!("s{handle}"), parent, &[("next", "panel:a/b", "")]);
+            cx.global_mut::<RemoteViews>().views.insert((1, handle), v);
+        }
+        // As deep as slots go: as far as looking the panel up.
+        let err = refused(into_slot("panel:a/b", "", deep, "next"), cx);
+        assert!(matches!(&err, Refused::Error(e) if e.contains("No panel")), "{err:?}");
+        let err = refused(into_slot("panel:a/b", "", deep + 1, "next"), cx);
+        assert!(matches!(&err, Refused::Error(e) if e.contains("deep")), "{err:?}");
+        // The views in slots are views: the 64 count them.
+        for handle in 100..100 + proto::MAX_VIEWS as u64 {
+            cx.global_mut::<RemoteViews>().views.insert((1, handle), view("p"));
+        }
+        let err = refused(into_slot("panel:a/b", "", deep, "next"), cx);
+        assert!(matches!(&err, Refused::Error(e) if e.contains("at once")), "{err:?}");
+    });
+}
+
+#[test]
+fn panels_in_slots_go_with_their_parent() {
+    let (app, rx) = app();
+    app.update(|cx| {
+        let views = &mut cx.global_mut::<RemoteViews>().views;
+        views.insert((1, 1), slotted("a.outer", "outer", None, &[]));
+        views.insert((1, 2), slotted("a.card", "card", Some((1, "usage")), &[]));
+        views.insert((1, 3), slotted("a.inner", "inner", Some((2, "x")), &[]));
+        views.insert((1, 4), view("p"));
+        // The same handle on another connection isn't its child.
+        views.insert((2, 5), slotted("a.card", "card", Some((1, "usage")), &[]));
+        // The phone unmounting the parent forgets its slots' views: no news.
+        unmount(1, 1, cx);
+        let left: Vec<_> = cx.global::<RemoteViews>().views.keys().copied().collect();
+        assert_eq!(left, [(1, 4), (2, 5)]);
+    });
+    assert!(sent(&rx).is_empty());
+}
+
+#[test]
+fn panels_in_slots_wait_with_their_parent_and_arent_in_the_catalog() {
+    let (app, rx) = app();
+    app.update(|cx| {
+        offer_panels(cx);
+        let tasks = RemoteView {
+            reference: "panel:me.tasks/tasks".into(),
+            project: Some("/site".into()),
+            ..view("me.tasks")
+        };
+        let views = &mut cx.global_mut::<RemoteViews>().views;
+        views.insert((1, 1), tasks);
+        views.insert((1, 2), slotted("a.card", "card", Some((1, "usage")), &[]));
+        // The card isn't offered on its own: it stays with its parent.
+        let mut catalog = cx.global::<RemoteViews>().catalog.clone();
+        set_catalog(catalog.clone(), cx);
+        assert_eq!(cx.global::<RemoteViews>().views.len(), 2);
+        catalog.panels.retain(|p| p.plugin != "me.tasks");
+        set_catalog(catalog, cx);
+        assert!(cx.global::<RemoteViews>().views.is_empty());
+    });
+    let sent = sent(&rx);
+    let gone: Vec<_> =
+        sent.iter().map(|m| (m["view"].as_u64(), m["not_offered"].as_bool())).collect();
+    assert_eq!(gone, [(Some(1), Some(true)), (Some(2), Some(true))], "both mount again: {sent:?}");
+}
+
+#[test]
+fn a_panel_its_parents_trees_stop_showing_goes() {
+    let (app, rx) = app();
+    app.update(|cx| {
+        let shows = [("usage", "panel:a.card/card", "")];
+        let mut outer = slotted("a.outer", "outer", None, &[]);
+        outer.named_before = slotted("a.outer", "outer", None, &shows).named;
+        let views = &mut cx.global_mut::<RemoteViews>().views;
+        views.insert((1, 1), outer);
+        views.insert((1, 2), slotted("a.card", "card", Some((1, "usage")), &[]));
+        views.insert((1, 3), slotted("a.card", "card", Some((1, "gone")), &[]));
+        prune_children((1, 1), cx);
+        // The tree before still showed `usage`: a phone's mount may cross it.
+        let left: Vec<_> = cx.global::<RemoteViews>().views.keys().copied().collect();
+        assert_eq!(left, [(1, 1), (1, 2)]);
+    });
+    let sent = sent(&rx);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!((sent[0]["view"].as_u64(), sent[0].get("not_offered")), (Some(3), None));
+}
+
+#[test]
+fn a_phone_cant_mount_a_view_as_the_macs() {
+    let (app, _rx) = app();
+    app.update(|cx| {
+        offer_panels(cx);
+        let m = Mount {
+            form_factor: proto::FormFactor::Desktop,
+            ..mounting("panel:me.tasks/tasks", Some("/site"))
+        };
+        let err = super::mount(1, 1, m, cx).unwrap_err();
+        assert!(matches!(&err, Refused::Error(e) if e.contains("as the Mac's")), "{err:?}");
+        let slots = [("usage", "panel:a.card/card", "")];
+        let outer = slotted("a.outer", "outer", None, &slots);
+        cx.global_mut::<RemoteViews>().views.insert((1, 1), outer);
+        let m = Mount {
+            form_factor: proto::FormFactor::Desktop,
+            ..into_slot("panel:a.card/card", "", 1, "usage")
+        };
+        let err = super::mount(1, 2, m, cx).unwrap_err();
+        assert!(matches!(&err, Refused::Error(e) if e.contains("as the Mac's")), "{err:?}");
+    });
+}
+
+#[test]
+fn before_the_plugins_load_a_slot_waits_as_its_parent_is_shown() {
+    let (app, rx) = app();
+    app.update(|cx| {
+        let slots = [("usage", "panel:a.card/card", "")];
+        let outer = RemoteView {
+            form_factor: t::FormFactor::Tablet,
+            ..slotted("a.outer", "outer", None, &slots)
+        };
+        cx.global_mut::<RemoteViews>().views.insert((1, 1), outer);
+        // Not loaded yet (a restart in place): taken, drawn later. The
+        // phone said phone; its parent is on a tablet.
+        assert_eq!(super::mount(1, 2, into_slot("panel:a.card/card", "", 1, "usage"), cx), Ok(()));
+        let child = &cx.global::<RemoteViews>().views[&(1, 2)];
+        assert!(child.pending);
+        assert_eq!(child.form_factor, t::FormFactor::Tablet);
+        assert_eq!(child.project.as_deref(), Some("/site"));
+        // Still loading: nothing to send, and it stays.
+        refresh_view((1, 2), cx);
+        assert!(cx.global::<RemoteViews>().views.contains_key(&(1, 2)));
+        // Loaded, without that panel: it goes, saying why.
+        cx.global_mut::<registry::PluginRegistry>().ready = true;
+        refresh_view((1, 2), cx);
+        assert!(!cx.global::<RemoteViews>().views.contains_key(&(1, 2)));
+    });
+    let sent = sent(&rx);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["view"], 2);
+    assert!(sent[0]["reason"].as_str().is_some_and(|r| r.contains("No panel")), "{sent:?}");
+}
+
+#[test]
+fn a_slot_in_a_row_it_was_sent_may_mount() {
+    let (app, _rx) = app();
+    app.update(|cx| {
+        let mut outer = slotted("a.outer", "outer", None, &[]);
+        let row = SentRow {
+            slots: vec![("row-card".into(), "panel:a.card/card".into(), String::new())],
+            ..SentRow::default()
+        };
+        outer.rows.entry("issues".into()).or_default().insert("k1".into(), row);
+        cx.global_mut::<RemoteViews>().views.insert((1, 1), outer);
+        // As far as looking the panel up: the row's slot was found.
+        let err = refused(into_slot("panel:a.card/card", "", 1, "row-card"), cx);
+        assert!(matches!(&err, Refused::Error(e) if e.contains("No panel")), "{err:?}");
+        // And it isn't pruned while the row is held.
+        let card = slotted("a.card", "card", Some((1, "row-card")), &[]);
+        cx.global_mut::<RemoteViews>().views.insert((1, 2), card);
+        prune_children((1, 1), cx);
+        assert!(cx.global::<RemoteViews>().views.contains_key(&(1, 2)));
+    });
+}
+
+#[test]
+fn a_parent_that_fails_takes_its_slots_views_with_it() {
+    let (app, rx) = app();
+    app.update(|cx| {
+        // Its plugin isn't running, so its render fails.
+        let views = &mut cx.global_mut::<RemoteViews>().views;
+        views.insert((1, 1), slotted("a.outer", "outer", None, &[]));
+        views.insert((1, 2), slotted("a.card", "card", Some((1, "usage")), &[]));
+        views.insert((1, 3), slotted("a.inner", "inner", Some((2, "x")), &[]));
+        refresh_view((1, 1), cx);
+        assert!(cx.global::<RemoteViews>().views.is_empty());
+    });
+    let sent = sent(&rx);
+    let gone: Vec<_> =
+        sent.iter().map(|m| (m["view"].as_u64(), m.get("not_offered").is_some())).collect();
+    assert_eq!(gone, [(Some(2), false), (Some(3), false), (Some(1), false)], "{sent:?}");
 }

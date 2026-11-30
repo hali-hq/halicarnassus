@@ -99,7 +99,11 @@ fn node_kind(kind: &t::NodeKind) -> wire::NodeKind {
             follow_tail: spec.follow_tail,
             rows: true,
         },
-        t::NodeKind::Slot(spec) => K::Slot { show: spec.show.clone(), id: spec.id.clone() },
+        t::NodeKind::Slot(spec) => K::Slot {
+            show: spec.show.clone(),
+            id: spec.id.clone(),
+            props: Some(spec.props.clone()),
+        },
         t::NodeKind::Overlay(anchor) => K::Overlay(match anchor {
             t::OverlayAnchor::BelowLeft => wire::OverlayAnchor::BelowLeft,
             t::OverlayAnchor::BelowRight => wire::OverlayAnchor::BelowRight,
@@ -392,14 +396,16 @@ impl Actions {
 }
 
 /// What a converted tree names that the phone may ask about: its text
-/// inputs, its lists' keys, the processes its terminals show and the files
-/// it shows.
+/// inputs, its lists' keys, the processes its terminals show, the files
+/// it shows and the panels its slots mount.
 #[derive(Debug, Default)]
 pub struct Named {
     pub inputs: std::collections::HashSet<String>,
     pub lists: std::collections::HashMap<String, std::collections::HashSet<String>>,
     pub processes: std::collections::HashSet<String>,
     pub files: std::collections::HashSet<u32>,
+    /// Its slots: id, what each shows and with what props.
+    pub slots: Vec<(String, String, String)>,
 }
 
 impl Named {
@@ -419,10 +425,19 @@ impl Named {
                 wire::NodeKind::FileText { file, .. } => {
                     named.files.insert(*file);
                 }
+                wire::NodeKind::Slot { show, id, props } => {
+                    let props = props.clone().unwrap_or_default();
+                    named.slots.push((id.clone(), show.clone(), props));
+                }
                 _ => {}
             }
         }
         named
+    }
+
+    /// Whether it has slot `id` showing `show` with `props`.
+    pub fn shows_slot(&self, id: &str, show: &str, props: &str) -> bool {
+        self.slots.iter().any(|(i, s, p)| i == id && s == show && p == props)
     }
 }
 

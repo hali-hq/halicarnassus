@@ -2253,11 +2253,21 @@ async fn answer(
     match request {
         Request::Hello { .. } => Err("This connection said hello already.".into()),
         Request::Unknown => Err("The Mac's app doesn't know that request: update it.".into()),
-        Request::MountView { view, show, props, width, height, form_factor, project, thread } => {
+        Request::MountView {
+            view,
+            show,
+            props,
+            width,
+            height,
+            form_factor,
+            project,
+            thread,
+            slot,
+        } => {
             cx.update(|cx| {
                 allowed(conn, &device, cx)?;
                 let size = (width, height);
-                let mount = views::Mount { show, props, size, form_factor, project, thread };
+                let mount = views::Mount { show, props, size, form_factor, project, thread, slot };
                 match views::mount(conn, view, mount, cx) {
                     Ok(()) => Ok(Response::Done),
                     // Not an error: the phone mounts it again once a

@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796069918,
+      "by": "Paulius Imbrasas",
+      "text": "Nested panels draw on the phone: a Slot node mounts its panel as a child view (MountView.slot {parent, id}; Slot carries props). Mac: checked against the parent's tree, not the catalog; parent's project/thread; no self-nesting, 4 deep max, counted in the 64; children go with their parent (src/remote/views.rs, registry::panel_for_project). Core: HalClient::mount_slot, UiKind::Slot {fit}. Android: PluginSlot.kt. Fake host kitchen sink has a Panels in slots section. Docs: phone-plugin-views.md \"Panels in panels\". No iOS app yet.",
+      "thread": "T-dh55: Nested panels on the phone"
+    }
+  ],
   "created": 1796067987,
   "description": "A plugin view that mounts another panel (`mount(ref, slot_id, props)`, a `Slot` node) draws nothing there on the phone: `mobile/core/src/ui_tree.rs:828` maps `wire::NodeKind::Slot` to `unsupported(\"slot\")`. So composition, which everything-is-a-plugin relies on, stops at the phone: the shared allowance card (`hal.usage/card`) can't show in any phone panel, the conversation drawer's mounted sections lose that part, and plugin authors have to write a second, unmounted version for the phone. Found during the allowance design (T-xuwc), where it was designed around instead of raised; the user asked for it to be removed (2026-11-30).\n\n**Approach:** the phone already mounts each plugin view on its own (`mount_view` with a width, `resize_view`, `ViewUpdate.Tree`, unmount on dispose; see `docs/design/phone-plugin-views-ui.md`). A `Slot` node becomes a child mount: the phone mounts the slot's panel (`show`, plus its props: check the wire carries them, `src/remote/view_nodes.rs:102`) as a separate remote view sized to the slot's measured width (height fit-content for `.h_auto()`, else the slot's box), draws its tree inline, routes taps to the child view's id, and unmounts it with its parent. Guard against cycles (a panel mounting itself) and count child views against the Mac's 64-view limit.\n\n**Check:** `fake-host`'s kitchen sink gets a slot; the Android app draws it (and the iOS app if it has plugin views by then); a real case such as a panel mounting `hal.usage/card` on the phone. Compare with the Mac's own mount behaviour (props, focus, actions).",
   "id": "T-dh55",
@@ -9,7 +16,7 @@
   ],
   "priority": 2,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Phone: draw nested panels (slot/mount) inside plugin views",
-  "updated": 1796067987
+  "updated": 1796069918
 }

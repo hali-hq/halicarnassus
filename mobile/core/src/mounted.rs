@@ -102,6 +102,9 @@ struct View {
     /// The project and thread it's shown for: sent again with each remount.
     project: Option<String>,
     thread: Option<String>,
+    /// The slot of another view it fills, for a panel a panel mounts: it
+    /// mounts with its parent, which stands in for the catalog.
+    slot: Option<proto::SlotOf>,
     /// The Mac didn't offer it (refused as not offered, or its catalog
     /// dropped it): mounted again when a catalog offers it.
     waiting: bool,
@@ -216,6 +219,7 @@ impl Mounted {
     // The app asks
 
     /// Mount a view; returns its handle and the request to send.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mount(
         &mut self,
         show: String,
@@ -224,6 +228,7 @@ impl Mounted {
         height: f32,
         project: Option<String>,
         thread: Option<String>,
+        slot: Option<proto::SlotOf>,
     ) -> (u64, Request) {
         self.next += 1;
         let view = self.next;
@@ -235,6 +240,7 @@ impl Mounted {
             height,
             project,
             thread,
+            slot,
             waiting: false,
             tree: None,
             inputs: HashMap::new(),
@@ -267,6 +273,14 @@ impl Mounted {
         self.commands_dirty.remove(&view);
         let waiting = gone.waiting;
         self.forget_scenes_of(gone);
+        // The panels in its slots go with it, on the Mac too.
+        let children: Vec<u64> = (self.views.iter())
+            .filter(|(_, v)| v.slot.as_ref().is_some_and(|s| s.parent == view))
+            .map(|(id, _)| *id)
+            .collect();
+        for child in children {
+            self.unmount(child);
+        }
         // A waiting view isn't mounted on the Mac.
         (!waiting).then_some(Request::UnmountView { view })
     }
@@ -425,27 +439,41 @@ impl Mounted {
         }
         let changed = self.set_catalog(catalog.unwrap_or_default());
         // Waiting ones only if this Mac offers them now.
-        let mounts = (self.views.iter_mut())
-            .filter(|(_, v)| !v.waiting || offered(&self.catalog, v))
-            .map(|(id, v)| {
-                v.waiting = false;
-                v.remount();
-                mount_request(*id, v)
-            })
-            .collect();
+        let mounts = self.remount_where(|v| !v.waiting).into_iter().map(|(_, r)| r).collect();
         (mounts, changed)
     }
 
     /// The catalog changed: the waiting views it offers now, to mount again.
     pub(crate) fn remount_offered(&mut self) -> Vec<(u64, Request)> {
-        (self.views.iter_mut())
-            .filter(|(_, v)| v.waiting && offered(&self.catalog, v))
-            .map(|(id, v)| {
+        self.remount_where(|_| false)
+    }
+
+    /// Mount again the views `mounted` says were, and the waiting ones
+    /// offered now, in the order they were mounted: a panel in a slot after
+    /// its parent, and only with it (else it waits for it).
+    fn remount_where(&mut self, mounted: impl Fn(&View) -> bool) -> Vec<(u64, Request)> {
+        let mut requests = Vec::new();
+        let ids: Vec<u64> = self.views.keys().copied().collect();
+        for id in ids {
+            let Some(v) = self.views.get(&id) else { continue };
+            let was = mounted(v);
+            let again = match &v.slot {
+                Some(slot) => {
+                    (v.waiting || was) && self.views.get(&slot.parent).is_some_and(|p| !p.waiting)
+                }
+                None => was || (v.waiting && offered(&self.catalog, v)),
+            };
+            let Some(v) = self.views.get_mut(&id) else { continue };
+            if again {
                 v.waiting = false;
                 v.remount();
-                (*id, mount_request(*id, v))
-            })
-            .collect()
+                requests.push((id, mount_request(id, v)));
+            } else if was && v.slot.is_some() {
+                // Its parent didn't come back: it waits for it.
+                v.waiting = true;
+            }
+        }
+        requests
     }
 
     /// Whether it changed.
@@ -731,6 +759,7 @@ impl View {
             height: 0.,
             project: None,
             thread: None,
+            slot: None,
             waiting: false,
             tree: None,
             inputs: HashMap::new(),
@@ -851,6 +880,7 @@ fn mount_request(view: u64, v: &View) -> Request {
         form_factor: proto::FormFactor::Phone,
         project: v.project.clone(),
         thread: v.thread.clone(),
+        slot: v.slot.clone(),
     }
 }
 

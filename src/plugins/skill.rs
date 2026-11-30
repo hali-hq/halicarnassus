@@ -513,6 +513,13 @@ Read these before writing code:
   phone. `.phone_only("<panel>")` / `.phone_only_in("<panel>", scope)` instead makes a panel the
   phone's alone (`surface-info.desktop` false): ⌘K, pane pickers, `host::surfaces()` and
   `hal panels` leave it out on the Mac, and opening `panel:<id>` there shows why not.
+- Panels in panels on the phone: a `mount(..)` in a phone view works there too, for a panel
+  with a phone layout (others show "has no phone layout"). The app mounts that panel as a
+  view of its own (its `view.form_factor`, `view.project` and `view.thread` its parent's),
+  sized to the slot's box (`.h_auto()`: as tall as it draws), and its taps go to it.
+  `.phone_layout("<panel>")` gives a panel a phone layout without listing it on the phone,
+  for one shown only inside others. A panel can't show inside itself there, and slots nest 4
+  deep at most.
 - Terminals: with `"process"` in the manifest's `capabilities`, spawn a process with
   `host::process_spawn(id, &SpawnOptions {{ pty: Some((24, 80)), .. }})` (an empty `command` is
   the user's login shell) and show it with `terminal(id)`. The host does the emulation, keys,

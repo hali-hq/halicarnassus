@@ -1058,6 +1058,11 @@ interface types {
         /// after the project's. `view-info.thread` is the thread, and
         /// `project` its project.
         thread,
+        /// Not listed: shown on the phone only inside another panel that
+        /// mounts it (a `slot`), with that panel's project and thread. A
+        /// panel needs a phone layout (`form-factors`) for a phone's slot to
+        /// show it at all.
+        nested,
     }
 
     /// A kind of reference a plugin can show, and the panel that shows it.

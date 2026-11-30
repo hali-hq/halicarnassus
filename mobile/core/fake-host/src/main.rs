@@ -1386,7 +1386,20 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             form_factor,
             project,
             thread,
+            slot,
         } => {
+            if form_factor == hal_remote_proto::FormFactor::Desktop {
+                return err("A phone can't mount a view as the Mac's.");
+            }
+            if let Some(slot) = slot {
+                return match w.views.mount_slot(conn, view, slot, show, props, width) {
+                    Ok(frames) => {
+                        w.send_to_conn(conn, frames);
+                        ok(Response::Done)
+                    }
+                    Err(e) => err(&e),
+                };
+            }
             if let Some(p) = &project
                 && !w.projects.iter().any(|known| known.path == *p)
             {

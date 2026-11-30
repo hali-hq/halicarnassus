@@ -135,6 +135,7 @@
     <string name="diagram_offline">Offline — showing source</string>
     <string name="diagram_unavailable">Diagram unavailable</string>
     <string name="plugin_unsupported">Update the app to show %1$s</string>
+    <string name="plugin_slot_gone">Can\'t show this panel here: %1$s</string>
     <string name="action_expand">Show details</string>
     <string name="action_collapse">Hide details</string>
     <string name="action_show_all">Show all</string>

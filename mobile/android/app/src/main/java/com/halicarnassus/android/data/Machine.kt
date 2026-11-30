@@ -521,6 +521,27 @@ class Machine internal constructor(
         thread: String? = null,
     ): Pair<ULong, StateFlow<MountedViewState>>? {
         val handle = orNull { client.mountView(show, props, widthDp, heightDp, project, thread) } ?: return null
+        return track(handle)
+    }
+
+    /**
+     * Mount the panel in slot [slot] of view [parent] (a `UiKind.Slot` of its
+     * tree) and return its handle plus a [StateFlow] of its trees. It goes with
+     * its parent. Main thread only.
+     */
+    fun mountSlot(
+        parent: ULong,
+        slot: String,
+        show: String,
+        props: String,
+        widthDp: Float,
+        heightDp: Float = 0f,
+    ): Pair<ULong, StateFlow<MountedViewState>>? {
+        val handle = orNull { client.mountSlot(parent, slot, show, props, widthDp, heightDp) } ?: return null
+        return track(handle)
+    }
+
+    private fun track(handle: ULong): Pair<ULong, StateFlow<MountedViewState>> {
         val flow = MutableStateFlow<MountedViewState>(MountedViewState.Loading)
         mountedViews[handle] = flow
         viewRows[handle] = MutableStateFlow(emptyMap())

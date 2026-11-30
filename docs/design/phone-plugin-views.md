@@ -625,3 +625,79 @@ filter `text-input` and a "new issue" one that submits, a lazy list of issues, a
 picker `overlay`, commands (`New issue`, `Refresh`, a toggle), a "Run checks" button that
 needs a capability the fake Mac refuses, and "Start thread" that makes a thread and sends
 `OpenThread`. `panel:fake/console` shows a terminal and a file.
+
+## Panels in panels (T-dh55)
+
+A plugin view that mounts another panel (`mount(ref, slot_id, props)`, a `slot` node) draws
+that panel on the phone too, as the Mac's window does. The phone mounts it as a view of its
+own, so it renders, re-renders and takes taps exactly like a top-level one.
+
+```mermaid
+sequenceDiagram
+    participant A as Phone app
+    participant C as mobile/core
+    participant R as Mac: remote views
+    R-->>C: View {parent, nodes: [.., Slot {id, show, props}]}
+    C-->>A: UiKind::Slot {id, show, props, fit}
+    A->>C: mount_slot(parent, id, show, props, width, height)
+    C->>R: MountView {view, show, props, .., slot: {parent, id}}
+    R->>R: parent's tree shows that slot? no cycle, not too deep?
+    R-->>C: View {view, ..}: drawn in the slot's box
+```
+
+### Protocol
+
+- `NodeKind::Slot` gains `props: Option<String>`. None from an older Mac: the core keeps
+  drawing a placeholder there, since that Mac can't take the mount.
+- `MountView` gains `slot: Option<SlotOf { parent, id }>` (absent from an older phone).
+- A `MountView` with `form_factor: Desktop` is refused, top-level or in a slot: a phone's
+  view never gets the Mac window's layout.
+
+### The Mac
+
+- The catalog isn't asked: the parent's current or previous tree, or a list row the phone
+  was sent, must show slot `id` with that `show` and `props` (exact), so the phone can only
+  mount what a plugin it may see mounts. The parent's project, thread and form factor are
+  the child's, whatever the phone sends.
+- **Phone layouts only:** the panel must have a phone layout (`form-factors` has `phone` or
+  `tablet`), else "has no phone layout". A panel written for the Mac's window would get
+  phone taps it doesn't expect. A panel meant only for other panels' slots declares
+  `.phone_layout(panel)` in the SDK: WIT `panel-scope::nested`, so it has the phone form
+  factor but `phone_panels` (the catalog) leaves it out. `hal.usage/card` stays Mac-only (it's
+  a Settings card; the phone has its own Allowance panel), so a phone's slot refuses it.
+- `panel:` references are looked up by the parent's project (`panel_for_project`), not the
+  Mac's active thread, and phone-only panels count (T-jd8z). Other kinds go through
+  `resolve_reference`. Window panels are refused, as `build_slot` does.
+- **Cycles:** a panel whose plugin and surface any view around it shows is refused ("can't
+  show inside itself"), and slots nest `MAX_SLOT_DEPTH` (4) deep at most. The Mac's own
+  window has neither check.
+- **Limits:** a child is a view like any other, so it counts against the 64.
+- **Before the plugins load** (a restart in place, the phone back first): a slot whose panel
+  isn't found yet is taken and waits (`pending`), drawing nothing. Every plugin change
+  (`set_catalog`) wakes it. Once the registry is ready it's checked as above, then drawn,
+  or ended with why.
+- **Lifetime:** a child goes with its parent. Unmounted by the phone: silently (the phone
+  drops it too). Ended by the Mac (catalog, project or thread gone, plugin failed): each
+  child gets its own `ViewGone`, with the parent's `not_offered`. Children of a view whose
+  trees (current and previous) stop showing their slot end for good.
+
+### The core
+
+`HalClient::mount_slot(parent, slot, show, props, width, height)`. `UiKind::Slot { id,
+show, props, fit }`, `fit` being the plugin's `h_auto` (mount with height 0). The core
+remounts a child after its parent (after a reconnect or when the catalog brings the parent
+back), keeps it waiting while the parent waits, and unmounting the parent forgets its
+children.
+
+### The app
+
+`PluginSlotNode` (`PluginSlot.kt`) mounts once the slot's box has a width, reports whole-dp
+width (and height unless `fit`) with `resize_view`, draws the child's tree with
+`PluginViewTree` (so taps go to the child's handle), and unmounts on dispose, including when
+`show` or `props` change. A refused mount shows its reason in faint text.
+
+### The fake host
+
+The kitchen sink has a "Panels in slots" section: `panel:fake/card` fitting its content, the
+same card in a 120 dp box (each counts its own taps), and a slot showing the kitchen sink
+itself, which the fake Mac refuses as a cycle. Its older-Mac slot placeholder stays.
