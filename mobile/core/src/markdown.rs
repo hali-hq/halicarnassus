@@ -2,9 +2,16 @@
 //!
 //! Blocks nest (quotes, list items); inline text is flattened to runs of one
 //! style ([`MdSpan`]), which is what both UI toolkits' styled strings take.
+//!
+//! Markdown written for the web ([`parse_web`]) also draws the HTML GitHub
+//! allows, as the Mac does (see [`html`]); elsewhere HTML is text.
+
+mod html;
 
 use hal_remote_proto::FenceClaim;
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Alignment, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
+};
 
 /// A block of markdown.
 #[derive(Clone, Debug, PartialEq, uniffi::Enum)]
@@ -42,6 +49,29 @@ pub enum MdBlock {
         rows: Vec<MdRow>,
     },
     Rule,
+    /// `<details>` in web markdown: `summary` (empty without a
+    /// `<summary>`) on a row that folds `blocks` away, folded unless `open`.
+    Details {
+        summary: Vec<MdSpan>,
+        blocks: Vec<MdBlock>,
+        open: bool,
+    },
+}
+
+/// A web picture in web markdown (`<img>`, `![](https://…)`), drawn in its
+/// span's place: a review bot's badge in a line of text, a screenshot on a
+/// line of its own. Its span's text is its alt text, shown while it loads,
+/// if it can't, or when `image` is missing.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct MdPicture {
+    /// The ref the Mac serves it under, for [`crate::HalClient::image`].
+    /// None from an older Mac, or past the Mac's limit.
+    pub image: Option<String>,
+    /// Its `width` and `height` in px (dp on the phone), when the HTML
+    /// gives them. With neither, draw it at its own size, no wider than the
+    /// line; in a line of text, as tall as the text.
+    pub width: Option<f32>,
+    pub height: Option<f32>,
 }
 
 /// What to pass [`crate::HalClient::mount_view`] for a code block a plugin
@@ -88,6 +118,10 @@ pub struct MdSpan {
     pub strike: bool,
     /// Inline code.
     pub code: bool,
+    /// Smaller text: `<sub>`, `<sup>` and `<small>` in web markdown.
+    pub small: bool,
+    /// A picture drawn in place of `text` (see [`MdPicture`]).
+    pub picture: Option<MdPicture>,
     /// Where it links to (a link, or an image drawn as its alt text):
     /// always `http://` or `https://`.
     pub link: Option<String>,
@@ -102,7 +136,11 @@ pub struct MdSpan {
 
 impl MdSpan {
     fn same_style(&self, other: &MdSpan) -> bool {
-        self.bold == other.bold
+        // A picture is a span of its own.
+        self.picture.is_none()
+            && other.picture.is_none()
+            && self.small == other.small
+            && self.bold == other.bold
             && self.italic == other.italic
             && self.strike == other.strike
             && self.code == other.code
@@ -136,14 +174,46 @@ pub fn parse_for_view(text: &str, link_action: Option<&str>) -> Vec<MdBlock> {
     parse_with(text, Builder { link_action, ..Builder::default() })
 }
 
+/// Parse a plugin view's markdown written for the web (a GitHub comment),
+/// as the Mac's `Document::for_web` reads it: its HTML is drawn (folding
+/// `<details>`, `<br>`, styles, links, pictures), and its web pictures are
+/// [`MdPicture`]s, with the refs in `pictures` (URL as written, image ref).
+/// `link_action` as for [`parse_for_view`].
+pub fn parse_web(
+    text: &str,
+    link_action: Option<&str>,
+    pictures: &[(String, String)],
+) -> Vec<MdBlock> {
+    parse_with(text, Builder { link_action, web: true, pictures, ..Builder::default() })
+}
+
 fn parse_with(text: &str, mut builder: Builder<'_>) -> Vec<MdBlock> {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
-        if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) = &event {
-            builder.closed = fence_closed(text.get(range).unwrap_or_default());
+    let mut parser = Parser::new_ext(text, options).into_offset_iter();
+    while let Some((event, range)) = parser.next() {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
+                builder.closed = fence_closed(text.get(range).unwrap_or_default());
+                builder.event(event);
+            }
+            // A block of HTML is read whole, as the Mac does: its tags
+            // span its lines.
+            Event::Start(Tag::HtmlBlock) if builder.web => {
+                let mut raw = String::new();
+                for (part, _) in parser.by_ref() {
+                    match part {
+                        Event::End(TagEnd::HtmlBlock) => break,
+                        Event::Html(text) => raw.push_str(&text),
+                        _ => {}
+                    }
+                }
+                builder.html(&raw);
+                builder.flush();
+            }
+            Event::Html(raw) | Event::InlineHtml(raw) if builder.web => builder.html(&raw),
+            event => builder.event(event),
         }
-        builder.event(event);
     }
     builder.finish()
 }
@@ -177,10 +247,26 @@ fn fence_mount(fences: &[FenceClaim], language: &str, code: &str) -> Option<Fenc
 /// What's being filled in, innermost last.
 enum Open {
     Quote(Vec<MdBlock>),
-    List { ordered: bool, start: u64, items: Vec<MdListItem> },
+    List {
+        ordered: bool,
+        start: u64,
+        items: Vec<MdListItem>,
+    },
     Item(MdListItem),
-    Table { alignments: Vec<MdAlign>, header: Vec<MdCell>, rows: Vec<MdRow> },
+    Table {
+        alignments: Vec<MdAlign>,
+        header: Vec<MdCell>,
+        rows: Vec<MdRow>,
+    },
     Row(Vec<MdCell>),
+    /// An HTML `<details>`: its `<summary>`, once read.
+    Details {
+        summary: Option<Vec<MdSpan>>,
+        blocks: Vec<MdBlock>,
+        open: bool,
+    },
+    /// A `<summary>` being read, directly in a [`Open::Details`].
+    Summary(Vec<MdBlock>),
 }
 
 #[derive(Default)]
@@ -191,6 +277,18 @@ struct Builder<'i> {
     fences: &'i [FenceClaim],
     /// A plugin view's `link` handler action.
     link_action: Option<&'i str>,
+    /// Markdown written for the web: HTML is drawn, web pictures are
+    /// pictures.
+    web: bool,
+    /// The refs of its web pictures, by URL as written.
+    pictures: &'i [(String, String)],
+    /// A web picture's `![…]` being read: its URL, and its alt text so far.
+    alt: Option<(String, String)>,
+    /// Pictures inside that alt text, read as text.
+    alt_nested: u32,
+    /// `<details>` opened past [`MAX_DEPTH`] (or in a table), not yet
+    /// closed: their content goes in what's around them.
+    details_skipped: usize,
     /// Whether the fenced block starting now is closed.
     closed: bool,
     root: Vec<MdBlock>,
@@ -203,6 +301,13 @@ struct Builder<'i> {
     bold: u32,
     italic: u32,
     strike: u32,
+    /// Open `<code>` and `<sub>`-like tags.
+    code_tags: u32,
+    small: u32,
+    /// Open `<pre>`s: their text keeps its white space.
+    pre: u32,
+    /// Open HTML `<a>`s: only these does `</a>` close, not a markdown link.
+    html_links: u32,
     /// Open links' targets (`None` for one that isn't a web link), the
     /// pictures on the Mac they point to, and the actions they fire.
     links: Vec<(Option<String>, Option<String>, Option<String>)>,
@@ -302,6 +407,10 @@ impl Builder<'_> {
             Tag::Emphasis => self.italic += 1,
             Tag::Strong => self.bold += 1,
             Tag::Strikethrough => self.strike += 1,
+            Tag::Image { .. } if self.alt.is_some() => self.alt_nested += 1,
+            Tag::Image { ref dest_url, .. } if self.web && is_web(dest_url) => {
+                self.alt = Some((dest_url.to_string(), String::new()));
+            }
             Tag::Link { ref dest_url, .. } | Tag::Image { ref dest_url, .. } => {
                 let is_link = matches!(tag, Tag::Link { .. });
                 // Only web links are tappable: a transcript mustn't carry
@@ -332,18 +441,14 @@ impl Builder<'_> {
     fn end(&mut self, tag: TagEnd) {
         match tag {
             TagEnd::Paragraph | TagEnd::HtmlBlock => self.flush(),
-            TagEnd::Heading(level) => {
-                let spans = std::mem::take(&mut self.spans);
-                if !spans.is_empty() {
-                    self.push(MdBlock::Heading { level: heading_level(level), spans });
-                }
-            }
+            TagEnd::Heading(level) => self.heading(heading_level(level)),
             TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item if self.skipped > 0 => {
                 self.flush();
                 self.skipped -= 1;
             }
             TagEnd::BlockQuote(_) => {
                 self.flush();
+                self.close_html();
                 if let Some(Open::Quote(blocks)) = self.open.pop() {
                     self.push(MdBlock::Quote { blocks });
                 }
@@ -362,12 +467,14 @@ impl Builder<'_> {
             }
             TagEnd::List(_) => {
                 self.flush();
+                self.close_html();
                 if let Some(Open::List { ordered, start, items }) = self.open.pop() {
                     self.push(MdBlock::ItemList { ordered, start, items });
                 }
             }
             TagEnd::Item => {
                 self.flush();
+                self.close_html();
                 if let Some(Open::Item(item)) = self.open.pop()
                     && let Some(Open::List { items, .. }) = self.open.last_mut()
                 {
@@ -402,6 +509,12 @@ impl Builder<'_> {
             TagEnd::Emphasis => self.italic = self.italic.saturating_sub(1),
             TagEnd::Strong => self.bold = self.bold.saturating_sub(1),
             TagEnd::Strikethrough => self.strike = self.strike.saturating_sub(1),
+            TagEnd::Image if self.alt_nested > 0 => self.alt_nested -= 1,
+            TagEnd::Image if self.alt.is_some() => {
+                if let Some((url, alt)) = self.alt.take() {
+                    self.picture(&url, alt, None, None);
+                }
+            }
             TagEnd::Link | TagEnd::Image => {
                 self.links.pop();
             }
@@ -419,36 +532,248 @@ impl Builder<'_> {
         self.skipped > 0 || self.open.len() >= MAX_DEPTH
     }
 
-    /// Add inline text in the current style, joining it to the run before
-    /// when that has the same style.
-    fn text(&mut self, text: &str, code: bool) {
-        if text.is_empty() {
-            return;
-        }
-        let span = MdSpan {
+    /// An empty span in the current style.
+    fn span(&self, code: bool) -> MdSpan {
+        MdSpan {
             text: String::new(),
             bold: self.bold > 0,
             italic: self.italic > 0,
             strike: self.strike > 0,
-            code,
+            code: code || self.code_tags > 0,
+            small: self.small > 0,
+            picture: None,
             link: self.links.last().and_then(|(link, _, _)| link.clone()),
             image: self.links.last().and_then(|(_, image, _)| image.clone()),
             action: self.links.last().and_then(|(_, _, action)| action.clone()),
-        };
+        }
+    }
+
+    /// Add inline text in the current style, joining it to the run before
+    /// when that has the same style. In a web picture's `![…]`, it's the
+    /// picture's alt text.
+    fn text(&mut self, text: &str, code: bool) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some((_, alt)) = &mut self.alt {
+            alt.push_str(text);
+            return;
+        }
+        let span = self.span(code);
         match self.spans.last_mut() {
             Some(last) if last.same_style(&span) => last.text.push_str(text),
             _ => self.spans.push(MdSpan { text: text.to_owned(), ..span }),
         }
     }
 
+    /// A picture at `src`, with its `alt` text: a [`MdPicture`] if it's on
+    /// the web, else its alt text, as the Mac draws it in web markdown.
+    fn picture(&mut self, src: &str, alt: String, width: Option<f32>, height: Option<f32>) {
+        if !is_web(src) {
+            self.text(&alt, false);
+            return;
+        }
+        let image = self.pictures.iter().find(|(url, _)| url == src).map(|(_, r)| r.clone());
+        let span = MdSpan {
+            text: alt,
+            picture: Some(MdPicture { image, width, height }),
+            ..self.span(false)
+        };
+        self.spans.push(span);
+    }
+
     /// Put loose inline text (a tight list item's, a paragraph's) in a
-    /// paragraph of its own.
+    /// paragraph of its own. Only white space (between HTML tags) is
+    /// dropped.
     fn flush(&mut self) {
-        if self.spans.is_empty() {
+        if blank(&self.spans) {
+            self.spans.clear();
             return;
         }
         let spans = std::mem::take(&mut self.spans);
         self.push(MdBlock::Paragraph { spans });
+    }
+
+    /// End a heading: the text since it started.
+    fn heading(&mut self, level: u8) {
+        let spans = std::mem::take(&mut self.spans);
+        if !blank(&spans) {
+            self.push(MdBlock::Heading { level, spans });
+        }
+    }
+
+    /// The HTML pulldown found (see [`parse_web`]).
+    fn html(&mut self, raw: &str) {
+        for item in html::translate(raw) {
+            self.html_item(item);
+        }
+    }
+
+    fn html_item(&mut self, item: html::Item) {
+        use html::Item;
+        // A table cell's text is all it has: blocks can't go in it.
+        let in_row = matches!(self.open.last(), Some(Open::Row(_)));
+        match item {
+            Item::Text(text) => self.html_text(&text),
+            Item::Break => self.text("\n", false),
+            Item::Style(style, on) => {
+                let count = match style {
+                    html::Style::Bold => &mut self.bold,
+                    html::Style::Italic => &mut self.italic,
+                    html::Style::Strike => &mut self.strike,
+                    html::Style::Code => &mut self.code_tags,
+                    html::Style::Small => &mut self.small,
+                };
+                *count = if on { count.saturating_add(1) } else { count.saturating_sub(1) };
+            }
+            Item::LinkStart(href) => {
+                self.html_links += 1;
+                self.start(Tag::Link {
+                    link_type: LinkType::Inline,
+                    dest_url: href.into(),
+                    title: "".into(),
+                    id: "".into(),
+                });
+            }
+            Item::LinkEnd if self.html_links > 0 => {
+                self.html_links -= 1;
+                self.links.pop();
+            }
+            // A stray `</a>`.
+            Item::LinkEnd => {}
+            Item::Pre(open) if in_row => {
+                self.pre = if open { self.pre + 1 } else { self.pre.saturating_sub(1) };
+            }
+            Item::Pre(true) => {
+                self.flush();
+                self.pre += 1;
+            }
+            // A stray `</pre>` (none open) closes nothing.
+            Item::Pre(false) if self.pre == 0 => {}
+            Item::Pre(false) => {
+                self.pre -= 1;
+                let spans = std::mem::take(&mut self.spans);
+                let code: String = spans.iter().map(|s| s.text.as_str()).collect();
+                // As in a browser, a newline right after `<pre>` isn't shown.
+                let code = code.strip_prefix('\n').unwrap_or(&code).trim_end_matches('\n');
+                if !code.trim().is_empty() {
+                    self.push(MdBlock::Code { language: None, code: code.to_owned(), fence: None });
+                }
+            }
+            Item::Picture { src, alt, width, height } => self.picture(&src, alt, width, height),
+            Item::Details { .. } if in_row || self.too_deep() => {
+                self.html_text(" ");
+                self.details_skipped += 1;
+            }
+            Item::DetailsEnd if self.details_skipped > 0 => {
+                self.html_text(" ");
+                self.details_skipped -= 1;
+            }
+            Item::Rule
+            | Item::Block
+            | Item::Heading(..)
+            | Item::Details { .. }
+            | Item::DetailsEnd
+            | Item::Summary
+            | Item::SummaryEnd
+                if in_row =>
+            {
+                self.html_text(" ");
+            }
+            Item::Rule => {
+                self.flush();
+                self.push(MdBlock::Rule);
+            }
+            Item::Block | Item::Heading(_, true) => self.flush(),
+            Item::Heading(level, false) => self.heading(level),
+            Item::Details { open } => {
+                self.flush();
+                self.open.push(Open::Details { summary: None, blocks: Vec::new(), open });
+            }
+            Item::DetailsEnd => {
+                self.flush();
+                if matches!(self.open.last(), Some(Open::Summary(_))) {
+                    self.close_top();
+                }
+                if matches!(self.open.last(), Some(Open::Details { .. })) {
+                    self.close_top();
+                }
+            }
+            // A summary is the first in its details; another is a paragraph.
+            Item::Summary => {
+                self.flush();
+                if matches!(self.open.last(), Some(Open::Details { summary: None, .. })) {
+                    self.open.push(Open::Summary(Vec::new()));
+                }
+            }
+            Item::SummaryEnd => {
+                self.flush();
+                if matches!(self.open.last(), Some(Open::Summary(_))) {
+                    self.close_top();
+                }
+            }
+        }
+    }
+
+    /// HTML's text, its runs of white space one space, as a browser (and
+    /// the Mac) draws it.
+    fn html_text(&mut self, text: &str) {
+        if self.pre > 0 {
+            self.text(text, true);
+            return;
+        }
+        let mut space = self.spans.last().is_none_or(|s| s.text.ends_with(char::is_whitespace));
+        let mut collapsed = String::with_capacity(text.len());
+        for c in text.chars() {
+            if c.is_ascii_whitespace() {
+                if !space {
+                    collapsed.push(' ');
+                }
+                space = true;
+            } else {
+                collapsed.push(c);
+                space = false;
+            }
+        }
+        self.text(&collapsed, false);
+    }
+
+    /// Close the `<details>` and `<summary>` left open on top, so what
+    /// opened before them (a list item, a quote) can close.
+    fn close_html(&mut self) {
+        while matches!(self.open.last(), Some(Open::Details { .. } | Open::Summary(_))) {
+            self.flush();
+            self.close_top();
+        }
+    }
+
+    /// Close the [`Open::Details`] or [`Open::Summary`] on top.
+    fn close_top(&mut self) {
+        match self.open.pop() {
+            Some(Open::Summary(blocks)) => {
+                let mut spans: Vec<MdSpan> = Vec::new();
+                for block in blocks {
+                    if let MdBlock::Paragraph { spans: more }
+                    | MdBlock::Heading { spans: more, .. } = block
+                    {
+                        if !spans.is_empty() {
+                            spans.push(MdSpan { text: " ".into(), ..MdSpan::default() });
+                        }
+                        spans.extend(more);
+                    }
+                }
+                match self.open.last_mut() {
+                    Some(Open::Details { summary: summary @ None, .. }) => *summary = Some(spans),
+                    _ if !spans.is_empty() => self.push(MdBlock::Paragraph { spans }),
+                    _ => {}
+                }
+            }
+            Some(Open::Details { summary, blocks, open }) => {
+                self.push(MdBlock::Details { summary: summary.unwrap_or_default(), blocks, open });
+            }
+            Some(other) => self.open.push(other),
+            None => {}
+        }
     }
 
     /// Add a finished block to whatever is open.
@@ -456,6 +781,7 @@ impl Builder<'_> {
         match self.open.last_mut() {
             Some(Open::Quote(blocks)) => blocks.push(block),
             Some(Open::Item(item)) => item.blocks.push(block),
+            Some(Open::Details { blocks, .. } | Open::Summary(blocks)) => blocks.push(block),
             // Blocks don't go straight in lists, tables or rows; markdown
             // that parses never puts them there.
             Some(Open::List { .. } | Open::Table { .. } | Open::Row(_)) | None => {
@@ -469,6 +795,7 @@ impl Builder<'_> {
         if let Some((language, code, _)) = self.code.take() {
             self.push(MdBlock::Code { language, code, fence: None });
         }
+        self.close_html();
         self.root
     }
 }
@@ -478,6 +805,18 @@ impl Builder<'_> {
 fn handled_link(url: &str, web: bool) -> bool {
     let url = url.trim();
     !web && !url.is_empty() && !url.starts_with("thread:") && !url.starts_with("file:")
+}
+
+/// Whether a picture's `src` is on the web, as the Mac's markdown decides
+/// it: only these are pictures, and only these the Mac fetches.
+fn is_web(src: &str) -> bool {
+    let lower = src.get(..8).unwrap_or(src).to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Whether `spans` show nothing: white space, and no picture.
+fn blank(spans: &[MdSpan]) -> bool {
+    spans.iter().all(|s| s.picture.is_none() && s.text.trim().is_empty())
 }
 
 /// `url` if it's an `http(s)` link, else nothing.
@@ -667,5 +1006,214 @@ mod tests {
         assert_eq!(mount.show, "panel:hal.diagrams/fence");
         let props: serde_json::Value = serde_json::from_str(&mount.props).unwrap();
         assert_eq!(props, serde_json::json!({"lang": "mermaid", "source": "graph \"x\""}));
+    }
+
+    const BADGE: &str = "https://greptile-static-assets.s3.amazonaws.com/badges/p1.svg?v=7";
+
+    fn web(text: &str) -> Vec<MdBlock> {
+        parse_web(text, None, &[(BADGE.to_owned(), "w:1".to_owned())])
+    }
+
+    /// Each span's text, a picture's as `[alt]`.
+    fn texts(spans: &[MdSpan]) -> String {
+        spans
+            .iter()
+            .map(|s| match &s.picture {
+                Some(_) => format!("[{}]", s.text),
+                None => s.text.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_greptile_review_folds_and_draws_its_badges() {
+        let review = format!(
+            "<a href=\"#\"><img alt=\"P1\" src=\"{BADGE}\" align=\"top\"></a> **Missing null check**\n\n\
+             The value can be `None` here.<br>See <a href=\"https://x.y/doc\">the docs</a>.\n\n\
+             <details><summary><b>Prompt To Fix With AI</b></summary>\n\n\
+             `````markdown\nThis is a comment left during a code review.\n<img src=x>\n`````\n\n\
+             </details>\n\n\
+             <!-- greptile_comment -->\n\n\
+             <sub>Reviewed by <a href=\"https://greptile.com\">Greptile</a></sub>"
+        );
+        let blocks = web(&review);
+        let [
+            MdBlock::Paragraph { spans: title },
+            MdBlock::Paragraph { spans: body },
+            MdBlock::Details { summary, blocks: folded, open: false },
+            MdBlock::Paragraph { spans: footer },
+        ] = &blocks[..]
+        else {
+            panic!("{blocks:#?}")
+        };
+        assert_eq!(texts(title), "[P1] Missing null check");
+        let badge = title[0].picture.as_ref().unwrap();
+        assert_eq!(badge.image.as_deref(), Some("w:1"));
+        assert_eq!((badge.width, badge.height), (None, None));
+        assert_eq!(title[0].link, None, "`#` isn't a web link");
+        assert!(title[2].bold);
+        assert_eq!(texts(body), "The value can be None here.\nSee the docs.");
+        assert!(body[1].code);
+        assert_eq!(body[3].link.as_deref(), Some("https://x.y/doc"));
+        assert_eq!(texts(summary), "Prompt To Fix With AI");
+        assert!(summary[0].bold);
+        // Code stays literal, HTML and all.
+        let [MdBlock::Code { code, .. }] = &folded[..] else { panic!("{folded:?}") };
+        assert!(code.contains("<img src=x>"));
+        // The comment is gone; the footer is small, its link a link.
+        assert_eq!(texts(footer), "Reviewed by Greptile");
+        assert!(footer.iter().all(|s| s.small));
+        assert_eq!(footer[1].link.as_deref(), Some("https://greptile.com"));
+    }
+
+    #[test]
+    fn a_greptile_summary_keeps_its_table_in_details() {
+        let summary = "<h3>Greptile Summary</h3>\n\nAdds a cache.\n\n\
+            <details open><summary><h3>Important Files Changed</h3></summary>\n\n\
+            | Filename | Overview |\n|---|---|\n| src/a.rs | Adds <b>X</b><br>and Y |\n\n\
+            </details>\n\n<h3>Sequence</h3>";
+        let blocks = web(summary);
+        let [
+            MdBlock::Heading { level: 3, spans: title },
+            MdBlock::Paragraph { .. },
+            MdBlock::Details { summary, blocks: inside, open: true },
+            MdBlock::Heading { level: 3, .. },
+        ] = &blocks[..]
+        else {
+            panic!("{blocks:#?}")
+        };
+        assert_eq!(texts(title), "Greptile Summary");
+        assert_eq!(texts(summary), "Important Files Changed");
+        let [MdBlock::Table { rows, .. }] = &inside[..] else { panic!("{inside:?}") };
+        assert_eq!(texts(&rows[0].cells[1].spans), "Adds X\nand Y");
+        assert!(rows[0].cells[1].spans[1].bold);
+    }
+
+    #[test]
+    fn a_dependabot_body_reads_as_on_github() {
+        let body = "Bumps [serde](https://github.com/serde-rs/serde) from 1.0.1 to 1.0.2.\n\
+            <details>\n<summary>Release notes</summary>\n\
+            <p><em>Sourced from <a href=\"https://github.com/serde-rs/serde/releases\">serde's releases</a>.</em></p>\n\
+            <blockquote>\n<h2>v1.0.2</h2>\n<ul>\n<li>Fix a thing (<a href=\"https://github.com/serde-rs/serde/issues/1\">#1</a>)</li>\n</ul>\n</blockquote>\n\
+            </details>\n<details>\n<summary>Commits</summary>\n<ul>\n\
+            <li><a href=\"https://github.com/serde-rs/serde/commit/abc\"><code>abc</code></a> Release 1.0.2</li>\n</ul>\n</details>\n<br />\n\n\n\
+            [![Dependabot compatibility score](https://dependabot-badges.githubapp.com/badges/compatibility_score?dependency-name=serde)](https://docs.github.com/x)\n\n\
+            Dependabot will resolve any conflicts with this PR.";
+        let blocks = web(body);
+        let [
+            MdBlock::Paragraph { spans: bumps },
+            MdBlock::Details { summary: notes, blocks: release, open: false },
+            MdBlock::Details { summary: commits, blocks: list, .. },
+            MdBlock::Paragraph { spans: score },
+            MdBlock::Paragraph { .. },
+        ] = &blocks[..]
+        else {
+            panic!("{blocks:#?}")
+        };
+        assert_eq!(texts(bumps), "Bumps serde from 1.0.1 to 1.0.2.");
+        assert_eq!(texts(notes), "Release notes");
+        assert_eq!(texts(commits), "Commits");
+        let shown: Vec<String> = release
+            .iter()
+            .map(|b| match b {
+                MdBlock::Paragraph { spans } | MdBlock::Heading { spans, .. } => texts(spans),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(shown, ["Sourced from serde's releases.", "v1.0.2", "Fix a thing (#1)"]);
+        let MdBlock::Paragraph { spans } = &list[0] else { panic!("{list:?}") };
+        assert_eq!(texts(spans), "abc Release 1.0.2");
+        assert!(spans[0].code);
+        assert_eq!(spans[0].link.as_deref(), Some("https://github.com/serde-rs/serde/commit/abc"));
+        // A markdown picture on the web, linked: no ref from this Mac, so
+        // its alt text shows, and it still links.
+        let [picture] = &score[..] else { panic!("{score:?}") };
+        assert_eq!(picture.text, "Dependabot compatibility score");
+        assert_eq!(picture.picture.as_ref().unwrap().image, None);
+        assert_eq!(picture.link.as_deref(), Some("https://docs.github.com/x"));
+    }
+
+    #[test]
+    fn pictures_keep_their_size_and_local_ones_are_alt_text() {
+        let blocks = web(&format!(
+            "<p align=\"center\"><img src=\"{BADGE}\" width=\"40\" alt=\"logo\"></p>\n\n<img src=\"/etc/a.png\" alt=\"local\"> and ![shot](https://x.y/a.png)"
+        ));
+        let [MdBlock::Paragraph { spans: centred }, MdBlock::Paragraph { spans: other }] =
+            &blocks[..]
+        else {
+            panic!("{blocks:#?}")
+        };
+        assert_eq!(centred[0].picture.as_ref().unwrap().width, Some(40.));
+        assert_eq!(texts(other), "local and [shot]");
+    }
+
+    #[test]
+    fn plain_markdown_keeps_html_as_text() {
+        let blocks = parse_for_view("Vec<String> <b>x</b>", None);
+        let MdBlock::Paragraph { spans } = &blocks[0] else { panic!() };
+        assert_eq!(texts(spans), "Vec<String> <b>x</b>");
+    }
+
+    #[test]
+    fn unclosed_and_stray_html_stays_in_shape() {
+        // A details left open in a list item closes with the item.
+        let blocks = web("- <details><summary>A</summary>\n\n  inside\n- next\n\n</details> after");
+        let MdBlock::ItemList { items, .. } = &blocks[0] else { panic!("{blocks:#?}") };
+        assert!(matches!(&items[0].blocks[..], [MdBlock::Details { .. }]), "{items:#?}");
+        assert_eq!(items.len(), 2);
+        // Deep details don't nest past the limit.
+        let deep = web(&"<details>".repeat(10_000));
+        fn depth(blocks: &[MdBlock]) -> usize {
+            blocks
+                .iter()
+                .map(|b| match b {
+                    MdBlock::Details { blocks, .. } => 1 + depth(blocks),
+                    _ => 0,
+                })
+                .max()
+                .unwrap_or(0)
+        }
+        assert!(depth(&deep) <= MAX_DEPTH);
+        // Summaries outside details are text.
+        let blocks = web("<summary>Loose</summary> </details> </summary>");
+        let MdBlock::Paragraph { spans } = &blocks[0] else { panic!("{blocks:#?}") };
+        assert_eq!(texts(spans), "Loose");
+    }
+
+    #[test]
+    fn linked_badges_in_a_renovate_table_are_pictures_that_link() {
+        let body = "| Package | Change | Age | Confidence |\n|---|---|---|---|\n\
+            | [cronstrue](https://cronstrue.netlify.app) | [`3.45.0` -> `3.46.0`](https://renovatebot.com/diffs/npm/cronstrue/3.45.0/3.46.0) | \
+            [![age](https://developer.mend.io/api/mc/badges/age/npm/cronstrue/3.46.0?slim=true)](https://docs.renovatebot.com/merge-confidence/) | \
+            [![confidence](https://developer.mend.io/api/mc/badges/confidence/npm/cronstrue/3.45.0/3.46.0?slim=true)](https://docs.renovatebot.com/merge-confidence/) |";
+        let age = "https://developer.mend.io/api/mc/badges/age/npm/cronstrue/3.46.0?slim=true";
+        let blocks = parse_web(body, None, &[(age.to_owned(), "w:age".to_owned())]);
+        let [MdBlock::Table { rows, .. }] = &blocks[..] else { panic!("{blocks:#?}") };
+        let cells = &rows[0].cells;
+        let [badge] = &cells[2].spans[..] else { panic!("{:?}", cells[2]) };
+        assert_eq!(badge.text, "age");
+        assert_eq!(badge.picture.as_ref().unwrap().image.as_deref(), Some("w:age"));
+        assert_eq!(badge.link.as_deref(), Some("https://docs.renovatebot.com/merge-confidence/"));
+        let [other] = &cells[3].spans[..] else { panic!("{:?}", cells[3]) };
+        assert_eq!(other.picture.as_ref().unwrap().image, None, "no ref sent for it");
+    }
+
+    #[test]
+    fn pre_keeps_its_white_space_and_stray_link_ends_keep_links() {
+        let blocks = web("<pre>\nfn main() {\n    x  y\n}\n</pre>");
+        assert_eq!(
+            blocks,
+            [MdBlock::Code {
+                language: None,
+                code: "fn main() {\n    x  y\n}".into(),
+                fence: None
+            }]
+        );
+        let blocks = web("[a </a> b](https://x.y)");
+        let MdBlock::Paragraph { spans } = &blocks[0] else { panic!("{blocks:?}") };
+        assert!(spans.iter().all(|s| s.link.as_deref() == Some("https://x.y")), "{spans:?}");
+        // A stray `</pre>` closes nothing: the text stays a paragraph.
+        let blocks = web("Hello </pre> there");
+        assert!(matches!(&blocks[..], [MdBlock::Paragraph { .. }]), "{blocks:?}");
     }
 }

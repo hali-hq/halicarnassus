@@ -17,8 +17,8 @@ use hal_remote_proto::view::{
     VectorSegment, VectorShape, VectorText, Weight,
 };
 use hal_remote_proto::{
-    Catalog, Event, FenceClaim, ImageRef, InputEvent, LinkOffer, LinkOrigin, MAX_SLOT_DEPTH,
-    MAX_VIEWS, Response, ServerMessage, SlotOf, ViewCommand, ViewNode,
+    Catalog, Event, FenceClaim, ImageRef, InputEvent, LinkOffer, LinkOrigin, LinkedImage,
+    MAX_SLOT_DEPTH, MAX_VIEWS, Response, ServerMessage, SlotOf, ViewCommand, ViewNode,
 };
 
 const DIAGRAMS: &str = "hal.diagrams";
@@ -520,6 +520,31 @@ fn fence_props(props: &str) -> Option<(String, String)> {
     Some((value["lang"].as_str()?.to_owned(), value["source"].as_str()?.to_owned()))
 }
 
+const GREPTILE_BADGE: &str = "https://greptile-static-assets.s3.amazonaws.com/badges/p1.svg?v=7";
+
+/// A pull request's comments as GitHub writes them: a review bot's badges,
+/// folded sections, inline HTML and a dependabot body.
+const GITHUB_HTML: &str = concat!(
+    "<h3>Greptile Summary</h3>\n\n",
+    "<a href=\"https://example.com/finding\"><img alt=\"P1\" src=\"https://greptile-static-assets.s3.amazonaws.com/badges/p1.svg?v=7\" align=\"top\"></a> **Missing null check** in `load()`.<br>",
+    "It reads <b>bold</b>, <i>italic</i>, <code>code</code>, <s>struck</s>, H<sub>2</sub>O and a <a href=\"https://example.com\">link</a>.\n\n",
+    "<details><summary><b>Prompt To Fix With AI</b></summary>\n\n",
+    "```markdown\nThis is a comment left during a code review.\n<img src=literal.png>\n```\n\n",
+    "</details>\n\n",
+    "<details open>\n<summary>Important Files Changed</summary>\n\n",
+    "| Filename | Overview |\n|---|---|\n| src/a.rs | Adds <b>X</b><br>and Y |\n\n",
+    "</details>\n\n",
+    "<p align=\"center\"><img src=\"https://example.com/screenshot.png\" alt=\"A screenshot\" width=\"240\"></p>\n\n",
+    "Bumps [serde](https://github.com/serde-rs/serde) from 1.0.1 to 1.0.2.\n",
+    "<details>\n<summary>Commits</summary>\n<ul>\n",
+    "<li><a href=\"https://github.com/serde-rs/serde/commit/abc\"><code>abc</code></a> Release 1.0.2</li>\n",
+    "</ul>\n</details>\n<br />\n\n",
+    "[![Dependabot compatibility score](https://dependabot-badges.githubapp.com/badges/compatibility_score?dependency-name=serde)](https://docs.github.com/)\n\n",
+    "<img alt=\"A picture that won't load\" src=\"https://example.com/broken.png\">\n\n",
+    "<!-- greptile_comment -->\n",
+    "<sub>Reviewed by <a href=\"https://greptile.com\">Greptile</a></sub>",
+);
+
 // ---------------------------------------------------------------------------
 // Building trees
 
@@ -878,7 +903,19 @@ fn kitchen_sink(width: f32) -> (Vec<ViewNode>, Vec<(String, VectorScene)>) {
     t.on(md, EventKind::Link, "link:");
     let web =
         t.add(NodeKind::WebMarkdown("Web markdown, drawn as **markdown**.".into()), vec![], vec![]);
-    sections.extend([h, md, web]);
+    let github = t.add(NodeKind::WebMarkdown(GITHUB_HTML.into()), vec![], vec![]);
+    // The badge stands in as the app's icon, the screenshot as itself; the
+    // compatibility score has no ref (as from an older Mac) and the broken
+    // one's fetch fails: both show their alt text.
+    t.nodes[github as usize].images = [
+        (GREPTILE_BADGE, "icon"),
+        ("https://example.com/screenshot.png", "screenshot"),
+        ("https://example.com/broken.png", "w:missing"),
+    ]
+    .into_iter()
+    .map(|(target, image)| LinkedImage { target: target.into(), image: ImageRef(image.into()) })
+    .collect();
+    sections.extend([h, md, web, github]);
 
     // Icons, an image, a vector scene, a spinner.
     let h = heading(&mut t, "Icons, image, vector, spinner");

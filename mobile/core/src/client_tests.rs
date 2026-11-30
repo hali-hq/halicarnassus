@@ -185,7 +185,11 @@ fn pairs_then_answers_requests() {
     let image = start(client.image("img".into()));
     let request = mac.last(&fake.take());
     let data_base64 = BASE64.encode([1, 2, 3]);
-    mac.reply(&client, request.id, Response::Image { media_type: "image/png".into(), data_base64 });
+    mac.reply(
+        &client,
+        request.id,
+        Response::Image { media_type: "image/png".into(), data_base64, scale: None },
+    );
     assert_eq!(futures_executor::block_on(image).unwrap().bytes, [1, 2, 3]);
 
     // Sends carry an op of their own, so a retry can't run twice.

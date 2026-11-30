@@ -2539,20 +2539,27 @@ async fn answer(
             })
         }
         Request::Image { image } => {
-            let path = cx.update(|cx| {
+            let source = cx.update(|cx| {
                 allowed(conn, &device, cx)?;
-                cx.global::<Remote>()
-                    .images
-                    .get(&image)
-                    .map(std::path::Path::to_path_buf)
-                    .ok_or_else(|| "No such image.".to_owned())
+                let images = &cx.global::<Remote>().images;
+                if let Some(path) = images.get(&image) {
+                    Ok(Served::File(path.to_path_buf()))
+                } else if let Some(url) = images.web_url(&image) {
+                    Ok(Served::Web(url.to_owned()))
+                } else {
+                    Err("No such image.".to_owned())
+                }
             })?;
             // On a thread of its own: it may wait for room for the reply
             // (the connection's other replies being written) before reading
             // the file, so a phone asking for many big images at once holds
-            // no more than the connection's limit of them in memory.
+            // no more than the connection's limit of them in memory. A web
+            // picture also waits for its download.
             let permit = permit.clone();
-            on_own_thread(move || read_image(&path, &permit)).await
+            match source {
+                Served::File(path) => on_own_thread(move || read_image(&path, &permit)).await,
+                Served::Web(url) => on_own_thread(move || web_image(&url, &permit)).await,
+            }
         }
         Request::Upload { name, media_type, data_base64 } => {
             let attachment = cx
@@ -2631,7 +2638,28 @@ fn read_image(path: &std::path::Path, permit: &server::Permit) -> Result<Respons
         .read_to_end(&mut bytes)
         .map_err(|err| format!("Couldn't read it: {err}"))?;
     let data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Ok(Response::Image { media_type, data_base64 })
+    Ok(Response::Image { media_type, data_base64, scale: None })
+}
+
+/// What an image ref handed out stands for.
+enum Served {
+    File(std::path::PathBuf),
+    /// A web picture's URL ([`convert::Images::web`]).
+    Web(String),
+}
+
+/// A web picture for [`Request::Image`], fetched first if it isn't yet
+/// (see [`crate::ui::remote_image::for_phone`]). Blocks: not on the main
+/// thread.
+fn web_image(url: &str, permit: &server::Permit) -> Result<Response, String> {
+    let picture =
+        crate::ui::remote_image::for_phone(url, MAX_IMAGE, |len| permit.reserve(reply_size(len)))?;
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(picture.bytes);
+    Ok(Response::Image {
+        media_type: picture.media_type.to_owned(),
+        data_base64,
+        scale: picture.scale,
+    })
 }
 
 /// About how big [`Response::Image`]'s reply is for a file of `len` bytes:

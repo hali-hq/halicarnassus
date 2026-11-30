@@ -29,7 +29,7 @@ mod ui_tree;
 mod views;
 mod wire;
 
-pub use markdown::{FenceMount, MdAlign, MdBlock, MdCell, MdListItem, MdRow, MdSpan};
+pub use markdown::{FenceMount, MdAlign, MdBlock, MdCell, MdListItem, MdPicture, MdRow, MdSpan};
 pub use mounted::{
     FenceClaim, InputEvent, LinkPanel, OpenUrl, PanelInfo, PanelScope, PhoneCatalog, UiCommand,
     UiCommands,
@@ -457,12 +457,14 @@ impl HalClient {
         self.done(Request::AnswerQuestion { thread, item, answers }).await
     }
 
-    /// An image's bytes (an attachment or a project's icon).
+    /// An image's bytes (an attachment, a project's icon, a web picture a
+    /// view shows).
     pub async fn image(&self, image: String) -> Result<ImageData, ClientError> {
         match self.call(Request::Image { image: ImageRef(image) }).await? {
-            Response::Image { media_type, data_base64 } => {
+            Response::Image { media_type, data_base64, scale } => {
                 let bytes = BASE64.decode(data_base64).map_err(|_| ClientError::Unexpected)?;
-                Ok(ImageData { media_type, bytes })
+                let scale = scale.filter(|s| s.is_finite() && *s > 0.).unwrap_or(1.);
+                Ok(ImageData { media_type, bytes, scale })
             }
             _ => Err(ClientError::Unexpected),
         }

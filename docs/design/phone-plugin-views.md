@@ -124,6 +124,23 @@ never the WIT types serialized as they are, so the WIT can grow without breaking
   allowlist (`file`, `f:<fnv>`), so the phone can only fetch files a tree it was sent names.
   `vector:<name>` stays as is and pairs with `Event::Scene`. `thumbnail:` and
   `scoped-image:` resolve to their file first.
+- `web-markdown` nodes carry `images` (`ViewNode::images`, a list of `LinkedImage`s): the
+  `http(s)` pictures their markdown and HTML show (`<img src>`, `![](…)`), as written, at
+  most 64, each with a ref `w:<fnv of the URL>` from `convert::Images::web`. The Mac finds
+  them with `ui::markdown::web_pictures`, which reads the text as `Document::for_web` does,
+  only when the tree changes, skips text without `![` or `<img`, and is remembered for the
+  last 256 texts (`Images::web_markdown`). A hash collision keeps the first URL's ref.
+  Nothing is fetched then: when the phone asks for a `w:` ref
+  (`Request::Image`), the Mac downloads it on the request's own thread with
+  `remote_image::for_phone` (the same public-addresses-only agent, size limit, 4-at-a-time
+  slots and on-disk cache as its own markdown) and answers once it's here, so only the
+  picture that asked redraws. PNG, JPEG, GIF and WebP go as they are; SVG (review bots'
+  badges) is drawn to a PNG at 3× (at most 2048 px a side, two at a time, refused past
+  the 16 MB image limit; `Response::Image::scale`: pixels per dp, absent when 1), kept
+  beside the download as `<hash of the SVG>.phone.png` and pruned with it. Refs are stable, so the phone's Coil cache keeps them; the Mac keeps the last 4096,
+  like `f:` refs, for any paired phone, and a dropped one comes back the next time a
+  tree names it. An older phone ignores `images` and shows alt text; an older Mac sends
+  none, with the same result.
 - Vector scenes mirror WIT's `vector-scene` (shapes, paints, hotspots, `fit`).
 
 ## The Mac side

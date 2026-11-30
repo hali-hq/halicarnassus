@@ -451,6 +451,9 @@ impl From<AnswerInfo> for proto::Answer {
 pub struct ImageData {
     pub media_type: String,
     pub bytes: Vec<u8>,
+    /// Its pixels per dp: draw it at its pixel size divided by this (a web
+    /// picture the Mac drew from SVG is sharper than 1).
+    pub scale: f32,
 }
 
 /// A pairing QR code, read. The code is a [`Secret`] so neither this nor

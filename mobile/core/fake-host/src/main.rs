@@ -1314,7 +1314,7 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
         }
         Request::Image { image } => match w.image(&image.0) {
             Some((media_type, bytes)) => {
-                ok(Response::Image { media_type, data_base64: BASE64.encode(bytes) })
+                ok(Response::Image { media_type, data_base64: BASE64.encode(bytes), scale: None })
             }
             None => err("No such image"),
         },

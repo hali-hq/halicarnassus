@@ -509,8 +509,8 @@ pub struct Answer {
 pub struct Upload(pub String);
 
 /// An image the host can send ([`Request::Image`]): an attachment in a
-/// transcript, a picture a tool read or a reply links to, or a project's
-/// icon. Opaque to the app; the host only answers
+/// transcript, a picture a tool read or a reply links to, a project's
+/// icon, or a web picture a view's web markdown shows. Opaque to the app; the host only answers
 /// for refs it handed out, never for arbitrary paths.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -536,6 +536,11 @@ pub enum Response {
     Image {
         media_type: String,
         data_base64: String,
+        /// Its pixels per point (dp), when that isn't 1: a web picture drawn
+        /// from SVG, which phones don't decode, at a phone's resolution.
+        /// Draw it at its pixel size divided by this. None from an older Mac.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale: Option<f32>,
     },
     Uploaded {
         upload: Upload,
@@ -1002,11 +1007,13 @@ pub enum ItemKind {
     Unknown,
 }
 
-/// A link in a reply to a picture on the Mac.
+/// A link in a reply to a picture on the Mac, or a web picture a view's web
+/// markdown shows ([`view::ViewNode::images`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkedImage {
     /// The link's destination as markdown reads it (after resolving a
-    /// reference-style link), so the app can match it to the link it draws.
+    /// reference-style link), so the app can match it to the link it draws;
+    /// for a web picture, its `http(s)` URL as written (`src`, or `![](…)`).
     pub target: String,
     pub image: ImageRef,
 }

@@ -29,7 +29,19 @@ pub struct Images {
     /// [`MAX_FILE_IMAGES`] are kept, so a Mac that runs for weeks doesn't
     /// pile them up. Attachments and icons are few and stay.
     files: VecDeque<String>,
+    /// [`Images::web`] refs: the URL each stands for.
+    web: HashMap<String, String>,
+    /// Those refs, oldest first, the last [`MAX_FILE_IMAGES`] kept.
+    web_order: VecDeque<String>,
+    /// [`Images::web_markdown`]'s last answers, by a hash of the text, and
+    /// those hashes, oldest first.
+    read: HashMap<u64, Vec<String>>,
+    read_order: VecDeque<u64>,
 }
+
+/// How many texts [`Images::web_markdown`] remembers: a pull request's
+/// comments, and some.
+const MAX_READ: usize = 256;
 
 /// How many [`Images::file`] refs are kept. A phone that taps one dropped
 /// since gets "No such image" (it's usually in its cache); the item that
@@ -76,9 +88,65 @@ impl Images {
         Some(proto::ImageRef(key))
     }
 
+    /// A picture on the web a view's web markdown shows (`http(s)` only),
+    /// named by a hash of its URL, so the ref is the same each time it's
+    /// shown and a phone's cache stays good. Nothing is fetched here: the
+    /// Mac downloads it when a phone asks (`remote_image::for_phone`).
+    /// Another URL with the same hash keeps the first's ref, and gets none.
+    pub fn web(&mut self, url: &str) -> Option<proto::ImageRef> {
+        if !crate::ui::markdown::is_web(url) {
+            return None;
+        }
+        let key = format!("w:{:016x}", fnv(url.as_bytes()));
+        match self.web.get(&key) {
+            Some(known) if known != url => return None,
+            Some(_) => {}
+            None => {
+                self.web.insert(key.clone(), url.to_owned());
+                self.web_order.push_back(key.clone());
+                while self.web_order.len() > MAX_FILE_IMAGES {
+                    if let Some(old) = self.web_order.pop_front() {
+                        self.web.remove(&old);
+                    }
+                }
+            }
+        }
+        Some(proto::ImageRef(key))
+    }
+
+    /// The web pictures `text` (web markdown) shows, with their refs
+    /// ([`Images::web`]). Reading the text is remembered for the last
+    /// [`MAX_READ`] texts, since a view's tree is converted again whenever
+    /// any of it changes (this runs on the main thread).
+    pub fn web_markdown(&mut self, text: &str) -> Vec<proto::LinkedImage> {
+        let hash = fnv(text.as_bytes());
+        let urls = match self.read.entry(hash) {
+            std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let urls = crate::ui::markdown::web_pictures(text);
+                e.insert(urls.clone());
+                self.read_order.push_back(hash);
+                while self.read_order.len() > MAX_READ {
+                    if let Some(old) = self.read_order.pop_front() {
+                        self.read.remove(&old);
+                    }
+                }
+                urls
+            }
+        };
+        urls.into_iter()
+            .filter_map(|url| Some(proto::LinkedImage { image: self.web(&url)?, target: url }))
+            .collect()
+    }
+
     /// Where a ref handed out points.
     pub fn get(&self, image: &proto::ImageRef) -> Option<&Path> {
         self.paths.get(&image.0).map(PathBuf::as_path)
+    }
+
+    /// The URL a [`Images::web`] ref stands for.
+    pub fn web_url(&self, image: &proto::ImageRef) -> Option<&str> {
+        self.web.get(&image.0).map(String::as_str)
     }
 }
 
@@ -1053,6 +1121,33 @@ mod tests {
         assert_eq!(images.file(Path::new("shots/a.png")), None);
         assert_eq!(images.file(Path::new("/repo/../a.png")), None);
         assert_eq!(images.file(Path::new("/repo/a.pdf")), None);
+    }
+
+    #[test]
+    fn web_pictures_have_stable_refs_of_their_own() {
+        let mut images = Images::default();
+        let url = "https://x.y/badge.svg?v=1";
+        let badge = images.web(url).unwrap();
+        assert_eq!(images.web(url), Some(badge.clone()));
+        assert!(badge.0.starts_with("w:"));
+        assert_eq!(images.web_url(&badge), Some(url));
+        assert_eq!(images.get(&badge), None, "it isn't a file");
+        assert_eq!(images.web("file:///etc/passwd"), None);
+        assert_eq!(images.web("/tmp/a.png"), None);
+        let file = images.file(Path::new("/tmp/a.png")).unwrap();
+        assert_eq!(images.web_url(&file), None);
+        // A collision keeps the first URL's ref.
+        let key = format!("w:{:016x}", fnv(b"https://x.y/other.png"));
+        images.web.insert(key, "https://x.y/first.png".into());
+        assert_eq!(images.web("https://x.y/other.png"), None);
+        // Reading web markdown is remembered, and gives refs.
+        let text = "<img src=\"https://x.y/badge.svg?v=1\"> ![](https://x.y/b.png)";
+        let first = images.web_markdown(text);
+        assert_eq!(first.len(), 2, "{first:?}");
+        assert_eq!(first[0].image, badge);
+        assert_eq!(images.read.len(), 1);
+        assert_eq!(images.web_markdown(text), first);
+        assert_eq!(images.read.len(), 1);
     }
 
     #[test]

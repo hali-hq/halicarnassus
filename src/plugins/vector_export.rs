@@ -142,7 +142,7 @@ fn sanitize_family(name: &str) -> String {
 
 /// Process-wide font database with system fonts and the app's bundled faces
 /// loaded once.
-fn fontdb() -> &'static Arc<usvg::fontdb::Database> {
+pub(crate) fn fontdb() -> &'static Arc<usvg::fontdb::Database> {
     static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     DB.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();

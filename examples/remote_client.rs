@@ -209,7 +209,7 @@ fn run() -> Result<(), String> {
         ["image", image, out] => {
             let reply =
                 request(&mut ws, 50, Request::Image { image: proto::ImageRef((*image).into()) })?;
-            if let Response::Image { media_type, data_base64 } = reply {
+            if let Response::Image { media_type, data_base64, .. } = reply {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(data_base64)
                     .map_err(|e| e.to_string())?;

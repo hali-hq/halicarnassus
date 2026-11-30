@@ -66,6 +66,10 @@ pub fn tree(nodes: &[t::Node], images: &mut Images) -> Converted {
                     })
                     .collect(),
                 tooltip: node.tooltip.clone(),
+                images: match &node.kind {
+                    t::NodeKind::WebMarkdown(text) if !halo => images.web_markdown(text),
+                    _ => Vec::new(),
+                },
             }
         })
         .collect();
@@ -487,13 +491,16 @@ mod tests {
         ];
         text.hover = vec![t::Style::Underline];
         let mut root = node(t::NodeKind::Container);
-        root.children = vec![0, 1, 2, 3, 4];
+        root.children = vec![0, 1, 2, 3, 4, 5];
         let nodes = vec![
             text,
             node(t::NodeKind::Image("vector:chart".into())),
             node(t::NodeKind::Image("thumbnail:/Users/me/a.png".into())),
             node(t::NodeKind::Image("relative.png".into())),
             node(t::NodeKind::Image("vector:chart".into())),
+            node(t::NodeKind::WebMarkdown(
+                "<img alt=P1 src=\"https://x.y/p1.svg\"> ![](/tmp/a.png)".into(),
+            )),
             root,
         ];
         let out = tree(&nodes, &mut images);
@@ -510,7 +517,11 @@ mod tests {
         let wire::NodeKind::Image(image) = &out.nodes[2].kind else { panic!() };
         assert_eq!(images.get(image), Some(Path::new("/Users/me/a.png")));
         assert_eq!(out.nodes[3].kind, wire::NodeKind::Container, "not a path the phone may have");
-        assert_eq!(out.nodes[5].children, vec![0, 1, 2, 3, 4]);
+        let [web] = &out.nodes[5].images[..] else { panic!("{:?}", out.nodes[5]) };
+        assert_eq!(web.target, "https://x.y/p1.svg");
+        assert_eq!(images.web_url(&web.image), Some("https://x.y/p1.svg"));
+        assert!(out.nodes[0].images.is_empty());
+        assert_eq!(out.nodes[6].children, vec![0, 1, 2, 3, 4, 5]);
     }
 
     #[test]

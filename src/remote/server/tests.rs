@@ -939,8 +939,11 @@ fn big_replies_waiting_pause_the_reader_rather_than_drop_the_phone() {
     // The requests (small) are all in before any reply.
     let permits: Vec<Permit> = (0..4).map(|_| budget.acquire().unwrap()).collect();
     for (id, permit) in (0..).zip(permits) {
-        let response =
-            Response::Image { media_type: "image/png".into(), data_base64: image.clone() };
+        let response = Response::Image {
+            media_type: "image/png".into(),
+            data_base64: image.clone(),
+            scale: None,
+        };
         out.reply(id, Ok(response), Some(permit));
     }
     // The phone isn't dropped: replies count against their requests' places,
@@ -1010,8 +1013,11 @@ fn a_phone_that_never_reads_is_dropped_and_frees_its_reader() {
     loop {
         match fixture.inbound() {
             Inbound::Request { id, permit, .. } => {
-                let response =
-                    Response::Image { media_type: "image/png".into(), data_base64: image.clone() };
+                let response = Response::Image {
+                    media_type: "image/png".into(),
+                    data_base64: image.clone(),
+                    scale: None,
+                };
                 out.reply(id, Ok(response), Some(permit));
             }
             // Past the write deadline the writer gives up and hangs up, and

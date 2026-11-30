@@ -129,6 +129,8 @@
     <string name="action_copy">Copy</string>
     <string name="action_copied">Copied</string>
     <string name="code_plain">text</string>
+    <!-- A folded HTML <details> section in a GitHub comment that has no <summary>. -->
+    <string name="md_details">Details</string>
     <string name="diagram_loading">Drawing…</string>
     <string name="diagram_expand">Expand diagram</string>
     <string name="diagram_fit">Fit</string>

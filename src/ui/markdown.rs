@@ -990,7 +990,41 @@ fn follow_link_from(
     }
 }
 
-fn is_web(url: &str) -> bool {
+/// The most web pictures [`web_pictures`] names: a comment with more is
+/// either generated or hostile, and the rest show their alt text.
+const MAX_WEB_PICTURES: usize = 64;
+
+/// The `http(s)` pictures `text`, read as [`Document::for_web`] reads it,
+/// shows (`<img src>`, `![](…)`), as written, each once, in order: what a
+/// phone may ask the Mac to fetch for it. Cheap when there are none.
+pub fn web_pictures(text: &str) -> Vec<String> {
+    let img = text.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"<img"));
+    if !img && !text.contains("![") {
+        return Vec::new();
+    }
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let mut urls: Vec<String> = Vec::new();
+    for (item, _) in html::events(text, options, true) {
+        let url = match item {
+            html::Item::Picture { src, .. } => src,
+            html::Item::Markdown(Event::Start(Tag::Image { dest_url, .. })) => {
+                dest_url.into_string()
+            }
+            _ => continue,
+        };
+        if is_web(&url) && !urls.contains(&url) {
+            urls.push(url);
+            if urls.len() == MAX_WEB_PICTURES {
+                break;
+            }
+        }
+    }
+    urls
+}
+
+/// Whether `url` is `http(s)`: a picture markdown for the web downloads.
+pub(crate) fn is_web(url: &str) -> bool {
     let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
 }
@@ -1386,6 +1420,25 @@ mod tests {
             [InlinePicture { index: 1, alt: 0..0, width: None, fallback: None, link: None }]
         );
         assert!(Document::parse(text, false).gallery.is_empty());
+    }
+
+    #[test]
+    fn web_pictures_are_the_web_gallery() {
+        let text = "<p><img src=\"https://x.y/a.svg?v=1&amp;w=2\"></p>\n\n![shot](https://x.y/b.png) ![again](https://x.y/b.png) ![local](/tmp/c.png)\n\n`<img src=https://x.y/code.png>`";
+        assert_eq!(web_pictures(text), ["https://x.y/a.svg?v=1&w=2", "https://x.y/b.png"]);
+        let many: Vec<String> = (0..100).map(|n| format!("![](https://x.y/{n}.png)")).collect();
+        let many = many.join(" ");
+        assert_eq!(web_pictures(&many).len(), MAX_WEB_PICTURES);
+        assert!(web_pictures("no pictures").is_empty());
+        // Renovate's linked badges in a table cell.
+        let renovate = "| Age | Confidence |\n|---|---|\n| [![age](https://developer.mend.io/api/mc/badges/age/npm/cronstrue/3.46.0?slim=true)](https://docs.renovatebot.com/merge-confidence/) | [![confidence](https://developer.mend.io/api/mc/badges/confidence/npm/cronstrue/3.45.0/3.46.0?slim=true)](https://docs.renovatebot.com/merge-confidence/) |";
+        assert_eq!(
+            web_pictures(renovate),
+            [
+                "https://developer.mend.io/api/mc/badges/age/npm/cronstrue/3.46.0?slim=true",
+                "https://developer.mend.io/api/mc/badges/confidence/npm/cronstrue/3.45.0/3.46.0?slim=true"
+            ]
+        );
     }
 
     #[test]

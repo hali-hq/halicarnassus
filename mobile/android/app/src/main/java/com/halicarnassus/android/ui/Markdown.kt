@@ -11,19 +11,28 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -35,20 +44,30 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
@@ -61,13 +80,24 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import coil3.SingletonImageLoader
+import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.SuccessResult
 import com.halicarnassus.android.R
+import com.halicarnassus.android.data.HalImage
+import com.halicarnassus.android.data.HalImageFetcher
 import com.halicarnassus.core.MdAlign
 import com.halicarnassus.core.MdBlock
+import com.halicarnassus.core.MdPicture
 import com.halicarnassus.core.MdSpan
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** Markdown the core parsed, drawn with Compose's own text. */
 @Composable
@@ -134,11 +164,52 @@ private fun MarkdownBlock(block: MdBlock) {
         }
         is MdBlock.Table -> Table(block)
         MdBlock.Rule -> HorizontalDivider(color = colors.border)
+        is MdBlock.Details -> Details(block)
+    }
+}
+
+/** An HTML `<details>`: its summary on a row that folds the rest away, folded unless it said `open`. */
+@Composable
+private fun Details(block: MdBlock.Details) {
+    val colors = HalTheme.colors
+    val type = MaterialTheme.typography
+    // Kept across recomposition and scrolling away; a different summary starts afresh.
+    var open by rememberSaveable(block.summary.joinToString("") { it.text }) { mutableStateOf(block.open) }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 44.dp)
+                .clip(HalTheme.shapes.item)
+                .clickable { open = !open }
+                .padding(end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                if (open) Icons.Outlined.KeyboardArrowDown else Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+                tint = colors.textFaint,
+            )
+            Box(Modifier.weight(1f)) {
+                if (block.summary.isEmpty()) {
+                    Text(stringResource(R.string.md_details), style = type.bodyLarge)
+                } else {
+                    RichText(block.summary, type.bodyLarge)
+                }
+            }
+        }
+        if (open) Markdown(block.blocks, Modifier.padding(start = 24.dp))
     }
 }
 
 @Composable
 private fun RichText(spans: List<MdSpan>, style: TextStyle) {
+    if (spans.any { it.picture != null }) {
+        PictureText(spans, style)
+        return
+    }
     val colors = HalTheme.colors
     val codeBackground = colors.surfaceRaised.compositeOver(colors.appBg)
     val codeColor = colors.accentHover
@@ -158,6 +229,125 @@ private fun RichText(spans: List<MdSpan>, style: TextStyle) {
     Text(text, style = style, color = LocalContentColor.current)
 }
 
+/**
+ * A run of text with web pictures (see [MdPicture]). On a line of their own they're drawn at their
+ * size (or the one the HTML gave), no wider than the line; among text, as tall as the text. Until one
+ * has loaded, or if it can't, its alt text shows.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PictureText(
+    spans: List<MdSpan>,
+    style: TextStyle,
+    modifier: Modifier = Modifier,
+    color: Color = LocalContentColor.current,
+    textAlign: TextAlign = TextAlign.Unspecified,
+) {
+    val colors = HalTheme.colors
+    val hostId = LocalHostId.current
+    val context = LocalContext.current
+    val gallery = LocalGallery.current
+    val pluginAction = LocalPluginAction.current
+    val uriHandler = LocalUriHandler.current
+    // Each loaded picture's size in dp, by ref.
+    val sizes = remember(hostId) { mutableStateMapOf<String, Pair<Float, Float>>() }
+    val refs = remember(spans) { spans.mapNotNull { it.picture?.image }.distinct() }
+    LaunchedEffect(refs, hostId) {
+        val loader = SingletonImageLoader.get(context)
+        for (ref in refs) {
+            if (ref in sizes) continue
+            launch {
+                val model = HalImage(ref, hostId)
+                val image = (loader.execute(ImageRequest.Builder(context).data(model).build()) as? SuccessResult)?.image
+                if (image != null && image.width > 0 && image.height > 0) {
+                    val scale = HalImageFetcher.scale(model)
+                    sizes[ref] = image.width / scale to image.height / scale
+                }
+            }
+        }
+    }
+    val open: (MdSpan) -> Unit = { span ->
+        val action = span.action
+        val link = span.link?.takeIf { it.startsWith("https://", true) || it.startsWith("http://", true) }
+        val ref = span.picture?.image
+        when {
+            action != null && pluginAction != null -> pluginAction(action)
+            link != null -> runCatching { uriHandler.openUri(link) }
+            ref != null -> gallery?.open(ref)
+        }
+    }
+    val loaded = { span: MdSpan -> span.picture?.image?.let { sizes[it] } }
+    if (spans.all { it.picture != null || it.text.isBlank() }) {
+        // Pictures on a line of their own: a screenshot, a row of badges.
+        FlowRow(
+            modifier,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            for (span in spans) {
+                val picture = span.picture ?: continue
+                val size = loaded(span)
+                if (size == null) {
+                    if (span.text.isNotEmpty()) {
+                        Text(span.text, style = style, color = colors.textFaint, modifier = Modifier.clickable { open(span) })
+                    }
+                } else {
+                    val (width, ratio) = blockSize(picture, size)
+                    AsyncImage(
+                        model = HalImage(picture.image!!, hostId),
+                        contentDescription = span.text.ifEmpty { null },
+                        modifier = Modifier.width(width).aspectRatio(ratio).clickable { open(span) },
+                    )
+                }
+            }
+        }
+        return
+    }
+    val density = LocalDensity.current
+    val codeBackground = colors.surfaceRaised.compositeOver(colors.appBg)
+    val codeColor = colors.accentHover
+    val link = colors.info
+    val inline = HashMap<String, InlineTextContent>()
+    spans.forEachIndexed { i, span ->
+        val picture = span.picture ?: return@forEachIndexed
+        val size = loaded(span) ?: return@forEachIndexed
+        val ratio = size.first / size.second
+        // As tall as the text, or as wide as the HTML says (in dp, here as sp).
+        val placeholder = picture.width?.let { w ->
+            val width = with(density) { w.dp.toSp() }
+            val height = picture.height?.let { with(density) { it.dp.toSp() } } ?: (width.value / ratio).sp
+            Placeholder(width, height, PlaceholderVerticalAlign.TextCenter)
+        } ?: Placeholder((1.2f * ratio.coerceAtMost(12f)).em, 1.2.em, PlaceholderVerticalAlign.TextCenter)
+        inline["picture:$i"] = InlineTextContent(placeholder) {
+            AsyncImage(
+                model = HalImage(picture.image!!, hostId),
+                contentDescription = span.text.ifEmpty { null },
+                modifier = Modifier.fillMaxSize().clickable { open(span) },
+            )
+        }
+    }
+    val text = remember(spans, inline.keys.toSet(), codeBackground, codeColor, link, gallery, pluginAction) {
+        annotate(
+            spans = spans,
+            codeBackground = codeBackground,
+            codeColor = codeColor,
+            linkColor = link,
+            onImage = { ref -> gallery?.open(ref) },
+            onAction = pluginAction,
+            pictureId = { i -> "picture:$i".takeIf { it in inline } },
+        )
+    }
+    Text(text, modifier, style = style, color = color, textAlign = textAlign, inlineContent = inline)
+}
+
+/** A picture on a line of its own: its width (as the HTML gives it, or its own) and its aspect ratio. */
+private fun blockSize(picture: MdPicture, loaded: Pair<Float, Float>): Pair<Dp, Float> {
+    val (width, height) = loaded
+    val (declaredWidth, declaredHeight) = picture.width to picture.height
+    val ratio = if (declaredWidth != null && declaredHeight != null) declaredWidth / declaredHeight else width / height
+    return (declaredWidth ?: declaredHeight?.let { it * ratio } ?: width).dp to ratio
+}
+
 private fun annotate(
     spans: List<MdSpan>,
     codeBackground: Color,
@@ -165,10 +355,18 @@ private fun annotate(
     linkColor: Color,
     onImage: (String) -> Unit,
     onAction: ((String) -> Unit)? = null,
+    // The inline content drawing span `i`'s picture, if it has loaded; else its alt text shows.
+    pictureId: (Int) -> String? = { null },
 ): AnnotatedString =
     buildAnnotatedString {
-        for (span in spans) {
+        spans.forEachIndexed { i, span ->
+            val id = pictureId(i)
+            if (id != null) {
+                appendInlineContent(id, span.text.ifEmpty { " " })
+                return@forEachIndexed
+            }
             val style = SpanStyle(
+                fontSize = if (span.small) 0.8.em else TextUnit.Unspecified,
                 fontWeight = if (span.bold) FontWeight.SemiBold else null,
                 fontStyle = if (span.italic) FontStyle.Italic else null,
                 textDecoration = if (span.strike) TextDecoration.LineThrough else null,
@@ -318,11 +516,12 @@ private fun Table(table: MdBlock.Table) {
     val columns = rows.maxOf { it.size }
     if (columns == 0) return
     val shape = HalTheme.shapes.card
+    val scroll = rememberScrollState()
+    val fade = colors.appBg
     Box(
         Modifier
             .clip(shape)
-            .border(1.dp, colors.border, shape)
-            .horizontalScroll(rememberScrollState()),
+            .border(1.dp, colors.border, shape),
     ) {
         Layout(
             content = {
@@ -340,6 +539,12 @@ private fun Table(table: MdBlock.Table) {
                             else -> TextAlign.Start
                         }
                         val style = if (r == 0) MaterialTheme.typography.labelLarge else MaterialTheme.typography.bodyMedium
+                        val cellModifier = Modifier.background(cellBg).padding(horizontal = 10.dp, vertical = 6.dp)
+                        if (cell != null && cell.spans.any { it.picture != null }) {
+                            // Badges (Renovate's age and confidence), usually linked.
+                            PictureText(cell.spans, style, cellModifier, colors.text, align)
+                            continue
+                        }
                         val text = remember(cell, codeBackground, codeColor, linkColor, gallery, pluginAction) {
                             annotate(
                                 spans = cell?.spans.orEmpty(),
@@ -355,13 +560,13 @@ private fun Table(table: MdBlock.Table) {
                             style = style,
                             color = colors.text,
                             textAlign = align,
-                            modifier = Modifier.background(cellBg).padding(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = cellModifier,
                         )
                     }
                 }
             },
             // The 1dp gap between rows shows through as horizontal separators.
-            modifier = Modifier.background(colors.border),
+            modifier = Modifier.horizontalScroll(scroll).background(colors.border),
         ) { measurables, _ ->
             val min = 72.dp.roundToPx()
             val max = 240.dp.roundToPx()
@@ -390,6 +595,21 @@ private fun Table(table: MdBlock.Table) {
                     y += heights[r] + line
                 }
             }
+        }
+        // A wide table scrolls sideways; the fade says there's more to the right.
+        if (scroll.canScrollForward) {
+            Spacer(
+                Modifier
+                    .matchParentSize()
+                    .drawBehind {
+                        val w = 28.dp.toPx().coerceAtMost(size.width)
+                        drawRect(
+                            Brush.horizontalGradient(listOf(Color.Transparent, fade), startX = size.width - w, endX = size.width),
+                            topLeft = Offset(size.width - w, 0f),
+                            size = Size(w, size.height),
+                        )
+                    },
+            )
         }
     }
 }

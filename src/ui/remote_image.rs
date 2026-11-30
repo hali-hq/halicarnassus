@@ -15,6 +15,9 @@
 //!   it.
 //! - The view that draws a picture hears when its fetch ends through an
 //!   entity keyed to the picture, so only that view draws again.
+//! - A phone gets web pictures through the Mac ([`for_phone`]), from the
+//!   same downloads: its request waits on a thread of its own until the
+//!   fetch ends. SVG, which phones don't decode, goes as a PNG.
 
 use std::{
     collections::HashMap,
@@ -90,27 +93,30 @@ struct Watch {
     _wait: Task<()>,
 }
 
+/// The fetch of `url` under way, starting it unless it's done (or failed
+/// less than [`RETRY`] ago): None when [`outcome`] has its outcome.
+fn begin(url: &str) -> Option<Shared<oneshot::Receiver<Outcome>>> {
+    let mut entries = ENTRIES.lock().unwrap_or_else(PoisonError::into_inner);
+    match entries.get(url) {
+        Some(Entry::Pending(rx)) => Some(rx.clone()),
+        Some(Entry::Done(Ok(_), _)) => None,
+        Some(Entry::Done(Err(_), at)) if at.elapsed() < RETRY => None,
+        // Never tried, or failed a while ago (the network may be back).
+        Some(Entry::Done(..)) | None => {
+            let entry = start(url);
+            let rx = match &entry {
+                Entry::Pending(rx) => Some(rx.clone()),
+                Entry::Done(..) => None,
+            };
+            entries.insert(url.to_owned(), entry);
+            rx
+        }
+    }
+}
+
 impl Watch {
     fn new(url: &str, cx: &mut Context<Self>) -> Self {
-        let pending = {
-            let mut entries = ENTRIES.lock().unwrap_or_else(PoisonError::into_inner);
-            match entries.get(url) {
-                Some(Entry::Pending(rx)) => Some(rx.clone()),
-                Some(Entry::Done(Ok(_), _)) => None,
-                Some(Entry::Done(Err(_), at)) if at.elapsed() < RETRY => None,
-                // Never tried, or failed a while ago (the network may be back).
-                Some(Entry::Done(..)) | None => {
-                    let entry = start(url);
-                    let rx = match &entry {
-                        Entry::Pending(rx) => Some(rx.clone()),
-                        Entry::Done(..) => None,
-                    };
-                    entries.insert(url.to_owned(), entry);
-                    rx
-                }
-            }
-        };
-        let Some(rx) = pending else { return Self { _wait: Task::ready(()) } };
+        let Some(rx) = begin(url) else { return Self { _wait: Task::ready(()) } };
         let wait = cx.spawn(async move |this, cx| {
             // The outcome is in `ENTRIES` by now (`start` records it before
             // sending), so what was sent needn't be read here.
@@ -131,7 +137,7 @@ fn start(url: &str) -> Entry {
         let url = url.to_owned();
         move || {
             let outcome = {
-                let _slot = Slot::take();
+                let _slot = Slot::take(&RUNNING, MAX_FETCHES);
                 std::panic::catch_unwind(|| fetch(&url))
                     .unwrap_or_else(|_| Err("the download crashed".into()))
             };
@@ -156,26 +162,174 @@ fn start(url: &str) -> Entry {
     }
 }
 
-/// One of the [`MAX_FETCHES`] slots, held while a fetch runs.
-struct Slot;
+/// How many pixels a phone gets per point of an SVG: phones' screens are 2×
+/// to 3.5×, and a badge's text should be sharp.
+const PHONE_SCALE: f32 = 3.;
+/// The longest side of an SVG drawn for a phone, in pixels.
+const PHONE_MAX_SIDE: f32 = 2048.;
+/// SVGs drawn for phones at once: drawing one is a few hundred ms of CPU
+/// at worst, and a page of badges shouldn't take every core.
+const MAX_DRAWS: usize = 2;
 
-static RUNNING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+/// A web picture as a phone draws it.
+pub struct ForPhone {
+    pub media_type: &'static str,
+    pub bytes: Vec<u8>,
+    /// Pixels per point, when it isn't 1 (SVG drawn at [`PHONE_SCALE`]).
+    pub scale: Option<f32>,
+}
+
+/// The picture at `url` for a phone: downloaded first if it isn't yet
+/// (with the same limits, and the same cache, as the Mac's own markdown).
+/// PNG, JPEG, GIF and WebP go as they are; SVG is drawn to a PNG, kept
+/// beside the download so it's drawn once. `max_bytes` is the most it may
+/// send; `reserve` is called with its size before it's read, and its error
+/// ends it. Blocks, for as long as the download takes: call it on a thread
+/// of its own.
+pub fn for_phone(
+    url: &str,
+    max_bytes: u64,
+    reserve: impl FnOnce(u64) -> Result<(), String>,
+) -> Result<ForPhone, String> {
+    if let Some(rx) = begin(url) {
+        // Err: the fetch thread went without an outcome (it records one
+        // before it sends, so this doesn't happen).
+        futures::executor::block_on(rx).ok();
+    }
+    let fetched = match outcome(url) {
+        Some(Ok(fetched)) => fetched,
+        Some(Err(err)) => return Err(format!("The Mac couldn't fetch it: {err}")),
+        None => return Err("The Mac couldn't fetch it.".into()),
+    };
+    let too_big = || Err("That image is too big to send.".to_owned());
+    let len =
+        std::fs::metadata(&fetched.path).map_err(|err| format!("Couldn't read it: {err}"))?.len();
+    if len > max_bytes {
+        return too_big();
+    }
+    let read = |path: &Path| std::fs::read(path).map_err(|err| format!("Couldn't read it: {err}"));
+    let format = std::fs::File::open(&fetched.path).ok().and_then(|mut file| {
+        let mut head = [0u8; 64];
+        let n = file.read(&mut head).ok()?;
+        image::guess_format(&head[..n]).ok()
+    });
+    // Only pictures `natural_size` can measure are saved: the bitmaps this
+    // build decodes (PNG, JPEG, GIF, WebP), which phones decode too, and
+    // SVG, which has no signature `guess_format` knows.
+    let media_type = match format {
+        Some(image::ImageFormat::Png) => "image/png",
+        Some(image::ImageFormat::Jpeg) => "image/jpeg",
+        Some(image::ImageFormat::Gif) => "image/gif",
+        Some(image::ImageFormat::WebP) => "image/webp",
+        Some(other) => {
+            return Err(format!("The Mac can't send a {} picture.", other.to_mime_type()));
+        }
+        None => {
+            let (png, scale) = phone_png(&read(&fetched.path)?, &fetched)?;
+            let len = u64::try_from(png.len()).unwrap_or(u64::MAX);
+            if len > max_bytes {
+                return too_big();
+            }
+            reserve(len)?;
+            return Ok(ForPhone { media_type: "image/png", bytes: png, scale: Some(scale) });
+        }
+    };
+    reserve(len)?;
+    Ok(ForPhone { media_type, bytes: read(&fetched.path)?, scale: None })
+}
+
+/// The PNG a phone gets for `svg` (downloaded as `fetched`), and its scale:
+/// the one drawn before, beside the download (named by a hash of the SVG,
+/// so a changed picture is drawn again, and pruned with the downloads),
+/// else drawn now, at most [`MAX_DRAWS`] at a time, and kept.
+fn phone_png(svg: &[u8], fetched: &Fetched) -> Result<(Vec<u8>, f32), String> {
+    let path = fetched.path.with_file_name(format!("{:016x}.phone.png", fnv1a(svg)));
+    let scale_of = |png: &[u8]| -> Option<f32> {
+        let (width, _) =
+            image::ImageReader::with_format(io::Cursor::new(png), image::ImageFormat::Png)
+                .into_dimensions()
+                .ok()?;
+        #[expect(clippy::cast_precision_loss, reason = "at most PHONE_MAX_SIDE")]
+        let scale = width as f32 / f32::from(fetched.size.width);
+        (scale.is_finite() && scale > 0.).then_some(scale)
+    };
+    if let Ok(png) = std::fs::read(&path)
+        && let Some(scale) = scale_of(&png)
+    {
+        // Mark it used, so pruning keeps it (no harm if that fails).
+        if let Ok(file) = std::fs::File::options().append(true).open(&path) {
+            file.set_modified(SystemTime::now()).ok();
+        }
+        return Ok((png, scale));
+    }
+    let (png, scale) = {
+        let _slot = Slot::take(&DRAWING, MAX_DRAWS);
+        svg_to_png(svg)?
+    };
+    // Best effort: drawn again next time otherwise.
+    let partial = path.with_extension(format!("part-{}", std::process::id()));
+    if std::fs::write(&partial, &png).and_then(|()| std::fs::rename(&partial, &path)).is_err() {
+        std::fs::remove_file(&partial).ok();
+    }
+    Ok((png, scale))
+}
+
+/// `svg` drawn to a PNG at [`PHONE_SCALE`] (less, if that's past
+/// [`PHONE_MAX_SIDE`]), and the scale it was drawn at.
+fn svg_to_png(svg: &[u8]) -> Result<(Vec<u8>, f32), String> {
+    use resvg::{tiny_skia, usvg};
+    let options = usvg::Options {
+        fontdb: std::sync::Arc::clone(crate::plugins::vector_export::fontdb()),
+        ..Default::default()
+    };
+    let tree = usvg::Tree::from_data(svg, &options)
+        .map_err(|err| format!("That picture can't be read: {err}"))?;
+    let size = tree.size();
+    let longest = size.width().max(size.height());
+    let scale = PHONE_SCALE.min(PHONE_MAX_SIDE / longest);
+    let (width, height) = ((size.width() * scale).ceil(), (size.height() * scale).ceil());
+    if !(width.is_finite() && height.is_finite() && width >= 1. && height >= 1.) {
+        return Err("That picture has no size.".into());
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "finite, at least 1 and at most PHONE_MAX_SIDE just above"
+    )]
+    let mut pixmap = tiny_skia::Pixmap::new(width as u32, height as u32)
+        .ok_or("Couldn't make room to draw it.")?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    let png = pixmap.encode_png().map_err(|err| format!("Couldn't encode it: {err}"))?;
+    Ok((png, scale))
+}
+
+/// A slot of a limited kind of work (fetches, SVG drawing), held while it
+/// runs.
+struct Slot(&'static Gate);
+
+type Gate = (Mutex<usize>, Condvar);
+
+/// Fetches running ([`MAX_FETCHES`] at most).
+static RUNNING: Gate = (Mutex::new(0), Condvar::new());
+/// SVGs being drawn for phones ([`MAX_DRAWS`] at most).
+static DRAWING: Gate = (Mutex::new(0), Condvar::new());
 
 impl Slot {
-    fn take() -> Self {
-        let (count, freed) = &RUNNING;
+    /// Wait until fewer than `max` hold one of `gate`'s slots, and take one.
+    fn take(gate: &'static Gate, max: usize) -> Self {
+        let (count, freed) = gate;
         let mut count = count.lock().unwrap_or_else(PoisonError::into_inner);
-        while *count >= MAX_FETCHES {
+        while *count >= max {
             count = freed.wait(count).unwrap_or_else(PoisonError::into_inner);
         }
         *count += 1;
-        Self
+        Self(gate)
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let (count, freed) = &RUNNING;
+        let (count, freed) = self.0;
         *count.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
         freed.notify_one();
     }
@@ -292,6 +446,35 @@ mod tests {
             .unwrap();
         assert_eq!(natural_size(&png), Some(Size { width: px(3.), height: px(2.) }));
         assert_eq!(natural_size(b"<html>not found</html>"), None);
+    }
+
+    #[test]
+    fn svg_goes_to_phones_as_a_sharp_png() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="38" height="20"><rect width="38" height="20" fill="red"/></svg>"#;
+        let (png, scale) = svg_to_png(svg).unwrap();
+        assert_eq!(scale, PHONE_SCALE);
+        let decoded = image::load_from_memory(&png).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (114, 60));
+        let huge = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8000" height="10"></svg>"#;
+        let (png, scale) = svg_to_png(huge).unwrap();
+        assert!(scale < 1.);
+        assert_eq!(image::load_from_memory(&png).unwrap().width(), 2048);
+        assert!(svg_to_png(b"not a picture").is_err());
+    }
+
+    #[test]
+    fn svg_is_drawn_once_and_kept_beside_its_download() {
+        let dir = std::env::temp_dir().join(format!("remote-images-phone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="5"></svg>"#;
+        let fetched =
+            Fetched { path: dir.join("0123"), size: Size { width: px(10.), height: px(5.) } };
+        let (png, scale) = phone_png(svg, &fetched).unwrap();
+        assert_eq!(scale, PHONE_SCALE);
+        let kept = dir.join(format!("{:016x}.phone.png", fnv1a(svg)));
+        assert_eq!(std::fs::read(&kept).unwrap(), png);
+        assert_eq!(phone_png(svg, &fetched).unwrap(), (png, scale), "read back");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

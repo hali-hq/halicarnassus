@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ImageRef;
+use crate::{ImageRef, LinkedImage};
 
 /// What sort of screen a view is drawn for. Plugins see it in `view-info`
 /// and may draw a phone layout on purpose.
@@ -328,6 +328,13 @@ pub struct ViewNode {
     pub on: Vec<Handler>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tooltip: Option<String>,
+    /// On a [`NodeKind::WebMarkdown`] node: the web pictures (`http(s)`) its
+    /// markdown and HTML show, by URL as they're written, each with the ref
+    /// the Mac serves it under ([`crate::Request::Image`]). The Mac
+    /// downloads one when it's asked for it. Empty from an older Mac: the
+    /// phone shows their alt text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<LinkedImage>,
 }
 
 impl ViewNode {
@@ -340,6 +347,7 @@ impl ViewNode {
             children: Vec::new(),
             on: Vec::new(),
             tooltip: None,
+            images: Vec::new(),
         }
     }
 }
@@ -459,7 +467,9 @@ pub enum NodeKind {
         file: u32,
         line_numbers: bool,
     },
-    /// Markdown written for the web: drawn as markdown.
+    /// Markdown written for the web (a GitHub comment): drawn as markdown,
+    /// with the HTML GitHub allows drawn too, and the web pictures in the
+    /// node's [`ViewNode::images`].
     WebMarkdown(String),
     /// A kind this app doesn't know: draw a placeholder, without children.
     #[serde(untagged)]

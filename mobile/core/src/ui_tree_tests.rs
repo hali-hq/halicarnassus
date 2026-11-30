@@ -256,6 +256,33 @@ fn markdown_links_a_plugin_handles_carry_their_action() {
 }
 
 #[test]
+fn web_markdown_draws_its_html_and_pictures_with_the_macs_refs() {
+    let badge = "https://x.y/p1.svg";
+    let text =
+        format!("<img alt=P1 src=\"{badge}\"> <b>Bug</b>\n\n<img src=https://x.y/other.png>");
+    let mut web = node(NodeKind::WebMarkdown(text.clone()), vec![], vec![]);
+    web.images = vec![hal_remote_proto::LinkedImage {
+        target: badge.into(),
+        image: hal_remote_proto::ImageRef("w:1".into()),
+    }];
+    let tree = build(&[web]);
+    let UiKind::Markdown { blocks } = &at(&tree, &[]).kind else { panic!() };
+    let [MdBlock::Paragraph { spans }, MdBlock::Paragraph { spans: other }] = &blocks[..] else {
+        panic!("{blocks:#?}")
+    };
+    assert_eq!(spans[0].picture.as_ref().and_then(|p| p.image.as_deref()), Some("w:1"));
+    assert_eq!(spans[0].text, "P1");
+    assert!(spans[2].bold);
+    // One the Mac didn't name: its alt text (none here) for now.
+    assert_eq!(other[0].picture.as_ref().map(|p| p.image.clone()), Some(None));
+    // The same text as plain markdown is text.
+    let tree = build(&[node(NodeKind::Markdown(text), vec![], vec![])]);
+    let UiKind::Markdown { blocks } = &at(&tree, &[]).kind else { panic!() };
+    let MdBlock::Paragraph { spans } = &blocks[0] else { panic!() };
+    assert!(spans[0].text.starts_with("<img"), "{spans:?}");
+}
+
+#[test]
 fn scenes_keep_current_for_the_app_to_tint() {
     let paint = |fill: Color| VectorPaint {
         fill: Some(fill),

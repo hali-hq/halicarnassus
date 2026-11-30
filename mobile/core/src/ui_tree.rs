@@ -746,7 +746,7 @@ impl Builder<'_, '_> {
         let action = |event: wire::EventKind| {
             node.on.iter().find(|h| h.event == event).map(|h| h.action.clone())
         };
-        let (mut kind, leaf) = self.kind(&node.kind, action(wire::EventKind::Link));
+        let (mut kind, leaf) = self.kind(node, action(wire::EventKind::Link));
         if let UiKind::Slot { fit, .. } = &mut kind {
             *fit = style.height == Some(UiLength::Auto);
         }
@@ -792,15 +792,21 @@ impl Builder<'_, '_> {
     }
 
     /// The model's kind, and whether it drops its children.
-    fn kind(&self, kind: &wire::NodeKind, link: Option<String>) -> (UiKind, bool) {
+    fn kind(&self, node: &wire::ViewNode, link: Option<String>) -> (UiKind, bool) {
         let unsupported = |what: &str| (UiKind::Unsupported { what: what.to_owned() }, true);
-        match kind {
+        match &node.kind {
             wire::NodeKind::Container => (UiKind::Container, false),
             wire::NodeKind::Text { content, selectable } => {
                 (UiKind::Text { content: content.clone(), selectable: *selectable }, false)
             }
-            wire::NodeKind::Markdown(text) | wire::NodeKind::WebMarkdown(text) => {
+            wire::NodeKind::Markdown(text) => {
                 let blocks = markdown::parse_for_view(text, link.as_deref());
+                (UiKind::Markdown { blocks }, false)
+            }
+            wire::NodeKind::WebMarkdown(text) => {
+                let pictures: Vec<(String, String)> =
+                    node.images.iter().map(|i| (i.target.clone(), i.image.0.clone())).collect();
+                let blocks = markdown::parse_web(text, link.as_deref(), &pictures);
                 (UiKind::Markdown { blocks }, false)
             }
             wire::NodeKind::Icon(name) => (UiKind::Icon { name: name.clone() }, false),
