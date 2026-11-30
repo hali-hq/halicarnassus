@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796057361,
+      "by": "Paulius Imbrasas",
+      "text": "Landed on main (squash of branch allowance-contract, b56abde5): `plugins/sdk/src/allowance.rs` (`hal_sdk::allowance`). Reading and reset types with hand-written JSON (unknown fields ignored, unknown counts never 0, a newer reset version keeps the reading), `Request` parsing for `allowance.refresh` and `allowance.reset <source> <offer> <attempt-id> <revision>`, `Emitted::decode`, and helpers (tightest, countdown, age, window passed, `Resets::can_reset`). Spec additions accepted: a source `revision` carried by reset requests, an attempt state `failed` (refused, nothing spent), badges as structs. Undecodable attempts and newer reset protocols block resets. Reviewed by an independent rust-review agent, findings fixed and signed off. 84 hal-sdk tests pass.",
+      "thread": "Usage Dashboard Plugin Design"
+    }
+  ],
   "created": 1796056717,
   "description": "The SDK module every allowance emitter and reader shares. The spec is T-xuwc's \"Contract\" and \"Resets\" sections (read it first: `hal call tasks show T-xuwc`); this issue is only the module, with no host or plugin changes.\n\n**Scope:**\n- `plugins/sdk/src/allowance.rs` (exported as `hal_sdk::allowance`), documented like `sdk::import`.\n- Constants: the topic name `hal.allowance/v1`, the method names `allowance.refresh` and `allowance.reset`, the reading and reset schema versions.\n- **Reading** types: source (id, provider, account, origin, plan, active-route flag, fetched-at, state incl. `needs-setup` and `not-applicable`, notes, badges), groups (stable id, label, subtitle/description) of buckets (stable id, label, window and optional length, remaining 0–1, `resets_at` and/or `resets_label`, detail), balances, credit-only readings; an unknown count distinct from 0.\n- **Reset** types, a separate versioned part: offers (id, label, kind `spend` | `free`, windows cleared when known, left/total or unknown, expires-at, usable-now plus why-not) and the latest attempt (offer, attempt id, state, at).\n- JSON encode/decode with `hal_sdk::json` (no serde: no proc macros in plugins). Unknown fields ignored; a newer reset version still lets the reading decode. Parsing for the two methods' arguments.\n- Small helpers readers need: the tightest bucket of a source or provider, \"window passed\" (now ≥ resets_at > fetched_at), formatting ages and countdowns in minutes.\n- Unit tests: round-trips, unknown fields, a newer reset version, unknown vs 0 counts.\n\n**Not here:** publishing (needs shared topics, T-lhnh; emitters add it), provider code, UI.",
   "id": "T-3xt8",
@@ -9,7 +16,7 @@
   ],
   "priority": 3,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Allowance contract: hal_sdk::allowance types and JSON",
-  "updated": 1796056717
+  "updated": 1796057361
 }

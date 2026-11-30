@@ -109,6 +109,7 @@ pub mod bindings;
 pub mod rt;
 
 pub mod agent;
+pub mod allowance;
 mod el;
 /// How a call of the `hal` tool reads in a transcript row (shared with the
 /// phone apps).
