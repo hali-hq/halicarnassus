@@ -71,6 +71,13 @@
 //!   [`json::Persist`] type.
 //! - [`host::kv_get`]/[`host::kv_set`]: written to disk; survives restarts.
 //!   Use it for settings.
+//!   It's written soon after, off the main thread. When something you're
+//!   about to do can't be undone (spending a credit), call `kv_set`, then
+//!   [`host::kv_commit`]`("saved:<attempt>")` (one action per commit), and
+//!   do it only once `UiEvent::Action("saved:<attempt>")` arrives and
+//!   [`host::kv_commit_result`] says `Some(Ok(()))`: synced to disk. An
+//!   `Err` means it isn't. Answers are kept in memory only, so `None` for a
+//!   commit made before a restart stays `None`: commit again.
 
 //! ## Records you hand the host
 //!

@@ -368,6 +368,9 @@ pub struct HostState {
     /// `kv` is its storage to save. Until then, `kv` may be half-written by
     /// a build whose `init` failed, over the storage the next build reads.
     pub kv_adopted: bool,
+    /// `kv-commit` actions to answer once `kv` as it is now is on disk
+    /// (see [`HostState::save_kv`]).
+    pub kv_commits: Vec<String>,
     /// From the manifest (e.g. "process"); the user must also allow them.
     pub capabilities: Vec<String>,
     /// Where this instance was loaded from: its origin and crate key. Set
@@ -481,6 +484,7 @@ impl HostState {
             kv,
             kv_dirty: false,
             kv_adopted: false,
+            kv_commits: Vec::new(),
             capabilities: Vec::new(),
             source: None,
             usage: Usage::default(),
@@ -516,22 +520,32 @@ impl HostState {
         unsafe { &*self.app.0 }
     }
 
-    /// Save its storage if `kv-set` changed it: a copy goes to the storage
-    /// writer ([`super::kv_writer`]), off the main thread, unless `now`: the
-    /// instance is about to go (unloaded, replaced, quitting), so it's
-    /// written here and then, and `kv_dirty` stays set if that fails.
-    /// Nothing is saved for an instance that never ran as its plugin
-    /// (`kv_adopted`).
+    /// Save its storage if `kv-set` changed it or `kv-commit` asked: a copy
+    /// goes to the storage writer ([`super::kv_writer`]), off the main
+    /// thread, unless `now`: the instance is about to go (unloaded,
+    /// replaced, quitting), so it's written here and then, and `kv_dirty`
+    /// stays set if that fails. Nothing is saved for an instance that never
+    /// ran as its plugin (`kv_adopted`): its commits wait for that, and are
+    /// refused if it goes first.
     pub fn save_kv(&mut self, now: bool) {
-        if !self.kv_dirty || !self.kv_adopted {
+        if !self.kv_adopted {
+            if now {
+                let commits = std::mem::take(&mut self.kv_commits);
+                let why = "The plugin stopped before its storage could be saved.";
+                super::kv_writer::refuse(&self.plugin_id, commits, why);
+            }
             return;
         }
+        if !self.kv_dirty && self.kv_commits.is_empty() {
+            return;
+        }
+        let commits = std::mem::take(&mut self.kv_commits);
         if !now {
-            super::kv_writer::queue(&self.plugin_id, self.kv.clone());
+            super::kv_writer::queue_committing(&self.plugin_id, self.kv.clone(), commits);
             self.kv_dirty = false;
             return;
         }
-        match super::kv_writer::flush(&self.plugin_id, Some(&self.kv)) {
+        match super::kv_writer::flush_committing(&self.plugin_id, &self.kv, commits) {
             Ok(()) => self.kv_dirty = false,
             Err(err) => {
                 plugin_log!(self.plugin_id, "[plugins] couldn't save its storage: {err:#}");
@@ -718,6 +732,9 @@ impl Instance {
         state.app = AppPtr(std::ptr::null_mut());
         state.usage.cpu += started.elapsed();
         state.usage.calls += 1;
+        // Whatever called it: what it set or committed goes to the writer
+        // (nothing until it's adopted as its plugin, see `save_kv`).
+        state.save_kv(false);
         match result {
             Ok(value) => {
                 self.flush_output(false);
@@ -799,5 +816,46 @@ mod tests {
         assert!(usage.memory_growing(16 * page, cap, None).unwrap(), "up to it");
         assert_eq!(usage.memory, MAX_MEMORY);
         assert!(!usage.memory_growing(cap, cap + page, None).unwrap(), "not a page more");
+    }
+
+    /// The answer to `action` of `plugin`'s commit, once the storage writer
+    /// gives one (10 s at most).
+    fn answered(plugin: &str, action: &str) -> Option<super::super::kv_writer::Answer> {
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match super::super::kv_writer::answer(plugin, action) {
+                Some(answer) => return Some(answer),
+                None if Instant::now() > deadline => return None,
+                None => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+    }
+
+    #[test]
+    fn commits_wait_for_adoption_and_are_refused_if_it_never_comes() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            // Adopted after `init` (as `manager::swap_in` does): what `init`
+            // committed goes to the writer then, not before.
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = "test.runtime.adopted".into();
+            host.kv.insert("attempt".into(), "a1".into());
+            host.kv_dirty = true;
+            host.kv_commits.push("saved:a1".into());
+            host.save_kv(false);
+            assert_eq!(host.kv_commits.len(), 1, "kept until it's adopted");
+            host.kv_adopted = true;
+            host.save_kv(false);
+            assert!(host.kv_commits.is_empty());
+            assert_eq!(answered("test.runtime.adopted", "saved:a1"), Some(Ok(())));
+
+            // Never adopted (its `init` failed): dropping it refuses them.
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = "test.runtime.turned-away".into();
+            host.kv_commits.push("saved".into());
+            drop(host);
+            let answer = super::super::kv_writer::answer("test.runtime.turned-away", "saved");
+            assert!(matches!(answer, Some(Err(_))), "{answer:?}");
+        });
     }
 }

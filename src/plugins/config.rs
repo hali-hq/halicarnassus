@@ -84,6 +84,17 @@ pub fn save_kv(plugin_id: &str, kv: &BTreeMap<String, String>) -> anyhow::Result
     save_json(&kv_path(plugin_id), kv)
 }
 
+/// [`save_kv`], synced to disk before it returns (`store::write_durable`):
+/// for storage a plugin committed (`kv-commit`). Not on the main thread.
+pub fn save_kv_durable(plugin_id: &str, kv: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    let path = kv_path(plugin_id);
+    let bytes = serde_json::to_vec_pretty(kv)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    store::write_durable(&path, &bytes)
+}
+
 fn save_json(path: &std::path::Path, value: &impl Serialize) -> anyhow::Result<()> {
     let bytes = serde_json::to_vec_pretty(value)?;
     if let Some(dir) = path.parent() {

@@ -608,6 +608,34 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     written.with_context(|| format!("couldn't write {}", path.display()))
 }
 
+/// [`write_atomic`], and on disk when it returns: the new file is synced
+/// before it's renamed over the old one, and its folder after (on macOS,
+/// std's `sync_all` is `F_FULLFSYNC`), so a power loss leaves the old file
+/// or the new one, never neither. Slow when the disk is: never on the main
+/// thread.
+pub fn write_durable(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{}.d{n}.tmp", std::process::id()));
+    let written = std::fs::File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        // Best effort: a leftover temp file is harmless.
+        std::fs::remove_file(&tmp).ok();
+    }
+    written.with_context(|| format!("couldn't write {}", path.display()))?;
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::File::open(folder)
+        .and_then(|dir| dir.sync_all())
+        .with_context(|| format!("couldn't sync {}", folder.display()))
+}
+
 pub fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

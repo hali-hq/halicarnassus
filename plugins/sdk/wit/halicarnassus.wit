@@ -3086,6 +3086,23 @@ interface host {
     // ---- Storage (per plugin, persisted) --------------------------------------
     kv-get: func(key: string) -> option<string>;
     kv-set: func(key: string, value: option<string>);
+    /// Know when your storage is on disk, before doing something that can't
+    /// be undone: what `kv-set` has set so far goes to the writer, and once
+    /// that copy (or a newer one) has been synced to disk,
+    /// `ui-event::action(on-saved)` is delivered to `handle` with no view
+    /// (`view: none`). It comes whether the write worked or not: read which
+    /// with `kv-commit-result`. Every commit made before a write is answered
+    /// by that write. It takes a moment: the writer waits a quarter second
+    /// for more changes, then syncs. Use one action per commit (`saved:<attempt>`):
+    /// committing an action again replaces its earlier commit and forgets
+    /// its answer. The write stays off the main thread.
+    kv-commit: func(on-saved: string);
+    /// How the commit with action `on-saved` went: ok once it's synced to
+    /// disk, err with why it couldn't be, none while it isn't answered. A
+    /// reloaded plugin asks again here. Answers are kept in memory, the last
+    /// 32 per plugin: none for a commit this instance didn't make this run
+    /// (before a restart, or long ago) never changes, so commit again.
+    kv-commit-result: func(on-saved: string) -> option<result<_, string>>;
 
     // ---- Session state (per plugin, in memory) --------------------------------
     // Survives hot reloads AND crashes (unlike `save-state`, which a crashed

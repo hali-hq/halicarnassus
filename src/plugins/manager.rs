@@ -1052,6 +1052,10 @@ fn swap_in(
     // It runs as its plugin from here on: what `kv-set` changes is saved. An
     // instance turned away above is dropped with its storage unsaved.
     instance.state().kv_adopted = true;
+    // What `init` committed goes to the writer now it's this plugin's storage.
+    if !instance.state().kv_commits.is_empty() {
+        instance.state().save_kv(false);
+    }
     // Its unsaved storage is this one's to save now; the old build, dropped
     // below, would only save an older copy over it.
     if carries_kv && let Some(Ok(mut old)) = old.as_ref().map(|old| old.try_borrow_mut()) {

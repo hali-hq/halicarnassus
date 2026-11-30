@@ -305,6 +305,7 @@ pub fn init(cx: &mut App) {
     crate::processes::init(cx);
     worker::init(cx);
     crate::http::init(cx);
+    kv_writer::init(cx);
     toolchain::init(cx);
     skill::write(cx);
     cli::start(cx);

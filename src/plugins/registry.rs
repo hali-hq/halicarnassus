@@ -1589,9 +1589,9 @@ pub fn call<R>(
     let started = std::time::Instant::now();
     let result = guard.call(cx, f);
     super::storm::slow(plugin_id, started.elapsed(), std::panic::Location::caller());
-    let state = guard.state();
-    let effects = std::mem::take(&mut state.effects);
-    state.save_kv(false);
+    // Its storage was handed to the writer as the call ended
+    // (`Instance::call_with_budget`).
+    let effects = std::mem::take(&mut guard.state().effects);
     drop(guard);
     after_call(plugin_id, result.is_err() && !was_poisoned, effects, cx);
     result

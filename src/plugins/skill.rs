@@ -770,7 +770,9 @@ Rules:
   state over a clean hot reload only; a crashed plugin can't run it. `hal_sdk::session`
   (`get`/`set`, typed `load`/`save`) is host memory: it survives reloads and crashes but not
   quitting, so write as you go and read it back in `init` (drafts, selections, open tabs).
-  `host::kv_get`/`kv_set` is saved to disk and survives restarts (settings).
+  `host::kv_get`/`kv_set` is saved to disk and survives restarts (settings); `host::kv_commit("saved:<id>")`
+  sends that action once it's synced to disk (then check `host::kv_commit_result`; `None` for a
+  commit made before a restart stays `None`, so commit again).
 - A plugin with settings adds a section to Settings (⌘,) with `.settings(panel, title, icon)` in
   its manifest: that panel is drawn beside Settings' section list (it isn't offered to panes).
   `hal_sdk::open_settings(Some("<plugin-id>/<panel>"))` opens Settings at it. Follow it with

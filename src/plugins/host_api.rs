@@ -1562,6 +1562,15 @@ impl Host for HostState {
         };
         self.kv_dirty = true;
     }
+    fn kv_commit(&mut self, on_saved: String) {
+        // Unanswered until this commit is: an earlier answer is forgotten.
+        super::kv_writer::forget(&self.plugin_id, &on_saved);
+        self.kv_commits.retain(|a| *a != on_saved);
+        self.kv_commits.push(on_saved);
+    }
+    fn kv_commit_result(&mut self, on_saved: String) -> Option<Result<(), String>> {
+        super::kv_writer::answer(&self.plugin_id, &on_saved)
+    }
 
     // ---- Session state (src/plugins/session_store.rs) ----------------------------
 
