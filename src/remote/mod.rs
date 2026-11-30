@@ -2293,6 +2293,50 @@ async fn answer(
             let scene = cx.background_executor().spawn(async move { views::icon(&name) }).await;
             Ok(Response::Icon { scene })
         }
+        Request::ViewInput { view, input, text, cursor, seq, reset, event } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            let input = views::Input { id: input, text, cursor, seq, reset, event };
+            views::input(conn, view, input, cx)?;
+            Ok(Response::Done)
+        }),
+        Request::ListRows { view, list, keys } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            views::list_rows(conn, view, &list, keys, cx)?;
+            Ok(Response::Done)
+        }),
+        Request::ViewCommand { view, command } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            views::run_command(conn, view, command, cx)?;
+            Ok(Response::Done)
+        }),
+        Request::TerminalScreen { view, process } => {
+            // It replays the process's output through an emulator: off the
+            // main thread, one at a time per terminal. Claimed first, so a
+            // refused request leaves the phone to be told of new output.
+            let serving = views::Serving::claim(conn, view, format!("terminal:{process}"))?;
+            let plugin = cx.update(|cx| {
+                allowed(conn, &device, cx)?;
+                views::terminal(conn, view, &process, cx)
+            })?;
+            on_own_thread(move || {
+                let _serving = serving;
+                views::terminal_screen(&plugin, &process)
+            })
+            .await
+        }
+        Request::FileLines { view, file, start, count } => {
+            let plugin = cx.update(|cx| {
+                allowed(conn, &device, cx)?;
+                views::file(conn, view, file, cx)
+            })?;
+            // A read of the file: off the main thread, one at a time per file.
+            let serving = views::Serving::claim(conn, view, format!("file:{file}"))?;
+            on_own_thread(move || {
+                let _serving = serving;
+                views::file_lines(&plugin, file, start, count)
+            })
+            .await
+        }
         Request::Models { cwd } => {
             // Which project's defaults: resolved off the main thread, as for
             // a new thread; a folder that's in none gets the global default.
@@ -2546,7 +2590,7 @@ async fn on_own_thread(
 ) -> Result<Response, String> {
     let (tx, rx) = futures::channel::oneshot::channel();
     std::thread::Builder::new()
-        .name("remote-image".into())
+        .name("remote-read".into())
         .spawn(move || {
             let _ = tx.send(f());
         })

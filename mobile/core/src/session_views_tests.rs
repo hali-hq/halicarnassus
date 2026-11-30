@@ -605,3 +605,201 @@ fn panels_of_every_scope_mount_again_as_they_were() {
     mac.event(&mut s, Event::Catalog(moved));
     assert!(mac.read(&s.take_effects()).is_empty(), "an app panel's mount takes no project");
 }
+
+/// A panel with input `q` holding `value` (as the Mac has it: its `edit`
+/// and `reset`) and the list `issues` of `keys`.
+fn panel(value: &str, edit: u64, reset: u64, keys: &[&str]) -> Vec<ViewNode> {
+    let input = ViewNode::new(NodeKind::TextInput {
+        id: "q".into(),
+        placeholder: String::new(),
+        max_lines: 1,
+        value: Some(value.into()),
+        edit,
+        reset,
+    });
+    let list = ViewNode::new(NodeKind::List {
+        id: "issues".into(),
+        items: keys.iter().map(|k| (*k).to_owned()).collect(),
+        follow_tail: false,
+        rows: true,
+    });
+    let mut root = ViewNode::new(NodeKind::Container);
+    root.children = vec![0, 1];
+    vec![input, list, root]
+}
+
+/// The text the app is told to show in input `q`.
+fn shown(changes: &Changes) -> String {
+    let [ViewUpdate::Tree { tree }] = &changes.views[..] else { panic!("{:?}", changes.views) };
+    tree.nodes
+        .iter()
+        .find_map(|n| match &n.kind {
+            UiKind::TextInput { value, .. } => Some(value.clone()),
+            _ => None,
+        })
+        .expect("an input")
+}
+
+/// A mounted panel on a connected session.
+fn mounted_panel() -> (Session, Mac, u64) {
+    let mut s = session();
+    let mut mac = connected(&mut s);
+    let view = s.mount_view("panel:me.tasks/tasks".into(), String::new(), 360.0, 0.0, None, None);
+    mac.read(&s.take_effects());
+    mac.event(
+        &mut s,
+        Event::View {
+            view,
+            rev: 1,
+            plugin: "me.tasks".into(),
+            nodes: panel("", 0, 0, &["a", "b", "c"]),
+        },
+    );
+    s.take_changes();
+    (s, mac, view)
+}
+
+#[test]
+fn inputs_keep_the_phones_text_until_the_mac_has_it() {
+    let (mut s, mut mac, view) = mounted_panel();
+    let tasks = || "me.tasks".to_owned();
+    s.view_input(view, "q".into(), String::new(), 0, InputEvent::Focus);
+    s.view_input(view, "q".into(), "bug".into(), 3, InputEvent::Changed);
+    s.view_input(view, "nope".into(), "x".into(), 1, InputEvent::Changed);
+    let sent = mac.read(&s.take_effects());
+    assert_eq!(sent.len(), 2, "not for an input the tree hasn't got: {sent:?}");
+    assert_eq!(sent[0].1["event"], "focus");
+    assert_eq!(
+        sent[1].1,
+        json!({"request": "view_input", "view": view, "input": "q", "text": "bug", "cursor": 3,
+               "seq": 1, "reset": 0, "event": "changed"})
+    );
+    // A tree from before the edit, while focused or not: the phone's text.
+    mac.event(&mut s, Event::View { view, rev: 2, plugin: tasks(), nodes: panel("", 0, 0, &[]) });
+    assert_eq!(shown(&s.take_changes()), "bug");
+    s.view_input(view, "q".into(), "bug".into(), 3, InputEvent::Blur);
+    mac.read(&s.take_effects());
+    mac.event(&mut s, Event::View { view, rev: 3, plugin: tasks(), nodes: panel("", 0, 0, &[]) });
+    assert_eq!(shown(&s.take_changes()), "bug", "its edit is on the way");
+    // The Mac has it: its value from now on.
+    mac.event(
+        &mut s,
+        Event::View { view, rev: 4, plugin: tasks(), nodes: panel("bug", 1, 0, &[]) },
+    );
+    assert_eq!(shown(&s.take_changes()), "bug");
+    mac.event(
+        &mut s,
+        Event::View { view, rev: 5, plugin: tasks(), nodes: panel("Bug", 1, 0, &[]) },
+    );
+    assert_eq!(shown(&s.take_changes()), "Bug");
+    // The plugin clears it after a submit, though the field is focused.
+    s.view_input(view, "q".into(), String::new(), 0, InputEvent::Focus);
+    s.view_input(view, "q".into(), "Bug 2".into(), 5, InputEvent::Submit);
+    mac.read(&s.take_effects());
+    mac.event(&mut s, Event::View { view, rev: 6, plugin: tasks(), nodes: panel("", 2, 1, &[]) });
+    assert_eq!(shown(&s.take_changes()), "");
+}
+
+#[test]
+fn a_reconnect_sends_the_phones_text_again() {
+    let (mut s, mut mac, view) = mounted_panel();
+    s.view_input(view, "q".into(), "draft".into(), 5, InputEvent::Changed);
+    mac.read(&s.take_effects());
+    let conn = reconnect(&mut s, mac.conn);
+    let (mut mac, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
+    assert_eq!(mac.read(&effects)[0].1["request"], "mount_view");
+    // Mounted afresh: the Mac's input is empty, so the phone's goes again.
+    mac.event(
+        &mut s,
+        Event::View { view, rev: 1, plugin: "me.tasks".into(), nodes: panel("", 0, 0, &["a"]) },
+    );
+    let sent = mac.read(&s.take_effects());
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].1["text"], "draft");
+    assert_eq!(sent[0].1["seq"], 2);
+    assert_eq!(shown(&s.take_changes()), "draft");
+}
+
+#[test]
+fn rows_are_asked_for_once_and_kept_by_key() {
+    let (mut s, mut mac, view) = mounted_panel();
+    s.list_rows(view, "issues", 1, 10);
+    let sent = mac.read(&s.take_effects());
+    assert_eq!(
+        sent[0].1,
+        json!({"request": "list_rows", "view": view, "list": "issues", "keys": ["b", "c"]})
+    );
+    // Asked already: nothing more.
+    s.list_rows(view, "issues", 0, 3);
+    let sent = mac.read(&s.take_effects());
+    assert_eq!(sent[0].1["keys"], json!(["a"]));
+    s.list_rows(view, "nope", 0, 3);
+    assert!(mac.read(&s.take_effects()).is_empty());
+    let row = |key: &str, text: &str| hal_remote_proto::ListRow {
+        key: key.into(),
+        nodes: vec![ViewNode::new(NodeKind::Text { content: text.into(), selectable: false })],
+    };
+    mac.event(
+        &mut s,
+        Event::ListRows { view, list: "issues".into(), rows: vec![row("b", "B"), row("zz", "Z")] },
+    );
+    let changes = s.take_changes();
+    let [rows] = &changes.rows[..] else { panic!("{:?}", changes.rows) };
+    assert_eq!((rows.view, rows.list.as_str()), (view, "issues"));
+    let keys: Vec<&str> = rows.rows.iter().map(|r| r.key.as_str()).collect();
+    assert_eq!(keys, ["b"], "not a key the list doesn't have");
+    assert_eq!(
+        rows.rows[0].nodes[rows.rows[0].root as usize].kind,
+        UiKind::Text { content: "B".into(), selectable: false }
+    );
+    // Held: not asked again. A new theme hands it over again.
+    s.list_rows(view, "issues", 1, 1);
+    assert!(mac.read(&s.take_effects()).is_empty());
+    s.set_theme(theme());
+    assert_eq!(s.take_changes().rows.len(), 1);
+    // A list without it forgets it; back, it's asked for again.
+    let nodes = panel("", 0, 0, &["a", "c"]);
+    mac.event(&mut s, Event::View { view, rev: 2, plugin: "me.tasks".into(), nodes });
+    let nodes = panel("", 0, 0, &["b"]);
+    mac.event(&mut s, Event::View { view, rev: 3, plugin: "me.tasks".into(), nodes });
+    s.take_changes();
+    s.list_rows(view, "issues", 0, 1);
+    assert_eq!(mac.read(&s.take_effects())[0].1["keys"], json!(["b"]));
+}
+
+#[test]
+fn commands_refusals_threads_and_terminals_reach_the_app() {
+    let (mut s, mut mac, view) = mounted_panel();
+    let new =
+        hal_remote_proto::ViewCommand { name: "new".into(), title: "New issue".into(), on: None };
+    mac.event(&mut s, Event::ViewCommands { view, commands: vec![new] });
+    let changes = s.take_changes();
+    assert_eq!(changes.commands.len(), 1);
+    assert_eq!(changes.commands[0].commands[0].title, "New issue");
+    s.run_view_command(view, "delete".into());
+    assert!(mac.read(&s.take_effects()).is_empty(), "not one it offers");
+    s.run_view_command(view, "new".into());
+    assert_eq!(
+        mac.read(&s.take_effects())[0].1,
+        json!({"request": "view_command", "view": view, "command": "new"})
+    );
+    mac.event(
+        &mut s,
+        Event::CapabilityRefused {
+            view: Some(view),
+            plugin: "me.tasks".into(),
+            capability: "threads".into(),
+            reason: "Allow it on the Mac first.".into(),
+        },
+    );
+    mac.event(&mut s, Event::OpenThread { thread: "t-9".into() });
+    mac.event(&mut s, Event::TerminalOutput { view, process: "sh".into() });
+    mac.event(&mut s, Event::TerminalOutput { view, process: "sh".into() });
+    let changes = s.take_changes();
+    assert_eq!(changes.refused.len(), 1);
+    assert_eq!(changes.refused[0].capability, "threads");
+    assert_eq!(changes.open_thread.as_deref(), Some("t-9"));
+    assert_eq!(changes.terminals, vec![TerminalChanged { view, process: "sh".into() }]);
+    let again = s.take_changes();
+    assert!(again.refused.is_empty() && again.open_thread.is_none() && again.terminals.is_empty());
+}

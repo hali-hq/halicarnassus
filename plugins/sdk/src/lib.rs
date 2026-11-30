@@ -163,7 +163,8 @@ pub trait Plugin: Default + 'static {
     }
 
     /// A click/input/command/timer event. `view` is the view it came from
-    /// (`None` for commands and timers).
+    /// (`None` for timers, and for commands run on the Mac; a command run
+    /// from a panel's menu in the mobile app has that view).
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         let _ = (view, event);
     }
@@ -460,7 +461,25 @@ impl ManifestBuilder {
             title: title.into(),
             keys: keys.map(Into::into),
             keywords: Vec::new(),
+            form_factors: Vec::new(),
         });
+        self
+    }
+    /// Offer your command `name`, declared before this, in the mobile app
+    /// too: its ⋮ menu on your panels it shows lists it, and running it
+    /// there sends [`UiEvent::Command`] with that view (its
+    /// `form_factor` [`FormFactor::Phone`]). Mark only commands that make
+    /// sense from the phone (not one that opens a pane on the Mac).
+    pub fn command_on_phone(mut self, name: &str) -> Self {
+        match self.0.commands.iter_mut().find(|c| c.name == name) {
+            Some(c) if !c.form_factors.contains(&FormFactor::Phone) => {
+                c.form_factors.push(FormFactor::Phone);
+            }
+            Some(_) => {}
+            None => crate::host::log(&format!(
+                "command_on_phone: no command \"{name}\" declared before it; declare the command first"
+            )),
+        }
         self
     }
     /// More words to find your command `name` by in ⌘K, beside its title:

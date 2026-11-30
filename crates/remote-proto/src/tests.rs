@@ -938,3 +938,120 @@ fn welcome_catalog_is_optional() {
     .unwrap();
     assert_eq!(welcome.catalog, None);
 }
+
+#[test]
+fn interactive_view_requests_round_trip() {
+    let input = ClientMessage {
+        id: 1,
+        request: Request::ViewInput {
+            view: 2,
+            input: "filter".into(),
+            text: "bug".into(),
+            cursor: 3,
+            seq: 4,
+            reset: 1,
+            event: InputEvent::Submit,
+        },
+    };
+    assert_eq!(
+        round_trip(&input),
+        json!({"id": 1, "request": "view_input", "view": 2, "input": "filter", "text": "bug",
+               "cursor": 3, "seq": 4, "reset": 1, "event": "submit"})
+    );
+    // The fields after `text` are optional; an unknown event reads as such.
+    let bare: ClientMessage = serde_json::from_value(json!({
+        "id": 2, "request": "view_input", "view": 2, "input": "i", "text": "", "event": "paste"
+    }))
+    .unwrap();
+    let Request::ViewInput { seq: 0, cursor: 0, event: InputEvent::Unknown, .. } = bare.request
+    else {
+        panic!("{bare:?}")
+    };
+    for request in [
+        Request::ListRows { view: 1, list: "issues".into(), keys: vec!["a@1".into()] },
+        Request::ViewCommand { view: 1, command: "new".into() },
+        Request::TerminalScreen { view: 1, process: "sh".into() },
+        Request::FileLines { view: 1, file: 3, start: 10, count: 50 },
+    ] {
+        round_trip(&ClientMessage { id: 3, request });
+    }
+    for response in [
+        Response::TerminalScreen { lines: vec!["$ ls".into()], cols: 80, rows: 24 },
+        Response::FileLines { start: 0, lines: vec!["a".into()], total: 9, done: false },
+    ] {
+        round_trip(&ServerMessage::Reply { id: 4, result: ReplyResult::Ok(response) });
+    }
+}
+
+#[test]
+fn interactive_view_events_round_trip() {
+    use view::*;
+    let row = ListRow { key: "a@1".into(), nodes: vec![ViewNode::new(NodeKind::Container)] };
+    for event in [
+        Event::ListRows { view: 1, list: "issues".into(), rows: vec![row] },
+        Event::ViewCommands {
+            view: 1,
+            commands: vec![
+                ViewCommand { name: "new".into(), title: "New issue".into(), on: None },
+                ViewCommand { name: "done".into(), title: "Show done".into(), on: Some(true) },
+            ],
+        },
+        Event::CapabilityRefused {
+            view: Some(1),
+            plugin: "p".into(),
+            capability: "threads".into(),
+            reason: "Allow it on the Mac first.".into(),
+        },
+        Event::CapabilityRefused {
+            view: None,
+            plugin: "p".into(),
+            capability: "process".into(),
+            reason: "m".into(),
+        },
+        Event::OpenThread { thread: "t-1".into() },
+        Event::TerminalOutput { view: 1, process: "sh".into() },
+    ] {
+        round_trip(&ServerMessage::Event(event));
+    }
+}
+
+#[test]
+fn interactive_nodes_are_optional_fields_and_new_kinds() {
+    use view::*;
+    // An older Mac's input, list and split: no value, no rows, no titles.
+    let old: Vec<ViewNode> = serde_json::from_value(json!([
+        {"kind": {"t": "text_input", "v": {"id": "i", "placeholder": "", "max_lines": 1}}},
+        {"kind": {"t": "list", "v": {"id": "l", "items": ["a"], "follow_tail": false}}},
+        {"kind": {"t": "split", "v": {"id": "s", "horizontal": true, "sizes": []}}},
+    ]))
+    .unwrap();
+    assert!(matches!(&old[0].kind, NodeKind::TextInput { value: None, edit: 0, reset: 0, .. }));
+    assert!(matches!(&old[1].kind, NodeKind::List { rows: false, .. }));
+    assert!(matches!(&old[2].kind, NodeKind::Split { titles, .. } if titles.is_empty()));
+    let new = vec![
+        ViewNode::new(NodeKind::TextInput {
+            id: "i".into(),
+            placeholder: "Filter".into(),
+            max_lines: 4,
+            value: Some("x".into()),
+            edit: 2,
+            reset: 1,
+        }),
+        ViewNode::new(NodeKind::List {
+            id: "l".into(),
+            items: vec!["a".into()],
+            follow_tail: false,
+            rows: true,
+        }),
+        ViewNode::new(NodeKind::Split {
+            id: "s".into(),
+            horizontal: true,
+            sizes: vec![1., 2.],
+            titles: vec!["Issues".into(), "Detail".into()],
+        }),
+        ViewNode::new(NodeKind::TerminalText { process: "sh".into() }),
+        ViewNode::new(NodeKind::FileText { file: 3, line_numbers: true }),
+    ];
+    let json = round_trip(&new);
+    assert_eq!(json[3]["kind"], json!({"t": "terminal_text", "v": {"process": "sh"}}));
+}

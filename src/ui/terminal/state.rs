@@ -137,8 +137,7 @@ impl TermState {
     }
 
     /// The visible screen as text, one string per row, trailing spaces
-    /// trimmed (for tests and debugging).
-    #[cfg(test)]
+    /// trimmed (the phone's read-only terminal, tests).
     pub fn screen_text(&self) -> Vec<String> {
         use alacritty_terminal::index::{Column, Line, Point};
         let grid = self.term.grid();

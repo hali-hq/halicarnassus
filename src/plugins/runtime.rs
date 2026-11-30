@@ -442,7 +442,7 @@ impl WasiView for HostState {
 impl HostState {
     /// A fresh instance's state: no id yet (its manifest says), its storage
     /// `kv`, and the app as `app` (null outside a call).
-    pub(super) fn new(
+    pub(crate) fn new(
         kv: BTreeMap<String, String>,
         app: *mut App,
         component: Option<Component>,

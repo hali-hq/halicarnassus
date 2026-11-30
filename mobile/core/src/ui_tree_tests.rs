@@ -23,9 +23,14 @@ fn theme() -> Theme {
 }
 
 fn build(nodes: &[ViewNode]) -> UiTree {
+    build_with(nodes, &HashMap::new())
+}
+
+/// With the core's text for some inputs.
+fn build_with(nodes: &[ViewNode], inputs: &HashMap<String, String>) -> UiTree {
     let theme = theme();
     let version = |name: &str| (name == "d").then_some(7);
-    let cx = TreeContext { plugin: "me.p", scene_version: &version, theme: &theme };
+    let cx = TreeContext { plugin: "me.p", scene_version: &version, theme: &theme, inputs };
     ui_tree(1, 1, nodes, &cx)
 }
 
@@ -144,7 +149,12 @@ fn unknown_and_unsupported_kinds_drop_their_children() {
     let tree = build(&[
         node(text("inside"), vec![], vec![]),
         node(NodeKind::Unknown(Other), vec![], vec![0]),
-        node(NodeKind::List { id: "l".into(), items: vec![], follow_tail: false }, vec![], vec![0]),
+        // An older Mac's list: it sends no rows.
+        node(
+            NodeKind::List { id: "l".into(), items: vec![], follow_tail: false, rows: false },
+            vec![],
+            vec![0],
+        ),
         node(NodeKind::WebMarkdown("**b**".into()), vec![], vec![]),
         node(NodeKind::Container, vec![], vec![1, 2, 3]),
     ]);
@@ -298,4 +308,119 @@ fn scenes_keep_current_for_the_app_to_tint() {
     let UiShape::Text { color, align, weight, .. } = &ui.shapes[2] else { panic!() };
     assert_eq!(*color, UiColor::Rgba { rgba: ACCENT });
     assert_eq!((*align, *weight), (UiTextAlign::Center, UiWeight::Bold));
+}
+
+fn input(value: Option<&str>, max_lines: u32) -> NodeKind {
+    NodeKind::TextInput {
+        id: "q".into(),
+        placeholder: "Search".into(),
+        max_lines,
+        value: value.map(str::to_owned),
+        edit: 0,
+        reset: 0,
+    }
+}
+
+#[test]
+fn inputs_show_the_cores_text_and_an_older_macs_are_placeholders() {
+    let nodes = [
+        node(input(Some("mac"), 1), vec![], vec![]),
+        node(input(None, 1), vec![], vec![]),
+        node(NodeKind::Container, vec![], vec![0, 1]),
+    ];
+    let tree = build(&nodes);
+    assert_eq!(
+        at(&tree, &[0]).kind,
+        UiKind::TextInput {
+            id: "q".into(),
+            value: "mac".into(),
+            placeholder: "Search".into(),
+            max_lines: 1,
+            multiline: false,
+        }
+    );
+    assert_eq!(at(&tree, &[1]).kind, UiKind::Unsupported { what: "text-input".into() });
+    let mine = [("q".to_owned(), "phone".to_owned())].into();
+    let tree = build_with(&nodes, &mine);
+    assert!(matches!(&at(&tree, &[0]).kind, UiKind::TextInput { value, .. } if value == "phone"));
+    let multi = build(&[node(input(Some(""), 5), vec![], vec![])]);
+    assert!(matches!(
+        at(&multi, &[]).kind,
+        UiKind::TextInput { multiline: true, max_lines: 5, .. }
+    ));
+}
+
+#[test]
+fn overlays_know_their_anchor_and_how_to_close() {
+    let mut menu = node(NodeKind::Container, vec![], vec![0]);
+    menu.on = vec![Handler { event: EventKind::ClickOutside, action: "close".into() }];
+    let tree = build(&[
+        node(text("Done"), vec![], vec![]),
+        menu,
+        node(NodeKind::Overlay(hal_remote_proto::view::OverlayAnchor::BelowRight), vec![], vec![1]),
+        node(text("Status"), vec![], vec![]),
+        node(NodeKind::Container, vec![], vec![3, 2]),
+    ]);
+    let overlay = at(&tree, &[1]);
+    assert_eq!(
+        overlay.kind,
+        UiKind::Overlay {
+            anchor: UiOverlayAnchor::BelowRight,
+            anchor_node: Some(tree.root),
+            dismiss: Some("close".into()),
+        }
+    );
+    assert_eq!(
+        at(&tree, &[1, 0, 0]).kind,
+        UiKind::Text { content: "Done".into(), selectable: false }
+    );
+}
+
+#[test]
+fn lists_splits_terminals_and_files_from_a_newer_mac() {
+    let tree = build(&[
+        node(text("a"), vec![], vec![]),
+        node(text("b"), vec![], vec![]),
+        node(text("c"), vec![], vec![]),
+        node(
+            NodeKind::Split {
+                id: "s".into(),
+                horizontal: true,
+                sizes: vec![1., 2.],
+                titles: vec!["Issues".into()],
+            },
+            vec![],
+            vec![0, 1, 2],
+        ),
+        node(
+            NodeKind::List {
+                id: "l".into(),
+                items: vec!["k".into()],
+                follow_tail: true,
+                rows: true,
+            },
+            vec![],
+            vec![],
+        ),
+        node(NodeKind::TerminalText { process: "sh".into() }, vec![], vec![]),
+        node(NodeKind::FileText { file: 2, line_numbers: false }, vec![], vec![]),
+        node(NodeKind::Container, vec![], vec![3, 4, 5, 6]),
+    ]);
+    assert_eq!(
+        at(&tree, &[0]).kind,
+        UiKind::Split {
+            id: "s".into(),
+            horizontal: true,
+            sizes: vec![1., 2.],
+            titles: vec!["Issues".into(), "2".into(), "3".into()],
+        },
+        "a title per pane"
+    );
+    assert_eq!(at(&tree, &[0]).children.len(), 3);
+    assert_eq!(
+        at(&tree, &[1]).kind,
+        UiKind::LazyList { id: "l".into(), items: vec!["k".into()], follow_tail: true }
+    );
+    assert_eq!(at(&tree, &[2]).kind, UiKind::Terminal { process: "sh".into() });
+    assert_eq!(at(&tree, &[3]).kind, UiKind::FileView { file: 2, line_numbers: false });
 }

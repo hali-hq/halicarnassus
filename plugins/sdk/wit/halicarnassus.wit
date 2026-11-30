@@ -368,6 +368,10 @@ interface types {
         sizes: list<f32>,
         /// No child is dragged smaller than this (px).
         min-size: f32,
+        /// A title per child, for the mobile app: a narrow phone shows the
+        /// children as tabs with these names (its number when missing). The
+        /// Mac's window doesn't draw them.
+        titles: list<string>,
     }
 
     /// Where on a `drop` target something was dropped.
@@ -454,7 +458,10 @@ interface types {
         image(string),
         /// The pulsing activity dot.
         spinner,
-        /// The native multi-line editor.
+        /// The native multi-line editor. In the mobile app it's the phone's
+        /// own field, with its own text per view: `input-changed` comes
+        /// once typing pauses, and `set-input-text` while handling that
+        /// view's events sets the phone's text, not the Mac's.
         text-input(input-spec),
         /// A virtualized, lazily rendered list of rows.
         %list(list-spec),
@@ -851,7 +858,9 @@ interface types {
         /// The user picked files after `pick-files`, or a folder after
         /// `pick-folder`: (token, paths). Empty if cancelled.
         files-picked(tuple<string, list<string>>),
-        /// One of your contributed commands ran (keybinding or palette).
+        /// One of your contributed commands ran (keybinding or palette):
+        /// `view` is none. Run from a panel's menu in the mobile app, `view`
+        /// is that view (its `form-factor` says `phone`).
         command(string),
         /// A `set-timer` fired.
         timer(string),
@@ -1048,6 +1057,12 @@ interface types {
         /// More words to find it by in ⌘K, beside its title: what people
         /// call it ("github", "pr"). Not shown.
         keywords: list<string>,
+        /// The screens besides the Mac's window it's offered on, as for a
+        /// panel (`surface-info.form-factors`): with `phone`, the mobile app
+        /// lists it in the menu of your panels it shows, and runs it there as
+        /// `ui-event::command` with that view. Empty: the Mac only (every
+        /// command so far).
+        form-factors: list<form-factor>,
     }
 
     /// A web page address your plugin shows itself, in place of the app's

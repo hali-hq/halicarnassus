@@ -216,6 +216,33 @@ pub struct TerminalView {
     reporting: Option<MouseButton>,
 }
 
+/// The most of a process's output [`screen_text`] replays.
+const SCREEN_REPLAY: usize = 4 << 20;
+
+/// `plugin`'s process `id`'s screen as text, emulated afresh from its
+/// buffered output, at its PTY's size (else 24 × 80): one string per row,
+/// and the size (cols, rows). For the phone's read-only terminal. No GPUI:
+/// call it off the main thread. `None` for a process the plugin hasn't got.
+pub fn screen_text(plugin: &str, id: &str) -> Option<(Vec<String>, u16, u16)> {
+    let registry = processes::global();
+    let pty = registry.is_pty(plugin, id)?;
+    let (rows, cols) = registry.pty_size(plugin, id).unwrap_or((24, 80));
+    let mut state = TermState::new(TermSize { rows, cols });
+    if !pty {
+        state.feed(b"\x1b[20h");
+    }
+    let end = registry.read(plugin, id, u64::MAX, 0).map_or(0, |c| c.end);
+    let mut offset = end.saturating_sub(SCREEN_REPLAY as u64);
+    while let Some(chunk) = registry.read(plugin, id, offset, READ_CHUNK) {
+        if chunk.data.is_empty() || chunk.end <= offset {
+            break;
+        }
+        state.feed_chunk(&chunk.data, chunk.end);
+        offset = chunk.end;
+    }
+    Some((state.screen_text(), cols, rows))
+}
+
 impl TerminalView {
     fn new(plugin: &str, id: &str, pty: bool, detached: bool, cx: &mut Context<Self>) -> Self {
         // Replaying output a process already wrote (a view re-created, or a

@@ -151,9 +151,69 @@ pub enum UiKind {
     Vector { scene: String },
     /// The pulsing activity dot.
     Spinner,
-    /// Something the phone doesn't draw yet (`what`: a list, an input…):
+    /// A text field. `value` is what to show while it isn't focused (the
+    /// core has merged the Mac's and the phone's: keep your own text while
+    /// it's focused, unless the core's changes because the plugin set it).
+    /// Report edits with [`crate::HalClient::view_input`]: `Changed`
+    /// debounced (about 300 ms after typing stops), `Submit` on the
+    /// keyboard's send key (and Enter in a single-line field), `Focus` and
+    /// `Blur`. `multiline`: Enter inserts a newline, grow to `max_lines`.
+    TextInput { id: String, value: String, placeholder: String, max_lines: u32, multiline: bool },
+    /// A menu or popover: its children float above the view, anchored to
+    /// node `anchor_node` (its parent) by `anchor`. Draw a bottom sheet on a
+    /// phone or the Fold's cover screen, an anchored popover at 660 dp and
+    /// wider. Fire `dismiss` (when there is one) when it's swiped away or a
+    /// tap lands outside it; the plugin then draws it no more.
+    Overlay { anchor: UiOverlayAnchor, anchor_node: Option<u32>, dismiss: Option<String> },
+    /// A lazily drawn list: one row per key of `items`, in order. Ask for
+    /// the rows on screen with [`crate::HalClient::list_rows`]; they come in
+    /// [`crate::Changes::rows`], each kept by its key (a row's content never
+    /// changes under its key). `follow_tail`: stick to the bottom as rows
+    /// are added.
+    /// (Not `List`: Kotlin's generated code would clash with its list type.)
+    LazyList { id: String, items: Vec<String>, follow_tail: bool },
+    /// Its children as panes, a title for each: tabs on compact widths,
+    /// side by side (`horizontal`) or stacked at 660 dp and wider, by
+    /// `sizes` (shares, one per child; equal when missing).
+    Split { id: String, horizontal: bool, sizes: Vec<f32>, titles: Vec<String> },
+    /// A terminal, read only: its screen comes from
+    /// [`crate::HalClient::terminal_screen`], again when
+    /// [`crate::Changes::terminals`] says it has new output.
+    Terminal { process: String },
+    /// A file, read only: its lines come from
+    /// [`crate::HalClient::file_lines`].
+    FileView { file: u32, line_numbers: bool },
+    /// Something the phone doesn't draw yet (`what`: a slot…), or that an
+    /// older Mac sends without what the phone needs (an input, a list):
     /// a small placeholder. Its children are left out.
     Unsupported { what: String },
+}
+
+/// Where a popover sits against its anchor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum UiOverlayAnchor {
+    BelowLeft,
+    BelowRight,
+    AboveLeft,
+    AboveRight,
+}
+
+/// A row of a lazy list ([`UiKind::LazyList`]): a tree of its own,
+/// `nodes[root]` its top.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct UiRow {
+    pub key: String,
+    pub root: u32,
+    pub nodes: Vec<UiNode>,
+}
+
+/// Rows of one list that arrived ([`crate::Changes::rows`]): keep each by
+/// key, replacing one held.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct UiRows {
+    pub view: u64,
+    pub list: String,
+    pub rows: Vec<UiRow>,
 }
 
 /// A node's style, folded and resolved.
@@ -603,6 +663,9 @@ pub(crate) struct TreeContext<'a> {
     pub(crate) plugin: &'a str,
     pub(crate) scene_version: &'a dyn Fn(&str) -> Option<u64>,
     pub(crate) theme: &'a Theme,
+    /// The text to show in each input, by id, as the core merged it; an
+    /// input it doesn't hold shows the tree's.
+    pub(crate) inputs: &'a HashMap<String, String>,
 }
 
 /// The vector scene names a wire tree shows.
@@ -616,12 +679,23 @@ pub(crate) fn scene_names(nodes: &[wire::ViewNode]) -> impl Iterator<Item = &str
 /// Fold the wire's tree into the apps' model. The wire's root is its last
 /// node; the model's is its first, and nodes come in depth-first order.
 pub(crate) fn ui_tree(view: u64, rev: u64, nodes: &[wire::ViewNode], cx: &TreeContext) -> UiTree {
+    let (root, nodes) = fold_tree(nodes, cx);
+    UiTree { view, rev, root, nodes }
+}
+
+/// A list row's tree folded as a view's is.
+pub(crate) fn ui_row(key: String, nodes: &[wire::ViewNode], cx: &TreeContext) -> UiRow {
+    let (root, nodes) = fold_tree(nodes, cx);
+    UiRow { key, root, nodes }
+}
+
+fn fold_tree(nodes: &[wire::ViewNode], cx: &TreeContext) -> (u32, Vec<UiNode>) {
     let mut builder =
         Builder { nodes: Vec::new(), seen: vec![false; nodes.len()], wire: nodes, cx };
     let text = UiText { color: cx.theme.text(), ..UiText::default() };
     match nodes.len().checked_sub(1) {
         Some(root) => {
-            builder.node(root, &text, "at:0".to_owned(), 0);
+            builder.node(root, &text, "at:0".to_owned(), 0, None);
         }
         None => builder.nodes.push(UiNode {
             kind: UiKind::Container,
@@ -633,7 +707,7 @@ pub(crate) fn ui_tree(view: u64, rev: u64, nodes: &[wire::ViewNode], cx: &TreeCo
             tooltip: None,
         }),
     }
-    UiTree { view, rev, root: 0, nodes: builder.nodes }
+    (0, builder.nodes)
 }
 
 struct Builder<'a, 'c> {
@@ -647,7 +721,14 @@ struct Builder<'a, 'c> {
 
 impl Builder<'_, '_> {
     /// Place wire node `ix` and what's under it; returns its index.
-    fn node(&mut self, ix: usize, inherited: &UiText, position: String, depth: usize) -> u32 {
+    fn node(
+        &mut self,
+        ix: usize,
+        inherited: &UiText,
+        position: String,
+        depth: usize,
+        parent: Option<u32>,
+    ) -> u32 {
         self.seen[ix] = true;
         let node = &self.wire[ix];
         let style = fold(&node.style, inherited, self.cx.theme);
@@ -658,8 +739,18 @@ impl Builder<'_, '_> {
         let action = |event: wire::EventKind| {
             node.on.iter().find(|h| h.event == event).map(|h| h.action.clone())
         };
-        let (kind, leaf) = self.kind(&node.kind, action(wire::EventKind::Link));
+        let (mut kind, leaf) = self.kind(&node.kind, action(wire::EventKind::Link));
+        if let UiKind::Overlay { anchor_node, dismiss, .. } = &mut kind {
+            *anchor_node = parent;
+            // On it, or (as the SDK's docs put it) on the box it floats.
+            *dismiss = action(wire::EventKind::ClickOutside).or_else(|| {
+                let first = node.children.first().and_then(|&c| self.wire.get(c as usize))?;
+                let h = first.on.iter().find(|h| h.event == wire::EventKind::ClickOutside)?;
+                Some(h.action.clone())
+            });
+        }
         let at = self.nodes.len();
+        let me = u32::try_from(at).unwrap_or(u32::MAX);
         self.nodes.push(UiNode {
             kind,
             key,
@@ -677,11 +768,17 @@ impl Builder<'_, '_> {
                     continue;
                 }
                 let place = format!("{position}.{n}");
-                children.push(self.node(child, &style.text, place, depth + 1));
+                children.push(self.node(child, &style.text, place, depth + 1, Some(me)));
+            }
+            if let UiKind::Split { titles, .. } = &mut self.nodes[at].kind {
+                titles.truncate(children.len());
+                for n in titles.len()..children.len() {
+                    titles.push((n + 1).to_string());
+                }
             }
             self.nodes[at].children = children;
         }
-        u32::try_from(at).unwrap_or(u32::MAX)
+        me
     }
 
     /// The model's kind, and whether it drops its children.
@@ -703,13 +800,61 @@ impl Builder<'_, '_> {
                 (UiKind::Vector { scene: scene_key(self.cx.plugin, name, version) }, false)
             }
             wire::NodeKind::Spinner => (UiKind::Spinner, false),
-            wire::NodeKind::TextInput { .. } => unsupported("text-input"),
-            wire::NodeKind::List { .. } => unsupported("list"),
+            // An older Mac's input takes no edits.
+            wire::NodeKind::TextInput { value: None, .. } => unsupported("text-input"),
+            wire::NodeKind::TextInput {
+                id, placeholder, max_lines, value: Some(value), ..
+            } => {
+                let value = self.cx.inputs.get(id).unwrap_or(value).clone();
+                let input = UiKind::TextInput {
+                    id: id.clone(),
+                    value,
+                    placeholder: placeholder.clone(),
+                    max_lines: (*max_lines).max(1),
+                    multiline: *max_lines > 1,
+                };
+                (input, true)
+            }
+            // An older Mac's list sends no rows.
+            wire::NodeKind::List { rows: false, .. } => unsupported("list"),
+            wire::NodeKind::List { id, items, follow_tail, rows: true } => {
+                let list = UiKind::LazyList {
+                    id: id.clone(),
+                    items: items.clone(),
+                    follow_tail: *follow_tail,
+                };
+                (list, true)
+            }
             wire::NodeKind::Slot { .. } => unsupported("slot"),
-            wire::NodeKind::Overlay(_) => unsupported("overlay"),
+            wire::NodeKind::Overlay(anchor) => {
+                let anchor = match anchor {
+                    wire::OverlayAnchor::BelowRight => UiOverlayAnchor::BelowRight,
+                    wire::OverlayAnchor::AboveLeft => UiOverlayAnchor::AboveLeft,
+                    wire::OverlayAnchor::AboveRight => UiOverlayAnchor::AboveRight,
+                    wire::OverlayAnchor::BelowLeft | wire::OverlayAnchor::Unknown => {
+                        UiOverlayAnchor::BelowLeft
+                    }
+                };
+                (UiKind::Overlay { anchor, anchor_node: None, dismiss: None }, false)
+            }
+            wire::NodeKind::Split { id, horizontal, sizes, titles } => {
+                let split = UiKind::Split {
+                    id: id.clone(),
+                    horizontal: *horizontal,
+                    sizes: sizes.clone(),
+                    // Filled in to one per child below.
+                    titles: titles.clone(),
+                };
+                (split, false)
+            }
+            wire::NodeKind::TerminalText { process } => {
+                (UiKind::Terminal { process: process.clone() }, true)
+            }
+            wire::NodeKind::FileText { file, line_numbers } => {
+                (UiKind::FileView { file: *file, line_numbers: *line_numbers }, true)
+            }
             wire::NodeKind::Terminal => unsupported("terminal"),
             wire::NodeKind::FileView => unsupported("file-view"),
-            wire::NodeKind::Split { .. } => unsupported("split"),
             wire::NodeKind::Unknown(_) => unsupported("unknown"),
         }
     }

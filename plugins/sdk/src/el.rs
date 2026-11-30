@@ -96,6 +96,16 @@ impl El {
         self
     }
 
+    /// On a [`split`]: a title per child, for the mobile app, which shows a
+    /// split as tabs on a narrow phone. The Mac's window doesn't draw them.
+    /// Does nothing on other elements.
+    pub fn pane_titles<S: Into<String>>(mut self, titles: impl IntoIterator<Item = S>) -> Self {
+        if let NodeKind::Split(spec) = &mut self.kind {
+            spec.titles = titles.into_iter().map(Into::into).collect();
+        }
+        self
+    }
+
     /// Text shown when the pointer rests on this element.
     pub fn tooltip(mut self, text: impl Into<String>) -> Self {
         self.tooltip = Some(text.into());
@@ -428,7 +438,13 @@ pub fn file_view(handle: u32) -> El {
 /// `UiEvent::SplitResized((id, sizes))`: store them and pass them back here.
 /// Nest splits for any arrangement. Fills its box by default.
 pub fn split(id: impl Into<String>, axis: Axis, sizes: Vec<f32>) -> El {
-    El::new(NodeKind::Split(SplitSpec { id: id.into(), axis, sizes, min_size: 80. }))
+    El::new(NodeKind::Split(SplitSpec {
+        id: id.into(),
+        axis,
+        sizes,
+        min_size: 80.,
+        titles: Vec::new(),
+    }))
 }
 
 /// Children float above everything (menus, popovers), anchored to the

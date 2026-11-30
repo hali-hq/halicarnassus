@@ -84,15 +84,20 @@ fn node_kind(kind: &t::NodeKind) -> wire::NodeKind {
         t::NodeKind::WebMarkdown(text) => K::WebMarkdown(text.clone()),
         t::NodeKind::Icon(name) => K::Icon(name.clone()),
         t::NodeKind::Spinner => K::Spinner,
+        // The view's own text goes in as it's sent (`views::stamp_inputs`).
         t::NodeKind::TextInput(spec) => K::TextInput {
             id: spec.id.clone(),
             placeholder: spec.placeholder.clone(),
             max_lines: spec.max_lines,
+            value: Some(String::new()),
+            edit: 0,
+            reset: 0,
         },
         t::NodeKind::List(spec) => K::List {
             id: spec.id.clone(),
             items: spec.items.clone(),
             follow_tail: spec.follow_tail,
+            rows: true,
         },
         t::NodeKind::Slot(spec) => K::Slot { show: spec.show.clone(), id: spec.id.clone() },
         t::NodeKind::Overlay(anchor) => K::Overlay(match anchor {
@@ -101,12 +106,15 @@ fn node_kind(kind: &t::NodeKind) -> wire::NodeKind {
             t::OverlayAnchor::AboveLeft => wire::OverlayAnchor::AboveLeft,
             t::OverlayAnchor::AboveRight => wire::OverlayAnchor::AboveRight,
         }),
-        t::NodeKind::Terminal(_) => K::Terminal,
-        t::NodeKind::FileView(_) => K::FileView,
+        t::NodeKind::Terminal(spec) => K::TerminalText { process: spec.process.clone() },
+        t::NodeKind::FileView(spec) => {
+            K::FileText { file: spec.file, line_numbers: spec.line_numbers }
+        }
         t::NodeKind::Split(spec) => K::Split {
             id: spec.id.clone(),
             horizontal: matches!(spec.axis, t::Axis::Horizontal),
             sizes: spec.sizes.clone(),
+            titles: spec.titles.clone(),
         },
     }
 }
@@ -380,6 +388,41 @@ impl Actions {
                     !url.is_empty() && links_in(md).iter().any(|link| link == url)
                 })
             })
+    }
+}
+
+/// What a converted tree names that the phone may ask about: its text
+/// inputs, its lists' keys, the processes its terminals show and the files
+/// it shows.
+#[derive(Debug, Default)]
+pub struct Named {
+    pub inputs: std::collections::HashSet<String>,
+    pub lists: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    pub processes: std::collections::HashSet<String>,
+    pub files: std::collections::HashSet<u32>,
+}
+
+impl Named {
+    pub fn of(nodes: &[wire::ViewNode]) -> Self {
+        let mut named = Named::default();
+        for node in nodes {
+            match &node.kind {
+                wire::NodeKind::TextInput { id, .. } => {
+                    named.inputs.insert(id.clone());
+                }
+                wire::NodeKind::List { id, items, .. } => {
+                    named.lists.entry(id.clone()).or_default().extend(items.iter().cloned());
+                }
+                wire::NodeKind::TerminalText { process } => {
+                    named.processes.insert(process.clone());
+                }
+                wire::NodeKind::FileText { file, .. } => {
+                    named.files.insert(*file);
+                }
+                _ => {}
+            }
+        }
+        named
     }
 }
 

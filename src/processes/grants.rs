@@ -294,6 +294,10 @@ fn granted(host: &HostState, capability: &str) -> Standing {
 pub fn state(host: &HostState, capability: &str) -> t::CapabilityState {
     match standing(host, capability) {
         Standing::Allowed => t::CapabilityState::Allowed,
+        // A phone's tap asks nobody (see `gate`).
+        Standing::Unanswered(_) if crate::plugins::registry::phone_origin().is_some() => {
+            t::CapabilityState::Declined
+        }
         // Asked already, or by this very call (its effects run after it).
         Standing::Unanswered(grantee)
             if is_pending(&grantee, capability, host.app())
@@ -323,7 +327,31 @@ pub fn gate(host: &mut HostState, capability: &str, doing: &str, ask: bool) -> R
     }
     // Runs on every process and file call: work out the name for `hal
     // grant` only for the errors.
-    match standing(host, capability) {
+    let standing = standing(host, capability);
+    // A phone's tap (and what it set off) never asks: nobody may be at the
+    // Mac to answer, and the phone can't grant. Refused as declined, so
+    // plugins that read the words treat it so, and the phone is told why.
+    if let (Standing::Unanswered(grantee) | Standing::Declined(grantee), Some(origin)) =
+        (&standing, crate::plugins::registry::phone_origin())
+    {
+        if ask {
+            let reason =
+                format!("The plugin needs to be allowed to {doing}: allow it on the Mac first.");
+            crate::remote::views::capability_refused(
+                origin,
+                &host.plugin_id,
+                capability,
+                &reason,
+                host.app(),
+            );
+        }
+        return Err(format!(
+            "The user declined to let this plugin {doing} from the phone: it must be allowed on \
+             the Mac first (`hal grant {} {capability}`).",
+            name_for_hal(host, grantee)
+        ));
+    }
+    match standing {
         Standing::Allowed => Ok(()),
         Standing::Undeclared => Err(format!(
             "This needs the \"{capability}\" capability: add `.capability(\"{capability}\")` to your manifest."
@@ -858,6 +886,44 @@ mod tests {
             None,
             "an unknown project plugin is nobody"
         );
+    }
+
+    #[test]
+    fn a_phones_tap_is_refused_what_isnt_granted_and_asks_nobody() {
+        use crate::plugins::registry::{PhoneOrigin, as_phone};
+        let mut tasks = entry("tasks", Origin::Project, "hal.tasks");
+        if let Some(m) = tasks.manifest.as_mut() {
+            m.capabilities = vec![THREADS.to_owned()];
+        }
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(UiConfig::default());
+            cx.set_global(registry(vec![tasks]));
+            let sent = crate::remote::views::test_connection(1, cx);
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = "hal.tasks".into();
+            host.source = Some((Origin::Project, "tasks".into()));
+            host.capabilities = vec![THREADS.to_owned()];
+            let origin = PhoneOrigin { conn: 1, view: 4 };
+            let refused = as_phone(origin, || gate(&mut host, THREADS, "start threads", true));
+            let refused = refused.unwrap_err();
+            assert!(refused.contains("declined") && refused.contains("phone"), "{refused}");
+            assert!(host.effects.is_empty(), "nothing asked: {:?}", host.effects);
+            assert_eq!(as_phone(origin, || state(&host, THREADS)), t::CapabilityState::Declined);
+            // Told once, even if the plugin tries again at once.
+            as_phone(origin, || gate(&mut host, THREADS, "start threads", true)).unwrap_err();
+            let sent = sent();
+            let told: Vec<&String> =
+                sent.iter().filter(|m| m.contains("capability_refused")).collect();
+            assert_eq!(told.len(), 1, "{sent:?}");
+            assert!(
+                told[0].contains(r#""view":4"#) && told[0].contains(r#""capability":"threads""#)
+            );
+            // On the Mac it's asked, as before.
+            let waiting = gate(&mut host, THREADS, "start threads", true).unwrap_err();
+            assert!(waiting.contains("Waiting for the user"), "{waiting}");
+            assert!(matches!(&host.effects[..], [Effect::RequestCapability(..)]));
+        });
     }
 
     /// The questions up after `requests` (index into `plugins`, capability),

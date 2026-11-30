@@ -282,16 +282,34 @@ pub enum NodeKind {
     Vector(String),
     /// The pulsing activity dot.
     Spinner,
+    /// A text input. `max_lines` over 1: multi-line. The phone edits it
+    /// locally and sends its text ([`crate::Request::ViewInput`]).
     TextInput {
         id: String,
         placeholder: String,
         max_lines: u32,
+        /// The text the Mac holds for it in this view. None from an older
+        /// Mac, which takes no edits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+        /// The last edit of the phone's the Mac applied (its `seq`).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        edit: u64,
+        /// How many times the plugin set the text itself: when it moves, its
+        /// value replaces the phone's, focused or not.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        reset: u64,
     },
-    /// A lazily rendered list; its rows aren't sent yet.
+    /// A lazily rendered list: `items` are its rows' keys, a row's content
+    /// never changing under its key. Its rows come on request
+    /// ([`crate::Request::ListRows`]) when `rows` says the Mac sends them
+    /// (false from an older Mac).
     List {
         id: String,
         items: Vec<String>,
         follow_tail: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rows: bool,
     },
     /// Another panel mounted here (not drawn on the phone yet).
     Slot {
@@ -305,12 +323,72 @@ pub enum NodeKind {
         id: String,
         horizontal: bool,
         sizes: Vec<f32>,
+        /// A title per child, for the phone's tabs; empty or shorter when
+        /// the plugin gave none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        titles: Vec<String>,
+    },
+    /// A terminal on one of the plugin's processes, read only: its screen
+    /// comes on request ([`crate::Request::TerminalScreen`]). What a newer
+    /// Mac sends for `terminal`.
+    TerminalText {
+        process: String,
+    },
+    /// A file the plugin opened, read only: its lines come on request
+    /// ([`crate::Request::FileLines`]). What a newer Mac sends for
+    /// `file-view`.
+    FileText {
+        file: u32,
+        line_numbers: bool,
     },
     /// Markdown written for the web: drawn as markdown.
     WebMarkdown(String),
     /// A kind this app doesn't know: draw a placeholder, without children.
     #[serde(untagged)]
     Unknown(Other),
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+/// What happened to a text input on the phone ([`crate::Request::ViewInput`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputEvent {
+    /// Its text changed (sent debounced): `input-changed` on the Mac.
+    #[default]
+    Changed,
+    /// Enter, or the keyboard's send key: `input-submit`.
+    Submit,
+    /// It took the keyboard: `input-focus` (true).
+    Focus,
+    /// It let go of it: `input-focus` (false).
+    Blur,
+    /// One this peer doesn't know yet: the Mac refuses it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One row of a lazy list ([`crate::Event::ListRows`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ListRow {
+    pub key: String,
+    /// A tree as a view's: root last. Empty when the row couldn't be drawn
+    /// or sent.
+    pub nodes: Vec<ViewNode>,
+}
+
+/// A command a view's plugin offers ([`crate::Event::ViewCommands`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewCommand {
+    /// What [`crate::Request::ViewCommand`] takes.
+    pub name: String,
+    /// What it says now.
+    pub title: String,
+    /// For one that turns something on and off: whether it's on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -30,13 +30,35 @@ mod views;
 mod wire;
 
 pub use markdown::{FenceMount, MdAlign, MdBlock, MdCell, MdListItem, MdRow, MdSpan};
-pub use mounted::{FenceClaim, PanelInfo, PanelScope, PhoneCatalog};
-pub use session::{Changes, Credentials, MacPaths};
+pub use mounted::{
+    FenceClaim, InputEvent, PanelInfo, PanelScope, PhoneCatalog, UiCommand, UiCommands,
+};
+pub use session::{CapabilityNotice, Changes, Credentials, MacPaths, TerminalChanged};
 pub use ui_tree::*;
 pub use views::*;
 
 use session::{Effect, Session};
 use wire::{Incoming, Io, Wire};
+
+/// A terminal's screen ([`HalClient::terminal_screen`]).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct TerminalScreen {
+    /// One string per row, trailing spaces trimmed.
+    pub lines: Vec<String>,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Lines of a file ([`HalClient::file_lines`]).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FileLines {
+    pub start: u64,
+    pub lines: Vec<String>,
+    /// Lines known so far; all of them once `done` (a big file is still
+    /// being read on the Mac).
+    pub total: u64,
+    pub done: bool,
+}
 
 /// A secret (a device token, a pairing code) passed between the app and the
 /// core. An object rather than a string, so the generated Kotlin and Swift
@@ -499,6 +521,76 @@ impl HalClient {
     /// [`MdSpan::action`].
     pub fn view_action(&self, view: u64, action: String) {
         self.run(|s| s.view_action(view, action));
+    }
+
+    /// A text input of the view's tree ([`UiKind::TextInput`]) did `event`
+    /// with `text` (all of it) and the cursor at byte `cursor`. Report
+    /// [`InputEvent::Changed`] debounced, about 300 ms after typing stops;
+    /// [`InputEvent::Submit`] at once. Made while disconnected, it's kept
+    /// and reaches the Mac with the view's next mount.
+    pub fn view_input(
+        &self,
+        view: u64,
+        input: String,
+        text: String,
+        cursor: u32,
+        event: InputEvent,
+    ) {
+        self.run(|s| s.view_input(view, input, text, cursor, event));
+    }
+
+    /// The rows `start..start + count` of a view's lazy list
+    /// ([`UiKind::LazyList`]) are on screen (or about to be): the core asks the
+    /// Mac for those it doesn't hold, and they come in [`Changes::rows`].
+    /// Call it as the list scrolls; asking again costs nothing.
+    pub fn list_rows(&self, view: u64, list: String, start: u32, count: u32) {
+        self.run(|s| s.list_rows(view, &list, start, count));
+    }
+
+    /// What the view's plugin offers to run from it (the panel's ⋮ menu):
+    /// what ⌘K lists for it on the Mac. [`Changes::commands`] says when
+    /// they change.
+    pub fn view_commands(&self, view: u64) -> Vec<UiCommand> {
+        self.lock().session.mounted().commands(view)
+    }
+
+    /// Run one of [`HalClient::view_commands`] in the view.
+    pub fn run_view_command(&self, view: u64, command: String) {
+        self.run(|s| s.run_view_command(view, command));
+    }
+
+    /// A terminal's screen ([`UiKind::Terminal`]), as text, one string per
+    /// row. Ask again when [`Changes::terminals`] names it, while it's
+    /// shown (at most about once a second).
+    pub async fn terminal_screen(
+        &self,
+        view: u64,
+        process: String,
+    ) -> Result<TerminalScreen, ClientError> {
+        match self.call(Request::TerminalScreen { view, process }).await? {
+            Response::TerminalScreen { lines, cols, rows } => {
+                Ok(TerminalScreen { lines, cols, rows })
+            }
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    /// Lines of a file ([`UiKind::FileView`]) from `start` (0-based), at
+    /// most 500: ask for those on screen as it scrolls.
+    pub async fn file_lines(
+        &self,
+        view: u64,
+        file: u32,
+        start: u64,
+        count: u32,
+    ) -> Result<FileLines, ClientError> {
+        let count = count.min(proto::MAX_FILE_LINES);
+        match self.call(Request::FileLines { view, file, start, count }).await? {
+            Response::FileLines { start, lines, total, done } => {
+                Ok(FileLines { start, lines, total, done })
+            }
+            _ => Err(ClientError::Unexpected),
+        }
     }
 
     /// The app's colors for theme tokens (`accent`, `surface`,

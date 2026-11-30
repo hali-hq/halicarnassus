@@ -1012,7 +1012,12 @@ private fun RenderUiNode(
             }
         }
 
-        is UiKind.Unsupported -> {
+        // Unsupported, and the interactive kinds (TextInput, Overlay, LazyList,
+        // Split, Terminal, FileView) until the phone draws them (T-egkd).
+        // Once it does, go back to `is UiKind.Unsupported ->`, so a new
+        // kind fails to compile here again.
+        else -> {
+            val what = (kind as? UiKind.Unsupported)?.what ?: kind.javaClass.simpleName.lowercase()
             Surface(
                 color = colors.surfaceOpaque,
                 shape = RoundedCornerShape(6.dp),
@@ -1020,7 +1025,7 @@ private fun RenderUiNode(
                 modifier = mod,
             ) {
                 Text(
-                    text = stringResource(R.string.plugin_unsupported, kind.what),
+                    text = stringResource(R.string.plugin_unsupported, what),
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.textFaint,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),

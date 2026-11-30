@@ -2939,6 +2939,23 @@ pub(crate) fn render_view(
     Rendered::Nodes { nodes, rebuilt }
 }
 
+/// View `info`'s row `key` of its list `list` (`render-item`), as the
+/// window's lists render them: checked against what the view goes by. For
+/// the views a phone mounted (`remote::views`); the window's lists keep
+/// their own cache.
+pub(crate) fn render_item(
+    plugin: &str,
+    info: &t::ViewInfo,
+    list: &str,
+    key: &str,
+    cx: &mut App,
+) -> Result<Vec<t::Node>, String> {
+    let check = interests::render_check(plugin, info.id, cx);
+    registry::call(plugin, cx, |p, s| {
+        with_read_check(s, check, info.id, |s| p.call_render_item(s, info, list, key))
+    })
+}
+
 /// `HAL_TRACE_VIEWS=1`: log each plugin render ("render") and each time GPUI
 /// draws a view rather than reusing it ("drawn").
 fn trace_views() -> bool {

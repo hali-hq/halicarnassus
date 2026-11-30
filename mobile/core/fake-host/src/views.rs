@@ -3,18 +3,22 @@
 //! `hal.diagrams`' (a header with the kind, icon buttons and a copy action;
 //! the drawing as a vector scene with a hotspot; an error card for a block it
 //! can't draw), `panel:fake/kitchen-sink` with every kind and style in the
-//! schema, the panels of `panels.rs`, and icons for the names those trees
-//! use.
+//! schema, the panels of `panels.rs` and the interactive ones of
+//! `tracker.rs`, and icons for the names those trees use.
 
 use std::collections::{HashMap, HashSet};
 
+use super::tracker::{self, Tracker};
 use super::{panels, usage};
 use hal_remote_proto::view::{
-    Align, Color, EventKind, Gradient, Handler, Justify, Length, NodeKind, OverlayAnchor, Style,
-    VectorAlign, VectorCircle, VectorFit, VectorHotspot, VectorPaint, VectorPath, VectorRect,
-    VectorScene, VectorSegment, VectorShape, VectorText, Weight,
+    Align, Color, EventKind, Gradient, Handler, Justify, Length, NodeKind, Style, VectorAlign,
+    VectorCircle, VectorFit, VectorHotspot, VectorPaint, VectorPath, VectorRect, VectorScene,
+    VectorSegment, VectorShape, VectorText, Weight,
 };
-use hal_remote_proto::{Catalog, Event, FenceClaim, ImageRef, MAX_VIEWS, ServerMessage, ViewNode};
+use hal_remote_proto::{
+    Catalog, Event, FenceClaim, ImageRef, InputEvent, MAX_VIEWS, Response, ServerMessage,
+    ViewCommand, ViewNode,
+};
 
 const DIAGRAMS: &str = "hal.diagrams";
 const FENCE: &str = "panel:hal.diagrams/fence";
@@ -48,6 +52,18 @@ struct View {
     actions: HashSet<String>,
     /// The link handler's prefix, if the last tree had one.
     link: Option<String>,
+    /// The actions of the list rows sent, kept across trees (as the Mac
+    /// keeps them while their keys are listed).
+    row_actions: HashSet<String>,
+    /// The tracker's state, for `panel:fake/tracker`.
+    tracker: Option<Tracker>,
+    /// The commands last sent.
+    commands: Option<Vec<ViewCommand>>,
+    /// When it was mounted: the console's terminal ticks from then.
+    mounted_at: std::time::Instant,
+    /// The phone was told the console's terminal has new output and hasn't
+    /// asked for its screen since.
+    told: bool,
 }
 
 /// Every connection's mounted views.
@@ -68,6 +84,9 @@ pub struct Views {
 pub struct Acted {
     pub frames: Vec<String>,
     pub uncopy_later: bool,
+    /// Start a thread in the view's project with this title and send the
+    /// phone `OpenThread` for it.
+    pub start_thread: Option<(Option<String>, String)>,
 }
 
 fn event(event: Event) -> String {
@@ -117,6 +136,7 @@ impl Views {
         eprintln!(
             "conn {conn}: mounted view {view} ({show}, {width} wide, {project:?}, {thread:?})"
         );
+        let v_show = show.clone();
         let v = View {
             show,
             props,
@@ -129,6 +149,11 @@ impl Views {
             copied: false,
             actions: HashSet::new(),
             link: None,
+            row_actions: HashSet::new(),
+            tracker: (v_show == tracker::TRACKER).then(Tracker::new),
+            commands: None,
+            mounted_at: std::time::Instant::now(),
+            told: false,
         };
         self.views.insert((conn, view), v);
         Ok(self.render(conn, view))
@@ -153,13 +178,28 @@ impl Views {
     pub fn action(&mut self, conn: u64, view: u64, action: &str) -> Result<Acted, String> {
         let v = self.views.get_mut(&(conn, view)).ok_or("No such view")?;
         let linked = v.link.as_deref().is_some_and(|l| action.starts_with(l));
-        if !v.actions.contains(action) && !linked {
+        if !v.actions.contains(action) && !v.row_actions.contains(action) && !linked {
             return Err("That action isn't in the view".into());
         }
         eprintln!("conn {conn}: view {view} action {action}");
         let mut frames = Vec::new();
         let mut uncopy_later = false;
-        if action == "copy" {
+        let mut start_thread = None;
+        if let Some(t) = &mut v.tracker {
+            let asked = t.action(action);
+            if let Some(capability) = asked.refused {
+                eprintln!("conn {conn}: view {view} refused {capability}, as a phone's tap is");
+                frames.push(event(Event::CapabilityRefused {
+                    view: Some(view),
+                    plugin: "fake".into(),
+                    capability: capability.into(),
+                    reason: "The plugin needs to be allowed to run processes: allow it on the \
+                             Mac first."
+                        .into(),
+                }));
+            }
+            start_thread = asked.start_thread.map(|title| (v.project.clone(), title));
+        } else if action == "copy" {
             let source = fence_props(&v.props).map(|(_, s)| s).unwrap_or_default();
             frames.push(event(Event::CopyText { text: source }));
             v.copied = true;
@@ -175,7 +215,102 @@ impl Views {
             v.open = None;
         }
         frames.extend(self.render(conn, view));
-        Ok(Acted { frames, uncopy_later })
+        Ok(Acted { frames, uncopy_later, start_thread })
+    }
+
+    /// `Request::ViewInput` on the tracker's inputs.
+    pub fn input(
+        &mut self,
+        conn: u64,
+        view: u64,
+        input: &str,
+        text: &str,
+        seq: u64,
+        reset: u64,
+        input_event: InputEvent,
+    ) -> Result<Vec<String>, String> {
+        let v = self.views.get_mut(&(conn, view)).ok_or("No such view")?;
+        let t = v.tracker.as_mut().ok_or("That input isn't in the view")?;
+        eprintln!("conn {conn}: view {view} input {input} {input_event:?} #{seq}: {text:?}");
+        match input_event {
+            InputEvent::Changed | InputEvent::Submit => {
+                t.input(input, text, seq, reset, input_event == InputEvent::Submit)?;
+            }
+            InputEvent::Focus | InputEvent::Blur => return Ok(Vec::new()),
+            InputEvent::Unknown => return Err("The Mac doesn't know that input event".into()),
+        }
+        Ok(self.render(conn, view))
+    }
+
+    /// `Request::ListRows` on the tracker's list.
+    pub fn list_rows(
+        &mut self,
+        conn: u64,
+        view: u64,
+        list: &str,
+        keys: &[String],
+    ) -> Result<Vec<String>, String> {
+        let v = self.views.get_mut(&(conn, view)).ok_or("No such view")?;
+        let t = v.tracker.as_ref().filter(|_| list == "issues").ok_or("No such list")?;
+        let rows = t.rows(&keys[..keys.len().min(hal_remote_proto::MAX_ROWS_ASKED)]);
+        eprintln!("conn {conn}: view {view} sent {} rows of {list}", rows.len());
+        for row in &rows {
+            let actions = row.nodes.iter().flat_map(|n| n.on.iter().map(|h| h.action.clone()));
+            v.row_actions.extend(actions);
+        }
+        Ok(vec![event(Event::ListRows { view, list: list.into(), rows })])
+    }
+
+    /// `Request::ViewCommand`.
+    pub fn command(&mut self, conn: u64, view: u64, name: &str) -> Result<Vec<String>, String> {
+        let v = self.views.get_mut(&(conn, view)).ok_or("No such view")?;
+        let t = v.tracker.as_mut().ok_or("The view doesn't offer that command")?;
+        eprintln!("conn {conn}: view {view} command {name}");
+        t.command(name)?;
+        Ok(self.render(conn, view))
+    }
+
+    /// `Request::TerminalScreen`: the console's ticking build.
+    pub fn terminal(&mut self, conn: u64, view: u64, process: &str) -> Result<Response, String> {
+        let v = self.views.get_mut(&(conn, view)).ok_or("No such view")?;
+        if v.show != tracker::CONSOLE || process != tracker::PROCESS {
+            return Err("That terminal isn't in the view".into());
+        }
+        v.told = false;
+        let lines = tracker::screen(v.mounted_at.elapsed().as_secs());
+        Ok(Response::TerminalScreen { lines, cols: 80, rows: 24 })
+    }
+
+    /// `Request::FileLines`: the console's log.
+    pub fn file_lines(
+        &self,
+        conn: u64,
+        view: u64,
+        file: u32,
+        start: u64,
+        count: u32,
+    ) -> Result<Response, String> {
+        let v = self.views.get(&(conn, view)).ok_or("No such view")?;
+        if v.show != tracker::CONSOLE || file != tracker::FILE {
+            return Err("That file isn't in the view".into());
+        }
+        let count = count.min(hal_remote_proto::MAX_FILE_LINES);
+        let lines = tracker::file_lines(start, count);
+        Ok(Response::FileLines { start, lines, total: tracker::FILE_LINES, done: true })
+    }
+
+    /// Every two seconds: the consoles' terminals have new output. Each
+    /// phone is told once until it asks for the screen.
+    pub fn tick(&mut self) -> Vec<(u64, Vec<String>)> {
+        let mut out = Vec::new();
+        for ((conn, view), v) in &mut self.views {
+            if v.show == tracker::CONSOLE && !v.told {
+                v.told = true;
+                let process = tracker::PROCESS.to_owned();
+                out.push((*conn, vec![event(Event::TerminalOutput { view: *view, process })]));
+            }
+        }
+        out
     }
 
     /// "Copied" is over.
@@ -214,6 +349,11 @@ impl Views {
             panels::ACTIVITY => {
                 ("fake".to_owned(), usage::activity(v.thread.as_deref()).nodes, Vec::new())
             }
+            tracker::TRACKER => {
+                let nodes = v.tracker.as_ref().map(Tracker::tree).unwrap_or_default();
+                ("fake".to_owned(), nodes, Vec::new())
+            }
+            tracker::CONSOLE => ("fake".to_owned(), tracker::console(), Vec::new()),
             _ => {
                 let (nodes, scenes) = fence(&v.props, v.copied);
                 (DIAGRAMS.to_owned(), nodes, scenes)
@@ -243,6 +383,14 @@ impl Views {
             }
         }
         frames.push(event(Event::View { view, rev, plugin, nodes }));
+        // Its commands, after its tree, when they changed.
+        if let Some(v) = self.views.get_mut(&(conn, view))
+            && let Some(commands) = v.tracker.as_ref().map(Tracker::commands)
+            && v.commands.as_ref() != Some(&commands)
+        {
+            v.commands = Some(commands.clone());
+            frames.push(event(Event::ViewCommands { view, commands }));
+        }
         frames
     }
 }
@@ -830,17 +978,30 @@ fn kitchen_sink(width: f32) -> (Vec<ViewNode>, Vec<(String, VectorScene)>) {
     t.id(scroll_y, "lines");
     sections.extend([h, gradient, edges, shadow, scroll_x, scroll_y]);
 
-    // Kinds the phone doesn't draw yet: placeholders.
-    let h = heading(&mut t, "Not on the phone yet");
+    // Kinds the phone doesn't draw (yet), and what an older Mac sends for
+    // the interactive ones (inputs without a value, lists without rows, the
+    // old terminal and file kinds): placeholders. The interactive kinds
+    // themselves are in `panel:fake/tracker` and `panel:fake/console`.
+    let h = heading(&mut t, "Not on the phone, or from an older Mac");
     let child = t.text("a child left out", vec![]);
     let later = [
-        NodeKind::TextInput { id: "i".into(), placeholder: "Type…".into(), max_lines: 4 },
-        NodeKind::List { id: "l".into(), items: vec!["a".into(), "b".into()], follow_tail: false },
+        NodeKind::TextInput {
+            id: "i".into(),
+            placeholder: "Type…".into(),
+            max_lines: 4,
+            value: None,
+            edit: 0,
+            reset: 0,
+        },
+        NodeKind::List {
+            id: "l".into(),
+            items: vec!["a".into(), "b".into()],
+            follow_tail: false,
+            rows: false,
+        },
         NodeKind::Slot { show: "panel:fake/other".into(), id: "s".into() },
-        NodeKind::Overlay(OverlayAnchor::BelowLeft),
         NodeKind::Terminal,
         NodeKind::FileView,
-        NodeKind::Split { id: "split".into(), horizontal: true, sizes: vec![0.5, 0.5] },
         NodeKind::Unknown(hal_remote_proto::view::Other),
     ];
     let mut placeholders: Vec<u32> =
@@ -909,6 +1070,11 @@ pub fn icon(name: &str) -> Option<VectorScene> {
             line(&[(15.0, 2.0), (15.0, 5.0)]),
             line(&[(9.0, 19.0), (9.0, 22.0)]),
             line(&[(15.0, 19.0), (15.0, 22.0)]),
+        ],
+        "terminal" => vec![
+            rect(3.0, 4.0, 18.0, 16.0, 2.0),
+            line(&[(7.0, 9.0), (10.0, 12.0), (7.0, 15.0)]),
+            line(&[(12.0, 15.0), (17.0, 15.0)]),
         ],
         "list" => vec![
             line(&[(8.0, 6.0), (21.0, 6.0)]),
@@ -1022,6 +1188,8 @@ mod tests {
         nodes.extend(panels::git().nodes);
         nodes.extend(usage::usage("7d", None).0.nodes);
         nodes.extend(usage::usage("7d", Some("opus")).0.nodes);
+        nodes.extend(Tracker::new().tree());
+        nodes.extend(tracker::console());
         for node in nodes {
             if let NodeKind::Icon(name) = &node.kind {
                 assert!(icon(name).is_some(), "{name}");
@@ -1030,6 +1198,70 @@ mod tests {
         for name in panels::offers().iter().filter_map(|p| p.icon.as_deref()) {
             assert!(icon(name).is_some(), "a panel's {name}");
         }
+    }
+
+    #[test]
+    fn the_tracker_takes_input_rows_commands_and_starts_threads() {
+        let mut views = Views::default();
+        let project = Some(panels::SITE.to_owned());
+        let mount = views.mount(1, 1, tracker::TRACKER.into(), String::new(), 360.0, project, None);
+        let frames = mount.unwrap();
+        assert!(frames[0].contains(r#""t":"split""#) && frames[0].contains("Detail"));
+        assert!(frames[1].contains("view_commands") && frames[1].contains("Show done issues"));
+        // Rows on request, and their taps are taken.
+        let rows = views.list_rows(1, 1, "issues", &["F-2@1".into(), "nope".into()]).unwrap();
+        assert!(rows[0].contains("list_rows") && rows[0].contains("Signup form validation"));
+        assert!(!rows[0].contains("nope"));
+        assert!(views.action(1, 1, "open:F-2").is_ok());
+        // The filter narrows the list; a submit adds an issue and clears.
+        let filtered =
+            views.input(1, 1, "filter", "signup", 1, 0, InputEvent::Changed).unwrap().concat();
+        assert!(filtered.contains(r#""items":["F-2@1"]"#), "{filtered}");
+        views.input(1, 1, "filter", "", 2, 0, InputEvent::Changed).unwrap();
+        let added =
+            views.input(1, 1, "new", "Write docs", 1, 0, InputEvent::Submit).unwrap().concat();
+        assert!(added.contains("Write docs") && added.contains(r#""reset":1"#), "{added}");
+        assert!(views.input(1, 1, "nope", "x", 1, 0, InputEvent::Changed).is_err());
+        // The picker opens as an overlay that closes from outside.
+        let picker = views.action(1, 1, "picker").unwrap().frames.concat();
+        assert!(picker.contains("overlay") && picker.contains("picker:close"));
+        let done = views.action(1, 1, "status:done").unwrap().frames.concat();
+        assert!(!done.contains("overlay"));
+        // Commands: the toggle shows in the next commands.
+        let toggled = views.command(1, 1, "show-done").unwrap().concat();
+        assert!(toggled.contains(r#""on":false"#), "{toggled}");
+        assert!(views.command(1, 1, "nope").is_err());
+        // A refused capability, and a thread to open.
+        let checks = views.action(1, 1, "checks").unwrap();
+        assert!(checks.frames[0].contains("capability_refused"));
+        views.action(1, 1, "open:F-2").unwrap();
+        let start = views.action(1, 1, "start:F-2").unwrap();
+        assert_eq!(
+            start.start_thread,
+            Some((Some(panels::SITE.to_owned()), "F-2: Signup form validation".into()))
+        );
+    }
+
+    #[test]
+    fn the_console_serves_its_screen_and_file_and_ticks_once_until_asked() {
+        let mut views = Views::default();
+        let project = Some(panels::SITE.to_owned());
+        views.mount(1, 2, tracker::CONSOLE.into(), String::new(), 360.0, project, None).unwrap();
+        assert_eq!(views.tick().len(), 1);
+        assert!(views.tick().is_empty(), "told once");
+        let Ok(Response::TerminalScreen { lines, .. }) = views.terminal(1, 2, tracker::PROCESS)
+        else {
+            panic!()
+        };
+        assert!(lines[0].starts_with("$ cargo build"));
+        assert_eq!(views.tick().len(), 1, "told again once asked");
+        let Ok(Response::FileLines { lines, total, .. }) =
+            views.file_lines(1, 2, tracker::FILE, 1995, 500)
+        else {
+            panic!()
+        };
+        assert_eq!((lines.len(), total), (5, tracker::FILE_LINES));
+        assert!(views.file_lines(1, 2, 9, 0, 1).is_err());
     }
 
     #[test]

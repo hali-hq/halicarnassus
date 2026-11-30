@@ -34,7 +34,7 @@ pub fn offers() -> Vec<PanelOffer> {
             scope,
             icon: icon.map(Into::into),
         };
-    vec![
+    let mut offers = vec![
         offer("activity", "Activity", None, PanelScope::Thread, Some("list")),
         offer("files", "Files", None, PanelScope::Project, Some("folder")),
         offer("git", "Git", Some(SITE), PanelScope::Project, Some("git-branch")),
@@ -42,7 +42,11 @@ pub fn offers() -> Vec<PanelOffer> {
         offer("checks", "Site checks", Some(SITE), PanelScope::Project, Some("check")),
         offer("tasks", "Tasks", None, PanelScope::Project, Some("circle-check")),
         offer("usage", "Token usage", None, PanelScope::App, Some("cpu")),
-    ]
+    ];
+    // The interactive ones (T-egkd), in title order with the rest.
+    offers.extend(super::tracker::offers());
+    offers.sort_by(|a, b| a.title.cmp(&b.title));
+    offers
 }
 
 /// Whether `show` mounts with `project` and `thread`, by the Mac's rule

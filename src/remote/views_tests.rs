@@ -60,8 +60,16 @@ fn view(plugin: &str) -> RemoteView {
         thread: None,
         rendered: None,
         nodes: None,
+        base: None,
         sent: None,
         rev: 0,
+        inputs: HashMap::new(),
+        inputs_changed: false,
+        named: Named::default(),
+        named_before: Named::default(),
+        rows: HashMap::new(),
+        commands: None,
+        told: HashSet::new(),
         scenes: Vec::new(),
         scene_versions: HashMap::new(),
         hotspots: HashMap::new(),
@@ -250,11 +258,16 @@ fn a_phones_copy_reaches_the_phone_and_nothing_lands_on_the_macs_screen() {
     let (app, rx) = app();
     app.update(|cx| {
         let kept = phone_effects(
-            1,
+            PhoneOrigin { conn: 1, view: 5 },
             vec![
                 Effect::Copy("graph TD".into()),
                 Effect::OpenModal("p/x".into(), "{}".into()),
                 Effect::Open("thread:t".into(), t::Placement::Auto),
+                Effect::Open("panel:p/x".into(), t::Placement::Auto),
+                Effect::RequestCapability(
+                    crate::processes::grants::Grantee::Builtin("x".into()),
+                    "threads".into(),
+                ),
                 Effect::FocusView(3),
                 Effect::RequestRender,
                 Effect::SetTimer(2000, "uncopy".into()),
@@ -268,7 +281,11 @@ fn a_phones_copy_reaches_the_phone_and_nothing_lands_on_the_macs_screen() {
     let sent = sent(&rx);
     assert_eq!(
         sent,
-        vec![serde_json::json!({"message": "event", "event": "copy_text", "text": "graph TD"})]
+        vec![
+            serde_json::json!({"message": "event", "event": "copy_text", "text": "graph TD"}),
+            serde_json::json!({"message": "event", "event": "open_thread", "thread": "t"}),
+        ],
+        "a conversation opens on the phone; other references are dropped"
     );
 }
 
@@ -582,4 +599,207 @@ fn phone_views_count_as_live_for_host_data_watchers() {
         let live = crate::plugins::usage_cache::live_views(cx);
         assert!(live.contains(&900), "a phone's view of a usage overview: {live:?}");
     });
+}
+
+/// A filter input, a list of `keys`, a terminal and a file.
+fn panel(keys: &[&str]) -> Vec<t::Node> {
+    let input = t::InputSpec {
+        id: "filter".into(),
+        placeholder: "Filter".into(),
+        intercept: vec!["enter".into()],
+        max_lines: 1,
+    };
+    let list = t::ListSpec {
+        id: "issues".into(),
+        items: keys.iter().map(|k| (*k).to_owned()).collect(),
+        follow_tail: false,
+    };
+    vec![
+        node(t::NodeKind::TextInput(input), vec![], vec![]),
+        node(t::NodeKind::List(list), vec![], vec![]),
+        node(
+            t::NodeKind::Terminal(t::TerminalSpec { process: "sh".into(), font_size: None }),
+            vec![],
+            vec![],
+        ),
+        node(
+            t::NodeKind::FileView(t::FileViewSpec { file: 3, line_numbers: true, font_size: None }),
+            vec![],
+            vec![],
+        ),
+        node(t::NodeKind::Container, vec![0, 1, 2, 3], vec![]),
+    ]
+}
+
+#[test]
+fn inputs_hold_the_phones_text_per_view_and_say_which_edit_they_have() {
+    let (app, rx) = app();
+    let mut images = Images::default();
+    let mut v = view("p");
+    apply(&mut v, 5, nodes(panel(&["a"])), &|_| None, &mut images).unwrap();
+    let wire::NodeKind::TextInput { value, edit, .. } = &v.sent.as_ref().unwrap()[0].kind else {
+        panic!()
+    };
+    assert_eq!((value.as_deref(), *edit), (Some(""), 0), "a newer Mac's input takes edits");
+    app.update(|cx| {
+        cx.global_mut::<RemoteViews>().views.insert((1, 5), v);
+        let edit = |id: &str, text: &str, seq, event| Input {
+            id: id.into(),
+            text: text.into(),
+            cursor: 99,
+            seq,
+            reset: 0,
+            event,
+        };
+        let changed = wire::InputEvent::Changed;
+        assert!(input(1, 5, edit("nope", "x", 1, changed), cx).is_err(), "not in the tree");
+        assert!(input(1, 5, edit("filter", "x", 1, wire::InputEvent::Unknown), cx).is_err());
+        assert_eq!(input(1, 5, edit("filter", "bug", 2, changed), cx), Ok(()));
+        // An older edit arriving late changes nothing.
+        assert_eq!(input(1, 5, edit("filter", "bu", 1, changed), cx), Ok(()));
+        // Focus carries no text.
+        assert_eq!(input(1, 5, edit("filter", "", 3, wire::InputEvent::Focus), cx), Ok(()));
+        let v = cx.global_mut::<RemoteViews>().views.get_mut(&(1, 5)).unwrap();
+        assert_eq!(v.inputs["filter"], PhoneInput { text: "bug".into(), edit: 2, reset: 0 });
+        // Sent again with the next flush, though the plugin drew nothing new.
+        let mut images = Images::default();
+        let messages = apply(v, 5, Rendered::Skipped, &|_| None, &mut images).unwrap();
+        assert_eq!(messages.len(), 1);
+    });
+    let _ = sent(&rx);
+    app.update(|cx| {
+        // The plugin clears it while handling the phone's submit.
+        let origin = PhoneOrigin { conn: 1, view: 5 };
+        let kept = phone_effects(
+            origin,
+            vec![
+                Effect::SetInputText("filter".into(), "fix".into()),
+                Effect::ReplaceInputRange("filter".into(), 0, 1, "F".into()),
+                Effect::SetInputChips("filter".into(), vec![]),
+                Effect::FocusInput("filter".into()),
+            ],
+            cx,
+        );
+        assert!(kept.is_empty(), "none of them reach the Mac's input: {kept:?}");
+        let v = cx.global_mut::<RemoteViews>().views.get_mut(&(1, 5)).unwrap();
+        assert_eq!(v.inputs["filter"], PhoneInput { text: "Fix".into(), edit: 2, reset: 2 });
+        let mut images = Images::default();
+        let messages = apply(v, 5, Rendered::Skipped, &|_| None, &mut images).unwrap();
+        // An edit the phone made before it saw that doesn't undo it.
+        let late = Input {
+            id: "filter".into(),
+            text: "fix it".into(),
+            cursor: 6,
+            seq: 3,
+            reset: 0,
+            event: wire::InputEvent::Changed,
+        };
+        assert_eq!(input(1, 5, late, cx), Ok(()));
+        let v = cx.global::<RemoteViews>().views.get(&(1, 5)).unwrap();
+        assert_eq!(v.inputs["filter"].text, "Fix");
+        let tree: serde_json::Value = serde_json::from_str(&messages[0]).unwrap();
+        assert_eq!(
+            tree["nodes"][0]["kind"]["v"],
+            serde_json::json!({"id": "filter", "placeholder": "Filter", "max_lines": 1,
+                               "value": "Fix", "edit": 2, "reset": 2})
+        );
+    });
+}
+
+#[test]
+fn rows_come_on_request_for_keys_the_list_has() {
+    let (app, rx) = app();
+    let mut images = Images::default();
+    let mut v = view("p");
+    apply(&mut v, 5, nodes(panel(&["a@1", "b@1"])), &|_| None, &mut images).unwrap();
+    app.update(|cx| {
+        cx.global_mut::<RemoteViews>().views.insert((1, 5), v);
+        assert!(list_rows(1, 5, "other", vec!["a@1".into()], cx).is_err());
+        // The plugin isn't loaded here: its rows come without nodes, and the
+        // view stays.
+        let asked = vec!["b@1".into(), "zzz".into(), "a@1".into(), "a@1".into()];
+        assert_eq!(list_rows(1, 5, "issues", asked, cx), Ok(()));
+        assert!(cx.global::<RemoteViews>().views.contains_key(&(1, 5)));
+    });
+    let sent = sent(&rx);
+    assert_eq!(
+        sent,
+        vec![serde_json::json!({"message": "event", "event": "list_rows", "view": 5,
+            "list": "issues", "rows": [{"key": "a@1", "nodes": []}, {"key": "b@1", "nodes": []}]})]
+    );
+    // A tree whose list dropped a key forgets its row (after the next).
+    app.update(|cx| {
+        let v = cx.global_mut::<RemoteViews>().views.get_mut(&(1, 5)).unwrap();
+        let mut images = Images::default();
+        apply(v, 5, nodes(panel(&["b@1"])), &|_| None, &mut images).unwrap();
+        assert_eq!(v.rows["issues"].len(), 2, "the tree before still had it");
+        apply(v, 5, nodes(panel(&["b@1", "c@1"])), &|_| None, &mut images).unwrap();
+        let keys: Vec<&String> = v.rows["issues"].keys().collect();
+        assert_eq!(keys, ["b@1"]);
+    });
+}
+
+#[test]
+fn a_rows_actions_may_be_fired() {
+    let (app, _rx) = app();
+    let mut v = view("p");
+    let mut images = Images::default();
+    apply(&mut v, 5, nodes(panel(&["a"])), &|_| None, &mut images).unwrap();
+    let mut row = SentRow::default();
+    let mut button = wire::ViewNode::new(wire::NodeKind::Container);
+    button.on = vec![wire::Handler { event: wire::EventKind::Click, action: "open:a".into() }];
+    row.actions = Actions::of(&[button], []);
+    v.rows.entry("issues".into()).or_default().insert("a".into(), row);
+    app.update(|cx| {
+        cx.global_mut::<RemoteViews>().views.insert((1, 5), v);
+        assert_eq!(action(1, 5, "open:a".into(), cx), Ok(()));
+        assert!(action(1, 5, "open:b".into(), cx).is_err());
+    });
+}
+
+#[test]
+fn terminals_files_and_commands_are_only_the_views() {
+    let (app, rx) = app();
+    let mut images = Images::default();
+    let mut v = view("p");
+    apply(&mut v, 5, nodes(panel(&[])), &|_| None, &mut images).unwrap();
+    let sent_nodes = v.sent.clone().unwrap();
+    assert_eq!(sent_nodes[2].kind, wire::NodeKind::TerminalText { process: "sh".into() });
+    assert_eq!(sent_nodes[3].kind, wire::NodeKind::FileText { file: 3, line_numbers: true });
+    v.commands =
+        Some(vec![wire::ViewCommand { name: "new".into(), title: "New".into(), on: None }]);
+    app.update(|cx| {
+        cx.global_mut::<RemoteViews>().views.insert((1, 5), v);
+        assert_eq!(terminal(1, 5, "sh", cx), Ok("p".to_owned()));
+        assert!(terminal(1, 5, "other", cx).is_err());
+        assert_eq!(file(1, 5, 3, cx), Ok("p".to_owned()));
+        assert!(file(1, 5, 4, cx).is_err());
+        assert!(run_command(1, 5, "delete-everything".into(), cx).is_err());
+        assert_eq!(run_command(1, 5, "new".into(), cx), Ok(()));
+        // New output is told once, until the phone asks for the screen.
+        process_output("p", "sh", cx);
+        process_output("p", "sh", cx);
+        process_output("p", "other", cx);
+        process_output("q", "sh", cx);
+    });
+    let told: Vec<_> = sent(&rx).into_iter().filter(|m| m["event"] == "terminal_output").collect();
+    assert_eq!(
+        told,
+        [serde_json::json!({"message": "event", "event": "terminal_output",
+        "view": 5, "process": "sh"})]
+    );
+    app.update(|cx| {
+        terminal(1, 5, "sh", cx).unwrap();
+        process_output("p", "sh", cx);
+    });
+    assert_eq!(sent(&rx).len(), 1, "told again once asked");
+}
+
+#[test]
+fn replacing_a_range_stays_on_character_boundaries() {
+    assert_eq!(replace_range("héllo", 1, 3, "e"), "hello");
+    // Inside the é: the end moves back to its start.
+    assert_eq!(replace_range("héllo", 1, 2, "e"), "heéllo");
+    assert_eq!(replace_range("abc", 5, 1, "X"), "aX");
+    assert_eq!(replace_range("", 0, 0, "x"), "x");
 }

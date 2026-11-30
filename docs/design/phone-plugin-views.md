@@ -469,3 +469,153 @@ own issues.
 Adds `panel:fake/usage`, an app panel shaped like Token usage (a header with range pills, two
 vector-scene charts, rows that open a detail with a back row), and `panel:fake/activity`, a
 thread panel that shows the thread it was mounted for.
+
+## Interactive panels (T-egkd)
+
+Plugin panels on the phone become usable, not only readable: text inputs, menus and popovers,
+lazy lists, splits, read-only terminals and files, a panel's commands, and what a tap may
+start (a thread to open, a capability nobody can grant from the phone). Decided with the user
+on 2026-11-29 (see T-egkd's comment); this section is the plumbing: protocol, Mac, core and
+fake host. The Android drawing and the plugins' phone layouts build on it.
+
+Everything is additive: new request kinds, events and optional fields. `PROTOCOL` stays 2. An
+older Mac sends none of the new fields, so the core shows those nodes as it did
+(`Unsupported`), and answers the new requests with an error.
+
+### Text inputs
+
+On the Mac a plugin's input holds its own text (`plugins::inputs`), keyed by plugin and input
+id; `input-spec` has no value. A phone's view gets **its own** text per input, kept in the
+remote view on the Mac, so the Mac's window and each phone edit separately.
+
+- **The node:** `NodeKind::TextInput` gains `value: Option<String>` (what the Mac holds for
+  this view; `None` from an older Mac, which takes no edits), `edit: u64` (the last phone edit
+  the Mac applied, by the phone's sequence number) and `reset: u64` (how many times the plugin
+  set the text itself). `max_lines > 1` is a multi-line input. `intercept` keys aren't sent.
+- **Edits:** `Request::ViewInput { view, input, text, cursor, seq, reset, event }`, `event` one of
+  `changed`, `submit`, `focus`, `blur`. The Mac checks the input is in the view's tree (or
+  the one before), keeps `text` and `edit = seq`, and dispatches what the Mac's input sends:
+  `input-changed`, `input-submit` or `input-focus`, with the view's `view-info`, from the
+  phone. The app sends `changed` debounced (about 300 ms after typing stops) and `submit` at
+  once; no per-keystroke round trips, and none of it redraws the Mac's window.
+- **Resets win over late edits:** `reset` is the plugin's last reset the phone had seen. The
+  Mac ignores the text of an edit whose `reset` is older than its own (a debounced edit made
+  before the cleared tree arrived would undo the clear), but still delivers its event, with the
+  Mac's text. So a second submit made before the cleared tree arrives reaches the plugin empty:
+  the accepted trade-off.
+- **The plugin's answer:** `set-input-text` and `replace-input-range` during a phone's
+  dispatch change that view's text (not the Mac's input of the same id), bump `reset`, and
+  send the view again. Chips, focus and selection effects are dropped there.
+- **Who wins (the core):** while the field is focused the phone's own text wins over any tree.
+  When the tree's `reset` moves past the last one the core saw, the plugin replaced the text
+  (cleared after submit): that wins, focused or not. Unfocused, a tree whose `edit` is older
+  than the phone's last edit keeps the phone's text (that edit is on its way); otherwise the
+  tree's value. So "the edit was seen" is `edit >= seq`.
+- After a reconnect the view is mounted afresh with empty inputs; the core sends each input's
+  unsent or unacknowledged text again (`changed`) once the first tree names the input.
+
+### Menus and popovers (`overlay`)
+
+Nothing new on the wire: an `overlay` node's children are the menu, its parent is the anchor.
+The core gives `UiKind::Overlay { anchor, dismiss, anchor_node }`: `dismiss` is the
+`click-outside` action on the overlay or its only child (what the SDK's `overlay()` docs ask
+for), fired when the sheet is swiped away or a tap lands outside the popover; `anchor_node`
+the parent's index. Phones and the Fold's cover screen draw a bottom sheet; at 660 dp or wider
+an anchored popover by `anchor` (below-left …).
+
+### Lazy lists (`list`)
+
+- **The node:** `NodeKind::List` gains `rows: bool`, true from a Mac that answers row requests.
+  Its `items` are the row keys, as the WIT's `list-spec` has them: a row's content never
+  changes under its key (plugins give a new key instead).
+- **Rows:** `Request::ListRows { view, list, keys }` (at most 64 keys, each in the list now or
+  in the tree before) replies `Done`; the rows come as `Event::ListRows { view, list, rows:
+  [{key, nodes}] }`, each row a tree like a view's (root last), rendered by the plugin's
+  `render-item` with the view's `view-info`. Events stay under `MAX_TREE_BYTES` (split over
+  several, a row bigger than that alone arrives with no nodes). Their scenes come first, as
+  for trees, and their actions may be fired. A new build of the plugin sends the rows the
+  phone holds again.
+- **The core** keeps rows by key per view and list, forgets keys a new tree's list dropped,
+  and asks only for keys it doesn't hold and hasn't asked for:
+  `HalClient::list_rows(view, list, start, count)` takes the range of rows on screen.
+  `Changes::rows` brings the rows that arrived, folded like trees.
+
+### Splits
+
+The WIT's `split-spec` gains `titles: list<string>` (one per child; the SDK's `split()`
+leaves it empty, `.pane_titles(..)` sets it), drawn only by the phone. `NodeKind::Split` gains
+`titles`. The core: `UiKind::Split { id, horizontal, sizes, titles }`, a title per child (its
+number when the plugin gave none). Compact widths show tabs; 660 dp and wider, side by side.
+Dragging dividers isn't offered on the phone.
+
+### Terminals and files (read only)
+
+Sent as new kinds (an older phone reads them as `Unknown`, as it read `terminal` and
+`file-view` before): `NodeKind::TerminalText { process }` and `NodeKind::FileText { file,
+line_numbers }`. Their content isn't in the tree, so output and big files don't resend trees:
+
+- `Request::TerminalScreen { view, process }` replies `Response::TerminalScreen { lines,
+  cols, rows }`: the screen as text, emulated from the process's buffered output off the main
+  thread. `Event::TerminalOutput { view, process }` says new output arrived; the Mac sends it
+  once until the phone asks for the screen again, so the phone's fetching paces it.
+- `Request::FileLines { view, file, start, count }` (count at most 500) replies
+  `Response::FileLines { start, lines, total, done }`, read off the main thread from the
+  plugin's open file (`file-open`), lines cut at 4 KiB.
+
+Only processes and files a node of the view's tree names, as for images.
+
+### Panel commands
+
+Opt-in, as panels are: `command-info.form-factors: list<form-factor>` (empty, every command
+so far: the Mac only); the SDK's `.command_on_phone("<name>")` after `.command(..)` adds
+`phone`. Mac-only commands (opening a pane) stay off the phone that way.
+
+`Event::ViewCommands { view, commands: [{name, title, on}] }`: the view's plugin's commands
+marked for the phone, titled and ticked as ⌘K shows them (`set-command-state`), sent
+after the first tree and whenever it changes. `Request::ViewCommand { view, command }` runs
+one listed: `ui-event::command(name)` dispatched **with the view's `view-info`** (the Mac's
+⌘K passes none), from the phone. The app shows them in the ⋮ sheet of the panels pane's tab
+strip.
+
+### Capabilities from a phone
+
+A phone's dispatch (and the effects, commands and plugin calls it leads to) never asks for a
+capability. Where a call would have asked (`grants::gate` with `ask`), it fails as declined:
+"The user declined to let this plugin … from the phone: allow it on the Mac first", so older
+plugins matching "declined" read it as a refusal. `host.capability` says `declined`. The phone
+gets `Event::CapabilityRefused { view, plugin, capability, reason }` (one per plugin and
+capability every few seconds at most); the core puts it in `Changes::refused` and the app
+shows it on the panel. Capabilities already granted work as usual. Nothing waits on a prompt:
+none is made. A timer or worker reply that fires later isn't the phone's and asks as usual.
+
+### Opening from a phone
+
+`open`, `open-in-tab`, `open-choosing` of a `thread:<id>` reference, and `select-thread`,
+during a phone's dispatch send that phone `Event::OpenThread { thread }`; the core puts it in
+`Changes::open_thread` and the app opens that conversation. Tasks' "start a thread" creates the
+thread (`start-thread`) and then opens it, so the phone opens the new conversation. Other
+references stay dropped; nothing opens on the Mac's screen.
+
+### The core's API
+
+```rust
+fn view_input(&self, view: u64, input: String, text: String, cursor: u32, event: InputEvent);
+fn list_rows(&self, view: u64, list: String, start: u32, count: u32);
+fn view_commands(&self, view: u64) -> Vec<UiCommand>;
+fn run_view_command(&self, view: u64, command: String);
+async fn terminal_screen(&self, view: u64, process: String) -> Result<TerminalScreen, ClientError>;
+async fn file_lines(&self, view: u64, file: u32, start: u64, count: u32) -> Result<FileLines, ClientError>;
+```
+
+`Changes` gains `rows: Vec<UiRows>`, `commands: Vec<UiCommands>`, `refused:
+Vec<CapabilityNotice>`, `open_thread: Option<String>` and `terminals: Vec<TerminalChanged>`.
+`UiKind` gains `TextInput`, `Overlay`, `LazyList` (not `List`, which Kotlin bindings can't
+name), `Split`, `Terminal` and `FileView`.
+
+### The fake host
+
+`panel:fake/tracker`, a Tasks-like project panel: a split (list and detail, titled), a
+filter `text-input` and a "new issue" one that submits, a lazy list of issues, a status
+picker `overlay`, commands (`New issue`, `Refresh`, a toggle), a "Run checks" button that
+needs a capability the fake Mac refuses, and "Start thread" that makes a thread and sends
+`OpenThread`. `panel:fake/console` shows a terminal and a file.

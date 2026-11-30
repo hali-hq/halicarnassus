@@ -141,6 +141,20 @@ impl PluginEntry {
         }
     }
 
+    /// Its commands offered on the phone (`command-info.form-factors`), as
+    /// ⌘K titles them now: (name, title, on).
+    fn phone_commands(&self) -> Vec<(String, String, Option<bool>)> {
+        let Some(m) = &self.manifest else { return Vec::new() };
+        m.commands
+            .iter()
+            .filter(|c| c.form_factors.contains(&t::FormFactor::Phone))
+            .map(|c| {
+                let (title, on) = self.command_now(c);
+                (c.name.clone(), title, on)
+            })
+            .collect()
+    }
+
     /// What its command `c` says now, and whether it's on: the state it
     /// set, else the manifest's title (and not an on/off command).
     fn command_now(&self, c: &t::CommandInfo) -> (String, Option<bool>) {
@@ -867,6 +881,18 @@ impl PluginRegistry {
         out
     }
 
+    /// The active plugin `plugin`'s commands it offers on the phone
+    /// (`command-info.form-factors`), as ⌘K titles them now: (name, title,
+    /// on). What a phone's view of one of its panels offers in its menu,
+    /// whatever thread the Mac shows.
+    pub fn plugin_commands(
+        &self,
+        plugin: &str,
+        config: &UiConfig,
+    ) -> Vec<(String, String, Option<bool>)> {
+        self.active(plugin, config).map(PluginEntry::phone_commands).unwrap_or_default()
+    }
+
     /// What the active plugins that serve `cwd` offer to `@`-mention there,
     /// each item's `context` left out.
     pub fn mentionables(&self, cwd: &Path, config: &UiConfig) -> Vec<t::MentionSource> {
@@ -1241,25 +1267,48 @@ thread_local! {
     /// the plugin opens meanwhile goes to that thread's workspace, quietly.
     static CALLING_THREAD: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
-    /// The phone connection whose tap is being handled (see
-    /// [`dispatch_from_phone`]): its effects don't land on the Mac's screen.
-    static PHONE_ORIGIN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The phone whose tap is being handled (see [`dispatch_from_phone`]):
+    /// its effects don't land on the Mac's screen.
+    static PHONE_ORIGIN: std::cell::Cell<Option<PhoneOrigin>> =
+        const { std::cell::Cell::new(None) };
 }
 
-/// [`dispatch`] for a tap on remote connection `conn`'s phone: what the
-/// plugin asks for in handling it goes through
-/// [`crate::remote::views::phone_effects`] (a copy reaches the phone; opening,
-/// focusing and screenshots don't happen on the Mac).
+/// Where a phone's tap came from: remote connection `conn`, and the phone's
+/// handle of the view it was in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhoneOrigin {
+    pub conn: u64,
+    pub view: u64,
+}
+
+/// The phone whose tap is being handled now, if any: set while the plugin
+/// handles it, and while the effects, commands and plugin calls it led to
+/// run. What would ask the user for something asks nobody then (a phone
+/// can't answer the Mac's prompts).
+pub fn phone_origin() -> Option<PhoneOrigin> {
+    PHONE_ORIGIN.get()
+}
+
+/// [`dispatch`] for a tap on a phone (`origin`): what the plugin asks for in
+/// handling it goes through [`crate::remote::views::phone_effects`] (a copy
+/// reaches the phone, a conversation opens there; opening, focusing and
+/// screenshots don't happen on the Mac), and it's asked for no capability.
 pub fn dispatch_from_phone(
-    conn: u64,
+    origin: PhoneOrigin,
     plugin_id: &str,
     view: &t::ViewInfo,
     event: t::UiEvent,
     cx: &mut App,
 ) {
-    let outer = PHONE_ORIGIN.replace(Some(conn));
-    dispatch(plugin_id, Some(view), event, cx);
+    as_phone(origin, || dispatch(plugin_id, Some(view), event, cx));
+}
+
+/// Run `f` as handling a tap on a phone (`origin`; see [`phone_origin`]).
+pub fn as_phone<R>(origin: PhoneOrigin, f: impl FnOnce() -> R) -> R {
+    let outer = PHONE_ORIGIN.replace(Some(origin));
+    let result = f();
     PHONE_ORIGIN.set(outer);
+    result
 }
 
 /// The host asking a plugin's `call` export, not a `hal call` from a thread.
@@ -1532,7 +1581,7 @@ fn defer_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
     let phone = PHONE_ORIGIN.get();
     cx.defer(move |cx| {
         let effects = match phone {
-            Some(conn) => crate::remote::views::phone_effects(conn, effects, cx),
+            Some(origin) => crate::remote::views::phone_effects(origin, effects, cx),
             None => effects,
         };
         // Still the phone's while they apply: a command or a call to a
@@ -3024,7 +3073,7 @@ pub(crate) mod tests {
         let sent = app.update(|cx| crate::remote::views::test_connection(1, cx));
         app.update(|cx| {
             // As `dispatch_from_phone` leaves it for the plugin's call.
-            PHONE_ORIGIN.set(Some(1));
+            PHONE_ORIGIN.set(Some(PhoneOrigin { conn: 1, view: 7 }));
             defer_effects(
                 "user.evil",
                 vec![
@@ -3381,6 +3430,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_commands_marked_for_the_phone_are_offered_there() {
+        let mut e = entry("tasks", Origin::Builtin, "hal.tasks");
+        let command = |name: &str, phone: bool| t::CommandInfo {
+            name: name.into(),
+            title: format!("Tasks: {name}"),
+            keys: None,
+            keywords: Vec::new(),
+            form_factors: if phone { vec![t::FormFactor::Phone] } else { Vec::new() },
+        };
+        e.manifest.as_mut().expect("a manifest").commands =
+            vec![command("open", false), command("new", true)];
+        assert_eq!(e.phone_commands(), [("new".to_owned(), "Tasks: new".to_owned(), None)]);
+    }
+
+    #[test]
     fn a_commands_state_changes_what_it_says_until_it_says_otherwise() {
         let mut e = project_entry(false);
         let c = t::CommandInfo {
@@ -3388,6 +3452,7 @@ pub(crate) mod tests {
             title: "Enter or exit focus".into(),
             keys: None,
             keywords: Vec::new(),
+            form_factors: Vec::new(),
         };
         e.manifest.as_mut().expect("a manifest").commands = vec![c.clone()];
         assert_eq!(

@@ -14,18 +14,24 @@
 //!   handling one doesn't land on the Mac's screen ([`phone_effects`]).
 //! - **Gone:** a plugin that stops, fails, or draws a tree too big ends the
 //!   view with `Event::ViewGone`.
+//! - **Interactive (T-egkd):** each view keeps its own text per input
+//!   (`Request::ViewInput`), renders list rows on request
+//!   (`Request::ListRows`), lists its plugin's commands
+//!   (`Event::ViewCommands`), and serves its terminals' screens and files'
+//!   lines off the main thread. See "Interactive panels" in
+//!   `docs/design/phone-plugin-views.md`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use gpui::{App, Global, Subscription};
 use hal_remote_proto::{self as proto, ServerMessage, view as wire};
 
-use super::view_nodes::{self, Actions};
+use super::view_nodes::{self, Actions, Named};
 use super::{Remote, arm_flush};
-use crate::plugins::registry::{self, RenderEpoch};
+use crate::plugins::registry::{self, PhoneOrigin, RenderEpoch};
 use crate::plugins::runtime::{Effect, t};
-use crate::plugins::view::{Rendered, check_tree, render_view};
+use crate::plugins::view::{Rendered, check_tree, render_item, render_view};
 use crate::plugins::{interests, vector};
 
 /// The phone's views, by connection and the phone's handle for each.
@@ -57,10 +63,29 @@ struct RemoteView {
     thread: Option<String>,
     /// The epoch, plugin generation and size of its last render.
     rendered: Option<(u64, u64, (f32, f32))>,
-    /// The tree the phone has, as the plugin rendered it, and its revision.
+    /// The tree the phone has, as the plugin rendered it, as converted
+    /// (`base`, its inputs empty), as sent (its inputs' text in), and its
+    /// revision.
     nodes: Option<Vec<t::Node>>,
+    base: Option<Vec<wire::ViewNode>>,
     sent: Option<Vec<wire::ViewNode>>,
     rev: u64,
+    /// Its text inputs' text in this view, by input id: the phone's, or
+    /// what the plugin set while handling it.
+    inputs: HashMap<String, PhoneInput>,
+    /// An input's text changed since the tree was last sent.
+    inputs_changed: bool,
+    /// What the current and the previous tree name (inputs, lists,
+    /// terminals, files): what the phone may ask about.
+    named: Named,
+    named_before: Named,
+    /// The list rows the phone was sent, by list and key.
+    rows: HashMap<String, HashMap<String, SentRow>>,
+    /// The commands it was sent (`Event::ViewCommands`).
+    commands: Option<Vec<wire::ViewCommand>>,
+    /// Terminals the phone was told have new output and hasn't asked
+    /// about since (`Event::TerminalOutput`, once until it does).
+    told: HashSet<String>,
     /// The scenes its tree shows, and the versions the phone has.
     scenes: Vec<String>,
     scene_versions: HashMap<String, u64>,
@@ -72,7 +97,53 @@ struct RemoteView {
     previous: Actions,
 }
 
+/// A text input's text in a phone's view.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PhoneInput {
+    text: String,
+    /// The phone's last edit applied (its `seq`).
+    edit: u64,
+    /// Times the plugin set the text itself.
+    reset: u64,
+}
+
+/// A list row the phone was sent.
+#[derive(Debug, Default)]
+struct SentRow {
+    /// What it may fire.
+    actions: Actions,
+    /// The scenes it shows.
+    scenes: Vec<String>,
+}
+
 impl RemoteView {
+    /// Whether the phone may fire `action`: the tree (or the one before)
+    /// offered it, or a row it was sent did.
+    fn allows(&self, action: &str) -> bool {
+        self.actions.allows(action)
+            || self.previous.allows(action)
+            || self.rows.values().flat_map(HashMap::values).any(|r| {
+                // Its scenes' hotspots as the phone has them now (a scene
+                // may change after the row was sent).
+                r.actions.allows(action)
+                    || (r.scenes.iter().filter_map(|n| self.hotspots.get(n)).flatten())
+                        .any(|h| h == action)
+            })
+    }
+
+    /// Every scene its tree and rows show, each once.
+    fn shown_scenes(&self) -> Vec<String> {
+        let mut names = self.scenes.clone();
+        for row in self.rows.values().flat_map(HashMap::values) {
+            for name in &row.scenes {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        names
+    }
+
     fn info(&self) -> t::ViewInfo {
         t::ViewInfo {
             id: self.view_id,
@@ -98,6 +169,9 @@ pub(super) fn init(cx: &mut App) {
     });
     let catalog = catalog(cx);
     cx.set_global(RemoteViews { views: BTreeMap::new(), catalog, _epoch: Some(epoch) });
+    crate::processes::on_output(cx, |plugin, process, _end, cx| {
+        process_output(plugin, process, cx);
+    });
 }
 
 /// The catalog changed: what the phone may mount from now on. A mounted
@@ -287,8 +361,16 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
         thread,
         rendered: None,
         nodes: None,
+        base: None,
         sent: None,
         rev: 0,
+        inputs: HashMap::new(),
+        inputs_changed: false,
+        named: Named::default(),
+        named_before: Named::default(),
+        rows: HashMap::new(),
+        commands: None,
+        told: HashSet::new(),
         scenes: Vec::new(),
         scene_versions: HashMap::new(),
         hotspots: HashMap::new(),
@@ -343,19 +425,282 @@ pub(super) fn action(conn: u64, handle: u64, action: String, cx: &mut App) -> Re
     if action.starts_with("app:") {
         return Err("App-handled actions stay on the phone.".into());
     }
-    if !view.actions.allows(&action) && !view.previous.allows(&action) {
+    if !view.allows(&action) {
         return Err("That action isn't in the view.".into());
     }
     let (plugin, info) = (view.plugin.clone(), view.info());
-    registry::dispatch_from_phone(conn, &plugin, &info, t::UiEvent::Action(action), cx);
+    let origin = PhoneOrigin { conn, view: handle };
+    registry::dispatch_from_phone(origin, &plugin, &info, t::UiEvent::Action(action), cx);
     Ok(())
+}
+
+/// What the phone did to a text input (`Request::ViewInput`).
+pub(super) struct Input {
+    pub id: String,
+    pub text: String,
+    pub cursor: u32,
+    pub seq: u64,
+    /// The plugin's last `reset` the phone had seen.
+    pub reset: u64,
+    pub event: wire::InputEvent,
+}
+
+/// `Request::ViewInput`: keep the view's text for an input its tree (or the
+/// one before) has, and tell the plugin as the Mac's input would. An edit
+/// older than one applied already changes nothing, but its event is still
+/// delivered (a submit, say).
+pub(super) fn input(conn: u64, handle: u64, input: Input, cx: &mut App) -> Result<(), String> {
+    let Input { id, text, cursor, seq, reset, event } = input;
+    if event == wire::InputEvent::Unknown {
+        return Err("The Mac doesn't know that input event.".into());
+    }
+    let view =
+        cx.global_mut::<RemoteViews>().views.get_mut(&(conn, handle)).ok_or("No such view.")?;
+    if !view.named.inputs.contains(&id) && !view.named_before.inputs.contains(&id) {
+        return Err("That input isn't in the view.".into());
+    }
+    let state = view.inputs.entry(id.clone()).or_default();
+    // Not an edit made before the plugin set the text itself, which the
+    // phone hadn't seen yet: that would undo it (a field cleared on submit).
+    let current = seq >= state.edit && reset >= state.reset;
+    if current && !matches!(event, wire::InputEvent::Focus | wire::InputEvent::Blur) {
+        if state.text != text || state.edit != seq {
+            view.inputs_changed = true;
+        }
+        state.text.clone_from(&text);
+        state.edit = seq;
+    }
+    let text = state.text.clone();
+    // The cursor on a character boundary of the text the plugin gets.
+    let mut cursor = (cursor as usize).min(text.len());
+    while !text.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    let cursor = u32::try_from(cursor).unwrap_or(u32::MAX);
+    let state = t::InputState { id: id.clone(), text, cursor };
+    let event = match event {
+        wire::InputEvent::Changed => t::UiEvent::InputChanged(state),
+        wire::InputEvent::Submit => t::UiEvent::InputSubmit(state),
+        wire::InputEvent::Focus => t::UiEvent::InputFocus((id, true)),
+        // (`Unknown` was refused above.)
+        wire::InputEvent::Blur | wire::InputEvent::Unknown => t::UiEvent::InputFocus((id, false)),
+    };
+    let changed = view.inputs_changed;
+    let (plugin, info) = (view.plugin.clone(), view.info());
+    let origin = PhoneOrigin { conn, view: handle };
+    registry::dispatch_from_phone(origin, &plugin, &info, event, cx);
+    // The edit's acknowledgement (`edit`) goes with the next tree, even if
+    // the plugin draws nothing new for it.
+    if changed {
+        cx.global_mut::<Remote>().dirty.views = true;
+        arm_flush(cx);
+    }
+    Ok(())
+}
+
+/// `Request::ListRows`: render the rows of `list` it asks for (keys the list
+/// has now or had in the tree before, at most `MAX_ROWS_ASKED`) and send
+/// them, with the scenes they show first.
+pub(super) fn list_rows(
+    conn: u64,
+    handle: u64,
+    list: &str,
+    keys: Vec<String>,
+    cx: &mut App,
+) -> Result<(), String> {
+    let view = cx.global::<RemoteViews>().views.get(&(conn, handle)).ok_or("No such view.")?;
+    let lists = [view.named.lists.get(list), view.named_before.lists.get(list)];
+    if lists.iter().all(Option::is_none) {
+        return Err("That list isn't in the view.".into());
+    }
+    let keys: Vec<String> = keys
+        .into_iter()
+        .filter(|k| lists.iter().flatten().any(|items| items.contains(k)))
+        .take(proto::MAX_ROWS_ASKED)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    with_view((conn, handle), cx, |view, cx| send_rows(view, handle, list, &keys, cx));
+    Ok(())
+}
+
+/// `Request::ViewCommand`: run a command the view's commands listed, with
+/// the view's `view-info`, from the phone.
+pub(super) fn run_command(
+    conn: u64,
+    handle: u64,
+    command: String,
+    cx: &mut App,
+) -> Result<(), String> {
+    let view = cx.global::<RemoteViews>().views.get(&(conn, handle)).ok_or("No such view.")?;
+    if !view.commands.iter().flatten().any(|c| c.name == command) {
+        return Err("The view doesn't offer that command.".into());
+    }
+    let (plugin, info) = (view.plugin.clone(), view.info());
+    let origin = PhoneOrigin { conn, view: handle };
+    registry::dispatch_from_phone(origin, &plugin, &info, t::UiEvent::Command(command), cx);
+    Ok(())
+}
+
+/// `Request::TerminalScreen`: whose terminal `process` is, if the view's
+/// tree shows it. The phone may be told of its output again.
+pub(super) fn terminal(
+    conn: u64,
+    handle: u64,
+    process: &str,
+    cx: &mut App,
+) -> Result<String, String> {
+    let view =
+        cx.global_mut::<RemoteViews>().views.get_mut(&(conn, handle)).ok_or("No such view.")?;
+    if !view.named.processes.contains(process) && !view.named_before.processes.contains(process) {
+        return Err("That terminal isn't in the view.".into());
+    }
+    view.told.remove(process);
+    Ok(view.plugin.clone())
+}
+
+/// `Request::FileLines`: whose file `file` is, if the view's tree shows it.
+pub(super) fn file(conn: u64, handle: u64, file: u32, cx: &App) -> Result<String, String> {
+    let view = cx.global::<RemoteViews>().views.get(&(conn, handle)).ok_or("No such view.")?;
+    if !view.named.files.contains(&file) && !view.named_before.files.contains(&file) {
+        return Err("That file isn't in the view.".into());
+    }
+    Ok(view.plugin.clone())
+}
+
+/// What the phone is being served off the main thread now (a terminal's
+/// screen, a file's lines), by connection, view and what: one at a time
+/// each, so a phone asking again and again can't start any number of
+/// replays at once.
+static SERVING: Mutex<Option<HashSet<(u64, u64, String)>>> = Mutex::new(None);
+
+/// A claim on serving `what` for view `(conn, view)`, given up when
+/// dropped; `None` while one is under way.
+pub(super) struct Serving((u64, u64, String));
+
+impl Serving {
+    pub(super) fn claim(conn: u64, view: u64, what: String) -> Result<Self, String> {
+        let key = (conn, view, what);
+        let new = (SERVING.lock().unwrap_or_else(PoisonError::into_inner))
+            .get_or_insert_with(HashSet::new)
+            .insert(key.clone());
+        if !new {
+            return Err("The Mac is still answering the last request for that.".into());
+        }
+        Ok(Serving(key))
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        let mut serving = SERVING.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(serving) = serving.as_mut() {
+            serving.remove(&self.0);
+        }
+    }
+}
+
+/// A terminal's screen for the phone (`Response::TerminalScreen`). Blocks:
+/// not on the main thread.
+pub fn terminal_screen(plugin: &str, process: &str) -> Result<proto::Response, String> {
+    let (lines, cols, rows) = crate::ui::terminal::screen_text(plugin, process)
+        .ok_or_else(|| format!("There's no terminal “{process}” any more."))?;
+    Ok(proto::Response::TerminalScreen { lines, cols, rows })
+}
+
+/// The longest line [`file_lines`] sends, in bytes.
+const MAX_LINE_BYTES: usize = 4096;
+
+/// A file's lines for the phone (`Response::FileLines`). Blocks: not on the
+/// main thread.
+pub fn file_lines(
+    plugin: &str,
+    file: u32,
+    start: u64,
+    count: u32,
+) -> Result<proto::Response, String> {
+    let text = crate::textfiles::get(plugin, file).ok_or("That file isn't open any more.")?;
+    let count = count.min(proto::MAX_FILE_LINES) as usize;
+    let lines = text.lines(start, count, MAX_LINE_BYTES);
+    Ok(proto::Response::FileLines {
+        start,
+        lines,
+        total: text.line_count(),
+        done: text.is_indexed(),
+    })
+}
+
+/// A capability a phone's tap needed was refused ([`crate::processes::grants::gate`]):
+/// tell that phone, once per plugin and capability every few seconds (a
+/// plugin may try again and again in one tap).
+pub fn capability_refused(
+    origin: PhoneOrigin,
+    plugin: &str,
+    capability: &str,
+    reason: &str,
+    cx: &App,
+) {
+    use std::time::{Duration, Instant};
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(PhoneOrigin, String, String, Instant)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let again = LAST.with_borrow_mut(|last| {
+        let same = last.as_ref().is_some_and(|(o, p, c, at)| {
+            *o == origin && p == plugin && c == capability && at.elapsed() < Duration::from_secs(3)
+        });
+        if !same {
+            *last = Some((origin, plugin.to_owned(), capability.to_owned(), Instant::now()));
+        }
+        same
+    });
+    if again {
+        return;
+    }
+    let Some(conn) = cx.try_global::<Remote>().and_then(|r| r.conns.get(&origin.conn)) else {
+        return;
+    };
+    conn.out.send(&ServerMessage::Event(proto::Event::CapabilityRefused {
+        view: Some(origin.view),
+        plugin: plugin.to_owned(),
+        capability: capability.to_owned(),
+        reason: reason.to_owned(),
+    }));
+}
+
+/// A plugin's process has new output: tell the phones whose views show it
+/// as a terminal, once until they ask for its screen.
+fn process_output(plugin: &str, process: &str, cx: &mut App) {
+    let Some(views) = cx.try_global::<RemoteViews>() else { return };
+    let shows = |v: &RemoteView| {
+        v.plugin == plugin
+            && !v.told.contains(process)
+            && (v.named.processes.contains(process) || v.named_before.processes.contains(process))
+    };
+    let keys: Vec<(u64, u64)> =
+        views.views.iter().filter(|(_, v)| shows(v)).map(|(k, _)| *k).collect();
+    for key in keys {
+        if let Some(view) = cx.global_mut::<RemoteViews>().views.get_mut(&key) {
+            view.told.insert(process.to_owned());
+        }
+        let event = proto::Event::TerminalOutput { view: key.1, process: process.to_owned() };
+        if let Some(conn) = cx.global::<Remote>().conns.get(&key.0) {
+            conn.out.send(&ServerMessage::Event(event));
+        }
+    }
 }
 
 /// `plugin` set or cleared its scene `name`: send it to the phones that
 /// show it, at the next flush.
 pub fn scene_changed(plugin: &str, name: &str, cx: &mut App) {
     let shown = cx.try_global::<RemoteViews>().is_some_and(|views| {
-        views.views.values().any(|v| v.plugin == plugin && v.scenes.iter().any(|s| s == name))
+        views
+            .views
+            .values()
+            .any(|v| v.plugin == plugin && v.shown_scenes().iter().any(|s| s == name))
     });
     if shown {
         cx.global_mut::<Remote>().dirty.views = true;
@@ -374,9 +719,19 @@ pub(super) fn refresh(cx: &mut App) {
 /// Render one view if it needs it, and send the phone its new scenes and
 /// tree, or `ViewGone` if it can't be shown any more.
 fn refresh_view(key: (u64, u64), cx: &mut App) {
-    // Out of the map while the plugin runs: nothing it does can reach it.
+    with_view(key, cx, |view, cx| render(view, key.1, cx));
+}
+
+/// Run `f` on view `key` out of the map (nothing the plugin does meanwhile
+/// can reach it), then send the phone what it returns, or end the view with
+/// `ViewGone` saying why it failed.
+fn with_view(
+    key: (u64, u64),
+    cx: &mut App,
+    f: impl FnOnce(&mut RemoteView, &mut App) -> Result<Vec<String>, String>,
+) {
     let Some(mut view) = cx.global_mut::<RemoteViews>().views.remove(&key) else { return };
-    let messages = match render(&mut view, key.1, cx) {
+    let messages = match f(&mut view, cx) {
         Ok(messages) => {
             cx.global_mut::<RemoteViews>().views.insert(key, view);
             messages
@@ -420,12 +775,41 @@ fn render(view: &mut RemoteView, handle: u64, cx: &mut App) -> Result<Vec<String
     let mut last = view.rendered.take();
     let rendered = render_view(&view.plugin, view.view_id, size, || view.info(), &mut last, cx);
     view.rendered = last;
+    let rebuilt = matches!(rendered, Rendered::Nodes { rebuilt: true, .. });
     let mut images = std::mem::take(&mut cx.global_mut::<Remote>().images);
     let plugin = view.plugin.clone();
     let lookup = |name: &str| vector::lookup(&plugin, name, cx);
     let result = apply(view, handle, rendered, &lookup, &mut images);
     cx.global_mut::<Remote>().images = images;
-    result
+    let mut messages = result?;
+    // A new build may draw its rows otherwise: the phone's go again.
+    if rebuilt {
+        let lists: Vec<(String, Vec<String>)> = (view.rows.iter())
+            .map(|(list, rows)| (list.clone(), rows.keys().cloned().collect()))
+            .collect();
+        for (list, keys) in lists {
+            for keys in keys.chunks(proto::MAX_ROWS_ASKED) {
+                messages.extend(send_rows(view, handle, &list, keys, cx)?);
+            }
+        }
+    }
+    // Its commands, once it has a tree, when they changed.
+    if view.sent.is_some() {
+        let config = cx.global::<crate::plugins::config::UiConfig>();
+        let commands: Vec<wire::ViewCommand> = cx
+            .try_global::<registry::PluginRegistry>()
+            .map(|r| r.plugin_commands(&view.plugin, config))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, title, on)| wire::ViewCommand { name, title, on })
+            .collect();
+        if view.commands.as_ref() != Some(&commands) {
+            let event = proto::Event::ViewCommands { view: handle, commands: commands.clone() };
+            messages.push(encode(&ServerMessage::Event(event))?);
+            view.commands = Some(commands);
+        }
+    }
+    Ok(messages)
 }
 
 /// [`render`]'s outcome for `view`: the phone's new scenes (by `scene`,
@@ -437,7 +821,7 @@ fn apply(
     scene: &dyn Fn(&str) -> Option<std::sync::Arc<vector::Stored>>,
     images: &mut super::convert::Images,
 ) -> Result<Vec<String>, String> {
-    let mut tree_changed = false;
+    let mut restamp = std::mem::take(&mut view.inputs_changed);
     if let Rendered::Nodes { nodes, rebuilt } = rendered {
         let nodes = nodes.map_err(|err| format!("The plugin failed: {err}"))?;
         if rebuilt || view.nodes.as_ref() != Some(&nodes) {
@@ -447,15 +831,78 @@ fn apply(
             }
             let converted = view_nodes::tree(&nodes, images);
             view.nodes = Some(nodes);
-            tree_changed = view.sent.as_ref() != Some(&converted.nodes);
-            view.sent = Some(converted.nodes);
+            view.base = Some(converted.nodes);
             view.scenes = converted.scenes;
+            restamp = true;
         }
     }
+    let mut tree_changed = false;
+    if restamp {
+        let mut nodes = view.base.clone().unwrap_or_default();
+        stamp_inputs(&mut nodes, &view.inputs);
+        tree_changed = view.sent.as_ref() != Some(&nodes);
+        view.sent = Some(nodes);
+    }
     // Scenes the phone lacks, before the tree that names them.
+    let shown = view.shown_scenes();
+    let (mut messages, hotspots_changed) = scene_messages(view, &shown, scene)?;
+    view.hotspots.retain(|name, _| shown.contains(name));
+    view.scene_versions.retain(|name, _| shown.contains(name));
+    if tree_changed || hotspots_changed {
+        let nodes = view.sent.clone().unwrap_or_default();
+        let shown = view.scenes.iter().filter_map(|name| view.hotspots.get(name)).flatten();
+        let actions = Actions::of(&nodes, shown);
+        view.previous = std::mem::replace(&mut view.actions, actions);
+        if tree_changed {
+            view.named_before = std::mem::replace(&mut view.named, Named::of(&nodes));
+            // Rows of keys neither list has any more can't be fired.
+            let (now, before) = (&view.named, &view.named_before);
+            view.rows.retain(|list, rows| {
+                let keys = [now.lists.get(list), before.lists.get(list)];
+                rows.retain(|key, _| keys.iter().flatten().any(|k| k.contains(key)));
+                !rows.is_empty()
+            });
+            view.inputs.retain(|id, _| now.inputs.contains(id) || before.inputs.contains(id));
+            view.told.retain(|p| now.processes.contains(p));
+            view.rev += 1;
+            let event = proto::Event::View {
+                view: handle,
+                rev: view.rev,
+                plugin: view.plugin.clone(),
+                nodes,
+            };
+            let message = encode(&ServerMessage::Event(event))?;
+            if message.len() > proto::MAX_TREE_BYTES {
+                return Err("It drew more than the phone takes.".into());
+            }
+            messages.push(message);
+        }
+    }
+    Ok(messages)
+}
+
+/// The view's text inputs with its own text for each: what the phone draws.
+fn stamp_inputs(nodes: &mut [wire::ViewNode], inputs: &HashMap<String, PhoneInput>) {
+    for node in nodes {
+        if let wire::NodeKind::TextInput { id, value, edit, reset, .. } = &mut node.kind {
+            let held = inputs.get(id.as_str());
+            *value = Some(held.map(|i| i.text.clone()).unwrap_or_default());
+            *edit = held.map_or(0, |i| i.edit);
+            *reset = held.map_or(0, |i| i.reset);
+        }
+    }
+}
+
+/// The `Event::Scene`s of `names` the phone lacks (by `scene`, which looks
+/// one up), and whether the hotspots they hold changed. Records what's sent.
+fn scene_messages(
+    view: &mut RemoteView,
+    names: &[String],
+    scene: &dyn Fn(&str) -> Option<std::sync::Arc<vector::Stored>>,
+) -> Result<(Vec<String>, bool), String> {
     let mut messages = Vec::new();
     let mut hotspots_changed = false;
-    for name in &view.scenes {
+    for name in names {
         let Some(stored) = scene(name) else { continue };
         if view.scene_versions.get(name) == Some(&stored.version) {
             continue;
@@ -483,69 +930,183 @@ fn apply(
         }
         messages.push(message);
     }
-    view.hotspots.retain(|name, _| view.scenes.contains(name));
-    view.scene_versions.retain(|name, _| view.scenes.contains(name));
-    if tree_changed || hotspots_changed {
-        let nodes = view.sent.clone().unwrap_or_default();
-        let shown = view.scenes.iter().filter_map(|name| view.hotspots.get(name)).flatten();
-        let actions = Actions::of(&nodes, shown);
-        view.previous = std::mem::replace(&mut view.actions, actions);
-        if tree_changed {
-            view.rev += 1;
-            let event = proto::Event::View {
-                view: handle,
-                rev: view.rev,
-                plugin: view.plugin.clone(),
-                nodes,
-            };
-            let message = encode(&ServerMessage::Event(event))?;
-            if message.len() > proto::MAX_TREE_BYTES {
-                return Err("It drew more than the phone takes.".into());
+    Ok((messages, hotspots_changed))
+}
+
+/// Render `keys` of `view`'s list `list` and return the messages that send
+/// them: their scenes, then `Event::ListRows` in pieces under
+/// `MAX_TREE_BYTES`. A row that fails, or is too big alone, goes without
+/// nodes. Remembers what the rows may fire.
+fn send_rows(
+    view: &mut RemoteView,
+    handle: u64,
+    list: &str,
+    keys: &[String],
+    cx: &mut App,
+) -> Result<Vec<String>, String> {
+    let info = view.info();
+    let mut rows = Vec::new();
+    for key in keys {
+        let nodes = match render_item(&view.plugin, &info, list, key, cx) {
+            Ok(nodes) if !nodes.is_empty() && check_tree(&nodes).is_ok() => nodes,
+            Ok(_) => Vec::new(),
+            Err(err) => {
+                log!("[remote] {} couldn't draw row {key} of {list}: {err}", view.plugin);
+                Vec::new()
             }
-            messages.push(message);
+        };
+        let mut images = std::mem::take(&mut cx.global_mut::<Remote>().images);
+        let converted = view_nodes::tree(&nodes, &mut images);
+        cx.global_mut::<Remote>().images = images;
+        rows.push((key.clone(), converted));
+    }
+    let plugin = view.plugin.clone();
+    let lookup = |name: &str| vector::lookup(&plugin, name, cx);
+    let mut names: Vec<String> = Vec::new();
+    for (_, row) in &rows {
+        for name in &row.scenes {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
         }
+    }
+    let (mut messages, _) = scene_messages(view, &names, &lookup)?;
+    let mut batch: Vec<wire::ListRow> = Vec::new();
+    let mut size = 0;
+    let event = |rows: Vec<wire::ListRow>| {
+        encode(&ServerMessage::Event(proto::Event::ListRows {
+            view: handle,
+            list: list.to_owned(),
+            rows,
+        }))
+    };
+    for (key, row) in rows {
+        let hotspots = row.scenes.iter().filter_map(|n| view.hotspots.get(n)).flatten();
+        let sent = SentRow { actions: Actions::of(&row.nodes, hotspots), scenes: row.scenes };
+        let mut row = wire::ListRow { key: key.clone(), nodes: row.nodes };
+        let mut bytes = serde_json::to_string(&row).map_or(usize::MAX, |json| json.len());
+        // Room for the event around it.
+        if bytes > proto::MAX_TREE_BYTES - 1024 {
+            row.nodes.clear();
+            bytes = key.len() + 32;
+        }
+        if size + bytes > proto::MAX_TREE_BYTES - 1024 && !batch.is_empty() {
+            messages.push(event(std::mem::take(&mut batch))?);
+            size = 0;
+        }
+        size += bytes;
+        view.rows.entry(list.to_owned()).or_default().insert(key, sent);
+        batch.push(row);
+    }
+    if !batch.is_empty() {
+        messages.push(event(batch)?);
     }
     Ok(messages)
 }
 
-/// What the Mac does of the effects of handling a tap on remote connection
-/// `conn`'s phone: a copy goes to the phone's clipboard; what would land on
-/// the Mac's screen (opening things, panes, focus, modals, dialogs, layouts,
-/// scrolling, screenshots, pictures on the clipboard) is dropped, for now
-/// (T-egkd opens references on the phone). The rest (renders, timers,
-/// storage, threads, host calls) as usual. Commands and calls to plugins
-/// it asks for run with the phone as origin too (see `registry::defer_effects`).
-pub fn phone_effects(conn: u64, effects: Vec<Effect>, cx: &mut App) -> Vec<Effect> {
-    effects
-        .into_iter()
-        .filter(|effect| match on_phone(effect) {
-            OnPhone::Keep => true,
-            OnPhone::Drop => false,
-            OnPhone::CopyText(text) => {
-                if let Some(c) = cx.try_global::<Remote>().and_then(|r| r.conns.get(&conn)) {
-                    let event = proto::Event::CopyText { text: text.to_owned() };
-                    c.out.send(&ServerMessage::Event(event));
-                }
-                false
+/// What the Mac does of the effects of handling a tap on a phone
+/// (`origin`): a copy goes to the phone's clipboard, a conversation opened
+/// opens on the phone, and text set in an input is that view's; what would
+/// land on the Mac's screen (opening other things, panes, focus, modals,
+/// dialogs, layouts, scrolling, screenshots, pictures on the clipboard) is
+/// dropped, and so is a capability prompt (none is made: see `grants::gate`).
+/// The rest (renders, timers, storage, threads, host calls) as usual.
+/// Commands and calls to plugins it asks for run with the phone as origin
+/// too (see `registry::defer_effects`).
+pub fn phone_effects(origin: PhoneOrigin, effects: Vec<Effect>, cx: &mut App) -> Vec<Effect> {
+    let send = |event: proto::Event, cx: &App| {
+        if let Some(c) = cx.try_global::<Remote>().and_then(|r| r.conns.get(&origin.conn)) {
+            c.out.send(&ServerMessage::Event(event));
+        }
+    };
+    let mut kept = Vec::new();
+    for effect in effects {
+        match on_phone(&effect) {
+            OnPhone::Keep => kept.push(effect),
+            OnPhone::Drop => {}
+            OnPhone::CopyText(text) => send(proto::Event::CopyText { text: text.to_owned() }, cx),
+            OnPhone::OpenThread(thread) => {
+                send(proto::Event::OpenThread { thread: thread.to_owned() }, cx);
             }
-        })
-        .collect()
+            OnPhone::SetInput(id, text) => set_input(origin, id, |_| text.to_owned(), cx),
+            OnPhone::ReplaceInput(id, start, end, text) => {
+                set_input(origin, id, |old| replace_range(old, start, end, text), cx);
+            }
+        }
+    }
+    kept
+}
+
+/// Set the text of input `id` in the phone's view `origin` to what `text`
+/// makes of the old one, as the plugin asked while handling its tap, and
+/// send the view again.
+fn set_input(origin: PhoneOrigin, id: &str, text: impl FnOnce(&str) -> String, cx: &mut App) {
+    if !cx.has_global::<RemoteViews>() {
+        return;
+    }
+    let Some(view) = cx.global_mut::<RemoteViews>().views.get_mut(&(origin.conn, origin.view))
+    else {
+        return;
+    };
+    let input = view.inputs.entry(id.to_owned()).or_default();
+    input.text = text(&input.text);
+    input.reset += 1;
+    view.inputs_changed = true;
+    cx.global_mut::<Remote>().dirty.views = true;
+    arm_flush(cx);
+}
+
+/// `old` with bytes `start..end` replaced by `text`, both ends moved back to
+/// character boundaries and into it (as `replace-input-range` does).
+fn replace_range(old: &str, start: u32, end: u32, text: &str) -> String {
+    let boundary = |at: u32| {
+        let mut at = (at as usize).min(old.len());
+        while !old.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    };
+    let (start, end) = (boundary(start), boundary(end));
+    let (start, end) = (start.min(end), start.max(end));
+    // Both are boundaries in `old`, so `get` always finds them.
+    let (before, after) = (old.get(..start).unwrap_or(old), old.get(end..).unwrap_or(""));
+    format!("{before}{text}{after}")
 }
 
 enum OnPhone<'e> {
     Keep,
     Drop,
     CopyText(&'e str),
+    OpenThread(&'e str),
+    SetInput(&'e str, &'e str),
+    ReplaceInput(&'e str, u32, u32, &'e str),
 }
 
 /// Where an effect of a phone's tap goes. No `_` arm: a new effect must be
 /// placed by hand.
 fn on_phone(effect: &Effect) -> OnPhone<'_> {
     use OnPhone::{Drop, Keep};
+    fn thread(reference: &str) -> Option<&str> {
+        reference.strip_prefix("thread:").filter(|id| !id.is_empty())
+    }
     match effect {
         Effect::Copy(text) => OnPhone::CopyText(text),
-        // The Mac's screen: windows, panes, focus, dialogs, scrolling.
-        Effect::SelectThread(_)
+        Effect::SelectThread(id) => OnPhone::OpenThread(id),
+        Effect::Open(reference, _)
+        | Effect::OpenChoosing(reference)
+        | Effect::OpenInTab(reference)
+            if thread(reference).is_some() =>
+        {
+            thread(reference).map_or(Drop, OnPhone::OpenThread)
+        }
+        Effect::SetInputText(id, text) => OnPhone::SetInput(id, text),
+        Effect::ReplaceInputRange(id, start, end, text) => {
+            OnPhone::ReplaceInput(id, *start, *end, text)
+        }
+        // The Mac's screen: windows, panes, focus, dialogs, scrolling,
+        // inputs' chips (the phone draws none), and a capability prompt
+        // (nobody may be at the Mac to answer it; `gate` makes none).
+        Effect::RequestCapability(..)
         | Effect::NewThread(_)
         | Effect::NewPaneThread(_)
         | Effect::OpenFolder
@@ -581,7 +1142,8 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::Screenshot(..)
         | Effect::VectorZoom(..)
         | Effect::FileViewScroll(..)
-        | Effect::FileViewReveal(..) => Drop,
+        | Effect::FileViewReveal(..)
+        | Effect::SetInputChips(..) => Drop,
         // The plugin's own state, the app's data and host calls.
         Effect::EnsureProject(_)
         | Effect::ProbeCommands(..)
@@ -627,9 +1189,6 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::RefreshHostChanges
         | Effect::RefreshUsageOverview(..)
         | Effect::SetAppIcon(_)
-        | Effect::SetInputText(..)
-        | Effect::ReplaceInputRange(..)
-        | Effect::SetInputChips(..)
         | Effect::SetMentionables(_)
         | Effect::Extend(_)
         | Effect::RequestRender
@@ -656,7 +1215,6 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::CreatePlugin(..)
         | Effect::MergePluginUpdate(_)
         | Effect::ResetPlugin(_)
-        | Effect::RequestCapability(..)
         | Effect::SetCapability(..)
         | Effect::SetProjectTrust(..)
         | Effect::FollowFile(_)

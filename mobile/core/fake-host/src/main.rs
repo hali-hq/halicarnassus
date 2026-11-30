@@ -14,7 +14,12 @@
 //! style the protocol has, for the apps' interpreters. Panels (`panels.rs`):
 //! every project offers `panel:fake/tasks` (issues by status, tap one to open
 //! it), `panel:fake/notes` and `panel:fake/files`; only `website` has
-//! `panel:fake.site/checks` and `panel:fake.site/git`.
+//! `panel:fake.site/checks` and `panel:fake.site/git`. Interactive panels
+//! (`tracker.rs`, T-egkd), in every project: `panel:fake/tracker` (text
+//! inputs, a lazy list, a status picker overlay, a titled split, commands,
+//! a refused capability and "Start a thread", which opens the new thread on
+//! the phone) and `panel:fake/console` (a read-only terminal that ticks and
+//! a 2,000-line file).
 //! `--late-catalog <secs>` plays a Mac just restarted in place: each
 //! connection's Welcome has an empty catalog and mounts are refused as not
 //! offered (`ViewGone` with `not_offered`), until the full catalog follows
@@ -50,6 +55,7 @@ use hal_remote_proto::{
 use tungstenite::{Message, WebSocket};
 
 mod panels;
+mod tracker;
 mod usage;
 mod views;
 
@@ -176,6 +182,17 @@ fn main() {
     println!("pairing link: {link}");
     // The emulator's keyboard can type it into the paste field (spaces as %s).
     println!("adb shell input text '{}'", link.to_string().replace(' ', "%s"));
+    // The console's terminal "writes" every two seconds.
+    let ticking = world.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let mut w = lock(&ticking);
+            for (conn, frames) in w.views.tick() {
+                w.send_to_conn(conn, frames);
+            }
+        }
+    });
     let mut next_conn = 0;
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
@@ -1396,6 +1413,25 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
         Request::ViewAction { view, rev: _, action } => match w.views.action(conn, view, &action) {
             Ok(acted) => {
                 w.send_to_conn(conn, acted.frames);
+                if let Some((project, title)) = acted.start_thread {
+                    // As Tasks' "start a thread": a new thread, opened on
+                    // the phone that asked.
+                    let project = project.unwrap_or_else(|| w.projects[0].path.clone());
+                    let id = format!("t-{}", random_hex(3));
+                    eprintln!("conn {conn}: view {view} started thread {id} ({title})");
+                    w.add_thread(&id, &project, &title, None, None);
+                    w.push(
+                        &id,
+                        ItemKind::User { text: title.clone(), images: vec![], sender: None },
+                    );
+                    w.tell_projects();
+                    w.tell_thread(&id);
+                    let open = Event::OpenThread { thread: id.clone() };
+                    w.send_to_conn(conn, vec![frame_text(&ServerMessage::Event(open))]);
+                    drop(w);
+                    stream_reply(world.clone(), id, title);
+                    return ok(Response::Done);
+                }
                 if acted.uncopy_later {
                     let world = world.clone();
                     std::thread::spawn(move || {
@@ -1410,6 +1446,40 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             Err(e) => err(&e),
         },
         Request::Icon { name } => ok(Response::Icon { scene: views::icon(&name) }),
+        Request::ViewInput { view, input, text, cursor: _, seq, reset, event } => {
+            match w.views.input(conn, view, &input, &text, seq, reset, event) {
+                Ok(frames) => {
+                    w.send_to_conn(conn, frames);
+                    ok(Response::Done)
+                }
+                Err(e) => err(&e),
+            }
+        }
+        Request::ListRows { view, list, keys } => match w.views.list_rows(conn, view, &list, &keys)
+        {
+            Ok(frames) => {
+                w.send_to_conn(conn, frames);
+                ok(Response::Done)
+            }
+            Err(e) => err(&e),
+        },
+        Request::ViewCommand { view, command } => match w.views.command(conn, view, &command) {
+            Ok(frames) => {
+                w.send_to_conn(conn, frames);
+                ok(Response::Done)
+            }
+            Err(e) => err(&e),
+        },
+        Request::TerminalScreen { view, process } => match w.views.terminal(conn, view, &process) {
+            Ok(response) => ok(response),
+            Err(e) => err(&e),
+        },
+        Request::FileLines { view, file, start, count } => {
+            match w.views.file_lines(conn, view, file, start, count) {
+                Ok(response) => ok(response),
+                Err(e) => err(&e),
+            }
+        }
         Request::Hello { .. } => err("Already said hello"),
         Request::Unknown => err("This Mac doesn't know that request"),
     }

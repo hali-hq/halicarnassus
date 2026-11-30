@@ -132,8 +132,16 @@
 //! which fenced code block languages a plugin draws, and which panels have a
 //! phone layout and where it goes ([`PanelScope`]: the app, a project or a
 //! thread); a panel mounts with the project or thread it's shown for. Views
-//! live as long as
-//! the connection: after a reconnect the app mounts them again.
+//! live as long as the connection: after a reconnect the app mounts them
+//! again.
+//!
+//! Interactive panels: text inputs send their text ([`Request::ViewInput`]),
+//! lists their rows on request ([`Request::ListRows`], [`Event::ListRows`]),
+//! terminals and files their content on request ([`Request::TerminalScreen`],
+//! [`Request::FileLines`]); a view's commands come as [`Event::ViewCommands`]
+//! and run with [`Request::ViewCommand`]. What a phone's tap starts that
+//! belongs on the phone comes back as events: [`Event::OpenThread`], and
+//! [`Event::CapabilityRefused`] for a capability only the Mac can grant.
 //!
 //! # Compatibility
 //!
@@ -147,7 +155,10 @@ use serde::{Deserialize, Serialize};
 pub mod secure;
 pub mod view;
 
-pub use view::{Catalog, FenceClaim, FormFactor, PanelOffer, PanelScope, VectorScene, ViewNode};
+pub use view::{
+    Catalog, FenceClaim, FormFactor, InputEvent, ListRow, PanelOffer, PanelScope, VectorScene,
+    ViewCommand, ViewNode,
+};
 
 /// The protocol version both sides must speak. See "Compatibility" above.
 pub const PROTOCOL: u32 = 2;
@@ -162,6 +173,12 @@ pub const MAX_TREE_BYTES: usize = 1 << 20;
 /// The largest vector scene the Mac sends, as the JSON of the
 /// [`Event::Scene`] message: a bigger one ends the view too.
 pub const MAX_SCENE_BYTES: usize = 4 << 20;
+
+/// The most rows one [`Request::ListRows`] asks for.
+pub const MAX_ROWS_ASKED: usize = 64;
+
+/// The most lines one [`Request::FileLines`] asks for.
+pub const MAX_FILE_LINES: u32 = 500;
 
 /// The WebSocket's path on the host.
 pub const WS_PATH: &str = "/v1/ws";
@@ -345,6 +362,42 @@ pub enum Request {
     /// (its colors are the token `current`). Answered with
     /// [`Response::Icon`]. The same for the life of a Mac version.
     Icon { name: String },
+    /// A text input of the view's tree (`input`: its id) on the phone: its
+    /// whole `text` now and the cursor's byte offset. `seq` goes up with each
+    /// edit the phone sends for the input; trees carry the last one the Mac
+    /// applied ([`view::NodeKind::TextInput`]'s `edit`). Sent debounced while
+    /// typing (`changed`), at once on `submit`. Answered with
+    /// [`Response::Done`], or an error for an input the tree doesn't have.
+    ViewInput {
+        view: u64,
+        input: String,
+        text: String,
+        #[serde(default)]
+        cursor: u32,
+        #[serde(default)]
+        seq: u64,
+        /// The last `reset` of the input's the phone had seen: an edit made
+        /// before the plugin set the text itself doesn't undo that.
+        #[serde(default)]
+        reset: u64,
+        #[serde(default)]
+        event: InputEvent,
+    },
+    /// Rows of a lazy list in the view's tree (`list`: its id), by key, at
+    /// most [`MAX_ROWS_ASKED`]: they come as [`Event::ListRows`]. Answered
+    /// with [`Response::Done`]; keys the list doesn't have are skipped.
+    ListRows { view: u64, list: String, keys: Vec<String> },
+    /// Run one of the commands [`Event::ViewCommands`] listed for the view.
+    /// Answered with [`Response::Done`].
+    ViewCommand { view: u64, command: String },
+    /// The screen of a terminal in the view's tree
+    /// ([`view::NodeKind::TerminalText`]), as text. Answered with
+    /// [`Response::TerminalScreen`].
+    TerminalScreen { view: u64, process: String },
+    /// Lines of a file in the view's tree ([`view::NodeKind::FileText`]),
+    /// from line `start` (0-based), at most [`MAX_FILE_LINES`]. Answered
+    /// with [`Response::FileLines`].
+    FileLines { view: u64, file: u32, start: u64, count: u32 },
     /// One this host doesn't know yet (from a newer app): answer it with an
     /// error reply, keeping the connection.
     #[serde(other)]
@@ -469,6 +522,21 @@ pub enum Response {
     Icon {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scene: Option<VectorScene>,
+    },
+    /// [`Request::TerminalScreen`]'s screen: one string per row, trailing
+    /// spaces trimmed, `cols` × `rows` as the terminal is now.
+    TerminalScreen {
+        lines: Vec<String>,
+        cols: u16,
+        rows: u16,
+    },
+    /// [`Request::FileLines`]'s lines from `start`; `total`: the lines known
+    /// so far, all of them once `done` (a big file is still being indexed).
+    FileLines {
+        start: u64,
+        lines: Vec<String>,
+        total: u64,
+        done: bool,
     },
     /// Done, nothing to say.
     Done,
@@ -619,6 +687,31 @@ pub enum Event {
     Catalog(Catalog),
     /// A phone action asked to copy this: put it on the phone's clipboard.
     CopyText { text: String },
+    /// Rows of a view's lazy list ([`Request::ListRows`]), and the rows the
+    /// phone holds again after the plugin was rebuilt. Each row is a tree as
+    /// [`Event::View`]'s (root last); a row too big to send has no nodes.
+    ListRows { view: u64, list: String, rows: Vec<ListRow> },
+    /// What the view's plugin offers to run from it (what ⌘K lists for it
+    /// on the Mac), after its first tree and whenever it changes.
+    ViewCommands { view: u64, commands: Vec<ViewCommand> },
+    /// A phone action needed a capability the user hasn't granted the
+    /// plugin on the Mac: the plugin was refused, and nothing was asked.
+    /// `reason` says to allow it on the Mac first. `view`: the view the
+    /// action came from, when the Mac knows.
+    CapabilityRefused {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<u64>,
+        plugin: String,
+        capability: String,
+        reason: String,
+    },
+    /// A phone action opened this conversation (a plugin started a thread
+    /// and opened it): open it on the phone.
+    OpenThread { thread: String },
+    /// A terminal in the view's tree has new output: ask for its screen
+    /// ([`Request::TerminalScreen`]) if it's shown. Sent once until it's
+    /// asked for.
+    TerminalOutput { view: u64, process: String },
     /// One this app doesn't know yet (from a newer host): ignore it.
     #[serde(other)]
     Unknown,

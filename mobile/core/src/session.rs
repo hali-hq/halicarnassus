@@ -11,9 +11,9 @@ use futures_channel::oneshot;
 use hal_remote_proto::secure::{self, Channel, ClientHandshake};
 use hal_remote_proto::{self as proto, ClientMessage, Event, ReplyResult, Request, Response};
 
-use crate::mounted::{Mounted, PanelInfo, PhoneCatalog, RawViews};
+use crate::mounted::{InputEvent, Mounted, PanelInfo, PhoneCatalog, RawViews, UiCommands};
 use crate::transcript::{Applied, RawPatch, Transcript};
-use crate::ui_tree::{Theme, UiScene, ViewUpdate};
+use crate::ui_tree::{Theme, UiRows, UiScene, ViewUpdate};
 use crate::views::{ConnectionState, NotificationInfo, ProjectInfo, ThreadInfo, TranscriptPatch};
 use crate::{ClientError, Secret};
 
@@ -305,6 +305,38 @@ pub struct Changes {
     /// What the Mac's plugins offer (code block languages, panels with a
     /// phone layout), when it changed.
     pub catalog: Option<PhoneCatalog>,
+    /// Rows of the views' lazy lists that arrived.
+    pub rows: Vec<UiRows>,
+    /// Views whose commands (their ⋮ menu) changed.
+    pub commands: Vec<UiCommands>,
+    /// A tap on a view needed something only the Mac can allow: say so
+    /// on that view.
+    pub refused: Vec<CapabilityNotice>,
+    /// A tap on a view opened this conversation: open it.
+    pub open_thread: Option<String>,
+    /// Terminals in views with new output: fetch the shown ones' screens
+    /// again ([`crate::HalClient::terminal_screen`]).
+    pub terminals: Vec<TerminalChanged>,
+}
+
+/// A tap on a plugin view needed a capability the user hasn't given the
+/// plugin on the Mac: nothing was asked, and the plugin was refused.
+/// `reason` says to allow it on the Mac first.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct CapabilityNotice {
+    /// The view the tap was in, when the Mac knows.
+    pub view: Option<u64>,
+    pub plugin: String,
+    /// Its name on the Mac ("threads", "process", "read-files"…).
+    pub capability: String,
+    pub reason: String,
+}
+
+/// A terminal of a view has new output ([`Changes::terminals`]).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct TerminalChanged {
+    pub view: u64,
+    pub process: String,
 }
 
 #[derive(Debug)]
@@ -365,6 +397,10 @@ pub(crate) struct Session {
     open: HashMap<String, Transcript>,
     notifications: Vec<NotificationInfo>,
     withdrawn_notifications: Vec<String>,
+    /// What views' taps set off for the app (see [`Changes`]).
+    refused: Vec<CapabilityNotice>,
+    open_thread: Option<String>,
+    terminals: Vec<TerminalChanged>,
     /// The Mac's plugins' names, from its last Welcome, for `hal call` rows.
     plugins: Arc<[proto::PluginName]>,
     /// Plugin views, their scenes, the catalog and the theme.
@@ -416,6 +452,9 @@ impl Session {
             open: HashMap::new(),
             notifications: Vec::new(),
             withdrawn_notifications: Vec::new(),
+            refused: Vec::new(),
+            open_thread: None,
+            terminals: Vec::new(),
             plugins: Arc::default(),
             mounted: Mounted::default(),
             dirty: Dirty { connection: true, ..Dirty::default() },
@@ -1164,6 +1203,41 @@ impl Session {
         }
     }
 
+    /// A text input did `event`: kept, and told the Mac when connected
+    /// (after a reconnect the core sends it again itself).
+    pub(crate) fn view_input(
+        &mut self,
+        view: u64,
+        input: String,
+        text: String,
+        cursor: u32,
+        event: InputEvent,
+    ) {
+        if let Some(request) = self.mounted.input(view, input, text, cursor, event)
+            && self.ready()
+        {
+            self.send(request, Pending::Call(None));
+        }
+    }
+
+    /// Ask for the rows of a view's list on screen that the core lacks.
+    pub(crate) fn list_rows(&mut self, view: u64, list: &str, start: u32, count: u32) {
+        if !self.ready() {
+            return;
+        }
+        for request in self.mounted.list_rows(view, list, start, count) {
+            self.send(request, Pending::Call(None));
+        }
+    }
+
+    pub(crate) fn run_view_command(&mut self, view: u64, command: String) {
+        if let Some(request) = self.mounted.run_command(view, command)
+            && self.ready()
+        {
+            self.send(request, Pending::Call(None));
+        }
+    }
+
     /// A handler fired: dropped while disconnected (the tree it came from
     /// is stale by the time a new one comes).
     pub(crate) fn view_action(&mut self, view: u64, action: String) {
@@ -1397,8 +1471,32 @@ impl Session {
                 }
             }
             Event::View { view, rev, plugin, nodes } => {
-                if !self.mounted.tree(view, rev, plugin, nodes) {
+                let (changed, requests) = self.mounted.tree(view, rev, plugin, nodes);
+                for request in requests {
+                    self.send(request, Pending::Call(None));
+                }
+                if !changed {
                     return;
+                }
+            }
+            Event::ListRows { view, list, rows } => {
+                if !self.mounted.rows(view, list, rows) {
+                    return;
+                }
+            }
+            Event::ViewCommands { view, commands } => {
+                if !self.mounted.set_commands(view, commands) {
+                    return;
+                }
+            }
+            Event::CapabilityRefused { view, plugin, capability, reason } => {
+                self.refused.push(CapabilityNotice { view, plugin, capability, reason });
+            }
+            Event::OpenThread { thread } => self.open_thread = Some(thread),
+            Event::TerminalOutput { view, process } => {
+                let changed = TerminalChanged { view, process };
+                if !self.terminals.contains(&changed) {
+                    self.terminals.push(changed);
                 }
             }
             Event::Scene { plugin, name, version, scene } => {
@@ -1491,6 +1589,11 @@ impl Session {
             scenes: Vec::new(),
             copy_text: None,
             catalog: None,
+            rows: Vec::new(),
+            commands: Vec::new(),
+            refused: std::mem::take(&mut self.refused),
+            open_thread: self.open_thread.take(),
+            terminals: std::mem::take(&mut self.terminals),
         };
         RawChanges {
             changes,
@@ -1528,8 +1631,9 @@ impl RawChanges {
             .collect();
         let copy_text = self.views.copy_text.take();
         let catalog = self.views.catalog.take();
-        let (views, scenes) = self.views.finish();
-        Changes { transcripts, views, scenes, copy_text, catalog, ..self.changes }
+        let commands = std::mem::take(&mut self.views.commands);
+        let (views, rows, scenes) = self.views.finish();
+        Changes { transcripts, views, scenes, copy_text, catalog, rows, commands, ..self.changes }
     }
 }
 
