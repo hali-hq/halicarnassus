@@ -1,0 +1,11 @@
+{
+  "comments": [],
+  "created": 1795733540,
+  "description": "Natively support Antigravity's `ask_question` tool and show a dedicated interface for it, similar to the interface used for Claude Code.",
+  "id": "T-1n7m",
+  "labels": [],
+  "priority": 0,
+  "status": "todo",
+  "title": "Add native Antigravity ask_question support",
+  "updated": 1795733540
+}
