@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1796071579,
+  "description": "From the T-dh55 review (2026-11-30), not blocking:\n- `PluginSlot.kt`: in a sideways scroller (unbounded width) a slot takes its width from what it draws; while loading that's the 8 dp dot, so it mounts at about 8 dp. Mount at width 0 or wait until the width is bounded.\n- `src/remote/views.rs` `send_rows`: builds a whole `Named::of` per row only to read its slots; walk just the slots.",
+  "id": "T-6f78",
+  "labels": [
+    "mobile"
+  ],
+  "priority": 4,
+  "size": "xs",
+  "status": "todo",
+  "title": "Phone slots: two small follow-ups from T-dh55",
+  "updated": 1796071579
+}
