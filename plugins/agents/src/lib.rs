@@ -236,6 +236,10 @@ impl Plugin for Agents {
                         pane.copied_token = None;
                         changed = true;
                     }
+                    if pane.stopping.as_ref().is_some_and(|(_, token)| *token == t) {
+                        pane.stopping = None;
+                        changed = true;
+                    }
                 }
                 if changed {
                     host::request_render();

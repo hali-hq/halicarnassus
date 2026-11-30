@@ -3,6 +3,9 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-11-29](2026-11-29.md): Android Project Hub, sliding conversations, drafts and
+  notifications; interactive phone plugin panel plumbing and phone Stop (T-egkd); thread
+  context fullness; AGENTS.md follow-ups and a phone install script.
 - [2026-11-28](2026-11-28.md): Remote-API security fixes; phone pictures, composer switcher,
   New thread, multi-Mac drawer, plugin views and panels; GPUI frame pacing, keyed text layout,
   `NativeView` browser pages, signed bundles; AGENTS.md lessons and union-merged history.

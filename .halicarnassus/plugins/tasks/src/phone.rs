@@ -1,16 +1,16 @@
-//! Read-only touch layout for the Tasks panel on phones and tablets
+//! Interactive touch layout for the Tasks panel on phones and tablets
 //! (`FormFactor::Phone | FormFactor::Tablet`).
 //!
-//! Editing (inputs, menus, creating/commenting/mutating issues) is left to
-//! T-egkd. Every interactive control here uses plain click actions
-//! (`open:<id>`, `back`, `sort:<key>`, `toggle-closed`, `more-closed`,
-//! `more-open`) with ≥ 44 px touch targets and no `text_input`, `overlay`,
-//! hover states, desktop tooltips, or keyboard hints.
+//! Supports filtering, creating issues, editing title/description, posting
+//! comments, changing status/priority/size via overlay menus, marking done,
+//! claiming/unclaiming, and starting a thread (which opens on the phone).
+//! Every interactive control keeps ≥ 44 px touch targets, uses phone theme
+//! tokens, and omits repeated panel/project headers and desktop-only hints.
 
 use hal_sdk::*;
 
 use crate::store::{Comment, Issue, Sort, Status};
-use crate::{PaneUi, RepoData, cli, cycle, deps, status_dot, store, who};
+use crate::{PaneUi, RepoData, cli, deps, status_dot, store, who};
 
 /// Closed issues rendered per page on the phone, keeping trees well below
 /// `proto::MAX_TREE_BYTES` (1 MiB) even in repos with hundreds of done tasks.
@@ -18,7 +18,40 @@ pub(crate) const CLOSED_PAGE: usize = 40;
 /// Open issues rendered per page on the phone as a safety cap for huge repos.
 pub(crate) const OPEN_PAGE: usize = 120;
 
-/// Short sort pill label that fits comfortably on a 308 dp Fold cover screen.
+/// Which overlay menu (bottom sheet on phones, anchored popover on wide screens) is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PhonePicker {
+    Sort,
+    Status,
+    Priority,
+    Size,
+}
+
+pub(crate) fn phone_filter_id(view_id: u64) -> String {
+    format!("phone-filter:{view_id}")
+}
+
+pub(crate) fn phone_new_title_id(view_id: u64) -> String {
+    format!("phone-new-title:{view_id}")
+}
+
+pub(crate) fn phone_new_desc_id(view_id: u64) -> String {
+    format!("phone-new-desc:{view_id}")
+}
+
+pub(crate) fn phone_comment_id(view_id: u64) -> String {
+    format!("phone-comment:{view_id}")
+}
+
+pub(crate) fn phone_edit_title_id(view_id: u64) -> String {
+    format!("phone-edit-title:{view_id}")
+}
+
+pub(crate) fn phone_edit_desc_id(view_id: u64) -> String {
+    format!("phone-edit-desc:{view_id}")
+}
+
+/// Short sort pill label that fits comfortably on a 308–344 dp Fold cover screen.
 pub(crate) fn sort_label(sort: Sort) -> &'static str {
     match sort {
         Sort::Priority => "Priority",
@@ -33,9 +66,9 @@ pub(crate) fn loading_view() -> El {
     div().size_full().flex_col().items_center().justify_center().child(spinner())
 }
 
-/// Read-only empty or permission-blocked state for a phone/tablet view.
-pub(crate) fn empty_view(has_place: bool, repo: Option<&RepoData>) -> El {
-    let out = div().size_full().flex_col().gap(8.).p(20.);
+/// Empty or permission-blocked state for a phone/tablet view.
+pub(crate) fn empty_view(has_place: bool, repo: Option<&RepoData>, notice: Option<&str>) -> El {
+    let mut out = div().size_full().flex_col().gap(10.).p(20.);
     if let Some(blocked) = repo.and_then(|r| r.blocked.as_ref()) {
         return out
             .child(
@@ -54,60 +87,130 @@ pub(crate) fn empty_view(has_place: bool, repo: Option<&RepoData>) -> El {
                 .text_color("text-muted"),
         );
     }
-    out.child(
-        text("This project doesn't have a .tasks/ tracker yet.")
-            .text_size(16.)
-            .medium()
-            .text_color("text-muted"),
-    )
-    .child(
-        text("Issues live in .tasks/, one JSON file each.")
-            .text_size(14.5)
-            .text_color("text-faint"),
-    )
+    out = out
+        .child(
+            text("This project doesn't have a .tasks/ tracker yet.")
+                .text_size(16.)
+                .medium()
+                .text_color("text-muted"),
+        )
+        .child(
+            text("Issues live in .tasks/, one JSON file each, committed with the code.")
+                .text_size(14.5)
+                .text_color("text-faint"),
+        )
+        .child(div().pt(6.).child(accent_button(
+            "plus",
+            "Start tracking tasks here",
+            "init".to_owned(),
+            true,
+        )));
+    if let Some(msg) = notice {
+        out = out.child(notice_row(msg));
+    }
+    out
 }
 
-/// Read-only grouped issue list for phone and tablet screens.
+/// Dedicated one-handed "New issue" form view.
+pub(crate) fn new_issue_view(view_id: u64, title_draft: &str, notice: Option<&str>) -> El {
+    let back_btn = div()
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .min_h(44.)
+        .px(8.)
+        .rounded(8.)
+        .on_click("new-cancel")
+        .child(icon("arrow-left").size(18.).text_color("accent").flex_none())
+        .child(text("Cancel").text_size(15.5).medium().text_color("accent").flex_none());
+
+    let header = div()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(8.)
+        .px(10.)
+        .min_h(52.)
+        .border_b(1.)
+        .border_color("border")
+        .child(back_btn)
+        .child(text("New issue").text_size(15.5).semibold().text_color("text").pr(8.).flex_none());
+
+    let can_submit = !title_draft.trim().is_empty();
+    let mut body = div()
+        .id(format!("phone-new:{view_id}"))
+        .flex_col()
+        .gap(14.)
+        .p(16.)
+        .pb(28.)
+        .scroll_y()
+        .flex_1()
+        .min_h_0()
+        .child(
+            div()
+                .flex_col()
+                .gap(6.)
+                .child(text("Title").text_size(13.5).semibold().text_color("text-muted"))
+                .child(phone_input(phone_new_title_id(view_id), "Short, specific issue title", 1)),
+        )
+        .child(
+            div()
+                .flex_col()
+                .gap(6.)
+                .child(
+                    text("Description (optional)")
+                        .text_size(13.5)
+                        .semibold()
+                        .text_color("text-muted"),
+                )
+                .child(phone_input(
+                    phone_new_desc_id(view_id),
+                    "What, why, anything decided (markdown)…",
+                    8,
+                )),
+        );
+    if let Some(msg) = notice {
+        body = body.child(notice_row(msg));
+    }
+    body = body.child(
+        div()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(8.)
+            .min_h(48.)
+            .px(16.)
+            .rounded(10.)
+            .bg(if can_submit { "accent-soft" } else { "surface" })
+            .border_1()
+            .border_color(if can_submit { "accent" } else { "border" })
+            .on_click("new-create")
+            .child(
+                icon("plus")
+                    .size(16.)
+                    .text_color(if can_submit { "accent" } else { "text-faint" })
+                    .flex_none(),
+            )
+            .child(text("Create issue").text_size(15.5).semibold().text_color(if can_submit {
+                "accent"
+            } else {
+                "text-faint"
+            })),
+    );
+
+    div().flex_col().size_full().child(header).child(body)
+}
+
+/// Interactive grouped issue list for phone and tablet screens.
 pub(crate) fn list_view(
     view_id: u64,
     pane: &PaneUi,
     repo: &RepoData,
     open_limit: usize,
     closed_limit: usize,
+    picker: Option<PhonePicker>,
 ) -> El {
     let all_rows = pane.visible(repo);
-    let open_count = repo.issues.iter().filter(|i| !repo.status_of(i).closed()).count();
-    let closed_count = repo.issues.len().saturating_sub(open_count);
-    let summary = if pane.show_closed && closed_count > 0 {
-        format!("{open_count} open · {closed_count} closed")
-    } else {
-        format!("{open_count} open")
-    };
-
-    let next_sort = cycle(&Sort::ALL, pane.sort, true);
-    let sort_pill =
-        touch_pill("sliders", sort_label(pane.sort), false, format!("sort:{}", next_sort.key()));
-    let done_pill = touch_pill(
-        if pane.show_closed { "check" } else { "archive" },
-        "Done",
-        pane.show_closed,
-        "toggle-closed".to_owned(),
-    );
-
-    let bar = div()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(8.)
-        .px(16.)
-        .py(6.)
-        .border_b(1.)
-        .border_color("border")
-        .child(text(summary).text_size(15.).text_color("text-muted").truncate().flex_1().min_w_0())
-        .child(
-            div().flex_row().items_center().gap(8.).flex_none().child(sort_pill).child(done_pill),
-        );
-
     let (open_rows, closed_rows): (Vec<&Issue>, Vec<&Issue>) =
         all_rows.into_iter().partition(|i| !repo.status_of(i).closed());
     let open_hidden = open_rows.len().saturating_sub(open_limit);
@@ -116,6 +219,9 @@ pub(crate) fn list_view(
     let mut body =
         div().id(format!("phone-rows:{view_id}")).flex_col().scroll_y().flex_1().min_h_0().pb(20.);
 
+    if let Some(msg) = pane.notice.as_deref() {
+        body = body.child(div().px(14.).pt(10.).child(notice_row(msg)));
+    }
     body = append_grouped_rows(body, repo, &open_rows, open_limit);
     if open_hidden > 0 {
         body =
@@ -128,31 +234,150 @@ pub(crate) fn list_view(
             "more-closed",
         ));
     }
-
     if open_rows.is_empty() && closed_rows.is_empty() {
-        let mut empty = div().flex_col().gap(6.).p(24.);
-        if repo.issues.is_empty() {
-            empty = empty.child(
-                text("No issues tracked in this project yet.")
-                    .text_size(16.)
-                    .text_color("text-muted"),
-            );
-        } else {
-            empty =
-                empty.child(text("No open issues.").text_size(16.).text_color("text-muted")).child(
-                    text("Tap Done above to show completed issues.")
-                        .text_size(14.5)
-                        .text_color("text-faint"),
-                );
-        }
-        body = body.child(empty);
+        body = body.child(list_empty_state(pane, repo));
     }
-
     for err in &repo.errors {
         body = body.child(text(err.clone()).text_size(13.5).text_color("warning").px(16.).py(6.));
     }
 
-    div().flex_col().size_full().child(bar).child(body)
+    div()
+        .flex_col()
+        .size_full()
+        .child(list_search_row(view_id, pane))
+        .child(list_summary_bar(pane, repo, picker))
+        .child(body)
+}
+
+fn list_search_row(view_id: u64, pane: &PaneUi) -> El {
+    let mut row = div()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .px(14.)
+        .pt(10.)
+        .pb(4.)
+        .child(phone_input(phone_filter_id(view_id), "Filter issues…", 1).flex_1().min_w_0());
+    if !pane.filter.is_empty() {
+        row = row.child(
+            div()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .size(44.)
+                .rounded(10.)
+                .bg("surface")
+                .border_1()
+                .border_color("border")
+                .flex_none()
+                .on_click("clear-filter")
+                .child(icon("x").size(16.).text_color("text-muted")),
+        );
+    }
+    row.child(
+        div()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(5.)
+            .min_h(44.)
+            .px(12.)
+            .rounded(10.)
+            .bg("accent-soft")
+            .border_1()
+            .border_color("accent")
+            .flex_none()
+            .on_click("new-open")
+            .child(icon("plus").size(16.).text_color("accent").flex_none())
+            .child(text("New").text_size(14.5).semibold().text_color("accent").flex_none()),
+    )
+}
+
+fn list_summary_bar(pane: &PaneUi, repo: &RepoData, picker: Option<PhonePicker>) -> El {
+    let open_count = repo.issues.iter().filter(|i| !repo.status_of(i).closed()).count();
+    let closed_count = repo.issues.len().saturating_sub(open_count);
+    let summary = if pane.show_closed && closed_count > 0 {
+        format!("{open_count} open · {closed_count} closed")
+    } else {
+        format!("{open_count} open")
+    };
+
+    let sort_trigger = touch_pill(
+        "sliders",
+        &format!("{} ▾", sort_label(pane.sort)),
+        picker == Some(PhonePicker::Sort),
+        "picker:sort".to_owned(),
+    );
+    let mut sort_box = div().relative().flex_none().child(sort_trigger);
+    if picker == Some(PhonePicker::Sort) {
+        sort_box = sort_box.child(sort_overlay(pane.sort));
+    }
+
+    let done_pill = touch_pill(
+        if pane.show_closed { "check" } else { "archive" },
+        "Done",
+        pane.show_closed,
+        "toggle-closed".to_owned(),
+    );
+
+    div()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(8.)
+        .px(14.)
+        .pb(6.)
+        .border_b(1.)
+        .border_color("border")
+        .child(text(summary).text_size(14.5).text_color("text-muted").truncate().flex_1().min_w_0())
+        .child(div().flex_row().items_center().gap(8.).flex_none().child(sort_box).child(done_pill))
+}
+
+fn list_empty_state(pane: &PaneUi, repo: &RepoData) -> El {
+    let empty = div().flex_col().gap(6.).p(24.);
+    if !pane.filter.trim().is_empty() {
+        empty.child(text("No matching issues.").text_size(16.).text_color("text-muted")).child(
+            text("Try another search or tap × to clear the filter.")
+                .text_size(14.5)
+                .text_color("text-faint"),
+        )
+    } else if repo.issues.is_empty() {
+        empty
+            .child(
+                text("No issues tracked in this project yet.")
+                    .text_size(16.)
+                    .text_color("text-muted"),
+            )
+            .child(
+                text("Tap + New above to file the first issue.")
+                    .text_size(14.5)
+                    .text_color("text-faint"),
+            )
+    } else {
+        empty.child(text("No open issues.").text_size(16.).text_color("text-muted")).child(
+            text("Tap Done above to show completed issues.")
+                .text_size(14.5)
+                .text_color("text-faint"),
+        )
+    }
+}
+
+fn sort_overlay(current: Sort) -> El {
+    let mut menu = overlay(OverlayAnchor::BelowRight)
+        .on_click_outside("picker-close")
+        .flex_col()
+        .child(picker_heading("Sort by"));
+    for sort in Sort::ALL {
+        let active = sort == current;
+        menu = menu.child(picker_row(
+            None,
+            sort.title(),
+            None,
+            active,
+            format!("sort:{}", sort.key()),
+        ));
+    }
+    menu
 }
 
 fn append_grouped_rows(mut body: El, repo: &RepoData, rows: &[&Issue], limit: usize) -> El {
@@ -197,6 +422,29 @@ fn load_more_row(label: String, action: &str) -> El {
         .child(text(label).text_size(15.).medium().text_color("accent"))
 }
 
+fn phone_input(id: String, placeholder: &str, max_lines: u32) -> El {
+    text_input(id, placeholder)
+        .max_lines(max_lines)
+        .min_h(44.)
+        .px(12.)
+        .py(10.)
+        .rounded(10.)
+        .bg("surface")
+        .border_1()
+        .border_color("border")
+        .text_size(15.)
+}
+
+fn notice_row(msg: &str) -> El {
+    div()
+        .p(12.)
+        .rounded(8.)
+        .bg("danger-soft")
+        .border_1()
+        .border_color("danger")
+        .child(text(msg.to_owned()).text_size(14.).text_color("danger").line_height(1.38))
+}
+
 /// A compact visual pill centered inside a ≥ 44 px touch target.
 fn touch_pill(icon_name: &str, label: &str, active: bool, action: String) -> El {
     let fg = if active { "accent" } else { "text-muted" };
@@ -207,15 +455,36 @@ fn touch_pill(icon_name: &str, label: &str, active: bool, action: String) -> El 
             .flex_row()
             .items_center()
             .gap(6.)
-            .px(12.)
+            .px(11.)
             .py(7.)
             .rounded(10.)
             .bg(bg)
             .border_1()
             .border_color(border)
             .child(icon(icon_name).size(15.).text_color(fg).flex_none())
-            .child(text(label).text_size(14.5).medium().text_color(fg).flex_none()),
+            .child(text(label).text_size(14.).medium().text_color(fg).flex_none()),
     )
+}
+
+fn accent_button(icon_name: &str, label: &str, action: String, primary: bool) -> El {
+    let fg = if primary { "accent" } else { "text" };
+    let bg = if primary { "accent-soft" } else { "surface" };
+    let border = if primary { "accent" } else { "border" };
+    div()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(7.)
+        .min_h(44.)
+        .px(14.)
+        .rounded(10.)
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex_none()
+        .on_click(action)
+        .child(icon(icon_name).size(16.).text_color(fg).flex_none())
+        .child(text(label).text_size(14.5).medium().text_color(fg).flex_none())
 }
 
 /// Phone-local priority glyph without desktop hover tooltips (keeps wire trees slim).
@@ -326,10 +595,31 @@ fn issue_row(repo: &RepoData, issue: &Issue, status: Status) -> El {
         .child(meta)
 }
 
-/// Read-only issue detail view with back navigation, metadata pills, tappable
-/// dependency links, markdown description, and activity comments.
-pub(crate) fn detail_view(view_id: u64, pane: &PaneUi, repo: &RepoData, id: &str) -> El {
-    detail_view_with(view_id, pane, repo, id, cli::date, cli::date_time)
+/// Date formatters injected into [`detail_view_with`] so unit tests avoid host clock/timezone calls.
+pub(crate) struct DetailDates {
+    pub(crate) date: fn(u64) -> String,
+    pub(crate) date_time: fn(u64) -> String,
+}
+
+/// Interactive issue detail view with overlay pickers, edit mode, claim/done/start-thread
+/// actions, tappable dependency links, markdown description, and comment composer.
+pub(crate) fn detail_view(
+    view_id: u64,
+    pane: &PaneUi,
+    repo: &RepoData,
+    id: &str,
+    picker: Option<PhonePicker>,
+    can_claim_thread: bool,
+) -> El {
+    detail_view_with(
+        view_id,
+        pane,
+        repo,
+        id,
+        picker,
+        can_claim_thread,
+        DetailDates { date: cli::date, date_time: cli::date_time },
+    )
 }
 
 pub(crate) fn detail_view_with(
@@ -337,10 +627,12 @@ pub(crate) fn detail_view_with(
     pane: &PaneUi,
     repo: &RepoData,
     id: &str,
-    fmt_date: fn(u64) -> String,
-    fmt_date_time: fn(u64) -> String,
+    picker: Option<PhonePicker>,
+    can_claim_thread: bool,
+    dates: DetailDates,
 ) -> El {
-    let header = detail_header(id);
+    let exists = repo.issue(id).is_some();
+    let header = detail_header(id, exists && !pane.editing);
     let Some(issue) = repo.issue(id) else {
         return div().flex_col().size_full().child(header).child(
             div().p(20.).child(
@@ -362,46 +654,142 @@ pub(crate) fn detail_view_with(
         .pb(28.)
         .scroll_y()
         .flex_1()
-        .min_h_0()
-        .child(sel_text(issue.title.clone()).text_size(20.).semibold().line_height(1.3))
-        .child(phone_badges(issue, status))
-        .child(
-            text(format!(
-                "Created {} · Updated {}",
-                fmt_date(issue.created),
-                fmt_date(issue.updated)
-            ))
-            .text_size(14.)
-            .text_color("text-faint"),
-        );
+        .min_h_0();
 
-    if let Some(claim) = repo.claims.get(&issue.id).filter(|_| !status.closed()) {
-        body = body.child(phone_claim_banner(claim));
+    body = if pane.editing {
+        detail_edit_form(body, view_id)
+    } else {
+        body.child(sel_text(issue.title.clone()).text_size(20.).semibold().line_height(1.3))
+    };
+    body = body.child(phone_pickers(issue, status, picker));
+    if !issue.labels.is_empty() {
+        let mut labels = div().flex_row().flex_wrap().items_center().gap(6.);
+        for label in &issue.labels {
+            labels = labels.child(phone_chip(label));
+        }
+        body = body.child(labels);
     }
-
+    body = body.child(
+        text(format!(
+            "Created {} · Updated {}",
+            (dates.date)(issue.created),
+            (dates.date)(issue.updated)
+        ))
+        .text_size(14.)
+        .text_color("text-faint"),
+    );
+    if let Some(msg) = pane.notice.as_deref() {
+        body = body.child(notice_row(msg));
+    }
+    body = body.child(detail_primary_actions(issue, status, repo, can_claim_thread));
+    if let Some(claim) = repo.claims.get(&issue.id).filter(|_| !status.closed()) {
+        body = body.child(phone_claim_banner(claim, &issue.id));
+    }
     body = phone_dependencies(repo, body, issue);
-
-    if !issue.description.trim().is_empty() {
+    if !pane.editing && !issue.description.trim().is_empty() {
         body = body.child(div().pt(2.).child(markdown(issue.description.clone())));
     }
-
-    if !issue.comments.is_empty() {
-        body = body.child(
-            text(format!("Activity ({})", issue.comments.len()))
-                .text_size(14.)
-                .semibold()
-                .text_color("text-muted")
-                .pt(6.),
-        );
-        for c in &issue.comments {
-            body = body.child(phone_comment(c, &tasks_dir, fmt_date_time));
-        }
-    }
+    body = detail_activity(body, view_id, pane, issue, &tasks_dir, dates.date_time);
 
     div().flex_col().size_full().child(header).child(body)
 }
 
-fn detail_header(id: &str) -> El {
+fn detail_edit_form(body: El, view_id: u64) -> El {
+    body.child(
+        div()
+            .flex_col()
+            .gap(6.)
+            .child(text("Title").text_size(13.5).semibold().text_color("text-muted"))
+            .child(phone_input(phone_edit_title_id(view_id), "Title", 2)),
+    )
+    .child(
+        div()
+            .flex_col()
+            .gap(6.)
+            .child(text("Description").text_size(13.5).semibold().text_color("text-muted"))
+            .child(phone_input(phone_edit_desc_id(view_id), "Description (markdown)", 12)),
+    )
+    .child(
+        div()
+            .flex_row()
+            .items_center()
+            .gap(10.)
+            .child(accent_button("check", "Save", "save".to_owned(), true))
+            .child(accent_button("x", "Cancel", "cancel-edit".to_owned(), false)),
+    )
+}
+
+fn detail_primary_actions(
+    issue: &Issue,
+    status: Status,
+    repo: &RepoData,
+    can_claim_thread: bool,
+) -> El {
+    let mut actions = div().flex_row().flex_wrap().items_center().gap(8.);
+    if !status.closed() {
+        actions = actions
+            .child(accent_button("bot", "Start a thread", format!("start:{}", issue.id), true))
+            .child(accent_button("check", "Mark done", format!("done:{}", issue.id), false));
+        if can_claim_thread && !repo.claims.contains_key(&issue.id) {
+            actions =
+                actions.child(accent_button("user", "Claim", format!("claim:{}", issue.id), false));
+        }
+    } else {
+        actions =
+            actions.child(accent_button("rotate-ccw", "Reopen", "status:todo".to_owned(), false));
+    }
+    actions
+}
+
+fn detail_activity(
+    mut body: El,
+    view_id: u64,
+    pane: &PaneUi,
+    issue: &Issue,
+    tasks_dir: &str,
+    fmt_date_time: fn(u64) -> String,
+) -> El {
+    let activity_title = if issue.comments.is_empty() {
+        "Activity".to_owned()
+    } else {
+        format!("Activity ({})", issue.comments.len())
+    };
+    body =
+        body.child(text(activity_title).text_size(14.).semibold().text_color("text-muted").pt(6.));
+    for c in &issue.comments {
+        body = body.child(phone_comment(c, tasks_dir, fmt_date_time));
+    }
+    let can_post = !pane.comment.trim().is_empty();
+    let comment_box = div()
+        .flex_col()
+        .gap(8.)
+        .pt(4.)
+        .child(phone_input(phone_comment_id(view_id), "Add a comment…", 6))
+        .child(
+            div().flex_row().justify_end().child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(6.)
+                    .min_h(44.)
+                    .px(16.)
+                    .rounded(10.)
+                    .bg(if can_post { "accent-soft" } else { "surface" })
+                    .border_1()
+                    .border_color(if can_post { "accent" } else { "border" })
+                    .on_click(format!("comment:{}", issue.id))
+                    .child(text("Comment").text_size(14.5).semibold().text_color(if can_post {
+                        "accent"
+                    } else {
+                        "text-muted"
+                    })),
+            ),
+        );
+    body.child(comment_box)
+}
+
+fn detail_header(id: &str, show_edit: bool) -> El {
     let back_btn = div()
         .flex_row()
         .items_center()
@@ -413,6 +801,25 @@ fn detail_header(id: &str) -> El {
         .child(icon("arrow-left").size(18.).text_color("accent").flex_none())
         .child(text("All issues").text_size(15.5).medium().text_color("accent").flex_none());
 
+    let mut right = div()
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .flex_none()
+        .child(text(id.to_owned()).text_size(14.).mono().text_color("text-faint").pr(4.));
+    if show_edit {
+        right = right.child(
+            div()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .size(44.)
+                .rounded(8.)
+                .on_click("edit")
+                .child(icon("pencil").size(18.).text_color("text-muted")),
+        );
+    }
+
     div()
         .flex_row()
         .items_center()
@@ -423,74 +830,199 @@ fn detail_header(id: &str) -> El {
         .border_b(1.)
         .border_color("border")
         .child(back_btn)
-        .child(
-            text(id.to_owned()).text_size(14.).mono().text_color("text-faint").pr(8.).flex_none(),
-        )
+        .child(right)
 }
 
-fn phone_badges(issue: &Issue, status: Status) -> El {
-    let mut badges = div()
+fn phone_pickers(issue: &Issue, status: Status, picker: Option<PhonePicker>) -> El {
+    let mut status_box = div().relative().flex_none().child(picker_pill(
+        status_dot(status),
+        status.title(),
+        "text",
+        picker == Some(PhonePicker::Status),
+        "picker:status",
+    ));
+    if picker == Some(PhonePicker::Status) {
+        status_box = status_box.child(status_overlay(status));
+    }
+
+    let mut priority_box = div().relative().flex_none().child(picker_pill(
+        phone_priority_icon(issue.priority),
+        store::priority_title(issue.priority),
+        "text-muted",
+        picker == Some(PhonePicker::Priority),
+        "picker:priority",
+    ));
+    if picker == Some(PhonePicker::Priority) {
+        priority_box = priority_box.child(priority_overlay(issue.priority));
+    }
+
+    let size_label = if issue.size == 0 {
+        "Size —".to_owned()
+    } else {
+        format!("Size {}", store::size_title(issue.size))
+    };
+    let mut size_box = div().relative().flex_none().child(picker_pill(
+        icon("sliders").size(14.).text_color("text-muted").flex_none(),
+        &size_label,
+        "text-muted",
+        picker == Some(PhonePicker::Size),
+        "picker:size",
+    ));
+    if picker == Some(PhonePicker::Size) {
+        size_box = size_box.child(size_overlay(issue.size));
+    }
+
+    div()
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(6.)
-        .child(meta_pill(status_dot(status), status.title(), "text"))
-        .child(meta_pill(
-            phone_priority_icon(issue.priority),
-            store::priority_title(issue.priority),
-            "text-muted",
-        ));
-    if issue.size != 0 {
-        badges = badges.child(
-            text(format!("Size {}", store::size_title(issue.size)))
-                .text_size(14.)
-                .mono()
-                .text_color("text-muted")
-                .px(10.)
-                .py(4.)
-                .rounded_full()
-                .bg("surface")
-                .border_1()
-                .border_color("border")
-                .flex_none(),
-        );
-    }
-    for label in &issue.labels {
-        badges = badges.child(phone_chip(label));
-    }
-    badges
-}
-
-fn phone_claim_banner(claim: &store::Claim) -> El {
-    let (summary, _) = crate::claim_summary(claim);
-    let color = if claim.finished { "success" } else { "accent" };
-    div()
-        .flex_row()
-        .items_center()
         .gap(8.)
-        .p(12.)
-        .rounded(8.)
-        .bg("surface")
-        .border_1()
-        .border_color("border")
-        .child(icon("bot").size(18.).text_color(color).flex_none())
-        .child(text(summary).text_size(15.).line_height(1.38).flex_1().min_w_0())
+        .child(status_box)
+        .child(priority_box)
+        .child(size_box)
 }
 
-fn meta_pill(leading: El, label: &str, text_color: &str) -> El {
+fn picker_pill(leading: El, label: &str, text_color: &str, active: bool, action: &str) -> El {
     div()
         .flex_row()
         .items_center()
         .gap(6.)
-        .px(10.)
-        .py(4.)
+        .min_h(44.)
+        .px(12.)
         .rounded_full()
+        .bg(if active { "accent-soft" } else { "surface" })
+        .border_1()
+        .border_color(if active { "accent" } else { "border" })
+        .flex_none()
+        .on_click(action)
+        .child(leading)
+        .child(
+            text(label)
+                .text_size(14.)
+                .medium()
+                .text_color(if active { "accent" } else { text_color })
+                .flex_none(),
+        )
+        .child(text("▾").text_size(12.).text_color("text-faint").flex_none())
+}
+
+fn picker_heading(title: &str) -> El {
+    text(title.to_owned()).text_size(13.).semibold().text_color("text-faint").px(12.).pt(6.).pb(4.)
+}
+
+fn picker_row(
+    leading: Option<El>,
+    title: &str,
+    subtitle: Option<&str>,
+    selected: bool,
+    action: String,
+) -> El {
+    let mut row = div()
+        .flex_row()
+        .items_center()
+        .gap(10.)
+        .min_h(48.)
+        .px(12.)
+        .py(8.)
+        .rounded(10.)
+        .when(selected, |d| d.bg("selection"))
+        .on_click(action);
+    if let Some(el) = leading {
+        row = row.child(el);
+    }
+    let mut labels = div().flex_col().gap(1.).flex_1().min_w_0().child(
+        text(title.to_owned()).text_size(15.5).when(selected, El::semibold).text_color("text"),
+    );
+    if let Some(sub) = subtitle {
+        labels = labels.child(text(sub.to_owned()).text_size(13.).text_color("text-faint"));
+    }
+    row = row.child(labels);
+    if selected {
+        row = row.child(icon("check").size(18.).text_color("accent").flex_none());
+    }
+    row
+}
+
+fn status_overlay(current: Status) -> El {
+    let mut menu = overlay(OverlayAnchor::BelowLeft)
+        .on_click_outside("picker-close")
+        .flex_col()
+        .child(picker_heading("Status"));
+    for s in Status::ALL {
+        menu = menu.child(picker_row(
+            Some(status_dot(s).flex_none()),
+            s.title(),
+            None,
+            s == current,
+            format!("status:{}", s.key()),
+        ));
+    }
+    menu
+}
+
+fn priority_overlay(current: u8) -> El {
+    let mut menu = overlay(OverlayAnchor::BelowLeft)
+        .on_click_outside("picker-close")
+        .flex_col()
+        .child(picker_heading("Priority"));
+    for p in [1u8, 2, 3, 4, 0] {
+        menu = menu.child(picker_row(
+            Some(phone_priority_icon(p)),
+            store::priority_title(p),
+            None,
+            p == current,
+            format!("priority:{p}"),
+        ));
+    }
+    menu
+}
+
+fn size_overlay(current: u8) -> El {
+    let mut menu = overlay(OverlayAnchor::BelowLeft)
+        .on_click_outside("picker-close")
+        .flex_col()
+        .child(picker_heading("Size"));
+    for z in store::SIZES.into_iter().chain([0]) {
+        let title = if z == 0 { "None".to_owned() } else { store::size_title(z).to_owned() };
+        let sub = if z == 0 { None } else { Some(store::size_name(z)) };
+        menu = menu.child(picker_row(None, &title, sub, z == current, format!("size:{z}")));
+    }
+    menu
+}
+
+fn phone_claim_banner(claim: &store::Claim, issue_id: &str) -> El {
+    let (summary, is_archived) = crate::claim_summary(claim);
+    let color = if claim.finished { "success" } else { "accent" };
+    let (open_label, open_action) = if is_archived {
+        ("Restore & open", format!("restore-thread:{}", claim.thread))
+    } else {
+        ("Open thread", format!("thread:{}", claim.thread))
+    };
+    div()
+        .flex_col()
+        .gap(10.)
+        .p(12.)
+        .rounded(10.)
         .bg("surface")
         .border_1()
         .border_color("border")
-        .flex_none()
-        .child(leading)
-        .child(text(label).text_size(14.).medium().text_color(text_color).flex_none())
+        .child(
+            div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .child(icon("bot").size(18.).text_color(color).flex_none())
+                .child(text(summary).text_size(14.5).line_height(1.38).flex_1().min_w_0()),
+        )
+        .child(
+            div()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(8.)
+                .child(accent_button("arrow-right", open_label, open_action, true))
+                .child(accent_button("x", "Unclaim", format!("unclaim:{issue_id}"), false)),
+        )
 }
 
 fn phone_dependencies(repo: &RepoData, mut body: El, issue: &Issue) -> El {

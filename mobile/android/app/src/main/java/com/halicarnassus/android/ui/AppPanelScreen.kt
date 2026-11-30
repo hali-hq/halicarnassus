@@ -4,10 +4,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -19,15 +24,19 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -66,6 +75,7 @@ fun AppPanelScreen(
 ) {
     val colors = HalTheme.colors
     val density = LocalDensity.current
+    val view = LocalView.current
     val vm = viewModel(key = "app-panel:${machine.hostId}:${machine.instanceId}:$show") {
         PanelsViewModel(machine, project = null)
     }
@@ -77,6 +87,14 @@ fun AppPanelScreen(
         resolveAppPanelTitle(appPanels, show, fallbackTitle)
     }
     val macSubtitle = if (showMacName) pairing?.hostName else null
+    val panelHandle = host.liveHandle(panelMountKey(show, PanelScope.APP, null))
+    val commandsFlow = remember(machine, panelHandle) { panelHandle?.let { machine.commandsFor(it) } }
+    val commands = commandsFlow?.collectAsStateWithLifecycle()?.value.orEmpty()
+    var showCommands by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(panelHandle) { showCommands = false }
+    LaunchedEffect(commands.isEmpty()) {
+        if (commands.isEmpty()) showCommands = false
+    }
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(machine, showNotices) {
         if (showNotices) machine.notices.collect { snackbar.showSnackbar(it) }
@@ -117,6 +135,20 @@ fun AppPanelScreen(
                                 Icon(Icons.Filled.Menu, stringResource(R.string.action_open_navigation))
                             }
                         },
+                        actions = {
+                            if (commands.isNotEmpty()) {
+                                IconButton(onClick = {
+                                    HalHaptics.click(view)
+                                    showCommands = true
+                                }) {
+                                    Icon(
+                                        Icons.Outlined.MoreVert,
+                                        contentDescription = stringResource(R.string.action_panel_commands),
+                                        tint = colors.textMuted,
+                                    )
+                                }
+                            }
+                        },
                     )
                     HorizontalDivider(color = colors.border)
                 }
@@ -128,7 +160,6 @@ fun AppPanelScreen(
                 Modifier
                     .fillMaxSize()
                     .padding(padding)
-                    .navigationBarsPadding()
                     .onSizeChanged { sz ->
                         if (sz.width > 0 && sz.height > 0) {
                             val w = (sz.width / density.density).roundToInt().toFloat()
@@ -136,22 +167,34 @@ fun AppPanelScreen(
                             if (w != widthDp) widthDp = w
                             if (h != heightDp) heightDp = h
                         }
-                    },
+                    }
+                    .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
             ) {
-                MountedPanelView(
-                    show = show,
-                    scope = PanelScope.APP,
-                    threadId = null,
-                    title = title,
-                    widthDp = widthDp,
-                    heightDp = heightDp,
-                    machine = machine,
-                    host = host,
-                    connection = connection,
-                    handleBack = showNotices,
-                )
+                CompositionLocalProvider(LocalPanelVisible provides showNotices) {
+                    MountedPanelView(
+                        show = show,
+                        scope = PanelScope.APP,
+                        threadId = null,
+                        title = title,
+                        widthDp = widthDp,
+                        heightDp = heightDp,
+                        machine = machine,
+                        host = host,
+                        connection = connection,
+                        handleBack = showNotices,
+                    )
+                }
             }
         }
+    }
+
+    if (showCommands && panelHandle != null && commands.isNotEmpty()) {
+        PanelCommandsSheet(
+            title = title,
+            commands = commands,
+            onRun = { cmd -> machine.runViewCommand(panelHandle, cmd.name) },
+            onDismiss = { showCommands = false },
+        )
     }
 
     host.expanded?.let { current ->

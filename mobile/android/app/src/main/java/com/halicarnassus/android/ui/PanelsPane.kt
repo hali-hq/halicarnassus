@@ -10,21 +10,26 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -32,14 +37,17 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -157,6 +165,8 @@ class PanelsHost(
     val project: String? = null,
 ) {
     private val live = LinkedHashMap<String, LivePanel>(8, 0.75f, true)
+    private val liveHandles = mutableStateMapOf<String, ULong>()
+    private val liveStates = mutableStateMapOf<String, StateFlow<MountedViewState>>()
     private val cache = LinkedHashMap<String, UiTree>(8, 0.75f, true)
 
     /** Currently selected panel reference (`panel:<plugin>/<panel>`), remembered per project. */
@@ -194,9 +204,13 @@ class PanelsHost(
         ) ?: return null
         val entry = LivePanel(mounted.first, mounted.second, widthDp, heightDp)
         live[key] = entry
+        liveHandles[key] = entry.handle
+        liveStates[key] = entry.state
         while (live.size > MAX_LIVE_PANELS) {
             val oldestKey = live.keys.firstOrNull() ?: break
             val oldest = live.remove(oldestKey) ?: break
+            liveHandles.remove(oldestKey)
+            liveStates.remove(oldestKey)
             machine.unmountView(oldest.handle)
         }
         return entry.state
@@ -212,13 +226,19 @@ class PanelsHost(
     ) {
         val key = panelMountKey(show, scope, threadId)
         live.remove(key)?.let { machine.unmountView(it.handle) }
+        liveHandles.remove(key)
+        liveStates.remove(key)
         cache.remove(key)
         if (widthDp > 0f && heightDp > 0f) {
             ensureMounted(show, scope, widthDp, heightDp, threadId)
         }
     }
 
-    fun liveState(key: String): StateFlow<MountedViewState>? = live[key]?.state
+    /** Reactive mounted state flow for [key], or `null` before mount completes. */
+    fun liveState(key: String): StateFlow<MountedViewState>? = liveStates[key]
+
+    /** Reactive handle of the currently mounted view for [key], or `null` before mount. */
+    fun liveHandle(key: String): ULong? = liveHandles[key]
 
     fun anyWaiting(): Boolean = live.values.any {
         val st = it.state.value
@@ -254,6 +274,8 @@ class PanelsHost(
     fun dispose() {
         live.values.forEach { machine.unmountView(it.handle) }
         live.clear()
+        liveHandles.clear()
+        liveStates.clear()
         cache.clear()
         expanded = null
     }
@@ -291,18 +313,29 @@ fun PanelsPane(
     modifier: Modifier = Modifier,
     /** Whether Android system Back should step back inside a detail view of this pane. */
     handleBack: Boolean = false,
+    /** Whether this pane is currently visible on screen (used to pause off-screen terminal polling). */
+    visible: Boolean = true,
 ) {
     val colors = HalTheme.colors
     val density = LocalDensity.current
     val view = LocalView.current
     val connection by machine.connection.collectAsStateWithLifecycle()
     val selected = remember(panels, host.selectedShow) { resolveSelectedPanel(panels, host.selectedShow) }
+    val selectedMountKey = selected?.let { panelMountKey(it.show, it.scope, threadId) }
+    val selectedHandle = selectedMountKey?.let { host.liveHandle(it) }
+    val commandsFlow = remember(machine, selectedHandle) { selectedHandle?.let { machine.commandsFor(it) } }
+    val commands = commandsFlow?.collectAsStateWithLifecycle()?.value.orEmpty()
+    var showCommands by rememberSaveable { mutableStateOf(false) }
 
     // Keep host.selectedShow synced when the catalog drops the previously selected panel.
     LaunchedEffect(selected?.show) {
         if (selected != null && host.selectedShow != selected.show) {
             host.selectedShow = selected.show
         }
+    }
+    LaunchedEffect(selectedHandle) { showCommands = false }
+    LaunchedEffect(commands.isEmpty()) {
+        if (commands.isEmpty()) showCommands = false
     }
 
     var widthDp by remember { mutableFloatStateOf(0f) }
@@ -324,6 +357,11 @@ fun PanelsPane(
                 SinglePanelHeader(
                     title = selected?.title ?: stringResource(R.string.panels_title),
                     projectName = projectName,
+                    hasCommands = commands.isNotEmpty(),
+                    onOpenCommands = {
+                        HalHaptics.click(view)
+                        showCommands = true
+                    },
                     onClose = {
                         HalHaptics.click(view)
                         onClose()
@@ -335,9 +373,14 @@ fun PanelsPane(
                     projectInfo = projectInfo,
                     panels = panels,
                     selectedShow = selected?.show,
+                    hasCommands = commands.isNotEmpty(),
                     onSelect = { panel ->
                         HalHaptics.click(view)
                         host.selectedShow = panel.show
+                    },
+                    onOpenCommands = {
+                        HalHaptics.click(view)
+                        showCommands = true
                     },
                     onClose = {
                         HalHaptics.click(view)
@@ -348,12 +391,11 @@ fun PanelsPane(
             HorizontalDivider(color = colors.border)
         }
 
-        // Panel body
+        // Panel body: measure outside IME insets so keyboard animations don't spam ResizeView.
         Box(
             Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .navigationBarsPadding()
                 .onSizeChanged { sz ->
                     if (sz.width > 0 && sz.height > 0) {
                         val w = (sz.width / density.density).roundToInt().toFloat()
@@ -361,7 +403,8 @@ fun PanelsPane(
                         if (w != widthDp) widthDp = w
                         if (h != heightDp) heightDp = h
                     }
-                },
+                }
+                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
         ) {
             when {
                 selected == null -> {
@@ -394,20 +437,31 @@ fun PanelsPane(
                         }
                     }
                 }
-                else -> MountedPanelView(
-                    show = selected.show,
-                    scope = selected.scope,
-                    threadId = threadId,
-                    title = selected.title,
-                    widthDp = widthDp,
-                    heightDp = heightDp,
-                    machine = machine,
-                    host = host,
-                    connection = connection,
-                    handleBack = handleBack,
-                )
+                else -> CompositionLocalProvider(LocalPanelVisible provides visible) {
+                    MountedPanelView(
+                        show = selected.show,
+                        scope = selected.scope,
+                        threadId = threadId,
+                        title = selected.title,
+                        widthDp = widthDp,
+                        heightDp = heightDp,
+                        machine = machine,
+                        host = host,
+                        connection = connection,
+                        handleBack = handleBack,
+                    )
+                }
             }
         }
+    }
+
+    if (showCommands && selected != null && selectedHandle != null && commands.isNotEmpty()) {
+        PanelCommandsSheet(
+            title = selected.title,
+            commands = commands,
+            onRun = { cmd -> machine.runViewCommand(selectedHandle, cmd.name) },
+            onDismiss = { showCommands = false },
+        )
     }
 
     host.expanded?.let { current ->
@@ -445,13 +499,12 @@ internal fun MountedPanelView(
     val mountKey = remember(show, scope, threadId) { panelMountKey(show, scope, threadId) }
     var retryToken by remember(mountKey) { mutableIntStateOf(0) }
     key(mountKey, retryToken) {
-        val mountedFlow = remember(mountKey, widthDp, heightDp, retryToken) {
+        LaunchedEffect(mountKey, show, scope, threadId, widthDp, heightDp, retryToken) {
             if (widthDp > 0f && heightDp > 0f) {
                 host.ensureMounted(show, scope, widthDp, heightDp, threadId)
-            } else {
-                null
             }
         }
+        val mountedFlow = host.liveState(mountKey)
         val viewState = mountedFlow?.collectAsStateWithLifecycle()?.value ?: MountedViewState.Loading
         val cached = host.cached(mountKey)
         val isOffline = connection !is ConnectionState.Connected
@@ -531,6 +584,8 @@ internal fun MountedPanelView(
 private fun SinglePanelHeader(
     title: String,
     projectName: String,
+    hasCommands: Boolean,
+    onOpenCommands: () -> Unit,
     onClose: () -> Unit,
 ) {
     val colors = HalTheme.colors
@@ -559,6 +614,16 @@ private fun SinglePanelHeader(
                 )
             }
         }
+        if (hasCommands) {
+            IconButton(onClick = onOpenCommands, modifier = Modifier.size(44.dp)) {
+                Icon(
+                    Icons.Outlined.MoreVert,
+                    contentDescription = stringResource(R.string.action_panel_commands),
+                    tint = colors.textMuted,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
         IconButton(onClick = onClose, modifier = Modifier.size(44.dp)) {
             Icon(
                 Icons.Outlined.Close,
@@ -576,7 +641,9 @@ private fun MultiPanelHeader(
     projectInfo: ProjectInfo?,
     panels: List<PanelInfo>,
     selectedShow: String?,
+    hasCommands: Boolean,
     onSelect: (PanelInfo) -> Unit,
+    onOpenCommands: () -> Unit,
     onClose: () -> Unit,
 ) {
     val colors = HalTheme.colors
@@ -652,6 +719,16 @@ private fun MultiPanelHeader(
                     }
                 }
             }
+            if (hasCommands) {
+                IconButton(onClick = onOpenCommands, modifier = Modifier.size(44.dp)) {
+                    Icon(
+                        Icons.Outlined.MoreVert,
+                        contentDescription = stringResource(R.string.action_panel_commands),
+                        tint = colors.textMuted,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
             IconButton(onClick = onClose, modifier = Modifier.size(44.dp)) {
                 Icon(
                     Icons.Outlined.Close,
@@ -674,11 +751,17 @@ private fun PanelTreeContent(
     bottomContentPadding: Dp,
 ) {
     val colors = HalTheme.colors
-    // Panels with their own vertical scroller (e.g. sticky header + scroll_y list)
-    // receive tight full-size bounds; simpler panels without scroll_y get an outer
-    // vertical scroll so tall content is never clipped.
+    val refused by remember(machine, tree.view) { machine.refusedFor(tree.view) }.collectAsStateWithLifecycle()
+    // Panels with their own vertical scroller (scroll_y, LazyList, FileView, Split)
+    // receive tight full-size bounds; simpler panels without get an outer vertical scroll
+    // so tall content is never clipped.
     val managesVerticalScroll = remember(tree) {
-        tree.nodes.any { it.style.scroll == UiScroll.Y }
+        tree.nodes.any {
+            it.style.scroll == UiScroll.Y ||
+                it.kind is UiKind.LazyList ||
+                it.kind is UiKind.FileView ||
+                it.kind is UiKind.Split
+        }
     }
     Column(Modifier.fillMaxSize()) {
         if (showOfflineStrip) {
@@ -704,6 +787,10 @@ private fun PanelTreeContent(
             }
             HorizontalDivider(color = colors.border)
         }
+        CapabilityRefusedBanner(
+            notice = refused,
+            onDismiss = { machine.dismissRefused(tree.view) },
+        )
         val treeModifier = if (managesVerticalScroll) {
             Modifier.weight(1f).fillMaxWidth()
         } else {

@@ -15,12 +15,15 @@ import com.halicarnassus.android.R
 import com.halicarnassus.android.ui.SceneData
 import com.halicarnassus.android.ui.toSceneData
 import com.halicarnassus.core.AnswerInfo
+import com.halicarnassus.core.CapabilityNotice
 import com.halicarnassus.core.Changes
 import com.halicarnassus.core.ClientException
 import com.halicarnassus.core.ConnectionState
 import com.halicarnassus.core.Credentials
+import com.halicarnassus.core.FileLines
 import com.halicarnassus.core.HalClient
 import com.halicarnassus.core.ImageData
+import com.halicarnassus.core.InputEvent
 import com.halicarnassus.core.MacPaths
 import com.halicarnassus.core.ModelInfo
 import com.halicarnassus.core.NewThreadOptions
@@ -30,7 +33,11 @@ import com.halicarnassus.core.PanelInfo
 import com.halicarnassus.core.Platform
 import com.halicarnassus.core.ProjectInfo
 import com.halicarnassus.core.Secret
+import com.halicarnassus.core.TerminalScreen
 import com.halicarnassus.core.ThreadInfo
+import com.halicarnassus.core.UiCommand
+import com.halicarnassus.core.UiKind
+import com.halicarnassus.core.UiRow
 import com.halicarnassus.core.UiTree
 import com.halicarnassus.core.ViewUpdate
 import java.io.ByteArrayOutputStream
@@ -81,6 +88,9 @@ interface MachineOwner {
 
     /** A thread notification was withdrawn by the Mac. */
     fun withdrawNotify(machine: Machine, threadId: String)
+
+    /** A plugin panel action asked to open this conversation on the phone. */
+    fun openThread(machine: Machine, threadId: String) {}
 }
 
 /**
@@ -108,6 +118,15 @@ class Machine internal constructor(
     private val worker = Dispatchers.Default.limitedParallelism(1)
     private val transcripts = HashMap<String, TranscriptState>()
     private val mountedViews = HashMap<ULong, MutableStateFlow<MountedViewState>>()
+    private val viewRows = HashMap<ULong, MutableStateFlow<Map<String, Map<String, UiRow>>>>()
+    private val viewCommands = HashMap<ULong, MutableStateFlow<List<UiCommand>>>()
+    private val viewRefused = HashMap<ULong, MutableStateFlow<CapabilityNotice?>>()
+    private val viewTerminalTicks = HashMap<ULong, MutableStateFlow<Map<String, Long>>>()
+    private val viewInputFlushers = HashMap<ULong, MutableMap<String, () -> Unit>>()
+    private val emptyRows: StateFlow<Map<String, Map<String, UiRow>>> = MutableStateFlow(emptyMap())
+    private val emptyCommands: StateFlow<List<UiCommand>> = MutableStateFlow(emptyList())
+    private val emptyRefused: StateFlow<CapabilityNotice?> = MutableStateFlow(null)
+    private val emptyTerminalTicks: StateFlow<Map<String, Long>> = MutableStateFlow(emptyMap())
     private val loadingIcons = HashSet<String>()
 
     /** Vector scenes delivered by the Mac for mounted plugin views, keyed by `UiScene.key`. */
@@ -280,11 +299,60 @@ class Machine internal constructor(
         for (update in changes.views) {
             when (update) {
                 is ViewUpdate.Tree -> {
-                    mountedViews[update.tree.view]?.value = MountedViewState.Ready(update.tree)
+                    val viewId = update.tree.view
+                    mountedViews[viewId]?.value = MountedViewState.Ready(update.tree)
+                    pruneRowsForTree(viewId, update.tree)
                 }
                 is ViewUpdate.Gone -> {
                     mountedViews[update.view]?.value = MountedViewState.Gone(update.reason, update.waiting)
+                    // Core clears rows/commands on ViewGone even when waiting; clear ours so stale
+                    // commands or refusal banners never linger across restarts or plugin reloads.
+                    viewRows[update.view]?.value = emptyMap()
+                    viewCommands[update.view]?.value = emptyList()
+                    viewTerminalTicks[update.view]?.value = emptyMap()
+                    viewRefused[update.view]?.value = null
                 }
+            }
+        }
+        for (batch in changes.rows) {
+            val flow = viewRows[batch.view] ?: continue
+            val current = flow.value
+            val existingList = current[batch.list]
+            val merged = LinkedHashMap<String, UiRow>(
+                (existingList?.size ?: 0) + batch.rows.size,
+            )
+            if (existingList != null) merged.putAll(existingList)
+            for (row in batch.rows) {
+                merged[row.key] = row
+            }
+            flow.value = current + (batch.list to merged)
+        }
+        for (entry in changes.commands) {
+            viewCommands[entry.view]?.value = entry.commands
+        }
+        for (notice in changes.refused) {
+            val target = notice.view?.let { viewRefused[it] }
+            if (target != null && target.subscriptionCount.value > 0) {
+                target.value = notice
+            } else {
+                val fallback = notice.reason.ifBlank {
+                    app.getString(R.string.capability_refused_fallback, notice.capability, notice.plugin)
+                }
+                _notices.tryEmit(fallback)
+            }
+        }
+        changes.openThread?.let { threadId ->
+            owner.openThread(this, threadId)
+        }
+        if (changes.terminals.isNotEmpty()) {
+            val byView = changes.terminals.groupBy { it.view }
+            for ((viewId, items) in byView) {
+                val flow = viewTerminalTicks[viewId] ?: continue
+                val next = flow.value.toMutableMap()
+                for (tc in items) {
+                    next[tc.process] = (next[tc.process] ?: 0L) + 1L
+                }
+                flow.value = next
             }
         }
         changes.copyText?.let { text ->
@@ -384,6 +452,11 @@ class Machine internal constructor(
         transcripts.clear()
         mountedViews.keys.forEach(client::unmountView)
         mountedViews.clear()
+        viewRows.clear()
+        viewCommands.clear()
+        viewRefused.clear()
+        viewTerminalTicks.clear()
+        viewInputFlushers.clear()
         loadingIcons.clear()
         _scenes.value = emptyMap()
         _icons.value = emptyMap()
@@ -450,6 +523,10 @@ class Machine internal constructor(
         val handle = orNull { client.mountView(show, props, widthDp, heightDp, project, thread) } ?: return null
         val flow = MutableStateFlow<MountedViewState>(MountedViewState.Loading)
         mountedViews[handle] = flow
+        viewRows[handle] = MutableStateFlow(emptyMap())
+        viewCommands[handle] = MutableStateFlow(orNull { client.viewCommands(handle) }.orEmpty())
+        viewRefused[handle] = MutableStateFlow(null)
+        viewTerminalTicks[handle] = MutableStateFlow(emptyMap())
         return handle to flow.asStateFlow()
     }
 
@@ -458,11 +535,108 @@ class Machine internal constructor(
 
     fun unmountView(view: ULong) {
         mountedViews.remove(view)
+        viewRows.remove(view)
+        viewCommands.remove(view)
+        viewRefused.remove(view)
+        viewTerminalTicks.remove(view)
+        viewInputFlushers.remove(view)
         quietly { client.unmountView(view) }
     }
 
-    fun viewAction(view: ULong, action: String) =
+    /** Register a callback that flushes pending debounced edits for [inputId] before actions/commands. */
+    fun registerInputFlusher(view: ULong, inputId: String, flush: () -> Unit) {
+        viewInputFlushers.getOrPut(view) { LinkedHashMap() }[inputId] = flush
+    }
+
+    fun unregisterInputFlusher(view: ULong, inputId: String, flush: () -> Unit) {
+        val map = viewInputFlushers[view] ?: return
+        if (map[inputId] === flush) {
+            map.remove(inputId)
+            if (map.isEmpty()) viewInputFlushers.remove(view)
+        }
+    }
+
+    /** Flush any pending debounced text-input edits on [view] synchronously. */
+    fun flushViewInputs(view: ULong) {
+        val flushers = viewInputFlushers[view]?.values?.toList() ?: return
+        for (flush in flushers) {
+            flush()
+        }
+    }
+
+    fun viewAction(view: ULong, action: String) {
+        flushViewInputs(view)
         quietly { client.viewAction(view, action) }
+    }
+
+    fun viewInput(view: ULong, input: String, text: String, cursor: UInt, event: InputEvent) =
+        quietly { client.viewInput(view, input, text, cursor, event) }
+
+    fun listRows(view: ULong, list: String, start: UInt, count: UInt) =
+        quietly { client.listRows(view, list, start, count) }
+
+    /** Cached lazy-list rows for [view], keyed by list id then row key. Main thread only. */
+    fun rowsFor(view: ULong): StateFlow<Map<String, Map<String, UiRow>>> =
+        viewRows[view]?.asStateFlow() ?: emptyRows
+
+    /** Phone-enabled commands offered by [view]'s plugin (for the ⋮ sheet). Main thread only. */
+    fun commandsFor(view: ULong): StateFlow<List<UiCommand>> =
+        viewCommands[view]?.asStateFlow() ?: emptyCommands
+
+    fun runViewCommand(view: ULong, command: String) {
+        flushViewInputs(view)
+        quietly { client.runViewCommand(view, command) }
+    }
+
+    /** Most recent capability refusal notice for [view], until dismissed. Main thread only. */
+    fun refusedFor(view: ULong): StateFlow<CapabilityNotice?> =
+        viewRefused[view]?.asStateFlow() ?: emptyRefused
+
+    fun dismissRefused(view: ULong) {
+        viewRefused[view]?.value = null
+    }
+
+    /** Per-process output change counters for [view]'s terminals. Main thread only. */
+    fun terminalTicksFor(view: ULong): StateFlow<Map<String, Long>> =
+        viewTerminalTicks[view]?.asStateFlow() ?: emptyTerminalTicks
+
+    suspend fun terminalScreen(view: ULong, process: String): TerminalScreen =
+        live { client.terminalScreen(view, process) }
+
+    suspend fun fileLines(view: ULong, file: UInt, start: ULong, count: UInt): FileLines =
+        live { client.fileLines(view, file, start, count) }
+
+    private fun pruneRowsForTree(view: ULong, tree: UiTree) {
+        val flow = viewRows[view] ?: return
+        val current = flow.value
+        if (current.isEmpty()) return
+        val activeLists = HashMap<String, Set<String>>()
+        for (node in tree.nodes) {
+            val lazy = node.kind as? UiKind.LazyList ?: continue
+            activeLists[lazy.id] = lazy.items.toHashSet()
+        }
+        if (activeLists.isEmpty()) {
+            flow.value = emptyMap()
+            return
+        }
+        var changed = false
+        val pruned = HashMap<String, Map<String, UiRow>>(activeLists.size)
+        for ((listId, rows) in current) {
+            val allowed = activeLists[listId]
+            if (allowed == null) {
+                changed = true
+                continue
+            }
+            if (rows.keys.all { it in allowed }) {
+                pruned[listId] = rows
+            } else {
+                changed = true
+                val kept = rows.filterKeys { it in allowed }
+                if (kept.isNotEmpty()) pruned[listId] = kept
+            }
+        }
+        if (changed) flow.value = pruned
+    }
 
     /** Fetch a built-in Mac icon scene once and publish it in [icons]. Main thread only. */
     fun requestIcon(name: String) {

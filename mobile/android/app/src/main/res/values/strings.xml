@@ -283,6 +283,16 @@
     <string name="panels_offline_one">Connect to your Mac to view %1$s.</string>
     <string name="panels_offline_cached">Offline — showing last view</string>
     <string name="panels_unavailable">%1$s isn\'t available</string>
+    <string name="action_panel_commands">Panel actions</string>
+    <string name="action_dismiss">Dismiss</string>
+    <string name="capability_refused_fallback">%1$s isn\'t allowed for %2$s. Allow it on the Mac first.</string>
+    <string name="capability_refused_title">%1$s isn\'t allowed for %2$s</string>
+    <string name="capability_refused_hint">Allow it on the Mac first.</string>
+    <string name="terminal_empty">No output yet</string>
+    <string name="terminal_failed">Couldn\'t load terminal output</string>
+    <string name="file_view_empty">Empty file</string>
+    <string name="file_view_failed">Couldn\'t load file</string>
+    <string name="file_view_loading">Loading…</string>
     <string name="action_add_mac">Pair another Mac</string>
     <string name="add_mac_title">Pair another Mac</string>
     <string name="add_mac_body">On the other Mac, open Settings → Mobile, click Pair a phone and scan the code here. The Macs paired already stay connected.</string>

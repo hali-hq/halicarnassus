@@ -584,3 +584,45 @@ flowchart LR
   - Opens `task.output_file` lazily via `host::file_open` (`"read-files"` capability, bounded 8-file LRU, stale handles closed on reload via session state) in event handlers — never inside `render()`.
   - Caches the last 120 ANSI-stripped, `\r`-collapsed lines (expandable via `"Show earlier lines"` up to 600 lines, capped at 48 KiB) in a `scroll_x()` monospace code box and updates live on `HostEvent::FileChanged` with zero polling.
   - Handles loading, binary files, missing/deleted files (with `"Try again"`), and `"read-files"` permission states cleanly; falls back to `host::task_report` or the launching tool call's output when `output_file` is absent (such as Codex background terminals).
+
+---
+
+## 11. Interactive plugin panels & Tasks editing (T-egkd)
+
+Interactive `UiKind`s (`TextInput`, `Overlay`, `LazyList`, `Split`, `Terminal`, `FileView`), per-panel `⋮` command sheets, capability-refusal banners, and `open_thread` navigation turn phone plugin panels from read-only views into full interactive tools (`PluginInteractive.kt`, `PluginView.kt`, `PanelsPane.kt`, `ProjectHubScreen.kt`, `AppPanelScreen.kt`).
+
+### Interactive node kinds (`UiKind`)
+
+| `UiKind` | Compact (`< 660 dp`, phones & Fold cover) | Expanded (`>= 660 dp`, Fold inner & tablets) |
+|---|---|---|
+| **`TextInput`** | Native `BasicTextField(TextFieldState)` with `min_h(44.dp)`, `BringIntoViewRequester`, and `ime` + `navigationBars` inset union on all panel hosts (Project Hub hides its floating tab bar while the keyboard is open). Local text wins while focused; debounced `InputEvent.CHANGED` (~300 ms); immediate `FOCUS`, `BLUR` (flushing pending edits first), and `SUBMIT` (single-line keyboard Send). Adopts core `value` immediately when unfocused or when the plugin resets the field (e.g. clears after submit). Cursor reported as UTF-8 byte offset. | Same. |
+| **`Overlay`** | Presented as a native `HalSheet` (`ModalBottomSheet` in `colors.menuBg`, drag handle, scrollable for long menus). Strips single-child desktop popover card chrome so menu rows span full width cleanly. Swipe-away, scrim tap, or Back fires `dismiss`. | Presented as an anchored `Popup` positioned relative to `anchorNode`'s window bounds by `UiOverlayAnchor` (`BelowLeft`, `BelowRight`, `AboveLeft`, `AboveRight`), flipping vertically when space runs out and clamping inside window margins (`maxWidth = 320.dp`, `maxHeight = 420.dp` scrollable). Outside tap or Back fires `dismiss`. |
+| **`LazyList`** | `LazyColumn` keyed by item key. Requests visible range plus overscan (`-5..+10`) via `machine.listRows(view, list, start, count)` as scroll position or `items` changes, rendering cached `UiRow`s through `RenderUiNode` with lightweight 44 dp skeletons while loading. Supports `followTail` and `scrollEndPadding` (bottom bar clearance). | Same. |
+| **`Split`** | Scrollable `44.dp` tab bar using `titles` (or 1-based numbers when unnamed) with `2.dp colors.accent` active indicator above the active child pane. Selected tab remembered per `(view, splitId)`. | Side-by-side `Row` (`horizontal == true`) or stacked `Column` weighted by normalized `sizes` shares, separated by crisp `1.dp colors.border` dividers. |
+| **`Terminal`** | Read-only monospace view (`CodeFont`, `12.5.sp`, vertical + horizontal scroll, `SelectionContainer`) calling `machine.terminalScreen(view, process)` on mount and pacing refetches to at most once per second while on screen when `Changes.terminals` ticks. | Same. |
+| **`FileView`** | Read-only `LazyColumn` paging `machine.fileLines(view, file, start, 100)` on demand with a bounded 30-page LRU cache, optional right-aligned monospace line-number gutter, and synchronized horizontal scroll across lines. | Same. |
+
+### Panel chrome: `⋮` commands, capability refusal, and `open_thread`
+
+- **`⋮` commands button & sheet (`PanelCommandsSheet`):**
+  - Placed in `PanelsPane` (both single-panel and multi-panel headers, to the left of Close `×`), `ProjectHubScreen`'s `HubTopBar` (when viewing a project panel), and `AppPanelScreen`'s `TopAppBar`.
+  - Hidden whenever the mounted view's `view_commands` list is empty.
+  - Opens a `HalSheet` titled with the panel name; strips redundant `"<PanelTitle>: "` prefixes from command labels; shows a `colors.accent` checkmark (`Icons.Outlined.Check`) for toggle commands (`on != null`); tapping fires `machine.runViewCommand(view, command.name)` and dismisses.
+- **Capability refused banner (`CapabilityRefusedBanner`):**
+  - Phone taps never trigger a permission prompt on either device. When `Changes.refused` arrives for a view, `MountedPanelView` shows a calm, dismissible warning banner (`colors.warningCardBg`, lock icon, `"<capability> isn't allowed for <plugin>"`, reason / `"Allow it on the Mac first."`, 44 dp dismiss `×`) directly above the panel body.
+- **`open_thread` navigation:**
+  - `Changes.open_thread` routes through `MachineOwner.openThread` → `Hub.requestOpenThread`, opening the requested conversation on the phone and closing any compact side panels pane so the thread is immediately visible.
+
+### Tasks phone editing (`.halicarnassus/plugins/tasks/src/phone.rs`)
+
+Tasks upgrades from read-only to full one-handed phone editing while keeping `RemotePane` isolated from desktop slot state and `save_state()`:
+
+- **Phone commands (`.command_on_phone`):** `"Tasks: New issue"` (`new`), `"Tasks: Refresh"` (`refresh`), and `"Tasks: Show done issues"` (`toggle-closed`, with live toggle state). `"Tasks: Open"` remains Mac-only.
+- **List view:** Filter `text_input` (`max_lines = 1`) with clear (`×`) button + `"+ New"` accent button; summary count + Sort `overlay` picker pill (`Priority`, `Size`, `Newest`, `Updated`) + `"Done"` toggle pill; `"Start tracking tasks here"` (`init`) on repos without `.tasks/`.
+- **New issue form:** Dedicated scrollable view (`"‹ Cancel"` header hooked by Android Back, Title `text_input` with keyboard Send submit, optional multiline Description `text_input`, and full-width `"Create issue"` button) that saves to `.tasks/` and opens the new issue immediately.
+- **Detail view:**
+  - Header with `"‹ All issues"` back button, monospace ID, and `44×44` Edit pencil button (toggles inline Title + Description inputs with `"Save"` / `"Cancel"`).
+  - Status, Priority, and Size interactive pills opening `overlay` menus (bottom sheet `< 660 dp`, anchored popover `>= 660 dp`).
+  - One-handed action row: `"Start a thread"` (creates a thread, claims the issue, and opens the new conversation on the phone via `open_thread`), `"Mark done"` / `"Reopen"`, and `"Claim"` when mounted with a thread context.
+  - Claim banner with `"Open thread"` (or `"Restore & open"`) and `"Unclaim"` buttons.
+  - Activity section with multiline `"Add a comment…"` `text_input` and `"Comment"` button at the bottom.

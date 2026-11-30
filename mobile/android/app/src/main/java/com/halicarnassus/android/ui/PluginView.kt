@@ -54,9 +54,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -65,7 +67,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
@@ -81,6 +85,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -109,6 +114,7 @@ import com.halicarnassus.core.UiKind
 import com.halicarnassus.core.UiLength
 import com.halicarnassus.core.UiNode
 import com.halicarnassus.core.UiPosition
+import com.halicarnassus.core.UiRow
 import com.halicarnassus.core.UiScene
 import com.halicarnassus.core.UiScroll
 import com.halicarnassus.core.UiSegment
@@ -501,8 +507,10 @@ private const val TOOLTIP_AUTO_DISMISS_MS = 2_500L
 @Stable
 private class TreeUiState(
     val machine: Machine,
-    val onExpandVector: ((SceneData) -> Unit)?,
 ) {
+    /** Latest expand-vector callback, updated each composition without resetting [TreeUiState]. */
+    var onExpandVector: ((SceneData) -> Unit)? = null
+
     /** Node key + tree rev for an in-flight tap, for immediate debounce & Tailscale pending dim. */
     var pendingNodeKey by mutableStateOf<String?>(null)
     var pendingRev by mutableStateOf<ULong?>(null)
@@ -512,26 +520,69 @@ private class TreeUiState(
     /** Transient tooltip popover shown on long press. */
     var tooltipText by mutableStateOf<String?>(null)
     var tooltipKey by mutableStateOf<String?>(null)
+
+    /** Window-coordinate bounds for nodes referenced as an [UiKind.Overlay.anchorNode]. */
+    val anchorBounds = mutableStateMapOf<Int, IntRect>()
 }
 
-/** The vertical scroller (by node key) that gets room below its content, and how much. */
-private data class ScrollEnd(val key: String?, val padding: Dp)
+/** The vertical scrollers (by node key) that get room below their content, and how much. */
+private data class ScrollEnd(val keys: Set<String>, val padding: Dp)
 
-private val LocalScrollEnd = compositionLocalOf { ScrollEnd(null, 0.dp) }
+private val LocalScrollEnd = compositionLocalOf { ScrollEnd(emptySet(), 0.dp) }
+
+/** Whether [node] scrolls vertically on its own (scroll_y, LazyList, or FileView). */
+private fun isVerticalScroller(node: UiNode): Boolean =
+    node.style.scroll == UiScroll.Y || node.kind is UiKind.LazyList || node.kind is UiKind.FileView
 
 /**
- * The key of the shallowest vertical scroller in [tree] (the first found
- * going down from the root, level by level), or `null` when it has none.
+ * The keys of the shallowest vertical scroller(s) in [tree]: walks from the root, stopping
+ * along each branch once a vertical scroller is found so every pane of a [UiKind.Split]
+ * receives bottom scroll clearance (overlays are excluded).
  */
-internal fun outermostScrollY(tree: UiTree): String? {
-    var level = listOf(tree.root.toInt())
+internal fun outermostScrollY(tree: UiTree): Set<String> {
+    val result = LinkedHashSet<String>()
     val seen = HashSet<Int>()
-    while (level.isNotEmpty()) {
-        val nodes = level.filter { seen.add(it) }.mapNotNull { tree.nodes.getOrNull(it) }
-        nodes.firstOrNull { it.style.scroll == UiScroll.Y }?.let { return it.key }
-        level = nodes.flatMap { node -> node.children.map { it.toInt() } }
+    fun walk(index: Int) {
+        if (!seen.add(index)) return
+        val node = tree.nodes.getOrNull(index) ?: return
+        if (node.kind is UiKind.Overlay) return
+        if (isVerticalScroller(node)) {
+            result.add(node.key)
+            return
+        }
+        for (child in node.children) {
+            walk(child.toInt())
+        }
     }
-    return null
+    walk(tree.root.toInt())
+    return result
+}
+
+/** Collect all reachable [UiKind.Overlay] node indices in [tree] so they can be hosted outside flex flows. */
+private fun collectOverlayIndices(tree: UiTree): List<Int> {
+    val result = ArrayList<Int>()
+    val seen = HashSet<Int>()
+    fun walk(index: Int) {
+        if (!seen.add(index)) return
+        val node = tree.nodes.getOrNull(index) ?: return
+        if (node.kind is UiKind.Overlay) {
+            result.add(index)
+            return
+        }
+        for (child in node.children) {
+            walk(child.toInt())
+        }
+    }
+    walk(tree.root.toInt())
+    return result
+}
+
+/** Collect all node indices referenced as [UiKind.Overlay.anchorNode] in [tree]. */
+private fun collectOverlayAnchors(tree: UiTree): Set<Int> = buildSet {
+    for (node in tree.nodes) {
+        val anchor = (node.kind as? UiKind.Overlay)?.anchorNode ?: continue
+        add(anchor.toInt())
+    }
 }
 
 /**
@@ -550,12 +601,17 @@ fun PluginViewTree(
 ) {
     val scenes by machine.scenes.collectAsStateWithLifecycle()
     val icons by machine.icons.collectAsStateWithLifecycle()
-    val state = remember(machine, onExpandVector) { TreeUiState(machine, onExpandVector) }
+    val rowsByList by remember(machine, tree.view) { machine.rowsFor(tree.view) }.collectAsStateWithLifecycle()
+    val state = remember(machine, tree.view) { TreeUiState(machine) }
+    state.onExpandVector = onExpandVector
     val padsEnd = scrollEndPadding > 0.dp
-    val scrollEndKey = remember(tree, padsEnd) { if (padsEnd) outermostScrollY(tree) else null }
+    val scrollEndKeys = remember(tree, padsEnd) { if (padsEnd) outermostScrollY(tree) else emptySet() }
+    val overlayAnchors = remember(tree) { collectOverlayAnchors(tree) }
+    val overlayIndices = remember(tree) { collectOverlayIndices(tree) }
 
-    // Clear pending tap indicator as soon as the Mac's new revision arrives.
-    LaunchedEffect(tree.rev) {
+    // Clear pending tap indicator and prune stale anchor bounds on every new tree revision.
+    LaunchedEffect(tree.rev, overlayAnchors) {
+        state.anchorBounds.keys.retainAll(overlayAnchors)
         if (state.pendingRev != null && tree.rev != state.pendingRev) {
             state.pendingNodeKey = null
             state.pendingRev = null
@@ -596,15 +652,47 @@ fun PluginViewTree(
     // `align-items: stretch` children fill the card width properly.
     DisableSelection {
         Box(modifier, propagateMinConstraints = true) {
-            CompositionLocalProvider(LocalScrollEnd provides ScrollEnd(scrollEndKey, scrollEndPadding)) {
+            CompositionLocalProvider(LocalScrollEnd provides ScrollEnd(scrollEndKeys, scrollEndPadding)) {
                 RenderUiNode(
                     tree = tree,
                     index = rootIdx,
                     scenes = scenes,
                     icons = icons,
+                    rowsByList = rowsByList,
+                    overlayAnchors = overlayAnchors,
+                    anchorBounds = state.anchorBounds,
+                    keyScope = "",
                     state = state,
                     parentDirection = null,
                 )
+            }
+            // Hoist all overlays to the root Box so Popup's 0x0 LayoutNode never enters any UiFlexLayout.
+            for (overlayIdx in overlayIndices) {
+                val overlayNode = tree.nodes.getOrNull(overlayIdx) ?: continue
+                val overlayKind = overlayNode.kind as? UiKind.Overlay ?: continue
+                key(overlayNode.key) {
+                    PluginOverlayNode(
+                        tree = tree,
+                        node = overlayNode,
+                        kind = overlayKind,
+                        targetAnchorBounds = overlayKind.anchorNode?.toInt()?.let { state.anchorBounds[it] },
+                        machine = state.machine,
+                    ) { childIdx, insideOverlay ->
+                        RenderUiNode(
+                            tree = tree,
+                            index = childIdx,
+                            scenes = scenes,
+                            icons = icons,
+                            rowsByList = rowsByList,
+                            overlayAnchors = overlayAnchors,
+                            anchorBounds = state.anchorBounds,
+                            keyScope = "",
+                            state = state,
+                            parentDirection = null,
+                            inOverlay = insideOverlay,
+                        )
+                    }
+                }
             }
         }
     }
@@ -617,14 +705,22 @@ private fun RenderUiNode(
     index: Int,
     scenes: Map<String, SceneData>,
     icons: Map<String, SceneData>,
+    rowsByList: Map<String, Map<String, UiRow>>,
+    overlayAnchors: Set<Int>,
+    anchorBounds: SnapshotStateMap<Int, IntRect>,
+    keyScope: String,
     state: TreeUiState,
     parentDirection: FlexDirection?,
+    inOverlay: Boolean = false,
 ) {
     val node = tree.nodes.getOrNull(index) ?: return
+    // Overlays are hoisted to the tree's root Box so they never occupy a flow slot or add flex gaps.
+    if (node.kind is UiKind.Overlay) return
     val style = node.style
     val colors = HalTheme.colors
     val hostView = LocalView.current
     val uriHandler = LocalUriHandler.current
+    val scopedKey = if (keyScope.isEmpty()) node.key else "$keyScope${node.key}"
 
     val shape = remember(style.radius) {
         when {
@@ -635,9 +731,9 @@ private fun RenderUiNode(
     }
 
     val isInteractive = node.onTap != null || node.onLongPress != null
-    val interactionSource = remember(node.key) { MutableInteractionSource() }
+    val interactionSource = remember(scopedKey) { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
-    val isPendingDimmed = state.pendingDimmed && state.pendingNodeKey == node.key
+    val isPendingDimmed = state.pendingDimmed && state.pendingNodeKey == scopedKey
 
     // Build modifier chain in box-model order (outside -> inside):
     // 1. Parent flex data
@@ -698,9 +794,27 @@ private fun RenderUiNode(
     // 5. Size constraints: min/max FIRST, then explicit width/height/fraction, then aspectRatio!
     mod = mod.applyMinMaxConstraints(style)
     mod = mod.applyExplicitSize(style, isIcon = node.kind is UiKind.Icon, isInteractive = isInteractive)
+    if (inOverlay && style.width == null) {
+        mod = mod.fillMaxWidth()
+    }
     style.aspectRatio?.let { ratio ->
         if (ratio.isFinite() && ratio > 0f) {
             mod = mod.aspectRatioCompat(ratio)
+        }
+    }
+    if (index in overlayAnchors) {
+        mod = mod.onGloballyPositioned { coords ->
+            val pos = coords.positionInWindow()
+            val sz = coords.size
+            val rect = IntRect(
+                left = pos.x.roundToInt(),
+                top = pos.y.roundToInt(),
+                right = (pos.x + sz.width).roundToInt(),
+                bottom = (pos.y + sz.height).roundToInt(),
+            )
+            if (anchorBounds[index] != rect) {
+                anchorBounds[index] = rect
+            }
         }
     }
 
@@ -748,7 +862,7 @@ private fun RenderUiNode(
             val tap = node.onTap
             if (tap != null) {
                 val now = android.os.SystemClock.uptimeMillis()
-                val duplicate = state.pendingNodeKey == node.key &&
+                val duplicate = state.pendingNodeKey == scopedKey &&
                     state.pendingRev == tree.rev &&
                     now - state.lastTapMs < DOUBLE_TAP_DEBOUNCE_MS
                 if (!duplicate) {
@@ -763,7 +877,7 @@ private fun RenderUiNode(
                             }
                         }
                     } else {
-                        state.pendingNodeKey = node.key
+                        state.pendingNodeKey = scopedKey
                         state.pendingRev = tree.rev
                         state.machine.viewAction(tree.view, tap)
                     }
@@ -781,7 +895,7 @@ private fun RenderUiNode(
             hasTooltip -> {
                 {
                     HalHaptics.click(hostView)
-                    state.tooltipKey = node.key
+                    state.tooltipKey = scopedKey
                     state.tooltipText = node.tooltip
                 }
             }
@@ -796,19 +910,25 @@ private fun RenderUiNode(
         )
     }
 
-    // 10. Scroll (keyed by node.key via caller's `key(node.key)`)
+    // 10. Scroll (keyed by node.key via caller's `key(node.key)`).
+    // Bound max height when already inside an outer verticalScroll (e.g. HalSheet) so Compose never crashes.
+    val insideVerticalScroll = LocalInsideVerticalScroll.current
+    val childInsideVerticalScroll = insideVerticalScroll || style.scroll == UiScroll.Y
     when (style.scroll) {
         UiScroll.Y -> {
+            if (insideVerticalScroll && style.height !is UiLength.Points && style.maxHeight !is UiLength.Points) {
+                mod = mod.heightIn(max = 320.dp)
+            }
             mod = mod.verticalScroll(rememberScrollState())
             val end = LocalScrollEnd.current
-            if (node.key == end.key) mod = mod.padding(bottom = end.padding)
+            if (keyScope.isEmpty() && node.key in end.keys) mod = mod.padding(bottom = end.padding)
         }
         UiScroll.X, UiScroll.X_ONLY -> mod = mod.horizontalScroll(rememberScrollState())
         UiScroll.NONE -> Unit
     }
 
-    // 11. Inner padding
-    if (style.padding.hasAny()) {
+    // 11. Inner padding (TextInput applies padding inside its focus border)
+    if (style.padding.hasAny() && node.kind !is UiKind.TextInput) {
         mod = mod.padding(
             start = style.padding.left.coerceAtLeast(0f).dp,
             top = style.padding.top.coerceAtLeast(0f).dp,
@@ -818,7 +938,7 @@ private fun RenderUiNode(
     }
 
     // Show anchored tooltip popup if this node was long-pressed.
-    if (state.tooltipKey == node.key && !state.tooltipText.isNullOrBlank()) {
+    if (state.tooltipKey == scopedKey && !state.tooltipText.isNullOrBlank()) {
         NodeTooltipPopup(
             text = state.tooltipText!!,
             onDismiss = {
@@ -828,67 +948,111 @@ private fun RenderUiNode(
         )
     }
 
+    val scrollEnd = LocalScrollEnd.current
+    val myScrollEndPadding = if (keyScope.isEmpty() && node.key in scrollEnd.keys) scrollEnd.padding else 0.dp
+
     when (val kind = node.kind) {
         UiKind.Container -> {
             val isRow = style.direction == UiDirection.ROW
             val flexDir = if (isRow) FlexDirection.Row else FlexDirection.Column
-            if (style.wrap) {
-                if (isRow) {
-                    FlowRow(
-                        modifier = mod,
-                        horizontalArrangement = flowHorizontalArrangement(style.justify, style.gap),
-                        verticalArrangement = Arrangement.spacedBy(style.gap.coerceAtLeast(0f).dp),
-                        itemVerticalAlignment = when (style.alignItems) {
-                            UiAlign.CENTER -> Alignment.CenterVertically
-                            UiAlign.END -> Alignment.Bottom
-                            else -> Alignment.Top
-                        },
-                    ) {
-                        for (childIdx in node.children) {
-                            val idx = childIdx.toInt()
-                            val child = tree.nodes.getOrNull(idx) ?: continue
-                            key(child.key) {
-                                RenderUiNode(tree, idx, scenes, icons, state, parentDirection = null)
+            // Exclude hoisted overlays from flex/flow children so they take zero layout space and zero gap.
+            val flowChildren = ArrayList<Int>(node.children.size)
+            for (childIdx in node.children) {
+                val idx = childIdx.toInt()
+                val child = tree.nodes.getOrNull(idx) ?: continue
+                if (child.kind !is UiKind.Overlay) {
+                    flowChildren.add(idx)
+                }
+            }
+            CompositionLocalProvider(LocalInsideVerticalScroll provides childInsideVerticalScroll) {
+                if (style.wrap) {
+                    if (isRow) {
+                        FlowRow(
+                            modifier = mod,
+                            horizontalArrangement = flowHorizontalArrangement(style.justify, style.gap),
+                            verticalArrangement = Arrangement.spacedBy(style.gap.coerceAtLeast(0f).dp),
+                            itemVerticalAlignment = when (style.alignItems) {
+                                UiAlign.CENTER -> Alignment.CenterVertically
+                                UiAlign.END -> Alignment.Bottom
+                                else -> Alignment.Top
+                            },
+                        ) {
+                            for (idx in flowChildren) {
+                                val child = tree.nodes[idx]
+                                key(child.key) {
+                                    RenderUiNode(
+                                        tree = tree,
+                                        index = idx,
+                                        scenes = scenes,
+                                        icons = icons,
+                                        rowsByList = rowsByList,
+                                        overlayAnchors = overlayAnchors,
+                                        anchorBounds = anchorBounds,
+                                        keyScope = keyScope,
+                                        state = state,
+                                        parentDirection = null,
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        FlowColumn(
+                            modifier = mod,
+                            verticalArrangement = flowVerticalArrangement(style.justify, style.gap),
+                            horizontalArrangement = Arrangement.spacedBy(style.gap.coerceAtLeast(0f).dp),
+                            itemHorizontalAlignment = when (style.alignItems) {
+                                UiAlign.CENTER -> Alignment.CenterHorizontally
+                                UiAlign.END -> Alignment.End
+                                else -> Alignment.Start
+                            },
+                        ) {
+                            for (idx in flowChildren) {
+                                val child = tree.nodes[idx]
+                                key(child.key) {
+                                    RenderUiNode(
+                                        tree = tree,
+                                        index = idx,
+                                        scenes = scenes,
+                                        icons = icons,
+                                        rowsByList = rowsByList,
+                                        overlayAnchors = overlayAnchors,
+                                        anchorBounds = anchorBounds,
+                                        keyScope = keyScope,
+                                        state = state,
+                                        parentDirection = null,
+                                    )
+                                }
                             }
                         }
                     }
                 } else {
-                    FlowColumn(
-                        modifier = mod,
-                        verticalArrangement = flowVerticalArrangement(style.justify, style.gap),
-                        horizontalArrangement = Arrangement.spacedBy(style.gap.coerceAtLeast(0f).dp),
-                        itemHorizontalAlignment = when (style.alignItems) {
-                            UiAlign.CENTER -> Alignment.CenterHorizontally
-                            UiAlign.END -> Alignment.End
-                            else -> Alignment.Start
-                        },
-                    ) {
-                        for (childIdx in node.children) {
-                            val idx = childIdx.toInt()
-                            val child = tree.nodes.getOrNull(idx) ?: continue
-                            key(child.key) {
-                                RenderUiNode(tree, idx, scenes, icons, state, parentDirection = null)
-                            }
-                        }
+                    val defaultAlign = when (style.direction) {
+                        UiDirection.NONE -> FlexAlign.Start
+                        UiDirection.ROW, UiDirection.COLUMN -> FlexAlign.Stretch
                     }
-                }
-            } else {
-                val defaultAlign = when (style.direction) {
-                    UiDirection.NONE -> FlexAlign.Start
-                    UiDirection.ROW, UiDirection.COLUMN -> FlexAlign.Stretch
-                }
-                UiFlexLayout(
-                    direction = flexDir,
-                    modifier = mod,
-                    gap = style.gap.coerceAtLeast(0f).dp,
-                    alignItems = style.alignItems?.toFlexAlign() ?: defaultAlign,
-                    justify = style.justify?.toFlexJustify() ?: FlexJustify.Start,
-                ) {
-                    for (childIdx in node.children) {
-                        val idx = childIdx.toInt()
-                        val child = tree.nodes.getOrNull(idx) ?: continue
-                        key(child.key) {
-                            RenderUiNode(tree, idx, scenes, icons, state, parentDirection = flexDir)
+                    UiFlexLayout(
+                        direction = flexDir,
+                        modifier = mod,
+                        gap = style.gap.coerceAtLeast(0f).dp,
+                        alignItems = style.alignItems?.toFlexAlign() ?: defaultAlign,
+                        justify = style.justify?.toFlexJustify() ?: FlexJustify.Start,
+                    ) {
+                        for (idx in flowChildren) {
+                            val child = tree.nodes[idx]
+                            key(child.key) {
+                                RenderUiNode(
+                                    tree = tree,
+                                    index = idx,
+                                    scenes = scenes,
+                                    icons = icons,
+                                    rowsByList = rowsByList,
+                                    overlayAnchors = overlayAnchors,
+                                    anchorBounds = anchorBounds,
+                                    keyScope = keyScope,
+                                    state = state,
+                                    parentDirection = flexDir,
+                                )
+                            }
                         }
                     }
                 }
@@ -1012,12 +1176,130 @@ private fun RenderUiNode(
             }
         }
 
-        // Unsupported, and the interactive kinds (TextInput, Overlay, LazyList,
-        // Split, Terminal, FileView) until the phone draws them (T-egkd).
-        // Once it does, go back to `is UiKind.Unsupported ->`, so a new
-        // kind fails to compile here again.
-        else -> {
-            val what = (kind as? UiKind.Unsupported)?.what ?: kind.javaClass.simpleName.lowercase()
+        is UiKind.TextInput -> {
+            PluginTextInputNode(
+                treeView = tree.view,
+                treeRev = tree.rev,
+                kind = kind,
+                style = style,
+                machine = state.machine,
+                modifier = mod,
+            )
+        }
+
+        is UiKind.Overlay -> {
+            // Hoisted out of flex flow before modifier chain; kept here so `when (kind)` stays exhaustive.
+        }
+
+        is UiKind.LazyList -> {
+            PluginLazyListNode(
+                tree = tree,
+                node = node,
+                kind = kind,
+                machine = state.machine,
+                rowsByList = rowsByList,
+                scrollEndPadding = myScrollEndPadding,
+                modifier = mod,
+            ) { rowKey, rowTree ->
+                val rowRoot = rowTree.root.toInt()
+                if (rowRoot in rowTree.nodes.indices) {
+                    val rowAnchors = remember(rowTree) { collectOverlayAnchors(rowTree) }
+                    val rowOverlays = remember(rowTree) { collectOverlayIndices(rowTree) }
+                    val rowAnchorBounds = remember(kind.id, rowKey) { mutableStateMapOf<Int, IntRect>() }
+                    LaunchedEffect(rowTree.rev, rowAnchors) {
+                        rowAnchorBounds.keys.retainAll(rowAnchors)
+                    }
+                    val rowScope = "${keyScope}row:${kind.id}:$rowKey/"
+                    Box(Modifier.fillMaxWidth()) {
+                        RenderUiNode(
+                            tree = rowTree,
+                            index = rowRoot,
+                            scenes = scenes,
+                            icons = icons,
+                            rowsByList = rowsByList,
+                            overlayAnchors = rowAnchors,
+                            anchorBounds = rowAnchorBounds,
+                            keyScope = rowScope,
+                            state = state,
+                            parentDirection = null,
+                        )
+                        for (overlayIdx in rowOverlays) {
+                            val overlayNode = rowTree.nodes.getOrNull(overlayIdx) ?: continue
+                            val overlayKind = overlayNode.kind as? UiKind.Overlay ?: continue
+                            key(overlayNode.key) {
+                                PluginOverlayNode(
+                                    tree = rowTree,
+                                    node = overlayNode,
+                                    kind = overlayKind,
+                                    targetAnchorBounds = overlayKind.anchorNode?.toInt()?.let { rowAnchorBounds[it] },
+                                    machine = state.machine,
+                                ) { childIdx, insideOverlay ->
+                                    RenderUiNode(
+                                        tree = rowTree,
+                                        index = childIdx,
+                                        scenes = scenes,
+                                        icons = icons,
+                                        rowsByList = rowsByList,
+                                        overlayAnchors = rowAnchors,
+                                        anchorBounds = rowAnchorBounds,
+                                        keyScope = rowScope,
+                                        state = state,
+                                        parentDirection = null,
+                                        inOverlay = insideOverlay,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        is UiKind.Split -> {
+            PluginSplitNode(
+                tree = tree,
+                node = node,
+                kind = kind,
+                modifier = mod,
+            ) { childIdx ->
+                RenderUiNode(
+                    tree = tree,
+                    index = childIdx,
+                    scenes = scenes,
+                    icons = icons,
+                    rowsByList = rowsByList,
+                    overlayAnchors = overlayAnchors,
+                    anchorBounds = anchorBounds,
+                    keyScope = keyScope,
+                    state = state,
+                    parentDirection = null,
+                )
+            }
+        }
+
+        is UiKind.Terminal -> {
+            PluginTerminalNode(
+                treeView = tree.view,
+                process = kind.process,
+                style = style,
+                machine = state.machine,
+                modifier = mod,
+            )
+        }
+
+        is UiKind.FileView -> {
+            PluginFileViewNode(
+                treeView = tree.view,
+                file = kind.file,
+                lineNumbers = kind.lineNumbers,
+                style = style,
+                machine = state.machine,
+                scrollEndPadding = myScrollEndPadding,
+                modifier = mod,
+            )
+        }
+
+        is UiKind.Unsupported -> {
             Surface(
                 color = colors.surfaceOpaque,
                 shape = RoundedCornerShape(6.dp),
@@ -1025,7 +1307,7 @@ private fun RenderUiNode(
                 modifier = mod,
             ) {
                 Text(
-                    text = stringResource(R.string.plugin_unsupported, what),
+                    text = stringResource(R.string.plugin_unsupported, kind.what),
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.textFaint,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),

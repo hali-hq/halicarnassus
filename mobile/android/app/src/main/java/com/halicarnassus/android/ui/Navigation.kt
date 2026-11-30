@@ -302,6 +302,7 @@ private fun PairedNav(
     val openForeground: (OpenForeground) -> Unit = {
         showProjects = false
         closePanel()
+        if (!pane.sideBySide && pane.panelsOpen) pane.animatePanels(false)
         while (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
         setForeground(it)
         pane.showContent()
@@ -675,6 +676,7 @@ private fun HomePane(
                             host = panelsVm.host,
                             onClose = { pane.animatePanels(false) },
                             handleBack = !showProjects && !pane.sideBySide && pane.panelsOpen && !pane.drawerOpen,
+                            visible = !showProjects && !pane.drawerOpen && pane.panelsOpen,
                         )
                     }
                 }

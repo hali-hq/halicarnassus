@@ -7,8 +7,10 @@
 //!   per-view state capped at [`MAX_REMOTE_PANES`] (LRU) so desktop drawer
 //!   state and `ViewsChanged` pruning never interfere.
 //! - Every interactive control meets the 44 px minimum touch target, with no
-//!   hover states, overlays, keyboard hints, desktop tooltips, or mutation
-//!   controls (stopping an agent waits for T-egkd).
+//!   hover states, overlays, keyboard hints or desktop tooltips. The one
+//!   mutation is Stop on a running agent's detail view (`phone:stop`), the
+//!   same `host::stop_task` the Mac's Stop button sends, with no confirm step
+//!   (the Mac has none); it reads "Stopping…" until the task's status moves.
 //! - Bounds list rows, titles, tool steps, prompt previews, and result text so
 //!   wire trees stay well below `MAX_TREE_BYTES` (1 MiB).
 
@@ -46,6 +48,8 @@ pub(crate) const PROMPT_MAX_CHARS: usize = 4000;
 pub(crate) const RESULT_MAX_CHARS: usize = 4000;
 /// How long the Copy button shows "Copied".
 pub(crate) const COPIED_MS: u32 = 1500;
+/// How long "Stopping…" waits for the task to stop before Stop is offered again.
+pub(crate) const STOPPING_MS: u32 = 10_000;
 /// Codex background launch receipt that a later final answer replaces.
 const LAUNCH_RECEIPT: &str = "Agent launched";
 
@@ -69,6 +73,8 @@ pub(crate) struct RemotePane {
     pub(crate) full_prompt: bool,
     /// Pending timer token while the Copy button shows "Copied".
     pub(crate) copied_token: Option<String>,
+    /// Stop was tapped: the task id and the timer token that gives up waiting.
+    pub(crate) stopping: Option<(String, String)>,
     pub(crate) last_used: u64,
 }
 
@@ -82,6 +88,7 @@ impl RemotePane {
             steps_limit: STEPS_DEFAULT,
             full_prompt: false,
             copied_token: None,
+            stopping: None,
             last_used: tick,
         }
     }
@@ -94,6 +101,7 @@ impl RemotePane {
         self.steps_limit = STEPS_DEFAULT;
         self.full_prompt = false;
         self.copied_token = None;
+        self.stopping = None;
     }
 
     fn open_agent(&mut self, item: u64) {
@@ -173,6 +181,21 @@ pub(crate) fn handle_action(
             pane.full_prompt = !pane.full_prompt;
             true
         }
+        "phone:stop" => {
+            if let Some(item) = pane.open
+                && let Some(task) = agents
+                    .iter()
+                    .find(|a| a.call.item == item)
+                    .and_then(|a| a.task.as_ref())
+                    .filter(|t| can_stop(t))
+            {
+                host::stop_task(thread, &task.id);
+                let token = timer_token("phone-stopping");
+                host::set_timer(STOPPING_MS, &token);
+                pane.stopping = Some((task.id.clone(), token));
+            }
+            true
+        }
         "phone:copy-result" => {
             if let Some(item) = pane.open
                 && let Some(agent) = agents.iter().find(|a| a.call.item == item)
@@ -187,6 +210,17 @@ pub(crate) fn handle_action(
         }
         _ => false,
     }
+}
+
+/// Whether the phone offers Stop: the agent's task is running.
+///
+/// The Mac also asks the provider (`subagent::Details::can_stop`), but that
+/// lookup only answers views in `host::views()`, which has no phone views.
+/// Every provider's answer comes to the same thing: Claude Code says yes while
+/// the task runs, Codex while its child does (a task that outlives its session
+/// is marked stopped), and Antigravity and Local run no tasks.
+pub(crate) fn can_stop(task: &BackgroundTask) -> bool {
+    task.status == "running"
 }
 
 /// Render the phone/tablet view for `thread`'s subagents.
@@ -538,6 +572,11 @@ fn detail_view(
     }
     body = body.child(header);
 
+    if let Some(task) = agent.task.as_ref().filter(|t| can_stop(t)) {
+        let stopping = pane.stopping.as_ref().is_some_and(|(id, _)| *id == task.id);
+        body = body.child(stop_button(stopping));
+    }
+
     if let Some(doing) = doing_text(agent) {
         body =
             body.child(
@@ -772,6 +811,31 @@ fn result_section(status: Status, full: &str, copied: bool) -> El {
         );
     }
     section
+}
+
+/// Full-width destructive Stop, or "Stopping…" (not tappable) once tapped.
+fn stop_button(stopping: bool) -> El {
+    let button = div()
+        .min_h(44.)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(8.)
+        .px(14.)
+        .rounded(8.)
+        .border(1.)
+        .border_color("danger")
+        .bg("danger-soft");
+    if stopping {
+        button
+            .child(spinner())
+            .child(text("Stopping…").text_size(14.).medium().text_color("danger"))
+    } else {
+        button
+            .on_click("phone:stop")
+            .child(icon("stop").size(14.).text_color("danger"))
+            .child(text("Stop agent").text_size(14.).semibold().text_color("danger"))
+    }
 }
 
 fn chip_badge(label: &str) -> El {
@@ -1078,5 +1142,68 @@ mod tests {
 
         assert!(handle_action(pane, "t1", &detail_agents, "phone:back"));
         assert_eq!(pane.open, None);
+    }
+
+    fn agent_task(item: u64, status: &str) -> BackgroundTask {
+        BackgroundTask {
+            id: format!("task-{item}"),
+            kind: "local_agent".into(),
+            tool: Some("Agent".into()),
+            item: Some(item),
+            description: format!("Inspect module {item}"),
+            background: true,
+            status: status.into(),
+            started_at: 100,
+            ended_at: (status != "running").then_some(142),
+            output_file: None,
+            summary: None,
+            tokens: None,
+            tool_uses: None,
+            last_tool: None,
+        }
+    }
+
+    #[test]
+    fn stop_shows_for_a_running_task_and_waits_while_stopping() {
+        let mut panes = HashMap::new();
+        let mut tick = 0;
+        let pane = touch_remote(&mut panes, &mut tick, 5, "t1", MAX_REMOTE_PANES);
+        let mut agent = make_agent(4, Status::Running, 2);
+        agent.task = Some(agent_task(4, "running"));
+        let mut agents = vec![agent];
+        assert!(handle_action(pane, "t1", &agents, "phone:open:4"));
+
+        let detail = render(5, pane, &agents, 1000, |_| None);
+        let nodes = detail.clone().into_nodes();
+        assert!(nodes.iter().any(|n| n.on.iter().any(|h| h.action == "phone:stop")));
+        assert!(collect_text(&detail).contains("Stop agent"));
+        assert_phone_invariants(detail);
+
+        // Tapped: "Stopping…" and nothing to tap again.
+        pane.stopping = Some(("task-4".into(), "token".into()));
+        let stopping = render(5, pane, &agents, 1000, |_| None);
+        assert!(collect_text(&stopping).contains("Stopping…"));
+        assert!(
+            !stopping
+                .clone()
+                .into_nodes()
+                .iter()
+                .any(|n| n.on.iter().any(|h| h.action == "phone:stop"))
+        );
+        assert_phone_invariants(stopping);
+
+        // Once it stopped, no Stop at all.
+        agents[0].task = Some(agent_task(4, "stopped"));
+        agents[0].status = Status::Stopped;
+        let stopped = render(5, pane, &agents, 1000, |_| None);
+        let txt = collect_text(&stopped);
+        assert!(!txt.contains("Stop agent") && !txt.contains("Stopping…"));
+        assert!(txt.contains("Stopped"));
+
+        // Without a task (an older foreground call), nothing to stop.
+        agents[0].task = None;
+        agents[0].status = Status::Running;
+        let no_task = render(5, pane, &agents, 1000, |_| None);
+        assert!(!collect_text(&no_task).contains("Stop agent"));
     }
 }

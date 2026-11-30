@@ -229,6 +229,10 @@ struct RemotePane {
     last_used: u64,
     open_limit: usize,
     closed_limit: usize,
+    creating: bool,
+    new_title: String,
+    new_desc: String,
+    picker: Option<phone::PhonePicker>,
 }
 
 impl RemotePane {
@@ -238,7 +242,22 @@ impl RemotePane {
             last_used: touch,
             open_limit: phone::OPEN_PAGE,
             closed_limit: phone::CLOSED_PAGE,
+            creating: false,
+            new_title: String::new(),
+            new_desc: String::new(),
+            picker: None,
         }
+    }
+
+    fn reset_for_place_change(&mut self) {
+        self.ui.open = None;
+        self.ui.editing = false;
+        self.ui.notice = None;
+        self.ui.selected = 0;
+        self.creating = false;
+        self.picker = None;
+        self.open_limit = phone::OPEN_PAGE;
+        self.closed_limit = phone::CLOSED_PAGE;
     }
 }
 
@@ -310,6 +329,28 @@ fn sort_menu_id(key: &str) -> String {
 
 fn project_menu_id(key: &str) -> String {
     format!("project-menu:{key}")
+}
+
+/// Set an input's text on the host (no-op under native `cargo test` where WIT imports abort).
+fn set_phone_input_text(id: &str, text: &str) {
+    #[cfg(not(test))]
+    host::set_input_text(id, text);
+    #[cfg(test)]
+    let _ = (id, text);
+}
+
+/// Shared prompt and options when starting a thread to work on an issue.
+fn issue_thread_request(issue: &Issue) -> (String, ThreadOptions) {
+    let prompt = format!(
+        "Work on task {}: {}. Start with `hal call tasks show {}` (the halicarnassus:tasks skill \
+         explains the tracker), and finish with `hal call tasks done`.",
+        issue.id, issue.title, issue.id
+    );
+    let options = ThreadOptions {
+        title: Some(format!("{}: {}", issue.id, issue.title)),
+        ..Default::default()
+    };
+    (prompt, options)
 }
 
 fn main_place(main: &str) -> Place {
@@ -767,13 +808,12 @@ impl Tasks {
             && place != rp.ui.place
         {
             if rp.ui.place.is_some() {
-                rp.ui.open = None;
-                rp.open_limit = phone::OPEN_PAGE;
-                rp.closed_limit = phone::CLOSED_PAGE;
+                rp.reset_for_place_change();
+            } else {
+                rp.ui.editing = false;
+                rp.ui.selected = 0;
             }
             rp.ui.place = place.clone();
-            rp.ui.editing = false;
-            rp.ui.selected = 0;
             changed = true;
         }
         if let Some(place) = place {
@@ -797,9 +837,7 @@ impl Tasks {
                 // Only clear `open` when switching away from an already-synced project
                 // (never on initial hydration after a hot-reload or eviction).
                 if rp.ui.place_synced {
-                    rp.ui.open = None;
-                    rp.open_limit = phone::OPEN_PAGE;
-                    rp.closed_limit = phone::CLOSED_PAGE;
+                    rp.reset_for_place_change();
                 }
                 rp.ui.project.clone_from(&view.project);
                 rp.ui.place_synced = false;
@@ -818,53 +856,449 @@ impl Tasks {
             return phone::loading_view();
         }
         let Some(repo) = repo.filter(|r| r.blocked.is_none() && r.has_tracker) else {
-            return phone::empty_view(has_place, repo);
+            return phone::empty_view(has_place, repo, rp.ui.notice.as_deref());
         };
+        if rp.creating {
+            return phone::new_issue_view(view.id, &rp.new_title, rp.ui.notice.as_deref());
+        }
         match rp.ui.open.as_deref() {
-            Some(id) => phone::detail_view(view.id, &rp.ui, repo, id),
-            None => phone::list_view(view.id, &rp.ui, repo, rp.open_limit, rp.closed_limit),
+            Some(id) => {
+                phone::detail_view(view.id, &rp.ui, repo, id, rp.picker, view.thread.is_some())
+            }
+            None => {
+                phone::list_view(view.id, &rp.ui, repo, rp.open_limit, rp.closed_limit, rp.picker)
+            }
         }
     }
 
-    /// Handle read-only click actions from a phone or tablet view without
-    /// touching desktop focus, timers, or keybindings.
-    fn handle_phone_action(&mut self, view_id: u64, project: Option<&str>, action: &str) {
+    /// Ensure a remote pane exists for `view_id`, seeding its project if not set yet.
+    fn prepare_phone_pane(&mut self, view_id: u64, project: Option<&str>) {
         let evicted = self.touch_remote_pane(view_id);
-        if let Some(rp) = self.remote_panes.get_mut(&view_id) {
-            if rp.ui.project.is_none() && project.is_some() {
-                rp.ui.project = project.map(str::to_owned);
-            }
-            let (verb, arg) = action.split_once(':').unwrap_or((action, ""));
-            match verb {
-                "open" if !arg.is_empty() => {
-                    rp.ui.open = Some(arg.to_owned());
-                }
-                "back" => {
-                    rp.ui.open = None;
-                }
-                "toggle-closed" => {
-                    rp.ui.show_closed = !rp.ui.show_closed;
-                    if !rp.ui.show_closed {
-                        rp.closed_limit = phone::CLOSED_PAGE;
-                    }
-                }
-                "more-open" => {
-                    rp.open_limit = rp.open_limit.saturating_add(phone::OPEN_PAGE);
-                }
-                "more-closed" => {
-                    rp.closed_limit = rp.closed_limit.saturating_add(phone::CLOSED_PAGE);
-                }
-                "sort" => {
-                    if let Some(sort) = Sort::parse(arg) {
-                        rp.ui.sort = sort;
-                    }
-                }
-                _ => {}
-            }
+        if let Some(rp) = self.remote_panes.get_mut(&view_id)
+            && rp.ui.project.is_none()
+            && project.is_some()
+        {
+            rp.ui.project = project.map(str::to_owned);
+            rp.ui.place_synced = false;
         }
         if evicted {
             self.prune_repos();
             self.sync_watches();
+        }
+    }
+
+    /// Ensure `view_id`'s repository is synced and return its resolved `Place`.
+    /// Returns `None` if no project folder is available (never an empty path).
+    fn ensure_remote_place(&mut self, view_id: u64) -> Option<Place> {
+        let needs_sync = self.remote_panes.get(&view_id).is_some_and(|rp| !rp.ui.place_synced);
+        if needs_sync && self.sync_remote_place(view_id) {
+            self.prune_repos();
+            self.sync_watches();
+        }
+        self.remote_panes
+            .get(&view_id)
+            .and_then(|rp| rp.ui.place.as_ref())
+            .filter(|p| !p.main.is_empty())
+            .map(|p| main_place(&p.main))
+    }
+
+    fn phone_load_issue(&self, place: &Place, id: &str) -> Option<Issue> {
+        self.repos
+            .get(&place.main)
+            .and_then(|r| r.issue(id))
+            .cloned()
+            .or_else(|| store::load(&place.tasks(), id).ok())
+    }
+
+    /// Record the result of a phone write and reload its repo immediately.
+    /// Capability refusals from phone origins already emit a native banner on the phone
+    /// (`src/processes/grants.rs`), so we omit duplicating that long text in `pane.notice`.
+    fn phone_act(&mut self, view_id: u64, result: Result<(), String>) {
+        let main = self
+            .remote_panes
+            .get(&view_id)
+            .and_then(|rp| rp.ui.place.as_ref().map(|pl| pl.main.clone()));
+        if let Some(rp) = self.remote_panes.get_mut(&view_id) {
+            rp.ui.notice = match result {
+                Ok(()) => None,
+                Err(err) if err.contains("allowed on the Mac first") => None,
+                Err(err) => Some(err),
+            };
+        }
+        if let Some(main) = main {
+            self.reload_repo_now(&main);
+        }
+    }
+
+    fn phone_update(&mut self, view_id: u64, id: &str, f: impl FnOnce(&mut Issue)) -> bool {
+        self.phone_update_with_unclaim(view_id, id, false, f)
+    }
+
+    fn phone_update_with_unclaim(
+        &mut self,
+        view_id: u64,
+        id: &str,
+        unclaim_after: bool,
+        f: impl FnOnce(&mut Issue),
+    ) -> bool {
+        let Some(shown) = self.ensure_remote_place(view_id) else { return false };
+        let dir = shown.tasks();
+        let result = store::load(&dir, id).and_then(|mut issue| {
+            f(&mut issue);
+            issue.updated = host::now();
+            store::save(&dir, &issue)?;
+            if unclaim_after || issue.status.closed() {
+                cli::unclaim(&shown, id)?;
+            }
+            Ok(())
+        });
+        let ok = result.is_ok();
+        self.phone_act(view_id, result);
+        ok
+    }
+
+    fn phone_create(&mut self, view_id: u64) {
+        let Some((title, desc)) = self
+            .remote_panes
+            .get(&view_id)
+            .map(|rp| (rp.new_title.trim().to_owned(), rp.new_desc.trim().to_owned()))
+        else {
+            return;
+        };
+        if title.is_empty() {
+            if let Some(rp) = self.remote_panes.get_mut(&view_id) {
+                rp.ui.notice = Some("Enter a title before creating the issue.".into());
+            }
+            return;
+        }
+        let Some(shown) = self.ensure_remote_place(view_id) else {
+            if let Some(rp) = self.remote_panes.get_mut(&view_id) {
+                rp.ui.notice = Some("No project selected for this view.".into());
+            }
+            return;
+        };
+        let dir = shown.tasks();
+        let mut issue = Issue::new(store::new_id(&dir), title);
+        issue.description = desc;
+        let id = issue.id.clone();
+        let result = store::save(&dir, &issue);
+        if result.is_ok() {
+            if let Some(rp) = self.remote_panes.get_mut(&view_id) {
+                rp.creating = false;
+                rp.new_title.clear();
+                rp.new_desc.clear();
+                rp.picker = None;
+                rp.ui.editing = false;
+                rp.ui.open = Some(id);
+            }
+            set_phone_input_text(&phone::phone_new_title_id(view_id), "");
+            set_phone_input_text(&phone::phone_new_desc_id(view_id), "");
+        }
+        self.phone_act(view_id, result);
+    }
+
+    fn phone_post_comment(&mut self, view_id: u64, id: &str) {
+        let Some(text) = self.remote_panes.get(&view_id).map(|rp| rp.ui.comment.trim().to_owned())
+        else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        let Some(place) = self.ensure_remote_place(view_id) else { return };
+        let (by, thread) = who::sign(&place, None);
+        if self.phone_update(view_id, id, |issue| {
+            issue.comments.push(Comment { at: host::now(), by, thread, text, files: Vec::new() })
+        }) {
+            if let Some(rp) = self.remote_panes.get_mut(&view_id) {
+                rp.ui.comment.clear();
+            }
+            set_phone_input_text(&phone::phone_comment_id(view_id), "");
+        }
+    }
+
+    fn phone_start_thread(&mut self, view_id: u64, id: &str) {
+        let Some(place) = self.ensure_remote_place(view_id) else { return };
+        let Some(issue) = self.phone_load_issue(&place, id) else { return };
+        let (prompt, options) = issue_thread_request(&issue);
+        let thread = match host::start_thread_with(&place.main, &prompt, &options) {
+            Ok(thread) => thread,
+            Err(err) => return self.phone_act(view_id, Err(err)),
+        };
+        let mut issue = issue;
+        let result = cli::claim(&place, &mut issue, &thread);
+        host::open(&Ref::thread(thread).to_string(), Placement::Auto);
+        self.phone_act(view_id, result);
+    }
+
+    fn phone_begin_edit(&mut self, view_id: u64, open: &str) {
+        if open.is_empty() {
+            return;
+        }
+        let Some(place) = self.ensure_remote_place(view_id) else { return };
+        let Some(issue) = self.phone_load_issue(&place, open) else { return };
+        let title = issue.title;
+        let desc = issue.description;
+        if let Some(rp) = self.remote_panes.get_mut(&view_id) {
+            rp.ui.edit_title.clone_from(&title);
+            rp.ui.edit_desc.clone_from(&desc);
+            rp.ui.editing = true;
+            rp.picker = None;
+            rp.ui.notice = None;
+        }
+        set_phone_input_text(&phone::phone_edit_title_id(view_id), &title);
+        set_phone_input_text(&phone::phone_edit_desc_id(view_id), &desc);
+    }
+
+    fn phone_save_edit(&mut self, view_id: u64, open: &str) {
+        let Some((title, desc)) = self
+            .remote_panes
+            .get(&view_id)
+            .map(|rp| (rp.ui.edit_title.trim().to_owned(), rp.ui.edit_desc.trim().to_owned()))
+        else {
+            return;
+        };
+        if open.is_empty() {
+            return;
+        }
+        let saved = self.phone_update(view_id, open, |i| {
+            if !title.is_empty() {
+                i.title = title;
+            }
+            i.description = desc;
+        });
+        if saved && let Some(rp) = self.remote_panes.get_mut(&view_id) {
+            rp.ui.editing = false;
+        }
+    }
+
+    fn phone_set_status(&mut self, view_id: u64, open: &str, arg: &str) {
+        if let Some(rp) = self.remote_panes.get_mut(&view_id) {
+            rp.picker = None;
+        }
+        if let Some(status) = Status::parse(arg)
+            && !open.is_empty()
+        {
+            self.phone_update_with_unclaim(view_id, open, status != Status::InProgress, |i| {
+                i.status = status;
+            });
+        }
+    }
+
+    fn phone_claim(&mut self, view_id: u64, target: &str, thread: Option<&str>) {
+        let Some(tid) = thread else { return };
+        if target.is_empty() {
+            return;
+        }
+        let Some(shown) = self.ensure_remote_place(view_id) else { return };
+        let Some(mut issue) = self.phone_load_issue(&shown, target) else { return };
+        let result = cli::claim(&shown, &mut issue, tid);
+        self.phone_act(view_id, result);
+    }
+
+    fn phone_unclaim(&mut self, view_id: u64, target: &str) {
+        if target.is_empty() {
+            return;
+        }
+        let Some(shown) = self.ensure_remote_place(view_id) else { return };
+        let result = cli::unclaim(&shown, target);
+        self.phone_act(view_id, result);
+    }
+
+    /// Handle pure local UI state actions on a phone/tablet pane. Returns `true`
+    /// if handled.
+    fn handle_phone_ui_action(&mut self, view_id: u64, verb: &str, arg: &str) -> bool {
+        let Some(rp) = self.remote_panes.get_mut(&view_id) else { return false };
+        match verb {
+            "new-open" => {
+                rp.creating = true;
+                rp.picker = None;
+                rp.ui.notice = None;
+            }
+            "new-cancel" => {
+                rp.creating = false;
+                rp.ui.notice = None;
+            }
+            "clear-filter" => {
+                rp.ui.filter.clear();
+                set_phone_input_text(&phone::phone_filter_id(view_id), "");
+            }
+            "open" if !arg.is_empty() => {
+                rp.ui.open = Some(arg.to_owned());
+                rp.ui.editing = false;
+                rp.ui.notice = None;
+                rp.ui.comment.clear();
+                rp.creating = false;
+                rp.picker = None;
+                set_phone_input_text(&phone::phone_comment_id(view_id), "");
+            }
+            "back" => {
+                rp.ui.open = None;
+                rp.ui.editing = false;
+                rp.ui.notice = None;
+                rp.picker = None;
+            }
+            "toggle-closed" => {
+                rp.ui.show_closed = !rp.ui.show_closed;
+                rp.picker = None;
+                if !rp.ui.show_closed {
+                    rp.closed_limit = phone::CLOSED_PAGE;
+                }
+            }
+            "more-open" => rp.open_limit = rp.open_limit.saturating_add(phone::OPEN_PAGE),
+            "more-closed" => rp.closed_limit = rp.closed_limit.saturating_add(phone::CLOSED_PAGE),
+            "picker" => {
+                let target = match arg {
+                    "sort" => Some(phone::PhonePicker::Sort),
+                    "status" => Some(phone::PhonePicker::Status),
+                    "priority" => Some(phone::PhonePicker::Priority),
+                    "size" => Some(phone::PhonePicker::Size),
+                    _ => None,
+                };
+                rp.picker = if rp.picker == target { None } else { target };
+            }
+            "picker-close" => rp.picker = None,
+            "sort" => {
+                if let Some(sort) = Sort::parse(arg) {
+                    rp.ui.sort = sort;
+                }
+                rp.picker = None;
+            }
+            "cancel-edit" => {
+                rp.ui.editing = false;
+                rp.ui.notice = None;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Handle actions from a phone or tablet view without touching desktop focus,
+    /// timers, or keybindings.
+    fn handle_phone_action(
+        &mut self,
+        view_id: u64,
+        project: Option<&str>,
+        thread: Option<&str>,
+        action: &str,
+    ) {
+        self.prepare_phone_pane(view_id, project);
+        let (verb, arg) = action.split_once(':').unwrap_or((action, ""));
+        if self.handle_phone_ui_action(view_id, verb, arg) {
+            return;
+        }
+        let open =
+            self.remote_panes.get(&view_id).and_then(|rp| rp.ui.open.clone()).unwrap_or_default();
+        let target = if arg.is_empty() { open.as_str() } else { arg };
+        match verb {
+            "init" => {
+                if let Some(shown) = self.ensure_remote_place(view_id) {
+                    let result = store::init(&shown);
+                    self.phone_act(view_id, result);
+                }
+            }
+            "new-create" => self.phone_create(view_id),
+            "edit" => self.phone_begin_edit(view_id, &open),
+            "save" => self.phone_save_edit(view_id, &open),
+            "status" => self.phone_set_status(view_id, &open, arg),
+            "priority" => {
+                if let Some(rp) = self.remote_panes.get_mut(&view_id) {
+                    rp.picker = None;
+                }
+                if let Ok(p) = arg.parse::<u8>()
+                    && !open.is_empty()
+                {
+                    self.phone_update(view_id, &open, |i| i.priority = p.min(4));
+                }
+            }
+            "size" => {
+                if let Some(rp) = self.remote_panes.get_mut(&view_id) {
+                    rp.picker = None;
+                }
+                if let Ok(z) = arg.parse::<u8>()
+                    && !open.is_empty()
+                {
+                    self.phone_update(view_id, &open, |i| i.size = z.min(5));
+                }
+            }
+            "done" => {
+                if let Some(rp) = self.remote_panes.get_mut(&view_id) {
+                    rp.picker = None;
+                }
+                if !target.is_empty() {
+                    self.phone_update(view_id, target, |i| i.status = Status::Done);
+                }
+            }
+            "comment" if !target.is_empty() => self.phone_post_comment(view_id, target),
+            "start" if !target.is_empty() => self.phone_start_thread(view_id, target),
+            "claim" => self.phone_claim(view_id, target, thread),
+            "unclaim" => self.phone_unclaim(view_id, target),
+            "thread" if !arg.is_empty() => {
+                host::open(&Ref::thread(arg).to_string(), Placement::Auto);
+            }
+            "restore-thread" if !arg.is_empty() => {
+                host::unarchive_thread(arg);
+                host::open(&Ref::thread(arg).to_string(), Placement::Auto);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_phone_command(&mut self, view: &ViewInfo, cmd: &str) {
+        self.prepare_phone_pane(view.id, view.project.as_deref());
+        match cmd {
+            "new" => {
+                if let Some(rp) = self.remote_panes.get_mut(&view.id) {
+                    rp.creating = true;
+                    rp.picker = None;
+                    rp.ui.notice = None;
+                }
+            }
+            "refresh" => {
+                if let Some(place) = self.ensure_remote_place(view.id) {
+                    self.reload_repo(&place.main);
+                }
+            }
+            "toggle-closed" => {
+                self.handle_phone_action(
+                    view.id,
+                    view.project.as_deref(),
+                    view.thread.as_deref(),
+                    "toggle-closed",
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_phone_input_changed(&mut self, view: &ViewInfo, state: &InputState) {
+        self.prepare_phone_pane(view.id, view.project.as_deref());
+        let Some(rp) = self.remote_panes.get_mut(&view.id) else { return };
+        if state.id == phone::phone_filter_id(view.id) {
+            rp.ui.filter.clone_from(&state.text);
+        } else if state.id == phone::phone_new_title_id(view.id) {
+            rp.new_title.clone_from(&state.text);
+            rp.ui.notice = None;
+        } else if state.id == phone::phone_new_desc_id(view.id) {
+            rp.new_desc.clone_from(&state.text);
+        } else if state.id == phone::phone_comment_id(view.id) {
+            rp.ui.comment.clone_from(&state.text);
+        } else if state.id == phone::phone_edit_title_id(view.id) {
+            rp.ui.edit_title.clone_from(&state.text);
+        } else if state.id == phone::phone_edit_desc_id(view.id) {
+            rp.ui.edit_desc.clone_from(&state.text);
+        }
+    }
+
+    fn handle_phone_input_submit(&mut self, view: &ViewInfo, state: &InputState) {
+        self.handle_phone_input_changed(view, state);
+        if state.id == phone::phone_new_title_id(view.id) {
+            self.phone_create(view.id);
+        } else if state.id == phone::phone_comment_id(view.id) {
+            let open = self.remote_panes.get(&view.id).and_then(|rp| rp.ui.open.clone());
+            if let Some(id) = open {
+                self.phone_post_comment(view.id, &id);
+            }
         }
     }
 
@@ -942,15 +1376,7 @@ impl Tasks {
     fn start(&mut self, key: &str, id: &str) {
         let Some(issue) = self.pane_repo(key).and_then(|r| r.issue(id)).cloned() else { return };
         let Some(place) = self.panes.by_key(key).map(PaneUi::shown) else { return };
-        let prompt = format!(
-            "Work on task {}: {}. Start with `hal call tasks show {}` (the halicarnassus:tasks skill \
-             explains the tracker), and finish with `hal call tasks done`.",
-            issue.id, issue.title, issue.id
-        );
-        let options = ThreadOptions {
-            title: Some(format!("{}: {}", issue.id, issue.title)),
-            ..Default::default()
-        };
+        let (prompt, options) = issue_thread_request(&issue);
         let thread = match host::start_thread_with(&place.main, &prompt, &options) {
             Ok(thread) => thread,
             Err(err) => return self.act(key, Err(err)),
@@ -2186,7 +2612,13 @@ impl Plugin for Tasks {
             .panel("tasks", "Tasks")
             .panel_icon("tasks", "circle-check")
             .on_phone("tasks")
-            .command("open", "Tasks: Open", Some("cmd-shift-i"));
+            .command("open", "Tasks: Open", Some("cmd-shift-i"))
+            .command("new", "Tasks: New issue", None)
+            .command_on_phone("new")
+            .command("refresh", "Tasks: Refresh", None)
+            .command_on_phone("refresh")
+            .command("toggle-closed", "Tasks: Toggle done issues", None)
+            .command_on_phone("toggle-closed");
         let mut out = DETAIL_KEYS
             .iter()
             .chain(&LIST_KEYS)
@@ -2355,8 +2787,14 @@ impl Plugin for Tasks {
         if let Some(v) = view
             && is_touch_form_factor(v.form_factor)
         {
-            if let UiEvent::Action(a) = event {
-                self.handle_phone_action(v.id, v.project.as_deref(), &a);
+            match event {
+                UiEvent::Action(a) => {
+                    self.handle_phone_action(v.id, v.project.as_deref(), v.thread.as_deref(), &a);
+                }
+                UiEvent::Command(c) => self.handle_phone_command(v, &c),
+                UiEvent::InputChanged(s) => self.handle_phone_input_changed(v, &s),
+                UiEvent::InputSubmit(s) => self.handle_phone_input_submit(v, &s),
+                _ => {}
             }
             return;
         }
@@ -2365,12 +2803,26 @@ impl Plugin for Tasks {
             self.ensure_pane(v.id)
         });
         match event {
-            UiEvent::Command(c) if c == "open" => {
+            UiEvent::Command(c) if c == "open" || c == "new" => {
                 host::open(&Ref::panel(format!("{ID}/tasks")).to_string(), Placement::Auto);
-                if let Some(key) = self.active_pane_key()
-                    && self.panes.by_key(&key).is_some_and(|p| p.open.is_none())
-                {
-                    focus_filter_soon(&key);
+                if let Some(key) = self.active_pane_key() {
+                    if c == "new"
+                        && let Some(pane) = self.panes.by_key_mut(&key)
+                    {
+                        pane.open = None;
+                        pane.editing = false;
+                    }
+                    if self.panes.by_key(&key).is_some_and(|p| p.open.is_none()) {
+                        focus_filter_soon(&key);
+                    }
+                }
+            }
+            UiEvent::Command(c) if c == "refresh" => {
+                self.reload_all_repos();
+            }
+            UiEvent::Command(c) if c == "toggle-closed" => {
+                if let Some(key) = view_key.or_else(|| self.active_pane_key()) {
+                    self.action(&key, "toggle-closed");
                 }
             }
             UiEvent::InputChanged(s) => {
@@ -2835,7 +3287,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_opts_tasks_panel_into_phone_and_tablet() {
+    fn manifest_opts_tasks_panel_and_phone_commands_in() {
         let tasks = Tasks::default();
         let m = tasks.manifest();
         let panel = m.panels.iter().find(|p| p.name == "tasks").expect("tasks panel");
@@ -2843,28 +3295,51 @@ mod tests {
         assert!(panel.form_factors.contains(&FormFactor::Tablet));
         // The phone lists it with this built-in icon (`src/ui/icons.rs`).
         assert_eq!(panel.icon.as_deref(), Some("circle-check"));
+        // Mac-only "open" stays off the phone; phone-worthy commands opt in.
+        let open_cmd = m.commands.iter().find(|c| c.name == "open").expect("open command");
+        assert!(!open_cmd.form_factors.contains(&FormFactor::Phone));
+        for name in ["new", "refresh", "toggle-closed"] {
+            let cmd = m.commands.iter().find(|c| c.name == name).expect(name);
+            assert!(cmd.form_factors.contains(&FormFactor::Phone), "{name} should opt in");
+        }
     }
 
     #[test]
-    fn phone_actions_are_read_only_and_isolated_from_saved_state() {
+    fn phone_state_handles_pickers_new_form_and_stays_isolated_from_saved_state() {
         let mut tasks = Tasks::default();
-        tasks.handle_phone_action(42, Some("/repo/hali"), "open:T-ex6p");
+        tasks.handle_phone_action(42, Some("/repo/hali"), None, "open:T-ex6p");
         assert_eq!(tasks.remote_panes[&42].ui.open.as_deref(), Some("T-ex6p"));
         assert_eq!(tasks.remote_panes[&42].ui.project.as_deref(), Some("/repo/hali"));
-        tasks.handle_phone_action(42, Some("/repo/hali"), "toggle-closed");
+
+        // Overlay pickers open, toggle, and close cleanly.
+        tasks.handle_phone_action(42, Some("/repo/hali"), None, "picker:status");
+        assert_eq!(tasks.remote_panes[&42].picker, Some(phone::PhonePicker::Status));
+        tasks.handle_phone_action(42, Some("/repo/hali"), None, "picker:priority");
+        assert_eq!(tasks.remote_panes[&42].picker, Some(phone::PhonePicker::Priority));
+        tasks.handle_phone_action(42, Some("/repo/hali"), None, "picker-close");
+        assert_eq!(tasks.remote_panes[&42].picker, None);
+
+        tasks.handle_phone_action(42, Some("/repo/hali"), None, "toggle-closed");
         assert!(tasks.remote_panes[&42].ui.show_closed);
-        tasks.handle_phone_action(42, Some("/repo/hali"), "more-closed");
+        tasks.handle_phone_action(42, Some("/repo/hali"), None, "more-closed");
         assert_eq!(tasks.remote_panes[&42].closed_limit, phone::CLOSED_PAGE * 2);
         // Toggling closed off resets closed pagination back to one page.
-        tasks.handle_phone_action(42, Some("/repo/hali"), "toggle-closed");
+        tasks.handle_phone_action(42, Some("/repo/hali"), None, "toggle-closed");
         assert!(!tasks.remote_panes[&42].ui.show_closed);
         assert_eq!(tasks.remote_panes[&42].closed_limit, phone::CLOSED_PAGE);
-        tasks.handle_phone_action(42, Some("/repo/hali"), "sort:updated");
+        tasks.handle_phone_action(42, Some("/repo/hali"), None, "sort:updated");
         assert_eq!(tasks.remote_panes[&42].ui.sort, Sort::Updated);
-        // Desktop mutating actions must be ignored on phone views.
-        tasks.handle_phone_action(42, Some("/repo/hali"), "edit");
-        assert!(!tasks.remote_panes[&42].ui.editing);
-        tasks.handle_phone_action(42, Some("/repo/hali"), "back");
+
+        // New issue form opens, rejects empty title with notice, and cancels cleanly.
+        tasks.handle_phone_action(42, Some("/repo/hali"), None, "new-open");
+        assert!(tasks.remote_panes[&42].creating);
+        tasks.handle_phone_action(42, Some("/repo/hali"), None, "new-create");
+        assert!(tasks.remote_panes[&42].ui.notice.is_some());
+        tasks.handle_phone_action(42, Some("/repo/hali"), None, "new-cancel");
+        assert!(!tasks.remote_panes[&42].creating);
+        assert!(tasks.remote_panes[&42].ui.notice.is_none());
+
+        tasks.handle_phone_action(42, Some("/repo/hali"), None, "back");
         assert_eq!(tasks.remote_panes[&42].ui.open, None);
         // Remote panes are ephemeral and never serialized into desktop slot state.
         assert_eq!(tasks.save_state(), None);
@@ -2888,13 +3363,14 @@ mod tests {
     fn phone_action_before_initial_sync_keeps_open_issue() {
         let mut tasks = Tasks::default();
         // Action arrives right after a hot-reload before `render_phone` has synced `place`.
-        tasks.handle_phone_action(99, None, "open:T-ex6p");
+        tasks.handle_phone_action(99, None, None, "open:T-ex6p");
         let rp = tasks.remote_panes.get_mut(&99).expect("remote pane");
         assert!(!rp.ui.place_synced);
+        assert_eq!(rp.ui.open.as_deref(), Some("T-ex6p"));
         // Initial hydration sets `project` without clearing `open`.
         if rp.ui.project != Some("/repo/hali".to_owned()) {
             if rp.ui.place_synced {
-                rp.ui.open = None;
+                rp.reset_for_place_change();
             }
             rp.ui.project = Some("/repo/hali".to_owned());
         }
@@ -2902,10 +3378,84 @@ mod tests {
     }
 
     #[test]
-    fn phone_views_emit_no_inputs_or_overlays_and_paginate_closed() {
-        fn has_unsupported(nodes: &[Node]) -> bool {
-            nodes.iter().any(|n| matches!(n.kind, NodeKind::TextInput(_) | NodeKind::Overlay(_)))
-        }
+    fn phone_act_suppresses_capability_refusal_notice_and_keeps_other_errors() {
+        let mut tasks = Tasks::default();
+        tasks.touch_remote_pane(12);
+        // Real host refusal wording from `src/processes/grants.rs`.
+        tasks.phone_act(
+            12,
+            Err("The user declined to let this plugin write files from the phone: it must be \
+                 allowed on the Mac first (`hal grant ...`)."
+                .into()),
+        );
+        assert_eq!(tasks.remote_panes[&12].ui.notice, None);
+
+        tasks.phone_act(12, Err("disk full".into()));
+        assert_eq!(tasks.remote_panes[&12].ui.notice.as_deref(), Some("disk full"));
+
+        tasks.phone_act(12, Ok(()));
+        assert_eq!(tasks.remote_panes[&12].ui.notice, None);
+    }
+
+    #[test]
+    fn phone_inputs_commands_and_failed_write_preserve_drafts() {
+        let mut tasks = Tasks::default();
+        let view = ViewInfo {
+            id: 55,
+            surface: "panel:tasks".into(),
+            reference: format!("panel:{ID}/tasks"),
+            props: String::new(),
+            width: 390.,
+            height: 800.,
+            form_factor: FormFactor::Phone,
+            project: None,
+            thread: None,
+        };
+        let input = |id: String, text: &str| InputState {
+            id,
+            text: text.to_owned(),
+            cursor: text.len() as u32,
+        };
+
+        tasks.handle_phone_input_changed(&view, &input(phone::phone_filter_id(55), "mobile"));
+        tasks.handle_phone_input_changed(&view, &input(phone::phone_new_title_id(55), "New bug"));
+        tasks.handle_phone_input_changed(&view, &input(phone::phone_new_desc_id(55), "Details"));
+        tasks.handle_phone_input_changed(&view, &input(phone::phone_comment_id(55), "My draft"));
+        tasks.handle_phone_input_changed(&view, &input(phone::phone_edit_title_id(55), "Edited"));
+        tasks.handle_phone_input_changed(&view, &input(phone::phone_edit_desc_id(55), "New body"));
+
+        let rp = &tasks.remote_panes[&55];
+        assert_eq!(rp.ui.filter, "mobile");
+        assert_eq!(rp.new_title, "New bug");
+        assert_eq!(rp.new_desc, "Details");
+        assert_eq!(rp.ui.comment, "My draft");
+        assert_eq!(rp.ui.edit_title, "Edited");
+        assert_eq!(rp.ui.edit_desc, "New body");
+
+        // Mark `place_synced = true` with `place = None` so `ensure_remote_place` returns `None`
+        // without calling host imports: saves/comments must keep drafts & editing mode intact.
+        let rp = tasks.remote_panes.get_mut(&55).expect("remote pane");
+        rp.ui.place_synced = true;
+        rp.ui.open = Some("T-ex6p".into());
+        rp.ui.editing = true;
+
+        tasks.phone_save_edit(55, "T-ex6p");
+        assert!(tasks.remote_panes[&55].ui.editing, "failed save must keep edit form open");
+
+        tasks.phone_post_comment(55, "T-ex6p");
+        assert_eq!(
+            tasks.remote_panes[&55].ui.comment, "My draft",
+            "failed comment post must preserve draft"
+        );
+
+        tasks.handle_phone_command(&view, "new");
+        assert!(tasks.remote_panes[&55].creating);
+        tasks.handle_phone_command(&view, "toggle-closed");
+        assert!(tasks.remote_panes[&55].ui.show_closed);
+    }
+
+    #[test]
+    fn phone_views_emit_interactive_inputs_overlays_and_paginate_closed() {
         let issue = Issue {
             id: "T-ex6p".into(),
             title: "Phone: plugin panel catalog".into(),
@@ -2916,7 +3466,7 @@ mod tests {
             blocked_by: vec!["T-7ig1".into()],
             created: 1_700_000_000,
             updated: 1_700_003_600,
-            description: "Read-only Tasks on the phone.".into(),
+            description: "Interactive Tasks on the phone.".into(),
             comments: vec![Comment {
                 at: 1_700_001_800,
                 by: "Alice".into(),
@@ -2961,10 +3511,19 @@ mod tests {
             ..PaneUi::default()
         };
 
-        let list_nodes =
-            phone::list_view(7, &pane, &repo, phone::OPEN_PAGE, phone::CLOSED_PAGE).into_nodes();
+        let list_nodes = phone::list_view(
+            7,
+            &pane,
+            &repo,
+            phone::OPEN_PAGE,
+            phone::CLOSED_PAGE,
+            Some(phone::PhonePicker::Sort),
+        )
+        .into_nodes();
         assert!(!list_nodes.is_empty());
-        assert!(!has_unsupported(&list_nodes));
+        assert!(list_nodes.iter().any(|n| matches!(n.kind, NodeKind::TextInput(_))));
+        assert!(list_nodes.iter().any(|n| matches!(n.kind, NodeKind::Overlay(_))));
+        assert!(list_nodes.iter().any(|n| n.on.iter().any(|h| h.action == "new-open")));
         // Pagination button appears when closed issues exceed CLOSED_PAGE (61 > 40).
         assert!(
             list_nodes.iter().any(|n| n.on.iter().any(|h| h.action == "more-closed")),
@@ -2978,12 +3537,24 @@ mod tests {
             &pane,
             &repo,
             "T-ex6p",
-            |_| "2026-11-28".to_owned(),
-            |_| "2026-11-28 19:00".to_owned(),
+            Some(phone::PhonePicker::Status),
+            false,
+            phone::DetailDates {
+                date: |_| "2026-11-28".to_owned(),
+                date_time: |_| "2026-11-28 19:00".to_owned(),
+            },
         )
         .into_nodes();
         assert!(!detail_nodes.is_empty());
-        assert!(!has_unsupported(&detail_nodes));
+        assert!(detail_nodes.iter().any(|n| matches!(n.kind, NodeKind::TextInput(_))));
+        assert!(detail_nodes.iter().any(|n| matches!(n.kind, NodeKind::Overlay(_))));
+        assert!(detail_nodes.iter().any(|n| n.on.iter().any(|h| h.action == "start:T-ex6p")));
+        assert!(detail_nodes.iter().any(|n| n.on.iter().any(|h| h.action == "done:T-ex6p")));
+        assert!(detail_nodes.iter().any(|n| n.on.iter().any(|h| h.action == "comment:T-ex6p")));
+
+        let new_nodes = phone::new_issue_view(7, "Fix layout", None).into_nodes();
+        assert!(new_nodes.iter().any(|n| n.on.iter().any(|h| h.action == "new-create")));
+        assert!(new_nodes.iter().any(|n| n.on.iter().any(|h| h.action == "new-cancel")));
 
         // Missing issue, blocked, no-place, and loading views all render cleanly.
         let missing = phone::detail_view_with(
@@ -2991,17 +3562,18 @@ mod tests {
             &pane,
             &repo,
             "T-nope",
-            |_| String::new(),
-            |_| String::new(),
+            None,
+            false,
+            phone::DetailDates { date: |_| String::new(), date_time: |_| String::new() },
         )
         .into_nodes();
-        assert!(!has_unsupported(&missing));
+        assert!(!missing.is_empty());
 
         let blocked_repo =
             RepoData { blocked: Some("Access denied".into()), ..RepoData::default() };
-        assert!(!has_unsupported(&phone::empty_view(true, Some(&blocked_repo)).into_nodes()));
-        assert!(!has_unsupported(&phone::empty_view(true, None).into_nodes()));
-        assert!(!has_unsupported(&phone::empty_view(false, None).into_nodes()));
-        assert!(!has_unsupported(&phone::loading_view().into_nodes()));
+        assert!(!phone::empty_view(true, Some(&blocked_repo), None).into_nodes().is_empty());
+        assert!(!phone::empty_view(true, None, None).into_nodes().is_empty());
+        assert!(!phone::empty_view(false, None, None).into_nodes().is_empty());
+        assert!(!phone::loading_view().into_nodes().is_empty());
     }
 }

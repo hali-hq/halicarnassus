@@ -12,15 +12,17 @@
 //!   post-open settle timer so fast-finishing files never race `FollowFile`)
 //!   with zero disk I/O in `render()`. Falls back cleanly to `task_report` or
 //!   (when no `output_file` exists) the launching tool call's output.
-//! - Read-only: stopping a task waits for T-egkd. Every interactive control
-//!   meets the 44 px minimum touch target, with no hover states, overlays,
-//!   desktop tooltips, or keyboard hints.
+//! - The one mutation is Stop on a running task's detail view (`phone:stop`),
+//!   the same `host::stop_task` the Mac's "Stop it" sends, with no confirm step
+//!   (the Mac has none); it reads "Stopping…" until the task's status moves.
+//!   Every interactive control meets the 44 px minimum touch target, with no
+//!   hover states, overlays, desktop tooltips, or keyboard hints.
 
 use std::collections::{HashMap, HashSet};
 
 use hal_sdk::*;
 
-use crate::{duration, exit_code, is_running, kind_icon, title};
+use crate::{can_stop, duration, exit_code, is_running, kind_icon, title};
 
 /// Cap on remote phone/tablet view states kept in memory (matches host 64-view cap).
 pub(crate) const MAX_REMOTE_PANES: usize = 64;
@@ -52,6 +54,8 @@ const MAX_COMMAND_CHARS: usize = 1000;
 const MAX_SUMMARY_CHARS: usize = 2000;
 /// How long the Copy button shows "Copied".
 pub(crate) const COPIED_MS: u32 = 1500;
+/// How long "Stopping…" waits for the task to stop before Stop is offered again.
+pub(crate) const STOPPING_MS: u32 = 10_000;
 /// Bounded post-open settle delays while initial background indexing finishes
 /// (bridges the race where `textfile-index` finishes before `Effect::FollowFile` attaches).
 pub(crate) const SETTLE_DELAYS_MS: [u32; 5] = [50, 100, 250, 500, 1000];
@@ -78,6 +82,8 @@ pub(crate) struct RemotePane {
     pub(crate) tail_lines: usize,
     /// Pending timer token while the Copy button shows "Copied".
     pub(crate) copied_token: Option<String>,
+    /// Stop was tapped: the task id and the timer token that gives up waiting.
+    pub(crate) stopping: Option<(String, String)>,
     pub(crate) last_used: u64,
 }
 
@@ -91,6 +97,7 @@ impl RemotePane {
             list_limit: TASK_PAGE,
             tail_lines: DEFAULT_TAIL_LINES,
             copied_token: None,
+            stopping: None,
             last_used: tick,
         }
     }
@@ -103,6 +110,7 @@ impl RemotePane {
         self.list_limit = TASK_PAGE;
         self.tail_lines = DEFAULT_TAIL_LINES;
         self.copied_token = None;
+        self.stopping = None;
     }
 
     pub(crate) fn open_task(&mut self, task_id: String, path: Option<String>) {
@@ -775,6 +783,11 @@ fn detail_view(
     }
     body = body.child(header);
 
+    if can_stop(task) {
+        let stopping = pane.stopping.as_ref().is_some_and(|(id, _)| *id == task.id);
+        body = body.child(stop_button(stopping));
+    }
+
     if let Some(cmd) = command.filter(|c| c != &task_title) {
         body = body.child(command_card(&cmd));
     }
@@ -1069,6 +1082,31 @@ fn timing_line(task: &BackgroundTask, now: u64) -> String {
             .map(|end| format!("Ran {}", duration(end.saturating_sub(task.started_at))));
         let ago = task.ended_at.map(|end| util::ago(end, now));
         [ran, ago].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    }
+}
+
+/// Full-width destructive Stop, or "Stopping…" (not tappable) once tapped.
+fn stop_button(stopping: bool) -> El {
+    let button = div()
+        .min_h(44.)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(8.)
+        .px(14.)
+        .rounded(8.)
+        .border(1.)
+        .border_color("danger")
+        .bg("danger-soft");
+    if stopping {
+        button
+            .child(spinner())
+            .child(text("Stopping…").text_size(14.).medium().text_color("danger"))
+    } else {
+        button
+            .on_click("phone:stop")
+            .child(icon("stop").size(14.).text_color("danger"))
+            .child(text("Stop task").text_size(14.).semibold().text_color("danger"))
     }
 }
 
@@ -1559,5 +1597,43 @@ mod tests {
         assert!(fb_txt.contains("exit 2"));
         assert!(fb_txt.contains("Error: port in use"));
         assert_phone_invariants(detail_fb);
+    }
+
+    #[test]
+    fn stop_shows_for_a_running_task_and_waits_while_stopping() {
+        let mut panes = HashMap::new();
+        let mut tick = 0;
+        let (pane, _) = touch_remote(&mut panes, &mut tick, 4, "t1", MAX_REMOTE_PANES);
+        let outputs = OutputStore::default();
+        let has_stop = |el: &El| {
+            el.clone().into_nodes().iter().any(|n| n.on.iter().any(|h| h.action == "phone:stop"))
+        };
+        let mut tasks = vec![make_task("b1", "running", None)];
+        pane.open_task("b1".into(), None);
+
+        let detail = render(4, pane, &tasks, &outputs, 200, |_| None, |_| None);
+        assert!(has_stop(&detail));
+        assert!(collect_text(&detail).contains("Stop task"));
+        assert_phone_invariants(detail);
+
+        pane.stopping = Some(("b1".into(), "token".into()));
+        let stopping = render(4, pane, &tasks, &outputs, 200, |_| None, |_| None);
+        assert!(!has_stop(&stopping));
+        assert!(collect_text(&stopping).contains("Stopping…"));
+        assert_phone_invariants(stopping);
+
+        tasks[0].status = "stopped".into();
+        tasks[0].ended_at = Some(150);
+        let stopped = render(4, pane, &tasks, &outputs, 200, |_| None, |_| None);
+        let txt = collect_text(&stopped);
+        assert!(!has_stop(&stopped) && !txt.contains("Stopping…"));
+        assert!(txt.contains("Stopped"));
+
+        // Codex's read-only terminals can't be stopped, as on the Mac.
+        let mut readonly = make_task("b2", "running", None);
+        readonly.kind = "codex_terminal_readonly".into();
+        pane.open_task("b2".into(), None);
+        let ro = render(4, pane, &[readonly], &outputs, 200, |_| None, |_| None);
+        assert!(!has_stop(&ro));
     }
 }

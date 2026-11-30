@@ -550,6 +550,11 @@ class Hub(
         notifications.cancelThread(machine.hostId, threadId)
     }
 
+    override fun openThread(machine: Machine, threadId: String) {
+        if (registry[machine.hostId] !== machine) return
+        requestOpenThread(machine.hostId, threadId)
+    }
+
     /** An image from the Mac `hostId` hands out by ref. */
     suspend fun image(hostId: String, ref: String): ImageData =
         (registry[hostId] ?: throw IOException("Not paired with that Mac")).image(ref)

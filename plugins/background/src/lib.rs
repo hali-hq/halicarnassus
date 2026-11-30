@@ -186,6 +186,10 @@ impl Plugin for Background {
                         pane.copied_token = None;
                         changed = true;
                     }
+                    if pane.stopping.as_ref().is_some_and(|(_, token)| *token == t) {
+                        pane.stopping = None;
+                        changed = true;
+                    }
                 }
                 if changed {
                     host::request_render();
@@ -362,6 +366,17 @@ impl Background {
                         if self.outputs.open_or_refresh(&path, tail_lines) {
                             need_settle = Some(path);
                         }
+                    }
+                }
+                "phone:stop" => {
+                    if let Some(task_id) = pane.open.as_deref()
+                        && let Some(task) = tasks.iter().find(|t| t.id == task_id)
+                        && can_stop(task)
+                    {
+                        host::stop_task(thread, &task.id);
+                        let token = timer_token("phone-stopping");
+                        host::set_timer(phone::STOPPING_MS, &token);
+                        pane.stopping = Some((task.id.clone(), token));
                     }
                 }
                 "phone:copy-output" => {
@@ -592,7 +607,7 @@ fn background_tasks(thread: &str) -> Vec<BackgroundTask> {
     tasks
 }
 
-fn can_stop(task: &BackgroundTask) -> bool {
+pub(crate) fn can_stop(task: &BackgroundTask) -> bool {
     is_running(task) && task.kind != "codex_terminal_readonly"
 }
 

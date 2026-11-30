@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -53,6 +54,7 @@ import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -69,7 +71,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -187,6 +191,18 @@ fun ProjectHubScreen(
     var showMore by rememberSaveable { mutableStateOf(false) }
     var showCustomize by rememberSaveable { mutableStateOf(false) }
     var showSort by rememberSaveable { mutableStateOf(false) }
+    var showPanelCommands by rememberSaveable { mutableStateOf(false) }
+    val selectedPanelHandle = selectedPanel?.let { host.liveHandle(panelMountKey(it.show, PanelScope.PROJECT, null)) }
+    val panelCommandsFlow = remember(machine, selectedPanelHandle) {
+        selectedPanelHandle?.let { machine.commandsFor(it) }
+    }
+    val panelCommands = panelCommandsFlow?.collectAsStateWithLifecycle()?.value.orEmpty()
+    LaunchedEffect(selectedPanelHandle) { showPanelCommands = false }
+    LaunchedEffect(panelCommands.isEmpty()) {
+        if (panelCommands.isEmpty()) showPanelCommands = false
+    }
+    val imeInsets = WindowInsets.ime
+    val imeVisible by remember(density, imeInsets) { derivedStateOf { imeInsets.getBottom(density) > 0 } }
     val openCustomize = {
         showMore = false
         showCustomize = true
@@ -236,7 +252,12 @@ fun ProjectHubScreen(
                     projectName = projectName,
                     subtitle = selectedPanel?.title ?: pairing?.hostName?.takeIf { showMacName },
                     canCustomize = barVisible,
+                    hasPanelCommands = selectedPanel != null && panelCommands.isNotEmpty(),
                     onOpenDrawer = onOpenDrawer,
+                    onOpenPanelCommands = {
+                        HalHaptics.click(view)
+                        showPanelCommands = true
+                    },
                     onCustomize = {
                         HalHaptics.click(view)
                         showCustomize = true
@@ -278,7 +299,6 @@ fun ProjectHubScreen(
                         Box(
                             Modifier
                                 .fillMaxSize()
-                                .navigationBarsPadding()
                                 .onSizeChanged { sz ->
                                     if (sz.width > 0 && sz.height > 0) {
                                         val w = (sz.width / density.density).roundToInt().toFloat()
@@ -286,26 +306,31 @@ fun ProjectHubScreen(
                                         if (w != widthDp) widthDp = w
                                         if (h != heightDp) heightDp = h
                                     }
-                                },
+                                }
+                                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
                         ) {
-                            MountedPanelView(
-                                show = selectedPanel.show,
-                                scope = PanelScope.PROJECT,
-                                threadId = null,
-                                title = selectedPanel.title,
-                                widthDp = widthDp,
-                                heightDp = heightDp,
-                                machine = machine,
-                                host = host,
-                                connection = connection,
-                                bottomContentPadding = if (barVisible) PanelBottomRoom else 0.dp,
-                                handleBack = showNotices,
-                            )
+                            CompositionLocalProvider(LocalPanelVisible provides showNotices) {
+                                MountedPanelView(
+                                    show = selectedPanel.show,
+                                    scope = PanelScope.PROJECT,
+                                    threadId = null,
+                                    title = selectedPanel.title,
+                                    widthDp = widthDp,
+                                    heightDp = heightDp,
+                                    machine = machine,
+                                    host = host,
+                                    connection = connection,
+                                    bottomContentPadding = if (barVisible && !imeVisible) PanelBottomRoom else 0.dp,
+                                    handleBack = showNotices,
+                                )
+                            }
                         }
                     }
 
                     // Lines peeking out under the floating controls fade out at the screen's edge.
-                    BottomFade(Modifier.align(Alignment.BottomCenter))
+                    if (!imeVisible || selectedPanel == null) {
+                        BottomFade(Modifier.align(Alignment.BottomCenter))
+                    }
                     // Floating controls over the content.
                     Column(
                         Modifier
@@ -325,7 +350,7 @@ fun ProjectHubScreen(
                                 modifier = Modifier.padding(end = 16.dp, bottom = if (barVisible) 12.dp else 0.dp),
                             )
                         }
-                        if (barVisible) {
+                        if (barVisible && (!imeVisible || selectedPanel == null)) {
                             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                                 FloatingTabBar(
                                     tabs = split.bar,
@@ -388,6 +413,14 @@ fun ProjectHubScreen(
             onDismiss = { showSort = false },
         )
     }
+    if (showPanelCommands && selectedPanel != null && selectedPanelHandle != null && panelCommands.isNotEmpty()) {
+        PanelCommandsSheet(
+            title = selectedPanel.title,
+            commands = panelCommands,
+            onRun = { cmd -> machine.runViewCommand(selectedPanelHandle, cmd.name) },
+            onDismiss = { showPanelCommands = false },
+        )
+    }
     host.expanded?.let { current ->
         VectorViewer(
             scene = current.scene,
@@ -425,7 +458,9 @@ private fun HubTopBar(
     projectName: String,
     subtitle: String?,
     canCustomize: Boolean,
+    hasPanelCommands: Boolean,
     onOpenDrawer: () -> Unit,
+    onOpenPanelCommands: () -> Unit,
     onCustomize: () -> Unit,
 ) {
     val colors = HalTheme.colors
@@ -474,6 +509,15 @@ private fun HubTopBar(
                 }
             },
             actions = {
+                if (hasPanelCommands) {
+                    IconButton(onClick = onOpenPanelCommands) {
+                        Icon(
+                            Icons.Outlined.MoreVert,
+                            contentDescription = stringResource(R.string.action_panel_commands),
+                            tint = colors.textMuted,
+                        )
+                    }
+                }
                 if (canCustomize) {
                     IconButton(onClick = onCustomize) {
                         Icon(
