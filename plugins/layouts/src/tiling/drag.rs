@@ -5,9 +5,10 @@
 //!
 //! The host follows the drag (`watch-drags`) and says which pane, and which
 //! edge of it, the pointer is over. Those are invisible drop zones laid out
-//! like the panes as they'd be without what's dragged: they don't move while
+//! like the panes as they were when the drag started: they don't move while
 //! the panes under them make room, so the preview can't flicker between two
-//! layouts as the pane it shows slides under the pointer.
+//! layouts as the pane it shows slides under the pointer, and each pane's
+//! centre and header stay right where the user aims.
 //!
 //! - **A pane** lifts out of the layout (its neighbours take its space), and
 //!   either splits beside another pane or joins its header/centre as a tab (or
@@ -427,109 +428,28 @@ impl Tiling {
         (*over == RefOver::Strip(pane.id)).then(|| pane.tab_showing(reference))?
     }
 
-    /// The drop zones over the layout while something's dragged: one per
-    /// pane of the tree as it is without it, laid out like those panes, and
-    /// a dragged pane's home zone over them where it was.
+    /// The drop zones over the layout while something's dragged: one per pane
+    /// of `self.root` (where the panes were when the drag started, so they
+    /// stay still while the preview glides beneath them and each pane's centre
+    /// and header sit where the user aims). A dragged pane's own tile is its
+    /// home zone; a dragged tab's own strip is its home zone.
     /// `titlebar`: the layout's top row is the window's title bar, so a
     /// strip there is as tall as it.
     pub(super) fn drag_zones(&self, source: Source, titlebar: bool) -> Option<El> {
-        let (pane, lifted) = match source {
-            Source::Pane(pane) => (pane, self.lifted(pane)?),
-            Source::Tab(pane, _) => (pane, self.root.clone()),
-            Source::Reference => return Some(self.reference_zones(&self.root, titlebar)),
-        };
-        let (_, home_rect @ [x0, y0, x1, y1]) =
-            self.root.rects().into_iter().find(|(id, _)| *id == pane)?;
-        // A pane's home is where it was; a tab's, its strip (the pane's
-        // island gap and frame, then the strip).
-        let home = |row: El| match source {
-            Source::Pane(_) => row.h_frac(y1 - y0),
-            Source::Tab(..) | Source::Reference => {
-                let strip = if titlebar && y0 <= 0. { TITLEBAR_H } else { TAB_STRIP_H };
-                row.h(ISLAND_GAP / 2. + 1. + strip)
-            }
-        };
-        // Placed by fractions of the layout, as the panes are.
-        let home = div().absolute().inset(0.).flex_col().child(div().flex_none().h_frac(y0)).child(
-            home(div().flex_none().flex_row())
-                .child(div().flex_none().w_frac(x0))
-                .child(div().flex_none().w_frac(x1 - x0).h_full().drop_target(HOME_DROP)),
-        );
-        let headers = Self::header_zones(&lifted, home_rect, source, titlebar);
-        Some(
-            div()
-                .size_full()
-                .relative()
-                .child(Self::drop_zones(&lifted))
-                .children(headers)
-                .child(home),
-        )
-    }
-
-    /// Header/tab-strip zones over `lifted` so dragging a pane or tab onto
-    /// another pane's header merges it as a tab rather than splitting above it.
-    /// Excludes any part covered by a dragged pane's `home_rect` so a thin
-    /// header strip can't out-compete the larger `HOME_DROP` zone by area.
-    fn header_zones(
-        lifted: &Tile,
-        [hx0, hy0, hx1, hy1]: [f32; 4],
-        source: Source,
-        titlebar: bool,
-    ) -> Vec<El> {
-        let mut out = Vec::new();
-        for (id, [px0, py0, px1, _]) in lifted.rects() {
-            let Some(p) = lifted.pane(id) else { continue };
-            if p.holds_sidebar() || matches!(source, Source::Tab(from, _) if from == id) {
-                continue;
-            }
-            let top = titlebar && py0 <= 0.;
-            let header = match (p.tab_count() > 1, top) {
-                (true, _) => TAB_STRIP_H + SUB_HEADER_H,
-                (false, true) => TITLEBAR_H,
-                (false, false) => PANE_HEADER_H,
-            };
-            let strip_h = ISLAND_GAP / 2. + 1. + header + HEADER_SLACK;
-            let mut spans = Vec::new();
-            let overlaps_home =
-                matches!(source, Source::Pane(_)) && py0 >= hy0 - 1e-4 && py0 < hy1 - 1e-4;
-            if overlaps_home {
-                if px0 < hx0 - 1e-4 {
-                    spans.push((px0, px1.min(hx0)));
+        match source {
+            Source::Pane(pane) => {
+                if matches!(self.root, Tile::Pane(_)) {
+                    return None;
                 }
-                if px1 > hx1 + 1e-4 {
-                    spans.push((px0.max(hx1), px1));
-                }
-            } else {
-                spans.push((px0, px1));
+                self.root.pane(pane)?;
+                Some(Self::drop_zones(&self.root, source, titlebar))
             }
-            for (sx0, sx1) in spans {
-                if sx1 - sx0 <= 1e-4 {
-                    continue;
-                }
-                out.push(
-                    div()
-                        .absolute()
-                        .inset(0.)
-                        .flex_col()
-                        .child(div().flex_none().h_frac(py0))
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex_row()
-                                .h(strip_h)
-                                .child(div().flex_none().w_frac(sx0))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .w_frac(sx1 - sx0)
-                                        .h_full()
-                                        .drop_target(action("tab-strip", id)),
-                                ),
-                        ),
-                );
+            Source::Tab(pane, _) => {
+                self.root.pane(pane)?;
+                Some(Self::drop_zones(&self.root, source, titlebar))
             }
+            Source::Reference => Some(self.reference_zones(&self.root, titlebar)),
         }
-        out
     }
 
     /// The zones while a reference dragged in shows where it would go: one
@@ -576,14 +496,45 @@ impl Tiling {
         }
     }
 
-    /// One zone per pane of `tile`, laid out like the panes.
-    pub(super) fn drop_zones(tile: &Tile) -> El {
+    /// One zone per pane of `tile`, laid out like `self.root` as it was when
+    /// the drag started: `HOME_DROP` for a dragged pane's own tile (or a
+    /// dragged tab's own strip), and `tile-drop:<id>` plus `tab-strip:<id>`
+    /// (for non-sidebar panes) on the rest.
+    fn drop_zones(tile: &Tile, source: Source, top: bool) -> El {
         match tile {
-            Tile::Pane(pane) => div().size_full().drop_target(action("tile-drop", pane.id)),
+            Tile::Pane(pane) => {
+                let id = pane.id;
+                if source == Source::Pane(id) {
+                    return div().size_full().drop_target(HOME_DROP);
+                }
+                let header = match (pane.tab_count() > 1, top) {
+                    (true, _) => TAB_STRIP_H + SUB_HEADER_H,
+                    (false, true) => TITLEBAR_H,
+                    (false, false) => PANE_HEADER_H,
+                };
+                let own_tab = matches!(source, Source::Tab(from, _) if from == id);
+                let top_zone = if own_tab {
+                    let strip = if top { TITLEBAR_H } else { TAB_STRIP_H };
+                    Some((ISLAND_GAP / 2. + 1. + strip, HOME_DROP.to_owned()))
+                } else if !pane.holds_sidebar() {
+                    Some((ISLAND_GAP / 2. + 1. + header + HEADER_SLACK, action("tab-strip", id)))
+                } else {
+                    None
+                };
+                div().size_full().relative().drop_target(action("tile-drop", id)).when_some(
+                    top_zone,
+                    |d, (h, target)| {
+                        d.child(div().absolute().top(0.).left(0.).w_full().h(h).drop_target(target))
+                    },
+                )
+            }
             Tile::Split { id, axis, sizes, children } => {
-                split(format!("tile-zones-{id}"), *axis, sizes.clone())
-                    .min_size(MIN_PANE)
-                    .children(children.iter().map(Self::drop_zones))
+                split(format!("tile-zones-{id}"), *axis, sizes.clone()).min_size(MIN_PANE).children(
+                    children.iter().enumerate().map(|(ix, child)| {
+                        let top = top && (*axis == Axis::Horizontal || ix == 0);
+                        Self::drop_zones(child, source, top)
+                    }),
+                )
             }
         }
     }

@@ -233,16 +233,16 @@ fn dropping_a_pane_onto_another_merges_its_tabs_and_removes_it() {
 }
 
 #[test]
-fn header_zone_is_omitted_when_covered_by_dragged_panes_home() {
-    // Pane 3 stacked vertically above pane 10 (no sidebar): when 3 is lifted,
-    // 10's header at y=0 sits inside 3's home, so no tab-strip:10 is emitted
-    // to steal from HOME_DROP.
+fn vertical_stack_keeps_bottom_panes_header_zone_disjoint_from_home() {
+    // Pane 3 stacked vertically above pane 10 (no sidebar): zones follow
+    // `self.root`, so 3's tile is HOME_DROP and 10 keeps its own `tab-strip:10`
+    // and `tile-drop:10` in the bottom half without overlapping 3's home.
     let mut t = Tiling::default();
     t.close(2);
     let mut next = t.next_id;
     t.root.insert(3, conv(10), Axis::Vertical, false, &mut next);
     t.next_id = next;
-    let targets: Vec<_> = t
+    let mut targets: Vec<_> = t
         .drag_zones(Source::Pane(3), true)
         .unwrap()
         .into_nodes()
@@ -251,9 +251,8 @@ fn header_zone_is_omitted_when_covered_by_dragged_panes_home() {
         .filter(|h| h.event == EventKind::Drop)
         .map(|h| h.action.clone())
         .collect();
-    assert!(!targets.iter().any(|a| a == "tab-strip:10"));
-    assert!(targets.iter().any(|a| a == "tile-drop-home"));
-    assert!(targets.iter().any(|a| a == "tile-drop:10"));
+    targets.sort();
+    assert_eq!(targets, ["tab-strip:10", "tile-drop-home", "tile-drop:10"]);
 }
 
 #[test]

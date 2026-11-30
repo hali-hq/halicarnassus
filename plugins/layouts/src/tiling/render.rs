@@ -147,7 +147,7 @@ impl Tiling {
         // with the ghost's glass on that pane.
         let chosen = self.chosen();
         // Dragging a pane by its header, or a tab: the panes as the drop
-        // would leave them, under drop zones laid out as they are without it.
+        // would leave them, under static drop zones laid out like `root`.
         let dragged = if chosen.is_none() { self.dragged() } else { None };
         // A thread dragged in from elsewhere, anywhere over the panes: the
         // zones take it the whole time, its header included, whether or not
