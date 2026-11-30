@@ -11,6 +11,12 @@
       "by": "Paulius Imbrasas",
       "text": "Renamed by the user's decision (2026-11-30): \"shared topics\" are now **channels**, to avoid clashing with the interest enum `Topic`. WIT `publish(channel, …)`, `published(channel, project)`, `channel-changed`, `channel-value`, interest field `channels`, topic case `channels`; SDK `hal_sdk::channels`, `Interest::channels`, `Topic::Channels`, `HostEvent::ChannelChanged`; `allowance::CHANNEL`. Wherever these issues (T-xuwc, T-4ytn, T-7idz, T-wiwb, T-rj6q, T-p5bt) say \"topic `hal.allowance/v1`\" or \"shared topics\", read \"channel\".",
       "thread": "Usage Dashboard Plugin Design"
+    },
+    {
+      "at": 1796059386,
+      "by": "Paulius Imbrasas",
+      "text": "Landed on main (squash of branch shared-topics, 037aeabc). Channels: WIT `publish(channel, key, value)`, `published(channel, project)`, `channel-changed`, interest field `channels`; SDK `hal_sdk::channels`; host `src/plugins/channels.rs`. Each value belongs to the plugin instance that published it (withdrawn on reload, crash, removal; hidden while disabled), project scope by the reader's folder (app-wide only on the phone), events coalesced per channel per frame and none for identical republishes, only subscribers of that channel re-render, size limits refused with an error, a round guard that drops and logs loops past 8 rounds, publishing from render refused. Renamed from \"shared topics\" at the user's request. Reviewed by an independent rust-review agent over three rounds, all findings fixed and signed off; 702 host tests and 84 SDK tests pass. Not yet measured with draw counts: nothing publishes yet (T-4ytn, T-7idz will). Follow-up: T-p5bt.",
+      "thread": "Usage Dashboard Plugin Design"
     }
   ],
   "created": 1796053926,
@@ -22,7 +28,7 @@
   ],
   "priority": 3,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Channels: plugins publish retained JSON that other plugins read",
-  "updated": 1796058887
+  "updated": 1796059386
 }

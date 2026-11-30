@@ -218,6 +218,7 @@ pub fn name(event: &t::HostEvent) -> &'static str {
         H::FileChanged(_) => "file-changed",
         H::WorkerMessage(_) => "worker-message",
         H::WorkerError(_) => "worker-error",
+        H::ChannelChanged(_) => "channel-changed",
     }
 }
 

@@ -773,7 +773,9 @@ fn render(view: &mut RemoteView, handle: u64, cx: &mut App) -> Result<Vec<String
     let size = (view.width, view.height);
     // Its `view-info` (props hold a fence's whole source) only if it renders.
     let mut last = view.rendered.take();
-    let rendered = render_view(&view.plugin, view.view_id, size, || view.info(), &mut last, cx);
+    let rendered = registry::rendering_for_phone(|| {
+        render_view(&view.plugin, view.view_id, size, || view.info(), &mut last, cx)
+    });
     view.rendered = last;
     let rebuilt = matches!(rendered, Rendered::Nodes { rebuilt: true, .. });
     let mut images = std::mem::take(&mut cx.global_mut::<Remote>().images);
@@ -947,7 +949,9 @@ fn send_rows(
     let info = view.info();
     let mut rows = Vec::new();
     for key in keys {
-        let nodes = match render_item(&view.plugin, &info, list, key, cx) {
+        let rendered =
+            registry::rendering_for_phone(|| render_item(&view.plugin, &info, list, key, cx));
+        let nodes = match rendered {
             Ok(nodes) if !nodes.is_empty() && check_tree(&nodes).is_ok() => nodes,
             Ok(_) => Vec::new(),
             Err(err) => {
@@ -1190,6 +1194,7 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::RefreshUsageOverview(..)
         | Effect::SetAppIcon(_)
         | Effect::SetMentionables(_)
+        | Effect::Publish { .. }
         | Effect::Extend(_)
         | Effect::RequestRender
         | Effect::VectorScene(_)

@@ -249,11 +249,16 @@ fn finish(
         Vec::new()
     };
     let config = cx.global::<UiConfig>();
-    if config.disabled.contains(id) || config.verified_requirements.get(id) != Some(&signature) {
+    let was_disabled = config.disabled.contains(id);
+    if was_disabled || config.verified_requirements.get(id) != Some(&signature) {
         config::update(cx, |c| {
             c.disabled.remove(id);
             c.verified_requirements.insert(id.to_owned(), signature);
         });
+    }
+    if was_disabled {
+        // Reads skipped what it published while it was off.
+        super::channels::announce(id, cx);
     }
     registry::apply_effects(id, effects, cx);
     if was_enabled {

@@ -33,7 +33,7 @@ pub use crate::host::{Interest, Topic};
 impl Interest {
     /// Every change to `topic`.
     pub fn all(topic: Topic) -> Self {
-        Interest { topic, threads: None }
+        Interest { topic, threads: None, channels: None }
     }
 
     /// Changes to `topic` about these threads (for [`Topic::Threads`] and
@@ -43,7 +43,21 @@ impl Interest {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        Interest { topic, threads: Some(ids.into_iter().map(Into::into).collect()) }
+        Interest { topic, threads: Some(ids.into_iter().map(Into::into).collect()), channels: None }
+    }
+
+    /// Changes on the channels of these names ([`Topic::Channels`]; see
+    /// [`crate::channels`]).
+    pub fn channels<I, S>(names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Interest {
+            topic: Topic::Channels,
+            threads: None,
+            channels: Some(names.into_iter().map(Into::into).collect()),
+        }
     }
 }
 
@@ -54,24 +68,24 @@ impl From<Topic> for Interest {
 }
 
 thread_local! {
-    /// What this instance declared last, as (topic, sorted threads).
+    /// What this instance declared last, as (topic, sorted threads, sorted
+    /// channels).
     static DECLARED: RefCell<Option<Vec<Key>>> = const { RefCell::new(None) };
 }
 
-type Key = (Topic, Option<Vec<String>>);
+type Key = (Topic, Option<Vec<String>>, Option<Vec<String>>);
 
 fn key(interests: &[Interest]) -> Vec<Key> {
-    let mut key: Vec<Key> = interests
-        .iter()
-        .map(|i| {
-            let mut threads = i.threads.clone();
-            if let Some(ids) = &mut threads {
-                ids.sort();
-                ids.dedup();
-            }
-            (i.topic, threads)
-        })
-        .collect();
+    let sorted = |list: &Option<Vec<String>>| {
+        let mut list = list.clone();
+        if let Some(ids) = &mut list {
+            ids.sort();
+            ids.dedup();
+        }
+        list
+    };
+    let mut key: Vec<Key> =
+        interests.iter().map(|i| (i.topic, sorted(&i.threads), sorted(&i.channels))).collect();
     key.sort();
     key
 }
@@ -140,5 +154,10 @@ mod tests {
             [Interest::all(Topic::Views), Interest::threads(Topic::ThreadItems, ["a", "b", "a"])];
         assert_eq!(key(&a), key(&b));
         assert_ne!(key(&a), key(&[Interest::all(Topic::Views)]));
+        assert_eq!(
+            key(&[Interest::channels(["b/v1", "a/v1"])]),
+            key(&[Interest::channels(["a/v1", "b/v1", "a/v1"])])
+        );
+        assert_ne!(key(&[Interest::channels(["a/v1"])]), key(&[Interest::channels(["b/v1"])]));
     }
 }

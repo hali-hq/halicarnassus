@@ -707,6 +707,16 @@ dropped when your plugin reloads); no items withdraws them. `folders` limits the
 in those folders (e.g. a repository's checkouts). Add `.draggable_mention(kind, token)` to an
 item's row to let users drag that same mention into the composer at its caret.
 
+For data several plugins feed and several show, use a channel (`sdk::channels`) rather than
+`call_plugin`: publishers and readers share only its name. `channels::publish("hal.allowance/v1",
+key, json)` keeps your latest JSON for that key (`channels::withdraw` takes it back; it goes too
+when your plugin reloads or crashes, so publish in `init` and on change; `render` can't publish);
+`channels::published(name, project)` lists everyone's values by plugin, then key. A reader lists
+`Interest::channels([name])` in `subscribe` and hears `HostEvent::ChannelChanged(name)`, which is
+for reading again only: never publish or refresh in answer to it (the host stops telling anyone
+of a channel that keeps changing in answer to itself). Version the name; a breaking change takes
+a new one.
+
 In `markdown()`, `![](icon:<name>)` draws a built-in icon in the line and a link's title
 (`[a](url "Title")`) shows on hover. `.on_link(action)` on a markdown element sends you the
 links the app doesn't open itself (not web pages, `thread:` or `file:`) as

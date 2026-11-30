@@ -11,8 +11,8 @@ use super::{
     runtime::{
         Effect, HostState, t,
         wit::hal::plugin::host::{
-            self as h, Host, HttpChunk, HttpInfo, HttpSpec, LogLine, Topic, WebviewDialogInfo,
-            WebviewDownload, WebviewInfo,
+            self as h, ChannelValue, Host, HttpChunk, HttpInfo, HttpSpec, LogLine, Topic,
+            WebviewDialogInfo, WebviewDownload, WebviewInfo,
         },
     },
 };
@@ -850,6 +850,38 @@ impl Host for HostState {
         let cx = self.app();
         cx.global::<PluginRegistry>()
             .mentionables(Path::new(&cwd), cx.global::<super::config::UiConfig>())
+    }
+    fn publish(&mut self, channel: String, key: String, value: String) -> Result<(), String> {
+        // Each render would publish again, and its readers render again:
+        // a loop the round guard can't see (every render is round 1).
+        if self.render_view.is_some() {
+            let err = "Publishing on a channel from `render` isn't allowed: publish in `init`, \
+                       and again when what you publish changes."
+                .to_owned();
+            if self.warned_reads.insert("publish-in-render") {
+                plugin_log!(self.plugin_id, "[channels] {}: {err}", self.plugin_id);
+            }
+            return Err(err);
+        }
+        let store = super::channels::store(self.app());
+        let slot = (channel.as_str(), key.as_str(), value.as_str());
+        if let Err(err) =
+            super::channels::check_publish(store, &self.plugin_id, &self.effects, slot)
+        {
+            plugin_log!(
+                self.plugin_id,
+                "[plugin {}] publish to {channel:?}: {err}",
+                self.plugin_id
+            );
+            return Err(err);
+        }
+        let round = super::channels::round_now();
+        self.effects.push(Effect::Publish { serial: self.serial, round, channel, key, value });
+        Ok(())
+    }
+    fn published(&mut self, channel: String, project: Option<String>) -> Vec<ChannelValue> {
+        self.reads("published", &[Topic::Channels], Read::Channel(&channel));
+        super::channels::published(&channel, project.as_deref(), self.app())
     }
     fn mention_context(&mut self, plugin: String, kind: String, token: String) -> Option<String> {
         let cx = self.app();
@@ -2116,6 +2148,7 @@ impl HostState {
         let whose = match read {
             Read::Thread(id) => format!(" for thread {id}"),
             Read::EveryThread => " for every thread".to_owned(),
+            Read::Channel(name) => format!(" for {name:?}"),
             Read::List => String::new(),
         };
         plugin_log!(
@@ -2650,6 +2683,25 @@ fn convert_item(kind: &ItemKind, cwd: &Path) -> t::Item {
 mod tests {
     use super::*;
     use PermissionMode::*;
+
+    #[test]
+    fn publishing_from_render_is_refused() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = "user.feed".into();
+            host.render_view = Some(1);
+            let err = Host::publish(&mut host, "a/v1".into(), "k".into(), "1".into()).unwrap_err();
+            assert!(err.contains("render"), "{err}");
+            assert!(host.effects.is_empty(), "nothing on its way");
+            // Withdrawing from `render` is refused too.
+            assert!(Host::publish(&mut host, "a/v1".into(), "k".into(), String::new()).is_err());
+            // Outside a render, it goes.
+            host.render_view = None;
+            assert!(Host::publish(&mut host, "a/v1".into(), "k".into(), "1".into()).is_ok());
+            assert!(matches!(host.effects.as_slice(), [Effect::Publish { round: 1, .. }]));
+        });
+    }
 
     /// Another plugin's `run-command hal.remote/toggle` reaches Settings →
     /// Mobile's handler, which asks the host to turn remote access on: a

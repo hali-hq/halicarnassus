@@ -46,6 +46,10 @@ pub struct PluginEntry {
     pub instance: Option<Rc<RefCell<Instance>>>,
     /// Bumped on every (re)load, so views drop cached renders.
     pub generation: u64,
+    /// The running instance's `HostState::serial`, set with `instance`
+    /// (readable while the instance is busy): whose publishes on channels
+    /// count (see `channels`).
+    pub serial: Option<u64>,
     /// Newest source mtime we've built (or decided not to build).
     pub built_mtime: Option<std::time::SystemTime>,
     /// Modification time of the `.wasm` the running instance came from.
@@ -181,6 +185,7 @@ impl PluginEntry {
             error: None,
             instance: None,
             generation: 0,
+            serial: None,
             built_mtime: None,
             loaded_mtime: None,
             runtime_theme: Vec::new(),
@@ -441,8 +446,18 @@ impl PluginRegistry {
     }
 
     pub(super) fn installed(&self, id: &str) -> Option<&PluginEntry> {
-        let mut candidates =
-            self.entries.iter().filter(|e| e.id() == Some(id) && e.instance.is_some());
+        self.installed_by(id, |e| e.instance.is_some())
+    }
+
+    /// [`Self::installed`], by the serial its instance loaded with: the
+    /// same entry (both are set together), found without an instance, so
+    /// tests can stand one up.
+    pub(super) fn serving(&self, id: &str) -> Option<&PluginEntry> {
+        self.installed_by(id, |e| e.serial.is_some())
+    }
+
+    fn installed_by(&self, id: &str, loaded: fn(&PluginEntry) -> bool) -> Option<&PluginEntry> {
+        let mut candidates = self.entries.iter().filter(|e| e.id() == Some(id) && loaded(e));
         let first = candidates.next()?;
         Some(
             std::iter::once(first)
@@ -1271,6 +1286,24 @@ thread_local! {
     /// its effects don't land on the Mac's screen.
     static PHONE_ORIGIN: std::cell::Cell<Option<PhoneOrigin>> =
         const { std::cell::Cell::new(None) };
+    /// A view is rendering for the phone (see [`rendering_for_phone`]).
+    static PHONE_RENDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f`, which renders a view (or its rows) for the phone: what it reads
+/// is what the phone may see ([`for_phone`]).
+pub fn rendering_for_phone<R>(f: impl FnOnce() -> R) -> R {
+    let outer = PHONE_RENDER.replace(true);
+    let result = f();
+    PHONE_RENDER.set(outer);
+    result
+}
+
+/// Whether the plugin called now works for the phone: it renders a view for
+/// it, or handles a tap on one. The phone has no project, so project
+/// plugins' channel values aren't for it (see `channels`).
+pub fn for_phone() -> bool {
+    PHONE_RENDER.get() || PHONE_ORIGIN.get().is_some()
 }
 
 /// Where a phone's tap came from: remote connection `conn`, and the phone's
@@ -1560,14 +1593,23 @@ pub fn call<R>(
     let effects = std::mem::take(&mut state.effects);
     state.save_kv(false);
     drop(guard);
-    if result.is_err() && !was_poisoned {
-        // Just crashed: show it everywhere this plugin renders.
+    after_call(plugin_id, result.is_err() && !was_poisoned, effects, cx);
+    result
+}
+
+/// After a call into `plugin_id`, which `crashed` just now or not: what it
+/// asked for goes ahead.
+pub(super) fn after_call(plugin_id: &str, crashed: bool, effects: Vec<Effect>, cx: &mut App) {
+    if crashed {
+        // Show it everywhere this plugin renders. What it published goes
+        // now, before the effects of the call it crashed in, which find
+        // its instance no longer counts.
+        super::channels::revoke(plugin_id, cx);
         cx.defer(bump_epoch);
     }
     if !effects.is_empty() {
         defer_effects(plugin_id, effects, cx);
     }
-    result
 }
 
 /// Apply `plugin_id`'s effects right after the call that asked for them,
@@ -2119,6 +2161,9 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::LogToDiskChanged
         // Its handler tells Settings itself, once there's news.
         | Effect::Remote(_)
+        // A frame later, `channel-changed` reaches those who listed the
+        // channel; the publisher handled something already.
+        | Effect::Publish { .. }
         // Its handler redraws the views showing the scene, no others.
         | Effect::VectorScene(_)
         // Its handler redraws the views showing the scene, no others.
@@ -2446,6 +2491,9 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 });
             }
             Effect::SetMentionables(source) => set_mentionables(plugin_id, source, cx),
+            Effect::Publish { serial, round, channel, key, value } => {
+                super::channels::apply(plugin_id, (serial, round), &channel, &key, &value, cx);
+            }
             Effect::Extend(extensions) => extend(plugin_id, extensions, cx),
             Effect::ScopeCommands(names) => {
                 let changed = cx.update_global::<PluginRegistry, _>(|registry, _| {
@@ -2883,6 +2931,9 @@ pub(super) fn set_enabled(id: &str, enabled: bool, cx: &mut App) {
         }
     });
     plugins_changed(cx);
+    // Reads skip what a disabled plugin published (by the setting); its
+    // readers read again.
+    super::channels::announce(id, cx);
     if enabled {
         super::fs::plugin_enabled(id, cx);
     }
@@ -2995,7 +3046,7 @@ pub(crate) mod tests {
 
     /// The app with no plugins loaded (so nothing answers), but what applying
     /// effects needs.
-    fn bare_app() -> gpui::TestAppContext {
+    pub(crate) fn bare_app() -> gpui::TestAppContext {
         let app = gpui::TestAppContext::single();
         app.update(|cx| {
             cx.set_global(UiConfig::default());

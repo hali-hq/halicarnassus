@@ -35,7 +35,7 @@ use super::{
 };
 
 /// Every topic, in the WIT's order.
-const TOPICS: [Topic; 11] = [
+const TOPICS: [Topic; 12] = [
     Topic::Threads,
     Topic::ThreadItems,
     Topic::Views,
@@ -47,6 +47,7 @@ const TOPICS: [Topic; 11] = [
     Topic::Models,
     Topic::Files,
     Topic::Settings,
+    Topic::Channels,
 ];
 
 fn index(topic: Topic) -> usize {
@@ -62,6 +63,7 @@ fn index(topic: Topic) -> usize {
         Topic::Models => 8,
         Topic::Files => 9,
         Topic::Settings => 10,
+        Topic::Channels => 11,
     }
 }
 
@@ -102,6 +104,9 @@ pub struct Change {
     /// For thread topics, the one thread it's about; `None`: any of them, or
     /// the thread list as a whole.
     pub thread: Option<String>,
+    /// For [`Topic::Channels`], the one channel it's about, by name;
+    /// `None`: any of them.
+    pub channel: Option<String>,
     /// A plugin that handled something (an event, a timer, a call): its
     /// own state may have changed, whatever it declared.
     pub plugin: Option<String>,
@@ -123,7 +128,16 @@ impl Change {
 
     /// A change to `topic` about one thread.
     pub fn thread(topic: Topic, thread: impl Into<String>) -> Self {
-        Change { topics: Topics::of(topic), thread: Some(thread.into()), plugin: None }
+        Change { topics: Topics::of(topic), thread: Some(thread.into()), ..Change::default() }
+    }
+
+    /// A change on the channel `name`.
+    pub fn channel(name: impl Into<String>) -> Self {
+        Change {
+            topics: Topics::of(Topic::Channels),
+            channel: Some(name.into()),
+            ..Change::default()
+        }
     }
 
     /// Only `plugin` itself (it handled something).
@@ -132,20 +146,24 @@ impl Change {
     }
 }
 
-/// Which threads an interest in a thread topic covers.
+/// Which threads an interest in a thread topic covers, or which channels
+/// one in [`Topic::Channels`] does.
 #[derive(Clone, Debug, PartialEq)]
 enum Scope {
     All,
-    Threads(BTreeSet<String>),
+    Only(BTreeSet<String>),
 }
 
 impl Scope {
-    fn covers(&self, thread: Option<&str>) -> bool {
-        match (self, thread) {
+    /// Whether it covers a change about `subject` (a thread, a shared
+    /// topic's name).
+    fn covers(&self, subject: Option<&str>) -> bool {
+        match (self, subject) {
             // Not about one thread: the list as a whole changed (a thread
             // made active, projects reordered), which may show anywhere.
-            (Scope::All, _) | (Scope::Threads(_), None) => true,
-            (Scope::Threads(ids), Some(id)) => ids.contains(id),
+            // Not about one name: any of them may have changed.
+            (Scope::All, _) | (Scope::Only(_), None) => true,
+            (Scope::Only(ids), Some(id)) => ids.contains(id),
         }
     }
 }
@@ -159,15 +177,19 @@ impl Declared {
         let mut declared = Declared::default();
         for interest in interests {
             let slot = &mut declared.0[index(interest.topic)];
-            let thread_topic = matches!(interest.topic, Topic::Threads | Topic::ThreadItems);
-            let scope = match &interest.threads {
-                Some(ids) if thread_topic => Scope::Threads(ids.iter().cloned().collect()),
-                _ => Scope::All,
+            let only = match interest.topic {
+                Topic::Threads | Topic::ThreadItems => interest.threads.as_ref(),
+                Topic::Channels => interest.channels.as_ref(),
+                _ => None,
+            };
+            let scope = match only {
+                Some(ids) => Scope::Only(ids.iter().cloned().collect()),
+                None => Scope::All,
             };
             *slot = Some(match (slot.take(), scope) {
-                (Some(Scope::Threads(mut a)), Scope::Threads(b)) => {
+                (Some(Scope::Only(mut a)), Scope::Only(b)) => {
                     a.extend(b);
-                    Scope::Threads(a)
+                    Scope::Only(a)
                 }
                 (None, scope) => scope,
                 _ => Scope::All,
@@ -178,20 +200,22 @@ impl Declared {
 
     /// Whether `change` concerns a plugin that declared this.
     pub fn wants(&self, change: &Change) -> bool {
-        let thread = change.thread.as_deref();
-        change
-            .topics
-            .iter()
-            .any(|topic| self.0[index(topic)].as_ref().is_some_and(|s| s.covers(thread)))
+        change.topics.iter().any(|topic| {
+            let subject = match topic {
+                Topic::Channels => change.channel.as_deref(),
+                _ => change.thread.as_deref(),
+            };
+            self.0[index(topic)].as_ref().is_some_and(|s| s.covers(subject))
+        })
     }
 
     /// Whether it listed what a read of `topic` reads.
     pub fn covers(&self, topic: Topic, read: Read) -> bool {
         match (&self.0[index(topic)], read) {
             (None, _) => false,
-            (Some(Scope::All), _) | (Some(Scope::Threads(_)), Read::List) => true,
-            (Some(Scope::Threads(ids)), Read::Thread(id)) => ids.contains(id),
-            (Some(Scope::Threads(_)), Read::EveryThread) => false,
+            (Some(Scope::All), _) | (Some(Scope::Only(_)), Read::List) => true,
+            (Some(Scope::Only(ids)), Read::Thread(id) | Read::Channel(id)) => ids.contains(id),
+            (Some(Scope::Only(_)), Read::EveryThread) => false,
         }
     }
 }
@@ -208,6 +232,8 @@ pub enum Read<'a> {
     Thread(&'a str),
     /// Every thread's state (`threads`).
     EveryThread,
+    /// One channel's values, by name (`published`).
+    Channel(&'a str),
 }
 
 struct PluginInterest {
@@ -471,6 +497,7 @@ pub fn event_change(event: &t::HostEvent) -> Change {
         H::NotificationsChanged => Change::topic(Topic::Notifications),
         H::MentionablesChanged => Change::topic(Topic::Mentionables),
         H::FilesChanged(_) | H::GitChanged(_) => Change::topic(Topic::Files),
+        H::ChannelChanged(name) => Change::channel(name),
         // Only ever sent to the plugin they're about, never broadcast.
         H::ProcessOutput(_)
         | H::ProcessExited(_)
@@ -487,7 +514,19 @@ mod tests {
     use super::*;
 
     fn interest(topic: Topic, threads: Option<&[&str]>) -> Interest {
-        Interest { topic, threads: threads.map(|ids| ids.iter().map(|&s| s.to_owned()).collect()) }
+        Interest {
+            topic,
+            threads: threads.map(|ids| ids.iter().map(|&s| s.to_owned()).collect()),
+            channels: None,
+        }
+    }
+
+    fn channels(names: Option<&[&str]>) -> Interest {
+        Interest {
+            topic: Topic::Channels,
+            threads: None,
+            channels: names.map(|n| n.iter().map(|&s| s.to_owned()).collect()),
+        }
     }
 
     #[test]
@@ -586,5 +625,42 @@ mod tests {
         assert!(!declared.covers(Topic::ThreadItems, Read::Thread("a")));
         let everything = Declared::new(&[interest(Topic::Threads, None)]);
         assert!(everything.covers(Topic::Threads, Read::EveryThread));
+    }
+
+    #[test]
+    fn channels_wake_only_who_named_them() {
+        let declared = Declared::new(&[channels(Some(&["hal.allowance/v1"]))]);
+        assert!(declared.wants(&Change::channel("hal.allowance/v1")));
+        assert!(!declared.wants(&Change::channel("other/v1")), "another channel's change");
+        assert!(!declared.wants(&Change::topic(Topic::Views)));
+        assert!(declared.covers(Topic::Channels, Read::Channel("hal.allowance/v1")));
+        assert!(!declared.covers(Topic::Channels, Read::Channel("other/v1")));
+        // A thread change of the same text isn't a name.
+        let threads = Declared::new(&[interest(Topic::Threads, Some(&["hal.allowance/v1"]))]);
+        assert!(!threads.wants(&Change::channel("hal.allowance/v1")));
+        // No names: every channel. Names merge.
+        let every = Declared::new(&[channels(None)]);
+        assert!(every.wants(&Change::channel("anything/v1")));
+        let both = Declared::new(&[channels(Some(&["a/v1"])), channels(Some(&["b/v1"]))]);
+        assert!(both.wants(&Change::channel("b/v1")) && !both.wants(&Change::channel("c/v1")));
+        // Who never listed channels hears none of them.
+        let views = Declared::new(&[interest(Topic::Views, None)]);
+        assert!(!views.wants(&Change::channel("a/v1")));
+        assert_eq!(
+            event_change(&t::HostEvent::ChannelChanged("a/v1".into())),
+            Change::channel("a/v1")
+        );
+    }
+
+    #[test]
+    fn one_views_channel_changing_leaves_anothers_view_alone() {
+        let mut views = Views::default();
+        views.owners.insert(1, "usage".into());
+        views.owners.insert(2, "conv".into());
+        assert!(views.declare("usage", 1, Declared::new(&[channels(Some(&["a/v1"]))]), 1));
+        assert!(views.declare("conv", 2, Declared::new(&[channels(Some(&["b/v1"]))]), 1));
+        views.mark(&Change::channel("a/v1"), 2);
+        assert_eq!(views.of("usage", 1).map(|v| v.changed_at), Some(2));
+        assert_eq!(views.of("conv", 2).map(|v| v.changed_at), Some(1));
     }
 }

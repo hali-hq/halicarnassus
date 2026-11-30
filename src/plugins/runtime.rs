@@ -158,6 +158,17 @@ pub enum Effect {
     /// `set-input-spans` (with empty labels) and `set-input-chips`.
     SetInputChips(String, Vec<t::InputChip>),
     SetMentionables(t::MentionSource),
+    /// `publish`, checked already: the publishing instance's
+    /// [`HostState::serial`], so a replaced instance's go nowhere, the
+    /// round of changes it answers (see `channels`), and the channel, key and
+    /// value (empty: withdraw it).
+    Publish {
+        serial: u64,
+        round: u32,
+        channel: String,
+        key: String,
+        value: String,
+    },
     Extend(Vec<t::Extension>),
     Copy(String),
     CopyImage(Vec<u8>),
@@ -334,6 +345,10 @@ unsafe impl Send for AppPtr {}
 
 pub struct HostState {
     pub plugin_id: String,
+    /// This instance, unlike any other made since launch: what it publishes
+    /// on channels counts only while it's the one serving its
+    /// plugin (see `channels`).
+    pub serial: u64,
     /// Its manifest's name, for saying who sent a message.
     pub plugin_name: String,
     wasi: WasiCtx,
@@ -449,8 +464,10 @@ impl HostState {
     ) -> Self {
         let output = Output::default();
         let wasi = WasiCtxBuilder::new().stdout(output.clone()).stderr(output.clone()).build();
+        static SERIALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         HostState {
             plugin_id: String::new(),
+            serial: SERIALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             plugin_name: String::new(),
             wasi,
             table: ResourceTable::new(),

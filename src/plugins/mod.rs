@@ -26,6 +26,7 @@
 
 mod build_info;
 mod by_node;
+pub mod channels;
 pub mod cli;
 mod cli_log;
 mod cli_thread;
@@ -344,7 +345,7 @@ fn state_changed(changes: app_state::StateChanges, cx: &mut App) {
         let topics = if items { Topics::of(Topic::ThreadItems) } else { Topics::default() };
         // Even with no topic: plugins that never declared render on every
         // change, as they always did.
-        interests::bump(Change { topics, thread: Some(id.clone()), plugin: None }, cx);
+        interests::bump(Change { topics, thread: Some(id.clone()), ..Change::default() }, cx);
         let signatures = cx.default_global::<ThreadSignatures>();
         signatures.pending.insert(id);
         if !std::mem::replace(&mut signatures.settling, true) {
@@ -386,7 +387,7 @@ fn settle_threads(cx: &mut App) {
         if before != Some(signature) {
             // The catalog lists threads with their titles and status marks.
             let topics = Topics::of(Topic::Threads).with(Topic::Catalog);
-            interests::bump(Change { topics, thread: Some(id), plugin: None }, cx);
+            interests::bump(Change { topics, thread: Some(id), ..Change::default() }, cx);
         }
     }
 }

@@ -967,6 +967,19 @@ interface types {
         /// (one queued already, or your next `worker-post`) starts it
         /// again, from scratch.
         worker-error(tuple<string, string>),
+        /// Values on the channel it names changed: one was published,
+        /// replaced or withdrawn, or its plugin stopped (see `publish`).
+        /// Read them again with `published`; that is all it's for. Don't
+        /// publish or refresh anything in answer to it: plugins answering
+        /// each other's changes go round in circles, a frame at a time.
+        /// The host stops telling anyone of a channel whose changes have
+        /// answered its changes 8 rounds deep (and logs it), so such a loop
+        /// leaves readers stale rather than spinning. Reading one channel
+        /// and publishing on another from it is fine. Coalesced: at most
+        /// one per channel per frame, and none when a value is published
+        /// again unchanged. You hear it for the channels you list in an
+        /// interest in `channels` (see `interest.channels`).
+        channel-changed(string),
     }
 
     /// See `host-event::thread-input`.
@@ -2573,6 +2586,51 @@ interface host {
     extend: func(extensions: list<extension>);
     /// What active plugins add at `point`, by `order`, then plugin id.
     extensions: func(point: string) -> list<extension-ref>;
+
+    /// A value published on a channel (`published`).
+    record channel-value {
+        /// The plugin that published it, by id. The host sets it.
+        plugin: string,
+        /// Its key, which the plugin chose: one value per plugin and key.
+        key: string,
+        /// The value, as JSON.
+        value: string,
+    }
+
+    /// Publish `value` (JSON) on the channel `channel` as yours, for `key`,
+    /// replacing what you published for that key before; an empty value
+    /// withdraws it. Any plugin can read it (`published`) and hear that it
+    /// changed (`channel-changed`), without either knowing the other: they
+    /// share only the channel's name. Name channels after their owner and
+    /// version them, like `hal.allowance/v1`; a change that breaks readers
+    /// takes a new name.
+    ///
+    /// The host keeps values in memory, not on disk: they last until you
+    /// replace or withdraw them, or your plugin reloads, crashes or is
+    /// removed; while it's disabled, nobody reads them. So publish in
+    /// `init`, and again when the value changes. Refused during `render`
+    /// (and `render-item`): a render that publishes renders its readers,
+    /// and maybe itself, again. Publishing the same value again costs nothing and tells
+    /// nobody. Readers pass the project folder they show (see
+    /// `published`); a project plugin's values are read only by those
+    /// passing a folder in its project. It takes effect when your call
+    /// returns. Refused (with the reason) when the channel is empty,
+    /// longer than 128 bytes or has spaces or control characters in it,
+    /// when the key is longer than 256 bytes or has control characters,
+    /// when the value isn't JSON or is over 64 KiB, or when your values
+    /// would take more than 1 MiB in all. Workers can't call it (it traps
+    /// in a worker): post to your plugin and publish from there.
+    publish: func(channel: string, key: string, value: string) -> result<_, string>;
+    /// What plugins published on the channel `channel`, by plugin id,
+    /// then key, leaving out disabled plugins'. `project`: the project
+    /// folder you show it for (a thread's folder, say). Project plugins'
+    /// values are filtered by it: those of a project plugin come back only
+    /// when the folder is in its project. The folder is yours to pass, as
+    /// for `mentionables(cwd)`; nothing checks that you show it. None:
+    /// only app-wide plugins' values. What renders for the phone gets only
+    /// those, whatever it passes. List the channel in an interest in
+    /// `channels` to render again when it changes.
+    published: func(channel: string, project: option<string>) -> list<channel-value>;
     /// The `context` of what `plugin` offers as `@<kind>:<token>`, if it
     /// still offers it.
     mention-context: func(plugin: string, kind: string, token: string) -> option<string>;
@@ -3738,6 +3796,11 @@ interface host {
         /// `prompt-cache-1h`, `idle-session-minutes`, `new-thread-defaults`,
         /// `toolchain`, `log-to-disk`, `app-info`, `update-status`.
         settings,
+        /// Values plugins publish on channels (`publish`). Reads:
+        /// `published`. Event: `channel-changed`. Name the channels in
+        /// `interest.channels`, so that a change on another doesn't render
+        /// your views.
+        channels,
     }
 
     /// A topic you care about (`subscribe`).
@@ -3747,6 +3810,9 @@ interface host {
         /// (ids), and to the thread list as a whole (another thread made
         /// active, projects reordered). None: every thread's.
         threads: option<list<string>>,
+        /// For `channels`: only changes on the channels of these names.
+        /// None: every one's.
+        channels: option<list<string>>,
     }
 
     /// Say what you care about, replacing what you said before.

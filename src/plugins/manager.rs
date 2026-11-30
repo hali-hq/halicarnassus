@@ -1071,10 +1071,12 @@ fn swap_in(
     // It cares about everything until it says otherwise (in `init`, applied
     // below).
     super::interests::forget(&plugin_id, cx);
+    let serial = instance.state().serial;
     cx.update_global::<PluginRegistry, _>(|registry, _| {
         if let Some(entry) =
             registry.entries.iter_mut().find(|e| e.key == key && e.origin == origin)
         {
+            entry.serial = Some(serial);
             entry.instance = Some(Rc::new(RefCell::new(instance)));
             entry.manifest = Some(manifest);
             entry.setup = setup;
@@ -1104,6 +1106,10 @@ fn swap_in(
         }
     });
     plugin_log!(plugin_id, "[plugins] loaded {plugin_id} ({key})");
+    // What the previous build published goes, and only what this one
+    // publishes (in `init`, applied below) counts from now on; unless it's a
+    // built-in its loaded copy hides.
+    super::channels::adopt_serving(&plugin_id, cx);
     // The new build sets its own (in `init`, applied below). A hidden
     // built-in's would be its copy's.
     if copy_loaded != Some(true) {
@@ -1563,6 +1569,8 @@ fn remove(key: &str, origin: Origin, cx: &mut App) {
         (plugin_id, shared)
     });
     if let Some(id) = &plugin_id {
+        // Its values go; a built-in going on under its id takes over.
+        super::channels::adopt_serving(id, cx);
         if !shared {
             super::screen::forget_plugin(id, cx);
             // Watches go by id: a built-in going on under it keeps them.
@@ -2035,6 +2043,7 @@ pub fn reset(id: &str, cx: &mut App) -> Result<PathBuf, String> {
     // watches unless the built-in has its id (watches go by id; the
     // built-in may have set the same ones).
     for (plugin_id, shared) in plugin_ids {
+        super::channels::adopt_serving(&plugin_id, cx);
         crate::processes::kill_plugin(&plugin_id);
         crate::http::close_plugin(&plugin_id);
         super::session_store::clear(&plugin_id);

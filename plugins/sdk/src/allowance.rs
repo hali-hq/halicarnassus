@@ -4,7 +4,7 @@
 //! Plugins that can read an allowance (`hal.claude`, `hal.codex`,
 //! `hal.antigravity`, a proxy) are **emitters**; the Usage pane and the
 //! session meter are **readers**. They share only this module's types and a
-//! shared topic, [`TOPIC`]: an emitter publishes one [`Source`] per account
+//! channel, [`CHANNEL`]: an emitter publishes one [`Source`] per account
 //! it reads, under the source's [`Source::id`] as the key, and readers decode
 //! whatever is published. Only app-wide plugins should emit: a project
 //! plugin's values don't reach the app-wide views.
@@ -88,9 +88,9 @@ use crate::{
     persist,
 };
 
-/// The shared topic emitters publish [`Source`]s under, keyed by source id.
+/// The channel emitters publish [`Source`]s under, keyed by source id.
 /// A breaking change takes a new name; fields are only ever added to this one.
-pub const TOPIC: &str = "hal.allowance/v1";
+pub const CHANNEL: &str = "hal.allowance/v1";
 
 /// `allowance.refresh [source]`: read the allowance again ([`Request::Refresh`]).
 pub const REFRESH: &str = "allowance.refresh";
@@ -117,7 +117,7 @@ pub const RESETS_VERSION: u32 = 1;
 pub struct Source {
     /// The reading's schema version ([`READING_VERSION`] when you build one).
     pub schema_version: u32,
-    /// Your id for it, stable across restarts; also its key in [`TOPIC`].
+    /// Your id for it, stable across restarts; also its key in [`CHANNEL`].
     pub id: String,
     /// Bumped whenever what you publish for it changes. A reset confirmed
     /// against an older revision is refused. Count up from 0 (don't use a
@@ -188,7 +188,7 @@ impl Source {
         }
     }
 
-    /// Its JSON, as published under [`TOPIC`].
+    /// Its JSON, as published under [`CHANNEL`].
     pub fn encode(&self) -> String {
         self.to_json().to_string()
     }
@@ -799,7 +799,7 @@ pub struct Emitted {
 }
 
 impl Emitted {
-    /// Read one value published under [`TOPIC`]. `None` if it isn't a
+    /// Read one value published under [`CHANNEL`]. `None` if it isn't a
     /// source, or was published under a key that isn't its id: skip it.
     pub fn decode(plugin: &str, key: &str, json: &str) -> Option<Emitted> {
         let source = Source::decode(json).filter(|s| s.id == key)?;
