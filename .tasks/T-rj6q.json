@@ -1,0 +1,18 @@
+{
+  "blocked-by": [
+    "T-lhnh"
+  ],
+  "comments": [],
+  "created": 1796056528,
+  "description": "Once shared topics (T-lhnh) land, the host could stop keeping domain-specific lists that it only stores for other plugins to read, and have them published as topics instead. That keeps the host smaller and lets new readers appear without host changes. Suggested by the user in thread \"Usage allowance dashboard design\" (2026-11-30).\n\nCandidates (the host stores them; other plugins read them):\n- `set-mentionables` / `mentionables(cwd)`: the composer reads it; it's scoped by folder, which topics' project scope must cover.\n- `set-offscreen` / `offscreen()` and `set-workspace-context` / `current-workspace()`: the layout writes, other plugins read.\n- `extend` / `extensions(point)`: check what the host itself does with them first.\n\nStaying as they are (the host acts on the data): `agent-provide` (routes threads), `import-offer` (makes threads), and the parts of `publish-catalog` the host uses to open things.\n\nEach migration is its own change: check what the host does with the data today, keep the WIT calls working for a while or move every caller at once, and measure that invalidation stays as narrow as now.",
+  "id": "T-rj6q",
+  "labels": [
+    "host",
+    "plugins"
+  ],
+  "priority": 4,
+  "size": "l",
+  "status": "backlog",
+  "title": "Move plugin-only host registries onto shared topics",
+  "updated": 1796056528
+}
