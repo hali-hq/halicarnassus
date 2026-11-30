@@ -9,10 +9,12 @@
 //! the panes under them make room, so the preview can't flicker between two
 //! layouts as the pane it shows slides under the pointer.
 //!
-//! - **A pane** lifts out of the layout (its neighbours take its space).
-//!   Over all the zones, where it was, is its home zone: there nothing has
-//!   moved yet, and a drop leaves it where it is. A drag starts there, so
-//!   grabbing a header moves nothing until the pointer goes somewhere else.
+//! - **A pane** lifts out of the layout (its neighbours take its space), and
+//!   either splits beside another pane or joins its header/centre as a tab (or
+//!   tabs, if it already had several). Over all the zones, where it was, is its
+//!   home zone: there nothing has moved yet, and a drop leaves it where it is.
+//!   A drag starts there, so grabbing a header moves nothing until the pointer
+//!   goes somewhere else.
 //! - **A tab** splits out into a pane of its own beside the pane it's over
 //!   (its own pane too), or joins the pane whose centre it's over as a tab.
 //!   Over its own pane's centre, or a tab strip, nothing moves: a strip
@@ -54,7 +56,7 @@ const HOME_DROP: &str = "tile-drop-home";
 /// The drop targets that show where a drag lands themselves, by drawing
 /// the panes as it would leave them: the host draws no highlight over them.
 /// Others (a workspace's "+") keep theirs.
-pub const DRAG_DRAWN: [&str; 2] = ["tile-drop", HOME_DROP];
+pub const DRAG_DRAWN: [&str; 3] = ["tile-drop", "tab-strip", HOME_DROP];
 
 /// What's dragged, and where it would land if dropped now.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,7 +114,7 @@ impl RefHover {
 pub(super) enum Over {
     /// Where it is: nothing moves.
     Home,
-    /// Beside a pane (or on its centre: a pane swaps with it, a tab joins it).
+    /// Beside a pane (or on its header/centre: joins it as tab(s)).
     Pane(u32, DropEdge),
     /// Nowhere: over none of the zones (a workspace's tab, say). A pane is
     /// lifted out until it's over one again.
@@ -154,6 +156,33 @@ pub(super) fn put_reference(
     *next_id += 1;
     let id = new.id;
     tree.insert(target, new, axis, before, next_id).then_some(id)
+}
+
+/// Merge pane `source` into pane `target` as tab(s), removing `source` from
+/// `tree` (its neighbours fill its space). All of `source`'s tabs move over in
+/// strip order, with its shown tab brought to the front. Returns whether
+/// anything moved (false for the sidebar, the same pane, or a missing pane).
+pub(super) fn merge_pane_into(tree: &mut Tile, source: u32, target: u32) -> bool {
+    if source == target {
+        return false;
+    }
+    let valid = tree.pane(source).is_some_and(|p| !p.holds_sidebar())
+        && tree.pane(target).is_some_and(|p| !p.holds_sidebar());
+    if !valid {
+        return false;
+    }
+    let Some(moved) = tree.take(source) else {
+        return false;
+    };
+    let Some(to) = tree.pane_mut(target) else {
+        return false;
+    };
+    let (tabs, shown_ix) = moved.into_tabs();
+    let base = to.tab_count();
+    for (offset, tab) in tabs.into_iter().enumerate() {
+        to.insert_tab(base + offset, tab, offset == shown_ix);
+    }
+    true
 }
 
 /// Tab `ix` of pane `from` dropped on pane `target`'s `edge`, in `tree`: a
@@ -240,8 +269,12 @@ impl Tiling {
             Source::Tab(pane, ix)
         };
         let target = state.over.as_ref().and_then(|(action, edge)| {
-            let target: u32 = action.strip_prefix("tile-drop:")?.parse().ok()?;
-            Some((target, *edge))
+            if let Some(target) = action.strip_prefix("tile-drop:") {
+                Some((target.parse().ok()?, *edge))
+            } else {
+                let target: u32 = action.strip_prefix("tab-strip:")?.parse().ok()?;
+                Some((target, DropEdge::Center))
+            }
         });
         let home = state.over.as_ref().is_some_and(|(action, _)| action == HOME_DROP);
         let over = match (source, target) {
@@ -314,16 +347,10 @@ impl Tiling {
             Source::Pane(pane) => pane,
         };
         match split_of(edge) {
-            // The two swap what they show: the glass marks where it goes.
+            // Merge into the target pane as tab(s): the glass marks where it goes.
             None => {
-                let shown = |t: &Tile, id| t.pane(id).map(|p| (p.show.clone(), p.name.clone()));
-                let (Some(a), Some(b)) = (shown(&tree, pane), shown(&tree, target)) else {
+                if !merge_pane_into(&mut tree, pane, target) {
                     return Some(home);
-                };
-                for (id, (show, name)) in [(pane, b), (target, a)] {
-                    if let Some(p) = tree.pane_mut(id) {
-                        (p.show, p.name) = (show, name);
-                    }
                 }
                 Some(Dragged { tree, glass: Some(target) })
             }
@@ -411,7 +438,8 @@ impl Tiling {
             Source::Tab(pane, _) => (pane, self.root.clone()),
             Source::Reference => return Some(self.reference_zones(&self.root, titlebar)),
         };
-        let (_, [x0, y0, x1, y1]) = self.root.rects().into_iter().find(|(id, _)| *id == pane)?;
+        let (_, home_rect @ [x0, y0, x1, y1]) =
+            self.root.rects().into_iter().find(|(id, _)| *id == pane)?;
         // A pane's home is where it was; a tab's, its strip (the pane's
         // island gap and frame, then the strip).
         let home = |row: El| match source {
@@ -427,7 +455,81 @@ impl Tiling {
                 .child(div().flex_none().w_frac(x0))
                 .child(div().flex_none().w_frac(x1 - x0).h_full().drop_target(HOME_DROP)),
         );
-        Some(div().size_full().relative().child(Self::drop_zones(&lifted)).child(home))
+        let headers = Self::header_zones(&lifted, home_rect, source, titlebar);
+        Some(
+            div()
+                .size_full()
+                .relative()
+                .child(Self::drop_zones(&lifted))
+                .children(headers)
+                .child(home),
+        )
+    }
+
+    /// Header/tab-strip zones over `lifted` so dragging a pane or tab onto
+    /// another pane's header merges it as a tab rather than splitting above it.
+    /// Excludes any part covered by a dragged pane's `home_rect` so a thin
+    /// header strip can't out-compete the larger `HOME_DROP` zone by area.
+    fn header_zones(
+        lifted: &Tile,
+        [hx0, hy0, hx1, hy1]: [f32; 4],
+        source: Source,
+        titlebar: bool,
+    ) -> Vec<El> {
+        let mut out = Vec::new();
+        for (id, [px0, py0, px1, _]) in lifted.rects() {
+            let Some(p) = lifted.pane(id) else { continue };
+            if p.holds_sidebar() || matches!(source, Source::Tab(from, _) if from == id) {
+                continue;
+            }
+            let top = titlebar && py0 <= 0.;
+            let header = match (p.tab_count() > 1, top) {
+                (true, _) => TAB_STRIP_H + SUB_HEADER_H,
+                (false, true) => TITLEBAR_H,
+                (false, false) => PANE_HEADER_H,
+            };
+            let strip_h = ISLAND_GAP / 2. + 1. + header + HEADER_SLACK;
+            let mut spans = Vec::new();
+            let overlaps_home =
+                matches!(source, Source::Pane(_)) && py0 >= hy0 - 1e-4 && py0 < hy1 - 1e-4;
+            if overlaps_home {
+                if px0 < hx0 - 1e-4 {
+                    spans.push((px0, px1.min(hx0)));
+                }
+                if px1 > hx1 + 1e-4 {
+                    spans.push((px0.max(hx1), px1));
+                }
+            } else {
+                spans.push((px0, px1));
+            }
+            for (sx0, sx1) in spans {
+                if sx1 - sx0 <= 1e-4 {
+                    continue;
+                }
+                out.push(
+                    div()
+                        .absolute()
+                        .inset(0.)
+                        .flex_col()
+                        .child(div().flex_none().h_frac(py0))
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex_row()
+                                .h(strip_h)
+                                .child(div().flex_none().w_frac(sx0))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w_frac(sx1 - sx0)
+                                        .h_full()
+                                        .drop_target(action("tab-strip", id)),
+                                ),
+                        ),
+                );
+            }
+        }
+        out
     }
 
     /// The zones while a reference dragged in shows where it would go: one

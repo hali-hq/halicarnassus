@@ -15,15 +15,20 @@ fn archived_threads_close_their_panes_but_not_the_last() {
 }
 
 #[test]
-fn drop_moves_and_swaps() {
+fn drop_moves_and_merges() {
     let mut t = Tiling::default();
     t.root.insert(3, conv(10), Axis::Horizontal, false, &mut t.next_id.clone());
     // Move the sidebar (2) below pane 10.
-    t.drop_pane(2, 10, DropEdge::Bottom);
+    assert!(t.drop_pane(2, 10, DropEdge::Bottom));
     assert_eq!(ids(&t), vec![3, 10, 2]);
-    // Swap 3 and 2's contents.
-    t.drop_pane(3, 2, DropEdge::Center);
-    assert_eq!(t.root.pane(3).unwrap().show, SIDEBAR);
+    // The sidebar takes no tabs.
+    assert!(!t.drop_pane(3, 2, DropEdge::Center));
+    assert_eq!(ids(&t), vec![3, 10, 2]);
+    // Drop pane 10 onto pane 3's center: merges into pane 3 as a tab.
+    assert!(t.drop_pane(10, 3, DropEdge::Center));
+    assert_eq!(ids(&t), vec![3, 2]);
+    assert_eq!(t.root.pane(3).unwrap().tab_shows(), ["thread:", "thread:t10"]);
+    assert_eq!(t.root.pane(3).unwrap().current_tab(), 1);
 }
 
 #[test]

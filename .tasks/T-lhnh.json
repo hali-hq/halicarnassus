@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796055022,
+      "by": "Paulius Imbrasas",
+      "text": "Review round (Neon + Astra, 2026-11-30), added to the spec:\n- **Interests by name:** today's `Interest` filters by topic enum and thread ids only (`halicarnassus.wit:3744`). Add a way to name shared topics in an interest, and invalidate each view separately, so a change under one name doesn't wake subscribers of the others.\n- **Names:** namespaced and versioned by convention (`hal.allowance/v1`); the host stamps who published each value, so no plugin can write under another's identity.\n- **Order:** `published(topic)` is sorted by (plugin, key), so consumers don't reorder.\n- **Limits:** bound name and key length, value size and total bytes per plugin; going over is refused with an error the publisher sees, not dropped silently.\n- **Events:** coalesce changes by name, at most once a frame; no event for an identical republish; one invalidation when a plugin's values are withdrawn, it unloads or it crashes. Ignore late publishes from a replaced plugin instance.\n- **Echo:** a change event is for rereading only. Consumers must not refresh or republish in response (document it in the SDK); the host's loop detector applies.\n- Checked what's there: `extend` mounts panels, `import-offer` feeds a host operation, and `call-plugin` has no reply, so none of them covers this.",
+      "thread": "Usage Dashboard Plugin Design"
+    }
+  ],
   "created": 1796053926,
   "description": "General host plumbing for \"many plugins feed one view\", so the host needn't learn each domain (first user: the allowance dashboard, T-xuwc). Decided in thread \"Usage allowance dashboard design\" (2026-11-30).\n\n**API (WIT + SDK):**\n- `host::publish(topic, key, json)`: store the latest value for (calling plugin, topic, key). An empty value withdraws it.\n- `host::published(topic) -> list<(plugin, key, json)>`: everything published under a topic.\n- A new interest topic, so subscribers get one event per frame at most when a topic they follow changes, and render again.\n- A plugin's values are dropped when it unloads or is disabled (like mentionables), with a change event.\n\n**Why not domain registries:** `agent_provide` and `import_offer` live in the host because the host acts on that data (routes threads, makes threads). Allowance data only passes between plugins, so it gets general plumbing, not its own WIT records. This is the general form of `publish_catalog`, `set_mentionables` and `import_offer`.\n\n**Rejected:** finishing T-jd3g's call answers plus an `implements` marker (pull only; emitters can't say \"refresh finished\" without polling), and plugin-only pushes to a fixed id (one consumer; no rediscovery after a reload). Requests to the publisher still go through `call_plugin`, fire-and-forget: the result comes back as a publication.\n\n**Mind:** cap value size and the number of keys per plugin; no event when a value is republished unchanged (no echo loops); nothing on the main thread beyond a map update.",
   "id": "T-lhnh",
@@ -11,5 +18,5 @@
   "size": "m",
   "status": "todo",
   "title": "Shared topics: plugins publish retained JSON that other plugins read",
-  "updated": 1796053926
+  "updated": 1796055022
 }

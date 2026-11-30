@@ -3,32 +3,34 @@
 use super::*;
 
 impl Tiling {
-    pub(super) fn drop_pane(&mut self, source: u32, target: u32, edge: DropEdge) {
+    pub(super) fn drop_pane(&mut self, source: u32, target: u32, edge: DropEdge) -> bool {
         if source == target || self.root.pane(source).is_none() || self.root.pane(target).is_none()
         {
-            return;
+            return false;
         }
         let Some((axis, before)) = split_of(edge) else {
-            // Swap what the two panes show (and the names the user gave it).
-            let shown = |p: &Pane| (p.show.clone(), p.name.clone());
-            let (Some(a), Some(b)) =
-                (self.root.pane(source).map(shown), self.root.pane(target).map(shown))
-            else {
-                return;
-            };
-            for (id, (show, name)) in [(source, b), (target, a)] {
-                if let Some(pane) = self.root.pane_mut(id) {
-                    pane.show = show;
-                    pane.name = name;
-                }
+            if !merge_pane_into(&mut self.root, source, target) {
+                return false;
+            }
+            self.recent.retain(|&id| id != source);
+            if self.menu == Some(source) {
+                self.menu = None;
+            }
+            if self.confirm_close == Some(source) {
+                self.confirm_close = None;
+            }
+            if self.tab_menu.as_ref().is_some_and(|m| m.pane == source) {
+                self.tab_menu = None;
             }
             self.focus(target);
-            return;
+            return true;
         };
         if let Some(pane) = self.root.take(source) {
             self.root.insert(target, pane, axis, before, &mut self.next_id);
             self.focus(source);
+            return true;
         }
+        false
     }
 
     /// Handle a tiling event. Returns whether the tree changed (and so needs saving).
@@ -59,6 +61,11 @@ impl Tiling {
                 {
                     return self.drop_tab_out(tab, target, drop.edge);
                 }
+                if let Some(target) =
+                    drop.action.strip_prefix("tab-strip:").and_then(|s| s.parse().ok())
+                {
+                    return self.drop_tab_out(tab, target, DropEdge::Center);
+                }
                 let Some((to_pane, to)) = pane_and_tab(&drop.action, "tab-drop:") else {
                     return false;
                 };
@@ -87,12 +94,14 @@ impl Tiling {
                 let pane = |s: &str, prefix: &str| {
                     s.strip_prefix(prefix).and_then(|s| s.parse::<u32>().ok())
                 };
-                match (pane(&drop.payload, "pane:"), pane(&drop.action, "tile-drop:")) {
-                    (Some(source), Some(target)) => {
+                let target = pane(&drop.action, "tile-drop:")
+                    .map(|t| (t, drop.edge))
+                    .or_else(|| pane(&drop.action, "tab-strip:").map(|t| (t, DropEdge::Center)));
+                match (pane(&drop.payload, "pane:"), target) {
+                    (Some(source), Some((target, edge))) => {
                         // What it showed is what this does: done with it.
                         self.drag = None;
-                        self.drop_pane(source, target, drop.edge);
-                        true
+                        self.drop_pane(source, target, edge)
                     }
                     _ => false,
                 }

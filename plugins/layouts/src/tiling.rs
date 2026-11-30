@@ -3,7 +3,7 @@
 //! Each pane shows a reference: `thread:<id>` (a conversation), `panel:<id>`
 //! (any plugin's panel), or anything else a plugin can show (`file:`,
 //! `terminal:`…). Drag a pane by its name onto another pane's edge to move it
-//! there, or onto its center to swap the two; drag a divider to resize; use the
+//! there, or onto its header or center to make it a tab; drag a divider to resize; use the
 //! pane's buttons and menu to split, close or change what it shows.
 //! ⌘P adds a ghost pane that the arrow keys move about, like a tiling window
 //! manager (see `move_ghost`); Enter puts it there and opens its picker.
@@ -279,6 +279,16 @@ impl Pane {
         self.back = tab.back;
         self.forward = tab.forward;
         self.name = tab.name;
+    }
+
+    /// Consume the pane into all of its tabs in strip order, plus the index of
+    /// the shown one.
+    fn into_tabs(mut self) -> (Vec<Tab>, usize) {
+        let shown = self.take_shown();
+        let at = self.at;
+        let mut all = self.tabs;
+        all.insert(at, shown);
+        (all, at)
     }
 
     /// Show tab `ix`. Returns whether it changed.

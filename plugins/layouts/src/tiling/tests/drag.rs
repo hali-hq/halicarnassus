@@ -48,6 +48,7 @@ fn a_drag_is_a_pane_and_where_it_would_land() {
     t.drag = drag(Over::Home);
     let over = |action, edge| t.mouse_drag(&state("pane:10", Some((action, edge))));
     assert_eq!(over("tile-drop:11", DropEdge::Right), drag(Over::Pane(11, DropEdge::Right)));
+    assert_eq!(over("tab-strip:11", DropEdge::Top), drag(Over::Pane(11, DropEdge::Center)));
     assert_eq!(over("tile-drop-home", DropEdge::Center), drag(Over::Home));
     // Over something else of ours (a workspace tab): lifted out of here.
     assert_eq!(over("ws-drop:1", DropEdge::Left), drag(Over::Nothing));
@@ -109,7 +110,7 @@ fn what_a_pane_drag_shows_is_what_dropping_it_does() {
             t.drag = Some(MouseDrag { source: Source::Pane(pane), over: Over::Pane(target, edge) });
             let shown = t.dragged().unwrap();
             // The glass is on the pane it lands in: itself beside the
-            // target, or the target it swaps with.
+            // target, or the target it merges into.
             let glass = if edge == DropEdge::Center { target } else { pane };
             assert_eq!(shown.glass, Some(glass), "{pane} onto {target} {edge:?}");
             t.drop_pane(pane, target, edge);
@@ -179,13 +180,80 @@ fn the_zones_are_the_panes_without_the_dragged_one_and_its_home() {
     };
     assert_eq!(
         targets(t.drag_zones(Source::Pane(10), true).unwrap()),
-        ["tile-drop-home", "tile-drop:11", "tile-drop:2", "tile-drop:3"]
+        [
+            "tab-strip:11",
+            "tab-strip:3",
+            "tile-drop-home",
+            "tile-drop:11",
+            "tile-drop:2",
+            "tile-drop:3"
+        ]
     );
-    // A tab: every pane, its own too, and its strip as its home.
+    // A tab: every pane, its own too, its strip as its home, and other
+    // non-sidebar panes' headers.
     assert_eq!(
         targets(t.drag_zones(Source::Tab(11, 0), true).unwrap()),
-        ["tile-drop-home", "tile-drop:10", "tile-drop:11", "tile-drop:2", "tile-drop:3"]
+        [
+            "tab-strip:10",
+            "tab-strip:3",
+            "tile-drop-home",
+            "tile-drop:10",
+            "tile-drop:11",
+            "tile-drop:2",
+            "tile-drop:3",
+        ]
     );
+}
+
+#[test]
+fn dropping_a_pane_onto_another_merges_its_tabs_and_removes_it() {
+    // Multi-tab pane (11: t11 · [t12] · t13) dropped onto pane 10's header.
+    let mut t = with_tabs();
+    let changed = t.handle(&UiEvent::Dropped(DropInfo {
+        action: "tab-strip:10".into(),
+        payload: "pane:11".into(),
+        edge: DropEdge::Top,
+    }));
+    assert!(changed);
+    assert_eq!(ids(&t), vec![2, 3, 10]);
+    let ten = t.root.pane(10).unwrap();
+    assert_eq!(ten.tab_shows(), ["thread:t10", "thread:t11", "thread:t12", "thread:t13"]);
+    // The dragged pane's active tab (t12) stays shown.
+    assert_eq!(ten.current_tab(), 2);
+    assert_eq!(ten.show, "thread:t12");
+    assert_eq!(t.focused(), 10);
+    // Sidebar refuses pane merges, both as preview and on drop.
+    let mut t = three_panes();
+    t.drag = Some(MouseDrag { source: Source::Pane(10), over: Over::Pane(2, DropEdge::Center) });
+    let shown = t.dragged().unwrap();
+    assert_eq!(shown.glass, None);
+    assert_eq!(shown.tree.rects(), t.root.rects());
+    assert!(!t.drop_pane(10, 2, DropEdge::Center));
+    assert_eq!(ids(&t), vec![2, 3, 10, 11]);
+}
+
+#[test]
+fn header_zone_is_omitted_when_covered_by_dragged_panes_home() {
+    // Pane 3 stacked vertically above pane 10 (no sidebar): when 3 is lifted,
+    // 10's header at y=0 sits inside 3's home, so no tab-strip:10 is emitted
+    // to steal from HOME_DROP.
+    let mut t = Tiling::default();
+    t.close(2);
+    let mut next = t.next_id;
+    t.root.insert(3, conv(10), Axis::Vertical, false, &mut next);
+    t.next_id = next;
+    let targets: Vec<_> = t
+        .drag_zones(Source::Pane(3), true)
+        .unwrap()
+        .into_nodes()
+        .iter()
+        .flat_map(|n| n.on.iter())
+        .filter(|h| h.event == EventKind::Drop)
+        .map(|h| h.action.clone())
+        .collect();
+    assert!(!targets.iter().any(|a| a == "tab-strip:10"));
+    assert!(targets.iter().any(|a| a == "tile-drop-home"));
+    assert!(targets.iter().any(|a| a == "tile-drop:10"));
 }
 
 #[test]
