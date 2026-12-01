@@ -2,13 +2,13 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- One window: the app keeps one set of connections (AppModel). -->
+	<!-- One window: the app keeps one set of connections (the Hub). -->
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
 		<false/>
 	</dict>
-	<!-- What the app browses for once Bonjour comes in (stage 2): the core's mdns_service(). -->
+	<!-- What the app browses for: the core's mdns_service(). -->
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_halicarnassus._tcp</string>

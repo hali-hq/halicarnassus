@@ -6,8 +6,9 @@ connection, encryption, state, path choice and markdown. The Swift side only
 adds what iOS has to do itself (TCP sockets, timers, the Keychain, network
 changes) and the screens.
 
-So far (stage 1 of T-rbdz): pairing by pasting the pairing code, and a plain
-screen with the connection state and the Mac's projects.
+So far (stages 1 and 2 of T-rbdz): pairing by pasting the pairing code,
+several Macs, the drawer and each project's hub with its threads. The
+conversation itself (stage 3) and plugin panels (stage 4) are placeholders.
 
 - `Hal/`: the app.
   - `SocketTransport.swift`: the core's sockets on `NWConnection`: reads in
@@ -15,9 +16,22 @@ screen with the connection state and the Mac's projects.
     `SocketTransport.kt`.
   - `CredentialStore.swift`: the paired Macs, in Android's layout. Tokens in
     the Keychain (this device only, after first unlock), the rest in defaults.
-  - `MacConnection.swift`: one Mac's `HalClient` and the core's `Platform`.
-  - `AppModel.swift`: the paired Mac, a pairing under way, network changes.
-  - `PairView.swift`, `HomeView.swift`: the screens.
+  - `Network.swift`: which networks the phone is on (`NWPathMonitor`, and
+    Tailscale by its addresses) and Bonjour discovery of paired Macs
+    (`NWBrowser`, resolved with DNS-SD), fed to the core, which picks the path.
+  - `Machine.swift`: one Mac's `HalClient`, its state and the core's `Platform`.
+  - `Hub.swift`, `MachineRegistry.swift`: every paired Mac, the one chosen, a
+    pairing under way, the networks and the app's comings and goings.
+  - `Navigation.swift`: the hub under everything, the conversation sliding
+    over it (drag it right from anywhere to slide it away), the drawer over
+    both, Settings and pairing another Mac as sheets.
+  - `Drawer.swift`, `ProjectHubScreen.swift`, `ThreadRows.swift`,
+    `ProjectTabPrefs.swift`: the drawer, a project's hub (its threads,
+    subthreads folded, the folds kept per Mac) and what it remembers.
+  - `ThreadScreen.swift`, `ProjectPanelView.swift`: placeholders that stages 3
+    and 4 replace.
+  - `PairView.swift`, `SettingsView.swift`, `Common.swift`, `Theme.swift`: the
+    other screens and shared pieces.
 - `HalTests/`: unit tests (the credential store, a disposed connection
   letting go of its core).
 - `HalUITests/`: the UI tests `smoke-test.sh` runs.
@@ -120,12 +134,17 @@ mobile/ios/smoke-test.sh --shots <dir>    # also screenshots of each step, light
 
 It builds the core, the fake host and the app, then uses a Simulator device
 of its own, `hal-ios-smoke` (made the first time on the newest iOS runtime),
-booted headless. It starts the fake host on a free port and runs the unit
-tests and the pairing UI test: a bad code is refused, pairing compares the
-codes, the Mac's projects show, the app reconnects after a restart with the
-token it kept, and unpairing goes back to pairing. It also checks the screen
-for a store that can't be read (`-hal-unreadable`, debug builds). It shuts the
-device down and stops the fake host when it's done.
+booted headless. It starts two fake hosts on free ports ("Fake Mac" and
+"Studio Mac") and runs the unit tests (Bonjour discovery among them: it
+advertises a service through the Mac's mDNS) and the UI tests: a bad code is
+refused, pairing compares the codes, the drawer shows the Mac's projects, the
+second Mac pairs from the drawer and the two switch, a project's hub folds its
+subthread and unfolds it, a thread slides over the hub and is dragged away,
+after a restart the app reconnects to both with the tokens it kept and the
+fold is kept, and unpairing each Mac in Settings ends on the pairing screen.
+It also checks the screen for a store that can't be read (`-hal-unreadable`,
+debug builds). It shuts the device down and stops the fake hosts when it's
+done.
 
 The device stays between runs, shut down. To remove it:
 

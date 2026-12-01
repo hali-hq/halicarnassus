@@ -2,7 +2,7 @@
 //! without a real host: made-up projects and threads, replies that stream in
 //! word by word, permission prompts and questions to answer, images both ways.
 //!
-//! `cargo run -p fake-host -- [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--chunk-ms 60] [--late-catalog <secs>]`
+//! `cargo run -p fake-host -- [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--chunk-ms 60] [--late-catalog <secs>] [--extra-projects <n>]`
 //! prints the pairing text to paste into the app (and an `adb shell input text`
 //! command that types it), and pairs without asking ("Allow" after 2 s).
 //! State lives in memory (`--devices <file>` keeps paired devices): restart
@@ -24,6 +24,8 @@
 //! connection's Welcome has an empty catalog and mounts are refused as not
 //! offered (`ViewGone` with `not_offered`), until the full catalog follows
 //! that many seconds later and the app mounts its views again.
+//! `--extra-projects <n>` adds that many empty projects after the seeded
+//! ones, for a project list long enough to scroll.
 //!
 //! `--misbehave <how>` makes every connection break the rules, as something
 //! on the local network pretending to be the Mac might, to check the app
@@ -94,6 +96,7 @@ fn main() {
     let mut devices = None;
     let mut host_name = None;
     let mut seed_outbox = false;
+    let mut extra_projects = 0usize;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -105,6 +108,10 @@ fn main() {
             "--devices" => devices = args.next(),
             "--name" => host_name = Some(args.next().expect("--name <host name>")),
             "--outbox" => seed_outbox = true,
+            "--extra-projects" => {
+                extra_projects =
+                    args.next().and_then(|n| n.parse().ok()).expect("--extra-projects <n>");
+            }
             "--misbehave" => {
                 let how = match args.next().as_deref() {
                     Some("huge") => Misbehave::Huge,
@@ -126,7 +133,7 @@ fn main() {
             }
             _ => {
                 eprintln!(
-                    "usage: fake-host [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--chunk-ms 60] [--late-catalog <secs>] [--misbehave huge|deflate|redirect|refusal|pings]"
+                    "usage: fake-host [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--outbox] [--chunk-ms 60] [--late-catalog <secs>] [--extra-projects <n>] [--misbehave huge|deflate|redirect|refusal|pings]"
                 );
                 std::process::exit(2);
             }
@@ -147,6 +154,16 @@ fn main() {
         lan: Some(lan),
     };
     let mut world = World::new(code);
+    // Empty projects after the seeded ones, for a list that has to scroll.
+    for n in 1..=extra_projects {
+        world.projects.push(Project {
+            path: format!("/Users/demo/extra-{n:02}"),
+            name: format!("extra project {n:02}"),
+            icon: None,
+            threads: vec![],
+            git: Some(false),
+        });
+    }
     if seed_outbox {
         world.thread_mut("t-backoff").outbox = vec![
             Outgoing {

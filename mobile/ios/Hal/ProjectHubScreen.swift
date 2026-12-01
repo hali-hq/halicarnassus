@@ -1,0 +1,462 @@
+import SwiftUI
+
+/// A project's home (Android's `ProjectHubScreen`): its threads (searchable,
+/// sortable, subthreads folded under their parents) and its project-wide
+/// plugin panels, switched with a floating tab bar at the bottom (hidden
+/// when the project has none). It sits under the open conversation; the
+/// menu button and the project's name open the drawer over it.
+struct ProjectHubScreen: View {
+    let machine: Machine
+    let project: String
+    let showMacName: Bool
+    let tabPrefs: ProjectTabPrefs
+    /// The conversation open on this Mac, lightly highlighted in the list.
+    let activeThreadId: String?
+    /// The tab the last project's hub was on: this one opens on it too, once
+    /// it offers it.
+    let carriedTab: String?
+    /// The user picked a tab: the next project's hub opens on it too.
+    let onTabPicked: (String) -> Void
+    let onOpenDrawer: () -> Void
+    let onOpenThread: (String) -> Void
+    let onNewThread: () -> Void
+    /// The Mac no longer lists this project.
+    let onProjectGone: () -> Void
+
+    @State private var pickedTab: String?
+
+    var body: some View {
+        let projects = machine.projects
+        let info = projects.first { $0.path == project }
+        let name = info?.name ?? (project.trimmingTrailingSlashes as NSString).lastPathComponent
+        let panels = machine.projectPanels(project)
+        let order = resolveTabOrder(
+            saved: tabPrefs.order(hostId: machine.hostId, project: project),
+            available: [threadsTab] + panels.map(\.show))
+        let tabs = splitTabs(order)
+        let selected = (pickedTab ?? carriedTab).flatMap { order.contains($0) ? $0 : nil } ?? threadsTab
+        let selectedPanel = panels.first { $0.show == selected }
+        let barVisible = !panels.isEmpty
+        NavigationStack {
+            VStack(spacing: 0) {
+                ConnectionBanner(machine: machine)
+                ZStack(alignment: .bottom) {
+                    if let selectedPanel {
+                        ProjectPanelView(machine: machine, project: project, panel: selectedPanel)
+                    } else if let info {
+                        ThreadsTab(
+                            machine: machine, project: info, tabPrefs: tabPrefs,
+                            activeThreadId: activeThreadId, bottomRoom: barVisible ? 150 : 96,
+                            onOpenThread: onOpenThread)
+                    } else if projects.isEmpty && !machine.connection.isConnected {
+                        ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        EmptyState(title: Strings.threadsEmpty)
+                    }
+                    VStack(alignment: .trailing, spacing: 12) {
+                        if selectedPanel == nil && info != nil {
+                            NewThreadButton(action: onNewThread)
+                                .padding(.trailing, 16)
+                        }
+                        if barVisible {
+                            FloatingTabBar(
+                                machine: machine, project: info, tabs: tabs, panels: panels, selected: selected
+                            ) { tab in
+                                pickedTab = tab
+                                onTabPicked(tab)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .padding(.bottom, 8)
+                }
+                .frame(maxHeight: .infinity)
+            }
+            .background(HalColors.appBg)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(action: onOpenDrawer) { Image(systemName: "line.3.horizontal") }
+                        .accessibilityLabel(Strings.openDrawer)
+                        .accessibilityIdentifier("hub.drawer")
+                }
+                ToolbarItem(placement: .principal) {
+                    Button(action: onOpenDrawer) {
+                        HStack(spacing: 8) {
+                            if let info { ProjectAvatar(project: info, size: 26) }
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(name)
+                                    .font(.headline)
+                                    .foregroundStyle(HalColors.text)
+                                    .lineLimit(1)
+                                    .accessibilityIdentifier("hub.title")
+                                if let subtitle = selectedPanel?.title ?? (showMacName ? machine.displayName : nil) {
+                                    Text(subtitle)
+                                        .font(.caption2)
+                                        .foregroundStyle(HalColors.textFaint)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Image(systemName: "chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(HalColors.textFaint)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint(Strings.switchProject)
+                }
+            }
+            .toolbarBackground(HalColors.appBg, for: .navigationBar)
+        }
+        .onChange(of: projects.map(\.path)) { _, paths in
+            if !paths.isEmpty && !paths.contains(project) { onProjectGone() }
+        }
+    }
+}
+
+/// The Threads tab: a search field and the sort and filter chips, then the
+/// threads.
+private struct ThreadsTab: View {
+    let machine: Machine
+    let project: ProjectInfo
+    let tabPrefs: ProjectTabPrefs
+    let activeThreadId: String?
+    /// Room under the list for the floating controls.
+    let bottomRoom: CGFloat
+    let onOpenThread: (String) -> Void
+
+    @State private var query = ""
+    @State private var activeOnly = false
+
+    var body: some View {
+        let threads = machine.threads
+        let all = threadRows(project, threads)
+        let activeCount = all.count { isActiveThread($0.thread) }
+        let sort = tabPrefs.sort
+        let rows = hubThreadRows(
+            project, threads, query: query, sort: sort, activeOnly: activeOnly && activeCount > 0,
+            expanded: tabPrefs.expandedThreads(hostId: machine.hostId))
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                SearchField(query: $query)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        Menu {
+                            Picker(Strings.sortTitle, selection: Binding(get: { sort }, set: tabPrefs.setSort)) {
+                                ForEach(ThreadSort.allCases) { Text(Strings.sortLabel($0)).tag($0) }
+                            }
+                        } label: {
+                            HubChip(
+                                label: Strings.sortLabel(sort), selected: true,
+                                leading: "arrow.up.arrow.down", trailing: "chevron.down")
+                        }
+                        .accessibilityIdentifier("hub.sort")
+                        if activeCount > 0 {
+                            Button {
+                                activeOnly.toggle()
+                            } label: {
+                                HubChip(label: Strings.activeFilter(activeCount), selected: activeOnly)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(activeOnly ? .isSelected : [])
+                            .accessibilityIdentifier("hub.active")
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                }
+                Divider().overlay(HalColors.border)
+                ForEach(rows, id: \.thread.id) { row in
+                    HubThreadRow(
+                        row: row, selected: row.thread.id == activeThreadId,
+                        onToggleFold: {
+                            tabPrefs.setThreadExpanded(
+                                hostId: machine.hostId, threadId: row.thread.id, expand: row.isFolded,
+                                threads: threads)
+                        },
+                        onOpen: { onOpenThread(row.thread.id) })
+                    Divider().overlay(HalColors.border)
+                }
+                if rows.isEmpty {
+                    Text(all.isEmpty ? Strings.threadsEmpty : Strings.noMatches)
+                        .font(.subheadline)
+                        .foregroundStyle(HalColors.textFaint)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 24)
+                }
+            }
+            .padding(.bottom, bottomRoom)
+        }
+        .scrollDismissesKeyboard(.immediately)
+    }
+}
+
+private struct SearchField: View {
+    @Binding var query: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass").foregroundStyle(HalColors.textFaint)
+            TextField(Strings.searchThreads, text: $query)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .foregroundStyle(HalColors.text)
+                .accessibilityIdentifier("hub.search")
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(HalColors.textFaint)
+                }
+                .accessibilityLabel(Strings.cancel)
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(minHeight: 44)
+        .background(HalColors.surface, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(HalColors.border))
+    }
+}
+
+private struct HubChip: View {
+    let label: String
+    let selected: Bool
+    var leading: String?
+    var trailing: String?
+
+    var body: some View {
+        let tint = selected ? HalColors.accent : HalColors.textMuted
+        HStack(spacing: 6) {
+            if let leading { Image(systemName: leading).font(.caption) }
+            Text(label).font(.subheadline.weight(selected ? .semibold : .medium))
+            if let trailing { Image(systemName: trailing).font(.caption2.weight(.semibold)) }
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 12)
+        .frame(minHeight: 34)
+        .background(selected ? HalColors.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(selected ? HalColors.accent.opacity(0.45) : HalColors.border))
+    }
+}
+
+/// A thread in the hub: its title and how long ago, then its state, branch
+/// and model, its background work and turn state, and the fold of its
+/// subthreads at the bottom right.
+private struct HubThreadRow: View {
+    let row: ThreadRow
+    let selected: Bool
+    let onToggleFold: () -> Void
+    let onOpen: () -> Void
+
+    var body: some View {
+        let thread = row.thread
+        HStack(alignment: .bottom, spacing: 8) {
+            Button(action: onOpen) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(thread.title ?? Strings.untitledThread)
+                            .font(.body.weight(thread.unseen || thread.needsInput ? .semibold : .medium))
+                            .foregroundStyle(HalColors.text)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if thread.background {
+                            Image(systemName: "bell.slash")
+                                .font(.caption)
+                                .foregroundStyle(HalColors.textFaint)
+                        }
+                        Text(shortRelativeTime(thread.updatedAt))
+                            .font(.caption)
+                            .foregroundStyle(HalColors.textFaint)
+                    }
+                    HStack(spacing: 8) {
+                        ThreadMeta(thread: thread)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if hasBackgroundWork(thread) { BackgroundStatusChips(thread: thread) }
+                        if isActiveThread(thread) { ThreadStatusIcon(thread: thread) }
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityIdentifier("hub.thread")
+            if row.subthreads > 0 {
+                SubthreadFoldButton(row: row, action: onToggleFold)
+            }
+        }
+        .padding(.leading, 16 + CGFloat(row.depth) * 18)
+        .padding(.trailing, 16)
+        .padding(.vertical, 12)
+        .frame(minHeight: 64)
+        .background(thread.needsInput ? HalColors.warningSoft : selected ? HalColors.selection : .clear)
+    }
+}
+
+/// The pill on a parent thread: folds its subthreads, or shows how many are hidden.
+private struct SubthreadFoldButton: View {
+    let row: ThreadRow
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 2) {
+                Image(systemName: row.isFolded ? "chevron.right" : "chevron.down")
+                    .font(.caption.weight(.semibold))
+                if row.isFolded { Text("\(row.hidden)").font(.caption) }
+            }
+            .foregroundStyle(HalColors.textMuted)
+            .padding(.horizontal, 8)
+            .frame(minWidth: 34, minHeight: 28)
+            .background(HalColors.surfaceRaised, in: Capsule())
+            .overlay(Capsule().strokeBorder(HalColors.border))
+            // A bigger target than it looks.
+            .padding(8)
+            .contentShape(Rectangle())
+            .padding(-8)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(row.isFolded ? Strings.expandSubthreads(row.hidden) : Strings.collapseSubthreads)
+        .accessibilityIdentifier("hub.fold")
+    }
+}
+
+/// A thread's state pill, branch and model, when it has any.
+private struct ThreadMeta: View {
+    let thread: ThreadInfo
+
+    var body: some View {
+        let status: (String, Color)? =
+            thread.needsInput
+            ? (Strings.hubWaiting, HalColors.warning) : thread.running ? (Strings.hubRunning, HalColors.info) : nil
+        let branch = thread.branch.flatMap { $0.isEmpty ? nil : $0 }
+        let model = thread.modelName.flatMap { $0.isEmpty ? nil : $0 }
+        HStack(spacing: 6) {
+            if let (label, color) = status {
+                Text(label)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(color)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(color.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+            }
+            if let branch {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 10))
+                    .foregroundStyle(HalColors.textFaint)
+                Text(branch)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(HalColors.textFaint)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            if let model {
+                if branch != nil { Text("·").font(.caption).foregroundStyle(HalColors.textFaint) }
+                Text(model)
+                    .font(.caption)
+                    .foregroundStyle(HalColors.textFaint)
+                    .lineLimit(1)
+            }
+        }
+    }
+}
+
+/// The floating `+ New thread` button.
+private struct NewThreadButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label(Strings.newThread, systemImage: "plus")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(HalColors.onAccent)
+                .padding(.leading, 18)
+                .padding(.trailing, 22)
+                .frame(height: 52)
+                .background(HalColors.accent, in: Capsule())
+                .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("hub.newThread")
+    }
+}
+
+/// The floating capsule of tabs: Threads and the project's panels, `More`
+/// taking the last slot when they don't all fit.
+private struct FloatingTabBar: View {
+    let machine: Machine
+    let project: ProjectInfo?
+    let tabs: (bar: [String], overflow: [String])
+    let panels: [PanelInfo]
+    let selected: String
+    let onSelect: (String) -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(tabs.bar, id: \.self) { tab in
+                Button {
+                    onSelect(tab)
+                } label: {
+                    slot(title: title(tab), selected: tab == selected) { icon(tab) }
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(tab == selected ? .isSelected : [])
+                .accessibilityIdentifier("hub.tab")
+            }
+            if !tabs.overflow.isEmpty {
+                Menu {
+                    ForEach(tabs.overflow, id: \.self) { tab in
+                        Button {
+                            onSelect(tab)
+                        } label: {
+                            Label {
+                                Text(title(tab))
+                            } icon: {
+                                icon(tab)
+                            }
+                        }
+                    }
+                } label: {
+                    slot(title: Strings.tabMore, selected: tabs.overflow.contains(selected)) {
+                        Image(systemName: "ellipsis")
+                    }
+                }
+                .accessibilityIdentifier("hub.tabMore")
+            }
+        }
+        .padding(4)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(HalColors.border))
+        .shadow(color: .black.opacity(0.15), radius: 10, y: 4)
+    }
+
+    private func title(_ tab: String) -> String {
+        tab == threadsTab ? Strings.tabThreads : panels.first { $0.show == tab }?.title ?? tab
+    }
+
+    @ViewBuilder private func icon(_ tab: String) -> some View {
+        if tab == threadsTab {
+            Image(systemName: "bubble.left.and.bubble.right")
+        } else {
+            PanelIcon(machine: machine, panel: panels.first { $0.show == tab })
+        }
+    }
+
+    private func slot(title: String, selected: Bool, @ViewBuilder icon: () -> some View) -> some View {
+        VStack(spacing: 2) {
+            icon().font(.system(size: 17))
+            Text(title).font(.caption2.weight(selected ? .semibold : .regular)).lineLimit(1)
+        }
+        .foregroundStyle(selected ? HalColors.accent : HalColors.textMuted)
+        .frame(width: 72, height: 48)
+        .background(selected ? HalColors.accentSoft : .clear, in: Capsule())
+        .contentShape(Capsule())
+    }
+}

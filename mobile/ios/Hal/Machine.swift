@@ -1,48 +1,89 @@
 import Foundation
 import Observation
 
-/// What a `MacConnection` tells the app about.
+/// What a `Machine` tells the `Hub` that owns it. On the main actor.
 @MainActor
-protocol MacConnectionOwner: AnyObject {
-    /// Pairing worked: keep it.
-    func paired(_ connection: MacConnection, pairing: Pairing)
-    /// The paired Mac's paths changed: keep these.
-    func pathsChanged(_ connection: MacConnection, paths: MacPaths)
+protocol MachineOwner: AnyObject {
+    /// `machine` paired (or paired again) with the Mac: keep `pairing`.
+    func paired(_ machine: Machine, pairing: Pairing)
+    /// Where the paired Mac can be reached changed: keep it.
+    func pathsChanged(_ machine: Machine, paths: MacPaths)
+    /// The user asked to forget this Mac.
+    func unpair(_ machine: Machine)
+}
+
+/// A paired Mac, as the screens see it: no token.
+struct PairedMac: Equatable {
+    var macId: String
+    var hostName: String
+    /// The Mac offers a Tailscale path (so turning Tailscale on can help).
+    var hasTailnet: Bool
+    /// Its last known local-network address (`ip:port`), if it offers one.
+    var lan: String?
+    /// Its Tailscale host (`name.ts.net:port`), if it offers one.
+    var tailnet: String?
+
+    init(_ pairing: Pairing) {
+        macId = pairing.paths.macId
+        hostName = pairing.hostName
+        hasTailnet = pairing.paths.tailnet != nil
+        lan = pairing.paths.lan
+        tailnet = pairing.paths.tailnet
+    }
 }
 
 /// One Mac: its own Rust core (`HalClient`) plus what it needs from iOS (TCP
-/// sockets, a timer). Android's `Machine`, so far only as much as pairing
-/// and the project list need.
+/// sockets, a timer; Bonjour comes from the `Hub`, shared by every Mac).
+/// Screens showing that Mac's projects and threads read its state and call
+/// its actions; the `Hub` keeps one per paired Mac, and one for a Mac being
+/// paired. Android's `Machine`, so far as far as the drawer and the project
+/// hub need (the thread screen and plugin views add to it).
 ///
 /// The core calls `wake` when something changed; one task takes the changes
 /// off the main actor (the core parses markdown there) and applies them on
 /// it, at most once a frame however fast a reply streams.
 @MainActor
 @Observable
-final class MacConnection {
+final class Machine: Identifiable {
     private(set) var connection: ConnectionState = .notPaired
     private(set) var projects: [ProjectInfo] = []
-    /// The Mac's name and id once paired (never the token).
-    private(set) var pairing: Pairing?
+    /// Every thread the Mac has told of, by id.
+    private(set) var threads: [String: ThreadInfo] = [:]
+    /// The Mac this is, once paired (no token).
+    private(set) var pairing: PairedMac?
     /// Something the user should know that isn't the connection.
     var problem: String?
 
     /// The pairing link being tried, while pairing.
     private(set) var pairingWith: PairingInfo?
+    /// Goes up with every plugin catalog the Mac sends (`projectPanels` reads it).
+    private(set) var catalogVersion = 0
 
-    @ObservationIgnored private weak var owner: MacConnectionOwner?
+    /// Which Machine this is: a Mac paired again gets a new one with the same `hostId`.
+    @ObservationIgnored let instanceId: Int
+    @ObservationIgnored private weak var owner: MachineOwner?
+    /// The pairing, token and all: it never leaves the Machine.
+    @ObservationIgnored private var saved: Pairing?
     @ObservationIgnored private let platform: PlatformBridge
-    /// Internal for the tests (a disposed connection lets go of its core).
+    /// Internal for the tests (a disposed machine lets go of its core).
     @ObservationIgnored let client: HalClient
     @ObservationIgnored private let transport: SocketTransport
     @ObservationIgnored private var started = false
-    @ObservationIgnored private var disposed = false
+    @ObservationIgnored private(set) var disposed = false
     /// Takes and applies the changes each wake announces.
     @ObservationIgnored private var changesTask: Task<Void, Never>?
 
-    init(owner: MacConnectionOwner, deviceName: String, saved: Pairing?) {
+    /// Each project's phone panels from the current catalog, as asked for.
+    @ObservationIgnored private var panelCache: [String: [PanelInfo]] = [:]
+
+    @ObservationIgnored private static var instances = 0
+
+    init(owner: MachineOwner, deviceName: String, saved: Pairing?) {
+        Self.instances += 1
+        instanceId = Self.instances
         self.owner = owner
-        pairing = saved
+        self.saved = saved
+        pairing = saved.map(PairedMac.init)
         platform = PlatformBridge()
         #if DEBUG
             // Debug builds also take test hosts outside the tailnet's rules
@@ -68,22 +109,60 @@ final class MacConnection {
         }
     }
 
+    nonisolated var id: ObjectIdentifier { ObjectIdentifier(self) }
+
     /// The Mac's id: the saved one, else the one being paired with.
-    var hostId: String { pairing?.paths.macId ?? pairingWith?.paths.macId ?? "" }
+    var hostId: String { saved?.paths.macId ?? pairingWith?.paths.macId ?? "" }
+
+    /// What the drawer and top bars call it.
+    var displayName: String { pairing?.hostName ?? hostId }
+
+    private func apply(_ changes: Changes) {
+        guard !disposed else { return }
+        if let state = changes.connection {
+            // Older Macs send no catalog: connected, what's known is all there is.
+            if state.isConnected && !connection.isConnected { catalogChanged() }
+            connection = state
+        }
+        if let projects = changes.projects { self.projects = projects }
+        if changes.catalog != nil { catalogChanged() }
+        if !changes.threads.isEmpty || !changes.removedThreads.isEmpty {
+            var next = threads
+            for id in changes.removedThreads { next[id] = nil }
+            for thread in changes.threads { next[thread.id] = thread }
+            threads = next
+        }
+    }
+
+    private func catalogChanged() {
+        panelCache.removeAll()
+        catalogVersion += 1
+    }
+
+    /// The phone panels `project`'s hub offers as tabs (the core picks them
+    /// from the Mac's catalog). Cheap to call from a view's body: it's asked
+    /// of the core once per catalog.
+    func projectPanels(_ project: String) -> [PanelInfo] {
+        _ = catalogVersion
+        if let cached = panelCache[project] { return cached }
+        guard !disposed, !project.isEmpty else { return [] }
+        let panels = client.panelsFor(project: project).filter { $0.scope == .project }
+        panelCache[project] = panels
+        return panels
+    }
+
+    // What the Hub fans out to every Mac
 
     func networkChanged(onLan: Bool, onTailnet: Bool) {
         guard !disposed else { return }
         client.networkChanged(onLan: onLan, onTailnet: onTailnet)
     }
 
-    /// The app came on screen.
+    /// The app came on screen (or the Mac was loaded while it is).
     func resume() {
         guard !disposed else { return }
-        if !started, let saved = pairing {
-            started = true
-            client.setServer(
-                paths: saved.paths,
-                credentials: .device(deviceId: saved.deviceId, token: Secret(text: saved.token)))
+        if !started && saved != nil {
+            connectSaved()
         } else {
             client.resume()
         }
@@ -95,7 +174,28 @@ final class MacConnection {
         client.pause()
     }
 
-    /// Pair with the Mac a pairing link names.
+    /// Bonjour (the Hub's) found this Mac at `addr`.
+    func lanFound(_ addr: String) {
+        guard !disposed else { return }
+        client.lanFound(addr: addr)
+    }
+
+    func lanLost() {
+        guard !disposed else { return }
+        client.lanLost()
+    }
+
+    // Pairing and the connection
+
+    private func connectSaved() {
+        guard let saved else { return }
+        started = true
+        client.setServer(
+            paths: saved.paths, credentials: .device(deviceId: saved.deviceId, token: Secret(text: saved.token)))
+    }
+
+    /// Pair with the Mac a pairing link names. Always on a new Machine: one
+    /// already paired with that Mac is left alone until this succeeds.
     func pair(_ link: PairingInfo) {
         guard !disposed else { return }
         pairingWith = link
@@ -109,9 +209,17 @@ final class MacConnection {
         client.confirmPairing(matches: matches)
     }
 
+    /// Forget this Mac: this device must pair with it again.
+    func unpair() { owner?.unpair(self) }
+
+    /// Try to connect again now (after a refusal too).
     func retry() {
         guard !disposed else { return }
-        client.retryNow()
+        if case .refused = connection, saved != nil {
+            connectSaved()
+        } else {
+            client.retryNow()
+        }
     }
 
     /// Call `done` on the main queue once the sockets closed so far are
@@ -138,23 +246,19 @@ final class MacConnection {
 
     // What the platform bridge hands over, on the main actor.
 
-    fileprivate func apply(_ changes: Changes) {
-        guard !disposed else { return }
-        if let state = changes.connection { connection = state }
-        if let projects = changes.projects { self.projects = projects }
-    }
-
     fileprivate func didPair(_ pairing: Pairing) {
         guard !disposed else { return }
-        self.pairing = pairing
+        saved = pairing
         pairingWith = nil
+        self.pairing = PairedMac(pairing)
         owner?.paired(self, pairing: pairing)
     }
 
     fileprivate func didChangePaths(_ paths: MacPaths) {
-        guard !disposed, var now = pairing, now.paths.macId == paths.macId else { return }
+        guard !disposed, var now = saved, now.paths.macId == paths.macId else { return }
         now.paths = paths
-        pairing = now
+        saved = now
+        pairing = PairedMac(now)
         owner?.pathsChanged(self, paths: paths)
     }
 }
@@ -164,7 +268,7 @@ final class MacConnection {
 /// returning: these hand everything to a queue, a timer or the main actor.
 private final class PlatformBridge: Platform, @unchecked Sendable {
     private let lock = NSLock()
-    private weak var owner: MacConnection?
+    private weak var owner: Machine?
     private var client: HalClient?
     private var transport: SocketTransport?
     private var timer: DispatchWorkItem?
@@ -172,7 +276,7 @@ private final class PlatformBridge: Platform, @unchecked Sendable {
     private var detached = false
 
     func attach(
-        _ owner: MacConnection, client: HalClient, transport: SocketTransport,
+        _ owner: Machine, client: HalClient, transport: SocketTransport,
         wake: AsyncStream<Void>.Continuation
     ) {
         lock.withLock {

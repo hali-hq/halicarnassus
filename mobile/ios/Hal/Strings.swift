@@ -38,10 +38,93 @@ enum Strings {
     static let pasteNew = String(localized: "Paste a new code")
     static let cancel = String(localized: "Cancel")
     static let unpair = String(localized: "Unpair")
-    static let projects = String(localized: "Projects")
-    static let noProjects = String(localized: "No projects yet")
     static let pairingNotSaved = String(localized: "This pairing couldn't be saved, so it lasts until the app closes:")
 
+    static let statusConnected = String(localized: "Connected")
+    static let statusConnecting = String(localized: "Connecting…")
+    static let statusPairing = String(localized: "Waiting for the Mac")
+    static let statusWaiting = String(localized: "Offline, retrying")
+    static let statusPaused = String(localized: "Paused")
+    static let statusRefused = String(localized: "Not allowed")
+    static let statusUnreachable = String(localized: "Unreachable")
+    static let statusNotPaired = String(localized: "Not paired")
+    static let pairAgain = String(localized: "Pair again")
+    static let unpairTitle = String(localized: "Unpair this phone?")
+    static let settings = String(localized: "Settings")
+    static let done = String(localized: "Done")
+    static let addMac = String(localized: "Pair another Mac")
+    static let macs = String(localized: "Macs")
+    static let openDrawer = String(localized: "Open drawer")
+    static let closeDrawer = String(localized: "Close drawer")
+    static let switchProject = String(localized: "Switch project")
+    static let drawerProjects = String(localized: "Projects")
+    static let drawerNeedsInput = String(localized: "Needs input")
+    static let drawerPanels = String(localized: "Panels")
+    static let projectsEmpty = String(localized: "No projects on your Mac yet")
+    static let projectNoThreads = String(localized: "No threads yet")
+    static let noProject = String(localized: "Pick a project")
+    static let noProjectBody = String(localized: "Open the drawer to choose a project on any of your Macs.")
+    static let threadsEmpty = String(localized: "No threads here yet")
+    static let noMatches = String(localized: "No matching threads")
+    static let untitledThread = String(localized: "New thread")
+    static let newThread = String(localized: "New thread")
+    static let searchThreads = String(localized: "Search threads")
+    static let sortRecent = String(localized: "Recent")
+    static let sortNeedsInput = String(localized: "Needs input")
+    static let sortRunning = String(localized: "Running first")
+    static let sortName = String(localized: "Name")
+    static let sortTitle = String(localized: "Sort threads")
+    static let hubWaiting = String(localized: "Waiting for you")
+    static let hubRunning = String(localized: "Running")
+    static let collapseSubthreads = String(localized: "Collapse subthreads")
+    static let tabThreads = String(localized: "Threads")
+    static let tabMore = String(localized: "More")
+    static let waitingPermission = String(localized: "Waiting for permission")
+    static let waitingAnswer = String(localized: "Waiting for your answer")
+    static let working = String(localized: "Working")
+    static let unseen = String(localized: "Finished")
+    static let ageNow = String(localized: "now")
+    static let back = String(localized: "Back")
+    static let threadComing = String(localized: "The conversation shows here soon.")
+    static let newThreadComing = String(localized: "Starting a thread from the phone comes soon.")
+    static let panelComing = String(localized: "Plugin panels show here soon.")
+
+    static func cantReach(_ host: String) -> String { String(localized: "Can't reach \(host)") }
+    static func unpairBody(_ host: String) -> String {
+        String(
+            localized:
+                "It forgets \(host). To use it again, pair with a new code. You can also remove this phone on the Mac, in Settings → Mobile."
+        )
+    }
+    static func macCount(_ count: Int) -> String {
+        count == 1 ? String(localized: "1 Mac") : String(localized: "\(count) Macs")
+    }
+    static func threadsRunning(_ threads: Int, _ running: Int) -> String {
+        String(localized: "\(Strings.threads(threads)) · \(running) running")
+    }
+    static func activeFilter(_ count: Int) -> String { String(localized: "Active (\(count))") }
+    static func sortLabel(_ sort: ThreadSort) -> String {
+        switch sort {
+        case .recent: sortRecent
+        case .needsInput: sortNeedsInput
+        case .runningFirst: sortRunning
+        case .name: sortName
+        }
+    }
+    static func expandSubthreads(_ count: Int) -> String {
+        count == 1
+            ? String(localized: "Expand 1 hidden subthread")
+            : String(localized: "Expand \(count) hidden subthreads")
+    }
+    static func switchMac(_ name: String) -> String { String(localized: "\(name). Switch Mac") }
+    static func macNeedsInput(_ name: String) -> String { String(localized: "\(name) has threads waiting for you") }
+    static func macUnseen(_ name: String) -> String { String(localized: "\(name) has finished threads") }
+    static func bgAgents(_ count: Int) -> String {
+        count == 1 ? String(localized: "1 background agent") : String(localized: "\(count) background agents")
+    }
+    static func bgCommands(_ count: Int) -> String {
+        count == 1 ? String(localized: "1 background command") : String(localized: "\(count) background commands")
+    }
     static func pairing(_ host: String) -> String { String(localized: "Pairing with \(host)…") }
     static func refused(_ host: String) -> String { String(localized: "\(host) didn't pair") }
     static func threads(_ count: Int) -> String {

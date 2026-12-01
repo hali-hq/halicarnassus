@@ -14,6 +14,12 @@
       "by": "Paulius Imbrasas",
       "text": "From the stage 1 review: on a real device, the first LAN connection before the user answers the Local Network prompt goes `.waiting` with a policy-denied error (the Simulator doesn't enforce Local Network privacy). Stage 1 maps it to our own message; check the whole first-pairing flow on the first device test, and keep Bonjour browsing from tripping it.",
       "thread": "Building iOS Apps Without iPhone"
+    },
+    {
+      "at": 1796145711,
+      "by": "Paulius Imbrasas",
+      "text": "Done on branch ios-stage2: Network.swift (NWPathMonitor LAN + Tailscale by address, NWBrowser Bonjour resolved with DNS-SD), Hub/Machine/MachineRegistry for several Macs, the drawer, the project hub (search, sort, Active filter, subthreads folded and kept per Mac), the conversation sliding over the hub with drag-right-anywhere to slide it away, Settings with per-Mac Unpair. Thread, new-thread and panel tabs are placeholders for stages 3 and 4 (ThreadScreen.swift, ProjectPanelView.swift). smoke-test.sh runs two fake hosts; 39 unit tests incl. Bonjour end to end.",
+      "thread": "iOS 2/5: network, Macs, drawer, hub (T-4pwj)"
     }
   ],
   "created": 1796141472,
@@ -25,7 +31,7 @@
   ],
   "priority": 2,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "iOS 2/5: network paths, several Macs, drawer, project hub and thread lists",
-  "updated": 1796142911
+  "updated": 1796145711
 }

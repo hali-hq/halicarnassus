@@ -5,7 +5,7 @@ import UIKit
 /// (Android's `PairScreen`, paste path; scanning the QR code comes later).
 /// Nothing outside the app can start a pairing.
 struct PairView: View {
-    let model: AppModel
+    let hub: Hub
     /// Not saved with the scene's state: it holds the pairing code.
     @State private var link = ""
     /// The pasteboard's change count when the text (probably) came from it.
@@ -31,12 +31,12 @@ struct PairView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                if let pairer = model.pairer {
+                if let pairer = hub.pairer {
                     PairingStatus(
                         host: pairer.pairingWith.map(label) ?? "",
                         connection: pairer.connection,
-                        onConfirm: model.confirmPairing,
-                        onCancel: model.cancelPairing)
+                        onConfirm: hub.confirmPairing,
+                        onCancel: hub.cancelPairing)
                 } else {
                     pasteForm
                 }
@@ -116,7 +116,7 @@ struct PairView: View {
         pastedFrom = nil
         // The code is spent once tried: don't leave it to be tried again.
         link = ""
-        model.pair(info)
+        hub.pair(info)
     }
 
     private func label(_ info: PairingInfo) -> String {

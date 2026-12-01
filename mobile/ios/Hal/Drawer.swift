@@ -1,0 +1,356 @@
+import SwiftUI
+
+/// The drawer over the project hub (Android's `MachinesDrawer`): the chosen
+/// Mac at the top, a tap away from the others and pairing another; then its
+/// threads waiting on the user (when any) and its projects. Settings at the
+/// top right.
+struct MachinesDrawer: View {
+    let hub: Hub
+    let currentProject: OpenProject?
+    let onOpenProject: (OpenProject) -> Void
+    /// A thread waiting on the user, opened over its project's hub.
+    let onOpenThread: (_ hostId: String, _ threadId: String, _ project: String) -> Void
+    let onAddMac: () -> Void
+    let onOpenSettings: () -> Void
+
+    @State private var expanded = false
+
+    var body: some View {
+        let machine = hub.active.flatMap(hub.machine)
+        VStack(spacing: 0) {
+            MacSwitcherHeader(
+                machines: hub.machines, active: machine, expanded: $expanded,
+                onSelectMac: { hub.select($0) }, onAddMac: onAddMac, onOpenSettings: onOpenSettings)
+            Divider().overlay(HalColors.border)
+            if let machine {
+                MachineProjectsBody(
+                    machine: machine,
+                    currentProject: currentProject?.hostId == machine.hostId ? currentProject?.path : nil,
+                    onOpenProject: { onOpenProject(OpenProject(hostId: machine.hostId, path: $0)) },
+                    onOpenThread: { onOpenThread(machine.hostId, $0, $1) }
+                )
+                .id(machine.instanceId)
+            }
+            Spacer(minLength: 0)
+        }
+        .background(HalColors.appBg)
+    }
+}
+
+private struct MacSwitcherHeader: View {
+    let machines: [Machine]
+    let active: Machine?
+    @Binding var expanded: Bool
+    let onSelectMac: (String) -> Void
+    let onAddMac: () -> Void
+    let onOpenSettings: () -> Void
+
+    var body: some View {
+        let name = active?.displayName ?? ""
+        let connection = active?.connection ?? .notPaired
+        // Something waiting on another Mac: a dot, so it isn't missed.
+        let others = machines.filter { $0 !== active }.flatMap { $0.threads.values }
+        let otherNeedsInput = others.contains { $0.needsInput }
+        let otherUnseen = others.contains { $0.unseen }
+        let status =
+            machines.count > 1
+            ? "\(connectionLine(connection)) · \(Strings.macCount(machines.count))" : connectionLine(connection)
+        VStack(spacing: 0) {
+            HStack(spacing: 4) {
+                Button {
+                    withAnimation(.snappy) { expanded.toggle() }
+                } label: {
+                    HStack(spacing: 10) {
+                        MacBadge(name: name, connection: connection, size: 32, background: HalColors.appBg)
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 5) {
+                                Text(name)
+                                    .font(.headline)
+                                    .foregroundStyle(HalColors.text)
+                                    .lineLimit(1)
+                                if !expanded && (otherNeedsInput || otherUnseen) {
+                                    Circle()
+                                        .fill(otherNeedsInput ? HalColors.warning : HalColors.success)
+                                        .frame(width: 7, height: 7)
+                                }
+                                Image(systemName: "chevron.down")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(HalColors.textMuted)
+                                    .rotationEffect(.degrees(expanded ? 180 : 0))
+                            }
+                            Text(status)
+                            .font(.caption2)
+                            .foregroundStyle(connection.isConnected ? HalColors.textFaint : HalColors.warning)
+                            .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Strings.switchMac(name))
+                .accessibilityValue(status)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityIdentifier("drawer.switcher")
+                Button(action: onOpenSettings) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 19))
+                        .foregroundStyle(HalColors.textMuted)
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel(Strings.settings)
+                .accessibilityIdentifier("drawer.settings")
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 6)
+            .padding(.vertical, 8)
+            if expanded {
+                VStack(spacing: 2) {
+                    ForEach(machines) { machine in
+                        DropdownMacRow(machine: machine, selected: machine === active) {
+                            withAnimation(.snappy) { expanded = false }
+                            onSelectMac(machine.hostId)
+                        }
+                    }
+                    Divider().overlay(HalColors.border).padding(.horizontal, 6).padding(.vertical, 4)
+                    Button {
+                        expanded = false
+                        onAddMac()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(HalColors.success)
+                                .frame(width: 26, height: 26)
+                                .background(HalColors.surfaceHover, in: RoundedRectangle(cornerRadius: 6))
+                            Text(Strings.addMac)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(HalColors.textMuted)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("drawer.addMac")
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(HalColors.sidebarBg)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+}
+
+private struct DropdownMacRow: View {
+    let machine: Machine
+    let selected: Bool
+    let onSelect: () -> Void
+
+    var body: some View {
+        let name = machine.displayName
+        let threads = machine.threads.values
+        let needsInput = threads.count { $0.needsInput }
+        let unseen = threads.count { $0.unseen }
+        let news = needsInput > 0 ? Strings.macNeedsInput(name) : unseen > 0 ? Strings.macUnseen(name) : nil
+        Button(action: onSelect) {
+            HStack(spacing: 10) {
+                MacBadge(
+                    name: name, connection: machine.connection, size: 28,
+                    background: selected ? HalColors.surfaceHover : HalColors.sidebarBg)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(name)
+                        .font(.subheadline.weight(selected ? .semibold : .regular))
+                        .foregroundStyle(HalColors.text)
+                        .lineLimit(1)
+                    Text(connectionLine(machine.connection))
+                        .font(.caption2)
+                        .foregroundStyle(machine.connection.isConnected ? HalColors.textFaint : HalColors.warning)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                if needsInput > 0 || unseen > 0 {
+                    AttentionCountPill(
+                        count: needsInput > 0 ? needsInput : unseen,
+                        color: needsInput > 0 ? HalColors.warning : HalColors.success)
+                }
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(HalColors.accent)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(minHeight: 46)
+            .background(selected ? HalColors.selection : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel([name, news].compactMap { $0 }.joined(separator: ". "))
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityIdentifier("drawer.mac")
+    }
+}
+
+/// The chosen Mac's connection, threads waiting on the user, and projects.
+private struct MachineProjectsBody: View {
+    let machine: Machine
+    let currentProject: String?
+    let onOpenProject: (String) -> Void
+    let onOpenThread: (_ threadId: String, _ project: String) -> Void
+
+    var body: some View {
+        let projects = machine.projects
+        let threads = machine.threads
+        let connected = machine.connection.isConnected
+        VStack(spacing: 0) {
+            ConnectionBanner(machine: machine)
+            if projects.isEmpty {
+                if connected {
+                    EmptyState(title: Strings.projectsEmpty)
+                } else {
+                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else {
+                let waiting = needsInputThreads(projects, threads)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        // Gone entirely (no heading or divider) once nothing waits.
+                        if !waiting.isEmpty {
+                            DrawerHeading(
+                                text: "\(Strings.drawerNeedsInput.uppercased()) · \(waiting.count)",
+                                color: HalColors.warning)
+                            ForEach(waiting, id: \.0.id) { thread, project in
+                                NeedsInputRow(thread: thread, project: project) {
+                                    onOpenThread(thread.id, project.path)
+                                }
+                            }
+                            Divider().overlay(HalColors.border).padding(.horizontal, 12).padding(.vertical, 6)
+                        }
+                        DrawerHeading(text: Strings.drawerProjects.uppercased())
+                        ForEach(projects, id: \.path) { project in
+                            DrawerProjectRow(
+                                project: project, rows: threadRows(project, threads),
+                                selected: project.path == currentProject
+                            ) { onOpenProject(project.path) }
+                        }
+                    }
+                    .padding(.bottom, 12)
+                }
+            }
+        }
+    }
+}
+
+private struct DrawerHeading: View {
+    let text: String
+    var color = HalColors.textFaint
+
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(color)
+            .padding(.leading, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 6)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// A thread waiting on the user, warm-tinted: its title, then its project and how long ago.
+private struct NeedsInputRow: View {
+    let thread: ThreadInfo
+    let project: ProjectInfo
+    let onOpen: () -> Void
+
+    var body: some View {
+        Button(action: onOpen) {
+            HStack(spacing: 10) {
+                ThreadStatusIcon(thread: thread)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(thread.title ?? Strings.untitledThread)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(HalColors.text)
+                        .lineLimit(1)
+                    Text("\(project.name) · \(shortRelativeTime(thread.updatedAt))")
+                        .font(.caption2)
+                        .foregroundStyle(HalColors.textMuted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(minHeight: 52)
+            .background(HalColors.warningSoft, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(HalColors.warning.opacity(0.3)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .accessibilityIdentifier("drawer.waiting")
+    }
+}
+
+/// A project as one row: its tile, name, how many threads (and running),
+/// and what needs a look.
+private struct DrawerProjectRow: View {
+    let project: ProjectInfo
+    let rows: [ThreadRow]
+    let selected: Bool
+    let onOpen: () -> Void
+
+    var body: some View {
+        let needsInput = rows.count { $0.thread.needsInput }
+        let unseen = rows.count { $0.thread.unseen }
+        let running = rows.count { $0.thread.running }
+        let subtitle =
+            rows.isEmpty
+            ? Strings.projectNoThreads
+            : running > 0 ? Strings.threadsRunning(rows.count, running) : Strings.threads(rows.count)
+        Button(action: onOpen) {
+            HStack(spacing: 12) {
+                ProjectAvatar(project: project, size: 32)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(project.name)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(HalColors.text)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(HalColors.textFaint)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                HStack(spacing: 8) {
+                    if running > 0 { DottedCircle(color: HalColors.info, size: 13) }
+                    if needsInput > 0 {
+                        AttentionCountPill(count: needsInput, color: HalColors.warning)
+                    } else if unseen > 0 {
+                        Image(systemName: "checkmark.circle")
+                            .font(.system(size: 13))
+                            .foregroundStyle(HalColors.success)
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(minHeight: 54)
+            .background(selected ? HalColors.selection : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityIdentifier("drawer.project")
+    }
+}

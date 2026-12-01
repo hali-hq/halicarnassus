@@ -1,14 +1,14 @@
 import Foundation
-import Network
 import Observation
 import UIKit
 
-/// The app's Macs: the paired one it shows, and one being paired. Android's
-/// `Hub`, so far for one paired Mac (several come in stage 2; the store
-/// already keeps them all).
+/// The app's Macs (Android's `Hub`): one `Machine` (its own core and
+/// connection) per paired Mac, which one the drawer shows, and pairing
+/// another. It hands every Mac the phone's networks, what Bonjour found and
+/// the app's comings and goings, and keeps the pairings.
 @MainActor
 @Observable
-final class AppModel: MacConnectionOwner {
+final class Hub: MachineOwner {
     enum Phase {
         /// Reading the store.
         case loading
@@ -19,15 +19,29 @@ final class AppModel: MacConnectionOwner {
     }
 
     private(set) var phase: Phase = .loading
-    /// The paired Mac shown, if any.
-    private(set) var active: MacConnection?
-    /// A Mac being paired, on a connection of its own.
-    private(set) var pairer: MacConnection?
+    /// Every paired Mac, in the order they were paired.
+    private(set) var machines: [Machine] = []
+    /// The Mac the drawer shows (its id); nil only when none is paired.
+    private(set) var active: String?
+    /// A Mac being paired, on a connection of its own: a new one, or a paired one again.
+    private(set) var pairer: Machine?
+    /// How many pairings have finished: a screen that started one notes it
+    /// and closes once it's passed.
+    private(set) var pairedSeq = 0
+    /// Whether the phone's network has a Tailscale address.
+    private(set) var tailscaleOn = false
 
+    @ObservationIgnored private var registry = MachineRegistry<Machine> { $0.hostId }
     @ObservationIgnored private let store: CredentialStore
+    /// Saves and clears of the pairings, one at a time and in order.
     @ObservationIgnored private let storeQueue = DispatchQueue(label: "hal-store")
-    @ObservationIgnored private let network = NetworkMonitor()
+    @ObservationIgnored private var networkWatch: NetworkWatch?
+    @ObservationIgnored private var discovery: LanDiscovery?
+    /// The phone's networks as last reported (on a LAN, on Tailscale), for new Macs.
+    @ObservationIgnored private var network: (Bool, Bool)?
     @ObservationIgnored private var started = false
+    /// On screen: Bonjour browses only then.
+    @ObservationIgnored private var visible = true
     @ObservationIgnored private var paused = false
     /// Pauses the connections a while after the app went to the background.
     @ObservationIgnored private var pauseTask: Task<Void, Never>?
@@ -37,19 +51,35 @@ final class AppModel: MacConnectionOwner {
 
     init(store: CredentialStore = .standard()) {
         self.store = store
-        network.onChange = { [weak self] onLan, onTailnet in
-            self?.everyConnection.forEach { $0.networkChanged(onLan: onLan, onTailnet: onTailnet) }
-        }
     }
 
-    private var everyConnection: [MacConnection] { [active, pairer].compactMap { $0 } }
+    /// The paired Macs and the one being paired (always a connection of its own).
+    private var everyMachine: [Machine] { registry.items + [pairer].compactMap { $0 } }
 
-    /// Read the store and connect to the chosen Mac. Once: later calls (a
-    /// view appearing again) do nothing.
+    func machine(_ hostId: String) -> Machine? { registry[hostId] }
+
+    /// Read the store and connect to every paired Mac, and start watching the
+    /// networks. Once: later calls (a view appearing again) do nothing.
     func start() {
         guard !started else { return }
         started = true
-        network.start()
+        // Each core picks its path (local network or Tailscale) from these.
+        networkWatch = NetworkWatch { [weak self] onLan, onTailnet in
+            guard let self else { return }
+            tailscaleOn = onTailnet
+            network = (onLan, onTailnet)
+            everyMachine.forEach { $0.networkChanged(onLan: onLan, onTailnet: onTailnet) }
+        }
+        networkWatch?.start()
+        // One browse for every Mac at once.
+        discovery = LanDiscovery(
+            serviceType: mdnsService(), idKey: mdnsIdKey(), lanAddrOk: { lanAddrOk(addr: $0) },
+            found: { [weak self] macId, addr in
+                self?.everyMachine.filter { $0.hostId == macId }.forEach { $0.lanFound(addr) }
+            },
+            lost: { [weak self] macId in
+                self?.everyMachine.filter { $0.hostId == macId }.forEach { $0.lanLost() }
+            })
         #if DEBUG
             let arguments = ProcessInfo.processInfo.arguments
             // The UI tests start from nothing paired, and reach the
@@ -79,12 +109,14 @@ final class AppModel: MacConnectionOwner {
                 phase = .unreadable(locked: false)
             }
         case .found(let pairings, let activeId):
+            registry.items.forEach { $0.dispose() }
+            // One per Mac before any connects (the store keeps one per id already).
+            var seen = Set<String>()
+            let unique = pairings.filter { seen.insert($0.paths.macId).inserted }
+            registry.reset(unique.map(newMachine), chosen: activeId)
             phase = .ready
-            if let saved = pairings.first(where: { $0.paths.macId == activeId }) {
-                let connection = newConnection(saved)
-                active = connection
-                if !paused { connection.resume() }
-            }
+            publish()
+            registry.items.forEach(replayLan)
         }
     }
 
@@ -100,24 +132,52 @@ final class AppModel: MacConnectionOwner {
         load(reset: true)
     }
 
-    private func newConnection(_ saved: Pairing?) -> MacConnection {
-        let connection = MacConnection(owner: self, deviceName: deviceName, saved: saved)
-        if let (onLan, onTailnet) = network.current {
-            connection.networkChanged(onLan: onLan, onTailnet: onTailnet)
+    private func newMachine(_ saved: Pairing?) -> Machine {
+        let machine = Machine(owner: self, deviceName: deviceName, saved: saved)
+        if let (onLan, onTailnet) = network {
+            machine.networkChanged(onLan: onLan, onTailnet: onTailnet)
         }
-        return connection
+        if !paused && saved != nil { machine.resume() }
+        return machine
+    }
+
+    /// Tell a Mac where Bonjour last saw it, once it knows which Mac it is.
+    private func replayLan(_ machine: Machine) {
+        discovery?.addressOf(machine.hostId).map(machine.lanFound)
+    }
+
+    /// Browse for every Mac there is while the app is on screen.
+    private func discover() {
+        discovery?.update(
+            browse: visible, macIds: Set(everyMachine.map(\.hostId).filter { !$0.isEmpty }))
+    }
+
+    private func publish() {
+        machines = registry.items
+        active = registry.active
+        discover()
+    }
+
+    /// Show this Mac in the drawer.
+    func select(_ hostId: String) {
+        guard registry.active != hostId, registry.select(hostId) else { return }
+        publish()
+        let store = store
+        storeQueue.async { store.setActive(hostId) }
     }
 
     // Pairing
 
     /// Pair with the Mac a pairing link names, on a connection of its own:
-    /// the paired Mac (that one too, if it's paired already) is left alone
+    /// the paired Macs (that one too, if it's paired already) are left alone
     /// until it succeeds.
     func pair(_ link: PairingInfo) {
         cancelPairing()
-        let connection = newConnection(nil)
-        pairer = connection
-        connection.pair(link)
+        let machine = newMachine(nil)
+        pairer = machine
+        machine.pair(link)
+        discover()
+        replayLan(machine)
     }
 
     func confirmPairing(_ matches: Bool) {
@@ -126,11 +186,13 @@ final class AppModel: MacConnectionOwner {
 
     /// Give up on a pairing in progress.
     func cancelPairing() {
-        pairer?.dispose()
+        guard let machine = pairer else { return }
         pairer = nil
+        machine.dispose()
+        discover()
     }
 
-    func paired(_ connection: MacConnection, pairing: Pairing) {
+    func paired(_ machine: Machine, pairing: Pairing) {
         // The code is spent: if saving fails, keep the pairing for this run
         // rather than lose it.
         let store = store
@@ -139,31 +201,37 @@ final class AppModel: MacConnectionOwner {
                 try store.save(pairing)
             } catch {
                 let why = error.localizedDescription
-                Task { @MainActor in connection.pairingNotSaved(why) }
+                Task { @MainActor in machine.pairingNotSaved(why) }
             }
         }
-        if pairer === connection { pairer = nil }
+        if pairer === machine { pairer = nil }
         // A Mac paired again: the new connection takes the old one's place.
-        if active !== connection {
-            active?.dispose()
-            active = connection
-        }
+        registry.put(machine)?.dispose()
+        publish()
+        pairedSeq += 1
     }
 
-    func pathsChanged(_ connection: MacConnection, paths: MacPaths) {
-        guard active === connection else { return }
+    func pathsChanged(_ machine: Machine, paths: MacPaths) {
+        guard registry[paths.macId] === machine else { return }
         let store = store
         storeQueue.async { store.savePaths(paths) }
     }
 
-    /// Forget the shown Mac: it must be paired again.
-    func unpair() {
-        guard let connection = active else { return }
-        let macId = connection.hostId
-        active = nil
-        connection.dispose()
+    /// Forget a Mac: this device must pair with it again.
+    func unpair(hostId: String) {
+        registry[hostId].map(unpair)
+    }
+
+    func unpair(_ machine: Machine) {
+        let hostId = machine.hostId
+        guard registry[hostId] === machine else { return }
+        registry.remove(hostId)
+        machine.dispose()
+        publish()
+        // After any save in flight (the queue is serial), so a quick unpair
+        // can't be saved over.
         let store = store
-        storeQueue.async { store.remove(macId) }
+        storeQueue.async { store.remove(hostId) }
     }
 
     // The app on and off screen
@@ -173,16 +241,24 @@ final class AppModel: MacConnectionOwner {
         pauseTask?.cancel()
         pauseTask = nil
         endBackgroundTask()
+        visible = true
+        discover()
         guard paused else { return }
         paused = false
-        everyConnection.forEach { $0.resume() }
+        everyMachine.forEach {
+            $0.resume()
+            replayLan($0)
+        }
     }
 
-    /// In the background: pause the connections, but not at once (as
-    /// Android's Hub): a quick switch to another app, or a photo picked,
-    /// shouldn't drop them. Only for the background: Control Center, the
-    /// app switcher or a permission alert (`.inactive`) leave them alone.
+    /// In the background: stop browsing at once (it costs battery), and pause
+    /// the connections, but not at once (as Android's Hub): a quick switch to
+    /// another app, or a photo picked, shouldn't drop them. Only for the
+    /// background: Control Center, the app switcher or a permission alert
+    /// (`.inactive`) leave them alone.
     func enteredBackground() {
+        visible = false
+        discover()
         guard pauseTask == nil, !paused else { return }
         // iOS suspends a backgrounded app within seconds unless it asks for
         // time. If what it gives runs out before `pauseAfter`, pause then.
@@ -202,7 +278,7 @@ final class AppModel: MacConnectionOwner {
         pauseTask = nil
         if !paused {
             paused = true
-            everyConnection.forEach { $0.pause() }
+            everyMachine.forEach { $0.pause() }
         }
         let task = backgroundTask
         if expiring || task == .invalid { return endBackgroundTask(task) }
@@ -210,9 +286,9 @@ final class AppModel: MacConnectionOwner {
         // so the Mac hears the hang-up rather than a connection gone quiet;
         // but not for long.
         let closed = DispatchGroup()
-        for connection in everyConnection {
+        for machine in everyMachine {
             closed.enter()
-            connection.whenClosed { closed.leave() }
+            machine.whenClosed { closed.leave() }
         }
         closed.notify(queue: .main) { [weak self] in
             MainActor.assumeIsolated { self?.endBackgroundTask(task) }
@@ -239,30 +315,3 @@ private let pauseAfter = Duration.seconds(25)
 
 /// The most the app stays awake after pausing, for the sockets to close.
 private let closeWait: DispatchTimeInterval = .seconds(2)
-
-/// Which networks the phone is on, for the core's choice of path (Android's
-/// `Network.kt`). The local network is Wi-Fi or Ethernet. Tailscale (a VPN)
-/// isn't detected yet: that comes with the network paths (stage 2).
-final class NetworkMonitor: @unchecked Sendable {
-    private let monitor = NWPathMonitor()
-    private let queue = DispatchQueue(label: "hal-network")
-    /// On the main actor, on every change.
-    var onChange: (@MainActor (Bool, Bool) -> Void)?
-    /// The latest (on LAN, on the tailnet), once known. Main actor.
-    @MainActor private(set) var current: (Bool, Bool)?
-
-    func start() {
-        monitor.pathUpdateHandler = { [weak self] path in
-            let onLan =
-                path.status == .satisfied
-                && (path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet))
-            let now = (onLan, false)
-            Task { @MainActor [weak self] in
-                guard let self, self.current.map({ $0 != now }) ?? true else { return }
-                self.current = now
-                self.onChange?(now.0, now.1)
-            }
-        }
-        if monitor.queue == nil { monitor.start(queue: queue) }
-    }
-}

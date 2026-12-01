@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# An end-to-end smoke test of the iOS app on the Simulator, against the fake
-# host (mobile/core/fake-host): refuse a bad pairing code, pair with the fake
-# host (comparing the codes), see its projects, start again and reconnect
-# with the token kept in the Keychain, and unpair. The core's Swift side has
-# its unit tests run too (HalTests).
+# An end-to-end smoke test of the iOS app on the Simulator, against two fake
+# hosts (mobile/core/fake-host): refuse a bad pairing code, pair with one
+# (comparing the codes) and see the drawer with its projects, pair the
+# second from the drawer and switch between them, open a project's hub and
+# unfold a subthread, slide a thread over it and drag it away, start again
+# (reconnecting with the tokens kept in the Keychain, the fold kept), and
+# unpair each Mac. The Swift side's unit tests run too (HalTests).
 #
 #   mobile/ios/smoke-test.sh                  # light appearance
 #   mobile/ios/smoke-test.sh --shots <dir>    # also light and dark screenshots of each step
@@ -45,11 +47,11 @@ esac
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
-host_pid=""
+host_pids=""
 booted_here=false
 udid=""
 cleanup() {
-  stop_host
+  stop_hosts
   if [ -n "$udid" ]; then
     xcrun simctl ui "$udid" appearance light >/dev/null 2>&1 || true
     if $booted_here; then
@@ -64,12 +66,13 @@ fail() {
   exit 1
 }
 
-stop_host() {
-  if [ -n "$host_pid" ]; then
-    kill "$host_pid" 2>/dev/null || true
-    wait "$host_pid" 2>/dev/null || true
-    host_pid=""
-  fi
+stop_hosts() {
+  local pid
+  for pid in $host_pids; do
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  host_pids=""
 }
 
 # A free TCP port on loopback.
@@ -77,21 +80,24 @@ free_port() {
   python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
 }
 
-# Start a fake host offering its loopback address (the Simulator shares the
-# Mac's network), and set $link to its pairing text.
+# Start a fake host named $2 offering its loopback address (the Simulator
+# shares the Mac's network), logging to $OUT/$1.log, and set $link to its
+# pairing text. Any more arguments go to the fake host.
 start_host() {
-  local port
+  local log="$OUT/$1.log" name=$2 port
+  shift 2
   port=$(free_port)
-  "$fake_host" --port "$port" --lan "127.0.0.1:$port" > "$OUT/fake-host.log" 2>&1 &
-  host_pid=$!
+  "$fake_host" --port "$port" --lan "127.0.0.1:$port" --name "$name" "$@" > "$log" 2>&1 &
+  local pid=$!
+  host_pids="$host_pids $pid"
   link=""
   for _ in $(seq 1 50); do
-    link=$(sed -n 's/^pairing link: //p' "$OUT/fake-host.log")
+    link=$(sed -n 's/^pairing link: //p' "$log")
     [ -n "$link" ] && return
-    kill -0 "$host_pid" 2>/dev/null || break
+    kill -0 "$pid" 2>/dev/null || break
     sleep 0.2
   done
-  fail "the fake host didn't start"
+  fail "the fake host $name didn't start"
 }
 
 echo "== building the core, the fake host and the app"
@@ -143,16 +149,20 @@ if [ "$state" != "Booted" ]; then
 fi
 xcrun simctl bootstatus "$udid" > /dev/null
 
-# Run the tests against a fresh fake host, in the appearance $1.
+# Run the tests against two fresh fake hosts, in the appearance $1.
 run_tests() {
-  local appearance=$1
+  local appearance=$1 first second
   xcrun simctl ui "$udid" appearance "$appearance"
-  start_host
-  echo "== pairing ($appearance)"
+  start_host fake-host "Fake Mac"
+  first=$link
+  # Enough projects for the drawer to scroll.
+  start_host fake-host-2 "Studio Mac" --extra-projects 14
+  second=$link
+  echo "== two Macs ($appearance)"
   local only=(-only-testing:HalUITests)
   [ "$appearance" = light ] && only+=(-only-testing:HalTests)
   local result="$OUT/tests-$appearance.xcresult"
-  if ! TEST_RUNNER_HAL_PAIR_LINK="$link" \
+  if ! TEST_RUNNER_HAL_PAIR_LINK="$first" TEST_RUNNER_HAL_PAIR_LINK_2="$second" \
     TEST_RUNNER_HAL_SHOT_DIR="$SHOTS" TEST_RUNNER_HAL_SHOT_TAG="$appearance" \
     xcodebuild -project "$HERE/Hal.xcodeproj" -scheme Hal -derivedDataPath "$DERIVED" \
       -destination "id=$udid" -resultBundlePath "$result" "${only[@]}" \
@@ -162,8 +172,9 @@ run_tests() {
   fi
   # Each bundle's result: "Test Suite 'HalTests.xctest' passed …" and its count.
   grep -A1 -E "Test Suite '.*\.xctest' (passed|failed)" "$OUT/test-$appearance.log" | grep -v '^--$' || true
-  grep -q 'conn [0-9]*: open' "$OUT/fake-host.log" || fail "the app never reached the fake host"
-  stop_host
+  grep -q 'conn [0-9]*: open' "$OUT/fake-host.log" || fail "the app never reached the first fake host"
+  grep -q 'conn [0-9]*: open' "$OUT/fake-host-2.log" || fail "the app never reached the second fake host"
+  stop_hosts
 }
 
 if [ -n "$SHOTS" ]; then

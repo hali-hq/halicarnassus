@@ -1,0 +1,342 @@
+import SwiftUI
+
+// Small pieces several screens share (Android's `Common.kt`).
+
+/// One line saying where the connection stands, for a subtitle.
+func connectionLine(_ state: ConnectionState) -> String {
+    switch state {
+    case .connected: Strings.statusConnected
+    case .connecting: Strings.statusConnecting
+    case .pairing: Strings.statusPairing
+    case .waiting: Strings.statusWaiting
+    case .paused: Strings.statusPaused
+    case .refused: Strings.statusRefused
+    case .unreachable: Strings.statusUnreachable
+    case .notPaired: Strings.statusNotPaired
+    }
+}
+
+/// A connection's state as a color: green connected, amber trying, red
+/// refused, grey offline.
+func connectionColor(_ state: ConnectionState) -> Color {
+    switch state {
+    case .connected: HalColors.success
+    case .connecting, .waiting, .pairing: HalColors.warning
+    case .refused: HalColors.danger
+    default: HalColors.textFaint
+    }
+}
+
+extension ConnectionState {
+    var isConnected: Bool {
+        if case .connected = self { true } else { false }
+    }
+}
+
+/// What's wrong with the connection, and what to do about it, under a top
+/// bar. Nothing while connected.
+struct ConnectionBanner: View {
+    let machine: Machine
+    @State private var confirmUnpair = false
+
+    var body: some View {
+        let state = machine.connection
+        let hostName = machine.displayName
+        VStack(spacing: 0) {
+            if let note = machine.problem {
+                Text(note)
+                    .font(.footnote)
+                    .foregroundStyle(HalColors.textMuted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(HalColors.surface)
+                Divider()
+            }
+            if case .connecting(0) = state {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .tint(HalColors.accent)
+                    .frame(height: 2)
+            }
+            if let problem = problem(state) {
+                let severe: Bool =
+                    switch state {
+                    case .refused: true
+                    case .waiting(_, _, _, let unknownDevice): unknownDevice
+                    default: false
+                    }
+                let tone = severe ? HalColors.danger : HalColors.warning
+                HStack(spacing: 12) {
+                    Image(systemName: "icloud.slash")
+                        .foregroundStyle(tone)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(Strings.cantReach(hostName))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(HalColors.text)
+                        Text(problem)
+                            .font(.footnote)
+                            .foregroundStyle(HalColors.textMuted)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    // Only on the user's word: a refusal is unauthenticated.
+                    if severe {
+                        Button(Strings.pairAgain) { confirmUnpair = true }
+                            .foregroundStyle(tone)
+                    } else {
+                        Button(Strings.tryAgain) { machine.retry() }
+                            .foregroundStyle(tone)
+                            .accessibilityIdentifier("banner.retry")
+                    }
+                }
+                .padding(.leading, 16)
+                .padding(.trailing, 12)
+                .padding(.vertical, 10)
+                .background(tone.opacity(0.12))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("banner")
+            }
+        }
+        .animation(.default, value: problem(state))
+        .confirmationDialog(
+            Strings.unpairTitle, isPresented: $confirmUnpair, titleVisibility: .visible
+        ) {
+            Button(Strings.unpair, role: .destructive) { machine.unpair() }
+        } message: {
+            Text(Strings.unpairBody(hostName))
+        }
+    }
+
+    private func problem(_ state: ConnectionState) -> String? {
+        switch state {
+        case .waiting(_, _, let error, _): error
+        case .connecting(let attempt): attempt > 0 ? Strings.statusConnecting : nil
+        case .refused(let message): message
+        case .unreachable(let reason): reason
+        default: nil
+        }
+    }
+}
+
+/// Up to two uppercase initials for a name, as the desktop's
+/// `project_initials` makes them.
+func projectInitials(_ name: String) -> String {
+    var words: [String] = []
+    var prev: Character?
+    for c in name {
+        if c.isLetter || c.isNumber {
+            let newWord =
+                prev.map { !($0.isLetter || $0.isNumber) || ($0.isLowercase && c.isUppercase) } ?? true
+            if newWord || words.isEmpty { words.append(String(c)) } else { words[words.count - 1].append(c) }
+        }
+        prev = c
+    }
+    let letters: String =
+        switch words.count {
+        case 0: "?"
+        case 1: String(words[0].prefix(2))
+        default: String(words[0].prefix(1)) + String(words[1].prefix(1))
+        }
+    return letters.uppercased()
+}
+
+/// A name's series color (0 to 6), as the desktop's `project_color` picks
+/// it (FNV-1a and Murmur3's finalizer).
+func projectSeriesIndex(_ name: String) -> Int {
+    var hash: UInt32 = 0x811c_9dc5
+    for byte in name.utf8 { hash = (hash ^ UInt32(byte)) &* 0x0100_0193 }
+    hash ^= hash >> 16
+    hash = hash &* 0x85eb_ca6b
+    hash ^= hash >> 13
+    hash = hash &* 0xc2b2_ae35
+    hash ^= hash >> 16
+    return Int(hash % 7)
+}
+
+/// A name's tile: its initials on its series color.
+struct InitialsTile: View {
+    let name: String
+    let size: CGFloat
+    var bordered = false
+
+    var body: some View {
+        let color = HalColors.series[projectSeriesIndex(name)]
+        let shape = RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
+        Text(projectInitials(name))
+            .font(.system(size: size * 0.40, weight: .bold))
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .frame(width: size, height: size)
+            .background(color.opacity(bordered ? 0.22 : 0.20), in: shape)
+            .overlay { if bordered { shape.strokeBorder(color.opacity(0.45), lineWidth: 1) } }
+            .accessibilityHidden(true)
+    }
+}
+
+/// A project's tile. Its icon from the Mac comes with images (stage 3).
+struct ProjectAvatar: View {
+    let project: ProjectInfo
+    var size: CGFloat = 40
+
+    var body: some View { InitialsTile(name: project.name, size: size) }
+}
+
+/// A Mac's tile, with its connection's dot at the corner.
+struct MacBadge: View {
+    let name: String
+    let connection: ConnectionState
+    let size: CGFloat
+    /// What's behind the badge, to cut the dot out of.
+    let background: Color
+
+    var body: some View {
+        InitialsTile(name: name, size: size, bordered: true)
+            .overlay(alignment: .bottomTrailing) {
+                Circle()
+                    .fill(connectionColor(connection))
+                    .padding(2)
+                    .background(background, in: Circle())
+                    .frame(width: 11, height: 11)
+                    .offset(x: 2, y: 2)
+            }
+    }
+}
+
+/// A count on a colored pill.
+struct AttentionCountPill: View {
+    let count: Int
+    let color: Color
+
+    var body: some View {
+        Text("\(count)")
+            .font(.system(size: 10, weight: .bold))
+            .foregroundStyle(HalColors.appBg)
+            .padding(.horizontal, 5)
+            .frame(minHeight: 16)
+            .background(color, in: Capsule())
+    }
+}
+
+/// The desktop's `circle-dashed`: a turn under way. Drawn once, not animated.
+struct DottedCircle: View {
+    let color: Color
+    let size: CGFloat
+
+    var body: some View {
+        Canvas { context, canvas in
+            let stroke = max(canvas.width * 0.14, 1.3)
+            let rect = CGRect(origin: .zero, size: canvas).insetBy(dx: stroke / 2, dy: stroke / 2)
+            let step = 360.0 / 8
+            let sweep = step * 0.30
+            for i in 0..<8 {
+                var path = Path()
+                let start = -90 - sweep / 2 + Double(i) * step
+                path.addArc(
+                    center: CGPoint(x: rect.midX, y: rect.midY), radius: rect.width / 2,
+                    startAngle: .degrees(start), endAngle: .degrees(start + sweep), clockwise: false)
+                context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: stroke, lineCap: .round))
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// A thread's turn state at a glance, as the desktop's sidebar: amber
+/// question or shield waiting on the user, a dotted circle while working, a
+/// green check when it finished unseen.
+struct ThreadStatusIcon: View {
+    let thread: ThreadInfo
+    var size: CGFloat = 16
+
+    var body: some View {
+        let icon = size <= 16 ? 14.0 : 16.0
+        Group {
+            if thread.needsInput {
+                Image(systemName: thread.pendingQuestion ? "questionmark.circle" : "checkmark.shield")
+                    .font(.system(size: icon))
+                    .foregroundStyle(HalColors.warning)
+                    .accessibilityLabel(thread.pendingQuestion ? Strings.waitingAnswer : Strings.waitingPermission)
+            } else if thread.running {
+                DottedCircle(color: HalColors.info, size: icon)
+                    .accessibilityElement()
+                    .accessibilityLabel(Strings.working)
+            } else if thread.unseen {
+                Image(systemName: "checkmark.circle")
+                    .font(.system(size: icon))
+                    .foregroundStyle(HalColors.success)
+                    .accessibilityLabel(Strings.unseen)
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// Quiet chips for an idle thread's background subagents and shell commands.
+struct BackgroundStatusChips: View {
+    let thread: ThreadInfo
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if thread.bgAgents > 0 {
+                chip("cpu", Int(thread.bgAgents), HalColors.series[2], Strings.bgAgents(Int(thread.bgAgents)))
+            }
+            if thread.bgCommands > 0 {
+                chip("terminal", Int(thread.bgCommands), HalColors.textMuted, Strings.bgCommands(Int(thread.bgCommands)))
+            }
+        }
+    }
+
+    private func chip(_ icon: String, _ count: Int, _ tint: Color, _ label: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: icon).font(.system(size: 9))
+            Text("\(count)").font(.caption2)
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 2)
+        .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+    }
+}
+
+/// How long ago `seconds` (Unix) was, as a list shows it: `now`, `12m`,
+/// `2h`, `3d`; nil from a week on, for a date instead.
+func shortAge(_ seconds: Int64, now: Int64) -> String? {
+    let ago = max(0, now - seconds)
+    switch ago {
+    case ..<60: return Strings.ageNow
+    case ..<3600: return "\(ago / 60)m"
+    case ..<86_400: return "\(ago / 3600)h"
+    case ..<(7 * 86_400): return "\(ago / 86_400)d"
+    default: return nil
+    }
+}
+
+/// `shortAge`, or the day and month ("20 Nov") from a week on.
+func shortRelativeTime(_ seconds: Int64, now: Date = .now) -> String {
+    shortAge(seconds, now: Int64(now.timeIntervalSince1970))
+        ?? Date(timeIntervalSince1970: TimeInterval(seconds)).formatted(.dateTime.day().month(.abbreviated))
+}
+
+/// A centered message for an empty screen.
+struct EmptyState: View {
+    let title: String
+    var message: String?
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Text(title)
+                .font(.headline)
+                .foregroundStyle(HalColors.textMuted)
+            if let message {
+                Text(message)
+                    .font(.subheadline)
+                    .foregroundStyle(HalColors.textFaint)
+                    .multilineTextAlignment(.center)
+            }
+        }
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
