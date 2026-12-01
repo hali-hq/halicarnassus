@@ -153,8 +153,11 @@ pub struct Settings {
     /// `None`: 47443.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_port: Option<u16>,
-    /// What it listens on: `"unix"` (a socket in the data folder, the
-    /// default) or `"tcp"` (`127.0.0.1:<remote_tcp_port>`).
+    /// What it listens on: `"unix"` (a socket in the data folder) or
+    /// `"tcp"` (`127.0.0.1:<remote_tcp_port>` behind a secret path prefix).
+    /// `None`: the socket, unless `tailscale serve` can't reach it
+    /// (Tailscale's sandboxed Mac app); then a free localhost port behind a
+    /// secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_listen: Option<String>,
     /// With `remote_listen: "tcp"`, the port. `None`: 47444.

@@ -38,7 +38,7 @@ use hal_remote_proto::{self as proto, Mode, Request, Response, ServerMessage};
 
 use self::{
     convert::Images,
-    server::{Inbound, Listen, Outbox, Server, Shared},
+    server::{Inbound, Listen, Outbox, PathSecret, Probe, Server, Shared},
     tailscale::ServeAt,
 };
 use crate::{
@@ -109,7 +109,7 @@ fn load_mac_id() -> String {
 /// `remote_port`, `remote_tcp_port`) or `HAL_REMOTE_TCP` (tests).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Config {
-    listen: Listen,
+    listen: Choice,
     /// The HTTPS port on the tailnet name.
     port: u16,
     /// Set `tailscale serve` up and down, and check the Tailscale user.
@@ -129,11 +129,115 @@ fn test_port() -> Option<u16> {
     crate::dev::remote_tcp_port()
 }
 
+/// How the Tailscale path listens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choice {
+    /// The Unix socket, unless `tailscale serve` can't reach it (Tailscale's
+    /// sandboxed Mac app: a probe through it gets a 502); then a free
+    /// localhost port behind a secret prefix ([`Remote::tcp_fallback`]).
+    Auto,
+    /// The socket only (`remote_listen: "unix"`).
+    Unix,
+    /// `127.0.0.1:<port>` behind a secret prefix (`remote_listen: "tcp"`).
+    Tcp(u16),
+    /// A test instance's `HAL_REMOTE_TCP` port: no prefix, no Tailscale.
+    Test(u16),
+}
+
+impl Choice {
+    /// The listener to start now; a new secret each time.
+    fn listener(self, tcp_fallback: bool) -> Listen {
+        let tcp = |port| Listen::Tcp { port, prefix: Some(PathSecret::new()) };
+        match self {
+            Choice::Auto if tcp_fallback => tcp(0),
+            Choice::Auto | Choice::Unix => Listen::Unix(socket_path()),
+            Choice::Tcp(port) => tcp(port),
+            Choice::Test(port) => Listen::Tcp { port, prefix: None },
+        }
+    }
+}
+
+/// What `tailscale serve` passes connections on to, for a listener: holds
+/// its secret prefix, so it's never logged or shown.
+fn target_of(listen: &Listen) -> String {
+    match listen {
+        Listen::Unix(path) => format!("unix:{}", path.display()),
+        Listen::Tcp { port, prefix } => match prefix {
+            Some(prefix) => format!("http://127.0.0.1:{port}/{}", prefix.expose()),
+            None => format!("http://127.0.0.1:{port}"),
+        },
+        Listen::Lan(addr) => format!("http://{addr}"),
+    }
+}
+
+/// What `tailscale serve` should pass on to now (the running listener's
+/// [`target_of`]), and the targets this app set before, kept in the private
+/// folder: an entry left by an earlier listener, run or build is ours to
+/// replace ([`ServeAt::Stale`]), anyone else's is left alone.
+/// Holds secrets: no `Debug`, never logged.
+#[derive(Clone, Default)]
+struct Targets {
+    current: Option<String>,
+    earlier: Vec<String>,
+}
+
+static TARGETS: LazyLock<Mutex<Targets>> = LazyLock::new(Mutex::default);
+
+/// How many earlier targets are kept.
+const MAX_EARLIER: usize = 8;
+
+fn targets() -> Targets {
+    TARGETS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn targets_path() -> PathBuf {
+    private_dir().join("serve-targets.json")
+}
+
+/// Read the earlier targets. The socket's is always ours (it's what every
+/// build before this one set up). Reads the disk: not on the main thread.
+fn load_targets() {
+    let mut earlier: Vec<String> = std::fs::read(targets_path())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let socket = target_of(&Listen::Unix(socket_path()));
+    if !earlier.contains(&socket) {
+        earlier.push(socket);
+    }
+    TARGETS.lock().unwrap_or_else(|e| e.into_inner()).earlier = earlier;
+}
+
+/// Remember `target` as ours (before `tailscale serve` is told it, so a
+/// crash in between still knows it), and save the list. Writes the disk:
+/// not on the main thread.
+fn remember_target(target: &str) {
+    let earlier = {
+        let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+        targets.earlier.retain(|old| old != target);
+        targets.earlier.push(target.to_owned());
+        // The oldest go first, never the socket's (every earlier build's).
+        let socket = target_of(&Listen::Unix(socket_path()));
+        while targets.earlier.len() > MAX_EARLIER {
+            let Some(at) = targets.earlier.iter().position(|old| *old != socket) else { break };
+            targets.earlier.remove(at);
+        }
+        targets.earlier.clone()
+    };
+    // Readable by the user alone, like the paired phones: it holds secrets.
+    let saved = serde_json::to_string(&earlier)
+        .map_err(|err| err.to_string())
+        .and_then(|json| devices::save(&targets_path(), &json).map_err(|err| err.to_string()));
+    if let Err(err) = saved {
+        log!("[remote] couldn't keep which `tailscale serve` entries are ours: {err}");
+    }
+}
+
 impl Config {
     fn current() -> Self {
         if let Some(port) = crate::dev::remote_tcp_port() {
             return Config {
-                listen: Listen::Tcp(port),
+                listen: Choice::Test(port),
                 port,
                 tailscale: false,
                 tailnet_off: false,
@@ -142,8 +246,9 @@ impl Config {
         let (listen, port, tcp_port) =
             crate::settings::get(|s| (s.remote_listen.clone(), s.remote_port, s.remote_tcp_port));
         let listen = match listen.as_deref() {
-            Some("tcp") => Listen::Tcp(tcp_port.unwrap_or(DEFAULT_TCP_PORT)),
-            _ => Listen::Unix(socket_path()),
+            Some("tcp") => Choice::Tcp(tcp_port.unwrap_or(DEFAULT_TCP_PORT)),
+            Some("unix") => Choice::Unix,
+            _ => Choice::Auto,
         };
         Config {
             listen,
@@ -166,15 +271,6 @@ impl Config {
             std::net::Ipv6Addr::UNSPECIFIED.into()
         };
         on.then_some(std::net::SocketAddr::new(ip, port))
-    }
-
-    /// What `tailscale serve` passes connections on to.
-    fn target(&self) -> String {
-        match &self.listen {
-            Listen::Unix(path) => format!("unix:{}", path.display()),
-            Listen::Tcp(port) => format!("http://127.0.0.1:{port}"),
-            Listen::Lan(addr) => format!("http://{addr}"),
-        }
     }
 }
 
@@ -402,6 +498,16 @@ struct Remote {
     watch_generation: u64,
     /// Hears the Mac's addresses change while remote access is on.
     netwatch: Option<netwatch::Watch>,
+    /// `tailscale serve` couldn't reach the socket (a probe got a 502): the
+    /// Tailscale path listens on localhost TCP for the rest of this run.
+    tcp_fallback: bool,
+    /// The listener ([`Server::generation`]) a probe through `tailscale
+    /// serve` is done for (it answered, or the 502 was acted on).
+    probed: Option<u64>,
+    /// The listener a probe is under way for.
+    probing: Option<u64>,
+    /// What the last failed probe said, so it's logged once.
+    probe_failed: Option<String>,
 }
 
 impl Remote {
@@ -439,6 +545,10 @@ impl Remote {
             watching_tailnet: None,
             watch_generation: 0,
             netwatch: None,
+            tcp_fallback: false,
+            probed: None,
+            probing: None,
+            probe_failed: None,
         }
     }
 }
@@ -528,6 +638,7 @@ pub fn init(cx: &mut App) {
         secret_dirs();
         drop(SHARED.devices.lock());
         SHARED.paths.lock().unwrap_or_else(|e| e.into_inner()).mac_id = load_mac_id();
+        load_targets();
     });
     cx.spawn(async move |cx| {
         load.await;
@@ -649,7 +760,11 @@ pub fn act(action: Action, cx: &mut App) {
         }
         Action::Revoke(id) => forget(&id, cx),
         Action::SetupServe => {
-            cx.global_mut::<Remote>().error = None;
+            let remote = cx.global_mut::<Remote>();
+            remote.error = None;
+            // And look again whether it reaches us.
+            remote.probed = None;
+            remote.probe_failed = None;
             check_tailscale(true, cx);
         }
         // Settings hears when the answers come.
@@ -906,15 +1021,15 @@ fn listen(config: Config, cx: &mut App) {
     }
     remote.starting = true;
     let tx = remote.tx.clone();
-    let listen = config.listen.clone();
+    let listen = config.listen.listener(remote.tcp_fallback);
     // `tailscale serve`'s identity headers: genuine on the socket, forgeable
     // by local processes over TCP, but still what keeps out other tailnet
     // users, tagged and shared devices and Funnel there. Checked against a
     // fresh look at Tailscale: a connection looks again itself when the
     // last look is stale.
     let recheck: Option<server::Recheck> = config.tailscale.then(|| {
-        let config = config.clone();
-        Arc::new(move || recheck_tailscale(&config)) as server::Recheck
+        let port = config.port;
+        Arc::new(move || recheck_tailscale(port)) as server::Recheck
     });
     let bind = cx.background_executor().spawn(async move {
         // A restart in place can find the old socket a moment longer.
@@ -941,7 +1056,10 @@ fn listen(config: Config, cx: &mut App) {
                     cx.background_executor().spawn(async move { server.stop() }).detach();
                 }
                 Ok(server) => {
+                    // `Debug` hides a secret prefix.
                     log!("[remote] listening on {:?}", server.listen());
+                    TARGETS.lock().unwrap_or_else(|e| e.into_inner()).current =
+                        Some(target_of(server.listen()));
                     remote.server = Some(server);
                     // Why it wasn't, from before, no longer holds.
                     remote.error = None;
@@ -969,6 +1087,7 @@ fn stop_listening(why: Option<String>, cx: &mut App) {
         remote.error = Some(why);
     }
     if let Some(server) = remote.server.take() {
+        TARGETS.lock().unwrap_or_else(|e| e.into_inner()).current = None;
         cx.background_executor().spawn(async move { server.stop() }).detach();
     }
     pairing_off_if_unreachable(cx);
@@ -1143,7 +1262,10 @@ fn check_tailscale(repair: bool, cx: &mut App) {
     }
     let repair = repair || ts.again.take().unwrap_or(false);
     ts.checking = true;
-    let target = config.target();
+    // The listener this look is for: one started meanwhile has another
+    // target, and this look's answer isn't about it.
+    let listener = cx.global::<Remote>().server.as_ref().map(Server::generation);
+    let Targets { current, earlier } = targets();
     let port = config.port;
     // When this look starts: a later one's verdict wins over it.
     let started = Instant::now();
@@ -1153,7 +1275,9 @@ fn check_tailscale(repair: bool, cx: &mut App) {
         })?;
         let status = tailscale::status(&cli)?;
         let serve = match (&status.dns_name, status.running()) {
-            (Some(name), true) => Some(tailscale::serve_status(&cli, name, port, &target)?),
+            (Some(name), true) => {
+                Some(tailscale::serve_status(&cli, name, port, current.as_deref(), &earlier)?)
+            }
             _ => None,
         };
         Ok::<_, String>((status, serve))
@@ -1161,6 +1285,13 @@ fn check_tailscale(repair: bool, cx: &mut App) {
     cx.spawn(async move |cx| {
         let result = look.await;
         cx.update(|cx| {
+            let remote = cx.global_mut::<Remote>();
+            if remote.server.as_ref().map(Server::generation) != listener {
+                // Stale: look again, for the listener there is now.
+                remote.tailscale.checking = false;
+                let again = remote.tailscale.again.take().unwrap_or(false);
+                return check_tailscale(repair || again, cx);
+            }
             let before = shown_of_tailscale(cx.global::<Remote>());
             let remote = cx.global_mut::<Remote>();
             let ts = &mut remote.tailscale;
@@ -1186,6 +1317,7 @@ fn check_tailscale(repair: bool, cx: &mut App) {
             // Who may connect now; a failed or changed look (Funnel on, our
             // entry gone or someone else's, another login) also hangs up on
             // the phones connected by the Tailscale path.
+            let fine = verdict.is_ok();
             if let Some(why) = admit_tailnet(started, verdict) {
                 tailnet_unsafe(&why, cx);
             }
@@ -1208,18 +1340,27 @@ fn check_tailscale(repair: bool, cx: &mut App) {
                         );
                     }
                 }
-                Some(ServeAt::Nothing | ServeAt::Ours { .. }) if on && usable => {
+                Some(ServeAt::Nothing | ServeAt::Ours { .. } | ServeAt::Stale { .. })
+                    if on && usable =>
+                {
                     if remote.server.is_none() {
                         listen(config, cx);
                     } else if repair {
                         match serve {
                             Some(ServeAt::Nothing) => set_serve_up(None, cx),
                             Some(ServeAt::Ours { https: true }) => set_serve_up(Some(true), cx),
+                            Some(ServeAt::Stale { https }) => set_serve_up(Some(https), cx),
                             _ => {}
                         }
                     }
                 }
                 _ => {}
+            }
+            // Passed on to us: see that it really reaches us.
+            let remote = cx.global::<Remote>();
+            if fine && on && matches!(remote.tailscale.serve, Some(ServeAt::Ours { https: false }))
+            {
+                probe_tailnet(cx);
             }
             // Only if Settings would show something else: the looks while a
             // phone is connected (`watch_tailnet`) mostly find what the last
@@ -1282,7 +1423,7 @@ fn tailnet_verdict(
                 "tailscale serve's port {port} isn't remote access's alone ({what})."
             ));
         }
-        Some(ServeAt::Nothing) | None => {
+        Some(ServeAt::Nothing | ServeAt::Stale { .. }) | None => {
             return Err(format!("tailscale serve doesn't pass port {port} on to remote access."));
         }
     }
@@ -1291,16 +1432,82 @@ fn tailnet_verdict(
 
 /// Look at Tailscale now, on a connection's thread ([`server::Recheck`]):
 /// the Mac's login if the Tailscale path may let phones in.
-fn recheck_tailscale(config: &Config) -> Result<String, String> {
+fn recheck_tailscale(port: u16) -> Result<String, String> {
     let cli = tailscale::cli().ok_or("Tailscale isn't installed.")?;
     let status = tailscale::status(&cli)?;
+    let Targets { current, earlier } = targets();
     let serve = match (&status.dns_name, status.running()) {
         (Some(name), true) => {
-            Some(tailscale::serve_status(&cli, name, config.port, &config.target())?)
+            Some(tailscale::serve_status(&cli, name, port, current.as_deref(), &earlier)?)
         }
         _ => None,
     };
-    tailnet_verdict(&status, serve.as_ref(), config.port)
+    tailnet_verdict(&status, serve.as_ref(), port)
+}
+
+/// Ask, through `tailscale serve`, whether this app answers there, once per
+/// listener, in the background. A 502 on the socket in [`Choice::Auto`]
+/// means Tailscale can't open it (its sandboxed Mac app): listen on
+/// localhost TCP behind a fresh secret instead, which repairs `serve`.
+fn probe_tailnet(cx: &mut App) {
+    let remote = cx.global_mut::<Remote>();
+    let Some(server) = &remote.server else { return };
+    let generation = server.generation();
+    let on_socket = matches!(server.listen(), Listen::Unix(_));
+    if remote.probing == Some(generation) || remote.probed == Some(generation) {
+        return;
+    }
+    let Some(Ok(status)) = &remote.tailscale.status else { return };
+    let Some(host) = status.dns_name.clone() else { return };
+    remote.probing = Some(generation);
+    let config = Config::current();
+    let port = config.port;
+    let probe = cx.background_executor().spawn(async move { server::probe(&host, port) });
+    cx.spawn(async move |cx| {
+        let result = probe.await;
+        cx.update(|cx| {
+            let remote = cx.global_mut::<Remote>();
+            if remote.probing == Some(generation) {
+                remote.probing = None;
+            }
+            // Another listener since: its own probe tells.
+            if remote.server.as_ref().map(Server::generation) != Some(generation) {
+                return;
+            }
+            match result {
+                Probe::Answered => {
+                    remote.probed = Some(generation);
+                    remote.probe_failed = None;
+                    log!("[remote] reachable through `tailscale serve`");
+                }
+                Probe::BadGateway if on_socket && config.listen == Choice::Auto => {
+                    remote.probed = Some(generation);
+                    remote.tcp_fallback = true;
+                    log!(
+                        "[remote] `tailscale serve` can't open the socket (Tailscale's Mac app \
+                         is sandboxed): listening on a localhost port behind a secret instead"
+                    );
+                    stop_listening(None, cx);
+                    listen(config, cx);
+                }
+                Probe::BadGateway => {
+                    remote.probed = Some(generation);
+                    let why = "Tailscale can't reach remote access (it answers 502).".to_owned();
+                    log!("[remote] {why}");
+                    remote.error = Some(why);
+                    settings_changed(cx);
+                }
+                Probe::Failed(why) => {
+                    // Tried again on the next look at Tailscale.
+                    if remote.probe_failed.as_ref() != Some(&why) {
+                        log!("[remote] couldn't check the Tailscale path: {why}");
+                        remote.probe_failed = Some(why);
+                    }
+                }
+            }
+        });
+    })
+    .detach();
 }
 
 /// Let in, from now on, the login a look at Tailscale that started at
@@ -1391,21 +1598,25 @@ fn watch_tailnet(cx: &mut App) {
 }
 
 /// Have `tailscale serve` pass our port on to us over HTTP (taking down an
-/// HTTPS entry of ours first, from an earlier build).
+/// stale entry of ours first: an earlier listener's, or an HTTPS one from an
+/// earlier build).
 fn set_serve_up(old: Option<bool>, cx: &mut App) {
     let config = Config::current();
     let remote = cx.global_mut::<Remote>();
     if remote.tailscale.busy {
         return;
     }
+    // Only for a listener already bound: never a target nothing answers at.
+    let Some(target) = targets().current else { return };
     remote.tailscale.busy = true;
     let port = config.port;
     let work = cx.background_executor().spawn(async move {
         let cli = tailscale::cli().ok_or("Tailscale isn't installed.")?;
+        remember_target(&target);
         if let Some(old) = old {
-            tailscale::teardown_serve(&cli, config.port, old)?;
+            tailscale::teardown_serve(&cli, port, old)?;
         }
-        tailscale::setup_serve(&cli, config.port, &config.target())
+        tailscale::setup_serve(&cli, port, &target)
     });
     cx.spawn(async move |cx| {
         let result = work.await;
@@ -1439,8 +1650,9 @@ fn take_serve_down(config: Config, cx: &mut App) {
         let status = tailscale::status(&cli)?;
         let running = status.running();
         let Some(name) = status.dns_name.filter(|_| running) else { return Ok(()) };
-        if let ServeAt::Ours { https } =
-            tailscale::serve_status(&cli, &name, config.port, &config.target())?
+        let Targets { current, earlier } = targets();
+        if let ServeAt::Ours { https } | ServeAt::Stale { https } =
+            tailscale::serve_status(&cli, &name, config.port, current.as_deref(), &earlier)?
         {
             tailscale::teardown_serve(&cli, config.port, https)?;
         }
@@ -1466,7 +1678,7 @@ fn address(remote: &Remote) -> Option<String> {
         return None;
     }
     if !config.tailscale {
-        let Listen::Tcp(port) = config.listen else { return None };
+        let Choice::Test(port) = config.listen else { return None };
         let host = crate::dev::remote_link_host().unwrap_or_else(|| "127.0.0.1".into());
         return Some(format!("http://{host}:{port}"));
     }
@@ -1479,7 +1691,9 @@ fn address(remote: &Remote) -> Option<String> {
 fn tailnet_address(remote: &Remote) -> Option<String> {
     let config = Config::current();
     let served = !config.tailscale || matches!(remote.tailscale.serve, Some(ServeAt::Ours { .. }));
-    if remote.server.is_none() || !served {
+    // An error (a failed setup, a probe's 502) means phones can't get in:
+    // not offered, and Settings says why.
+    if remote.server.is_none() || !served || remote.error.is_some() {
         return None;
     }
     address(remote).and_then(|address| address.strip_prefix("http://").map(str::to_ascii_lowercase))
@@ -3513,16 +3727,26 @@ mod tests {
 
     #[test]
     fn targets_for_serve() {
-        let unix = Config {
-            listen: Listen::Unix("/d/remote.sock".into()),
-            port: 1,
-            tailscale: true,
-            tailnet_off: false,
+        assert_eq!(target_of(&Listen::Unix("/d/remote.sock".into())), "unix:/d/remote.sock");
+        let test = Listen::Tcp { port: 47444, prefix: None };
+        assert_eq!(target_of(&test), "http://127.0.0.1:47444");
+        // TCP for Tailscale: behind a secret, new for every listener, and
+        // never in what's logged.
+        let Listen::Tcp { port: 0, prefix: Some(a) } = Choice::Auto.listener(true) else {
+            panic!("the fallback is any free localhost port, with a secret");
         };
-        assert_eq!(unix.target(), "unix:/d/remote.sock");
-        let tcp =
-            Config { listen: Listen::Tcp(47444), port: 1, tailscale: true, tailnet_off: false };
-        assert_eq!(tcp.target(), "http://127.0.0.1:47444");
+        let Listen::Tcp { port: 47444, prefix: Some(b) } = Choice::Tcp(47444).listener(false)
+        else {
+            panic!("the setting's port, with a secret");
+        };
+        assert_ne!(a, b);
+        assert_eq!(a.expose().len(), 32);
+        let listen = Listen::Tcp { port: 5000, prefix: Some(a.clone()) };
+        assert_eq!(target_of(&listen), format!("http://127.0.0.1:5000/{}", a.expose()));
+        assert!(!format!("{listen:?}").contains(a.expose()));
+        assert!(matches!(Choice::Auto.listener(false), Listen::Unix(_)));
+        assert!(matches!(Choice::Unix.listener(true), Listen::Unix(_)));
+        assert!(matches!(Choice::Test(9).listener(true), Listen::Tcp { port: 9, prefix: None }));
     }
 
     fn models() -> Vec<(String, crate::agent::ModelInfo)> {

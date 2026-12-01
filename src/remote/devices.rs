@@ -257,7 +257,7 @@ fn load(path: &Path) -> Devices {
 
 /// Write `json` to `path` through a temporary file of its own (made new,
 /// readable by the user alone from the start), then rename it over.
-fn save(path: &Path, json: &str) -> std::io::Result<()> {
+pub(super) fn save(path: &Path, json: &str) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;

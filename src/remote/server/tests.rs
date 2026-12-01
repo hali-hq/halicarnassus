@@ -1168,3 +1168,154 @@ fn notifications_connections_use_slower_keepalives_and_reset_ping_on_client_ping
     out.hang_up_now();
     assert!(client.closed());
 }
+
+/// A Tailscale-path listener on localhost TCP (any free port, `prefix`),
+/// checking the login: it, and its port.
+fn tcp_server(fixture: &Fixture, prefix: Option<PathSecret>) -> (Server, u16) {
+    let recheck = Some(recheck(&fixture.tailscale));
+    let listen = Listen::Tcp { port: 0, prefix };
+    let server =
+        Server::start(listen, recheck, fixture.shared.clone(), fixture.tx.clone()).unwrap();
+    let Listen::Tcp { port, .. } = *server.listen() else { unreachable!() };
+    assert_ne!(port, 0, "the port it got");
+    (server, port)
+}
+
+fn tcp_ws(port: u16, path: &str, headers: &[(&str, &str)]) -> tungstenite::Result<Socket> {
+    let stream = TcpStream::connect(("127.0.0.1", port)).map_err(tungstenite::Error::Io)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(tungstenite::Error::Io)?;
+    upgrade(Stream::Tcp(stream), path, headers)
+}
+
+fn status_of(result: tungstenite::Result<Socket>) -> u16 {
+    match result {
+        Ok(_) => 101,
+        Err(tungstenite::Error::Http(response)) => response.status().as_u16(),
+        Err(err) => panic!("not an HTTP answer: {err}"),
+    }
+}
+
+#[test]
+fn the_tcp_listener_serves_only_behind_its_secret() {
+    let fixture = Fixture::new("tcp-secret", true);
+    let secret = PathSecret::new();
+    let (server, port) = tcp_server(&fixture, Some(secret.clone()));
+    let me = [("Tailscale-User-Login", "me@example.com")];
+    let ws = format!("/{}{WS_PATH}", secret.expose());
+    // Without the prefix, a wrong one, or one cut short: not found, as any
+    // other path, before the login is looked at.
+    let wrong = format!("/{}{WS_PATH}", PathSecret::new().expose());
+    let short = format!("/{}{WS_PATH}", &secret.expose()[..31]);
+    let glued = format!("/{}x{WS_PATH}", secret.expose());
+    for path in [WS_PATH, wrong.as_str(), short.as_str(), glued.as_str(), "/"] {
+        assert_eq!(status_of(tcp_ws(port, path, &me)), 404, "{path}");
+    }
+    // With it: the usual checks, then the WebSocket.
+    assert_eq!(status_of(tcp_ws(port, &ws, &[])), 403);
+    assert_eq!(status_of(tcp_ws(port, &ws, &me)), 101);
+    // The probe answers its nonce, behind the prefix only.
+    let nonce = devices::random_hex(16);
+    let probe = format!("/{}{PROBE_PATH}", secret.expose());
+    let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut request = format!("ws://localhost{probe}").into_client_request().unwrap();
+    request.headers_mut().insert(PROBE_HEADER, HeaderValue::from_str(&nonce).unwrap());
+    let (mut ws, response) = tungstenite::client(request, Stream::Tcp(stream)).unwrap();
+    assert_eq!(response.headers()[PROBE_HEADER], nonce.as_str());
+    // And then it's closed: no handshake, no connection for the main thread.
+    assert!(!matches!(ws.read(), Ok(Message::Text(_) | Message::Binary(_))));
+    assert_eq!(status_of(tcp_ws(port, &probe, &[(PROBE_HEADER, "not hex")])), 400);
+    assert_eq!(status_of(tcp_ws(port, PROBE_PATH, &[(PROBE_HEADER, &nonce)])), 404);
+    server.stop();
+}
+
+#[test]
+fn a_probe_tells_this_app_from_a_bad_gateway() {
+    let fixture = Fixture::new("tcp-probe", true);
+    let (server, port) = tcp_server(&fixture, None);
+    assert_eq!(probe("127.0.0.1", port), Probe::Answered);
+    server.stop();
+    // What `tailscale serve` says when it can't reach the listener.
+    let gateway = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = gateway.local_addr().unwrap().port();
+    let answer = std::thread::spawn(move || {
+        let (mut stream, _) = gateway.accept().unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf);
+        stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").unwrap();
+    });
+    assert_eq!(probe("127.0.0.1", port), Probe::BadGateway);
+    answer.join().unwrap();
+    // Nothing there at all.
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    assert!(matches!(probe("127.0.0.1", free), Probe::Failed(_)));
+}
+
+#[test]
+fn probe_answers_are_read_strictly() {
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let ok = format!("HTTP/1.1 101 Switching Protocols\r\nhal-probe: {nonce}\r\n\r\n");
+    assert_eq!(read_probe_answer(&ok, nonce), Probe::Answered);
+    let other =
+        "HTTP/1.1 101 Switching Protocols\r\nHal-Probe: ffffffffffffffffffffffffffffffff\r\n\r\n";
+    assert!(matches!(read_probe_answer(other, nonce), Probe::Failed(_)));
+    assert!(matches!(
+        read_probe_answer("HTTP/1.1 101 Switching Protocols\r\n\r\n", nonce),
+        Probe::Failed(_)
+    ));
+    assert_eq!(read_probe_answer("HTTP/1.1 502 Bad Gateway\r\n\r\n", nonce), Probe::BadGateway);
+    assert!(matches!(read_probe_answer("", nonce), Probe::Failed(_)));
+    assert!(matches!(read_probe_answer("HTTP/1.1 404 Not Found\r\n\r\n", nonce), Probe::Failed(_)));
+}
+
+#[test]
+fn the_prefix_must_be_exactly_the_first_segment() {
+    let secret = PathSecret::new();
+    let s = secret.expose();
+    let ok = |path: &str| route_path(path, Some(&secret)).map(str::to_owned);
+    assert_eq!(ok(&format!("/{s}{WS_PATH}")).as_deref(), Some(WS_PATH));
+    let upper = s.to_ascii_uppercase();
+    // Not quite it: a doubled slash on either side, another case, a byte
+    // that isn't ASCII where the prefix ends, a query or nothing after it.
+    for path in [
+        format!("//{s}{WS_PATH}"),
+        format!("{s}{WS_PATH}"),
+        format!("/{upper}{WS_PATH}"),
+        format!("/{}é{WS_PATH}", &s[..31]),
+        format!("/{s}?{WS_PATH}"),
+        format!("/{s}"),
+        format!("/{s}x"),
+        String::new(),
+    ] {
+        if upper == s && path.contains(&upper) {
+            continue;
+        }
+        assert_eq!(ok(&path), None, "{path}");
+    }
+    // A doubled slash after it is passed on as is: no route matches it.
+    assert_eq!(ok(&format!("/{s}/{WS_PATH}")).as_deref(), Some("//v1/ws"));
+    // Without a prefix, the path is the path.
+    assert_eq!(route_path(WS_PATH, None), Some(WS_PATH));
+}
+
+#[test]
+fn a_probe_is_answered_only_on_the_tailscale_path_and_never_connects() {
+    let mut fixture = Fixture::new("probe-paths", true);
+    let nonce = devices::random_hex(16);
+    // The local-network listener knows no probe.
+    let (lan, addr) = fixture.lan();
+    let stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let refused = upgrade(Stream::Tcp(stream), PROBE_PATH, &[(PROBE_HEADER, &nonce)]);
+    assert_eq!(status_of(refused), 404);
+    lan.stop();
+    // On the Tailscale path it's answered, and nothing reaches the main
+    // thread as a connection.
+    let (server, port) = tcp_server(&fixture, None);
+    assert_eq!(probe("127.0.0.1", port), Probe::Answered);
+    std::thread::sleep(Duration::from_millis(200));
+    while let Ok(message) = fixture.inbound.try_recv() {
+        assert!(!matches!(message, Inbound::Connected { .. }), "a probe connected");
+    }
+    server.stop();
+}

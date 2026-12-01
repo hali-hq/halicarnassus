@@ -294,11 +294,49 @@ pub enum Listen {
     /// A Unix socket only the user can open: what `tailscale serve` passes
     /// connections on to.
     Unix(PathBuf),
-    /// `127.0.0.1:<port>`.
-    Tcp(u16),
+    /// `127.0.0.1:<port>` (`0`: any free port; [`Server::listen`] says
+    /// which). With a `prefix`, only requests whose path starts with it are
+    /// served: what keeps other users' processes on this Mac, which can open
+    /// the port but don't know the prefix, from posing as `tailscale serve`.
+    Tcp { port: u16, prefix: Option<PathSecret> },
     /// The local network: every interface (`[::]:<port>`, IPv4 too), or
     /// loopback in tests.
     Lan(std::net::SocketAddr),
+}
+
+/// A random path prefix only `tailscale serve`'s entry and this app know
+/// ([`Listen::Tcp`]): a bearer credential, so never logged or shown (its
+/// `Debug` hides it). A new one for every listener.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PathSecret(String);
+
+impl PathSecret {
+    pub fn new() -> Self {
+        PathSecret(devices::random_hex(16))
+    }
+
+    /// The prefix itself, for `tailscale serve`'s target and nothing else.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for PathSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PathSecret(…)")
+    }
+}
+
+/// The path a request asks for once `prefix`'s segment is taken off the
+/// front (`/<prefix>/v1/ws` → `/v1/ws`), or `None` if it doesn't start
+/// with it. The prefix is compared in constant time.
+fn route_path<'a>(path: &'a str, prefix: Option<&PathSecret>) -> Option<&'a str> {
+    let Some(prefix) = prefix else { return Some(path) };
+    let want = prefix.expose().as_bytes();
+    let rest = path.strip_prefix('/')?;
+    let (head, tail) = rest.split_at_checked(want.len())?;
+    let same = head.bytes().zip(want).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0;
+    (same && tail.starts_with('/')).then_some(tail)
 }
 
 /// The listener, accepting on its own thread until [`Server::stop`].
@@ -336,23 +374,33 @@ impl Server {
         let recheck = recheck.filter(|_| via == Via::Tailnet);
         let loopback = matches!(&listen, Listen::Lan(addr) if addr.ip().is_loopback());
         let generation = NEXT_LISTENER.fetch_add(1, Ordering::Relaxed);
-        let gate = Gate { recheck, via, listener: generation, loopback, shared };
+        let prefix = match &listen {
+            Listen::Tcp { prefix, .. } => prefix.clone(),
+            _ => None,
+        };
+        let gate = Gate { recheck, via, listener: generation, loopback, prefix, shared };
+        let mut listen = listen;
         let (wake_rx, wake_tx) =
             std::io::pipe().map_err(|err| format!("Couldn't start listening: {err}"))?;
-        let thread = match &listen {
+        let thread = match &mut listen {
             Listen::Unix(path) => {
                 let listener = bind_unix(path)?;
                 socket = inode(path);
                 spawn("remote-listen", move || accept_loop(&listener, &wake_rx, &gate, &tx))?
             }
-            Listen::Tcp(port) => {
+            Listen::Tcp { port, .. } => {
                 let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, *port))
                     .map_err(|err| format!("Couldn't listen on 127.0.0.1:{port}: {err}"))?;
+                // The port it got, when any free one would do.
+                *port = listener
+                    .local_addr()
+                    .map_err(|err| format!("Couldn't listen on 127.0.0.1: {err}"))?
+                    .port();
                 spawn("remote-listen", move || accept_loop(&listener, &wake_rx, &gate, &tx))?
             }
             Listen::Lan(addr) => {
                 // `[::]` takes IPv4 too on macOS (IPV6_V6ONLY is off).
-                let listener = TcpListener::bind(addr)
+                let listener = TcpListener::bind(*addr)
                     .map_err(|err| format!("Couldn't listen on port {}: {err}", addr.port()))?;
                 spawn("remote-lan", move || accept_loop(&listener, &wake_rx, &gate, &tx))?
             }
@@ -566,6 +614,8 @@ struct Gate {
     /// The LAN listener is on loopback (tests, `HAL_REMOTE_LAN_LOOPBACK`):
     /// loopback peers are let in.
     loopback: bool,
+    /// The TCP listener's path prefix ([`Listen::Tcp`]).
+    prefix: Option<PathSecret>,
     shared: Arc<Shared>,
 }
 
@@ -1074,12 +1124,19 @@ fn serve<S: Socket>(
         .max_frame_size(Some(secure::MAX_OPENING));
     // The Mac's login it was let in under, on the Tailscale path.
     let mut login = None;
+    let mut probe = false;
     #[expect(
         clippy::result_large_err,
         reason = "tungstenite's handshake callback fixes the error type"
     )]
-    let check = |request: &HttpRequest, response: HttpResponse| {
-        login = check_request(request, gate, tx)?;
+    let check = |request: &HttpRequest, mut response: HttpResponse| {
+        match check_request(request, gate, tx)? {
+            Checked::Connect(found) => login = found,
+            Checked::Probe(nonce) => {
+                response.headers_mut().insert(PROBE_HEADER, nonce);
+                probe = true;
+            }
+        }
         Ok(response)
     };
     let Ok(mut ws) = tungstenite::accept_hdr_with_config(read, check, Some(config)) else {
@@ -1087,6 +1144,11 @@ fn serve<S: Socket>(
         outbox.hang_up();
         return;
     };
+    // A probe has its answer (the upgrade, with its nonce): nothing more.
+    if probe {
+        outbox.close();
+        return;
+    }
     let route = Route { via: gate.via, listener: gate.listener, login };
     let Some((device, mode)) =
         handshake(&mut ws, conn, &route, &outbox, &channel, &gate.shared, tx)
@@ -1138,7 +1200,7 @@ fn check_request(
     request: &HttpRequest,
     gate: &Gate,
     tx: &UnboundedSender<Inbound>,
-) -> Result<Option<String>, ErrorResponse> {
+) -> Result<Checked, ErrorResponse> {
     let refuse = |status: StatusCode, why: &str| {
         let mut response = ErrorResponse::new(Some(why.to_owned()));
         *response.status_mut() = status;
@@ -1148,11 +1210,21 @@ fn check_request(
     if request.headers().contains_key("Origin") {
         return Err(refuse(StatusCode::FORBIDDEN, "Not from a web page."));
     }
-    if request.uri().path() != WS_PATH {
+    // The prefix first, before anything else is looked at; and the same
+    // answer for a wrong prefix as for a wrong path.
+    let Some(path) = route_path(request.uri().path(), gate.prefix.as_ref()) else {
+        return Err(refuse(StatusCode::NOT_FOUND, "Not found."));
+    };
+    if path == PROBE_PATH && gate.via == Via::Tailnet {
+        return probe_nonce(request)
+            .map(Checked::Probe)
+            .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "Not a probe."));
+    }
+    if path != WS_PATH {
         return Err(refuse(StatusCode::NOT_FOUND, "Not found."));
     }
     let Some(recheck) = &gate.recheck else {
-        return Ok(None);
+        return Ok(Checked::Connect(None));
     };
     let login = request
         .headers()
@@ -1168,7 +1240,7 @@ fn check_request(
         ));
     };
     match current_login(&gate.shared, recheck, tx) {
-        Some(ours) if ours.eq_ignore_ascii_case(&login) => Ok(Some(ours)),
+        Some(ours) if ours.eq_ignore_ascii_case(&login) => Ok(Checked::Connect(Some(ours))),
         Some(_) => Err(refuse(
             StatusCode::FORBIDDEN,
             "This device is signed in to Tailscale as another user than the Mac.",
@@ -1177,6 +1249,123 @@ fn check_request(
             StatusCode::SERVICE_UNAVAILABLE,
             "The Mac doesn't know its Tailscale user yet: is Tailscale running on it?",
         )),
+    }
+}
+
+/// The path this app's own look through `tailscale serve` asks for
+/// ([`probe`]): answered with the nonce it sent, so the app knows the
+/// answer came from itself, not from Tailscale (a 502) or anything else.
+pub const PROBE_PATH: &str = "/v1/hal-probe";
+/// The header the probe's nonce goes in, both ways.
+pub const PROBE_HEADER: &str = "Hal-Probe";
+
+/// What [`check_request`] lets through.
+enum Checked {
+    /// A connection, let in under the Mac's login on the Tailscale path.
+    Connect(Option<String>),
+    /// A probe: answered with the upgrade, its nonce echoed, then closed.
+    /// (An upgrade, not a refusal: `tailscale serve` turns any other answer
+    /// to an upgrade request into a 502, which is what a probe looks for.)
+    Probe(tungstenite::http::HeaderValue),
+}
+
+/// A probe's nonce, if it sent one.
+fn probe_nonce(request: &HttpRequest) -> Option<tungstenite::http::HeaderValue> {
+    request
+        .headers()
+        .get(PROBE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|nonce| nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|nonce| tungstenite::http::HeaderValue::from_str(nonce).ok())
+}
+
+/// What a look through `tailscale serve` at this app found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// This app answered, with the nonce sent.
+    Answered,
+    /// Tailscale answered 502: it couldn't reach the listener.
+    BadGateway,
+    /// Anything else (not connected, timed out, another answer).
+    Failed(String),
+}
+
+/// Ask `http://<host>:<port><PROBE_PATH>` (the Mac's tailnet name, so the
+/// request goes through `tailscale serve`) whether this app answers there.
+/// Blocking, with timeouts: not on the main thread.
+pub fn probe(host: &str, port: u16) -> Probe {
+    let nonce = devices::random_hex(16);
+    let addrs: Vec<std::net::SocketAddr> =
+        match std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) {
+            Ok(addrs) => addrs.collect(),
+            Err(err) => return Probe::Failed(format!("couldn't find {host}: {err}")),
+        };
+    let timeout = Duration::from_secs(5);
+    // MagicDNS gives IPv6 and IPv4: the first that connects (each gets the
+    // time that's left, out of `timeout` for them all).
+    let deadline = Instant::now() + timeout;
+    let mut last = format!("{host} has no address");
+    let mut connected = None;
+    for addr in addrs {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&addr, left) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(err) => last = format!("couldn't connect to {host}:{port}: {err}"),
+        }
+    }
+    let Some(mut stream) = connected else { return Probe::Failed(last) };
+    if let Err(err) = stream
+        .set_read_timeout(Some(timeout))
+        .and_then(|()| stream.set_write_timeout(Some(timeout)))
+    {
+        return Probe::Failed(format!("couldn't set a timeout: {err}"));
+    }
+    // RFC 6455: 16 random bytes, base64.
+    let mut raw = [0u8; 16];
+    #[expect(clippy::expect_used, reason = "no safe fallback for a broken system RNG")]
+    getrandom::fill(&mut raw).expect("the system's random number generator failed");
+    let key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, raw);
+    let request = format!(
+        "GET {PROBE_PATH} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: Upgrade\r\n\
+         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: {key}\r\n{PROBE_HEADER}: {nonce}\r\n\r\n"
+    );
+    if let Err(err) = stream.write_all(request.as_bytes()) {
+        return Probe::Failed(format!("couldn't ask: {err}"));
+    }
+    // The status line and headers: small, read until the blank line.
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") && head.len() < 8192 {
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => head.push(byte[0]),
+            Err(err) => return Probe::Failed(format!("no answer: {err}")),
+        }
+    }
+    read_probe_answer(&String::from_utf8_lossy(&head), &nonce)
+}
+
+/// What a probe's answer (status line and headers) says, for `nonce`.
+fn read_probe_answer(head: &str, nonce: &str) -> Probe {
+    let mut lines = head.lines();
+    let status = lines.next().and_then(|line| line.split_whitespace().nth(1)).unwrap_or("");
+    match status {
+        "101" => {
+            let echoed = lines.filter_map(|line| line.split_once(':')).any(|(name, value)| {
+                name.trim().eq_ignore_ascii_case(PROBE_HEADER) && value.trim() == nonce
+            });
+            if echoed { Probe::Answered } else { Probe::Failed("something else answered".into()) }
+        }
+        "502" => Probe::BadGateway,
+        "" => Probe::Failed("no answer".into()),
+        other => Probe::Failed(format!("it answered {other}")),
     }
 }
 
